@@ -760,7 +760,9 @@ fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged() {
     use std::sync::Mutex;
     static FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let list = |files: Vec<String>| *FILES.lock().unwrap_or_else(|e| e.into_inner()) = files;
-    set_platform_font_files(|| FILES.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    assert!(crate::fontdb::uses_font_service(), "without a complete lister the scan asks the font service");
+    set_platform_font_files_complete(|| FILES.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    assert!(!crate::fontdb::uses_font_service(), "with a complete lister the scan does not also ask the font service");
     let file = service_font();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&file);

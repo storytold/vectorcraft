@@ -101,7 +101,7 @@ fn opens_every_readable_format() {
         let mime = &doc.images[&im.key].mime;
         assert_eq!(mime, if name.ends_with("tif") || name.ends_with("bmp") { "image/png" } else { format_for_name(name).unwrap().mime });
     }
-    assert!(s.execute("document.open", &json!({"name": "x.txt", "dataBase64": "aGVsbG8="})).is_err());
+    assert!(s.execute("document.open", &json!({"name": "x.xyz", "dataBase64": "aGVsbG8="})).is_err());
 }
 
 #[test]
@@ -453,16 +453,17 @@ fn open_exts_cover_every_readable_format() {
             assert!(OPEN_EXTS.contains(e), "OPEN_EXTS lacks .{e} ({})", f.label);
         }
     }
-    for e in OPEN_EXTS {
-        assert!(readable_format(e).is_some(), ".{e} in OPEN_EXTS is no readable format");
+    for e in open_exts() {
+        assert!(readable_format(e).is_some(), ".{e} in open_exts() is no readable format");
     }
+    assert!(readable_format("txt").is_none(), "text documents open through their own reader, not a graphic format");
     let filters: Vec<_> = open_filters().collect();
-    assert_eq!(filters[0], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[0], ("All readable files", &[open_exts(), TEXT_DOCUMENT_EXTS].concat()[..]));
     assert_eq!(
         filters.len(),
-        13 + FORMATS.iter().filter(|f| f.read).count(),
-        "and swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export presets, composite \
-         fonts, shortcut sets, scripts, plug-ins"
+        16 + FORMATS.iter().filter(|f| formats::reads(f)).count(),
+        "and text, RTF and Word, swatch and graphic style libraries, libraries, flattener, PDF, print, perspective grid and export \
+         presets, composite fonts, shortcut sets, scripts, plug-ins"
     );
     let at = |label: &str| filters.iter().position(|f| f.0 == label).unwrap_or_else(|| panic!("File › Open has no {label} filter"));
     let styles: &[&str] = &[vectorcraft_doc::style_libs::STYLES_EXT];
@@ -484,7 +485,7 @@ fn library_open_filters_list_library_formats_first() {
     let filters: Vec<_> = library_open_filters("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS).collect();
     assert_eq!(filters[0], ("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS));
     assert!(filters[0].1.contains(&"ase"));
-    assert_eq!(filters[1], ("All readable files", OPEN_EXTS));
+    assert_eq!(filters[1], ("All readable files", open_exts()));
     let styles: &'static [&'static str] = std::slice::from_ref(&vectorcraft_doc::style_libs::STYLES_EXT);
     for (label, exts) in [("Swatch libraries", crate::cmd::swatchlib::LIBRARY_EXTS), ("Graphic Style Libraries", styles)] {
         let filters: Vec<_> = library_open_filters(label, exts).collect();
@@ -533,7 +534,8 @@ fn export_extensions_name_every_writable_format() {
             "plt",
             "tga",
             "psd",
-            "cmx"
+            "cmx",
+            "dwg"
         ]
     );
     for e in exts {
@@ -570,13 +572,14 @@ fn formats_query_lists_readers_writers_and_options() {
             "hpgl",
             "tga",
             "psd",
-            "cmx"
+            "cmx",
+            "dwg"
         ]
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
-    assert_eq!(r["openExtensions"].as_array().unwrap().len(), OPEN_EXTS.len());
+    assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the
@@ -657,7 +660,7 @@ fn export_without_path_returns_bytes_and_never_retargets() {
     let r = s.execute("document.export", &json!({"format": "jpg"})).unwrap();
     assert_eq!(&b64(&r)[..2], [0xFF, 0xD8]);
     assert!(r.get("path").is_none());
-    assert!(s.execute("document.export", &json!({"path": dir.join("x.dwg").to_string_lossy()})).is_err(), "DWG can't be written");
+    assert!(s.execute("document.export", &json!({"path": dir.join("x.pmd").to_string_lossy()})).is_err(), "PageMaker can't be written");
     // A never-saved document hands its native bytes back.
     let mut s = session(10.0, 10.0, 1);
     let r = s.execute("document.save", &json!({})).unwrap();

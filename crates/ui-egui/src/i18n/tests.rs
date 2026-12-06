@@ -12,6 +12,64 @@ fn translated() -> Vec<Lang> {
     Lang::all().filter(|l| l.complete_menus()).collect()
 }
 
+/// The embedded catalogs unpacked, as `I18n::from_owned` takes them; every one must unpack.
+fn unpacked() -> Vec<(String, String, String)> {
+    let (texts, problems) = catalogs();
+    assert!(problems.is_empty(), "{problems:?}");
+    texts
+}
+
+/// The embedded entry of `code`: (code, compressed text, text length).
+fn packed(code: &str) -> (&'static str, &'static [u8], usize) {
+    CATALOGS.iter().copied().find(|c| c.0 == code).unwrap_or_else(|| panic!("{code} embedded"))
+}
+
+/// A catalog is embedded compressed and unpacks to its source file byte for byte.
+#[test]
+fn embedded_catalogs_are_compressed_and_unpack_to_their_source() {
+    for code in ["de", "ja"] {
+        let (_, bytes, len) = packed(code);
+        let source = std::fs::read_to_string(format!("{}/src/i18n/{code}.tsv", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(len, source.len(), "{code}");
+        assert!(bytes.len() * 2 < len, "{code}: {} bytes embedded for {len}", bytes.len());
+        assert_eq!(unpack(bytes, len).as_deref(), Ok(source.as_str()), "{code}");
+    }
+}
+
+/// Bytes that do not unpack to exactly the recorded length of UTF-8 text, or a length over the
+/// limit, give an error instead of a catalog.
+#[test]
+fn unpacking_rejects_a_catalog_that_does_not_match_its_record() {
+    use std::io::Write as _;
+    let (_, bytes, len) = packed("de");
+    assert!(unpack(bytes, len - 1).is_err(), "more text than recorded");
+    assert!(unpack(bytes, len + 1).is_err(), "less text than recorded");
+    assert!(unpack(&bytes[..bytes.len() / 2], len).is_err(), "cut short");
+    assert!(unpack(b"not a catalog", 13).is_err(), "not Brotli");
+    let over = unpack(bytes, MAX_CATALOG_BYTES + 1).unwrap_err();
+    assert!(over.contains("limit"), "{over}");
+    let mut not_utf8 = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut not_utf8, 4096, 9, 22);
+        encoder.write_all(&[b'a', 0xff, b'b']).unwrap();
+    }
+    assert!(unpack(&not_utf8, 3).is_err(), "not UTF-8");
+}
+
+/// A catalog that does not unpack is left out and reported, so its language is not offered; the
+/// others keep their order and load.
+#[test]
+fn a_catalog_that_does_not_unpack_is_left_out_and_reported() {
+    let (texts, problems) = unpack_catalogs(&[packed("de"), ("fr", b"not a catalog", 13), packed("ja")]);
+    assert_eq!(texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["de", "ja"]);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with("fr: "), "{problems:?}");
+    let (i18n, _) = I18n::from_owned(texts, &["de", "fr", "ja"]);
+    assert_eq!(i18n.from_code("fr"), None);
+    let de = i18n.from_code("de").unwrap();
+    assert_ne!(i18n.t(de, "Layers"), "Layers");
+}
+
 /// (language, context, English source, the term the language's glossary gives it). One row per
 /// rule: a term for a concept, a punctuation mark's typography.
 const TERMS: &[(&str, &str, &str, &str)] = &[
@@ -148,7 +206,7 @@ fn messages_translate_in_every_complete_language() {
 #[test]
 fn gujarati_web_selection_requires_a_bundled_interface_font() {
     let codes = |web, font| {
-        let (i18n, problems) = I18n::new(EMBEDDED, &offered_codes(web, font));
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, font));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
@@ -199,7 +257,7 @@ fn arabic_is_preparatory_and_unavailable_to_users() {
 
 #[test]
 fn arabic_plural_rule_and_catalog_infrastructure() {
-    let (i18n, problems) = I18n::new(EMBEDDED, &["ar"]);
+    let (i18n, problems) = I18n::from_owned(unpacked(), &["ar"]);
     assert!(problems.is_empty(), "{problems:?}");
     let ar = i18n.from_code("ar").expect("ar offered in custom instance");
     assert_eq!(i18n.name(ar), "العربية");
@@ -236,7 +294,7 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
 fn bundled_catalogs_are_consistent() {
     let problems = shared().check_all();
     assert!(problems.is_empty(), "{problems:#?}");
-    for (code, _, app) in EMBEDDED {
+    for (code, _, app) in unpacked() {
         for line in app.lines() {
             let mut columns = line.split('\t');
             let (Some("@id"), Some(id)) = (columns.next(), columns.next()) else { continue };
@@ -275,7 +333,7 @@ fn unescaped(column: &str) -> String {
 #[test]
 fn message_translations_keep_their_english_edges() {
     let mut wrong = Vec::new();
-    for (code, _, catalog) in EMBEDDED {
+    for (code, _, catalog) in unpacked() {
         for line in catalog.lines() {
             let mut columns = line.splitn(3, '\t');
             let (Some(ctx @ ("@msg" | "@msgplural")), Some(src), Some(tr)) = (columns.next(), columns.next(), columns.next()) else { continue };
@@ -2067,7 +2125,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg",
+    "nl", "da", "id", "bg", "gu",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the

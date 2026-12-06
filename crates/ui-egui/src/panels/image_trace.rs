@@ -299,8 +299,7 @@ pub(crate) fn split_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(split) = selected_split(app) else { return };
     // The canvas sets the divider to a ten-thousandth: a hundredth of a percent.
     let pct = (split * 10_000.0).round() / 100.0;
-    // Workaround until the craft-libs pin includes craft-libs#5024: keying the field on the selection drops a value
-    // typed for one object when another is selected. The pin bump replaces this with `edit_target`.
+    // A value typed for one object and not yet committed is dropped when another is selected.
     let target = crate::panels::selection_target(app);
     let edit = Field::new(tl!("Divider"))
         .show(ui, |ui, _| {
@@ -308,7 +307,7 @@ pub(crate) fn split_row(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .layout(SliderFieldLayout::Inline)
                 .step(1.0)
                 .unit("%")
-                .id_salt(("divider", &target))
+                .edit_target(&target)
                 .show(ui)
                 .edit
         })

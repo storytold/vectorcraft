@@ -1160,10 +1160,117 @@ fn place_reads_what_open_reads_and_text_files() {
     assert_eq!(PLACE_EXTS, [OPEN_EXTS, TEXT_EXTS, RTF_EXTS, DOCX_EXTS, DOC_EXTS].concat());
     let filters: Vec<_> = cmd::fileio::place_filters().collect();
     let word: (&str, &[&str]) = ("Word", &["docx", "doc"]);
-    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", PLACE_EXTS)), Some(&word)));
+    assert_eq!((filters.first(), filters.last()), (Some(&("All placeable files", cmd::fileio::place_exts())), Some(&word)));
     assert_eq!(filters.get(filters.len() - 3..), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
-    assert!(
-        !cmd::fileio::open_filters().any(|(_, exts)| ["txt", "rtf", "docx", "doc"].iter().any(|e| exts.contains(e))),
-        "Open doesn't read text, RTF or Word files"
+    // File › Open lists them in "All readable files", after the formats it reads, and in filters
+    // of their own after the format filters; the documents File › Open reads (Batch's source files,
+    // `openExtensions`) leave them out.
+    let open: Vec<_> = cmd::fileio::open_filters().collect();
+    assert_eq!(open[0].0, "All readable files");
+    assert!(open[0].1.starts_with(cmd::fileio::place_exts()), "{:?}", open[0].1);
+    let text = open.iter().position(|f| f.0 == "Text").expect("File › Open has a Text filter");
+    assert_eq!(open.get(text..text + 3), Some(&[("Text", TEXT_EXTS), ("RTF", RTF_EXTS), word][..]));
+    assert_eq!(
+        open.get(text - 1).map(|f| f.0),
+        cmd::fileio::FORMATS.iter().rfind(|f| cmd::fileio::reads(f)).map(|f| f.label),
+        "after the format filters"
     );
+    assert!(!cmd::fileio::open_extensions().iter().any(|e| ["txt", "rtf", "docx", "doc"].contains(e)));
+}
+
+fn open_text(s: &mut Session, name: &str, bytes: &[u8], extra: Value) -> crate::Result<Value> {
+    let mut p = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)});
+    if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    s.execute("document.open", &p)
+}
+
+/// The opened document's one object: its text and frame bounds.
+fn opened_text(s: &Session) -> (String, Rect) {
+    let st = s.doc().unwrap();
+    let layer = &st.doc.layers[0];
+    let [n] = layer.children().map_or(&[][..], Vec::as_slice) else { panic!("one object on the first layer: {:?}", layer.children()) };
+    let NodeKind::Text(t) = &n.kind else { panic!("not type: {:?}", n.kind) };
+    assert!(matches!(t.kind, TextKind::Area { .. }), "area type");
+    (t.plain_text(), n.geometric_bounds().unwrap())
+}
+
+/// File › Open of a text file makes a new letter-size document whose text, read with the Text
+/// Import Options given, is area type 36 pt inside the artboard; it has no path, so Save asks for a
+/// name, and nothing to undo.
+#[test]
+fn open_makes_a_new_document_of_a_text_file_with_its_options() {
+    let mut s = Session::new();
+    let text = b"Caf\xE9 au lait,\r\nplease.\r\n\r\nThanks";
+    let opts = json!({"text": {"characterSet": "cyrillic", "removeLineReturns": true, "removeParagraphReturns": true}});
+    let r = open_text(&mut s, "order.txt", text, opts).unwrap();
+    assert_eq!((r["format"].as_str(), r["title"].as_str()), (Some("txt"), Some("order.txt")));
+    let (body, frame) = opened_text(&s);
+    assert_eq!(body, "Cafй au lait, please.\nThanks", "decoded as Cyrillic, lines joined, blank lines dropped");
+    assert!(close(frame, Rect::new(36.0, 36.0, 576.0, 756.0)), "a letter page less a 36 pt margin: {frame:?}");
+    let st = s.doc().unwrap();
+    assert_eq!(st.doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 612.0, 792.0)]);
+    assert_eq!((st.path.as_deref(), st.history.undo.len()), (None, 0));
+    // Without options each line is a paragraph, read as UTF-8.
+    open_text(&mut s, "order.txt", "Café\r\nau lait".as_bytes(), json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "Café\nau lait");
+    assert_eq!(s.documents().len(), 2, "each open is a document of its own");
+}
+
+#[test]
+fn open_makes_a_new_document_of_an_rtf_or_word_file() {
+    let mut s = Session::new();
+    let r = open_text(&mut s, "letter.rtf", LETTER_RTF.as_bytes(), json!({})).unwrap();
+    assert_eq!(r["format"], "rtf");
+    assert_eq!(opened_text(&s).0, "Plain and bold words2.\nCentered café");
+    let body = r#"<w:p><w:r><w:t>Minutes</w:t></w:r></w:p><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Agreed</w:t></w:r></w:p>"#;
+    let r = open_text(&mut s, "minutes.docx", &docx(body, STYLES), json!({})).unwrap();
+    assert_eq!(r["format"], "docx");
+    assert_eq!(opened_text(&s).0, "Minutes\nAgreed");
+    let doc = Word97 { pieces: vec![("Old memo\r", true)], ..Word97::default() }.build();
+    let r = open_text(&mut s, "memo.doc", &doc, json!({})).unwrap();
+    assert_eq!(r["format"], "doc");
+    assert_eq!(opened_text(&s).0, "Old memo");
+}
+
+/// A file without text, bad Text Import Options and a damaged file open nothing.
+#[test]
+fn text_files_that_cant_be_read_open_no_document() {
+    let mut s = Session::new();
+    let e = open_text(&mut s, "blank.txt", b" \r\n\t\r\n", json!({})).unwrap_err().to_string();
+    assert!(e.contains("`blank.txt` has no text to open"), "{e}");
+    let e = open_text(&mut s, "notes.txt", b"words", json!({"text": {"characterSet": "klingon"}})).unwrap_err().to_string();
+    assert!(e.contains("text.characterSet `klingon`"), "{e}");
+    assert!(open_text(&mut s, "broken.docx", b"PK\x03\x04 not a package", json!({})).is_err());
+    assert!(open_text(&mut s, "plain.rtf", b"Plain words, not RTF", json!({})).is_err(), "an .rtf file that isn't RTF");
+    let e = open_text(&mut s, "broken.rtf", br"{\rtf1 unclosed {\b group", json!({})).unwrap_err().to_string();
+    assert!(e.contains("`broken.rtf` is damaged"), "a truncated RTF file: {e}");
+    assert_eq!(s.documents().len(), 0);
+    open_text(&mut s, "escaped.rtf", br"{\rtf1 a \{ brace \} and \\ slash}", json!({})).unwrap();
+    assert_eq!(s.documents().len(), 1, "escaped braces don't count as groups");
+}
+
+/// A file whose content is a format File › Open reads (a PDF file) opens as that format even when
+/// it is named `.txt`, as it did before text files opened.
+#[test]
+fn a_pdf_named_txt_opens_as_a_pdf() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    let pdf = s.execute("document.exportPdf", &json!({})).unwrap();
+    let pdf = vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().expect("dataBase64")).unwrap();
+    assert!(pdf.starts_with(b"%PDF"));
+    let r = open_text(&mut s, "drawing.txt", &pdf, json!({})).unwrap();
+    assert_eq!(r["format"], "pdf", "{r}");
+    let st = s.doc().unwrap();
+    assert!(!st.doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).any(|n| matches!(n.kind, NodeKind::Text(_))), "no text");
+    assert!(!cmd::place::opens_as_text("drawing.txt", &pdf), "File › Open asks no Text Import Options for it");
+    // Text that only looks like the start of a drawing is still text.
+    open_text(&mut s, "notes.txt", b"<svg is the opening tag", json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "<svg is the opening tag");
+    open_text(&mut s, "notes.txt", b"%PDF is the marker to look for", json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "%PDF is the marker to look for");
+    open_text(&mut s, "notes.txt", b"%PDF-1 is the prefix to look for", json!({})).unwrap();
+    assert_eq!(opened_text(&s).0, "%PDF-1 is the prefix to look for");
 }

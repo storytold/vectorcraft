@@ -277,16 +277,19 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, and whether the app
-/// presents.
-fn gate_state(app: &VectorcraftApp) -> (bool, bool) {
-    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3)
+/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
+/// presents, and whether the Type tool edits text.
+fn gate_state(app: &VectorcraftApp) -> (bool, bool, bool) {
+    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3, app.session.tool_wants_text())
 }
 
-/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, and only
-/// Presentation Mode's own toggle while presenting.
-fn gate_open(&(blocked, presenting): &(bool, bool), command: &CommandRef) -> bool {
-    !blocked && (!presenting || command.id == "view.presentation")
+/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, only
+/// Presentation Mode's own toggle while presenting, and neither panels toggle while the Type tool edits text, where
+/// Tab types a tab. Workaround for craft-libs#4783: the framework also sends the Tab the Type tool keeps to the panels
+/// toggle. The craft-libs pin bump that includes #4783 removes the third rule.
+fn gate_open(&(blocked, presenting, typing): &(bool, bool, bool), command: &CommandRef) -> bool {
+    let panels_toggle = matches!(ChromeCommand::from_ref(command), Some(ChromeCommand::TogglePanels | ChromeCommand::TogglePanelsKeepTools));
+    !blocked && (!presenting || command.id == "view.presentation") && !(typing && panels_toggle)
 }
 
 /// [`gate_open`] for `command` in the app's state now.
@@ -307,11 +310,24 @@ fn role(title: &str) -> MenuRole {
 
 /// The hash of what the catalog's rows depend on, which moves its generation: `plays` are the
 /// actions' function keys, a row each, `type_keys` the chords the Type tool's commands take and `tools` the set the
-/// tool rows' icons come from.
+/// tool rows' icons come from. The rows the scripts and the fonts add are compared as rows ([`CatalogInputs`]) and
+/// hashed into the catalog's generation as rows ([`rows_generation`]), so a new listing or font scan that leaves them
+/// as they were keeps the catalog and the window's keymap.
 fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_keys: &[(&str, Vec<Binding>)], tools: ToolIcons) -> u64 {
     let mut h = DefaultHasher::new();
-    (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), vectorcraft_text::FontDb::global().generation()).hash(&mut h);
+    (crate::i18n::current().code(), plugin_revision()).hash(&mut h);
     (listed, plays, type_keys, tools).hash(&mut h);
+    h.finish()
+}
+
+/// The catalog's generation: `base` ([`generation`]) with each row's key, label and kind, so it moves when a row comes,
+/// goes or is renamed, and not when a menu shows or hides an item the rows already had.
+fn rows_generation(base: u64, defs: &[CommandDef]) -> u64 {
+    let mut h = DefaultHasher::new();
+    base.hash(&mut h);
+    for def in defs {
+        (def.command.key(), &def.label, &def.kind).hash(&mut h);
+    }
     h.finish()
 }
 
@@ -473,7 +489,8 @@ fn catalog_defs(inputs: &CatalogInputs) -> (Vec<CommandDef>, HashSet<String>) {
 fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft::keymap::Chord)], defs: Vec<CommandDef>) -> Option<AppCatalog> {
     let type_keys = crate::type_editing::app_keys(&defs, &app.shortcut_overrides);
     let (defs, linked_keys) = without_linked(defs);
-    match AppCatalog::new(defs, generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs))) {
+    let generation = rows_generation(generation(listed, plays, &type_keys, ToolIcons::of(&app.session.prefs)), &defs);
+    match AppCatalog::new(defs, generation) {
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.
@@ -800,6 +817,43 @@ mod tests {
         assert_eq!(remade, 0, "11 rebuilds after edits and selection changes made the catalog's rows again");
         assert!(app.menus.states.get(&CommandRef::new("edit.undo")).is_some_and(CommandState::is_enabled), "the states follow the edits");
         assert!(app.menus.states.get(&CommandRef::new("object.group")).is_some_and(CommandState::is_enabled));
+    }
+
+    /// A new Scripts revision that leaves the menu's rows as they were (the note before the first listing, or a read
+    /// that finds the same scripts) lays the menus out again and keeps the catalog, so the window's keymap is not
+    /// built again. The fonts and plug-ins are held steady against tests running alongside, and the steps run again,
+    /// at most 20 times, until the shortcut editor's snapshot (which a test switching languages replaces) held still
+    /// through them, starting from the snapshot the app's catalog was built from.
+    #[test]
+    fn a_scripts_revision_with_the_same_rows_keeps_the_catalog() {
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+        let snapshot = snapshot_addr;
+        for _ in 0..20 {
+            let (mut app, ctx) = app_with_document();
+            refresh(&mut app, &ctx);
+            // The snapshot the app's catalog was built from, not the shared one, which another thread may have
+            // replaced since.
+            let Some(before) = app.menus.rows.as_ref().map(|r| std::sync::Arc::as_ptr(&r.inputs.snapshot).addr()) else {
+                panic!("the first refresh made the catalog's rows");
+            };
+            let (rebuilds, builds, generation) = (app.menus.rebuilds, CATALOG_BUILDS.get(), app.menus.catalog_generation());
+            crate::scripts_menu::bump_revision();
+            refresh(&mut app, &ctx);
+            if snapshot() != before {
+                continue;
+            }
+            assert_eq!(app.menus.rebuilds, rebuilds + 1, "the new revision lays the menus out again");
+            assert_eq!(CATALOG_BUILDS.get(), builds, "the catalog's rows are not made again");
+            assert_eq!(app.menus.catalog_generation(), generation, "the catalog, which the keymap is built from, stays");
+            return;
+        }
+        panic!("the shortcut editor's snapshot changed during each of 20 tries");
+    }
+
+    /// The address of the shortcut editor's current snapshot.
+    fn snapshot_addr() -> usize {
+        std::sync::Arc::as_ptr(&crate::shortcut_editor::snapshot()).addr()
     }
 
     /// A new window keymap with nothing else changed (the framework builds the first one after the first frame's
