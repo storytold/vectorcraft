@@ -125,6 +125,7 @@ impl Session {
             proof_setup_saves: 0,
             script_data_dir: None,
             plugin_output: None,
+            panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
             plugin_install_approval: None,
