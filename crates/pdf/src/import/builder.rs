@@ -1280,6 +1280,7 @@ impl<'p> Builder<'p> {
     }
 
     /// Type 3 glyph as live type: added to the line being gathered if it has a ToUnicode mapping.
+    /// `false` in a span whose ActualText is empty, as for [`Self::type_glyph`].
     pub(super) fn type_type3_glyph(
         &mut self,
         t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
@@ -1289,7 +1290,7 @@ impl<'p> Builder<'p> {
         stroke: Option<&StrokeProps>,
         overprint: bool,
     ) -> bool {
-        if self.text_as != TextAs::Text || self.nested > 0 {
+        if self.text_as != TextAs::Text || self.nested > 0 || self.actual.textless() {
             return false;
         }
         let t3_key = craft::pdf::interpret::CacheKey::cache_key(t3);

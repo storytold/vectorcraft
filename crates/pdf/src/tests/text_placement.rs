@@ -518,6 +518,22 @@ fn type3_with_actual_text() {
     assert_eq!(contours(&d_empty), outline_contours, "Empty ActualText should keep both glyph drawings");
 }
 
+/// Invisible Type 3 glyphs in a span whose ActualText is empty are no text: they are left out
+/// with the invisible-text note, as invisible outline glyphs are, not typed with no characters.
+#[test]
+fn invisible_type3_in_empty_actual_text_is_left_out() {
+    let open = |content: &str| import_with_report(&page(content, ""), &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    let r = open("/Span << /ActualText () >> BDC BT /T3U 20 Tf 3 Tr 20 50 Td (ab) Tj ET EMC");
+    assert!(texts(&r.document).is_empty(), "{:?}", plain(&r.document));
+    assert!(r.warnings.iter().any(|w| w == INVISIBLE_TEXT_NOTE), "{:?}", r.warnings);
+    assert!(contours(&r.document).is_empty(), "invisible glyphs draw nothing");
+
+    // A replacement that has text still makes the invisible glyphs searchable type.
+    let r = open("/Span << /ActualText (XY) >> BDC BT /T3U 20 Tf 3 Tr 20 50 Td (ab) Tj ET EMC");
+    assert_eq!(plain(&r.document), ["XY"]);
+    assert!(!r.warnings.iter().any(|w| w == INVISIBLE_TEXT_NOTE), "{:?}", r.warnings);
+}
+
 /// A font that isn't embedded or installed is set in a stand-in: the line still starts where
 /// the file starts it, on its baseline, and is as long as the file's.
 #[test]

@@ -16989,7 +16989,15 @@ plug-in, and its `warnings` name the plug-in of each object whose plug-in is mis
 changed, and say so once for objects with damaged fields. `plugin.run` of a generator is an error
 that names `plugin.generate`. In the app, Object › Plug-ins lists the generators with the filters (`plugin.dialog {id}`
 opens the `pluginGenerate` dialog for one with parameters), and Object › Plug-ins › Edit Generated Art…
-(`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. A failing plug-in returns an error and leaves the document as it was (an export writes
+(`ui.editGeneratedArt {id?}`) opens that dialog with a selected object's parameters. A panel plug-in has a panel in
+the desktop app (Window › Plug-ins, `window.pluginPanel {id}`); `plugin.panelEvent {id, event, values?, artboard?}` hands it an
+event as its panel does (`{type: "open"}`, `{type: "click", target}`, `{type: "change", target, value}`, `{type:
+"file", target, name, dataBase64}`, or `{type: "selection"}` to one that asks for it) and runs the commands it answers
+with, each one its `commandAllowlist` names, as one undo step with no file access, returning `{plugin, panel,
+results}`. Before any event but a `selection` one, a pending edit (a Shape Builder merge, an edit in progress) is
+finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
+panel needs a person's approval of the permissions it lists, `ui.panel` among them. A failing plug-in of another kind
+returns an error and leaves the document as it was (an export writes
 no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`
 from a request. `plugin.run`
@@ -17122,6 +17130,7 @@ Disable and Continue can't save the plug-in it turns off, this launch skips it a
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"plugin.org.example.wobble","params":{"size":4}}}}
 {"name":"run_command","arguments":{"command":"document.open","params":{"path":"/tmp/plot.hpgl","importer":"plugin.org.example.hpgl"}}}
 {"name":"run_command","arguments":{"command":"plugin.org.example.tidy.grow","params":{"by":3}}}
+{"name":"run_command","arguments":{"command":"plugin.panelEvent","params":{"id":"org.example.shapes","event":{"type":"click","target":"add"},"values":{"width":40}}}}
 {"name":"run_command","arguments":{"command":"plugin.install","params":{"path":"/plugins/tiles-2.wasm","replace":true}}}
 {"name":"run_command","arguments":{"command":"plugin.clearCache","params":{"id":"org.example.tiles"}}}
 ```
