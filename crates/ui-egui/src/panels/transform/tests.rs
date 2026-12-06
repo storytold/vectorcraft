@@ -1459,10 +1459,8 @@ fn the_rotate_field_shows_the_boxs_angle_during_a_preview_that_turns_by_an_angle
         let mut app = p.app();
         assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
         app.session.preview("object.rotate", &json!({"angle": 45})).unwrap();
-        let st = app.session.active().unwrap();
-        assert_eq!(&app.ui.transform_panel.rotate_preview_left.as_ref().unwrap().0, &st.selection, "the replacement keeps the selection");
         // Keep the revision check satisfied so this case checks the absolute-angle guard.
-        let revision = st.revision;
+        let revision = app.session.active().unwrap().revision;
         app.ui.transform_panel.rotate_preview_left.as_mut().unwrap().1 = revision;
     }
     p.frame();
@@ -1488,13 +1486,67 @@ fn the_rotate_field_shows_the_boxs_angle_during_a_preview_that_turns_only_the_pa
         app.run("ui.transform.patternOnly", json!({})).unwrap();
         let params = with_pattern_switches(&app, json!({"angle": 30, "absolute": true}));
         app.session.preview("object.rotate", &params).unwrap();
-        let st = app.session.active().unwrap();
-        assert_eq!(&app.ui.transform_panel.rotate_preview_left.as_ref().unwrap().0, &st.selection, "the replacement keeps the selection");
         // Keep the revision check satisfied so this case checks the objects guard.
-        let revision = st.revision;
+        let revision = app.session.active().unwrap().revision;
         app.ui.transform_panel.rotate_preview_left.as_mut().unwrap().1 = revision;
     }
     p.frame();
     let shown = degrees(&p, "Rotate").unwrap();
     assert!(shown.abs() < 1e-6, "the field shows the box's 0°, not the tiles' 30°: {shown}");
+}
+
+/// A running preview of another command, even one with an absolute angle, does not set the Rotate field: the field
+/// shows the box's angle, the 30° the field's own preview left.
+#[test]
+fn the_rotate_field_shows_the_boxs_angle_during_a_preview_of_another_command() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = turned_square_and_guide();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    {
+        let mut app = p.app();
+        assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
+        let st = app.session.active_mut().unwrap();
+        let preview = st.interaction.as_mut().and_then(|it| it.preview.as_mut()).unwrap();
+        *preview = ("object.rotateBoundingBox".to_string(), json!({"angle": 45, "absolute": true}));
+    }
+    p.frame();
+    let shown = degrees(&p, "Rotate").unwrap();
+    assert!((shown - 30.0).abs() < 1e-6, "the field shows the box's 30°, not the other command's 45: {shown}");
+}
+
+/// The Rotate field's latest preview belongs to its document: an absolute rotate preview in another document at the
+/// same revision does not set the field, which shows that document's box angle.
+#[test]
+fn the_rotate_field_shows_the_boxs_angle_in_another_document_at_the_same_revision() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = turned_square_and_guide();
+    app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
+    let mut p = panel(app);
+    p.click_role("Rotate", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("30");
+    p.frame();
+    {
+        let mut app = p.app();
+        assert_eq!(previewed_angle(&app), Some(30.0), "the field records its preview");
+        let (first, revision) = app.ui.transform_panel.rotate_preview_left.unwrap();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30})).unwrap();
+        app.session.begin_interaction("Rotate").unwrap();
+        app.session.preview("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        assert_ne!(st.uid, first, "the new document is in front");
+        st.interaction.as_mut().and_then(|it| it.preview.as_mut()).unwrap().1["angle"] = json!(77);
+        st.revision = revision;
+    }
+    p.frame();
+    let shown = degrees(&p, "Rotate").unwrap();
+    assert!((shown - 45.0).abs() < 1e-6, "the field shows the second document's box at 45°, not 77: {shown}");
 }

@@ -73,8 +73,8 @@ pub struct TransformUi {
     gesture_origin: Value,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
-    /// The selection and document revision the Rotate field's latest preview left.
-    rotate_preview_left: Option<(vectorcraft_doc::Selection, u64)>,
+    /// The document's uid and revision the Rotate field's latest preview left.
+    rotate_preview_left: Option<(u64, u64)>,
 }
 
 impl Default for TransformUi {
@@ -457,15 +457,16 @@ fn angle_field(
 }
 
 /// The angle of the active document's running preview when it turns the selected objects to an absolute angle, as the
-/// Rotate field's previews do, and the selection and the document's revision are still the ones the field's latest
-/// preview left; none when it turns pattern tiles alone. A preview that turns a selected ruler guide into a path adds that path to the selection,
-/// and the selection's box then measures another angle.
+/// Rotate field's previews do, in the document and at the revision the field's latest preview left; none when it turns
+/// pattern tiles alone. The revision moves on every change to the document or its selection. A preview that turns a
+/// selected ruler guide into a path adds that path to the selection, and the selection's box then measures another
+/// angle.
 fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
     let st = app.session.active()?;
     let it = st.interaction.as_ref()?;
     let (cmd, params) = it.preview.as_ref()?;
-    let (selection, revision) = app.ui.transform_panel.rotate_preview_left.as_ref()?;
-    if cmd != "object.rotate" || params["absolute"] != true || params["objects"] == false || selection != &st.selection || *revision != st.revision {
+    let (uid, revision) = app.ui.transform_panel.rotate_preview_left?;
+    if cmd != "object.rotate" || params["absolute"] != true || params["objects"] == false || uid != st.uid || revision != st.revision {
         return None;
     }
     params["angle"].as_f64()
@@ -487,7 +488,7 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
             let origin = gesture_origin(app);
             live_transform(app, "object.rotate", json!({"angle": a, "absolute": true, "origin": origin, "copy": copy}), live);
             if live == Live::Dragging {
-                app.ui.transform_panel.rotate_preview_left = app.session.active().map(|st| (st.selection.clone(), st.revision));
+                app.ui.transform_panel.rotate_preview_left = app.session.active().map(|st| (st.uid, st.revision));
             }
         }
     });
