@@ -673,7 +673,8 @@ fn a_container_that_clips_a_bitmap_holds_the_image() {
     assert!(children[1..].iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "{children:?}");
 }
 
-/// A bitmap placed past the document's range is left out with the import-limit warning.
+/// A bitmap placed past the document's range is left out with a warning that names bitmaps and
+/// the import limits, and without the warning for parts nested too deeply.
 #[test]
 fn a_bitmap_past_the_document_range_is_left_out() {
     let v = V(1300);
@@ -681,7 +682,8 @@ fn a_bitmap_past_the_document_range_is_left_out() {
     let far = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]));
     let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![far])).unwrap();
     assert!(images(&doc).is_empty());
-    assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("CDR bitmaps past the import limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("nested too deeply")), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
 }
 
@@ -697,7 +699,7 @@ fn a_container_that_keeps_one_of_its_bitmaps_is_not_named_empty() {
     let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
     let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container])).unwrap();
     assert_eq!(images(&doc).len(), 1);
-    assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.starts_with("CDR bitmaps past the import limits")), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
 }
 

@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_cdr::Warning;
 use craft_cdr::model::{self as cd, Pixels, Raster};
 use kurbo::{Affine, Point};
 use vectorcraft_color::Color;
@@ -26,7 +25,8 @@ pub(super) type Stored = HashMap<(usize, MonoColors), (Arc<Raster>, Option<(Stri
 
 impl Builder {
     /// Bitmap `img` placed by `to_doc`, as an image of the document; `None` when it shows no
-    /// pixels, lies past the document's range or can't be stored, the last two with a warning.
+    /// pixels, lies past the document's range or can't be stored, the last two counted for the
+    /// warning that names left-out bitmaps.
     /// Objects that show the same pixels in the same colors share one stored image.
     pub(super) fn image(&mut self, img: &cd::Image, to_doc: Affine) -> Option<Arc<Node>> {
         let r = &img.raster;
@@ -34,7 +34,6 @@ impl Builder {
         let (w, h) = (f64::from(r.width), f64::from(r.height));
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
         if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
-            self.note(Warning::TooDeep);
             self.bitmaps_left_out += 1;
             return None;
         }
@@ -63,7 +62,6 @@ impl Builder {
             }
         };
         let Some((key, width, height)) = found else {
-            self.note(Warning::TooDeep);
             self.bitmaps_left_out += 1;
             return None;
         };

@@ -117,7 +117,7 @@ impl Builder {
         Some(slot.1)
     }
 
-    pub(super) fn note(&mut self, w: Warning) {
+    fn note(&mut self, w: Warning) {
         if !self.notes.contains(&w) {
             self.notes.push(w);
         }
