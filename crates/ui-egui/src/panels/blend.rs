@@ -9,6 +9,7 @@
 //! selected. Easing and Reverse Spine are dimmed for a blend made without a spine.
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::ui::buttons::Button;
@@ -22,8 +23,8 @@ use craft::ui::pickers::Select;
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::live::BlendSpineMode;
+use vectorcraft_doc::{NodeId, NodeKind, SymbolPart};
 
 use super::selection_len;
 use crate::VectorcraftApp;
@@ -80,32 +81,97 @@ fn spacing_params(mode: &str, steps: f64, distance: f64) -> Value {
     }
 }
 
-/// The Ramp or Shift slider: `key` of `object.blend.options` as a percentage over `range`. A drag
-/// previews the selected blends and its release records one undo step; a change without a drag,
-/// from the keyboard, records one at once.
-fn percent_slider(
-    app: &mut VectorcraftApp,
-    ui: &mut Ui,
+/// The label, options key and percentage range for a Ramp or Shift slider.
+struct PercentSlider {
     label: &'static str,
     key: &'static str,
-    value: Option<f64>,
     range: RangeInclusive<f64>,
-    on: bool,
-) {
+}
+
+/// The Ramp or Shift slider: `slider.key` of `object.blend.options` over `slider.range`. A drag
+/// previews the selected blends and its release records one undo step; a change without a drag,
+/// from the keyboard, records one at once. A value typed into its field and not yet committed is
+/// dropped when the [`EditTarget`] changes, and an enabled field keeps the focus.
+fn percent_slider(app: &mut VectorcraftApp, ui: &mut Ui, target: &EditTarget, slider: PercentSlider, value: Option<f64>, on: bool) {
+    let PercentSlider { label, key, range } = slider;
     Field::new(label).enabled(on).show(ui, |ui, _| {
         let shown = value.unwrap_or(0.0).clamp(*range.start(), *range.end());
-        let out =
-            SliderField::new(label, Bind::given(shown), range.clone()).layout(SliderFieldLayout::Inline).unit("%").step(1.0).enabled(on).show(ui);
+        let out = SliderField::new(label, Bind::given(shown), range.clone())
+            .layout(SliderFieldLayout::Inline)
+            .unit("%")
+            .step(1.0)
+            .enabled(on)
+            .edit_target(target)
+            .show(ui);
         apply_edits(app, &out.edit, EditPath::Preview, |app, v, phase| {
             crate::panels::live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
         });
     });
 }
 
+/// The Steps, Distance, Ramp and Shift draft key: the document uid, its File › Revert count, and
+/// each selected object id paired with its nearest blend id, or None when it resolves to no blend.
+/// Symbol-part selections resolve to no blend, as the Blend commands require. A field drops an
+/// unfinished value when this key changes, even when the new target shows the same value.
+/// [`settings`] reuses this key until the document or selection changes and shares it with its fields.
+pub(super) type EditTarget = Option<(u64, u64, Arc<Vec<(NodeId, Option<NodeId>)>>)>;
+
+/// The resolved objects also hold the selection's ids, so checking the cache copies no selection.
+struct TargetCache {
+    uid: u64,
+    revision: u64,
+    reverts: u64,
+    symbol_part: Option<SymbolPart>,
+    objects: Arc<Vec<(NodeId, Option<NodeId>)>>,
+}
+
+/// The active document's uid and revert count, with each selected id and its resolved blend id.
+/// Resolution uses the same nearest-node finder and symbol-part guard as the Blend commands.
+/// Unchanged document revisions and selections reuse the resolved objects between passes.
+pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarget {
+    let st = app.session.active()?;
+    let key = egui::Id::unique("blend-edit-target");
+    if let Some(held) = ctx.data(|d| d.get_temp::<Arc<TargetCache>>(key))
+        && held.uid == st.uid
+        && held.revision == st.revision
+        && held.reverts == st.reverts
+        && held.symbol_part == st.selection.symbol_part
+        && held.objects.iter().map(|(id, _)| id).eq(st.selection.objects.iter())
+    {
+        return Some((st.uid, st.reverts, held.objects.clone()));
+    }
+    let mut find = st.doc.nearest_finder();
+    let objects: Vec<(NodeId, Option<NodeId>)> = st
+        .selection
+        .objects
+        .iter()
+        .map(|id| {
+            let blend =
+                if st.selection.symbol_part.is_none() { find.nearest(*id, |n| matches!(n.kind, NodeKind::Blend { .. })).map(|n| n.id) } else { None };
+            (*id, blend)
+        })
+        .collect();
+    let objects = Arc::new(objects);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            key,
+            Arc::new(TargetCache {
+                uid: st.uid,
+                revision: st.revision,
+                reverts: st.reverts,
+                symbol_part: st.selection.symbol_part.clone(),
+                objects: objects.clone(),
+            }),
+        );
+    });
+    Some((st.uid, st.reverts, objects))
+}
+
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs
 /// `object.blend.options`.
 fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+    let target = &edit_target(app, ui.ctx());
     let mode = info["spacing"].as_str().unwrap_or("smooth");
     let steps = info["steps"].as_f64().unwrap_or(5.0);
     let distance = info["distance"].as_f64().unwrap_or(10.0);
@@ -119,7 +185,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     if mode == "distance" {
         Field::new(tl!("Distance:")).show(ui, |ui, _| {
-            let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).show(ui);
+            let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).edit_target(target).show(ui);
             if let Some(d) = out.events.committed().copied().flatten() {
                 change = Some(spacing_params("distance", steps, d));
             }
@@ -128,7 +194,12 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Smooth Color picks the count itself: the field shows the steps, disabled.
         let on = mode == "steps";
         Field::new(tl!("Steps:")).enabled(on).show(ui, |ui, _| {
-            let out = NumberField::new(tl!("Steps:"), Bind::given(Some(steps))).range(1.0..=1000.0).commit_decimals(0).enabled(on).show(ui);
+            let out = NumberField::new(tl!("Steps:"), Bind::given(Some(steps)))
+                .range(1.0..=1000.0)
+                .commit_decimals(0)
+                .enabled(on)
+                .edit_target(target)
+                .show(ui);
             if let Some(n) = out.events.committed().copied().flatten() {
                 change = Some(spacing_params("steps", n, distance));
             }
@@ -160,8 +231,22 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
             change = Some(json!({"easingType": value}));
         }
     });
-    percent_slider(app, ui, tl!("Ramp:"), "ramp", info["ramp"].as_f64(), 0.0..=100.0, selected && spined);
-    percent_slider(app, ui, tl!("Shift:"), "colorShift", info["colorShift"].as_f64(), -100.0..=100.0, selected);
+    percent_slider(
+        app,
+        ui,
+        target,
+        PercentSlider { label: tl!("Ramp:"), key: "ramp", range: 0.0..=100.0 },
+        info["ramp"].as_f64(),
+        selected && spined,
+    );
+    percent_slider(
+        app,
+        ui,
+        target,
+        PercentSlider { label: tl!("Shift:"), key: "colorShift", range: -100.0..=100.0 },
+        info["colorShift"].as_f64(),
+        selected,
+    );
     if let Some(p) = change {
         app.run("object.blend.options", p).ok();
     }

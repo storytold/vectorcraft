@@ -225,7 +225,13 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     let mut out = vec![];
     match page {
         "object" => out.extend(object_rows(data, &rows, effect, place)),
-        "materials" => out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone())))),
+        "materials" => {
+            if defaults.get(vectorcraft_effects::MATERIAL).is_some() {
+                out.push(Param::section(tl!("Properties")));
+                out.push(super::three_d_materials::properties_row());
+            }
+            out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone()))));
+        }
         "lighting" if classic => out.extend(super::three_d_classic::surface_params(data, fields, effect)),
         "lighting" => out.extend(lighting_rows(data, fields, &rows, place, effect)),
         _ if effect == REVOLVE => out.extend(revolve_rows(&rows, effect, place)),

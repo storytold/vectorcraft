@@ -27,6 +27,7 @@
 //! how the window's frames reach the display (`presentation`).
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent_settings;
 mod automation_args;
 #[cfg(test)]
 mod build_channel;
@@ -67,6 +68,7 @@ mod single_instance;
 mod system_fonts;
 mod tablet;
 mod window_frame;
+mod window_system;
 mod windows_alt_codes;
 #[cfg(windows)]
 mod windows_cores;
@@ -90,7 +92,6 @@ use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::{TitleBarPref, decide_for};
 use craft::window::restore::Store;
-use craft::window::system::SystemWindows;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -116,20 +117,9 @@ const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 /// framework maximizes the window when its default size would not fit the current screen.
 fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
     use craft::behavior::placement::{Defaults, Placement, place};
-    use craft::behavior::{Monitor, MonitorKey};
     use winit::dpi::{LogicalSize, PhysicalPosition};
 
-    let handles: Vec<_> = window.available_monitors().collect();
-    let monitors: Vec<_> = handles
-        .iter()
-        .map(|monitor| {
-            let size = monitor.size();
-            let size = [size.width, size.height];
-            let position = monitor.position();
-            Monitor::new(MonitorKey::new(monitor.name().unwrap_or_default(), size), [position.x, position.y], size, monitor.scale_factor() as f32)
-        })
-        .collect();
-    let home = window.current_monitor().or_else(|| window.primary_monitor()).and_then(|monitor| handles.iter().position(|m| *m == monitor));
+    let (monitors, home) = window_system::monitor_layout(window).unwrap_or_default();
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
@@ -438,6 +428,17 @@ fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
     ShellInfo::current().backend(backend)
 }
 
+/// The UI runtime's install spec for the main window: the app's id, and every `http`, `https` or `mailto` link the
+/// app asks to open (Help menu, About, credits, the updater, an object's URL) handed to `open_link`, which is
+/// [`host_services::open_link`] in the app.
+fn main_window_spec(
+    shell_info: ShellInfo,
+    windows: Arc<dyn craft::window::system::WindowSystem>,
+    open_link: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) -> InstallSpec {
+    InstallSpec::new(shell_info, windows).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
+}
+
 /// The nightly channel this build is, as a string for the log.
 fn channel_name() -> &'static str {
     match build_flavor::COMPILED {
@@ -516,6 +517,30 @@ fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<Stri
     if nightly { arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect() } else { std::env::args().skip(1).collect() }
 }
 
+/// Agents in the open window (`vectorcraft_ui_egui::agents`): while the ArtCraft Launcher's switch
+/// names VectorCraft, the window serves agents on loopback and publishes the connection in its
+/// settings folder, where `vectorcraft-cli mcp` finds it. A connection file a crashed run left is
+/// removed first. With `--control` (`control_port`, served by `launched`) that channel serves the
+/// whole run and the link stays off. A nightly and a run without preferences have no link.
+fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
+    use craft::automation::agents::{AgentSwitch, remove_stale_connection};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, SaveFn};
+    let dir = prefs_dir::prefs_dir()?;
+    remove_stale_connection(&dir);
+    let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    let save_dir = dir.clone();
+    let save: SaveFn = Box::new(move |settings| {
+        agent_settings::write_settings(&save_dir, settings).map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    });
+    let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
+    let agents = Agents::new(Some(dir.clone()), version, switch, agent_settings::read_settings(&dir), save);
+    // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
+    Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
+}
+
 /// The control channel's port, and the token's notice with the token itself.
 type ControlChannel = (Option<u16>, Option<(String, String)>);
 
@@ -573,10 +598,17 @@ fn finish_pending_update(nightly: bool) {
 }
 
 fn main() -> std::process::ExitCode {
+    // A copy of this program started with `--dwg-worker` alone converts one DWG drawing and exits,
+    // before the launch profile, the logger or any window.
+    if let Some(code) = vectorcraft_engine::dwg::serve_if_asked() {
+        std::process::exit(code);
+    }
     // The launch profile first: a nightly build self-isolates or uses the Launcher's profile here,
     // before the update helper, the logger, fonts or any saved state, and `--version` is answered
     // here too.
     let Some(arguments) = prepare_launch() else { return std::process::ExitCode::SUCCESS };
+    // DWG drawings open through that copy, so a damaged file can't end this process.
+    vectorcraft_engine::dwg::use_own_worker();
     let nightly = launch_profile::current().is_nightly();
     #[cfg(windows)]
     finish_pending_update(nightly);
@@ -767,6 +799,10 @@ fn main() -> std::process::ExitCode {
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
+    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
+    // main window does (`window_frame`, #10797).
+    #[cfg(all(windows, feature = "wgpu"))]
+    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
@@ -849,16 +885,15 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
-                    .app_id(vectorcraft_ui_egui::os_window::app_id())
-                    .placement(Arc::new(Mutex::new(placement)))
-                    .frame(decision);
+                // A pen or a finger in contact counts as the primary button (`windows_stylus`).
+                let spec =
+                    main_window_spec(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())), host_services::open_link)
+                        .placement(Arc::new(Mutex::new(placement)))
+                        .frame(decision);
                 let spec = match start_pen(&winit_window) {
                     Some(pen) => spec.pen(pen),
                     None => spec,
                 };
-                embed::install(ctx, spec, &vectorcraft_ui_egui::ui_fonts()).map_err(|e| e.to_string())?;
-                egui_extras::install_image_loaders(ctx);
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -875,7 +910,6 @@ fn main() -> std::process::ExitCode {
                 .settings(Arc::new(settings.clone()))
                 .files(files.clone())
                 .build();
-                host.clone().install(ctx);
                 let mut session = Session::new();
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
@@ -900,12 +934,16 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
                 let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                load_prefs(&mut app, &settings);
+                let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
+                embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                egui_extras::install_image_loaders(ctx);
+                host.clone().install(ctx);
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
                 app.set_startup_update_check(!nightly);
-                load_prefs(&mut app, &settings);
                 safe_mode::after_start(&mut app, stopped);
                 // Loads started later (a preference change, the end of Safe Mode) are waited for,
                 // after the launch's own.
@@ -1047,6 +1085,12 @@ fn main() -> std::process::ExitCode {
                             eprintln!("vectorcraft: can't listen on port {port}: {e}");
                         }
                     }
+                }
+                if !nightly
+                    && prefs_enabled()
+                    && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
+                {
+                    app = app.with_agents(agents);
                 }
                 #[cfg(target_os = "macos")]
                 {

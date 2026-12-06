@@ -344,6 +344,21 @@ fn shown_paragraph(app: &VectorcraftApp, t: &TextObject) -> usize {
     super::character::text_editing(app).map_or(0, |(_, a, _)| t.paragraphs_in(a, a).start)
 }
 
+/// The edit target of the panel's fields for text `n`: the active document and its reverts, the
+/// selected objects, the Type tool's range and whether Select All took the threaded story, and the
+/// text and paragraph whose stops the panel shows.
+/// A value typed in a field is dropped when this changes before it is entered, so it does not set
+/// the stops of other text, even text whose stop holds the same values.
+fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
+    let para = match &n.kind {
+        NodeKind::Text(t) => shown_paragraph(app, t),
+        _ => 0,
+    };
+    let document = app.session.active().map(|st| (st.uid, st.reverts, &st.selection.objects));
+    let typed = (super::character::text_editing(app), super::character::text_story(app));
+    egui::IdSalt::new((document, typed, n.id, para))
+}
+
 /// [`above_text`], then note the active document and text `n`. A floating panel is
 /// at least [`crate::panel_docking::PANEL_MIN_WIDTH`] wide, so for narrow text at a low zoom the
 /// panel comes out wider than asked; the ruler then draws text `n` at [`screen_scale`] and runs
@@ -722,6 +737,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let vertical = matches!(&node.kind, NodeKind::Text(text) if text.vertical);
+    let edited = edited_paragraph(app, &node);
     let targets = indent_targets(app, &node);
     let mixed_left = targets.iter().any(|p| p.left != para.left_indent);
     let panel = &mut app.ui.tabs_panel;
@@ -763,7 +779,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = if vertical { tl!("Y:") } else { tl!("X:") };
     let x = marker.map_or_else(|| stops.get(stop).map(|s| s.position), |item| picked_position(item, &para, span));
     let typed = Field::new(label)
-        .show(ui, |ui, _| NumberField::length(label, Bind::given(x), lengths).range(0.0..=MAX_STOP).show(ui))
+        .show(ui, |ui, _| NumberField::length(label, Bind::given(x), lengths).range(0.0..=MAX_STOP).edit_target((edited, stop, marker)).show(ui))
         .inner
         .and_then(|out| out.edit.events.committed().copied().flatten());
     if let Some(value) = typed {
@@ -773,7 +789,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on_stop = marker.is_none() && stop < stops.len();
     let leader = stops.get(stop).filter(|_| marker.is_none()).map(|s| s.leader.clone()).unwrap_or_default();
     let typed = Field::new(tl!("Leader:"))
-        .show(ui, |ui, _| TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).show(ui))
+        .show(ui, |ui, _| {
+            TextField::new(tl!("Leader:"), Bind::given(leader.clone())).limit(8_usize).enabled(on_stop).edit_target((edited, stop)).show(ui)
+        })
         .inner
         .and_then(|out| out.events.committed().cloned());
     if let (Some(leader), Some(s)) = (typed, stops.get_mut(stop)) {
@@ -784,7 +802,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let decimal = marker.is_none() && stops.get(stop).is_some_and(|s| s.align == TabAlign::Decimal);
     let on = stops.get(stop).map_or_else(|| ".".to_string(), |s| s.align_on.to_string());
     let typed = Field::new(tl!("Align On:"))
-        .show(ui, |ui, _| TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).show(ui))
+        .show(ui, |ui, _| {
+            TextField::new(tl!("Align On:"), Bind::given(on.clone())).limit(1_usize).enabled(decimal).edit_target((edited, stop)).show(ui)
+        })
         .inner
         .and_then(|out| out.events.committed().and_then(|text| text.chars().next()));
     if let (Some(c), Some(s)) = (typed, stops.get_mut(stop)) {

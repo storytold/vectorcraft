@@ -338,6 +338,45 @@ fn steps_discard_the_chosen_artboard_after_revert() {
     assert_ne!(now[2], was[2], "playback uses the run's original index after revert");
 }
 
+/// An artboard the script removes or inserts moves the active artboard's index; its played steps act
+/// on the active artboard at the index `getActiveArtboardIndex()` gives, as the run's report does,
+/// also after an undo puts the artboards back. The artboard that was active stays active, also when
+/// none was chosen before the run.
+#[test]
+fn steps_follow_the_active_artboard_after_the_script_removes_or_inserts_one_before_it() {
+    let setup = |active: Option<usize>| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100, "units": "Points", "artboards": 3})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        if let Some(i) = active {
+            make_active(&mut s, i);
+        }
+        (s, id)
+    };
+    let actions = set(&[("Align", vec![json!({"command": "object.align", "params": {"horizontal": "left", "to": "artboard"}})])]);
+    let cases = [
+        (Some(1), "A.remove(0);"),
+        (Some(1), "A[0].remove();"),
+        (Some(1), "A.insert([2000, 500, 2100, 400], 0);"),
+        (Some(1), "A.insert([2000, 500, 2100, 400], 2);"),
+        (Some(1), "A.remove(0); app.undo();"),
+        (None, "A.insert([2000, 500, 2100, 400], 0);"),
+    ];
+    for (active, edit) in cases {
+        let (mut s, id) = setup(active);
+        let was = s.active().unwrap().doc.artboards[active.unwrap_or(0)].rect;
+        let source = format!("var A = app.activeDocument.artboards; {edit} vc.log(A.getActiveArtboardIndex()); app.doScript('Align', 'Set');");
+        let out = log_with(&mut s, &source, &actions);
+        let index = out[0].as_u64().unwrap() as usize;
+        let board = s.active().unwrap().doc.artboards[index].rect;
+        let left = s.active().unwrap().doc.bounds_of(&[vectorcraft_doc::NodeId(id)], false).unwrap().x0;
+        assert_eq!(left, board.x0, "{active:?} {edit}");
+        assert_eq!(board, was, "the artboard active before the edit stays active: {active:?} {edit}");
+    }
+}
+
 /// A recorded `command.batch` step that names its `artboard` gives it to its steps that name none,
 /// past the last artboard the last one, as `command.batch` does; a step that names its own keeps it.
 #[test]
@@ -458,6 +497,18 @@ fn a_run_keeps_the_artboard_tools_selection_for_its_steps() {
     log_with(&mut s, "app.doScript('Fit', 'Set');", &actions);
     let boards: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     assert_eq!(boards, [art[0], was[1], art[2]], "the selected artboards fit their art");
+    // Once the script makes an artboard active, the selection from the start of the run no longer holds.
+    let (mut s, was, _) = setup();
+    let before = objects(&s);
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(1); app.doScript('Paste', 'Set');", &actions);
+    assert_eq!(objects(&s), before + 1, "one copy, on the artboard the script made active");
+    let pasted = s.active().unwrap().selection.objects.clone();
+    let copy = s.active().unwrap().doc.bounds_of(&pasted, false).unwrap();
+    assert!(copy.x0 >= was[1].x0 && copy.x1 <= was[1].x1, "the copy is on artboard 1: {copy:?}");
+    let (mut s, was, art) = setup();
+    log_with(&mut s, "app.activeDocument.artboards.setActiveArtboardIndex(2); app.doScript('Fit', 'Set');", &actions);
+    let boards: Vec<_> = s.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards, [was[0], was[1], art[2]], "only the artboard the script made active fits its art");
     // A kept artboard past the last one is left out; with fewer than two left, the active one applies.
     let (mut s, ..) = setup();
     s.reset_tool();

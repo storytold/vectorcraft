@@ -73,9 +73,8 @@ pub(crate) enum CopyFailed {
 /// every later message. An empty one is never copied: there is nothing to copy, and a view whose
 /// `ArrayBuffer` was detached (the page transferred it to a worker) reads as empty.
 ///
-/// Interim: this copy belongs in craft-web-host, for every app's bridge (a bounded, fallible copy
-/// on `FileData`, storytold/craft-libs#5097); it goes when VectorCraft's craft-libs
-/// `rev` has one.
+/// Interim: craft-web-host now has this copy for every app's bridge (`FileData::bytes`,
+/// storytold/craft-libs#5212); a follow-up replaces this one with it.
 pub(crate) fn copied(len: usize, copy: impl FnOnce(&mut [u8]) -> Result<(), ()>) -> Result<Vec<u8>, CopyFailed> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(len).map_err(|_| CopyFailed::NoMemory)?;
@@ -133,9 +132,10 @@ mod bridge {
                 Message::AttachPdf { name, .. } => {
                     bridge.post_failed(&format!("{name}: VectorCraft opens a PDF with vectorcraft:open; it attaches no pages"))
                 }
-                // `host` (what the host supports) changes nothing, and VectorCraft hands nothing
+                // `host` (what the host supports) changes nothing; VectorCraft takes no host fonts,
+                // and the contract has an app that doesn't ignore `fonts`; and it hands nothing
                 // off and sends no save ids, so no `saved` or `handoff-done` answers anything.
-                Message::Host { .. } | Message::Saved { .. } | Message::HandoffDone { .. } => {}
+                Message::Host { .. } | Message::Fonts { .. } | Message::Saved { .. } | Message::HandoffDone { .. } => {}
             });
         }
 
@@ -223,8 +223,8 @@ mod bridge {
     /// fail to copy. Unreadable reads as NaN, which is refused. A `Blob`'s size isn't read: one is
     /// refused whatever its size, and its `size` is the page's object to read, which can throw.
     ///
-    /// Interim: this goes once craft-web-host measures and copies a host's bytes itself, by the
-    /// typed arrays' own getters (storytold/craft-libs#5097, after #5080).
+    /// Interim: craft-web-host now measures and copies a host's bytes this way itself
+    /// (storytold/craft-libs#5080, #5212); a follow-up replaces this with `FileData::bytes`.
     fn byte_length(data: &FileData) -> f64 {
         match data {
             FileData::Bytes(array) => view_field(array, "byteLength").and_then(|length| length.as_f64()).unwrap_or(f64::NAN),

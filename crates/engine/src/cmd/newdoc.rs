@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
 use vectorcraft_geom::{Point, Rect};
 
-use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or};
+use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -377,6 +377,11 @@ impl DocSettings {
     /// `artboardLayout: {layout?, columns?, rows?, spacing?, rightToLeft?}` or just a layout id.
     fn layout_params(&mut self, l: &Value, cmd: &str, replaying: bool) -> Result<()> {
         let bad_layout = || bad(cmd, "artboardLayout.layout must be gridByRow, gridByColumn, row or column");
+        // The columns that rows give the artboards as they are now, which a layout that replaces the
+        // rows without its own `columns` keeps.
+        if self.grid_rows().is_some() {
+            self.columns = u32::try_from(self.grid_columns()).unwrap_or(u32::MAX);
+        }
         if let Some(id) = l.as_str() {
             self.layout = ArtboardLayout::parse(id).ok_or_else(bad_layout)?;
             if self.layout != ArtboardLayout::GridByColumn {
@@ -860,10 +865,34 @@ pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
 
 /// The preset the `preset` param of `cmd` names, looked up in the category `presetCategory` names
 /// when it is given ([`category`]) and with [`find`] otherwise; the starting settings without
-/// `preset`.
+/// `preset`. A `preset` or `presetCategory` that is not a string, a `presetCategory` that names no
+/// category, and a `presetCategory` without a `preset` are errors, except in a replay, which reads
+/// a saved step as earlier versions did: such a value is left out, and an unknown category finds no
+/// preset.
 fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
-    let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
-    let found = match str_param(p, "presetCategory") {
+    if s.replaying() {
+        let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
+        let found = match str_param(p, "presetCategory") {
+            Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+            None => find(s, name),
+        };
+        return found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")));
+    }
+    let name = text_param(p, "preset", cmd)?;
+    let wanted = text_param(p, "presetCategory", cmd)?
+        .map(|c| {
+            category_names()
+                .find(|n| n.eq_ignore_ascii_case(c))
+                .ok_or_else(|| bad(cmd, format!("unknown category `{c}` ({})", category_names().collect::<Vec<_>>().join(", "))))
+        })
+        .transpose()?;
+    let Some(name) = name else {
+        return match wanted {
+            Some(_) => Err(bad(cmd, "presetCategory needs a preset")),
+            None => Ok(s.default_settings()),
+        };
+    };
+    let found = match wanted {
         Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
         None => find(s, name),
     };
@@ -872,7 +901,7 @@ fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
 
 impl Session {
     /// New Document's starting settings: Letter in Preferences ▸ Units ▸ General.
-    fn default_settings(&self) -> DocSettings {
+    pub(crate) fn default_settings(&self) -> DocSettings {
         DocSettings { units: self.default_units(), ..DocSettings::default() }
     }
 }

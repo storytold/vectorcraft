@@ -848,6 +848,11 @@ fn localized_control_words() -> WordRows {
     .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
 }
 
+/// Whether [`show`] draws only the empty state: no type is selected.
+pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
+    text_style(app).is_none()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((_, para)) = text_style(app) else {
         super::empty_state(ui, "pilcrow", tl!("No text selected"), tl!("Select a text object to edit its paragraph attributes."));

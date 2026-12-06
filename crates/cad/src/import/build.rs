@@ -7,13 +7,17 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use kurbo::BezPath;
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Dash, Document, LAYER_COLORS, LayerColor, LineCap, Node, NodeKind, Symbol, TextObject};
+use kurbo::{BezPath, PathEl};
+use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Dash, Document, ImageBlob, ImageObject, LAYER_COLORS, LayerColor, LineCap, LinkInfo, Node, NodeKind,
+    Symbol, TextObject,
+};
 use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use super::ImportOptions;
-use super::entity::{Alpha, Col, Converter, Geom, InsertItem, Item, Lw, Props, Span, TextItem};
+use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
+use super::hatch::{Grad, Second};
 use super::reader::{Drawing, LayoutDef};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
@@ -22,12 +26,23 @@ const PT_PER_MM: f64 = 72.0 / 25.4;
 /// The stroke weight of lineweight 0 (CAD apps draw it one device pixel wide), in points.
 const THINNEST: f64 = 0.25;
 /// The most objects an import makes.
-const MAX_NODES: usize = 2_000_000;
+const MAX_NODES: usize = if cfg!(test) { 100_000 } else { 2_000_000 };
 /// The most block work an import does, whatever it produces: one per insert copy drawn, and one
-/// per item of the block looked at for it (art on hidden layers too).
+/// per item of the block looked at for it (art on hidden layers too), and the same for each block
+/// whose dashes and widths are checked for a symbol's scale.
 const MAX_VISITS: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
+/// The most scale checks kept for one block at one depth that left out a block inside itself
+/// under different ancestors.
+const MAX_SCANS_HERE: usize = 16;
+/// The most blocks the checks of which blocks a block places look at in one import; past it the
+/// checks take the art as different for each placement (a symbol of its own).
+const MAX_SHAPE_WORK: usize = if cfg!(test) { 1_000_000 } else { 20_000_000 };
+/// The most bytes of block names the shape checks keep in their sets of placed blocks.
+const MAX_REACH_KEPT: usize = if cfg!(test) { 1_000_000 } else { 32_000_000 };
+/// The most "yes" scale scans kept for one block and what it inherits.
+const MAX_SCALED_YES: usize = 4;
 /// The most path elements an import makes (blocks drawn as art are copied for every placement).
-const MAX_ELEMENTS: usize = if cfg!(test) { 1_000_000 } else { 4_000_000 };
+pub(crate) const MAX_ELEMENTS: usize = if cfg!(test) { 1_000_000 } else { 4_000_000 };
 /// The most dash lengths an import keeps (every dashed path holds its own copy of its pattern).
 const MAX_DASH_VALUES: usize = if cfg!(test) { 1_000 } else { 4_000_000 };
 /// The most bytes of text, font names and symbol names an import copies into objects (a block's
@@ -38,6 +53,9 @@ const MAX_TEXT_BYTES: usize = if cfg!(test) { 64 << 10 } else { 64 << 20 };
 const MAX_FAMILY_BYTES: usize = 256;
 /// How far from the origin art may lie (points): the canvas.
 pub(crate) const MAX_EXTENT: f64 = 4.0e6;
+/// How far from a symbol's origin its image clip points may lie (points): as far as an insert at
+/// the smallest scale it accepts (1e-12) still brings back onto the canvas.
+const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
 const XREFS: &str = "blocks referencing other drawings (external references) are left out";
@@ -45,7 +63,29 @@ const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest ar
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
 const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kept: the rest are drawn solid";
+const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
+const NO_IMAGE_FILE: &str = "images that name no image file are left out";
+const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
+const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
+/// The most pixels an image may have a side.
+const MAX_IMAGE_SIDE: f64 = 1_048_576.0;
+/// The key of the image data of the images showing the file at a path: the placeholder, until
+/// the file is read.
+const IMAGE_KEY: &str = "dxf-image-";
+
+/// How a path paints.
+#[derive(Clone, Copy)]
+enum Look<'g> {
+    /// Stroked at its width or lineweight, in its linetype.
+    Line,
+    /// Filled with its color.
+    Fill,
+    /// Filled with a gradient hatch's gradient.
+    Gradient(&'g Grad),
+    /// Pattern hatch lines: stroked without the linetype; `dots` take round caps.
+    Pattern { dots: bool },
+}
 
 /// What a block's art takes from the insert that places it: its colour, lineweight, linetype
 /// and opacity where the art says "by block", and its layer for art on layer 0.
@@ -58,6 +98,76 @@ struct Inherit {
     layer: Option<String>,
 }
 
+/// A symbol's block, what it inherits, the scale slot, the depth when the nesting limit may cut
+/// off its art, and its ancestors that it places (sorted).
+type SymbolKey = (String, Inherit, u64, Option<u32>, Vec<Rc<str>>);
+
+/// A shape check's block, its levels to the nesting limit and the ancestors it holds for.
+type ShapeKey = (Rc<str>, u32, Vec<Rc<str>>);
+
+/// The blocks a block places within some levels (`None`: the shape checks' budgets ran out).
+type Reach = Option<Rc<HashSet<String>>>;
+
+/// A kept scale scan: the shallowest and deepest depths it holds at, whether the nesting limit
+/// cut off art, and the blocks it went into to reach dashes or wide polylines.
+type ScaledLook = (u32, u32, bool, Rc<Vec<String>>);
+
+/// A scale scan of a block that left out a block inside itself: its answer, whether the nesting
+/// limit cut off art, the blocks it went into and the ones it left out.
+#[derive(Debug)]
+struct ScanHere {
+    scaled: bool,
+    cut: bool,
+    reached: HashSet<String>,
+    left_out: HashSet<String>,
+}
+
+/// A step of the scale scan in progress: a block it went into, a block it left out as a block
+/// inside itself, or a kept scan it reused.
+#[derive(Debug)]
+enum Trail {
+    Went(String),
+    LeftOut(String),
+    Reused(Rc<ScanHere>),
+}
+
+/// What tells two [`Trail`] steps apart: a block's name, or which kept scan was reused.
+#[derive(PartialEq, Eq, Hash)]
+enum TrailKey {
+    Went(String),
+    LeftOut(String),
+    Reused(*const ScanHere),
+}
+
+/// Objects, path elements, dash lengths and text bytes taken from the import's limits.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cost {
+    nodes: usize,
+    elements: usize,
+    dash_values: usize,
+    text_bytes: usize,
+}
+
+impl Cost {
+    fn minus(self, o: Cost) -> Cost {
+        Cost {
+            nodes: self.nodes.saturating_sub(o.nodes),
+            elements: self.elements.saturating_sub(o.elements),
+            dash_values: self.dash_values.saturating_sub(o.dash_values),
+            text_bytes: self.text_bytes.saturating_sub(o.text_bytes),
+        }
+    }
+
+    fn plus(self, o: Cost) -> Cost {
+        Cost {
+            nodes: self.nodes.saturating_add(o.nodes),
+            elements: self.elements.saturating_add(o.elements),
+            dash_values: self.dash_values.saturating_add(o.dash_values),
+            text_bytes: self.text_bytes.saturating_add(o.text_bytes),
+        }
+    }
+}
+
 pub(crate) struct Build<'d, 'a> {
     d: &'d Drawing<'a>,
     o: &'d ImportOptions,
@@ -67,13 +177,58 @@ pub(crate) struct Build<'d, 'a> {
     blocks: HashMap<String, Rc<Vec<Item>>>,
     bounds: HashMap<String, Option<Rect>>,
     sensitive: HashMap<String, bool>,
-    /// Symbol names by block and what it inherits (`None`: the block has no art).
-    symbols: HashMap<(String, Inherit), Option<String>>,
+    /// Symbol names by block, what it inherits, the scale its art is drawn at (the bits of
+    /// [`symbol_scale`]'s answer), the depth when the nesting limit may cut off some of its art
+    /// there, and the ancestors it places, which are left out of its art (`None`: the block has
+    /// no art).
+    symbols: HashMap<SymbolKey, Option<String>>,
+    /// The blocks a block places within some levels below itself (see [`Build::reach_within`]).
+    reaches: HashMap<ShapeKey, Reach>,
+    /// The blocks each block places directly (see [`Build::placed_blocks`]).
+    placed: HashMap<String, Rc<Vec<String>>>,
+    /// How many levels of blocks a block draws below itself (see [`Build::height_under`]).
+    block_height: HashMap<String, u32>,
+    /// Whether a block placed with so many levels left before the nesting limit reaches it (see
+    /// [`Build::reaches_limit`]).
+    limit_reached: HashMap<ShapeKey, bool>,
+    /// The ancestors a block places, by block, levels to the nesting limit and ancestors.
+    ancestors_placed: HashMap<ShapeKey, Vec<Rc<str>>>,
+    /// One shared copy of each ancestor name the keys above hold.
+    interned: HashSet<Rc<str>>,
+    /// The steps the shape checks have taken (see [`Build::shape_step`]).
+    shape_work: usize,
+    /// How many bytes of names the kept sets of `reaches` hold.
+    reach_kept: usize,
+    /// Whether a block placed with what it inherits draws dashes or wide polylines, whose
+    /// lengths and widths follow the insert's scale: the depths each answer holds at, whether
+    /// the nesting limit cut off art, and for a "yes" the blocks it went into to reach the dashes
+    /// or wide polylines (see [`Build::scaled_look`]).
+    /// A "yes" keeps up to [`MAX_SCALED_YES`] answers that reached their dashes by different blocks.
+    scaled_looks: HashMap<(String, Inherit, bool), Vec<ScaledLook>>,
+    /// The same answers for scans that left out a block inside itself, by depth.
+    scaled_looks_here: HashMap<(String, Inherit, u32), Vec<Rc<ScanHere>>>,
+    /// The steps of the scale scan in progress.
+    scan_trail: Vec<Trail>,
     /// Names of the symbols made so far, and the next suffix to try for each label.
     symbol_names: HashSet<String>,
     next_suffix: HashMap<String, usize>,
     /// Blocks being drawn, outermost first.
     stack: Vec<String>,
+    /// How many symbols' art is being drawn: above 0, art is in a symbol's own space.
+    in_symbol: u32,
+    /// The box of the image clip points in the symbol being drawn, in its own space, and of each
+    /// symbol made (none: its art has no clips).
+    clip_reach: Option<Rect>,
+    symbol_reach: HashMap<String, Rect>,
+    /// What each symbol's own art took from the limits (not the symbols made while drawing it),
+    /// how many instances place each symbol, and what the symbols made inside the one being
+    /// drawn took.
+    symbol_cost: HashMap<String, Cost>,
+    uses: HashMap<String, usize>,
+    nested: Cost,
+    /// Each symbol's place in the document's symbols, and the symbols whose art was taken out.
+    symbol_slot: HashMap<String, usize>,
+    empty: HashSet<String>,
     /// Document space per drawing unit, and its symbols' (no translation).
     map: Affine,
     symbol_map: Affine,
@@ -128,15 +283,34 @@ impl<'d, 'a> Build<'d, 'a> {
         Self {
             d,
             o,
-            conv: Converter::default(),
+            conv: Converter::new(d.regions.clone()),
             doc: Document::new(1.0, 1.0),
             blocks: HashMap::new(),
             bounds: HashMap::new(),
             sensitive: HashMap::new(),
             symbols: HashMap::new(),
+            reaches: HashMap::new(),
+            placed: HashMap::new(),
+            shape_work: 0,
+            reach_kept: 0,
+            limit_reached: HashMap::new(),
+            ancestors_placed: HashMap::new(),
+            interned: HashSet::new(),
+            block_height: HashMap::new(),
+            scaled_looks: HashMap::new(),
+            scaled_looks_here: HashMap::new(),
+            scan_trail: Vec::new(),
             symbol_names: HashSet::new(),
             next_suffix: HashMap::new(),
             stack: vec![],
+            in_symbol: 0,
+            clip_reach: None,
+            symbol_reach: HashMap::new(),
+            symbol_cost: HashMap::new(),
+            uses: HashMap::new(),
+            symbol_slot: HashMap::new(),
+            empty: HashSet::new(),
+            nested: Cost::default(),
             map: Affine::IDENTITY,
             symbol_map: Affine::IDENTITY,
             lw_scale: 1.0,
@@ -169,6 +343,72 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
+    /// What the import has taken from its limits so far.
+    fn cost(&self) -> Cost {
+        Cost { nodes: self.nodes, elements: self.elements, dash_values: self.dash_values, text_bytes: self.text_bytes }
+    }
+
+    fn set_cost(&mut self, c: Cost) {
+        self.nodes = c.nodes;
+        self.elements = c.elements;
+        self.dash_values = c.dash_values;
+        self.text_bytes = c.text_bytes;
+    }
+
+    /// Take symbol `name`'s art out when no instance places it, giving back its share of the limits
+    /// and its art's instances of other symbols (and in turn those that no instance places any
+    /// more); the art, when it was taken. The symbol stays empty until [`Self::restore`] puts the
+    /// art back or [`Self::symbol`] draws it again, and is dropped at the end if still empty.
+    fn take_unused(&mut self, name: &str) -> Option<Arc<Node>> {
+        let first = self.take_art(name)?;
+        // A worklist, not recursion: chains of symbols can be long.
+        let mut todo = placed_symbols(&first);
+        while let Some(s) = todo.pop() {
+            if let Some(n) = self.uses.get_mut(&s) {
+                *n = n.saturating_sub(1);
+            }
+            if let Some(art) = self.take_art(&s) {
+                todo.extend(placed_symbols(&art));
+            }
+        }
+        Some(first)
+    }
+
+    /// Symbol `name`'s art, taken out with its share of the limits when no instance places it.
+    fn take_art(&mut self, name: &str) -> Option<Arc<Node>> {
+        if self.uses.get(name).is_some_and(|n| *n > 0) || self.empty.contains(name) {
+            return None;
+        }
+        let i = *self.symbol_slot.get(name)?;
+        let id = self.doc.alloc_id();
+        let art = std::mem::replace(&mut self.doc.symbols.get_mut(i)?.art, Arc::new(Node::group(id, vec![])));
+        self.set_cost(self.cost().minus(self.symbol_cost.get(name).copied().unwrap_or_default()));
+        self.empty.insert(name.to_string());
+        Some(art)
+    }
+
+    /// Put `art`, taken from symbol `name` by [`Self::take_unused`], back, charging its share of
+    /// the limits again; false (nothing changed) when that share no longer fits.
+    fn restore(&mut self, name: &str, art: Arc<Node>) -> bool {
+        let t = self.cost().plus(self.symbol_cost.get(name).copied().unwrap_or_default());
+        let inner = placed_symbols(&art);
+        // Its instances of symbols that are empty now need those drawn again.
+        let fits = t.nodes < MAX_NODES && t.elements <= MAX_ELEMENTS && t.dash_values <= MAX_DASH_VALUES && t.text_bytes <= MAX_TEXT_BYTES;
+        if !fits || inner.iter().any(|s| self.empty.contains(s)) {
+            return false;
+        }
+        let Some(slot) = self.symbol_slot.get(name).and_then(|i| self.doc.symbols.get_mut(*i)) else {
+            return false;
+        };
+        slot.art = art;
+        self.set_cost(t);
+        self.empty.remove(name);
+        for s in inner {
+            *self.uses.entry(s).or_default() += 1;
+        }
+        true
+    }
+
     /// Import `layout`; `natural` and `ratio` are points per drawing unit in the drawing's own
     /// unit and at the scale asked for (fitting computes its own).
     pub fn run(mut self, layout: &LayoutDef, natural: f64, ratio: f64) -> Result<(Document, Vec<String>), String> {
@@ -183,6 +423,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !layers.is_empty() {
             doc.layers = layers;
         }
+        drop_unplaced_symbols(&mut doc);
         if let Some(a) = doc.artboards.first_mut() {
             a.rect = Rect::from_origin_size(Point::ZERO, size);
         }
@@ -271,6 +512,185 @@ impl<'d, 'a> Build<'d, 'a> {
         true
     }
 
+    /// The blocks block `name` places directly, once each (inserts on a hidden layer other than
+    /// layer 0 are left out, as `art` leaves them out), or `None` when it is missing or an
+    /// external reference. Read once per block.
+    fn placed_blocks(&mut self, name: &str) -> Option<Rc<Vec<String>>> {
+        if let Some(p) = self.placed.get(name) {
+            return Some(p.clone());
+        }
+        if !self.blocks.contains_key(name) && self.d.blocks.get(name).is_none_or(|b| b.xref) {
+            return None;
+        }
+        let items = self.block(name)?;
+        let mut seen = HashSet::new();
+        let mut placed = vec![];
+        for it in items.iter() {
+            if let Geom::Insert(ins) = &it.geom
+                && !(it.props.layer != "0" && self.d.layer(&it.props.layer).is_some_and(|l| l.hidden))
+                && seen.insert(ins.block.as_str())
+            {
+                placed.push(ins.block.clone());
+            }
+        }
+        let placed = Rc::new(placed);
+        self.placed.insert(name.to_string(), placed.clone());
+        Some(placed)
+    }
+
+    /// The shared copy of block name `name`.
+    fn intern(&mut self, name: &str) -> Rc<str> {
+        if let Some(n) = self.interned.get(name) {
+            return n.clone();
+        }
+        let n: Rc<str> = Rc::from(name);
+        self.interned.insert(n.clone());
+        n
+    }
+
+    /// Counts one step of the shape checks against their import-wide budget; false once it is
+    /// spent, when the checks give their cautious answers.
+    fn shape_step(&mut self) -> bool {
+        self.shape_work = self.shape_work.saturating_add(1);
+        self.shape_work <= MAX_SHAPE_WORK
+    }
+
+    /// The blocks block `name` places within `levels` levels below itself, not looking below an
+    /// ancestor (only blocks drawn above the nesting limit are read), or `None` when the shape
+    /// checks' budgets ran out.
+    fn reach_within(&mut self, name: &str, levels: u32) -> Option<Rc<HashSet<String>>> {
+        // A set that met no ancestor is kept for any ancestors that it does not hold, where it
+        // meets none either; one cut short at an ancestor is kept for these ancestors alone.
+        let open = (self.intern(name), levels, vec![]);
+        if let Some(r) = self.reaches.get(&open)
+            && r.as_ref().is_none_or(|r| !self.stack.iter().any(|s| r.contains(s)))
+        {
+            return r.clone();
+        }
+        let stack: Vec<Rc<str>> = self.stack.clone().iter().map(|s| self.intern(s)).collect();
+        let key = (open.0.clone(), levels, stack);
+        if let Some(r) = self.reaches.get(&key) {
+            return r.clone();
+        }
+        // Past the shape checks' budget the block is taken to place every ancestor. The kept
+        // entries hold at most `MAX_REACH_KEPT` bytes in all (names, with a word or so of overhead
+        // each, and each key's ancestors); past it a result is used without being kept.
+        let mut seen = HashSet::new();
+        let mut size = 64usize.saturating_add(key.2.len().saturating_mul(16));
+        // An ancestor is left out where it is placed, so nothing is looked at below it.
+        let stack = self.stack.clone();
+        let mut stopped_at_ancestor = false;
+        let mut layer = vec![name.to_string()];
+        let mut complete = true;
+        'levels: for _ in 0..levels {
+            let mut next = vec![];
+            for n in &layer {
+                for child in self.placed_blocks(n).unwrap_or_default().iter() {
+                    if !self.shape_step() {
+                        complete = false;
+                        break 'levels;
+                    }
+                    if seen.contains(child) {
+                        continue;
+                    }
+                    size = size.saturating_add(child.len().saturating_add(32));
+                    seen.insert(child.clone());
+                    if stack.contains(child) {
+                        stopped_at_ancestor = true;
+                    } else {
+                        next.push(child.clone());
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            layer = next;
+        }
+        let r = complete.then(|| Rc::new(seen));
+        if !complete {
+            size = 64usize.saturating_add(key.2.len().saturating_mul(16));
+        }
+        if self.reach_kept.saturating_add(size) <= MAX_REACH_KEPT {
+            self.reach_kept += size;
+            self.reaches.insert(if stopped_at_ancestor || !complete { key } else { open }, r.clone());
+        }
+        r
+    }
+
+    /// Does block `name` placed `depth` deep draw blocks down to the nesting limit, which then
+    /// cuts off art? Counted under `ancestors`, the ancestors it places, which are left out, as is
+    /// a block inside itself. Yes when the shape checks' budget ran out.
+    fn reaches_limit(&mut self, name: &str, depth: u32, ancestors: &[Rc<str>]) -> bool {
+        let limit = match MAX_NEST.checked_sub(depth) {
+            Some(limit) if limit > 0 => limit,
+            _ => return true,
+        };
+        let key = (self.intern(name), limit, ancestors.to_vec());
+        if let Some(r) = self.limit_reached.get(&key) {
+            return *r;
+        }
+        let r = self.height_under(name, limit, &mut ancestors.iter().map(|a| a.to_string()).collect()).0.is_none();
+        if self.shape_work <= MAX_SHAPE_WORK {
+            self.limit_reached.insert(key, r);
+        }
+        r
+    }
+
+    /// How many levels of blocks block `name` draws below itself under the blocks in `path`, or
+    /// `None` for `limit` levels or more (`limit` is at least 1); with the shallowest index in
+    /// `path` of a block it left out as a block inside itself (`usize::MAX`: none). Each child
+    /// looked at counts against the shape checks' budget. Only blocks drawn above the limit are
+    /// read.
+    fn height_under(&mut self, name: &str, limit: u32, path: &mut Vec<String>) -> (Option<u32>, usize) {
+        if let Some(&h) = self.block_height.get(name) {
+            return ((h < limit).then_some(h), usize::MAX);
+        }
+        if !self.shape_step() {
+            return (None, 0);
+        }
+        path.push(name.to_string());
+        let mut h = Some(0);
+        let mut hit = usize::MAX;
+        for child in self.placed_blocks(name).unwrap_or_default().iter() {
+            if !self.shape_step() {
+                (h, hit) = (None, 0);
+                break;
+            }
+            // A missing block draws nothing at any depth.
+            if !self.blocks.contains_key(child) && self.d.blocks.get(child).is_none_or(|b| b.xref) {
+                continue;
+            }
+            // A block inside itself is left out.
+            if let Some(i) = path.iter().position(|p| p == child) {
+                hit = hit.min(i);
+                continue;
+            }
+            // A child at the limit is not drawn, and is not read.
+            if limit == 1 {
+                h = None;
+                break;
+            }
+            let (child_h, child_hit) = self.height_under(child, limit - 1, path);
+            hit = hit.min(child_hit);
+            h = h.zip(child_h).map(|(a, b)| a.max(b.saturating_add(1)));
+            if h.is_none() {
+                break;
+            }
+        }
+        path.pop();
+        // A count that left out a block inside itself anywhere below may count a path that is a
+        // loop under other ancestors, and one stopped at the limit may not have looked at every
+        // child, so only a complete count with neither is kept.
+        if let Some(h) = h
+            && hit == usize::MAX
+            && self.shape_work <= MAX_SHAPE_WORK
+        {
+            self.block_height.insert(name.to_string(), h);
+        }
+        (h, hit)
+    }
+
     /// A block's bounds in its coordinates less its base point.
     fn block_bounds(&mut self, name: &str, depth: u32) -> Option<Rect> {
         if let Some(b) = self.bounds.get(name) {
@@ -291,7 +711,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// An item's bounds in world coordinates (type: an estimate from its height and length).
     fn item_bounds(&mut self, it: &Item, depth: u32) -> Option<Rect> {
         match &it.geom {
-            Geom::Path { bp, .. } => super::curve::bounds(bp),
+            Geom::Path { bp, .. } | Geom::Shaded { bp, .. } => super::curve::bounds(bp),
             Geom::Text(t) => {
                 let lines = t.text.lines().count().max(1) as f64;
                 let longest = t.text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as f64;
@@ -314,6 +734,14 @@ impl<'d, 'a> Build<'d, 'a> {
                 let attribs: Vec<Option<Rect>> = ins.attribs.iter().map(|a| self.item_bounds(a, depth)).collect();
                 cells.map(Some).chain(attribs).fold(None, vectorcraft_geom::union_opt)
             }
+            Geom::Image(im) => {
+                self.image_file(im)?;
+                let (w, h) = self.image_size(im)?;
+                let place = im.placement(h);
+                let whole = place.transform_rect_bbox(Rect::new(0.0, 0.0, w, h));
+                let clip = im.clip.as_ref().and_then(|c| c.iter().map(|p| place * *p).map(|p| Rect::from_points(p, p)).reduce(|a, b| a.union(b)));
+                Some(clip.map_or(whole, |c| c.intersect(whole)))
+            }
         }
         .filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))
     }
@@ -331,8 +759,17 @@ impl<'d, 'a> Build<'d, 'a> {
         for it in items.iter() {
             let p = &it.props;
             let on_zero = p.layer == "0";
-            s |= p.color == Col::ByBlock || p.lineweight == Lw::ByBlock || p.linetype == "BYBLOCK" || p.alpha == Alpha::ByBlock;
-            s |= on_zero && (p.color == Col::ByLayer || p.lineweight == Lw::ByLayer || p.linetype == "BYLAYER");
+            // Fills draw no stroke, and pattern lines carry their own dashes.
+            let filled = matches!(&it.geom, Geom::Path { fill: true, .. } | Geom::Shaded { shade: Shade::Gradient(_), .. });
+            let stroked = !filled;
+            let in_linetype = !filled && !matches!(&it.geom, Geom::Shaded { shade: Shade::Pattern { .. }, .. });
+            s |= p.color == Col::ByBlock || p.alpha == Alpha::ByBlock;
+            s |= (stroked && p.lineweight == Lw::ByBlock) || (in_linetype && p.linetype == "BYBLOCK");
+            s |= on_zero && (p.color == Col::ByLayer || (stroked && p.lineweight == Lw::ByLayer) || (in_linetype && p.linetype == "BYLAYER"));
+            if let Geom::Shaded { shade: Shade::Gradient(g), .. } = &it.geom {
+                let inherited = |c| c == Col::ByBlock || (on_zero && c == Col::ByLayer);
+                s |= inherited(g.first) || matches!(g.second, Second::Col(c) if inherited(c));
+            }
             if let Geom::Insert(ins) = &it.geom {
                 s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, depth + 1);
             }
@@ -389,6 +826,23 @@ impl<'d, 'a> Build<'d, 'a> {
             Alpha::ByBlock => inh.alpha.map_or(1.0, |a| f32::from(a) / 255.0),
             Alpha::ByLayer => 1.0,
         }
+    }
+
+    /// Gradient `g` as paint, placed by `map`; its colors resolved as the hatch's own would be.
+    fn gradient(&self, g: &Grad, p: &Props, map: Affine, inh: &Inherit) -> Paint {
+        let rgb = |c: Col| self.rgb(&Props { color: c, ..p.clone() }, inh);
+        let first = rgb(g.first);
+        let second = match g.second {
+            Second::Col(c) => rgb(c),
+            Second::Tint(t) => Grad::tinted(first, t),
+        };
+        let stops = g.stops.iter().map(|(at, two)| GradientStop::new(*at, rgb_color(if *two { second } else { first }))).collect();
+        let mut geom = g.geom;
+        geom.transform(map, g.kind);
+        let mut paint = GradientPaint::new(Gradient::new(g.kind, stops));
+        paint.angle = geom.angle_deg();
+        paint.geom = Some(geom);
+        Paint::Gradient(Box::new(paint))
     }
 
     /// What a block placed by an insert with `p` inherits.
@@ -479,16 +933,75 @@ impl<'d, 'a> Build<'d, 'a> {
             return None;
         }
         let mut node = match &it.geom {
-            Geom::Path { bp, fill, width } => self.path(bp, *fill, *width, &it.props, map, inh)?,
+            Geom::Path { bp, fill, width } => self.path(bp, if *fill { Look::Fill } else { Look::Line }, *width, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Gradient(g) } => self.path(bp, Look::Gradient(g), 0.0, &it.props, map, inh)?,
+            Geom::Shaded { bp, shade: Shade::Pattern { dots } } => self.pattern(bp, *dots, &it.props, map, inh)?,
             Geom::Text(t) => self.text(t, &it.props, map, inh)?,
             Geom::Insert(ins) => return self.insert(ins, &it.props, map, inh, depth),
+            Geom::Image(im) => self.image(im, map)?,
         };
         node.opacity = self.opacity(&it.props, inh);
         self.nodes += 1;
         Some(node)
     }
 
-    fn path(&mut self, bp: &BezPath, fill: bool, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+    /// Pattern hatch lines (`bp`, a move and a line per piece). With `dots`, the pieces of no
+    /// length go on a path of their own with round caps, grouped with the dashes, which keep
+    /// butt caps and their lengths.
+    fn pattern(&mut self, bp: &BezPath, dots: bool, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+        if !dots {
+            return self.path(bp, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        }
+        let (mut dashes, mut points) = (BezPath::new(), BezPath::new());
+        let (mut dash_count, mut dot_count) = (0usize, 0usize);
+        let mut from = None;
+        for el in bp.elements() {
+            match *el {
+                PathEl::MoveTo(a) => from = Some(a),
+                PathEl::LineTo(b) => {
+                    if let Some(a) = from {
+                        let (out, count) = if a == b { (&mut points, &mut dot_count) } else { (&mut dashes, &mut dash_count) };
+                        out.move_to(a);
+                        out.line_to(b);
+                        *count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dashes.elements().is_empty() {
+            return self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh);
+        }
+        if points.elements().is_empty() {
+            return self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        }
+        // Every object the split makes: the group (`item` counts it), the two paths, and each
+        // piece of a path with more than one (`path` counts those).
+        let loops = |count: usize| if count > 1 { count } else { 0 };
+        if loops(dash_count).saturating_add(loops(dot_count)).saturating_add(3) > MAX_NODES.saturating_sub(self.nodes) {
+            self.warn(TOO_MANY);
+            return None;
+        }
+        if dashes.elements().len().saturating_add(points.elements().len()) > MAX_ELEMENTS.saturating_sub(self.elements) {
+            self.warn(TOO_MANY_POINTS);
+            return None;
+        }
+        // A split that loses either path is left out whole, and charges nothing.
+        let (nodes, elements) = (self.nodes, self.elements);
+        let lines = self.path(&dashes, Look::Pattern { dots: false }, 0.0, p, map, inh);
+        let dots = lines.as_ref().and_then(|_| self.path(&points, Look::Pattern { dots: true }, 0.0, p, map, inh));
+        let (Some(lines), Some(dots)) = (lines, dots) else {
+            (self.nodes, self.elements) = (nodes, elements);
+            return None;
+        };
+        self.nodes += 2;
+        Some(Node::group(self.doc.alloc_id(), vec![Arc::new(lines), Arc::new(dots)]))
+    }
+
+    /// A path painted as `look` says; `width`: a line's width in drawing units (0: the
+    /// lineweight).
+    fn path(&mut self, bp: &BezPath, look: Look<'_>, width: f64, p: &Props, map: Affine, inh: &Inherit) -> Option<Node> {
+        let fill = matches!(look, Look::Fill | Look::Gradient(_));
         let n = bp.elements().len();
         if self.elements.saturating_add(n) > MAX_ELEMENTS {
             self.warn(TOO_MANY_POINTS);
@@ -498,7 +1011,14 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut bp = bp.clone();
         bp.apply_affine(map);
         super::curve::bounds(&bp)?;
-        let paint = Paint::solid(rgb_color(self.rgb(p, inh)));
+        let paint = match look {
+            Look::Gradient(g) => self.gradient(g, p, map, inh),
+            _ => Paint::solid(rgb_color(self.rgb(p, inh))),
+        };
+        let pattern = match look {
+            Look::Pattern { dots } => Some(dots),
+            _ => None,
+        };
         let scale = map.determinant().abs().sqrt();
         let path = PathData::from_bezpath(&bp);
         // A compound path's loops each keep a copy of its appearance, beside its own.
@@ -515,7 +1035,14 @@ impl<'d, 'a> Build<'d, 'a> {
                 f64::from(lw) / 100.0 * PT_PER_MM * self.lw_scale
             };
             let mut ap = Appearance::basic(Paint::None, paint, w);
-            if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
+            // Pattern lines carry their own dashes; dots of no length show with round caps.
+            if let Some(dots) = pattern {
+                if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
+                    && dots
+                {
+                    s.cap = LineCap::Round;
+                }
+            } else if let Some(AppearanceItem::Stroke(s)) = ap.items.last_mut()
                 && let Some((dash, dots)) = self.dash(&self.linetype(p, inh), p, scale)
             {
                 match dash.pattern.len().checked_mul(copies).and_then(|v| self.dash_values.checked_add(v)).filter(|n| *n <= MAX_DASH_VALUES) {
@@ -563,7 +1090,9 @@ impl<'d, 'a> Build<'d, 'a> {
         // Text space is y-down points; the item's is y-up drawing units.
         let m = map * t.xf * Affine::FLIP_Y;
         let s = m.determinant().abs().sqrt();
-        if !(s > 1e-12 && s.is_finite()) {
+        // Any invertible map will do: a symbol drawn at a tiny insert scale draws its text far
+        // below a point per unit, and its instances scale it back up.
+        if !(s > 0.0 && s.is_finite() && s.recip().is_finite()) {
             return None;
         }
         let d = self.d;
@@ -590,6 +1119,92 @@ impl<'d, 'a> Build<'d, 'a> {
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
     }
 
+    /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
+    fn image_file(&self, im: &ImageItem) -> Option<String> {
+        im.def.and_then(|h| self.d.images.get(&h)).map(|f| f.path.trim().to_string()).filter(|p| !p.is_empty())
+    }
+
+    /// The size in pixels of image `im`: its own, else its file's as its IMAGEDEF gives it.
+    fn image_size(&self, im: &ImageItem) -> Option<(f64, f64)> {
+        let def = im.def.and_then(|h| self.d.images.get(&h)).map_or([0.0; 2], |f| f.size);
+        let size = if im.size.iter().all(|v| *v >= 1.0) { im.size } else { def };
+        let [w, h] = size.map(f64::round);
+        [w, h].iter().all(|v| (1.0..=MAX_IMAGE_SIDE).contains(v)).then_some((w, h))
+    }
+
+    /// A raster image, linked to the file its IMAGEDEF names (the path as the drawing stores it,
+    /// found from the drawing's folder when the document opens): until the file is read it shows
+    /// a placeholder over its pixels. A clip boundary makes it a clip group.
+    fn image(&mut self, im: &ImageItem, map: Affine) -> Option<Node> {
+        let Some(path) = self.image_file(im) else {
+            self.warn(NO_IMAGE_FILE);
+            return None;
+        };
+        let Some((w, h)) = self.image_size(im) else {
+            self.warn(IMAGE_SIZE);
+            return None;
+        };
+        let xf = map * im.placement(h);
+        if !(xf.as_coeffs().iter().all(|v| v.is_finite()) && xf.determinant() != 0.0) {
+            return None;
+        }
+        // The clip boundary, unless it shows the whole image. Its path and the image are objects of
+        // their own (`item` counts the group), and its points and the close are path elements: both
+        // are checked against the limits before the points are read.
+        let clip = im.clip.as_ref().filter(|c| !covers(c, w, h));
+        let elements = clip.map_or(0, |c| c.len().saturating_add(1));
+        if clip.is_some() && self.nodes.saturating_add(2) >= MAX_NODES {
+            self.warn(TOO_MANY);
+            return None;
+        }
+        if self.elements.saturating_add(elements) > MAX_ELEMENTS {
+            self.warn(TOO_MANY_POINTS);
+            return None;
+        }
+        // In document space, or in a symbol's own space, where each instance places it.
+        let clip: Option<Vec<Point>> = clip.map(|c| c.iter().map(|p| xf * *p).collect());
+        let local = self.in_symbol > 0;
+        let limit = if local { MAX_SYMBOL_EXTENT } else { MAX_EXTENT };
+        let fits = |p: &Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit;
+        if clip.as_ref().is_some_and(|c| !c.iter().all(fits)) {
+            self.warn(FAR_CLIPS);
+            return None;
+        }
+        // Each image keeps its own copy of the path.
+        if !self.charge_text(path.len()) {
+            return None;
+        }
+        let key = format!("{IMAGE_KEY}{}", vectorcraft_doc::links::hash_bytes(path.as_bytes()));
+        if !self.doc.images.contains_key(&key) {
+            let bytes = Arc::new(vectorcraft_doc::links::missing_placeholder()?);
+            let blob = ImageBlob {
+                mime: vectorcraft_doc::links::PROXY_MIME.into(),
+                bytes: bytes.clone(),
+                proxy: Some(bytes),
+                file_font: Default::default(),
+            };
+            self.doc.images.insert(key.clone(), blob);
+        }
+        let (w_px, h_px) = (w as u32, h as u32);
+        let image = ImageObject { key, width: w_px, height: h_px, xf, link: Some(LinkInfo::new(path)), placement: Default::default(), pixels: None };
+        let image = Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        let Some(clip) = clip else { return Some(image) };
+        // A symbol's clips are checked where each of its instances places them.
+        if local && let Some(b) = clip.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) {
+            self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
+        }
+        self.nodes += 2;
+        self.elements += elements;
+        let mut bp = BezPath::new();
+        for (i, p) in clip.iter().enumerate() {
+            if i == 0 { bp.move_to(*p) } else { bp.line_to(*p) }
+        }
+        bp.close_path();
+        let path = PathData::from_bezpath(&bp);
+        let clip = Node::new(self.doc.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        Some(Node::new(self.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(image)], clip: true }))
+    }
+
     /// An insert: a symbol instance per copy (anonymous blocks: a group of their art), grouped
     /// with its attributes.
     fn insert(&mut self, ins: &InsertItem, p: &Props, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
@@ -597,11 +1212,79 @@ impl<'d, 'a> Build<'d, 'a> {
         let base = self.d.blocks.get(&ins.block).map_or(Point::ZERO, |b| b.base);
         let unbase = Affine::translate(-base.to_vec2());
         let anonymous = ins.block.starts_with('*');
-        let symbol = if anonymous { None } else { self.symbol(&ins.block, &child, depth) };
+        // The art of each symbol this insert took out, by symbol (cells at other scales place
+        // other symbols).
+        let mut taken: HashMap<String, Arc<Node>> = HashMap::new();
         let mut parts = vec![];
+        // An array's cells share their scale: the symbol is looked up again only when it changes.
+        let mut last: Option<(f64, Option<(String, f64)>)> = None;
         for cell in &ins.cells {
-            let node = match &symbol {
-                Some(name) => {
+            if anonymous {
+                parts.extend(self.art(&ins.block, map * *cell * unbase, &child, depth));
+                continue;
+            }
+            let scale = symbol_scale(map * *cell, self.symbol_map);
+            let symbol = match &last {
+                Some((s, symbol)) if s.to_bits() == scale.to_bits() => symbol.clone(),
+                _ => {
+                    // An empty symbol is drawn again only for a cell that places an instance of it.
+                    let symbol = self.symbol(&ins.block, &child, scale, depth, false);
+                    last = Some((scale, symbol.clone()));
+                    symbol
+                }
+            };
+            let node = match symbol {
+                Some((name, drawn_at)) => {
+                    let name = &name;
+                    // The symbol's art is drawn `drawn_at` times larger than a drawing unit at the
+                    // import's scale; the instance takes the rest of the transform. The two factors
+                    // are inverted apart, so a tiny `drawn_at` at a tiny fitted scale does not
+                    // overflow the inverse of their product.
+                    let xf = map * *cell * Affine::scale(drawn_at.recip()) * self.symbol_map.inverse();
+                    if !xf.as_coeffs().iter().all(|c| c.is_finite()) {
+                        self.warn(TOO_SMALL);
+                        continue;
+                    }
+                    // Its image clips where this instance places them: inside another symbol, their
+                    // box joins that symbol's; else, when it may leave the canvas, this placement
+                    // draws the block's art, which checks each clip where it lands.
+                    let reach_of = |b: &Self| b.symbol_reach.get(name).map(|r| placed_reach(xf, *r));
+                    let leaves =
+                        |r: Option<Rect>| r.is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_EXTENT));
+                    let mut reach = reach_of(self);
+                    // An empty symbol is drawn again (or its taken art put back) unless this placement
+                    // draws the art anyway; the art drawn again may reach further.
+                    if self.empty.contains(name) && (self.in_symbol > 0 || !leaves(reach)) {
+                        if self.nodes >= MAX_NODES {
+                            self.warn(TOO_MANY);
+                            break;
+                        }
+                        let back = taken.remove(name).is_some_and(|art| self.restore(name, art));
+                        if !back && self.symbol(&ins.block, &child, scale, depth, true).is_none() {
+                            continue;
+                        }
+                        reach = reach_of(self);
+                    }
+                    // Joins the enclosing symbol's box once the instance is kept.
+                    let inside = reach.filter(|_| self.in_symbol > 0);
+                    if inside.is_none() && leaves(reach) {
+                        // This placement draws the art instead of the symbol. The art of a symbol
+                        // no instance places yet is taken out, so that it isn't kept and charged
+                        // as well; an instance in a later cell puts it back.
+                        if !taken.contains_key(name)
+                            && let Some(art) = self.take_unused(name)
+                        {
+                            taken.insert(name.clone(), art);
+                        }
+                        if self.nodes >= MAX_NODES {
+                            self.warn(TOO_MANY);
+                            break;
+                        }
+                        parts.extend(self.art(&ins.block, map * *cell * unbase, &child, depth));
+                        continue;
+                    }
+                    // Checked here, after the art drawn in its place: that art gets back the
+                    // share of an unused symbol.
                     if self.nodes >= MAX_NODES {
                         self.warn(TOO_MANY);
                         break;
@@ -609,11 +1292,13 @@ impl<'d, 'a> Build<'d, 'a> {
                     if !self.charge_text(name.len()) {
                         break;
                     }
-                    let xf = map * *cell * self.symbol_map.inverse();
+                    if let Some(b) = inside {
+                        self.clip_reach = Some(self.clip_reach.map_or(b, |r| r.union(b)));
+                    }
+                    *self.uses.entry(name.clone()).or_default() += 1;
                     self.nodes += 1;
                     Some(Node::new(self.doc.alloc_id(), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
                 }
-                None if anonymous => self.art(&ins.block, map * *cell * unbase, &child, depth),
                 None => None,
             };
             parts.extend(node);
@@ -664,30 +1349,383 @@ impl<'d, 'a> Build<'d, 'a> {
         }
     }
 
-    /// The symbol for block `name` placed with `inh` (made once per look).
-    fn symbol(&mut self, name: &str, inh: &Inherit, depth: u32) -> Option<String> {
-        let inh = if self.is_sensitive(name, depth) { inh.clone() } else { Inherit::default() };
-        let key = (name.to_string(), inh);
-        if let Some(s) = self.symbols.get(&key) {
-            return s.clone();
+    /// Does block `name` placed with `inh` at `depth` draw dashes or wide polylines (its own art
+    /// or that of the blocks it places)? Also the depths the answer holds at (shallowest,
+    /// deepest). A scan cut short by the nesting limit may miss art that a shallower placement
+    /// draws, so a "no" holds only from the depth it was made at; a complete "no" holds from
+    /// depth 0. A "yes" holds at every depth from which the dashes or wide polylines it found are
+    /// still within the nesting limit. A "no" that left out a block inside itself, or that the
+    /// work budget stopped, holds nowhere. Last, whether the nesting limit cut off any of the
+    /// block's art at this depth. `nested` is set when the scan of an enclosing block asks.
+    fn scaled_look(&mut self, name: &str, inh: &Inherit, depth: u32, nested: bool) -> (bool, (u32, u32), bool, Rc<Vec<String>>) {
+        // A block inside itself is left out only under this chain of ancestors, so the answer
+        // holds nowhere else. It is left out at any depth, so the nesting limit cuts off nothing.
+        if self.stack.iter().any(|s| s == name) {
+            self.warn(NESTED);
+            self.scan_trail.push(Trail::LeftOut(name.to_string()));
+            return (false, (u32::MAX, 0), false, Rc::default());
         }
-        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let map = self.symbol_map * Affine::translate(-base.to_vec2());
-        let art = self.art(name, map, &key.1, depth);
-        let made = art.and_then(|art| {
-            let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
-            // The symbol keeps its name: text, as its instances' copies of it are.
-            if !self.charge_text(label.len()) {
-                return None;
+        let items = self.block(name);
+        // A placement past the nesting limit draws none of the block, so its items are not
+        // looked at or charged for, and no answer made at a shallower depth applies.
+        if items.is_some() && depth >= MAX_NEST {
+            self.warn(NESTED);
+            return (false, (depth, u32::MAX), true, Rc::default());
+        }
+        // A block can have a "yes" for shallow placements and a "no" for deep ones, so each answer
+        // is kept with its own depths. A "yes" holds only while none of the blocks it went into to
+        // reach the dashes or wide polylines is an ancestor, which would leave them out.
+        let key = (name.to_string(), inh.clone());
+        for s in [true, false] {
+            let stack = &self.stack;
+            if let Some((lo, hi, cut, via)) = self
+                .scaled_looks
+                .get(&(key.0.clone(), key.1.clone(), s))
+                .and_then(|answers| answers.iter().find(|(lo, hi, _, via)| (*lo..=*hi).contains(&depth) && !via.iter().any(|v| stack.contains(v))))
+            {
+                return (s, (*lo, *hi), *cut, via.clone());
             }
+        }
+        let context = (key.0.clone(), key.1.clone(), depth);
+        let stack = &self.stack;
+        let here = self.scaled_looks_here.get(&context).and_then(|answers| {
+            // The scan holds again when it would leave out the same ancestors: each block it
+            // left out is still an ancestor, and no block it went into is one.
+            answers.iter().find(|a| a.left_out.iter().all(|l| stack.contains(l)) && !stack.iter().any(|s| a.reached.contains(s)))
+        });
+        if let Some(a) = here.cloned() {
+            // Which of the blocks it went into hold the dashes is not kept, so all of them count.
+            let via = Rc::new(if a.scaled { a.reached.iter().cloned().collect() } else { vec![] });
+            if !nested {
+                return (a.scaled, (u32::MAX, 0), a.cut, via);
+            }
+            let (scaled, cut) = (a.scaled, a.cut);
+            // The scan in progress keeps one reference to it, not a copy of its names (see
+            // `keep_new_steps`).
+            self.scan_trail.push(Trail::Reused(a));
+            return (scaled, (u32::MAX, 0), cut, via);
+        }
+        let trail_start = self.scan_trail.len();
+        // Looking at a block's items counts against the block work as placing it does, so the
+        // scan stops at the same limit as `art`.
+        self.visits = self.visits.saturating_add(1 + items.as_ref().map_or(0, |i| i.len()));
+        if self.visits > MAX_VISITS {
+            self.warn(TOO_MUCH_BLOCK_WORK);
+            return (false, (u32::MAX, 0), false, Rc::default());
+        }
+        let Some(items) = items else { return (false, (0, u32::MAX), false, Rc::default()) };
+        if !self.enter(name, depth) {
+            return (false, (depth, u32::MAX), true, Rc::default());
+        }
+        self.scan_trail.push(Trail::Went(name.to_string()));
+        // The steps this scan has recorded, so that each is kept once.
+        let mut seen = HashSet::from([TrailKey::Went(name.to_string())]);
+        let mut stopped = false;
+        let mut s = false;
+        let mut from = 0;
+        let mut cut = false;
+        // The blocks gone into to reach the art that made `s`.
+        let mut via = Rc::default();
+        // The deepest placement at which the art that made `s` is still drawn.
+        let mut until = MAX_NEST - 1;
+        for it in items.iter() {
+            #[cfg(test)]
+            SCALED_LOOK_ITEMS.with(|n| n.set(n.get().saturating_add(1)));
+            // Art on a hidden layer is not drawn (see `art`), so it does not make the block's
+            // look depend on its scale.
+            if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
+                continue;
+            }
+            s = match &it.geom {
+                Geom::Path { fill: true, .. } => false,
+                Geom::Path { width, .. } => {
+                    *width > 0.0 || self.d.linetypes.get(&self.linetype(&it.props, inh)).is_some_and(|p| p.iter().take(64).any(|v| *v < 0.0))
+                }
+                // Gradients fill, and pattern lines carry their own dashes at the lineweight.
+                Geom::Shaded { .. } | Geom::Text(_) | Geom::Image(_) => false,
+                Geom::Insert(ins) => {
+                    let child = self.inherit(&it.props, inh);
+                    // An anonymous block is drawn with all it inherits (see `insert`); a named one
+                    // is looked up as its symbol is.
+                    let keep = ins.block.starts_with('*') || self.is_sensitive(&ins.block, depth + 1);
+                    let child = if keep { child } else { Inherit::default() };
+                    let mark = self.scan_trail.len();
+                    let (scaled, (child_lo, child_hi), child_cut, child_via) = self.scaled_look(&ins.block, &child, depth + 1, true);
+                    if !self.keep_new_steps(mark, &mut seen) {
+                        stopped = true;
+                        break;
+                    }
+                    cut |= child_cut;
+                    if scaled {
+                        until = child_hi.saturating_sub(1);
+                        let mut v = Vec::with_capacity(child_via.len() + 1);
+                        v.push(ins.block.clone());
+                        v.extend(child_via.iter().cloned());
+                        via = Rc::new(v);
+                    } else {
+                        from = from.max(child_lo.saturating_sub(1));
+                    }
+                    scaled
+                }
+            };
+            if s {
+                break;
+            }
+        }
+        self.stack.pop();
+        if stopped {
+            return (false, (u32::MAX, 0), false, Rc::default());
+        }
+        let holds = if s { (0, until) } else { (from, u32::MAX) };
+        if (holds.0..=holds.1).contains(&depth) {
+            let answers = self.scaled_looks.entry((key.0, key.1, s)).or_default();
+            // A "no" replaces the one before; a "yes" is kept beside others, the oldest going first.
+            if !s {
+                answers.clear();
+            } else if answers.len() >= MAX_SCALED_YES {
+                answers.remove(0);
+            }
+            answers.push((holds.0, holds.1, cut, via.clone()));
+        } else {
+            // An answer that left out a block inside itself holds again wherever it would leave
+            // out the same ancestors. A block left out because the scan itself went into it
+            // is left out under any ancestors.
+            let mut reached = HashSet::new();
+            let mut hits = HashSet::new();
+            let mut reused = HashSet::new();
+            for step in self.scan_trail.get(trail_start..).unwrap_or_default() {
+                match step {
+                    Trail::Went(n) => {
+                        reached.insert(n.clone());
+                    }
+                    Trail::LeftOut(n) => {
+                        hits.insert(n.clone());
+                    }
+                    Trail::Reused(a) => {
+                        if reused.insert(Rc::as_ptr(a)) {
+                            reached.extend(a.reached.iter().cloned());
+                            hits.extend(a.left_out.iter().cloned());
+                        }
+                    }
+                }
+            }
+            let left_out = hits.into_iter().filter(|n| !reached.contains(n)).collect();
+            let answer = Rc::new(ScanHere { scaled: s, cut, reached, left_out });
+            // Each lookup tries the kept answers one by one, so few are kept for each block and
+            // depth: a new one replaces the oldest.
+            let answers = self.scaled_looks_here.entry(context).or_default();
+            if answers.len() >= MAX_SCANS_HERE {
+                answers.remove(0);
+            }
+            answers.push(answer);
+            #[cfg(test)]
+            SCANS_HERE_MOST.with(|n| n.set(n.get().max(answers.len())));
+        }
+        (s, holds, cut, via)
+    }
+
+    /// Keeps the steps recorded on the scan trail from `mark` on that the scan has not recorded
+    /// yet (`seen`), and drops the rest. A kept reuse of a scan counts against the block work
+    /// for each block it names, like looking at them. False when that work goes past the budget.
+    fn keep_new_steps(&mut self, mark: usize, seen: &mut HashSet<TrailKey>) -> bool {
+        let steps: Vec<Trail> = self.scan_trail.drain(mark..).collect();
+        for step in steps {
+            let key = match &step {
+                Trail::Went(n) => TrailKey::Went(n.clone()),
+                Trail::LeftOut(n) => TrailKey::LeftOut(n.clone()),
+                Trail::Reused(a) => TrailKey::Reused(Rc::as_ptr(a)),
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Trail::Reused(a) = &step {
+                self.visits = self.visits.saturating_add(a.reached.len() + a.left_out.len());
+                if self.visits > MAX_VISITS {
+                    self.warn(TOO_MUCH_BLOCK_WORK);
+                    return false;
+                }
+            }
+            self.scan_trail.push(step);
+        }
+        #[cfg(test)]
+        SCAN_TRAIL_MOST.with(|n| n.set(n.get().max(self.scan_trail.len())));
+        true
+    }
+
+    /// The symbol for block `name` placed with `inh` at `scale` (from [`symbol_scale`]), made
+    /// once per look, with the scale its art is drawn at: `scale` when the block draws dashes or
+    /// wide polylines, else 1. One whose art was taken out is drawn again when `draw` is set, and
+    /// else returned empty.
+    fn symbol(&mut self, name: &str, inh: &Inherit, scale: f64, depth: u32, draw: bool) -> Option<(String, f64)> {
+        // A block inside itself is left out here, without a symbol that other placements would
+        // find.
+        if self.stack.iter().any(|s| s == name) {
+            self.warn(NESTED);
+            return None;
+        }
+        let inh = if self.is_sensitive(name, depth) { inh.clone() } else { Inherit::default() };
+        self.scan_trail.clear();
+        let (scaled, ..) = self.scaled_look(name, &inh, depth, false);
+        let scale = if scaled { scale } else { 1.0 };
+        let slot = scale.to_bits();
+        // The art drawn here may also differ by the depth (the nesting limit) and by the
+        // ancestors it places (left out of it), whatever the scan found before it stopped. The
+        // depth counts only where the block's art reaches the nesting limit, under any ancestors.
+        // Only an ancestor it places above the nesting limit changes the art (all of them when the
+        // checks' budget ran out).
+        // Down to the nesting limit itself: an ancestor there is left out either way, and counting
+        // it here keeps it from looking like art the limit cuts off. The answer is kept for these
+        // ancestors, whether or not the set it came from could be kept. The keys share one copy
+        // of each ancestor's name.
+        let levels = MAX_NEST.saturating_sub(depth);
+        let context: ShapeKey = (self.intern(name), levels, self.stack.clone().iter().map(|s| self.intern(s)).collect());
+        let left_out = match self.stack.is_empty() {
+            true => vec![],
+            false => match self.ancestors_placed.get(&context) {
+                Some(found) => found.clone(),
+                None => {
+                    let reach = self.reach_within(name, levels);
+                    let mut found: Vec<Rc<str>> = context.2.iter().filter(|s| reach.as_ref().is_none_or(|r| r.contains(&***s))).cloned().collect();
+                    found.sort();
+                    found.dedup();
+                    // Charged to the same budget as the kept sets.
+                    let size = 64usize.saturating_add(context.2.len().saturating_add(found.len()).saturating_mul(16));
+                    if self.reach_kept.saturating_add(size) <= MAX_REACH_KEPT {
+                        self.reach_kept += size;
+                        self.ancestors_placed.insert(context, found.clone());
+                    }
+                    found
+                }
+            },
+        };
+        let deep = self.reaches_limit(name, depth, &left_out);
+        let key = (name.to_string(), inh, slot, deep.then_some(depth), left_out);
+        if let Some(s) = self.symbols.get(&key) {
+            let s = s.clone()?;
+            if !draw || !self.empty.contains(&s) {
+                return Some((s, scale));
+            }
+            let (art, reach, cost) = self.symbol_art(name, &key.1, scale, depth);
+            let slot = self.symbol_slot.get(&s).and_then(|i| self.doc.symbols.get_mut(*i));
+            return match (art, slot) {
+                (Some(art), Some(slot)) => {
+                    slot.art = Arc::new(art);
+                    self.symbol_cost.insert(s.clone(), cost);
+                    match reach {
+                        Some(b) => self.symbol_reach.insert(s.clone(), b),
+                        None => self.symbol_reach.remove(&s),
+                    };
+                    self.empty.remove(&s);
+                    Some((s, scale))
+                }
+                // Nothing of it fits now: what it took goes back, and it stays empty.
+                _ => {
+                    self.set_cost(self.cost().minus(cost));
+                    self.nested = self.nested.minus(cost);
+                    None
+                }
+            };
+        }
+        let (art, reach, cost) = self.symbol_art(name, &key.1, scale, depth);
+        let made = art.map(|art| {
+            let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str());
             let symbol = unique(label, &mut self.next_suffix, &self.symbol_names);
             self.symbol_names.insert(symbol.clone());
+            if let Some(b) = reach {
+                self.symbol_reach.insert(symbol.clone(), b);
+            }
+            self.symbol_slot.insert(symbol.clone(), self.doc.symbols.len());
+            self.symbol_cost.insert(symbol.clone(), cost);
             self.doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
-            Some(symbol)
+            symbol
         });
         self.symbols.insert(key, made.clone());
-        made
+        made.map(|s| (s, scale))
     }
+
+    /// The art of the symbol for block `name` placed with `inh`, drawn `scale` times larger, the
+    /// box of its image clips, and what it took from the limits itself (not the symbols made while
+    /// drawing it, which other instances may use).
+    fn symbol_art(&mut self, name: &str, inh: &Inherit, scale: f64, depth: u32) -> (Option<Node>, Option<Rect>, Cost) {
+        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
+        let map = self.symbol_map * Affine::scale(scale) * Affine::translate(-base.to_vec2());
+        let outer = self.clip_reach.take();
+        let before = self.cost();
+        let outer_nested = std::mem::take(&mut self.nested);
+        self.in_symbol += 1;
+        let art = self.art(name, map, inh, depth);
+        self.in_symbol -= 1;
+        let reach = std::mem::replace(&mut self.clip_reach, outer);
+        let label = self.d.blocks.get(name).map_or(name, |b| b.name.as_str()).len();
+        // The symbol keeps its name: text, as its instances' copies of it are.
+        let art = art.filter(|_| self.charge_text(label));
+        let total = self.cost().minus(before);
+        let own = total.minus(self.nested);
+        self.nested = outer_nested.plus(total);
+        (art, reach, own)
+    }
+}
+
+/// The box of `r` placed by `xf`. A box that is not finite, or whose placed corners are not (an
+/// overflow, which a union or a bounding box would drop as NaN), is the whole plane, so every
+/// placement of it is out of range.
+pub(crate) fn placed_reach(xf: Affine, r: Rect) -> Rect {
+    let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| xf * p);
+    match corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        true => corners.iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p)),
+        false => Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY),
+    }
+}
+
+/// The symbol of each instance in `art`, once per instance.
+fn placed_symbols(art: &Node) -> Vec<String> {
+    let mut out = vec![];
+    art.walk(&mut |n: &Node| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            out.push(symbol.clone());
+        }
+    });
+    out
+}
+
+/// Every symbol of `doc` that no instance on its layers places, directly or through other
+/// symbols, removed.
+fn drop_unplaced_symbols(doc: &mut Document) {
+    let index: HashMap<&str, usize> = doc.symbols.iter().enumerate().map(|(i, s)| (s.name.as_str(), i)).collect();
+    let mut placed = vec![false; doc.symbols.len()];
+    let mut todo: Vec<usize> = vec![];
+    // Each symbol is queued once, however many instances place it.
+    let note = |n: &Node, placed: &mut Vec<bool>, todo: &mut Vec<usize>| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && let Some(&i) = index.get(symbol.as_str())
+            && let Some(seen) = placed.get_mut(i)
+            && !*seen
+        {
+            *seen = true;
+            todo.push(i);
+        }
+    };
+    doc.walk(|n| note(n, &mut placed, &mut todo));
+    while let Some(i) = todo.pop() {
+        if let Some(s) = doc.symbols.get(i) {
+            s.art.walk(&mut |n: &Node| note(n, &mut placed, &mut todo));
+        }
+    }
+    let mut keep = placed.into_iter();
+    doc.symbols.retain(|_| keep.next().unwrap_or(false));
+}
+
+/// How much larger than `symbol_map` an insert copy drawn by `placed` is (the square root of the
+/// ratio of their areas), rounded to 9 significant digits so that copies at one scale share a
+/// symbol; 1 when either is degenerate.
+fn symbol_scale(placed: Affine, symbol_map: Affine) -> f64 {
+    let s = (placed.determinant().abs() / symbol_map.determinant().abs()).sqrt();
+    if !(s.is_finite() && s > 0.0) {
+        return 1.0;
+    }
+    let digits = 10f64.powi(8 - s.log10().floor() as i32);
+    let r = (s * digits).round() / digits;
+    if r.is_finite() && r > 0.0 { r } else { 1.0 }
 }
 
 /// Fit text stretched or squeezed across, aligned text scaled as a whole, to run its span
@@ -704,6 +1742,22 @@ fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
     }
 }
 
+/// Does clip boundary `clip` (pixel space) show the whole `w` × `h` image: is it a rectangle
+/// square to the image that holds it?
+fn covers(clip: &[Point], w: f64, h: f64) -> bool {
+    if clip.len() != 4 || clip.iter().enumerate().any(|(i, p)| clip[..i].contains(p)) {
+        return false;
+    }
+    let Some(b) = clip.iter().map(|p| Rect::from_points(*p, *p)).reduce(|a, b| a.union(b)) else { return false };
+    let corner = |p: &Point| (p.x == b.x0 || p.x == b.x1) && (p.y == b.y0 || p.y == b.y1);
+    // Each point a distinct corner, and each edge along one side: the four corners in order around.
+    let side = |i: usize| {
+        let (p, q) = (clip[i], clip[(i + 1) % clip.len()]);
+        (p.x == q.x) != (p.y == q.y)
+    };
+    clip.len() == 4 && clip.iter().all(corner) && (0..4).all(side) && b.x0 <= 0.0 && b.y0 <= 0.0 && b.x1 >= w && b.y1 >= h
+}
+
 fn rgb_color([r, g, b]: [u8; 3]) -> Color {
     Color::rgb8(r, g, b)
 }
@@ -712,6 +1766,14 @@ fn rgb_color([r, g, b]: [u8; 3]) -> Color {
 thread_local! {
     /// How many names [`unique`] tried on this thread (tests).
     pub(crate) static SYMBOL_NAMES_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many block items [`Build::scaled_look`] looked at on this thread (tests).
+    pub(crate) static SCALED_LOOK_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most scale checks [`Build::scaled_look`] kept for one block at one depth on this
+    /// thread (tests).
+    pub(crate) static SCANS_HERE_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most steps the scan trail of [`Build::scaled_look`] held after reusing a kept scan on
+    /// this thread (tests).
+    pub(crate) static SCAN_TRAIL_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `taken` holds `name`, counted as one name tried (tests).
@@ -733,5 +1795,61 @@ fn unique(base: &str, next: &mut HashMap<String, usize>, taken: &HashSet<String>
         if !is_taken(taken, &name) {
             return name;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY: &[u8] = b"  0\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n  0\nEOF\n";
+
+    fn props() -> Props {
+        Props {
+            layer: "0".into(),
+            color: Col::Rgb([0, 0, 0]),
+            lineweight: Lw::Default,
+            linetype: "CONTINUOUS".into(),
+            ltscale: 1.0,
+            alpha: Alpha::Opacity(1.0),
+        }
+    }
+
+    /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.
+    fn mixed() -> BezPath {
+        let mut bp = BezPath::new();
+        for (a, b) in [((0.0, 0.0), (1.0, 0.0)), ((0.0, 1.0), (1.0, 1.0)), ((2.0, 0.0), (2.0, 0.0)), ((2.0, 1.0), (2.0, 1.0))] {
+            bp.move_to(a);
+            bp.line_to(b);
+        }
+        bp
+    }
+
+    #[test]
+    fn mixed_patterns_fit_every_object_and_point_or_charge_nothing() {
+        let (tags, _) = super::super::tags(EMPTY).unwrap();
+        let d = Drawing::read(craft_dxf::model::Document::read(&tags));
+        let o = ImportOptions::default();
+        let (p, inh) = (props(), Inherit::default());
+        // Seven objects with six slots free: refused; with seven: drawn, the group left to `item`.
+        let mut b = Build::new(&d, &o);
+        b.nodes = MAX_NODES - 6;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_none());
+        assert_eq!(b.nodes, MAX_NODES - 6);
+        b.nodes = MAX_NODES - 7;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_some());
+        assert_eq!(b.nodes, MAX_NODES - 1);
+        // Eight points with seven left: refused without charging them, so a 4-point path that
+        // follows still fits.
+        let mut b = Build::new(&d, &o);
+        b.elements = MAX_ELEMENTS - 7;
+        assert!(b.pattern(&mixed(), true, &p, Affine::IDENTITY, &inh).is_none());
+        assert_eq!(b.elements, MAX_ELEMENTS - 7);
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((1.0, 0.0));
+        line.line_to((1.0, 1.0));
+        line.line_to((0.0, 1.0));
+        assert!(b.path(&line, Look::Line, 0.0, &p, Affine::IDENTITY, &inh).is_some());
     }
 }
