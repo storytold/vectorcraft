@@ -1,7 +1,8 @@
 //! What the import uses of a drawing, from `craft_dxf::model`: header variables; the layer,
-//! linetype and text style tables; the blocks; the entities; the layouts.
+//! linetype and text style tables; the blocks; the entities; the layouts; the image files.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use craft_dxf::model::{self, EntityRecord};
 use vectorcraft_geom::Point;
@@ -49,6 +50,15 @@ pub(crate) struct BlockDef<'a> {
     pub xref: bool,
 }
 
+/// A raster image file that IMAGE entities show (an IMAGEDEF object).
+#[derive(Clone, Debug)]
+pub(crate) struct ImageFile {
+    /// The file's path as the drawing stores it (absolute, or relative to the drawing).
+    pub path: String,
+    /// Its size in pixels (0 when not given).
+    pub size: [f64; 2],
+}
+
 /// A layout: model space, or a paper layout with the block holding its art.
 #[derive(Clone, Debug)]
 pub(crate) struct LayoutDef {
@@ -79,8 +89,13 @@ pub(crate) struct Drawing<'a> {
     pub entities: Vec<EntityRecord<'a>>,
     /// Model space first, then the paper layouts in tab order.
     pub layouts: Vec<LayoutDef>,
+    /// The image files by the handle of their IMAGEDEF.
+    pub images: HashMap<u64, ImageFile>,
     /// How many sections the file has (none: not a drawing).
     pub sections: usize,
+    /// The binary solid-modeler data of the regions, by handle (DXF 2013 and later keep it in
+    /// the ACDSDATA section).
+    pub regions: Rc<HashMap<u64, Vec<u8>>>,
 }
 
 /// The colour of index `i` on paper: index 7 (white on a CAD screen) is black.
@@ -112,6 +127,12 @@ impl<'a> Drawing<'a> {
         }
         let block_names = doc.block_names();
         d.layouts = layouts(&doc, &block_names);
+        for def in doc.objects_of("IMAGEDEF").map(model::objects::ImageDef::read) {
+            if let Some(h) = def.handle {
+                d.images.entry(h).or_insert(ImageFile { path: def.file, size: def.size });
+            }
+        }
+        d.regions = Rc::new(craft_dxf::acis::binary_data(&doc));
         for b in doc.blocks {
             if b.name.is_empty() {
                 continue;

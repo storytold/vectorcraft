@@ -104,10 +104,25 @@ pub(super) fn selected_objects_on_path(app: &VectorcraftApp) -> Option<ObjectsOn
     out
 }
 
+/// What the Rotate field edits, as its edit target: the document, how many times File › Revert
+/// replaced its content, and the selected Objects on Path groups in id order. The field drops a
+/// value typed and not yet entered when this changes, even where the new groups have the same
+/// Rotate.
+type EditTarget = Option<(u64, u64, Vec<u64>)>;
+
+/// The [`EditTarget`] of the groups `oop` in the active document.
+fn edit_target(app: &VectorcraftApp, oop: &ObjectsOnPathSelection) -> EditTarget {
+    let st = app.session.active()?;
+    let mut ids = oop.ids.clone();
+    ids.sort_unstable();
+    Some((st.uid, st.reverts, ids))
+}
+
 /// The Objects on Path Options of the selected Objects on Path groups: Pivot, the point of each
 /// object that attaches to the path, and Rotate, the angle each object tilts by from upright on the
 /// path. A change goes to every selected group in one undo step (`object.objectsOnPath.options`).
-/// Where the groups differ, no Pivot square is chosen and Rotate is blank. Detach takes the object
+/// Where the groups differ, no Pivot square is chosen and Rotate is blank. A Rotate value typed and
+/// not yet entered is dropped when its [`EditTarget`] changes. Detach takes the object
 /// chosen with its Select/Move widget off the path (`object.objectsOnPath.detach`), and is dimmed
 /// until one is chosen.
 pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop: &ObjectsOnPathSelection) {
@@ -117,6 +132,7 @@ pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop
             app.status(e);
         }
     };
+    let target = edit_target(app, oop);
     super::section(tl!("Objects on Path Options")).show(ui, |ui, _| {
         Field::new(tl!("Pivot")).show(ui, |ui, _| {
             // Mixed while the groups' pivots differ: no square is chosen.
@@ -132,6 +148,7 @@ pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop
             let presets: Vec<Entry<NumberPick>> =
                 transform::ANGLE_PRESETS.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}°"))).collect();
             let out = NumberField::new(tl!("Rotate"), Bind::given(oop.rotate))
+                .edit_target(&target)
                 .unit_kind(UnitKind::Degrees)
                 .presets(&presets)
                 .range(-360.0..=f64::INFINITY)

@@ -31,8 +31,8 @@ mod freehand;
 mod quickpen;
 mod smooth;
 
-pub(super) use anchors::{following_anchors, remove_anchors_of};
+pub(super) use anchors::remove_anchors_following;
 pub use commands::specs;
-pub(super) use common::{center_strokes, ids_json, replace_with_pieces, usize_opt};
+pub(super) use common::{center_strokes, ids_json, replace_with_pieces, usize_opt, with_anchor_path};
 pub(super) use cut::{components, erase_outline};
 pub(super) use freehand::freehand_brushed;

@@ -9,6 +9,7 @@
 //! [`stroke_pieces`] is the single source of brush geometry: the renderer paints the pieces it
 //! returns (caching them per node) and `object.expandBrush` inserts them as real objects.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod calli;
 mod colorize;

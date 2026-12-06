@@ -614,11 +614,16 @@ fn every_context_label_is_a_menu_string() {
     app.ui.context_spelling = None;
     // The Lock Artboards and Unlock Artboards submenus of the Artboard tool.
     app.run("artboard.new", json!({"x": 400, "y": 0, "width": 100, "height": 80})).unwrap();
+    app.run("artboard.new", json!({"x": 520, "y": 0, "width": 100, "height": 80})).unwrap();
     app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
     app.select_tool("artboard");
     shown.extend(labels(&app));
     // Lock Selected with the artboard that isn't locked active.
     crate::panels::artboards::select(&mut app, 1);
+    shown.extend(labels(&app));
+    // Unlock All has its own target when another locked artboard is outside the selection.
+    app.run("artboard.setProps", json!({"index": 2, "locked": true})).unwrap();
+    crate::panels::artboards::select(&mut app, 0);
     shown.extend(labels(&app));
     let missing: Vec<_> = shown.iter().filter(|l| !strings.contains(l.as_str())).collect();
     assert!(missing.is_empty(), "context menu labels missing from menu_strings: {missing:?}");
@@ -678,6 +683,28 @@ impl CanvasMenu {
 
     fn escape(&mut self) {
         self.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+    }
+}
+
+#[test]
+fn single_artboard_lock_submenus_open_and_apply_the_available_action() {
+    let mut app = app();
+    app.select_tool("artboard");
+    let mut canvas = CanvasMenu::new(app);
+    for (submenu, action, equivalent, locked) in
+        [("Lock Artboards", "Lock Selected", "Lock All", true), ("Unlock Artboards", "Unlock Selected", "Unlock All", false)]
+    {
+        canvas.right_click(100.0, 100.0);
+        let row = canvas.fixture.by_label(submenu).expect("the canvas offers the artboard submenu");
+        canvas.frame(vec![Event::PointerMoved(row.center())]);
+        canvas.fixture.advance(1.0);
+        canvas.frame(vec![]);
+
+        let row = canvas.fixture.by_label(action).expect("the submenu shows the action for the selected artboard");
+        assert!(canvas.fixture.by_label(equivalent).is_none(), "the same action has only one row");
+        canvas.fixture.click(&row);
+        canvas.frame(vec![]);
+        assert_eq!(canvas.app.borrow().session.active().unwrap().doc.artboards[0].locked, locked);
     }
 }
 

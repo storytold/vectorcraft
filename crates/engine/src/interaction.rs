@@ -11,14 +11,18 @@ pub struct Interaction {
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
-    /// The document's [`crate::DocState::revision`] when the interaction began. The previews change the document's
-    /// revision, and this value stays the same until the interaction ends.
+    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
+    /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
+    /// A dialog's live preview began it: a command from outside the dialog runs as a step of its
+    /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
+    /// (a `file.*` command still runs inside it).
+    pub dialog: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
@@ -100,6 +104,10 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The command's own selection steps went into the journal before it ran.
+    pub(crate) journaled: bool,
+    /// The command returned an error.
+    pub(crate) refused: bool,
 }
 
 /// The per-document state an interaction puts back when it is canceled, besides the document and
