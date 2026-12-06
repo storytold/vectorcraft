@@ -190,15 +190,19 @@ mod tests {
 
     #[test]
     fn a_refused_open_names_the_file_and_the_reason() {
-        let reasons = [Refusal::NotBytes, Refusal::TooLarge { size: 536_870_913.0 }, Refusal::NoMemory { size: 7 }, Refusal::Unreadable];
-        let told = reasons.map(|why| refused_text("a.svg", why));
-        assert_eq!(told.len(), reasons.len());
-        for (at, text) in told.iter().enumerate() {
+        let refused = |why| {
+            let text = refused_text("a.svg", why);
             assert!(text.starts_with("vectorcraft:open a.svg: "), "{text}");
-            assert!(!told[at + 1..].contains(text), "two reasons read the same: {text}");
-        }
-        assert!(told[1].contains("536870913"), "{}", told[1]);
-        assert!(told[2].contains('7'), "{}", told[2]);
+            text
+        };
+        let not_bytes = refused(Refusal::NotBytes);
+        assert!(not_bytes.contains("`file`"), "{not_bytes}");
+        let unreadable = refused(Refusal::Unreadable);
+        assert!(unreadable.contains("couldn't read"), "{unreadable}");
+        let too_large = refused(Refusal::TooLarge { size: 987_654_321.0 });
+        assert!(too_large.contains("987654321") && too_large.contains(&format!("{} MiB", MAX_OPEN_BYTES >> 20)), "{too_large}");
+        let no_memory = refused(Refusal::NoMemory { size: 7_654_321 });
+        assert!(no_memory.contains("memory") && no_memory.contains("7654321"), "{no_memory}");
     }
 
     #[test]
