@@ -217,6 +217,23 @@ impl Panel {
         self.after();
     }
 
+    /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
+    pub(crate) fn press_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+    }
+
+    /// Clicks at `pos` with a primary press and release in the next frame, without a preceding hover frame.
+    pub(crate) fn click_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+    }
+
     /// Presses on the control named `name` and keeps the button down until [`Panel::release`].
     pub(crate) fn press(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -278,6 +295,36 @@ impl Panel {
     /// A key press and release.
     pub(crate) fn key(&mut self, key: Key, mods: Modifiers) {
         self.fixture.key(key, mods);
+        self.after();
+    }
+
+    /// A screen reader's action `kind` on the control of `role` named `name`.
+    pub(crate) fn access_role(&mut self, name: &str, role: Role, kind: craft::ui::testing::focus::AccessActionKind) {
+        self.frame();
+        let target = self.look_role(name, role);
+        self.take_input();
+        self.fixture.access(kind, &target);
+        self.after();
+    }
+
+    /// Whether the control named `name` offers a screen reader its context menu (AccessKit `ShowContextMenu`).
+    pub(crate) fn offers_context_menu(&mut self, name: &str) -> bool {
+        let target = self.find(name);
+        let id = egui::accesskit::NodeId(target.node.raw());
+        let tree = self.fixture.tree();
+        tree.update().nodes.iter().any(|(node, n)| *node == id && n.supports_action(egui::accesskit::Action::ShowContextMenu))
+    }
+
+    /// A screen reader's `ShowContextMenu` on the control named `name`.
+    pub(crate) fn show_context_menu(&mut self, name: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::ShowContextMenu,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: None,
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
         self.after();
     }
 
@@ -357,6 +404,11 @@ impl Panel {
     /// Lets `seconds` pass.
     pub(crate) fn advance(&mut self, seconds: f64) {
         self.fixture.advance(seconds);
+    }
+
+    /// How many nodes the latest frame shows named `name`.
+    pub(crate) fn count_named(&self, name: &str) -> usize {
+        self.names().iter().filter(|n| *n == name).count()
     }
 
     /// Whether the latest frame shows a control named `name`.
@@ -447,6 +499,17 @@ impl Panel {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
     }
 
+    /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
+    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        let tree = self.fixture.tree();
+        self.fixture
+            .by_role(role)
+            .into_iter()
+            .find(|target| tree.value_of(target.node) == Some(value))
+            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
+            .rect
+    }
+
     /// The value text of the control named `name`.
     pub(crate) fn value(&self, name: &str) -> Option<String> {
         self.fixture.tree().value_of(self.look(name).node).map(str::to_owned)
@@ -456,6 +519,11 @@ impl Panel {
     /// beside its number box).
     pub(crate) fn value_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<String> {
         self.fixture.tree().value_of(self.look_role(name, role).node).map(str::to_owned)
+    }
+
+    /// The numeric value, range and step that the control of `role` named `name` reports to screen readers.
+    pub(crate) fn numeric_role(&self, name: &str, role: Role) -> Option<craft::ui::contract::Numeric> {
+        self.fixture.tree().numeric_of(self.look_role(name, role).node)
     }
 
     /// Whether a label named `name` has exactly `value`, where a field's static label may share its name and role.
@@ -508,6 +576,16 @@ impl Panel {
     /// Whether the control named `name` has the focus.
     pub(crate) fn focused(&self, name: &str) -> bool {
         self.fixture.tree().focused_key() == self.look(name).node
+    }
+
+    /// Whether the control of `role` named `name` has the focus, where nodes of other roles share the name.
+    pub(crate) fn focused_role(&self, name: &str, role: Role) -> bool {
+        self.fixture.tree().focused_key() == self.look_role(name, role).node
+    }
+
+    /// Whether the row or item named `name` reports itself selected.
+    pub(crate) fn selected(&self, name: &str) -> bool {
+        self.fixture.tree().selected_of(self.look(name).node).unwrap_or(false)
     }
 
     /// Whether the zero-based control of `role` has focus, including rows with identical names.

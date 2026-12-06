@@ -1072,6 +1072,12 @@ fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<St
         if layout_of(&app.ui).opens_in_flyout(&panel) {
             app.ui.open_panel = Some(panel);
         } else {
+            // An open flyout is a popup layer of the main window, and palette windows stay hidden while one shows: a
+            // floating window revealed with a flyout open (a built-in workspace opens its panel's flyout) would open
+            // hidden, so the flyout closes.
+            if floating_window(layout_of(&app.ui), &panel).is_some() {
+                app.ui.open_panel = None;
+            }
             app.dock_rt.raise = Some(panel);
         }
     }
@@ -1317,9 +1323,14 @@ fn window_viewport(app: &VectorcraftApp, panel: &str) -> Option<egui::ViewportId
 }
 
 /// Whether the OS window of a floating panel lies at `pos`, a point of the main window: a palette
-/// window stays in front of the main window.
+/// window stays in front of the main window. A hidden or minimized palette window does not count.
 pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui::Pos2) -> bool {
     if app.dock_rt.windows.is_empty() {
+        return false;
+    }
+    // A dialog hides the palette windows a few passes after it opens, and `WindowHost::viewports_at` lists them until
+    // then: while a dialog is open, none counts.
+    if app.any_dialog_open() {
         return false;
     }
     let origin = ctx.input(|i| i.raw.viewports.get(&i.raw.viewport_id).and_then(|v| v.inner_rect).map(|r| r.min.to_vec2()));

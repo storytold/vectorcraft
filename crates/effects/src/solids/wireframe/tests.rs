@@ -418,12 +418,27 @@ fn expanding_a_revolve_in_wireframe_mode_gives_the_edges() {
     assert!(art.iter().all(|(_, filled, stroke)| !filled && stroke.as_ref().is_some_and(|s| s.width == WIRE_WEIGHT)));
 }
 
-/// `render` is checked before an edit: an object holding only `mode`, `shaded` or `wireframe`, and
-/// only on the panel's four effects.
+/// `render` is checked before an edit: an object holding only `mode` (shaded, wireframe or
+/// rendered), `quality` (low, medium or high), `resolution` (null or 1 to 2400), `background`
+/// (transparent or white) and `colorModel` (document, grayscale or bitmap), and only on the panel's
+/// four effects.
 #[test]
 fn render_settings_are_validated() {
     for id in WIRE {
-        for good in [json!({}), json!({"render": {}}), json!({"render": {"mode": "shaded"}}), json!({"render": {"mode": "wireframe"}})] {
+        for good in [
+            json!({}),
+            json!({"render": {}}),
+            json!({"render": {"mode": "shaded"}}),
+            json!({"render": {"mode": "wireframe"}}),
+            json!({"render": {"mode": "rendered"}}),
+            json!({"render": {"mode": "rendered", "quality": "high", "resolution": 300, "background": "white"}}),
+            json!({"render": {"mode": "rendered", "quality": "low", "resolution": null, "background": "transparent"}}),
+            json!({"render": {"resolution": 1}}),
+            json!({"render": {"resolution": 2400}}),
+            json!({"render": {"mode": "rendered", "colorModel": "document"}}),
+            json!({"render": {"mode": "rendered", "colorModel": "grayscale"}}),
+            json!({"render": {"colorModel": "bitmap"}}),
+        ] {
             assert_eq!(crate::validate_three_d_params(id, &good), Ok(()), "{id} {good}");
         }
         for bad in [
@@ -431,10 +446,24 @@ fn render_settings_are_validated() {
             json!({"render": null}),
             json!({"render": {"mode": "raytrace"}}),
             json!({"render": {"mode": true}}),
-            json!({"render": {"mode": "wireframe", "quality": "high"}}),
+            json!({"render": {"mode": "rendered", "quality": "ultra"}}),
+            json!({"render": {"mode": "rendered", "resolution": 0.5}}),
+            json!({"render": {"mode": "rendered", "resolution": 2401}}),
+            json!({"render": {"mode": "rendered", "resolution": "300"}}),
+            json!({"render": {"mode": "rendered", "background": "black"}}),
+            json!({"render": {"mode": "rendered", "samples": 4}}),
+            json!({"render": {"mode": "rendered", "colorModel": "rgb"}}),
+            json!({"render": {"mode": "rendered", "colorModel": "Grayscale"}}),
+            json!({"render": {"mode": "rendered", "colorModel": null}}),
+            json!({"render": {"mode": "rendered", "colorModel": 1}}),
         ] {
             let e = crate::validate_three_d_params(id, &bad).unwrap_err();
-            assert_eq!(e, "`render` must be an object holding only `mode`, set to shaded or wireframe", "{id} {bad}");
+            assert_eq!(
+                e,
+                "`render` must be an object holding only mode (shaded, wireframe or rendered), quality (low, medium or high), resolution (null \
+                 or a number from 1 to 2400), background (transparent or white) and colorModel (document, grayscale or bitmap)",
+                "{id} {bad}"
+            );
         }
         // The command check on the object refuses it too.
         let n = solid_square(id, json!({}));

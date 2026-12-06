@@ -33,7 +33,12 @@
             "applicability": "required"
           },
           {
-            "name": "gate / cache warm (ubuntu-24.04)",
+            "name": "gate / build (ubuntu-24.04)",
+            "app_id": 15368,
+            "applicability": "required"
+          },
+          {
+            "name": "gate / lint (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },

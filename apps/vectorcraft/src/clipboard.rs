@@ -2,8 +2,10 @@
 //! (`Services::clipboard`).
 //!
 //! - Windows: text, SVG, PDF, PNG and an opaque bitmap (for apps that don't read PNG) in one go;
-//!   Paste reads each of them and EPS, a bitmap as PNG, else as the device-independent bitmap that
-//!   screenshots and most apps copy (`CF_DIBV5`, `CF_DIB`; the system makes them of a `CF_BITMAP`).
+//!   Paste reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
+//!   vector art (`CF_ENHMETAFILE`; the system makes one of a `CF_METAFILEPICT`), a bitmap as PNG,
+//!   else as the device-independent bitmap that screenshots and most apps copy (`CF_DIBV5`,
+//!   `CF_DIB`; the system makes them of a `CF_BITMAP`).
 //! - macOS: text, SVG, PDF and PNG in one go: arboard writes the text, else the PNG as TIFF, and
 //!   the other formats are added to the same pasteboard item ([`pasteboard_additions`]); Paste
 //!   reads text and bitmaps, the pasteboard's SVG, PDF and EPS as vector art (#1499) and its PNG
@@ -19,7 +21,8 @@
 //!   that copied to send its data (a bitmap 10 s), and until that app answers, later reads fail at
 //!   once; a paste then waits for that read's answer off the UI thread.
 //! - Everywhere: files copied in a file manager paste as the first one that is art (SVG, PDF, EPS,
-//!   a metafile or a bitmap), before the clipboard's other formats (the files' paths as text). A
+//!   a metafile, a DXF or DWG drawing, an HP-GL plot file or a bitmap), before the clipboard's
+//!   other formats (the files' paths as text). A
 //!   file of more than 64 MiB is skipped before it is read.
 
 use std::io::{Cursor, Read};
@@ -303,6 +306,23 @@ fn copy_within(size: Option<usize>, limit: usize, copy: impl FnOnce() -> Option<
     copy().filter(|data| data.len() <= limit)
 }
 
+/// The records of an enhanced metafile, which the Windows clipboard holds as a handle
+/// (`CF_ENHMETAFILE`) whose records `GetEnhMetaFileBits` copies: `bits` called without a buffer
+/// gives their size, and with a buffer copies them and gives how many bytes it copied (0 when it
+/// failed). Nothing is copied when the size is 0 or more than `limit` bytes ([`copy_within`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn enhmetafile_bits(mut bits: impl FnMut(Option<&mut [u8]>) -> u32, limit: usize) -> Option<Vec<u8>> {
+    let size = usize::try_from(bits(None)).ok();
+    copy_within(size, limit, || {
+        let mut data = vec![0; size?];
+        let copied = usize::try_from(bits(Some(&mut data))).ok()?;
+        (copied > 0 && copied <= data.len()).then(|| {
+            data.truncate(copied);
+            data
+        })
+    })
+}
+
 /// The most bytes of UTF-8 that `utf16` bytes of UTF-16 text come to: a code unit (2 bytes) is at
 /// most 3 bytes of UTF-8, and a surrogate pair (4 bytes) is 4.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -428,10 +448,12 @@ mod win {
 
     use std::path::PathBuf;
 
+    use windows::Win32::Graphics::Gdi::{GetEnhMetaFileBits, HENHMETAFILE};
+
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG, SVG,
-        TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, png_flavour, read_flavor, read_image_flavor, read_later_flavor,
-        utf8_most, windows_formats,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
+        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
+        read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -533,6 +555,7 @@ mod win {
                 || mimes.iter().any(|m| match *m {
                     TEXT => raw::is_format_avail(formats::CF_UNICODETEXT),
                     BITMAP => DIBS.into_iter().chain(formats_of(PNG)).any(raw::is_format_avail),
+                    EMF => raw::is_format_avail(formats::CF_ENHMETAFILE),
                     m => formats_of(m).any(raw::is_format_avail),
                 })
         }
@@ -571,6 +594,19 @@ mod win {
         formats_of(mime).filter(|id| raw::is_format_avail(*id)).find_map(|id| copy_registered(id, MAX_BYTES).filter(|data| !data.is_empty()))
     }
 
+    /// The enhanced metafile the clipboard holds, while it is open, as the bytes of an EMF file; at
+    /// most [`MAX_BYTES`] of them ([`enhmetafile_bits`]).
+    #[allow(unsafe_code)]
+    fn read_enhmetafile() -> Option<Vec<u8>> {
+        if !raw::is_format_avail(formats::CF_ENHMETAFILE) {
+            return None;
+        }
+        let emf = HENHMETAFILE(raw::get_clipboard_data(formats::CF_ENHMETAFILE).ok()?.as_ptr());
+        // SAFETY: `emf` is the clipboard's metafile handle, which stays valid while the clipboard is
+        // open; the call writes at most the length of the buffer it is given.
+        enhmetafile_bits(|buffer| unsafe { GetEnhMetaFileBits(emf, buffer) }, MAX_BYTES)
+    }
+
     /// A device-independent bitmap as a PNG flavour.
     fn dib_png(dib: &[u8]) -> Option<Flavour> {
         png_flavour(&dib_image(dib)?)
@@ -607,6 +643,7 @@ mod win {
                 })?;
                 (TEXT, text)
             }
+            EMF => (EMF, read_enhmetafile()?),
             m => (m, read_registered(m)?),
         };
         // Memory blocks can be longer than the data: SVG text ends at its first NUL.
@@ -982,7 +1019,8 @@ mod portable {
 
     /// What our last write put on the clipboard, for a read answered late ([`Unanswered::paste`]): a
     /// paste does not take what this app copied. Whether the clipboard still holds a copy is
-    /// [`Clipboard::owns`](ClipboardBackend::owns).
+    /// [`Clipboard::owns`](ClipboardBackend::owns). A bitmap is known by its size alone, so another
+    /// app's bitmap of the same size counts as the Copy made here.
     #[derive(Clone)]
     enum Ours {
         Text(String),
@@ -1167,7 +1205,10 @@ mod portable {
         /// paste's bitmap read waits. Once it comes,
         /// the same read is made again, since the clipboard may have changed hands meanwhile.
         /// `None`, so the paste takes the internal clipboard, when that answer doesn't come or the
-        /// new one is what `ours` put on the clipboard. Otherwise the clipboard is read as
+        /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
+        /// there; when that takes a read of its own, copied files are read before it, and before a
+        /// bitmap read the text as well. Otherwise
+        /// the clipboard is read as
         /// [`Clipboard::read_now_or_later`] and the paste read it, the new answer standing in for
         /// the read it answers: copied files, else
         /// text, else the bitmap, and the bitmap when it is asked for and the text is blank or only
@@ -1183,21 +1224,49 @@ mod portable {
                     .unwrap_or_else(|why| Answer::failed(request, why))
             };
             // The late answer may come from an app that lost the clipboard while it was awaited.
-            let answer = fresh(self.request);
-            let held = match (&answer, ours) {
-                (Answer::Text(Ok(now)), Some(Ours::Text(t))) => now == t,
-                (Answer::Image(Ok(now)), Some(Ours::Image(w, h))) => (now.width, now.height) == (*w, *h),
+            let mut answer = Some(fresh(self.request));
+            // The Copy made here is read as it was written, whatever the late read was: a Copy's
+            // text read that answers late leaves a bitmap Copy with no text to compare.
+            let written = match ours {
+                Some(Ours::Text(_)) => Some(Request::Text),
+                Some(Ours::Image(..)) => Some(Request::Image),
+                None => None,
+            };
+            let mut check = None;
+            let mut text_first = None;
+            let mut files_read = false;
+            if let Some(written) = written.filter(|w| answer.as_ref().is_some_and(|a| a.request() != *w)) {
+                // Copied files are read first: a Copy made here writes none, and a read of the
+                // Copy's format that gets no answer leaves the worker busy for the files' read.
+                let files = answer.take_if(|a| a.request() == Request::Files).unwrap_or_else(|| fresh(Request::Files));
+                if let Some(f) = copied_file(files.files(), mimes) {
+                    return Some(f);
+                }
+                files_read = true;
+                // The text is read before a bitmap check for the same reason: a bitmap read that
+                // gets no answer leaves the worker busy for the text's read.
+                if written == Request::Image && mimes.contains(&TEXT) && !answer.as_ref().is_some_and(|a| a.request() == Request::Text) {
+                    text_first = Some(fresh(Request::Text));
+                }
+                check = Some(fresh(written));
+            }
+            let held = match (check.as_ref().or(answer.as_ref()), ours) {
+                (Some(Answer::Text(Ok(now))), Some(Ours::Text(t))) => now == t,
+                (Some(Answer::Image(Ok(now))), Some(Ours::Image(w, h))) => (now.width, now.height) == (*w, *h),
                 _ => false,
             };
             if held {
                 return None;
             }
-            let mut answer = Some(answer);
-            let mut read = |request: Request| match answer.take_if(|a| a.request() == request) {
+            let mut read = |request: Request| match answer
+                .take_if(|a| a.request() == request)
+                .or_else(|| check.take_if(|a| a.request() == request))
+                .or_else(|| text_first.take_if(|a| a.request() == request))
+            {
                 Some(answer) => answer,
                 None => fresh(request),
             };
-            if let Some(f) = copied_file(read(Request::Files).files(), mimes) {
+            if !files_read && let Some(f) = copied_file(read(Request::Files).files(), mimes) {
                 return Some(f);
             }
             let text = if mimes.contains(&TEXT) { read(Request::Text).text().ok().filter(|t| !t.is_empty()) } else { None };
@@ -2041,6 +2110,82 @@ mod portable {
             assert_eq!((pasted.mime, decode_png(&pasted.data).map(|i| i.dimensions())), (PNG, Some((3, 1))));
             // The bitmap copied here: the paste takes the internal clipboard.
             assert!(paste_after_check(2).is_none());
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_text_read_finds_a_bitmap_copied_here() {
+            // A Copy reads the clipboard's text first; when that read gets no answer in its wait, the
+            // Copy's art goes out as a `width`×1 bitmap with no text (a placed photo too large for
+            // the SVG markup to go out as text). The paste then waits for the text read's answer.
+            let paste_after_copy = |width: usize, fill: u8| {
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Image => Answer::Image(Ok(arboard::ImageData { width, height: 1, bytes: Cow::Owned(vec![fill; width * 4]) })),
+                    _ => Answer::failed(request, "none".into()),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
+                let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+                drop(release);
+                paste.join().ok().flatten()
+            };
+            // The bitmap copied here: the paste takes the internal clipboard, not a picture of it.
+            assert!(paste_after_copy(2, 0).is_none());
+            // A bitmap is known by its size: another app's bitmap of the same size counts as the Copy.
+            assert!(paste_after_copy(2, 0xff).is_none());
+            // Another app's bitmap of another size is pasted.
+            let pasted = paste_after_copy(3, 0).expect("the other app's bitmap is pasted");
+            assert_eq!((pasted.mime, decode_png(&pasted.data).map(|i| i.dimensions())), (PNG, Some((3, 1))));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_text_read_takes_copied_files_before_reading_the_bitmap() {
+            let d = tempfile::Builder::new().prefix("vectorcraft-late-files-").tempdir().unwrap();
+            let art = d.path().join("art.png");
+            let mut png = vec![];
+            image::RgbaImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            std::fs::write(&art, &png).unwrap();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            // The owner offers files and no text; a bitmap read would get no answer in its wait.
+            let (mut cb, release) = slow_owner(move |request| {
+                seen.lock().unwrap().push(request);
+                match request {
+                    Request::Files => Answer::Files(vec![art.clone()]),
+                    _ => Answer::failed(request, "none".into()),
+                }
+            });
+            assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+            let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
+            let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+            drop(release);
+            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((PNG, png)));
+            // The files were read before any bitmap read that could leave the worker busy.
+            assert_eq!(*asked.lock().unwrap(), [Request::Text, Request::Text, Request::Files]);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_files_read_reads_the_text_before_the_bitmap() {
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            // The owner offers text and no files; a bitmap read would get no answer in its wait.
+            let (mut cb, release) = slow_owner(move |request| {
+                seen.lock().unwrap().push(request);
+                match request {
+                    Request::Files => Answer::Files(vec![]),
+                    Request::Text => Answer::Text(Ok("copied elsewhere".into())),
+                    Request::Image => Answer::failed(request, "none".into()),
+                }
+            });
+            assert!(cb.read_waiting(Request::Files, Duration::ZERO).files().is_empty());
+            let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the files read is kept for the paste");
+            let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+            drop(release);
+            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
+            // The text was read before the bitmap read that could leave the worker busy.
+            assert_eq!(*asked.lock().unwrap(), [Request::Files, Request::Files, Request::Text, Request::Image]);
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -3543,6 +3688,48 @@ mod tests {
         std::fs::write(&eps, "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n0 0 10 10 rectfill\n").unwrap();
         assert_eq!(copied_file(vec![eps.clone()], &PASTE_ORDER).map(|f| f.mime), Some(EPS));
         assert!(copied_file(vec![eps], &[BITMAP, TEXT]).is_none());
+    }
+
+    /// A DXF drawing or an HP-GL plot file copied in a file manager pastes as vector art.
+    #[test]
+    fn a_copied_cad_file_pastes() {
+        use vectorcraft_engine::cmd::clipboard::{DXF, HPGL};
+        let d = dir("cad");
+        let (dxf, plot) = (d.path().join("plan.dxf"), d.path().join("part.plt"));
+        std::fs::write(&dxf, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n").unwrap();
+        std::fs::write(&plot, "IN;SP1;PA0,0;PD1016,0;PU;").unwrap();
+        assert_eq!(copied_file(vec![dxf.clone()], &PASTE_ORDER).map(|f| f.mime), Some(DXF));
+        assert_eq!(copied_file(vec![plot.clone()], &PASTE_ORDER).map(|f| f.mime), Some(HPGL));
+        assert!(copied_file(vec![dxf, plot], &[BITMAP, TEXT]).is_none());
+    }
+
+    /// The enhanced metafile the Windows clipboard holds is copied whole, into a buffer of the size
+    /// it gives; one of no records or of more than the limit is not copied, and a failed copy gives
+    /// nothing.
+    #[test]
+    fn an_enhanced_metafile_is_copied_within_the_limit() {
+        let records: Vec<u8> = (0..40).collect();
+        let read = |records: &[u8], fails: bool, limit: usize| {
+            let mut copies = 0;
+            let got = enhmetafile_bits(
+                |buffer| match buffer {
+                    None => records.len() as u32,
+                    Some(_) if fails => 0,
+                    Some(buffer) => {
+                        copies += 1;
+                        assert_eq!(buffer.len(), records.len());
+                        buffer.copy_from_slice(records);
+                        records.len() as u32
+                    }
+                },
+                limit,
+            );
+            (got, copies)
+        };
+        assert_eq!(read(&records, false, 40), (Some(records.clone()), 1));
+        assert_eq!(read(&records, false, 39), (None, 0));
+        assert_eq!(read(&[], false, 40), (None, 0));
+        assert_eq!(read(&records, true, 40), (None, 0));
     }
 
     #[test]

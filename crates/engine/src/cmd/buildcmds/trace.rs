@@ -1118,7 +1118,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         return Err(EngineError::Cancelled);
     }
     let id = s.edit(label, |d, sel| {
-        let src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
+        let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
         let mut image = if is_trace_group(&src) {
             src.children()
                 .and_then(|c| c.first())
@@ -1225,17 +1225,23 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let gid = d.alloc_id();
         let mut g = Node::group(gid, children);
         g.name = if expand { None } else { Some(TRACE_NAME.into()) };
-        // Tracing again keeps the tracing's own object settings: opacity, blend mode, its
-        // appearance items, visibility and lock.
-        if !expand && is_trace_group(&src) {
-            g.visible = src.visible;
-            g.locked = src.locked;
-            g.opacity = src.opacity;
-            g.blend = src.blend;
-            g.isolate = src.isolate;
-            g.knockout = src.knockout;
-            g.knockout_shape = src.knockout_shape;
-            g.appearance = src.appearance.clone();
+        // Tracing again keeps the tracing's note, tags and URL, including when expanding.
+        // Without expansion, it also keeps the tracing's other object settings.
+        if is_trace_group(&src) {
+            // The attributes move from `src`, this edit's own copy of the tracing, without another copy.
+            if src.extras().attrs.is_some() {
+                g.extras_mut().attrs = src.extras_mut().attrs.take();
+            }
+            if !expand {
+                g.visible = src.visible;
+                g.locked = src.locked;
+                g.opacity = src.opacity;
+                g.blend = src.blend;
+                g.isolate = src.isolate;
+                g.knockout = src.knockout;
+                g.knockout_shape = src.knockout_shape;
+                g.appearance = src.appearance.clone();
+            }
         }
         if !expand {
             // Tracing again keeps the object's view unless another is asked for, and the Split

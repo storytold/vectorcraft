@@ -190,7 +190,7 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let sample = sample_text(app);
     let out = show_picker(app, ui, tl!("Font Family"), &s.font_family, sample.as_deref());
     // The preview ends before the pick that ends it is applied.
-    apply_preview(app, out.edit.response.id, out.preview);
+    apply_preview(app, out.edit.response.id, out.preview, out.preview_style.as_deref());
     let style = out.picked_style;
     let mut applied = false;
     for event in out.edit.events {
@@ -227,8 +227,9 @@ pub(crate) fn apply_family(app: &mut VectorcraftApp, event: EditEvent<String>, s
 }
 
 /// Shows or ends the live preview of the row under the pointer or the keyboard on the selected text, in
-/// one interaction that leaves nothing in the history. `owner` is the picker that shows it.
-pub(crate) fn apply_preview(app: &mut VectorcraftApp, owner: egui::Id, preview: Preview<String>) {
+/// one interaction that leaves nothing in the history. `owner` is the picker that shows it; `style` is the
+/// style of a style row, and without one the family takes the closest style it has.
+pub(crate) fn apply_preview(app: &mut VectorcraftApp, owner: egui::Id, preview: Preview<String>, style: Option<&str>) {
     match preview {
         Preview::Shows(family) => {
             if app.font_preview_owner.is_none() {
@@ -239,7 +240,7 @@ pub(crate) fn apply_preview(app: &mut VectorcraftApp, owner: egui::Id, preview: 
                 }
             }
             app.font_preview_owner = Some(owner);
-            let (cmd, params) = font_command(app, &family, None);
+            let (cmd, params) = font_command(app, &family, style);
             if let Err(e) = app.session.preview(cmd, &params) {
                 app.ui.status = e.to_string();
             }

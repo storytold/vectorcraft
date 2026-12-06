@@ -80,6 +80,33 @@ fn idle(app: &mut VectorcraftApp, ctx: &egui::Context, n: usize) {
     }
 }
 
+/// A focused document canvas must use the app's artboard fit, whose zoom may exceed 100%.
+#[test]
+fn command_zero_fits_the_active_artboard_when_the_canvas_has_focus() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 120, "height": 80, "artboards": 2})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    let ctx = ready(&mut app);
+    app.view_mut().unwrap().artboard = 1;
+
+    app.run("view.fitArtboard", json!({})).unwrap();
+    idle(&mut app, &ctx, 12);
+    let fitted = app.view().unwrap();
+    let (zoom, center) = (fitted.zoom, fitted.center);
+    assert!(zoom > 1.0, "this artboard has room to grow past actual size: {zoom}");
+
+    app.run("view.setZoom", json!({"zoom": 50})).unwrap();
+    idle(&mut app, &ctx, 12);
+    focus_canvas(&mut app, &ctx);
+    assert!(app.view().unwrap().zoom < 1.0);
+    key_frame(&mut app, &ctx, tap(Key::Num0, cmd()));
+    idle(&mut app, &ctx, 12);
+
+    let fitted = app.view().unwrap();
+    assert!((fitted.zoom - zoom).abs() < 1e-6, "shortcut zoom {} should match the menu fit {zoom}", fitted.zoom);
+    assert_eq!(fitted.center, center, "fit the active artboard, not the whole document");
+}
+
 /// An app with a 200 × 200 document whose window has drawn its first frame, which builds the keymap the shortcut
 /// commands edit.
 fn new_app() -> VectorcraftApp {
@@ -377,6 +404,31 @@ fn tool_keys_choose_their_tools() {
         frame(&mut app, typed(key, mods, text));
         assert_eq!(app.session.tool_id(), tool, "{key:?} with {mods:?}");
     }
+}
+
+/// E with the Extend Path tool and no drag cycles the tool's shape; with another tool E still chooses Free Transform.
+#[test]
+fn e_with_the_extend_path_tool_cycles_its_shape_without_a_drag() {
+    let press_e = |tool: &str| {
+        let mut app = new_app();
+        let ctx = ready(&mut app);
+        app.select_tool(tool);
+        focus_canvas(&mut app, &ctx);
+        assert!(!app.session.tool_busy());
+        key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+        app
+    };
+    let app = press_e("selection");
+    assert_eq!(app.session.tool_id(), "freeTransform", "E's shortcut with a tool that does not use E");
+
+    let extend = vectorcraft_tools::addons::extend_path::ID;
+    let mut app = press_e(extend);
+    assert_eq!(app.session.tool_id(), extend, "E is the tool's key");
+    assert_eq!(app.session.tool_options()["mode"], "bezier", "E cycles straight to bezier");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+    assert_eq!(app.session.tool_options()["mode"], "arc", "a second E cycles on");
 }
 
 /// A tool bound to a key that types nothing, a panel and a command, and a held Cmd+= zooms on.

@@ -451,3 +451,80 @@ fn the_artboard_picker_leaves_restored_artboards_unchanged() {
         assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
     }
 }
+
+/// The picker keeps the document's canvas open under its modal layer (#10639): the canvas is not dimmed, so the live
+/// preview shows the true color, and the wheel over the canvas still scrolls the view.
+#[test]
+fn the_canvas_stays_open_under_the_picker() {
+    let step = |app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+    };
+    let (mut app, ctx) = app();
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    app.run("ui.colorPicker", json!({})).unwrap();
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    assert!(!app.color_dialogs.pickers.is_empty(), "the picker is open");
+    let at = app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    let before = app.canvas_view().unwrap().center;
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..5 {
+        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+    }
+    assert_ne!(app.canvas_view().unwrap().center, before, "the wheel over the canvas scrolls the view under the picker");
+    // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
+    let selected = app.session.doc().unwrap().selection.clone();
+    let press =
+        |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press(true)]);
+    step(&mut app, &ctx, vec![press(false)]);
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
+}
+
+#[test]
+fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
+    // The front document keeps the working CMYK profile; the script's document is assigned another.
+    let (mut app, _ctx) = app();
+    assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
+    let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let [r, g, b] = cms::for_document(None, Some(cms::FOGRA52_CMYK)).display_rgb(&color);
+    assert_eq!(open.start, Srgba::rgb(r, g, b), "the picker shows the color through the script document's profile");
+    assert_ne!(open.start, srgba(&color), "the front document's profile shows the color differently");
+    let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    assert_eq!(inks.settings().cmyk, cms::FOGRA52_CMYK, "the CMYK fields and gamut use the script document's profile");
+}
+
+#[test]
+fn a_script_picker_in_an_rgb_document_fills_cmyk_fields_in_the_scripts_profile() {
+    // An RGB document can carry its own CMYK profile; the picker's CMYK fields convert through it.
+    let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    let fields = picker_cmyk(false, Some(&inks)).map(|c| c.settings().cmyk.clone());
+    assert_eq!(fields.as_deref(), Some(cms::FOGRA52_CMYK), "the script document's CMYK profile, in an RGB document too");
+    assert!(picker_cmyk(false, None).is_none(), "the front RGB document keeps the built-in CMYK fields");
+}
+
+#[test]
+fn a_script_picker_opens_an_rgb_color_as_its_rgb_fields_read_it() {
+    // The RGB fields read channel values in the working RGB profile, so the opening swatch matches them.
+    let inks = script_inks(&(Some(cms::WIDE_GAMUT_RGB.to_string()), None));
+    let color = Color::rgb(0.5, 0.3, 0.2);
+    let [r, g, b] = inks.display_rgb(&color);
+    assert_ne!(Srgba::rgb(r, g, b), srgba(&color), "the two RGB profiles show the color differently");
+    assert_eq!(srgba_in(&color, Some(&inks)), srgba(&color), "the opening color and the RGB fields use one profile");
+}

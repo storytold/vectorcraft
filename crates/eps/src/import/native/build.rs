@@ -661,6 +661,9 @@ pub(super) fn build_weighing(
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
+    if let Some(texts) = texts {
+        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc)).into();
+    }
     Ok((doc, notes))
 }
 

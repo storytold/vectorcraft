@@ -31,6 +31,10 @@ impl<'a> Device<'a> for Builder<'_> {
         }
     }
 
+    fn set_overprint(&mut self, fill: bool, _stroke: bool, mode: u8) {
+        self.fill_overprint = (fill, mode);
+    }
+
     fn draw_path(&mut self, path: &BezPath, transform: Affine, paint: &craft::pdf::interpret::Paint<'a>, draw_mode: &PathDrawMode) {
         self.flush_glyphs();
         self.flush_type3();
@@ -220,7 +224,8 @@ impl<'a> Device<'a> for Builder<'_> {
                 }
                 let scale = mean_scale(transform);
                 let overprint = self.glyph_overprint(stroke.is_some());
-                if self.type_type3_glyph(t3, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
+                // Draw the glyph's artwork below when empty ActualText suppresses live text.
+                if !self.actual.textless() && self.type_type3_glyph(t3, transform * glyph_transform, scale, Some(paint), stroke.as_ref(), overprint) {
                     return;
                 }
                 self.flush_glyphs();
