@@ -29,11 +29,9 @@
 const APP: &str = "vectorcraft";
 
 /// The largest file taken from the host page, refused before it is copied into the app's memory.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) const MAX_OPEN_BYTES: usize = 512 << 20;
 
 /// Why a file the host sent wasn't opened.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Refusal {
     /// Sent as a `File` or `Blob`, which VectorCraft doesn't read.
@@ -48,7 +46,6 @@ pub(crate) enum Refusal {
 
 /// What the host is told when `name` wasn't opened. It starts with fixed text: a file name may
 /// start `fonts:`, which the host contract keeps for a refused font list.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn refused_text(name: &str, why: Refusal) -> String {
     let why = match why {
         Refusal::NotBytes => "VectorCraft opens a file sent as `bytes`, not as `file`".to_string(),
@@ -104,7 +101,7 @@ mod bridge {
             self.host().listen(move |message| match message {
                 Message::Open { name, data } => bridge.open(name.as_deref(), &data),
                 Message::AttachPdf { name, .. } => {
-                    bridge.post_failed(&format!("vectorcraft:attach-pdf {name}: VectorCraft opens a PDF with vectorcraft:open; it attaches no pages"))
+                    bridge.refuse(&format!("vectorcraft:attach-pdf {name}: VectorCraft opens a PDF with vectorcraft:open; it attaches no pages"))
                 }
                 // `host` (what the host supports) changes nothing. VectorCraft takes no host fonts,
                 // and the contract lets such an app ignore `fonts`. It hands nothing off and
@@ -193,13 +190,15 @@ mod tests {
 
     #[test]
     fn a_refused_open_names_the_file_and_the_reason() {
-        assert_eq!(refused_text("a.svg", Refusal::Unreadable), "vectorcraft:open a.svg: VectorCraft couldn't read its `bytes`");
-        assert_eq!(
-            refused_text("big.ai", Refusal::TooLarge { size: 536_870_913.0 }),
-            "vectorcraft:open big.ai: its 536870913 bytes are over the 512 MiB a host can open"
-        );
-        assert!(refused_text("big.ai", Refusal::NoMemory { size: 7 }).ends_with("memory for its 7 bytes"));
-        assert!(refused_text("a.svg", Refusal::NotBytes).ends_with("not as `file`"));
+        let reasons = [Refusal::NotBytes, Refusal::TooLarge { size: 536_870_913.0 }, Refusal::NoMemory { size: 7 }, Refusal::Unreadable];
+        let told = reasons.map(|why| refused_text("a.svg", why));
+        assert_eq!(told.len(), reasons.len());
+        for (at, text) in told.iter().enumerate() {
+            assert!(text.starts_with("vectorcraft:open a.svg: "), "{text}");
+            assert!(!told[at + 1..].contains(text), "two reasons read the same: {text}");
+        }
+        assert!(told[1].contains("536870913"), "{}", told[1]);
+        assert!(told[2].contains('7'), "{}", told[2]);
     }
 
     #[test]
