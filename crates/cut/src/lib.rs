@@ -166,6 +166,9 @@ pub struct Plan {
     /// The media's length when the job was given one ([`Limits::media_length_mm`]): HP-GL measures
     /// `y` up from it.
     pub media_length_mm: Option<f64>,
+    /// The media's width when the job was given one ([`Limits::media_width_mm`]): [`encode`]
+    /// checks the rounded coordinates against it.
+    pub media_width_mm: Option<f64>,
     /// What was left out or done only in part.
     pub warnings: Vec<String>,
 }
@@ -228,6 +231,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         travel_length_mm,
         bounds_mm,
         media_length_mm: options.limits.media_length_mm,
+        media_width_mm: options.limits.media_width_mm,
         warnings,
     })
 }
@@ -237,11 +241,36 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
 /// HP-GL is `y` up: its `y` is measured up from the media's bottom edge when the plan has the
 /// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
 /// edge. GP-GL keeps the media's own axes, feed first.
+///
+/// An error when a coordinate, rounded to the language's units, falls outside the media.
 pub fn encode(plan: &Plan, language: Language) -> Result<(Vec<u8>, Vec<String>), Error> {
+    check_rounded(plan, language)?;
     match language {
         Language::Hpgl => Ok(hpgl(plan)),
         Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?.to_stream(), Vec::new())),
     }
+}
+
+/// An error when the plan's box, with each coordinate rounded as `language` writes it, reaches
+/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses.
+fn check_rounded(plan: &Plan, language: Language) -> Result<(), Error> {
+    let per_mm = match language {
+        Language::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
+        Language::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
+    };
+    let q = |mm: f64| (mm * per_mm).round() / per_mm;
+    let [x0, y0, x1, y1] = plan.bounds_mm;
+    let (top, bottom) = match language {
+        // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
+        // the width is checked.
+        Language::Hpgl => match plan.media_length_mm {
+            Some(from) => (from - q(from - y0), from - q(from - y1)),
+            None => (y0, y1),
+        },
+        Language::Gpgl => (q(y0), q(y1)),
+    };
+    let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
+    check_media(&[q(x0), top, q(x1), bottom], &limits)
 }
 
 /// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and

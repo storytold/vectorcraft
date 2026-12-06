@@ -13907,7 +13907,8 @@ or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
 describes; the cutter's panel must be set to 0.1 mm steps). An HP-GL job with a coordinate outside -32,768 to 32,767
-units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. Without
+units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
+with a coordinate that, rounded to the language's units, falls outside `mediaWidth` or `mediaLength` is refused. Without
 `path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
 ranges, layout and order rules above are VectorCraft's own.
 

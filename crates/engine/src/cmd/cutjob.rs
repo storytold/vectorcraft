@@ -31,7 +31,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), language?: \"hpgl\"|\"gpgl\" (hpgl), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program; changes nothing in the document → {path?, dataBase64?, language, bytes, pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), language?: \"hpgl\"|\"gpgl\" (hpgl), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program, refusing a job whose coordinates, rounded to the language's units, fall outside mediaWidth or mediaLength; changes nothing in the document → {path?, dataBase64?, language, bytes, pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
