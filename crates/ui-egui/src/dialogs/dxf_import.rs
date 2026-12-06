@@ -418,7 +418,9 @@ impl StackDialog for DxfImportDialog {
                                                 .tooltip(named.clone())
                                                 .show(ui),
                                         };
-                                        if can_pick && Button::new(tl!("Locate…")).show(ui).clicked() {
+                                        // The import never reads a reference whose name is past the limit.
+                                        let readable = x.name.len() <= vectorcraft_cad::MAX_XREF_NAME;
+                                        if can_pick && readable && Button::new(tl!("Locate…")).show(ui).clicked() {
                                             locate = Some(i);
                                         }
                                     });
@@ -544,6 +546,13 @@ impl StackDialog for DxfImportDialog {
                     let Some(row) = self.xrefs.iter().find(|x| x.name.to_uppercase() == upper) else {
                         return Err(format!("field `xrefPaths`: the drawing has no external reference `{name}`"));
                     };
+                    // The import leaves out a reference whose full name is past the limit.
+                    if row.name.len() > vectorcraft_cad::MAX_XREF_NAME {
+                        return Err(format!(
+                            "field `xrefPaths`: external reference names longer than {} bytes are not read",
+                            vectorcraft_cad::MAX_XREF_NAME
+                        ));
+                    }
                     // A relative path is taken from the working folder, as the import takes it.
                     let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned());
                     match located.iter().find(|(n, _)| *n == row.name) {
@@ -839,6 +848,8 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
 /// A layout that can't be read gets an empty picture, so it isn't read again.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(windows) = app.dialogs() else { return };
+    // A stale preview that has ended lets go of its result now, whatever else this pump does.
+    windows.with(|h| h.get_mut::<DxfImportDialog>().map(DxfImportDialog::stale_preview_done));
     let ready = windows.with(|h| {
         let dialog = h.get_mut::<DxfImportDialog>()?;
         let (key, pending) = dialog.pending_preview.as_ref()?;
@@ -1560,7 +1571,7 @@ mod tests {
             (0, "EOF"),
         ]);
         let line = dxf(&[(0, "SECTION"), (2, "ENTITIES"), (0, "LINE"), (10, "0"), (20, "0"), (11, "10"), (21, "0"), (0, "ENDSEC"), (0, "EOF")]);
-        let (host_path, moved) = (dir.join("host.dxf"), dir.join("moved/plan.dxf"));
+        let (host_path, moved) = (dir.join("host.dxf"), dir.join("moved").join("plan.dxf"));
         std::fs::write(&host_path, host).unwrap();
         std::fs::write(&moved, line).unwrap();
         (host_path.to_string_lossy().into_owned(), moved.to_string_lossy().into_owned(), Gone(dir))
@@ -1611,6 +1622,31 @@ mod tests {
         set(&app, "xrefPaths", json!({}));
         pump(&mut app, &ctx);
         assert_eq!(host::fields(&app, KIND)["xrefs"][0]["found"], Value::Null);
+    }
+
+    #[test]
+    fn a_stale_preview_that_ended_is_let_go_while_the_current_one_runs() {
+        let (host_path, _moved, _gone) = missing_reference("stale-release");
+        let mut app = host::app();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let bytes = std::fs::read(&host_path).unwrap();
+        io::open_bytes(&mut app, &host_path, &bytes, Some(host_path.clone())).unwrap();
+        // The current choices' preview is still running, and a stale one has ended.
+        let (_running, pending) = std::sync::mpsc::channel();
+        let (ended, stale) = std::sync::mpsc::channel();
+        ended.send(None).unwrap();
+        app.dialogs().unwrap().with(|h| {
+            let dialog = h.get_mut::<DxfImportDialog>().unwrap();
+            let wanted = dialog.wanted_preview().unwrap();
+            dialog.pending_preview = Some((wanted, pending));
+            dialog.stale_preview = Some(stale);
+        });
+        pump(&mut app, &ctx);
+        app.dialogs().unwrap().with(|h| {
+            let dialog = h.get::<DxfImportDialog>().unwrap();
+            assert!(dialog.stale_preview.is_none(), "the ended stale preview's result is dropped");
+            assert!(dialog.pending_preview.is_some(), "the current preview keeps running");
+        });
     }
 
     #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
@@ -1808,6 +1844,40 @@ mod tests {
         let other = format!("{moved}.other");
         assert!(host::try_set(&app, KIND, "xrefPaths", json!({"PLAN": moved, "plan": other})).is_err());
         assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({"Plan": moved}));
+    }
+
+    #[test]
+    fn a_reference_named_past_the_limit_takes_no_path() {
+        let (_host_path, moved, gone) = missing_reference("xref-long");
+        let long = "P".repeat(vectorcraft_cad::MAX_XREF_NAME + 1);
+        let dxf = |pairs: &[(i32, &str)]| pairs.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect::<String>().into_bytes();
+        let host = dxf(&[
+            (0, "SECTION"),
+            (2, "BLOCKS"),
+            (0, "BLOCK"),
+            (2, &long),
+            (70, "4"),
+            (10, "0"),
+            (20, "0"),
+            (1, "plan.dxf"),
+            (0, "ENDBLK"),
+            (0, "ENDSEC"),
+            (0, "SECTION"),
+            (2, "ENTITIES"),
+            (0, "INSERT"),
+            (2, &long),
+            (10, "0"),
+            (20, "0"),
+            (0, "ENDSEC"),
+            (0, "EOF"),
+        ]);
+        let host_path = std::path::Path::new(&moved).with_file_name("long-host.dxf").to_string_lossy().into_owned();
+        std::fs::write(&host_path, &host).unwrap();
+        let mut app = host::app();
+        io::open_bytes(&mut app, &host_path, &host, Some(host_path.clone())).unwrap();
+        assert!(host::try_set(&app, KIND, "xrefPaths", json!({long: moved})).is_err(), "the import would never read it");
+        assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({}));
+        drop(gone);
     }
 
     #[test]
@@ -2147,7 +2217,7 @@ mod tests {
         }
         // A relative path is read from the working folder, in the preview as in the import.
         set(&app, "xrefPaths", json!({"Plan": "moved/plan.dxf"}));
-        let relative = std::env::current_dir().unwrap().join("moved/plan.dxf");
+        let relative = std::env::current_dir().unwrap().join("moved").join("plan.dxf");
         assert_eq!(host::fields(&app, KIND)["xrefPaths"], json!({"Plan": relative.to_string_lossy()}));
         set(&app, "xrefPaths", json!({"Plan": moved}));
         host::confirm(&mut app, KIND).unwrap();

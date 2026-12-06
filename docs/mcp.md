@@ -13098,7 +13098,11 @@ reference (`Plan|Rooms|Walls`) at the default lineweight draws at the `$LWDEFAUL
 (`rooms.dxf`). The DXF Import Options
 dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was
 found has no row. Locate… picks the drawing for a listed reference. A reference shows as found once the preview has read
-its drawing; a file that isn't there, isn't a drawing or is past the allowance shows as not found. OK waits while a
+its drawing; a file that isn't there, isn't a drawing or is past the allowance shows as not found. Until the preview
+finishes, a reference's status comes only from looking for a file at its stored path, so a file that is there shows as
+found even when the preview later finds that it isn't a drawing it can read. A reference nested more than 8 deep, or
+one whose full name (`Plan|Rooms`) is longer than 512 bytes, is left out with a warning before its path is read, and
+neither Locate… nor `xrefPaths` brings it in, even when the dialog lists it. OK waits while a
 Locate… picker is open, and takes the drawing it gave. The dialog reads located files in the file access scope it was
 opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
 Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the

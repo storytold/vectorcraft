@@ -19,10 +19,14 @@ pub const MAX_XREF_FILES: usize = 64;
 pub const MAX_XREF_BYTES: u64 = 256 << 20;
 /// The most external references one import looks for, found or not.
 pub const MAX_XREF_LOOKUPS: usize = 256;
+/// The longest full name (`Plan|Rooms`) of an external reference that is read, in bytes. Every
+/// block of the drawing it names is copied under that name.
+pub const MAX_XREF_NAME: usize = 512;
 
 const NESTED: &str = "external references nested more than 8 deep, or naming a drawing that holds them, are left out";
 const TOO_MANY: &str = "external references past 64 drawings or 256 MB in all are left out";
 const TOO_MANY_LOOKUPS: &str = "external references past the first 256 looked for are left out";
+const LONG_NAME: &str = "external references whose full names are longer than 512 bytes are left out";
 
 /// What [`Xrefs::read`] found at a path.
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +147,10 @@ impl<'o, 'r> Loader<'o, 'r> {
             if overlay && parent.is_some() {
                 continue;
             }
+            if prefix.len().saturating_add(name.len()) > MAX_XREF_NAME {
+                self.warn(LONG_NAME.into());
+                continue;
+            }
             let full = format!("{prefix}{name}");
             // A path given for this reference (one found where it was asked for) wins.
             let given = self.given.get(&full.to_uppercase()).cloned();
@@ -220,24 +228,35 @@ impl<'o, 'r> Loader<'o, 'r> {
 /// Draw each file of `files` (children after their parents) in its parent's block, the imported
 /// drawing being `root`; `drawings` are the files' drawings, in the same order.
 pub(super) fn attach<'a>(root: &mut Drawing<'a>, files: &[File], drawings: Vec<Drawing<'a>>) {
+    // The points per unit each drawing is read in (children after their parents): a unitless
+    // referenced drawing is in the unit of the drawing that references it.
+    let root_points = unit_points(&root.header, None);
+    let mut points: Vec<f64> = Vec::with_capacity(files.len());
+    for (f, d) in files.iter().zip(&drawings) {
+        let inherited = f.parent.and_then(|p| points.get(p).copied()).unwrap_or(root_points);
+        points.push(unit_points(&d.header, Some(inherited)));
+    }
     let mut drawings: Vec<Option<Drawing<'a>>> = drawings.into_iter().map(Some).collect();
     for i in (0..files.len()).rev() {
         let (Some(f), Some(child)) = (files.get(i), drawings.get_mut(i).and_then(Option::take)) else { continue };
+        let host_points = f.parent.and_then(|p| points.get(p).copied()).unwrap_or(root_points);
+        let child_points = points.get(i).copied().unwrap_or(host_points);
         let parent = match f.parent {
             None => Some(&mut *root),
             Some(p) => drawings.get_mut(p).and_then(Option::as_mut),
         };
         if let Some(parent) = parent {
-            let scale = unit_ratio(parent.header.insunits, child.header.insunits);
+            let scale = if host_points > 0.0 { child_points / host_points } else { 1.0 };
             parent.attach(&f.block, child, scale, Some(&f.path));
         }
     }
 }
 
-/// Units of a drawing in `host` units per unit of one in `child` units (1 when either is unitless).
-fn unit_ratio(host: i64, child: i64) -> f64 {
-    match (super::build::insunits_points(host), super::build::insunits_points(child)) {
-        (Some(h), Some(c)) if h > 0.0 => c / h,
-        _ => 1.0,
-    }
+/// Points per unit of a drawing with header `h`. A unitless drawing is in `inherited` (the unit of
+/// the drawing that references it); the unitless imported drawing is in the unit the import reports
+/// for it: inches when its `$MEASUREMENT` is imperial, millimetres otherwise.
+fn unit_points(h: &super::reader::Header, inherited: Option<f64>) -> f64 {
+    super::build::insunits_points(h.insunits).or(inherited).unwrap_or_else(|| {
+        if h.measurement == Some(0) { vectorcraft_doc::Unit::Inches.points() } else { vectorcraft_doc::Unit::Millimeters.points() }
+    })
 }

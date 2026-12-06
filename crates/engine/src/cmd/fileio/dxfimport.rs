@@ -67,7 +67,19 @@ pub(super) fn options(cmd: &str, p: Option<&Value>) -> Result<ImportOptions> {
         return Err(bad(cmd, format!("dxf xrefPaths: `{name}` must name an external reference and give a file's path")));
     }
     // A relative path is taken from the working folder, as the path of the file opened is.
-    let xref_paths = given.into_iter().map(|(n, p)| (n, super::absolute_path(&p))).collect();
+    let xref_paths: Vec<(String, String)> = given.into_iter().map(|(n, p)| (n, super::absolute_path(&p))).collect();
+    // Reference names match in any case, so two names that differ only in case must give one file.
+    // On Windows `\` and `/` both separate folders, so they spell the same file.
+    let spelled = |p: &str| if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
+    let mut by_name: BTreeMap<String, String> = BTreeMap::new();
+    for (name, path) in &xref_paths {
+        let path = spelled(path);
+        if let Some(other) = by_name.insert(name.to_uppercase(), path.clone())
+            && other != path
+        {
+            return Err(bad(cmd, format!("dxf xrefPaths: `{name}` names a reference another entry gives a different file")));
+        }
+    }
     Ok(ImportOptions {
         layout: q.layout.filter(|l| !l.trim().is_empty()),
         fit: q.fit.unwrap_or(d.fit),
@@ -96,19 +108,46 @@ pub fn import_drawing(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> st
     vectorcraft_cad::import_with(bytes, o, &Xrefs { path: path.as_deref(), read: &read_xref, given: &read_given_xref, identity: &file_identity })
 }
 
-/// Import a preview, keeping referenced DWG conversions for the dialog's later reads.
+/// The most bytes of DXF the referenced DWG conversions a preview keeps may hold together
+/// ([`import_drawing_held`]).
+pub const MAX_HELD_BYTES: usize = 512 << 20;
+
+/// Import a preview, keeping referenced DWG conversions for the dialog's later reads, up to
+/// [`MAX_HELD_BYTES`] of DXF: Open or Place converts the others again.
 pub fn import_drawing_held(
     bytes: &[u8],
     o: &ImportOptions,
     path: Option<&str>,
 ) -> std::result::Result<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>), String> {
-    let held = std::cell::RefCell::new(Vec::new());
+    import_drawing_held_within(bytes, o, path, MAX_HELD_BYTES)
+}
+
+/// [`import_drawing_held`], keeping conversions of at most `budget` bytes of DXF together.
+pub(super) fn import_drawing_held_within(
+    bytes: &[u8],
+    o: &ImportOptions,
+    path: Option<&str>,
+    budget: usize,
+) -> std::result::Result<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>), String> {
+    // Conversions past the budget are held until the import has read them, then let go.
+    let held = std::cell::RefCell::new((Vec::new(), 0usize, Vec::new()));
     let keep = |file: XrefFile| {
         if let XrefFile::Read { bytes, .. } = &file
             && vectorcraft_cad::dwg::is_dwg(bytes)
             && let Ok(conversion) = vectorcraft_cad::dwg::hold(bytes)
         {
-            held.borrow_mut().push(conversion);
+            let mut held = held.borrow_mut();
+            // A drawing referenced again shares the conversion already kept: it is charged once.
+            let shared = held.0.iter().any(|h: &vectorcraft_cad::dwg::Held| h.same(&conversion));
+            let total = held.1.saturating_add(conversion.dxf_len());
+            if shared {
+                held.2.push(conversion);
+            } else if total <= budget {
+                held.1 = total;
+                held.0.push(conversion);
+            } else {
+                held.2.push(conversion);
+            }
         }
         file
     };
@@ -123,11 +162,21 @@ pub fn import_drawing_held(
             identity: &file_identity,
         },
     )?;
-    Ok((imported, held.into_inner()))
+    let (kept, _, _read_once) = held.into_inner();
+    Ok((imported, kept))
 }
 
-/// The file at `path` with links and `..` resolved, or `path` when it can't be resolved.
+/// The identity of the file at `path`: on Unix its device and inode, so every name of one file
+/// (a hard link included) gives the same identity; elsewhere the path with links and `..` resolved.
+/// `path` itself when the file can't be looked up.
 fn file_identity(path: &str) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(m) = std::fs::metadata(path) {
+            return format!("file:{}:{}", m.dev(), m.ino());
+        }
+    }
     std::fs::canonicalize(path).ok().and_then(|p| p.into_os_string().into_string().ok()).unwrap_or_else(|| path.to_string())
 }
 

@@ -231,6 +231,18 @@ pub struct Held {
     _converted: Arc<Converted>,
 }
 
+impl Held {
+    /// How many bytes of DXF the held conversion keeps in memory.
+    pub fn dxf_len(&self) -> usize {
+        self._converted.dxf.len()
+    }
+
+    /// Whether `self` and `other` hold the same conversion.
+    pub fn same(&self, other: &Held) -> bool {
+        Arc::ptr_eq(&self._converted, &other._converted)
+    }
+}
+
 /// Convert `bytes` (a DWG drawing), or take the conversion already kept, and keep it while the
 /// returned [`Held`] exists → the conversion's error when it fails.
 pub fn hold(bytes: &[u8]) -> Result<Held, String> {

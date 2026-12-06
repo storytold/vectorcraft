@@ -123,6 +123,27 @@ fn reference_cycles_compare_file_identities_through_symlinked_folders() {
 }
 
 #[test]
+#[cfg(unix)]
+fn reference_cycles_compare_file_identities_through_hard_links() {
+    // plan.dxf references the host through a hard link: another name for the same file.
+    let drawing = |stored: &str| {
+        let blocks = [(0, "BLOCK"), (2, "Plan"), (70, "4"), (10, "0"), (20, "0"), (1, stored), (0, "ENDBLK")];
+        let entities =
+            [(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0"), (0, "INSERT"), (8, "0"), (2, "Plan"), (10, "0"), (20, "0")];
+        dxf(&blocks, &entities)
+    };
+    let dir = Folder::new("cycle-hard-link");
+    let host_path = dir.write("host.dxf", &drawing("plans/plan.dxf"));
+    let link = dir.0.join("link.dxf");
+    std::fs::hard_link(&host_path, &link).unwrap();
+    dir.write("plans/plan.dxf", &drawing(&link.to_string_lossy()));
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": host_path})).unwrap();
+    assert!(warnings(&r).iter().any(|w| w.contains("naming a drawing that holds them")), "{r}");
+    assert_eq!(symbols(&s), ["Plan"], "the host isn't attached inside its reference");
+}
+
+#[test]
 fn a_missing_reference_warns_and_a_given_path_reads_it() {
     let dir = Folder::new("given");
     let moved = dir.write("plans/moved.dxf", &plan());
@@ -145,6 +166,65 @@ fn xref_paths_must_name_a_reference_and_a_file() {
         let e = Session::new().execute("document.open", &json!({"path": path, "dxf": {"xrefPaths": bad}}));
         assert!(e.is_err(), "{bad}");
     }
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_preview_keeps_referenced_dwg_conversions_only_within_its_budget() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let dir = Folder::new("held-budget");
+    dir.write("plan.dwg", &craft_dwg::dxf_to_dwg_as(&plan(), "AC1018").unwrap());
+    let path = dir.write("host.dxf", &host("plan.dwg"));
+    let bytes = std::fs::read(&path).unwrap();
+    let o = vectorcraft_cad::ImportOptions::default();
+    let (all, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), usize::MAX).unwrap();
+    assert_eq!(held.len(), 1, "a conversion within the budget is kept");
+    assert_eq!(all.document.symbols.len(), 1);
+    let (none, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), 0).unwrap();
+    assert!(held.is_empty(), "a conversion past the budget isn't kept");
+    assert_eq!(none.document.symbols.len(), 1, "the referenced drawing still comes in");
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_dwg_referenced_twice_is_charged_once_against_the_budget() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let dir = Folder::new("held-shared");
+    // big.dwg converts to more DXF than small.dwg.
+    let big = dxf(
+        &[],
+        &[(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0"), (0, "LINE"), (8, "0"), (10, "0"), (20, "5"), (11, "10"), (21, "5")],
+    );
+    dir.write("big.dwg", &craft_dwg::dxf_to_dwg_as(&big, "AC1018").unwrap());
+    dir.write("small.dwg", &craft_dwg::dxf_to_dwg_as(&plan(), "AC1018").unwrap());
+    let block =
+        |name: &'static str, file: &'static str| vec![(0, "BLOCK"), (2, name), (70, "4"), (10, "0"), (20, "0"), (3, name), (1, file), (0, "ENDBLK")];
+    let mut blocks = block("A", "small.dwg");
+    blocks.extend(block("B", "small.dwg"));
+    blocks.extend(block("C", "big.dwg"));
+    let mut entities = vec![];
+    for name in ["A", "B", "C"] {
+        entities.extend([(0, "INSERT"), (8, "0"), (2, name), (10, "0"), (20, "0")]);
+    }
+    let path = dir.write("host.dxf", &dxf(&blocks, &entities));
+    let bytes = std::fs::read(&path).unwrap();
+    let o = vectorcraft_cad::ImportOptions::default();
+    let (_, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), usize::MAX).unwrap();
+    let sizes: Vec<usize> = held.iter().map(vectorcraft_cad::dwg::Held::dxf_len).collect();
+    let (big_len, small_len) = (sizes.iter().copied().max().unwrap(), sizes.iter().copied().min().unwrap());
+    assert!(big_len > small_len, "{sizes:?}");
+    let (_, held) = dxfimport::import_drawing_held_within(&bytes, &o, Some(&path), big_len + small_len).unwrap();
+    let kept: Vec<usize> = held.iter().map(vectorcraft_cad::dwg::Held::dxf_len).collect();
+    assert!(kept.contains(&big_len) && kept.contains(&small_len), "both drawings fit when the shared one is charged once: {kept:?}");
+}
+
+#[test]
+fn xref_paths_may_not_give_one_reference_two_files() {
+    // Reference names match whatever their case, so `Plan` and `PLAN` name the same reference.
+    let e = dxfimport::options("document.open", Some(&json!({"xrefPaths": {"Plan": "/a.dxf", "PLAN": "/b.dxf"}})));
+    assert!(e.is_err(), "two files for one reference were taken");
+    let o = dxfimport::options("document.open", Some(&json!({"xrefPaths": {"Plan": "/a.dxf", "PLAN": "/a.dxf"}}))).unwrap();
+    assert_eq!(o.xref_paths.len(), 2);
 }
 
 #[cfg(unix)]

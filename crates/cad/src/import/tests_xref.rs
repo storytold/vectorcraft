@@ -573,6 +573,65 @@ fn a_drawing_in_another_unit_comes_in_at_the_imported_drawings_scale() {
 }
 
 #[test]
+fn a_unitless_reference_is_in_the_unit_of_the_drawing_that_references_it() {
+    // The host is in millimetres; unitless (imperial) a.dxf references b.dxf in centimetres. a.dxf
+    // is read in millimetres, so b.dxf's 10 cm are 100 mm.
+    let host = drawing(&[(9, "$INSUNITS"), (70, "4")], &[], &xref_block("A", "a.dxf", "4"), &insert("A", "0", "0"));
+    let a = drawing(&[(9, "$INSUNITS"), (70, "0"), (9, "$MEASUREMENT"), (70, "0")], &[], &xref_block("B", "b.dxf", "4"), &insert("B", "0", "0"));
+    let b = drawing(&[(9, "$INSUNITS"), (70, "5")], &[], &[], WALL);
+    let o = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(1.0), center: false, ..ImportOptions::default() };
+    let r = Disk::new(&[("a.dxf", a), ("b.dxf", b)]).import(&host, &o);
+    let (_, outer) = instance(&r.document);
+    let mut inner = vec![];
+    symbol(&r.document, "A").walk(&mut |n: &Node| {
+        if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+            inner.push(*xf);
+        }
+    });
+    let [inner] = inner[..] else { panic!("{inner:?}") };
+    let (a0, b0) = ends(symbol(&r.document, "A|B"));
+    let xf = outer * inner;
+    let len = (xf * b0).distance(xf * a0);
+    assert!((len - Unit::Millimeters.points() * 100.0).abs() < 1e-6, "{len}");
+}
+
+#[test]
+fn a_reference_with_a_full_name_past_the_limit_is_not_read() {
+    let long = "P".repeat(xref::MAX_XREF_NAME + 1);
+    let host = drawing(&[], &[], &xref_block(&long, "plan.dxf", "4"), &[(0, "INSERT"), (8, "0"), (2, &long), (10, "0"), (20, "0")]);
+    let disk = Disk::new(&[("plan.dxf", drawing(&[], &[], &[], WALL))]);
+    let r = disk.import(&host, &points());
+    assert!(disk.asked.borrow().is_empty(), "the drawing isn't looked for: {:?}", disk.asked.borrow());
+    assert!(r.warnings.iter().any(|w| w.contains("longer than 512 bytes")), "{:?}", r.warnings);
+    // A name at the limit is read.
+    let fits = "P".repeat(xref::MAX_XREF_NAME);
+    let host = drawing(&[], &[], &xref_block(&fits, "plan.dxf", "4"), &[(0, "INSERT"), (8, "0"), (2, &fits), (10, "0"), (20, "0")]);
+    let r = disk.import(&host, &points());
+    assert!(names(&r.document).contains(&fits.as_str()), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_unitless_drawing_is_read_in_the_unit_its_measurement_names() {
+    // A unitless metric host is in millimetres: plan.dxf's 10 cm are 100 mm. A unitless plan.dxf
+    // keeps its numbers, whatever its `$MEASUREMENT`.
+    let metric = [(9, "$INSUNITS"), (70, "0"), (9, "$MEASUREMENT"), (70, "1")];
+    let host = drawing(&metric, &[], &xref_block("Plan", "plan.dxf", "4"), &insert("Plan", "0", "0"));
+    let o = ImportOptions { unit: Some(Unit::Millimeters), scale: Some(1.0), center: false, ..ImportOptions::default() };
+    for (plan_header, want_mm) in [
+        (vec![(9, "$INSUNITS"), (70, "5")], 100.0),
+        (vec![(9, "$INSUNITS"), (70, "0"), (9, "$MEASUREMENT"), (70, "0")], 10.0),
+        (vec![(9, "$INSUNITS"), (70, "0"), (9, "$MEASUREMENT"), (70, "1")], 10.0),
+    ] {
+        let plan = drawing(&plan_header, &[], &[], WALL);
+        let r = Disk::new(&[("plan.dxf", plan)]).import(&host, &o);
+        let (_, xf) = instance(&r.document);
+        let (a, b) = ends(symbol(&r.document, "Plan"));
+        let len = (xf * b).distance(xf * a);
+        assert!((len - Unit::Millimeters.points() * want_mm).abs() < 1e-6, "{plan_header:?}: {len}");
+    }
+}
+
+#[test]
 fn a_referenced_drawings_default_lineweight_draws_its_own_art() {
     // The host draws the default at 0.25 mm, plan.dxf at 0.50 mm: a line at the default and one on
     // a layer at the default both come in 0.50 mm wide, and a line at 0.13 mm keeps its width.
