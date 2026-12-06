@@ -15,6 +15,20 @@ impl VectorcraftApp {
         }
     }
 
+    /// Open the URL [`Self::open_url`] asked for: a `file:` URL with the host's
+    /// [`Services::open_file_url`](crate::Services::open_file_url) when it has one, any other URL
+    /// (and a `file:` URL without that service) as egui's `OpenUrl` in a new tab.
+    pub(crate) fn open_pending_url(&mut self, ctx: &egui::Context, url: String) {
+        let file = url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"));
+        if file && let Some(open) = self.services.open_file_url.as_mut() {
+            if let Err(error) = open(&url) {
+                log::warn!("could not open {url:?}: {error}");
+            }
+            return;
+        }
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
+
     /// Open `url`, which came from a document (an object's URL attribute), in the browser:
     /// [`browsable_url`]s only.
     pub(crate) fn open_document_url(&mut self, url: &str) -> Result<(), String> {
@@ -120,5 +134,67 @@ impl VectorcraftApp {
             // never acted on.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((last + 2.0 - now).clamp(0.0, 2.0)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VectorcraftApp;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// An app whose host opens `file:` URLs by recording them in the returned list.
+    fn app_opening_files() -> (VectorcraftApp, Rc<RefCell<Vec<String>>>) {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&opened);
+        let services = crate::Services {
+            open_file_url: Some(Box::new(move |url: &str| {
+                seen.borrow_mut().push(url.to_owned());
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        (VectorcraftApp::new(vectorcraft_engine::Session::new(), services), opened)
+    }
+
+    /// The URLs the next frame of `app` asked egui to open.
+    fn opened_in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<String> {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx()));
+        out.textures_delta.clear();
+        out.platform_output
+            .commands
+            .into_iter()
+            .filter_map(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A file the app wrote opens through the host once, outside egui's links, which the UI
+    /// runtime's link opener would drop; a web link still goes to egui.
+    #[test]
+    fn a_written_file_opens_through_the_host_and_a_web_link_through_egui() {
+        let (mut app, files) = app_opening_files();
+        let ctx = crate::testing::ui_context();
+
+        app.open_url("FILE:///tmp/out.pdf");
+        assert!(opened_in_frame(&mut app, &ctx).is_empty(), "the file URL is not handed to egui");
+        assert_eq!(*files.borrow(), ["FILE:///tmp/out.pdf"], "the host opens the file URL");
+        assert!(opened_in_frame(&mut app, &ctx).is_empty());
+        assert_eq!(files.borrow().len(), 1, "a frame without a request opens nothing again");
+
+        app.open_link("help.discord");
+        assert_eq!(opened_in_frame(&mut app, &ctx), ["https://discord.gg/artcraft"]);
+        assert_eq!(files.borrow().len(), 1, "a web link does not reach the file opener");
+    }
+
+    /// Without the host's file opener (the web build), a `file:` URL goes to egui as before.
+    #[test]
+    fn without_a_file_opener_a_file_url_goes_to_egui() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.open_url("file:///tmp/out.svg");
+        assert_eq!(opened_in_frame(&mut app, &ctx), ["file:///tmp/out.svg"]);
     }
 }

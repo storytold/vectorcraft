@@ -1,6 +1,6 @@
 //! DXF through the commands: `document.open` with the DXF options, `document.dxfInfo`,
 //! File → Place of a drawing (fitted, centred or at its origin), the format table, binary files,
-//! and a drawing `document.export` wrote opened again.
+//! a drawing `document.export` wrote opened again, and the image files a drawing links to.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
@@ -184,6 +184,33 @@ fn dxf_is_readable_and_detected_by_content() {
     assert!(r["readable"].as_array().unwrap().contains(&json!("dxf")));
 }
 
+/// A DXF drawing copied in a file manager pastes as its objects at 1:1, centred where the paste
+/// puts it; data that isn't a DXF drawing, and a format `clipboard.importCad` doesn't read, are
+/// refused.
+#[test]
+fn a_copied_dxf_drawing_pastes_as_its_objects() {
+    use crate::cmd::clipboard::{BITMAP, DXF, PASTE_ORDER, TEXT, file_flavour};
+    let dxf = plan();
+    assert_eq!(file_flavour("plan.dxf", &dxf, &PASTE_ORDER), Some(DXF));
+    assert_eq!(file_flavour("plan.txt", &dxf, &PASTE_ORDER), Some(DXF), "the content tells");
+    assert_eq!(file_flavour("plan.dxf", &dxf, &[TEXT, BITMAP]), None, "not when only text or a bitmap is asked for");
+    assert_eq!(file_flavour("plan.dxf", b"a note, not a drawing", &PASTE_ORDER), None, "by its bytes, not its name");
+    let mut s = page();
+    let r = s.execute("clipboard.importCad", &json!({"dataBase64": b64(&dxf), "format": "dxf"})).unwrap();
+    assert!(r["count"].as_u64().is_some_and(|n| n > 0), "{r}");
+    s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let pasted: Vec<_> = doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).collect();
+    let b = pasted.iter().fold(None, |b, n| vectorcraft_geom::union_opt(b, n.geometric_bounds())).unwrap();
+    assert!((b.width() - 200.0 * MM).abs() < 1e-6 && (b.height() - 100.0 * MM).abs() < 1e-6, "{b:?}");
+    assert!((b.center().x - 300.0).abs() < 1e-6 && (b.center().y - 200.0).abs() < 1e-6, "{b:?}");
+    let mut refused = |p: Value| s.execute("clipboard.importCad", &p).unwrap_err().to_string();
+    let plot = b64(b"IN;SP1;PA0,0;PD100,0;");
+    assert!(refused(json!({"dataBase64": plot, "format": "dxf"})).contains("isn't a DXF drawing"));
+    assert!(refused(json!({"dataBase64": b64(&dxf), "format": "svg"})).contains("format must be"));
+    assert!(refused(json!({"dataBase64": b64(&dxf)})).contains("format must be"));
+}
+
 /// A document of one 600 × 400 artboard.
 fn page() -> Session {
     let mut s = Session::new();
@@ -240,4 +267,103 @@ fn a_drawing_export_writes_opens_again() {
     // The export's origin is the artboard's bottom-left: the art keeps its place above it.
     let union = all.iter().copied().reduce(|a, b| a.union(b)).unwrap();
     assert!((union.width() - 350.0).abs() < 2.0 && (union.y1 - h + 200.0).abs() < 2.0, "{union:?} on {h}");
+}
+
+/// A folder of a drawing linking `img\photo.png`, a 30 × 20 pixel PNG beside it, and `gone.png`,
+/// which isn't there (removed when dropped).
+struct Linked(std::path::PathBuf);
+
+impl Linked {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("vectorcraft-dxfimage-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        let img = craft_image_codecs::Image::from_raw(
+            30,
+            20,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            [230u8, 20, 20, 255].repeat(600),
+        )
+        .unwrap();
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        std::fs::write(dir.join("img").join("photo.png"), png).unwrap();
+        let image = |def: &'static str, x: &'static str| {
+            vec![(0, "IMAGE"), (8, "0"), (10, x), (20, "0"), (11, "1"), (21, "0"), (12, "0"), (22, "1"), (13, "30"), (23, "20"), (340, def)]
+        };
+        let mut pairs: Vec<(i32, &str)> = vec![(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, "AC1015"), (0, "ENDSEC")];
+        pairs.extend([(0, "SECTION"), (2, "ENTITIES")]);
+        pairs.extend(image("1F", "0"));
+        pairs.extend(image("2A", "100"));
+        pairs.extend([(0, "ENDSEC"), (0, "SECTION"), (2, "OBJECTS")]);
+        pairs.extend([(0, "IMAGEDEF"), (5, "1F"), (1, r"img\photo.png"), (10, "30"), (20, "20")]);
+        pairs.extend([(0, "IMAGEDEF"), (5, "2A"), (1, "gone.png"), (10, "30"), (20, "20")]);
+        pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+        let text: String = pairs.iter().map(|(c, v)| format!("{c:>3}\n{v}\n")).collect();
+        std::fs::write(dir.join("plan.dxf"), text).unwrap();
+        Self(dir)
+    }
+
+    fn drawing(&self) -> String {
+        self.0.join("plan.dxf").to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Linked {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The images of the active document: each one's link's file name, size, and whether its pixels
+/// are its file's (not the placeholder).
+fn images(s: &Session) -> Vec<(String, (u32, u32), bool)> {
+    let st = s.doc().unwrap();
+    let mut out = vec![];
+    st.doc.visit_images(|_, im| {
+        let read = st.doc.images.get(&im.key).is_some_and(|b| !b.is_proxy());
+        out.push((im.link.as_ref().map(|l| l.name().to_string()).unwrap_or_default(), (im.width, im.height), read));
+    });
+    out
+}
+
+#[test]
+fn opening_a_drawing_reads_its_images_from_its_folder_and_warns_of_missing_ones() {
+    let dir = Linked::new("open");
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": dir.drawing()})).unwrap();
+    assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("gone.png".to_string(), (30, 20), false)]);
+    let missing = r["missingLinks"].as_array().unwrap();
+    assert_eq!(missing.iter().map(|m| m["name"].as_str()).collect::<Vec<_>>(), [Some("gone.png")], "{r}");
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.contains("'gone.png' wasn't found")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("photo.png")), "{warnings:?}");
+}
+
+#[test]
+fn placing_a_drawing_reads_its_images_from_its_folder_and_warns_of_missing_ones() {
+    let dir = Linked::new("place");
+    let mut s = page();
+    let r = s.execute("file.place", &json!({"path": dir.drawing(), "dxf": {"unit": "pt", "scale": 1}})).unwrap();
+    assert_eq!(images(&s), [("photo.png".to_string(), (30, 20), true), ("gone.png".to_string(), (30, 20), false)]);
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.iter().any(|w| w.contains("'gone.png' wasn't found")), "{warnings:?}");
+}
+
+#[test]
+fn placing_a_drawing_keeps_missing_links_anchored_to_its_folder() {
+    let source = Linked::new("place-missing-source");
+    let destination = Linked::new("place-missing-destination");
+    let mut s = page();
+    s.doc_mut().unwrap().path = Some(destination.0.join("art.vectorcraft").to_string_lossy().into_owned());
+    s.execute("file.place", &json!({"path": source.drawing(), "dxf": {"unit": "pt", "scale": 1}})).unwrap();
+    let mut missing = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| {
+        if let Some(link) = im.link.as_ref().filter(|link| link.name() == "gone.png") {
+            missing.push(std::path::PathBuf::from(&link.path));
+        }
+    });
+    assert_eq!(missing, [source.0.join("gone.png")]);
+    assert!(missing[0].is_absolute());
+    assert!(!missing[0].starts_with(&destination.0));
 }

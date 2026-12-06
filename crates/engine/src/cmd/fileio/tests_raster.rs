@@ -229,6 +229,31 @@ fn png_says_it_is_srgb_unless_embed_icc_is_false() {
     assert!(f["options"].get("embedIcc").is_some(), "png lists embedIcc");
 }
 
+/// WebP, lossless or lossy, holds the sRGB profile in an `ICCP` chunk unless `embedIcc` is false,
+/// in Export As and in Export for Screens' `settings.webp`, without a note on an unused option.
+#[test]
+fn webp_embeds_the_srgb_profile_unless_embed_icc_is_false() {
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+    let has_iccp = |file: &[u8]| file.windows(4).any(|w| w == b"ICCP");
+    for lossless in [true, false] {
+        let on = s.execute("document.export", &json!({"format": "webp", "lossless": lossless})).unwrap();
+        assert!(has_iccp(&b64(&on)), "lossless {lossless}");
+        let off = s.execute("document.export", &json!({"format": "webp", "lossless": lossless, "embedIcc": false})).unwrap();
+        assert!(!has_iccp(&b64(&off)), "lossless {lossless}");
+        assert_eq!(off["warnings"], json!([]), "lossless {lossless}: embedIcc is a WebP option");
+    }
+    let screens = |s: &mut Session, settings: Value| {
+        let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "webp"}], "settings": settings})).unwrap();
+        b64(&r["files"][0])
+    };
+    assert!(has_iccp(&screens(&mut s, json!({}))));
+    assert!(!has_iccp(&screens(&mut s, json!({"webp": {"embedIcc": false}}))));
+    let r = s.execute("document.formats", &json!({})).unwrap();
+    let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "webp").unwrap();
+    assert!(f["options"].get("embedIcc").is_some(), "webp lists embedIcc");
+}
+
 #[test]
 fn formats_list_the_raster_options() {
     let mut s = Session::new();

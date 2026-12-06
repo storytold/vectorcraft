@@ -163,6 +163,13 @@ impl AutomationRoots {
         within(&self.read, &other.read) && within(&self.write, &other.write)
     }
 
+    /// Whether these roots and `other` let the same files be read: each read root of either lies
+    /// inside a read root of the other.
+    pub(crate) fn same_reads(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&other.read, &self.read)
+    }
+
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
     pub fn describe(&self) -> String {
         let list = |roots: &[Root]| {
@@ -329,6 +336,23 @@ impl ScopeHandle {
     /// from the gate in both or in neither.
     pub fn same(&self, other: &Self) -> bool {
         self.2 == other.2 && self.covers(other) && other.covers(self)
+    }
+
+    /// Whether this scope and `other` let the same files be read: the same script gates, reads
+    /// exempt from them in both or in neither, and read roots that each lie inside the other's
+    /// ([`AutomationRoots::same_reads`]). Write roots are not compared.
+    pub fn same_reads(&self, other: &Self) -> bool {
+        let gates = match (&self.1, &other.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let roots = match (self.roots(), other.roots()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.same_reads(&b),
+            _ => false,
+        };
+        gates && self.2 == other.2 && roots
     }
 
     /// Run `f` in the captured scope.
@@ -609,6 +633,7 @@ pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
 
 /// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
 /// is in force ([`with_write_guard`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn writes_checked() -> bool {
     current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
@@ -640,7 +665,7 @@ pub(crate) fn finish_recording_writes(succeeded: bool) -> Vec<String> {
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
-fn resolve(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("automation path rejected: path is empty".into());
     }

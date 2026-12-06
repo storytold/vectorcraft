@@ -128,7 +128,7 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
             static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
         }
         return match RENDERER.with(|r| render_thumb(&mut r.borrow_mut(), &doc, &node, side)) {
-            Some(img) => ThumbRender::Ready(crate::canvas::color_image(&img)),
+            Some(img) => ThumbRender::Ready(crate::canvas::color_image_owned(img)),
             None => ThumbRender::Blank,
         };
     }
@@ -141,7 +141,7 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        Ok(img.map_or(LoadedPicture::Blank, |img| LoadedPicture::Image(crate::canvas::color_image(&img))))
+        Ok(img.map_or(LoadedPicture::Blank, |img| LoadedPicture::Image(crate::canvas::color_image_owned(img))))
     }))
 }
 
@@ -309,8 +309,8 @@ fn light_row(n: &Node, quick: Option<bool>, doc: &Document) -> bool {
 }
 
 /// The thumbnail of `n` (`px` pixels square) as `r` renders it, on the UI thread or a lane.
-fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, n: &Node, px: u32) -> Option<vectorcraft_render::Rendered> {
-    r.render_node_thumbnail_with(doc, n, px, None, &thumb_options())
+fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, n: &Node, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
+    r.render_node_thumbnail_words_with(doc, n, px, None, &thumb_options())
 }
 
 #[cfg(test)]
@@ -598,7 +598,7 @@ mod tests {
         let ThumbRender::Later(job) = rendered(doc, n, &request) else { panic!("a heavy node is made on a lane") };
         let Ok(LoadedPicture::Image(there)) = job(&Cancel::new()) else { panic!("the job draws the node") };
         let here = render_thumb(&mut vectorcraft_render::Renderer::new(), doc, n, request.side).expect("this thread draws the node");
-        let here = crate::canvas::color_image(&here);
+        let here = crate::canvas::color_image_owned(here);
         assert!(here.pixels.iter().any(|p| p.a() > 0), "the thumbnail shows the art");
         assert_eq!((there.size, &there.pixels), (here.size, &here.pixels), "the same pixels");
     }
@@ -641,5 +641,19 @@ mod tests {
         assert_ne!(before.revision(&key, &request), after.revision(&key, &request), "a changed node is a new picture");
         assert!(matches!(before.render(&key, &request), ThumbRender::Ready(_)));
         assert!(matches!(after.render(&key, &request), ThumbRender::Later(_)), "and a long path is made on a lane");
+    }
+
+    #[test]
+    fn a_rows_thumbnail_is_handed_to_its_image_without_a_copy() {
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let (doc, n) = doc_with(|id| rect(id.0));
+        crate::canvas::clear_handed_over();
+        let ThumbRender::Ready(here) = rendered(&doc, &n, &request) else { panic!("a small object's thumbnail is made at once") };
+        crate::canvas::assert_handed_over(&here, "a thumbnail made here");
+        let (doc, n) = doc_with(|id| path(id.0, 50_000));
+        let ThumbRender::Later(job) = rendered(&doc, &n, &request) else { panic!("a long path is made on a lane") };
+        crate::canvas::clear_handed_over();
+        let Ok(LoadedPicture::Image(there)) = job(&Cancel::new()) else { panic!("the job draws the node") };
+        crate::canvas::assert_handed_over(&there, "a thumbnail made on a lane");
     }
 }

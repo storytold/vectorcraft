@@ -551,7 +551,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** COLR and SVG glyphs go with type that geometry effects reshape, into Expand Appearance and EMF/WMF
   export, where the type's outlines used to leave them out; bitmap glyphs (emoji) too, as images that hold their
   own pixels until a document takes them in; estimate unchanged.
-- **Done:** spell check (#4936): engine (`text.spelling.check` and `text.spelling.suggest` on craft-proof); custom dictionary and Ignore All (`text.spelling.addWord`, `removeWord`, `changeWord`, `dictionary`, `ignoreAll`); Auto Spell Check (`edit.autoSpellCheck`) with red wavy underlines and canvas context menu suggestions, Ignore All and Add to Dictionary; Edit › Edit Custom Dictionary…; and modal Check Spelling dialog (Edit › Spelling › Check Spelling…, and Spelling › Check Spelling… in the canvas context menu of type, `ui.checkSpelling`) with sentence context, suggestions list, "Change to" edit, Ignore, Ignore All, Change, Change All, Add to Dictionary, Done, Cancel, and keyboard navigation; Language packs for languages other than English, read from the Craft apps' shared font store, with `proof.packs`, `proof.installPack` and `proof.removePack` (a Preferences page to install them and the missing-pack bar remain). Estimate unchanged.
+- **Done:** spell check (#4936): engine (`text.spelling.check` and `text.spelling.suggest` on craft-proof); custom dictionary and Ignore All (`text.spelling.addWord`, `removeWord`, `changeWord`, `dictionary`, `ignoreAll`); Auto Spell Check (`edit.autoSpellCheck`) with red wavy underlines and canvas context menu suggestions, Ignore All and Add to Dictionary; Edit › Edit Custom Dictionary…; and modal Check Spelling dialog (Edit › Spelling › Check Spelling…, and Spelling › Check Spelling… in the canvas context menu of type, `ui.checkSpelling`) with sentence context, suggestions list, "Change to" edit, Ignore, Ignore All, Change, Change All, Add to Dictionary, Done, Cancel, and keyboard navigation; Language packs for languages other than English, read from the Craft apps' shared font store, with `proof.packs`, `proof.installPack` and `proof.removePack` ; Edit › Preferences › Language Packs lists them (size, what each provides, licence) with Install, Remove, progress and errors, and a dismissible bar over the canvas offers a pack when the downloaded list contains one for a document language without a dictionary (`proof.packs` `missing`); the person's own click turns downloading on, an injected one never does; the web build has no packs yet (craft-libs#745). Estimate unchanged.
 - **Missing:** CJK vertical
   composition (custom mojikumi sets and the Mojikumi Settings dialog), Middle Eastern
   features beyond bidi, digit types, Character Direction and Kashidas (a split caret; the Middle Eastern & South Asian composers are done, #4935),
@@ -870,8 +870,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   character and paragraph attributes, their links to each other and the stories they form, its character and
   paragraph styles, the installed fonts, and each document's variables, data sets and variable libraries.
   `Document.pathItems` makes paths and reads and changes their points, colors, stroke options and transforms.
-  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile` and `app.open`, read a
-  document's `fullName`, `path` and `saved`, and close it with `Document.close`.
+  Scripts save, export and open documents with `Document.saveAs`, `Document.exportFile`,
+  `Document.exportForScreens` and `app.open`, read a document's `fullName`, `path` and `saved`, and close it with
+  `Document.close`.
   Scripts also have each document's linked and embedded images (`placedItems` and `rasterItems`, with `PlacedItem`
   and `RasterItem`), and trace them with `trace()`, which gives the Image Trace object as a `PluginItem` with its
   `TracingObject` and `TracingOptions`; the tracing options VectorCraft has no setting for are still missing.
@@ -1013,9 +1014,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G18 Generative AI features
 
+- **Done:** Concept to Vector in part: Window › Concept to Vector makes 1 to 5 styles of one selected image
+  side by side and inserts the ticked ones beside it as one undo step (`conceptVector.*`). Providers plug in
+  by id (`crates/engine/src/concept_vector.rs`), and a request to any provider makes up to 8 variations; the
+  only provider is built in and makes five offline Image Trace styles.
 - **Missing:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
-  Concept to Vector, Prompt to Edit, Rewrite Text. Adobe's run on its cloud models; ours would be a pluggable
-  provider.
+  Concept to Vector's prompt-led generation and raster output, Prompt to Edit, Rewrite Text. In the reference
+  app these run on cloud models; ours would be a pluggable provider.
 - **Needs:** an owner decision on models and providers.
 - **Estimate:** 30–60 h after that decision.
 
@@ -1064,6 +1069,7 @@ trap, and the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages giv
 | Date | Change | Summary |
 |---|---|---|
 | 2026-12-02 | minor | G16: Web: Gujarati can be selected as the interface language; the web fetches Noto Sans Gujarati when the interface needs it (`crates/text/web-fonts.txt`, `demand`), as it does Noto Sans Devanagari for Hindi. Status/error messages remain partial. Scores and estimates unchanged. |
+| 2026-12-02 | minor | G4 type: Language packs UI (#4936): Edit › Preferences › Language Packs lists the installed packs and the packs on the downloadable list (size, spelling, hyphenation, licence) with Install, Remove, progress and errors; a dismissible missing-pack bar over the canvas offers Install when the downloaded list has a pack for a document language without a dictionary, or Get Language Pack before the list is fetched; `proof.packs` reports `missing`; only the person's own click turns downloading on; not on the web (craft-libs#745); scores and estimates unchanged. |
 | 2026-11-27 | minor | G4 type: Language packs (#4936): spelling and hyphenation read the packs installed in the Craft apps' shared font store, and `proof.packs`, `proof.installPack` and `proof.removePack` list, install and remove them (installs need downloading on, which only the person turns on); a Preferences page to install them and the missing-pack bar remain; scores and estimates unchanged. |
 | 2026-11-24 | minor | G12: History row context menus use shared Craft List and Menu controls after rebasing onto the panel migration. App-specific actions retain the chosen snapshot across pending edits and dismiss on document switches; keyboard context requests and focus restoration use the shared runtime. Regression cases retained (#8845); scores and estimates unchanged. |
 | 2026-11-23 | minor | Gradient stop editor: a compact Color-tab menu offers Grayscale Slider, RGB Sliders, HSB Sliders, CMYK Sliders and Web Color Sliders, sharing the Color panel mode and conversion behavior (#7918). Choosing a mode keeps the editor open; Escape closes the menu first. Scores and estimates unchanged. |

@@ -48,6 +48,12 @@ write-fonts = "0.48"
 # The craft-fonts face types of the tables `build.rs` writes (`CRAFT_FONTS`, and `SERVED_FONTS` on the web).
 craft-fonts-build = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# The fonts registered in the registry, compared by the font database's change check while the
+# font catalog's own check leaves them out (src/fontdb/dirs.rs); MIT OR Apache-2.0, already in the
+# build through the font catalog.
+windows-registry = "0.6"
+
 [build-dependencies]
 # Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).
 craft-fonts-build = { workspace = true }

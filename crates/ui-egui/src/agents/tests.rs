@@ -54,8 +54,10 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
 }
 
 /// One request from an agent's client through the link's server, answered by the app's frames: the client
-/// thread hands its reply back over a channel, and the app runs a pass while it waits.
+/// thread hands its reply back over a channel, and the app runs passes until that reply arrives. The
+/// client's own call timeout ends a call the app never answers with an error, so the reply always comes.
 fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, method: &str, params: Value) -> Result<Value, String> {
+    use std::sync::mpsc::TryRecvError;
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let mut c = client.take().expect("a connected client");
     let sent = method.to_owned();
@@ -64,15 +66,18 @@ fn agent_request(app: &mut VectorcraftApp, client: &mut Option<ControlClient>, m
         let r = c.call(&sent, params);
         let _ = done.send((c, r));
     });
-    for _ in 0..2000 {
+    loop {
         app.run_control(&ctx);
         app.poll_input(&ctx);
-        if let Ok((c, r)) = reply.recv_timeout(std::time::Duration::from_millis(5)) {
-            *client = Some(c);
-            return r;
+        match reply.try_recv() {
+            Ok((c, r)) => {
+                *client = Some(c);
+                return r;
+            }
+            Err(TryRecvError::Empty) => std::thread::yield_now(),
+            Err(TryRecvError::Disconnected) => panic!("the client thread for {method:?} stopped without a reply"),
         }
     }
-    panic!("the app did not answer {method:?}")
 }
 
 // With the launcher's switch naming VectorCraft, the window serves agents on loopback and publishes
@@ -114,6 +119,28 @@ fn with_the_switch_off_nothing_listens() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[test]
+fn agent_folders_reaches_the_window_with_unusable_saved_roots() {
+    let base = folders("agent-folders-window");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
+    app.run("prefs.agents", json!({"readRoot": s(base.join("in/a.svg"))})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    super::sync(&mut app, &ctx);
+    let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
+    let token = std::fs::read_to_string(&connection.token_file).unwrap();
+    let mut client = Some(ControlClient::connect(([127, 0, 0, 1], connection.port).into(), token.trim()).unwrap());
+
+    for params in [json!({}), Value::Null] {
+        let answer = agent_request(&mut app, &mut client, "agent.folders", params).unwrap();
+        assert_eq!(answer.get("read_folder"), Some(&Value::Null), "{answer}");
+        assert_eq!(answer.get("write_folder"), Some(&Value::Null), "{answer}");
+        assert_ne!(answer.get("unrestricted"), Some(&Value::Bool(true)), "{answer}");
+    }
+    let unexpected = agent_request(&mut app, &mut client, "agent.folders", json!({"unexpected": true}));
+    assert!(unexpected.as_ref().is_err_and(|e| e.contains("takes no parameters")), "{unexpected:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // `prefs.agents` saves the person's settings, refuses unknown keys, and refuses every change from a
 // confined request: agents can't widen their own folders.
 #[test]
@@ -131,5 +158,49 @@ fn prefs_agents_saves_and_agents_cannot_change_it() {
     assert_eq!(saved.lock().unwrap().len(), 1, "nothing more was saved");
     // Reading them is fine.
     assert!(file_access::confine(Some(&roots), || app.run("prefs.agents", json!({}))).is_ok());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// `agent.folders` answers with the roots the request runs inside: roots that grant nothing (a saved
+// folder the window can't use) list no folder.
+#[test]
+fn agent_folders_reports_the_roots_a_request_runs_inside() {
+    let base = folders("agent-folders");
+    let roots = AutomationRoots::new(&[&base.join("in")], &[&base.join("out")]).unwrap().unwrap();
+    let answer = super::folders(Some(&roots));
+    assert!(answer["read_folder"].as_str().is_some_and(|f| f.ends_with("in")), "{answer}");
+    assert!(answer["write_folder"].as_str().is_some_and(|f| f.ends_with("out")), "{answer}");
+    assert!(answer.get("read_folders").is_none(), "{answer}");
+    let two = AutomationRoots::new(&[&base.join("in"), &base.join("outside")], &[&base.join("out")]).unwrap().unwrap();
+    let answer = super::folders(Some(&two));
+    assert_eq!(answer["read_folders"].as_array().map(Vec::len), Some(2), "{answer}");
+    assert!(answer.get("write_folders").is_none(), "{answer}");
+    let none = super::folders(Some(&AutomationRoots::none()));
+    assert_eq!((&none["read_folder"], &none["write_folder"]), (&Value::Null, &Value::Null), "{none}");
+    assert_eq!(super::folders(None)["unrestricted"], true);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// A control client started without automation roots runs unconfined, and it still can't change the
+// agent settings: only the person sets them.
+#[test]
+fn prefs_agents_refuses_changes_from_an_unconfined_control_client() {
+    let base = folders("prefs-unconfined");
+    let (app, saved) = app_with_agents(&base, AgentSwitch::fixed(true, false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = app.with_control(rx);
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    let mut request = |params: Value| {
+        let (req, reply) = craft::automation::ControlRequest::new("engine.execute", json!({"command": "prefs.agents", "params": params}));
+        tx.send(req).unwrap();
+        app.run_control(&ctx);
+        reply.try_recv().unwrap()
+    };
+    let widened = request(json!({"readRoot": s(base.clone())}));
+    assert_eq!(widened["ok"], false, "{widened}");
+    assert!(widened["error"].as_str().is_some_and(|e| e.contains("can't change the agent settings")), "{widened}");
+    assert!(saved.lock().unwrap().is_empty(), "nothing was saved");
+    let read = request(json!({}));
+    assert_ne!(read["ok"], false, "{read}");
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -68,6 +68,7 @@ mod single_instance;
 mod system_fonts;
 mod tablet;
 mod window_frame;
+mod window_system;
 mod windows_alt_codes;
 #[cfg(windows)]
 mod windows_cores;
@@ -91,7 +92,6 @@ use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::{TitleBarPref, decide_for};
 use craft::window::restore::Store;
-use craft::window::system::SystemWindows;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -117,20 +117,9 @@ const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 /// framework maximizes the window when its default size would not fit the current screen.
 fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
     use craft::behavior::placement::{Defaults, Placement, place};
-    use craft::behavior::{Monitor, MonitorKey};
     use winit::dpi::{LogicalSize, PhysicalPosition};
 
-    let handles: Vec<_> = window.available_monitors().collect();
-    let monitors: Vec<_> = handles
-        .iter()
-        .map(|monitor| {
-            let size = monitor.size();
-            let size = [size.width, size.height];
-            let position = monitor.position();
-            Monitor::new(MonitorKey::new(monitor.name().unwrap_or_default(), size), [position.x, position.y], size, monitor.scale_factor() as f32)
-        })
-        .collect();
-    let home = window.current_monitor().or_else(|| window.primary_monitor()).and_then(|monitor| handles.iter().position(|m| *m == monitor));
+    let (monitors, home) = window_system::monitor_layout(window).unwrap_or_default();
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
@@ -258,6 +247,10 @@ struct App {
     min_frame: Option<std::time::Duration>,
     /// When the last frame started, after its wait for [`Self::min_frame`].
     last_frame_began: Option<std::time::Instant>,
+    /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
+    /// renderer of a start with no Metal adapter has none (#11042).
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    metal_layers: bool,
 }
 
 /// `vectorcraft --help`. Headless work (convert, run, MCP) is `vectorcraft-cli`'s.
@@ -437,6 +430,17 @@ fn opens_through_xwayland(pref: Option<&str>) -> bool {
 fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
     let backend = if forced_to_x11 { Backend::X11 } else { detected };
     ShellInfo::current().backend(backend)
+}
+
+/// The UI runtime's install spec for the main window: the app's id, and every `http`, `https` or `mailto` link the
+/// app asks to open (Help menu, About, credits, the updater, an object's URL) handed to `open_link`, which is
+/// [`host_services::open_link`] in the app.
+fn main_window_spec(
+    shell_info: ShellInfo,
+    windows: Arc<dyn craft::window::system::WindowSystem>,
+    open_link: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+) -> InstallSpec {
+    InstallSpec::new(shell_info, windows).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
 }
 
 /// The nightly channel this build is, as a string for the log.
@@ -799,9 +803,19 @@ fn main() -> std::process::ExitCode {
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
+    // Floating panels and dialogs that draw their own title bar stay borderless on Windows, as the
+    // main window does (`window_frame`, #10797).
+    #[cfg(all(windows, feature = "wgpu"))]
+    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(window_frame::Hooks)), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
+        // wgpu, except on macOS when Metal listed no adapter that could show the window and the
+        // app started again on the OpenGL renderer (#11042).
+        options.renderer = gpu::start_renderer();
+        if options.renderer != eframe::Renderer::Wgpu {
+            log::warn!("Metal listed no graphics adapter that could show the window: drawing with OpenGL");
+        }
         // One frame queued, not two: the canvas is rasterized on the CPU and the GPU only
         // composites it, so the window answers the pointer a frame sooner (#444).
         // `--present-mode` and `--frame-latency` change it for a launch, and Low-Latency Drawing
@@ -881,10 +895,11 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = InstallSpec::new(shell_info, Arc::new(SystemWindows))
-                    .app_id(vectorcraft_ui_egui::os_window::app_id())
-                    .placement(Arc::new(Mutex::new(placement)))
-                    .frame(decision);
+                // A pen or a finger in contact counts as the primary button (`windows_stylus`).
+                let spec =
+                    main_window_spec(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())), host_services::open_link)
+                        .placement(Arc::new(Mutex::new(placement)))
+                        .frame(decision);
                 let spec = match start_pen(&winit_window) {
                     Some(pen) => spec.pen(pen),
                     None => spec,
@@ -980,7 +995,9 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    if gpu::software_start() {
+                    // On macOS wgpu draws a fallback start only when `WGPU_BACKEND` or
+                    // `WGPU_ADAPTER_NAME` names the graphics, and then it draws on the GPU (#11042).
+                    if gpu::software_start() && !cfg!(target_os = "macos") {
                         // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
                         app.status(format!(
                             "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
@@ -1010,6 +1027,20 @@ fn main() -> std::process::ExitCode {
                     app.graphics_adapter = Some(summary);
                     let (loss, ctx) = (graphics_loss.clone(), cc.egui_ctx.clone());
                     rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+                }
+                // Metal listed no adapter that could show the window, so the app started again on
+                // the OpenGL renderer (#11042).
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                if let Some(gl) = &cc.gl {
+                    use eframe::glow::HasContext as _;
+                    let version = gl.version();
+                    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
+                    log::info!("rendering with {summary}");
+                    created.created(&cc.egui_ctx);
+                    app.status(format!(
+                        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
+                    ));
+                    app.graphics_adapter = Some(summary);
                 }
                 // The hang report and Help › Copy Troubleshooting Info (`hang_watch`).
                 // The surface settings the options asked for; the driver resolves the present mode.
@@ -1127,6 +1158,8 @@ fn main() -> std::process::ExitCode {
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
+                    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                    metal_layers: cc.wgpu_render_state.is_some(),
                 }))
             }),
         )

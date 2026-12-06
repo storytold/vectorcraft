@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Rect};
+use vectorcraft_geom::{FillRule, PathData, Point, Rect, SubPath};
 
 use crate::*;
 
@@ -209,6 +209,33 @@ fn exclude_makes_compound() {
     two_rects(&mut s);
     let r = ids(&s.execute("object.pathfinder.exclude", &json!({})).unwrap());
     assert!((area_of(&s, r[0]) - 15000.0).abs() < 1.0);
+}
+
+#[test]
+fn divide_over_work_budget_preserves_art_and_selection() {
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let line = s.execute("shape.line", &json!({"x1": -10, "y1": -10, "x2": 110, "y2": 110})).unwrap();
+    let cutter = NodeId(line["id"].as_u64().unwrap());
+    // The existing pathops work-budget fixture uses 1,500 overlapping lines.
+    // Put them in one open path so the setup only makes two document objects.
+    let line = SubPath::polyline(&[Point::new(-10.0, -10.0), Point::new(110.0, 110.0)], false);
+    s.edit("complex cutter", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(cutter).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::new(vec![line; 1_500]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [square.0, cutter.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute("object.pathfinder.divide", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("too many segments or pieces"), "{error}");
+    let state = s.doc().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&state.doc, &before), "the original document must be restored");
+    assert_eq!(state.selection, selection);
+    assert_eq!(state.history.undo.len(), undo);
 }
 
 #[test]

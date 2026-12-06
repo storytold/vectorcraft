@@ -1624,7 +1624,7 @@ fn the_smooth_tools_fidelity_label_is_one_line_beside_its_field() {
         let labels = tree.with_role(craft::ui::contract::Role::LABEL);
         assert!(labels.iter().any(|key| tree.name_of(*key) == Some("Fidelity:")), "the label is in the access tree");
         let run = |text: &str| fx.texts().iter().find(|t| t.text == text).cloned().unwrap_or_else(|| panic!("no `{text}` painted"));
-        let (label, value) = (run("Fidelity:"), run("2.50 px"));
+        let (label, value) = (run("Fidelity:"), run(&crate::tests::regional_text("2.50 px")));
         assert!(label.rect.height() < 2.0 * value.rect.height(), "the label is one line: {:?}", label.rect);
         assert!((label.baseline - value.baseline).abs() <= 1.0, "the label sits on the field's baseline: {label:?} {value:?}");
     });
@@ -2244,4 +2244,32 @@ fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
     let surface = outlines.iter().find(|o| o.1 != accent).unwrap_or_else(|| panic!("the surface paints its own border: {outlines:?}"));
     assert_eq!(edged.0, surface.0, "the accent outline lies on the surface's own border");
+}
+
+/// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
+/// on the left side of the window.
+#[test]
+fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let rect = id(app.run("shape.rectangle", json!({"x": 240, "y": 120, "width": 120, "height": 80, "radius": 10})).unwrap());
+    select(&mut app, &[rect]);
+    on_canvas(&mut app, |rig| {
+        let button = rig.target("Shape Properties").expect("Shape Properties button");
+        assert!(button.rect.left() > 100.0, "taskbar button {:?} sits past the left edge", button.rect);
+        rig.click("Shape Properties");
+        let headings = rig.painted("Rectangle Properties:");
+        assert_eq!(headings.len(), 1, "Rectangle Properties heading appears once: {headings:?}");
+        let heading = headings[0];
+        assert!(
+            heading.bottom() <= button.rect.top() + 2.0 || heading.top() >= button.rect.bottom() - 2.0,
+            "popover {heading:?} opens above or below {:?}",
+            button.rect
+        );
+        assert!(
+            (heading.center().x - button.rect.center().x).abs() < 200.0 && heading.left() > 40.0,
+            "popover {heading:?} anchors horizontally near {:?}, not on the left side",
+            button.rect
+        );
+    });
 }

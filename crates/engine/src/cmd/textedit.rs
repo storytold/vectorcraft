@@ -2249,6 +2249,7 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
             st.selection.prune(&st.doc);
             super::globaledit::follow_history(st);
             st.revision += 1;
+            st.rollbacks += 1;
             return Ok(json!({"removed": true}));
         }
     }
