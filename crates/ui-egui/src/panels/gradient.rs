@@ -531,6 +531,24 @@ pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Valu
     true
 }
 
+/// Whether the Location gesture whose preview is open moves stop `index` of the gradient behind the active proxy.
+pub(crate) fn location_scrub_moves(app: &VectorcraftApp, index: usize) -> bool {
+    let Some(stops) = current(app).map(|g| g.gradient.stops) else { return false };
+    scrub_of(app).is_some_and(|s| owns_location_interaction(s, app) && scrub_at(s, &stops) == Some(index))
+}
+
+/// After stop `index`, which the open Location gesture moves ([`location_scrub_moves`]), is recolored, the gesture
+/// tracks the recolored stop, so its later passes and values find the stop instead of treating it as lost.
+pub(crate) fn follow_recolored_location_stop(app: &mut VectorcraftApp, index: usize) {
+    let Some(stops) = current(app).map(|g| g.gradient.stops) else { return };
+    let Some(stop) = stops.get(index).cloned() else { return };
+    if let Some(s) = app.ui.gradient_panel.location_scrub.as_mut() {
+        s.at = index;
+        s.stop = stop;
+        s.stops = stops;
+    }
+}
+
 // ---------- shared edits ----------
 
 /// The icon segments of `entries`: value, icon and tooltip (also the segment's name).

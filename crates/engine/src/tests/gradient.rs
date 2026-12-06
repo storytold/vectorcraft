@@ -549,6 +549,35 @@ fn an_armed_stop_pick_samples_into_the_stop_a_preview_shows() {
     assert_eq!(pick(&mut s), (Some(0), true), "the selected stop after the cancel");
 }
 
+/// An Eyedropper pick armed for a stop of the Shape Builder's fill gradient has no stop to sample into once the
+/// active proxy shows the stroke's gradient, even while a preview shows a stop of that stroke gradient.
+#[test]
+fn an_armed_stop_pick_ignores_a_previewed_stop_of_another_gradient() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let v = crate::ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "stops": stops})).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed for the fill gradient's stop");
+    let armed = s.gradient_owner();
+    s.fill_active = false;
+    assert_ne!(s.gradient_owner(), armed, "the active proxy shows the stroke's gradient");
+    let pick = |s: &mut Session| s.with_tool_cx(v, |_, cx| (cx.gradient_stop, cx.tool_paints));
+    s.begin_interaction("Gradient").unwrap();
+    assert!(s.preview_stop(Some(1)));
+    assert_eq!(s.shown_stop(), Some(1), "the preview shows a stroke stop");
+    assert_eq!(pick(&mut s), (None, true), "the pick armed for the fill gradient has no stroke stop to sample into");
+}
+
 #[test]
 fn annotator_gestures_edit_the_gradient_as_single_undo_steps() {
     let (mut s, id) = annotated();

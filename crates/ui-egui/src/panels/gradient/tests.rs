@@ -2855,3 +2855,22 @@ fn a_location_scrub_during_a_preview_showing_a_moved_stop_tracks_that_stop() {
     assert_eq!(app.session.shown_stop(), Some(2));
     assert!(app.session.in_interaction(), "the joined preview stays open");
 }
+
+/// A Color drag on the stop an open Location gesture moved past its neighbor recolors that stop on every update, and
+/// the panel's passes between the updates keep finding the recolored stop instead of treating it as lost.
+#[test]
+fn a_color_drag_during_a_location_gesture_keeps_recoloring_the_moved_stop() {
+    use crate::panels::color::{Target as ColorTarget, apply as apply_color, target_now};
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert_eq!(app.session.shown_stop(), Some(2), "the gray stop moved past its neighbor");
+    for (hex, phase) in [("#ff0000", Live::Dragging), ("#00ff00", Live::Dragging), ("#0000ff", Live::Released)] {
+        assert!(!end_lost_location_scrub(&mut app), "the panel's pass finds the moved stop before {hex}");
+        let tgt = target_now(&app);
+        assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the drag targets the moved stop before {hex}");
+        apply_color(&mut app, &tgt, Color::from_hex(hex).unwrap(), phase, false);
+    }
+    let hexes: Vec<String> = fill(&app).gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#ffffff", "#404040", "#0000ff", "#000000"], "only the moved stop takes the drag's colors");
+}
