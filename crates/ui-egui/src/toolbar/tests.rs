@@ -913,3 +913,306 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     assert!(proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
 }
+
+/// Selecting Direct Selection (via flyout click, press-and-hold, or shortcut) in Basic/Advanced,
+/// single/double-column, HiDPI, and scrolled layouts keeps every visible tool slot icon painted
+/// with a live, un-freed, non-zero-alpha texture.
+#[test]
+fn selecting_direct_selection_keeps_tool_icons_visible() {
+    use egui::epaint::{ImageData, Shape};
+    use std::collections::HashMap;
+
+    let has_visible_alpha = |img: &ImageData| -> bool {
+        match img {
+            ImageData::Color(c) => c.pixels.iter().any(|p| p.a() > 0),
+        }
+    };
+
+    let mut live_textures: HashMap<egui::TextureId, bool> = HashMap::new();
+    let run_tracked = |app: &mut VectorcraftApp,
+                       ctx: &egui::Context,
+                       time: f64,
+                       events: Vec<Event>,
+                       size: egui::Vec2,
+                       live: &mut HashMap<egui::TextureId, bool>|
+     -> (Vec<Node>, egui::FullOutput) {
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, size));
+        let mut out = crate::testing::part_frame_uploads(
+            app,
+            ctx,
+            egui::RawInput { time: Some(time), events, screen_rect, ..Default::default() },
+            |app, ui| {
+                app.tick(ui.ctx());
+                app.ui(ui);
+            },
+        );
+        for (id, deltas) in &out.textures_delta.set {
+            for delta in deltas {
+                let visible = has_visible_alpha(&delta.image);
+                live.entry(*id).and_modify(|v| *v |= visible).or_insert(visible);
+            }
+        }
+        for id in &out.textures_delta.free {
+            live.remove(id);
+        }
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.take().map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default();
+        (nodes, out)
+    };
+
+    let check_all_slots_have_live_icons = |app: &VectorcraftApp,
+                                           nodes: &[Node],
+                                           out: &egui::FullOutput,
+                                           live: &HashMap<egui::TextureId, bool>,
+                                           label: &str| {
+        let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the Tools rail is drawn");
+        let slot_rects: Vec<egui::Rect> =
+            cells(app, nodes).into_iter().filter(|r| r.top() >= rail.top() - 0.5 && r.bottom() <= rail.bottom() + 0.5).collect();
+        assert!(!slot_rects.is_empty(), "{label}: expected tool slots");
+        let painted = crate::tests::labels::painted_shapes(&out.shapes);
+        let mut missing = Vec::new();
+        for (idx, cell) in slot_rects.iter().enumerate() {
+            let inner = cell.shrink(2.0);
+            let mut has_live_icon = false;
+            for (shape, transform, clip) in &painted {
+                if !clip.intersects(inner) {
+                    continue;
+                }
+                match shape {
+                    Shape::Mesh(mesh) => {
+                        let bounds = *transform * mesh.calc_bounds();
+                        if bounds.intersects(inner)
+                            && mesh.texture_id != egui::TextureId::default()
+                            && live.get(&mesh.texture_id).copied().unwrap_or(false)
+                            && mesh.vertices.iter().any(|v| v.color.a() > 0)
+                        {
+                            has_live_icon = true;
+                            break;
+                        }
+                    }
+                    Shape::Rect(r) => {
+                        let bounds = *transform * r.rect;
+                        if bounds.intersects(inner)
+                            && r.fill_texture_id() != egui::TextureId::default()
+                            && live.get(&r.fill_texture_id()).copied().unwrap_or(false)
+                        {
+                            has_live_icon = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !has_live_icon {
+                missing.push((idx, *cell));
+            }
+        }
+        assert!(missing.is_empty(), "{label}: {} of {} tool slots had no live visible icon texture: {missing:?}", missing.len(), slot_rects.len());
+    };
+
+    let mut app = app_with(300, 300);
+    let ctx = reader();
+    let size = egui::vec2(1523.0, 900.0);
+
+    let mut t = 0.0;
+    for _ in 0..4 {
+        let (nodes, out) = run_tracked(&mut app, &ctx, t, vec![], size, &mut live_textures);
+        if t > 0.1 {
+            check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "initial");
+        }
+        t += 0.05;
+    }
+
+    // 1. Right-click Selection slot to open flyout, then click Direct Selection.
+    let (nodes, _) = run_tracked(&mut app, &ctx, t, vec![], size, &mut live_textures);
+    let sel_rect = tool_rect(&nodes, "selection");
+    let pos = sel_rect.center();
+    let rbtn = |pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    run_tracked(&mut app, &ctx, t + 0.05, vec![Event::PointerMoved(pos), rbtn(true)], size, &mut live_textures);
+    let (nodes, out) = run_tracked(&mut app, &ctx, t + 0.10, vec![rbtn(false)], size, &mut live_textures);
+    check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "flyout-open");
+
+    let direct_rect = tool_rect(&nodes, "directSelection");
+    let dpos = direct_rect.center();
+    let lbtn = |p, pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    run_tracked(&mut app, &ctx, t + 0.15, vec![Event::PointerMoved(dpos), lbtn(dpos, true)], size, &mut live_textures);
+    run_tracked(&mut app, &ctx, t + 0.20, vec![lbtn(dpos, false)], size, &mut live_textures);
+
+    // Move pointer away onto canvas and run several frames.
+    for k in 0..8 {
+        let (nodes, out) = run_tracked(
+            &mut app,
+            &ctx,
+            t + 0.25 + f64::from(k) * 0.05,
+            vec![Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            size,
+            &mut live_textures,
+        );
+        check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, &format!("after-direct-frame-{k}"));
+    }
+    assert_eq!(app.session.tool_id(), "directSelection");
+
+    // 2. Test HiDPI (1.25x, 1.5x) + Advanced toolbar + keyboard 'A' + opening multiple flyouts (pushing TextureCache > 256).
+    ctx.set_pixels_per_point(1.5);
+    app.run("window.toolbarAdvanced", json!({ "advanced": true })).unwrap();
+    app.run("tool.select", json!({ "tool": "selection" })).unwrap();
+    t += 1.0;
+    for k in 0..4 {
+        let (nodes, out) = run_tracked(&mut app, &ctx, t + f64::from(k) * 0.05, vec![], size, &mut live_textures);
+        if k == 3 {
+            check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "advanced-hidpi-initial");
+        }
+    }
+    t += 0.5;
+
+    // Open several flyouts across the Advanced toolbar to populate many icon textures.
+    for group_tool in ["pen", "rectangle", "paintbrush", "eraser", "rotate", "freeTransform", "columnGraph"] {
+        let (nodes, _) = run_tracked(&mut app, &ctx, t, vec![], size, &mut live_textures);
+        let rect = tool_rect(&nodes, group_tool);
+        let p = rect.center();
+        let rbtn2 = |pressed| Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+        run_tracked(&mut app, &ctx, t + 0.05, vec![Event::PointerMoved(p), rbtn2(true)], size, &mut live_textures);
+        run_tracked(&mut app, &ctx, t + 0.10, vec![rbtn2(false)], size, &mut live_textures);
+        t += 0.20;
+    }
+
+    // Now select Direct Selection via keyboard 'A' and settle frames.
+    let key_a = |pressed| Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    run_tracked(&mut app, &ctx, t, vec![key_a(true)], size, &mut live_textures);
+    run_tracked(&mut app, &ctx, t + 0.05, vec![key_a(false)], size, &mut live_textures);
+    assert_eq!(app.session.tool_id(), "directSelection");
+
+    for k in 0..4 {
+        let (nodes, out) = run_tracked(
+            &mut app,
+            &ctx,
+            t + 0.10 + f64::from(k) * 0.05,
+            vec![Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            size,
+            &mut live_textures,
+        );
+        check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, &format!("advanced-hidpi-after-A-{k}"));
+    }
+
+    // 3. Double-column mode + short scrolled window + left-press-hold flyout drag to directSelection.
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    app.run("tool.select", json!({ "tool": "selection" })).unwrap();
+    t += 1.0;
+    let short = egui::vec2(1200.0, 560.0);
+    for k in 0..4 {
+        let (nodes, out) = run_tracked(&mut app, &ctx, t + f64::from(k) * 0.05, vec![], short, &mut live_textures);
+        if k == 3 {
+            check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "double-col-short-initial");
+        }
+    }
+    t += 0.5;
+    let (nodes, _) = run_tracked(&mut app, &ctx, t, vec![], short, &mut live_textures);
+    let sel_p = tool_rect(&nodes, "selection").center();
+    // Press primary and hold across frames until flyout opens.
+    run_tracked(
+        &mut app,
+        &ctx,
+        t + 0.05,
+        vec![
+            Event::PointerMoved(sel_p),
+            Event::PointerButton { pos: sel_p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ],
+        short,
+        &mut live_textures,
+    );
+    let (nodes, out) = run_tracked(&mut app, &ctx, t + 0.65, vec![], short, &mut live_textures);
+    check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "hold-flyout-open");
+    let ds_p = tool_rect(&nodes, "directSelection").center();
+    run_tracked(
+        &mut app,
+        &ctx,
+        t + 0.70,
+        vec![
+            Event::PointerMoved(ds_p),
+            Event::PointerButton { pos: ds_p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ],
+        short,
+        &mut live_textures,
+    );
+    for k in 0..4 {
+        let (nodes, out) = run_tracked(
+            &mut app,
+            &ctx,
+            t + 0.75 + f64::from(k) * 0.05,
+            vec![Event::PointerMoved(egui::pos2(600.0, 400.0))],
+            short,
+            &mut live_textures,
+        );
+        check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, &format!("double-col-after-hold-{k}"));
+    }
+
+    // 4. Single-column short window (scrolled Tools rail): select directSelection via flyout and keyboard 'A',
+    // scroll down and back up, and verify all visible tool icons remain live and visible.
+    app.run("window.toolbarAdvanced", json!({ "advanced": false })).unwrap();
+    app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+    app.run("tool.select", json!({ "tool": "selection" })).unwrap();
+    t += 1.0;
+    let short_single = egui::vec2(1200.0, 600.0);
+    for k in 0..4 {
+        let (nodes, out) = run_tracked(&mut app, &ctx, t + f64::from(k) * 0.05, vec![], short_single, &mut live_textures);
+        if k == 3 {
+            check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "single-col-short-initial");
+        }
+    }
+    t += 0.5;
+    let (nodes, _) = run_tracked(&mut app, &ctx, t, vec![], short_single, &mut live_textures);
+    let sel_p = tool_rect(&nodes, "selection").center();
+    let rbtn_sc = |pressed| Event::PointerButton { pos: sel_p, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    run_tracked(&mut app, &ctx, t + 0.05, vec![Event::PointerMoved(sel_p), rbtn_sc(true)], short_single, &mut live_textures);
+    let (nodes, out) = run_tracked(&mut app, &ctx, t + 0.10, vec![rbtn_sc(false)], short_single, &mut live_textures);
+    check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "single-col-short-flyout-open");
+    let ds_p = tool_rect(&nodes, "directSelection").center();
+    let lbtn_sc = |pressed| Event::PointerButton { pos: ds_p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    run_tracked(&mut app, &ctx, t + 0.15, vec![Event::PointerMoved(ds_p), lbtn_sc(true)], short_single, &mut live_textures);
+    run_tracked(&mut app, &ctx, t + 0.20, vec![lbtn_sc(false)], short_single, &mut live_textures);
+    for k in 0..5 {
+        let (nodes, out) = run_tracked(
+            &mut app,
+            &ctx,
+            t + 0.25 + f64::from(k) * 0.05,
+            vec![Event::PointerMoved(egui::pos2(600.0, 300.0))],
+            short_single,
+            &mut live_textures,
+        );
+        check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, &format!("single-col-short-after-direct-{k}"));
+    }
+
+    // Scroll down and back up in the single-column short rail.
+    let wheel = |dy| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        modifiers: Default::default(),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let over_rail = tool_rect(&nodes, "directSelection").center();
+    for k in 0..6 {
+        run_tracked(
+            &mut app,
+            &ctx,
+            t + 0.60 + f64::from(k) * 0.05,
+            vec![Event::PointerMoved(over_rail), wheel(-120.0)],
+            short_single,
+            &mut live_textures,
+        );
+    }
+    let (nodes, out) = run_tracked(&mut app, &ctx, t + 1.0, vec![], short_single, &mut live_textures);
+    check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "single-col-short-scrolled-down");
+    for k in 0..6 {
+        run_tracked(
+            &mut app,
+            &ctx,
+            t + 1.1 + f64::from(k) * 0.05,
+            vec![Event::PointerMoved(over_rail), wheel(120.0)],
+            short_single,
+            &mut live_textures,
+        );
+    }
+    let (nodes, out) = run_tracked(&mut app, &ctx, t + 1.5, vec![], short_single, &mut live_textures);
+    check_all_slots_have_live_icons(&app, &nodes, &out, &live_textures, "single-col-short-scrolled-up");
+}
