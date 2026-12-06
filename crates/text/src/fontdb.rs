@@ -46,6 +46,7 @@ use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
 use craft::font_catalog::Catalog;
+pub use db::FontWatch;
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,

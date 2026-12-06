@@ -439,6 +439,51 @@ impl FontDb {
         // No catalog leaves the registry to the database on wasm, where the font service is on.
         folders || (self.catalog.is_ready() && self.registered.as_ref().is_some_and(|r| r.changed()))
     }
+
+    /// Rescans the catalog when [`FontDb::installed_fonts_changed`] says so, registry included.
+    /// Returns whether it rescanned. One look of [`FontDb::watch`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn rescan_if_installed_fonts_changed(&self) -> bool {
+        let changed = self.installed_fonts_changed();
+        if changed {
+            self.catalog().rescan();
+        }
+        changed
+    }
+
+    /// Looks for installed and removed fonts every `interval` on a thread of its own, with
+    /// [`FontDb::installed_fonts_changed`], which also compares the registry's fonts when the
+    /// catalog's own check leaves them out. When they changed, it rescans the catalog and calls
+    /// `on_change`. Stops when the returned [`FontWatch`] is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watch(&'static self, interval: std::time::Duration, on_change: impl Fn() + Send + 'static) -> FontWatch {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let _ = std::thread::Builder::new().name("font-db-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if self.rescan_if_installed_fonts_changed() {
+                    on_change();
+                }
+            }
+        });
+        FontWatch { stop }
+    }
+}
+
+/// Stops a `FontDb::watch` when dropped.
+#[must_use = "dropping a FontWatch stops it"]
+pub struct FontWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for FontWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// [`FontDb::with_font_dirs`]'s catalog: it reads `font_dirs` (folders with their subfolders, and
