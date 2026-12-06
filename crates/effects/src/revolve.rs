@@ -1113,6 +1113,12 @@ pub fn revolve_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Draw, &mut None)
 }
 
+/// [`revolve_art_drawn_in`] as the canvas draws it while a 3D and Materials panel control is
+/// dragged: a rendered image is made at Low quality, whatever quality the effect holds.
+pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    art_reporting(doc, n, false, Build::Draft, &mut None)
+}
+
 /// [`revolve_art_in`], or with `expand` Revolve's Expand Appearance art, built for `build`, with
 /// the reason a rendered image can't be made kept in `warning`. Item effects separate the shadow
 /// plane behind every fill and stroke; opaque Normal object effects keep one image with shadows.
@@ -1264,7 +1270,7 @@ fn surface_image(
     warning: &mut Option<String>,
 ) -> Option<(Vec<Arc<Node>>, Arc<Node>)> {
     let p = merged_params(&fx.id, &fx.params);
-    let settings = crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?;
+    let settings = to.build.settings(crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?);
     let (paint, opacity, blend) = paint_of(item);
     let result = if crate::solids::rendered::reshapes_paths_only(later) {
         Err(crate::solids::rendered::PATHS_ONLY.into())
@@ -1282,7 +1288,7 @@ fn surface_image(
                 }
                 None => lighting,
             };
-            if to.build == Build::Draw {
+            if matches!(to.build, Build::Draw | Build::Draft) {
                 return crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some);
             }
             image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image)))
@@ -1309,7 +1315,7 @@ fn members_image(
     warning: &mut Option<String>,
 ) -> Option<Arc<Node>> {
     let p = merged_params(&fx.id, &fx.params);
-    let settings = crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?;
+    let settings = to.build.settings(crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?);
     let profiles = shapes.iter().filter(|s| surface_item(&s.items).is_some());
     let surfaces = profiles.clone().filter_map(|s| surface_item(&s.items));
     let result = if profiles.clone().next().is_none() {
