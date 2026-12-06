@@ -21,6 +21,13 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// borderless.
 pub type WindowFrameFn = Box<dyn FnMut(bool)>;
 
+/// Whether the main window is in full screen, read from a frame's input. eframe runs the input
+/// hook for floating panels and dialogs too, and their own viewport's state is not the main
+/// window's.
+pub fn main_window_fullscreen(raw: &egui::RawInput) -> bool {
+    raw.viewports.get(&egui::ViewportId::ROOT).and_then(|v| v.fullscreen).unwrap_or(false)
+}
+
 #[cfg(all(windows, feature = "wgpu"))]
 pub use platform::Hooks;
 pub use platform::service;
@@ -187,5 +194,19 @@ mod tests {
         windows.with(prefs, |_| windows.with(prefs, |&h| inner = Some(h)));
         assert_eq!(inner, None);
         assert_eq!(reached(&windows, &[prefs]), [Some(8)]);
+    }
+
+    /// A floating panel's frame reports the main window's full-screen state, not its own.
+    #[test]
+    fn a_floating_panel_frame_reads_the_main_window_full_screen() {
+        let prefs = viewport("Preferences");
+        let mut raw = egui::RawInput { viewport_id: prefs, ..Default::default() };
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { fullscreen: Some(true), ..Default::default() });
+        raw.viewports.insert(prefs, egui::ViewportInfo { fullscreen: Some(false), ..Default::default() });
+        assert!(super::main_window_fullscreen(&raw), "the main window is in full screen");
+        raw.viewport_id = egui::ViewportId::ROOT;
+        assert!(super::main_window_fullscreen(&raw));
+        raw.viewports.clear();
+        assert!(!super::main_window_fullscreen(&raw), "no state: not full screen");
     }
 }
