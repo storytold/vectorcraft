@@ -748,7 +748,12 @@ pub(crate) struct TypedSettled {
     /// id, with what takes its place again when the layers with it don't draw as the page: its
     /// hidden type, then its drawn art.
     pub(crate) put_back: Vec<(usize, NodeId, Vec<Node>)>,
+    /// Each hidden text object a live envelope's type took the place of, with the id of that type.
+    pub(crate) retyped: Retyped,
 }
+
+/// Hidden text objects, each with the id of the type a live envelope holds in its place.
+type Retyped = Vec<(NodeId, NodeId)>;
 
 /// The text objects read with a Warp and the envelopes of type, and what the import has left of the
 /// budget for checks ([`drawn_alike`]). Type is laid out after the layers are read, so these wait
@@ -829,8 +834,9 @@ impl WarpedType {
         for (place, envelope) in envelopes.into_iter().enumerate() {
             waiting -= 1;
             match self.typed_live(doc, envelope, &type_of, &shown, waiting) {
-                Ok((id, put_back)) => {
+                Ok((id, put_back, retyped)) => {
                     settled.live += 1;
+                    settled.retyped.extend(retyped);
                     settled.put_back.push((place, id, put_back));
                 }
                 Err(why) => settled.kept.push(why),
@@ -853,7 +859,8 @@ impl WarpedType {
 
     /// [`Self::settle_envelopes`] for `envelope`, the shown objects of `doc` being `shown` and
     /// `waiting` envelopes of type still to come: the live envelope's id and what takes its place
-    /// again, or why its drawn art stays.
+    /// again, with each hidden text object's id and the id of the type the live envelope holds in
+    /// its place, or why its drawn art stays.
     fn typed_live(
         &mut self,
         doc: &mut Document,
@@ -861,7 +868,7 @@ impl WarpedType {
         type_of: &impl Fn(&Document, NodeId) -> Option<(NodeId, Node)>,
         shown: &BTreeSet<NodeId>,
         waiting: usize,
-    ) -> Result<(NodeId, Vec<Node>), TypeKept> {
+    ) -> Result<(NodeId, Vec<Node>, Retyped), TypeKept> {
         let TypedEnvelope { obj, mut before, mut inner, drawn, scale } = envelope;
         let art = doc.node(drawn).cloned().ok_or(TypeKept::Read)?;
         // The text slots in the contents, in the order the reader put their hidden copies in.
@@ -879,8 +886,8 @@ impl WarpedType {
                 return Err(TypeKept::Font);
             }
             text.id = doc.alloc_id();
+            hidden.push((id, text.id));
             texts.insert(slot, text);
-            hidden.push(id);
         }
         let typed = |slot: NodeId| texts.get(&slot).map(|t| t.id);
         for n in before.iter_mut().chain(inner.iter_mut()) {
@@ -952,12 +959,12 @@ impl WarpedType {
             return Err(TypeKept::Read);
         }
         // The type is the envelope's now: its hidden copy goes, kept for when the drawn art comes back.
-        let mut put_back: Vec<Node> = hidden.into_iter().filter_map(|id| doc.remove(id).ok()).map(Arc::unwrap_or_clone).collect();
+        let mut put_back: Vec<Node> = hidden.iter().filter_map(|(id, _)| doc.remove(*id).ok()).map(Arc::unwrap_or_clone).collect();
         let id = envelope.id;
         let Some(slot) = doc.node_mut(drawn) else { return Err(TypeKept::Read) };
         *slot = envelope;
         put_back.push(art);
-        Ok((id, put_back))
+        Ok((id, put_back, hidden))
     }
 
     /// Replace each warped text object of `doc` that doesn't draw as its saved look (or that the
