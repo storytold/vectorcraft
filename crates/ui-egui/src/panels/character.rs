@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::SystemTime;
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::EditEvent;
@@ -47,12 +46,15 @@ use crate::font_menu;
 /// attributes of the paragraph the selection starts in (else of the first paragraph).
 /// Font/paragraph controls and named-style capture use this; dimensional fields use `shared_effective`.
 pub(crate) fn text_style(app: &VectorcraftApp) -> Option<(CharStyle, vectorcraft_doc::ParaStyle)> {
+    let state = app.session.active()?;
+    // Hover changes the canvas, but the picker compares its next row click against the committed font.
+    let doc = state.interaction.as_ref().filter(|_| app.font_preview_owner.is_some()).map_or(&state.doc, |preview| &preview.doc);
     if let Some((id, a, b)) = text_editing(app)
-        && let Some(NodeKind::Text(t)) = app.session.active().and_then(|d| d.doc.node(id)).map(|n| &n.kind)
+        && let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind)
     {
         return Some((vectorcraft_text::edit::insertion_style(&t.runs, a, b), t.para_at(t.paragraphs_in(a, a).start).clone()));
     }
-    let t = first_selected_text(app)?;
+    let NodeKind::Text(t) = &first_selected_text_node_in(state, doc)?.kind else { return None };
     Some((t.first_style(), t.para_at(0).clone()))
 }
 
@@ -68,7 +70,11 @@ pub(crate) fn first_selected_text(app: &VectorcraftApp) -> Option<&vectorcraft_d
 /// their descendants, in selection order, then paint order within each selected object.
 pub(crate) fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Node> {
     let st = app.session.active()?;
-    for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+    first_selected_text_node_in(st, &st.doc)
+}
+
+fn first_selected_text_node_in<'a>(state: &DocState, doc: &'a vectorcraft_doc::Document) -> Option<&'a vectorcraft_doc::Node> {
+    for node in state.selection.objects.iter().filter_map(|id| doc.node(*id)) {
         let mut text = None;
         node.walk(&mut |n| {
             if text.is_none() && matches!(n.kind, NodeKind::Text(_)) {
@@ -310,7 +316,7 @@ fn run_format_after_typing(app: &mut VectorcraftApp, mut p: Value, editing: Opti
     app.run("text.setRangeStyle", p)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) enum FormatTarget {
     Objects(Vec<NodeId>, Option<SymbolPart>),
     Story(Vec<NodeId>),
@@ -330,6 +336,40 @@ fn format_target(app: &VectorcraftApp, editing: Option<(NodeId, usize, usize)>) 
 pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarget, String> {
     let editing = text_editing_kept(app)?;
     Ok(format_target(app, editing))
+}
+
+/// What a character field edits, as its edit target: the document, how many times File › Revert
+/// and Undo or Redo replaced its content (after which a node id can name another object), and the
+/// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
+/// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
+/// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
+/// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
+/// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
+/// where the new text has the same value.
+fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, FormatTarget)> {
+    let st = app.session.active()?;
+    // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
+    // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
+    // the length the text has with it ([`pending_text_len`]). The same characters key the same
+    // whether a drag or Select All, whose end lies past the text, selected them.
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let editing = text_editing(app).map(|(id, a, b)| {
+        let unapplied_typing = o.get("typing").and_then(Value::as_bool) == Some(true)
+            && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc));
+        let (a, b, len) = if unapplied_typing {
+            let (a, b) = (offset("start"), offset("end"));
+            pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
+        } else {
+            let len = st.doc.node(id).and_then(|node| match &node.kind {
+                NodeKind::Text(t) => Some(vectorcraft_text::edit::runs_len(&t.runs)),
+                _ => None,
+            });
+            (a, b, len)
+        };
+        if caret || (b > a && !(a == 0 && len.is_some_and(|len| b >= len))) { (id, a, b) } else { (id, 0, 0) }
+    });
+    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
 }
 
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
@@ -1219,19 +1259,18 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     let languages: Option<Vec<(String, String)>> =
         rows.contains(CharacterRows::STYLE_TOGGLES).then(|| LANGUAGES.iter().map(|(name, _, _)| (name.to_string(), name.to_string())).collect());
     let catalog = vectorcraft_text::FontDb::global().catalog();
-    let before = font_menu::picker_settings(app);
-    let mut settings = before.clone();
-    let document = font_menu::document_family_set(app);
-    let recent = font_menu::recently_added_set(app, SystemTime::now());
-    let sets = font_menu::family_sets(Some(&document[..]), &recent[..]);
+    let mut hold = font_menu::hold(app);
+    let before = hold.settings.clone();
+    let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added);
     let sample = font_menu::sample_text(app);
     let unit = type_unit(app);
+    let target = character_target(app, true);
     let mut source = FontPickerSource::new(catalog)
-        .settings(Bind::bound(&mut settings))
-        .filters(Bind::bound(&mut app.ui.font_filters))
+        .settings(Bind::bound(&mut hold.settings))
+        .filters(Bind::bound(&mut hold.filters))
         .sets(&sets)
         .scripts(&FontScript::ALL)
-        .filter_layout(FilterLayout::Chips);
+        .filter_layout(FilterLayout::Toolbar);
     if let Some(text) = &sample {
         source = source.preview_text(text);
     }
@@ -1240,7 +1279,8 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
-        .anti_alias_methods(&ANTI_ALIAS_METHODS);
+        .anti_alias_methods(&ANTI_ALIAS_METHODS)
+        .edit_target(target);
     if let Some(languages) = &languages {
         controls = controls.languages(languages);
     }
@@ -1248,14 +1288,19 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
         controls = controls.axes(FaceAxes::new(axes, instances).italic(face_of(&current.font_style).2));
     }
     let out = controls.show(ui);
-    font_menu::store_picker_settings(app, &before, settings);
-    let CharacterControlsOutput { picker, preview_family, edits, .. } = out;
+    hold.store(app, &before);
+    let CharacterControlsOutput { picker, preview_family, preview_style, edits, .. } = out;
     if let Some(owner) = picker {
-        font_menu::apply_preview(app, owner, preview_family);
+        font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
     }
     for event in edits {
         apply_character_event(app, event);
     }
+}
+
+/// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
+pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
+    text_style(app).is_none() && !app.ui.snap_to_glyph_options
 }
 
 /// The Character panel: the controls over the selected type (an empty state without any), then the
@@ -1314,9 +1359,35 @@ fn snap_to_glyph(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
+/// The byte length text `id` will have once the typing that Real-time Drawing off leaves unapplied
+/// is applied: the stored text with the `text.editRange` preview's range replaced by its runs.
+/// `None` for a frame of a threaded story, whose text can reflow from other frames, when the
+/// preview is not an edit of `id`, or when its range does not fit the stored text.
+fn pending_text_len(st: &DocState, id: NodeId) -> Option<usize> {
+    if st.doc.story_of(id).len() > 1 {
+        return None;
+    }
+    let (cmd, params) = st.interaction.as_ref()?.preview.as_ref()?;
+    if cmd != "text.editRange" || params.get("id")?.as_u64()? != id.0 {
+        return None;
+    }
+    let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
+    let stored_len = vectorcraft_text::edit::runs_len(&text.runs);
+    let start = usize::try_from(params.get("start")?.as_u64()?).ok()?;
+    let end = usize::try_from(params.get("end")?.as_u64()?).ok()?;
+    if end > stored_len {
+        return None;
+    }
+    let removed_len = end.checked_sub(start)?;
+    let inserted_len = params.get("runs")?.as_array()?.iter().try_fold(0usize, |len, run| len.checked_add(run.get("text")?.as_str()?.len()))?;
+    stored_len.checked_sub(removed_len)?.checked_add(inserted_len)
+}
+
 /// The Font Size field of the bars, named `name`: typed, stepped, scrubbed or picked from the
-/// presets, in the type unit, blank where the selected text's sizes differ.
+/// presets, in the type unit, blank where the selected text's sizes differ. A value typed and not
+/// yet committed stays with the text it was typed for ([`character_target`]).
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
+    let target = character_target(app, false);
     let unit = type_unit(app);
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
@@ -1328,7 +1399,12 @@ fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
         })
         .collect();
     let mut size = shared_effective(app, |s| s.size).map(|v| v * scale);
-    let out = NumberField::new(name, Bind::bound(&mut size)).unit_kind(unit.kind).range(0.1 * scale..=1296.0 * scale).presets(&presets).show(ui);
+    let out = NumberField::new(name, Bind::bound(&mut size))
+        .unit_kind(unit.kind)
+        .range(0.1 * scale..=1296.0 * scale)
+        .presets(&presets)
+        .edit_target(&target)
+        .show(ui);
     apply_edits(app, &out.edit, EditPath::Scope, |app, value, _| {
         if let Some(v) = value {
             style(app, json!({"size": v / scale}));

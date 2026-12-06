@@ -722,6 +722,21 @@ fn a_distorted_image_nested_as_deep_as_the_limit_is_written_as_its_nearest_place
     assert_eq!(text.lines().filter(|l| l.ends_with(" XI")).count(), 1, "the one image");
 }
 
+/// A distorted image on a layer, which the format has no form for, is written as the pieces it is
+/// drawn as, with a warning.
+#[test]
+fn a_distorted_image_on_a_layer_is_written_as_its_pieces() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut art = picture(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0));
+    art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y))).unwrap();
+    doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
+    let out = write(&doc);
+    assert!(out.warnings.iter().any(|w| w == LIVE), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == DEEP_DISTORTED), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes).unwrap();
+    assert!(text.lines().filter(|l| l.ends_with(" XI")).count() > 1, "the pieces, not one image");
+}
+
 /// A layer `Below` holding a clipping group (a circle clipping an image, as in #2692), a group
 /// holding an image and an image; a layer `Above` holding an orange square. Without `images`,
 /// `Below` is empty.

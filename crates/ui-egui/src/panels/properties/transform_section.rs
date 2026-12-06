@@ -105,20 +105,22 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         Row::new().show(ui, |ui, _| panels::corners_link(app, ui));
         return;
     }
-    // The corners differ in kind: no entry is the value.
+    // The corners differ in kind: no entry is the value. The select is one number cell wide, as
+    // the Corner Radius field under it is.
     let kind = picked.kind.map_or(Mixed::Mixed, Mixed::Same);
     let entries = panels::corner_entries();
     let chosen = Field::new(tl!("Corner"))
-        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(kind), &entries).show(ui).events.committed().copied())
+        .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(kind), &entries).number_cell().show(ui).events.committed().copied())
         .inner;
     if let Some(Some(kind)) = chosen {
         panels::set_picked_corners(app, &picked, json!({"kind": kind}));
     }
     let lengths = crate::canvas::general_lengths(app);
+    let target = panels::corner_target(app, &picked.corners);
     let mut edit = None;
     Field::new(tl!("Corner Radius")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).show(ui).edit);
+            edit = Some(NumberField::length(tl!("Corner Radius"), Bind::given(picked.radius), lengths).edit_target(target).show(ui).edit);
             panels::corners_link(app, ui);
         });
     });

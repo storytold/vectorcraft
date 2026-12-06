@@ -532,14 +532,15 @@ fn labelled_controls(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
         .collect()
 }
 
-/// The bounds of the control labelled `label` in `controls`, with or without a final colon.
+/// The bounds of the control labelled `label` in `controls`, with or without a final colon. A check box and the text of
+/// its label are two nodes with the same name side by side, so the bounds take in every node so named on the first
+/// one's line.
 fn control(controls: &[(String, egui::Rect)], label: &str) -> egui::Rect {
     let bare = |l: &str| l.trim_end_matches(':').to_string();
-    controls
-        .iter()
-        .find(|(l, _)| bare(l) == bare(label))
-        .map(|(_, r)| *r)
-        .unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()))
+    let named: Vec<egui::Rect> = controls.iter().filter(|(l, _)| bare(l) == bare(label)).map(|(_, r)| *r).collect();
+    let first =
+        *named.first().unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()));
+    named.iter().filter(|r| r.top() < first.bottom() && first.top() < r.bottom()).fold(first, |all, r| all.union(*r))
 }
 
 /// The All and Range radios stand right under the artboard check box, and EPS's Transparent and Opaque radios right
@@ -563,6 +564,31 @@ fn save_options_radios_have_no_empty_caption_over_them() {
                 .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
                 .expect("the Preview menu above Transparent");
             assert!(transparent.top() - preview.bottom() <= check.height() / 2.0, "Transparent at {transparent:?}, Preview at {preview:?}");
+        }
+    }
+}
+
+/// The All and Range radios start where the artboard check box above them starts, in the control column past the
+/// captions, and EPS's Transparent and Opaque radios start where the Preview menu starts.
+#[test]
+fn save_options_radios_start_in_the_control_column() {
+    for (picked, check) in [("art.eps", "Use Artboards"), ("art.ai", "Save each artboard to a separate file")] {
+        let (mut app, _, _) = desktop(picked);
+        save_as(&mut app, "file.saveAs");
+        let controls = labelled_controls(&mut app);
+        let (check, all, range) = (control(&controls, check), control(&controls, "All"), control(&controls, "Range:"));
+        assert!((all.left() - check.left()).abs() < 1.0, "{picked}: All at {all:?}, the check box at {check:?}");
+        assert!((range.left() - check.left()).abs() < 1.0, "{picked}: Range at {range:?}, the check box at {check:?}");
+        if picked == "art.eps" {
+            let (transparent, opaque) = (control(&controls, "Transparent"), control(&controls, "Opaque"));
+            let preview = controls
+                .iter()
+                .filter(|(l, r)| l.trim_end_matches(':') == "Preview" && r.bottom() <= transparent.top())
+                .map(|(_, r)| *r)
+                .max_by(|a, b| a.bottom().total_cmp(&b.bottom()))
+                .expect("the Preview menu above Transparent");
+            assert!((transparent.left() - preview.left()).abs() < 1.0, "Transparent at {transparent:?}, Preview at {preview:?}");
+            assert!((opaque.left() - preview.left()).abs() < 1.0, "Opaque at {opaque:?}, Preview at {preview:?}");
         }
     }
 }

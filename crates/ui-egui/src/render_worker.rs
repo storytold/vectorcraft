@@ -44,7 +44,8 @@ pub struct Done {
     /// The document rendered, and the options it was rendered with.
     pub doc: Arc<Document>,
     pub opts: RenderOptions,
-    pub img: Rendered,
+    /// The frame's pixels, a pixel a word ([`Renderer::render_words`]).
+    pub img: Rendered<Vec<u32>>,
     pub ms: f64,
     /// [`vectorcraft_render::FrameStats::moved`] of the frame.
     pub moved: usize,

@@ -16,6 +16,8 @@ pub(crate) mod export;
 mod open;
 mod read_only_save;
 pub(crate) mod save;
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_contents;
 
 #[cfg(test)]
 mod tests_read_only_save;
@@ -437,7 +439,7 @@ mod tests {
         assert!(vectorcraft_format::sniff(&w[1].1));
         assert_eq!(app.session.active().unwrap().path.as_deref(), Some("/tmp/doc.vectorcraft"));
         drop(w);
-        assert!(export(&mut app, None, Some("/tmp/x.dwg".into()), &Value::Null).is_err(), "DWG can't be written");
+        assert!(export(&mut app, None, Some("/tmp/x.pmd".into()), &Value::Null).is_err(), "PageMaker can't be written");
     }
 
     #[test]

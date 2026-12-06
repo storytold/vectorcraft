@@ -1,10 +1,10 @@
-use craft::font_catalog::{Catalog, FontEnv, Limits, Os, Source};
+use craft::font_catalog::{Catalog, FontEnv, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
 #[cfg(not(target_arch = "wasm32"))]
 use super::dirs::confined_font_dirs;
-use super::dirs::system_catalog;
+use super::dirs::{RegisteredFonts, system_catalog};
 use super::face::{BUNDLED, FontBytes, FontFace, Instances};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SysFallback;
@@ -20,18 +20,26 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`FontDb::global`].
 static GLOBAL: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
 
+/// The fonts a database starts with: the bundled fonts first, then explicitly supplied craft-fonts
+/// faces: Japanese (Mincho first), Arabic, Thai, then remaining faces in manifest order. Existing
+/// script fallback priorities stay ahead of the additional families users can now pick by name.
+fn bundled_fonts() -> impl Iterator<Item = &'static [u8]> {
+    let craft = crate::craft_fonts::document_fonts().into_iter().map(|f| f.bytes);
+    BUNDLED.iter().copied().chain(craft)
+}
+
 impl FontDb {
     /// A database holding the bundled fonts, whose system font scan reads `font_dirs` (folders,
     /// read with their subfolders, and font files) and nothing else.
     pub fn with_font_dirs(font_dirs: Vec<PathBuf>) -> Self {
-        // No platform folders, font store or font service.
-        let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
-        // A path that isn't a folder is a font file named by itself, read whatever its name (font
-        // services keep fonts in files without an extension); one that becomes a folder is read as one.
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
-        let catalog = catalog.with_lister(Arc::new(move || files.clone()));
-        catalog.set_app_dirs(folders);
-        Self::new(catalog)
+        Self::new((font_dirs_catalog(font_dirs), None))
+    }
+
+    /// [`FontDb::with_font_dirs`] whose every scan also calls `lister` before it reads a folder,
+    /// for tests that hold a scan until they let it go on.
+    #[cfg(test)]
+    pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
+        Self::new((font_dirs_catalog(font_dirs).with_lister(lister), None))
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -40,23 +48,28 @@ impl FontDb {
         Self::new(system_catalog())
     }
 
-    fn new(catalog: Catalog) -> Self {
+    /// [`FontDb::for_system_scan_test`] as with a complete platform lister
+    /// ([`super::set_platform_font_files_complete`]): the scan does not ask the platform's font service.
+    /// Its lister lists no platform files, so another test's process-wide lister does not change what it scans.
+    #[cfg(test)]
+    pub(crate) fn for_complete_lister_scan_test() -> Self {
+        Self::new(super::dirs::system_catalog_with(false, Vec::new))
+    }
+
+    fn new((catalog, registered): (Catalog, Option<Arc<RegisteredFonts>>)) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         catalog.set_confined_dirs(confined_font_dirs());
         let mut faces = Vec::new();
-        // Bundled fonts first, then explicitly supplied craft-fonts faces: Japanese (Mincho
-        // first), Arabic, Thai, then remaining faces in manifest order. Existing script fallback
-        // priorities stay ahead of the additional families users can now pick by name.
-        let craft = crate::craft_fonts::document_fonts().into_iter().map(|f| f.bytes);
-        for data in BUNDLED.iter().copied().chain(craft) {
-            // Font pickers list the catalog's families: the fonts the app carries are in it as bundled faces.
-            if let Err(e) = catalog.add_bytes(data.to_vec(), Source::Bundled, &Limits::default()) {
-                log::warn!("a bundled font is not in the font catalog: {e}");
-            }
+        for data in bundled_fonts() {
             for (i, spec) in enumerate_faces(data) {
                 if let Some(f) = make_face(FontBytes::Static(data), i, spec, None) {
                     faces.push(Arc::new(f));
                 }
+            }
+            // The catalog reads the bytes in place, so font pickers list the bundled faces without a
+            // second copy of them in memory.
+            if let Err(e) = catalog.add_static(data, Source::Bundled) {
+                log::warn!("a bundled font is not in the font catalog: {e}");
             }
         }
         Self {
@@ -65,6 +78,7 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
+            registered,
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -119,6 +133,9 @@ impl FontDb {
 
     /// The installed fonts this database finds by name, shared with the framework's font menus and
     /// pickers. Its lookups wait for its first scan ([`FontDb::scan_in_background`]).
+    ///
+    /// It holds the bundled fonts as [`Source::Bundled`] faces, read from the binary in place, so
+    /// font pickers list them.
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
     }
@@ -164,7 +181,7 @@ impl FontDb {
     /// [`FontDb::families`], shared: cheap to call every frame.
     pub fn family_list(&self) -> Arc<[String]> {
         // The catalog's list is the same `Arc` until it rescans (here or in its watch).
-        let installed = self.catalog.families();
+        let installed = self.catalog().families();
         let mut cache = self.family_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((from, list)) = cache.as_ref()
             && Arc::ptr_eq(from, &installed)
@@ -238,7 +255,7 @@ impl FontDb {
         }
         // An installed family's, from its names in other languages, as a loaded face's is chosen
         // (every face of a family has the same names: one is enough).
-        let native = self.catalog.resolve(&family, "").and_then(|(f, _)| {
+        let native = self.catalog().resolve(&family, "").and_then(|(f, _)| {
             let names: Vec<(Option<String>, String)> = f.localized_families.into_iter().map(|n| (n.language, n.name)).collect();
             pick_native_label(&f.family, &names)
         });
@@ -256,7 +273,7 @@ impl FontDb {
                 v.push((f.italic, f.weight, f.style.clone()));
             }
         }
-        for f in self.catalog.styles(family) {
+        for f in self.catalog().styles(family) {
             if !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(&f.style)) {
                 v.push((f.italic, f.weight, f.style));
             }
@@ -282,7 +299,7 @@ impl FontDb {
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
             consider(&mut best, f.weight, f.italic, &f.style);
         }
-        for f in self.catalog.styles(family) {
+        for f in self.catalog().styles(family) {
             consider(&mut best, f.weight, f.italic, &f.style);
         }
         best.map(|(_, style)| style)
@@ -347,7 +364,7 @@ impl FontDb {
     /// folders, any other waits for that scan to finish, as every catalog lookup does.
     #[cfg(any(test, feature = "test-fonts"))]
     pub(crate) fn ensure_catalog(&self) {
-        let _ = self.catalog.families();
+        let _ = self.catalog().families();
     }
 
     /// Catalog the installed fonts on a background thread, so the first lookup by family name
@@ -370,14 +387,14 @@ impl FontDb {
         let _change = self.catalog.is_ready().then(crate::test_fonts::font_change);
         // The first scan, or a rescan once it is done (never both at once). The count is of the installed faces: the
         // catalog's less the bundled faces no installed file also has.
-        let cataloged = self.catalog.rescan();
-        let bundled_only = self.catalog.faces().iter().filter(|f| f.source == Source::Bundled && self.catalog.versions(f).len() == 1).count();
+        let catalog = self.catalog();
+        let cataloged = catalog.rescan();
+        let bundled_only = catalog.faces().iter().filter(|f| f.source == Source::Bundled && catalog.versions(f).len() == 1).count();
         let n = cataloged.saturating_sub(bundled_only);
         // Files may have been installed since: other versions are looked for again, in the catalog
         // the rescan published. A version lookup made during the scan read the previous one.
         self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).clear();
-        let installed: std::collections::HashSet<PathBuf> =
-            self.catalog.faces().iter().flat_map(|f| self.catalog.versions(f)).filter_map(|f| f.path).collect();
+        let installed: std::collections::HashSet<PathBuf> = catalog.faces().iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
         // Faces loaded from a file this scan did not catalog, as a face or a version of one (the font was removed, or its folder
         // is no longer read) are dropped with their outlines. A family with no face left and no
         // cataloged file leaves the lists, and type set in it resolves to the fallback font. A face
@@ -406,15 +423,72 @@ impl FontDb {
     }
 
     /// Whether fonts were installed or removed since the last scan (a font folder it read
-    /// changed, or a new one is to be read), for [`FontDb::load_system_fonts`] to catalog them.
-    /// Costs a look at each folder the scan read, not a scan. `false` before the first scan and on
-    /// wasm.
+    /// changed, a new one is to be read, or on Windows the registry's font list changed), for
+    /// [`FontDb::load_system_fonts`] to catalog them. Costs a look at each folder the scan read,
+    /// not a scan. `false` before the first scan and on wasm.
     pub fn installed_fonts_changed(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.catalog.installed_fonts_changed()
-        }
+        let folders = self.catalog.installed_fonts_changed();
         #[cfg(target_arch = "wasm32")]
-        false
+        let folders = false;
+        // No catalog leaves the registry to the database on wasm, where the font service is on.
+        folders || (self.catalog.is_ready() && self.registered.as_ref().is_some_and(|r| r.changed()))
     }
+
+    /// Rescans the catalog when [`FontDb::installed_fonts_changed`] says so, registry included.
+    /// Returns whether it rescanned. One look of [`FontDb::watch`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn rescan_if_installed_fonts_changed(&self) -> bool {
+        let changed = self.installed_fonts_changed();
+        if changed {
+            self.catalog().rescan();
+        }
+        changed
+    }
+
+    /// Looks for installed and removed fonts every `interval` on a thread of its own, with
+    /// [`FontDb::installed_fonts_changed`], which also compares the registry's fonts when the
+    /// catalog's own check leaves them out. When they changed, it rescans the catalog and calls
+    /// `on_change`. Stops when the returned [`FontWatch`] is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watch(&'static self, interval: std::time::Duration, on_change: impl Fn() + Send + 'static) -> FontWatch {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let _ = std::thread::Builder::new().name("font-db-watch".into()).spawn(move || {
+            loop {
+                std::thread::sleep(interval);
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if self.rescan_if_installed_fonts_changed() {
+                    on_change();
+                }
+            }
+        });
+        FontWatch { stop }
+    }
+}
+
+/// Stops a `FontDb::watch` when dropped.
+#[must_use = "dropping a FontWatch stops it"]
+pub struct FontWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for FontWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// [`FontDb::with_font_dirs`]'s catalog: it reads `font_dirs` (folders with their subfolders, and
+/// font files) and no platform folders, font store or font service.
+fn font_dirs_catalog(font_dirs: Vec<PathBuf>) -> Catalog {
+    let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
+    // A path that isn't a folder is a font file named by itself, read whatever its name (font
+    // services keep fonts in files without an extension); one that becomes a folder is read as one.
+    let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
+    let catalog = catalog.with_lister(Arc::new(move || files.clone()));
+    catalog.set_app_dirs(folders);
+    catalog
 }

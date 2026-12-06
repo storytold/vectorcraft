@@ -161,6 +161,45 @@ fn control_saves_leave_out_the_documents_file_outside_the_read_root() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A confirm's reply held on a dialog's OK, sent once the app answers it, shows a path outside the read root that the
+/// request sent by its file name only, as a reply sent at once does.
+#[test]
+fn a_held_confirm_hides_the_paths_outside_the_read_root() {
+    let (mut app, _tx, base) = confined("held-confirm");
+    let outside = s(base.join("outside/b.svg"));
+    let params = json!({"fields": [{"field": "file", "value": outside}], "action": "confirm"});
+    let (mut req, reply) = ControlRequest::new("ui.dialog.set", params);
+    app.held_confirms.push(crate::control::HeldConfirm::hold(&mut req, None, crate::control::Hiding::default()));
+    // The control channel answers the held confirm with the app's refusal.
+    req.reply.send(json!({"ok": false, "error": format!("cannot read {outside}")})).unwrap();
+    app.poll_held();
+    let r = reply.try_recv().expect("the reply is sent once the answer has come");
+    assert_eq!(r["ok"], false, "{r}");
+    assert!(!r.to_string().contains(&s(base.join("outside"))), "{r}");
+    assert!(r["error"].as_str().is_some_and(|e| e.contains("b.svg")), "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A `ui.dialog.set` with an `action` on Preferences replies with the dialog's fields as `ui.inspect`
+/// shows them: a folder preference outside the read root is left out.
+#[test]
+fn a_preferences_set_with_an_action_hides_the_folders_outside_the_read_root() {
+    let (mut app, tx, base) = confined("prefs-set-action");
+    let (inside, outside) = (s(base.join("in")), s(base.join("outside")));
+    crate::prefs_dialog::open(&mut app, None);
+    // The person types the folder: their request is not confined.
+    let (fill, _) = ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": "templatesFolder", "value": outside}]}));
+    let Reply::Done(filled) = crate::control::handle(&mut app, &crate::testing::ui_context(), &fill) else { panic!("deferred") };
+    assert_eq!(filled["ok"], true, "{filled}");
+    let params = json!({"dialog": "preferences", "fields": [{"field": "fontsFolder", "value": inside}], "action": "cancel"});
+    let r = request(&mut app, &tx, "ui.dialog.set", params);
+    let fields = r["result"]["dialog"]["fields"].as_object().unwrap_or_else(|| panic!("no fields: {r}"));
+    assert_eq!((fields["fontsFolder"].as_str(), fields.get("templatesFolder")), (Some(inside.as_str()), None), "{r}");
+    assert!(!r.to_string().contains(&outside), "no path outside the root: {r}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// In one session with a library loaded from outside the read root: the library keeps its file-name
 /// id, a reply that names its path shows the file name, a save without a path leaves out the
 /// document's file, and a save or export to a path the client gave in the write root keeps that path
@@ -569,6 +608,35 @@ fn control_render_draws_the_trace_view_with_trace_views() {
 /// file the person drops outside them is refused in it, and opened in the passes after.
 #[test]
 fn a_pass_with_injected_input_runs_inside_the_roots() {
+    // A key is injected as a press and, in the next pass, its release.
+    drop_in_an_injected_pass_is_confined("ui.key", json!({"key": "Escape"}));
+}
+
+/// Text is injected in one pass: the drag session delivers a drop of files made in that pass in the
+/// next one, which carries no injected input, and the drop is still refused.
+#[test]
+fn a_drop_in_a_pass_with_one_step_of_injected_input_is_confined_when_delivered() {
+    drop_in_an_injected_pass_is_confined("ui.text", json!({"text": "a"}));
+}
+
+/// The OS held the file under the pointer and drops it in a pass with no pointer position: the drag
+/// session holds the drop until a later pass resolves its target, and the drop is still refused when
+/// it is delivered there.
+#[test]
+fn a_drop_that_waits_for_its_target_is_confined_when_delivered() {
+    drop_is_confined("ui.text", json!({"text": "a"}), true);
+}
+
+/// Injects `method` with `params`, has the person drop a file outside the automation roots in the
+/// same pass, and checks that the drop opens nothing, then that a later drop of the person's opens
+/// the file.
+fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
+    drop_is_confined(method, params, false);
+}
+
+/// [`drop_in_an_injected_pass_is_confined`]; `pointer`: the pass that hovers the file carries a
+/// pointer position and the drop's pass none, so the drag session delivers the drop a pass later.
+fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     #[derive(Debug)]
     struct Dropped(PathBuf);
     impl egui::DroppedFile for Dropped {
@@ -579,7 +647,8 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
             std::fs::read(&self.0).map_err(|e| e.to_string())
         }
     }
-    let (mut app, tx, base) = confined("synthetic");
+    // Each scenario has its own directory, so tests running in parallel do not remove each other's files.
+    let (mut app, tx, base) = confined(&format!("synthetic-{method}-{}", if pointer { "pointer" } else { "nopointer" }));
     let ctx = crate::testing::ui_context();
     let outside = base.join("outside/b.svg");
     // The OS holds the file over the window in the pass before it drops it (`hovered`), as a desktop drag does.
@@ -587,6 +656,12 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
         let mut raw = egui::RawInput::default();
         if hovered {
             raw.hovered_files.push(egui::HoveredFile { path: Some(outside.clone()), mime: String::new() });
+            if pointer {
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 300.0)));
+            }
+        }
+        if dropped && pointer {
+            raw.events.push(egui::Event::PointerGone);
         }
         if dropped {
             raw.dropped_files.push(std::sync::Arc::new(Dropped(outside.clone())));
@@ -595,15 +670,18 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
         app.session.documents().len()
     };
     pass(&mut app, true, false);
-    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "Escape"}));
+    let (req, _reply) = ControlRequest::new(method, params);
     tx.send(req).unwrap();
     app.run_control(&ctx);
-    assert_eq!(pass(&mut app, false, true), 0, "the pass carrying the key is confined");
-    for _ in 0..4 {
-        pass(&mut app, false, false);
+    pass(&mut app, false, true);
+    // The drag session delivers a drop of files in a pass after the one the OS dropped them in.
+    for _ in 0..5 {
+        assert_eq!(pass(&mut app, false, false), 0, "{method}: the drop of the pass carrying the input is confined");
     }
     pass(&mut app, true, false);
-    assert_eq!(pass(&mut app, false, true), 1, "the person's pass is not");
+    pass(&mut app, false, true);
+    pass(&mut app, false, false);
+    assert_eq!(pass(&mut app, false, false), 1, "{method}: the person's pass is not");
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -1782,6 +1860,13 @@ fn dialog_set_allows_hidden_controls() {
     let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "__search", "value": "grid"}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(crate::prefs_dialog::fields(&app).unwrap()["__search"], "grid");
+    // With an `action`, Preferences replies `{dialog, result}` as the hosted dialogs do.
+    let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "__search", "value": "rulers", "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["kind"], "preferences", "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["__search"], "rulers", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert!(!crate::prefs_dialog::is_open(&app), "canceled in the same request");
 }
 
 /// Save PDF's and Print's OK export and print: `ui.dialog.set` can't add a preset name to turn OK
