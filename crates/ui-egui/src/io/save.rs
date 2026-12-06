@@ -530,6 +530,19 @@ struct Start<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// When the save's file-access scope may not read the document's file at `path`, bytes whose length
+/// differs from the file's: the flow's changed-on-disk check then asks about a changed file without
+/// reading it. `None` when the scope may read it.
+fn unreadable_baseline(path: &Path) -> Option<Arc<Vec<u8>>> {
+    let scope = ScopeHandle::capture();
+    if scope.run(|| vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).is_ok()) {
+        return None;
+    }
+    let has_bytes = craft::platform::watch::FileStamp::at(path).is_none_or(|stamp| !stamp.is_empty());
+    Some(Arc::new(if has_bytes { Vec::new() } else { vec![0] }))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// Starts the active document's save on its flow: the picker, or the changed-on-disk check of
 /// its own file, then the write.
 fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Result<Value, String> {
@@ -544,7 +557,8 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         extension: first.format.extensions.first().map_or_else(String::new, |e| (*e).to_string()),
         filters: file_asks::filters(&if template { fileio::template_filters(id) } else { fileio::save_filters(id) }),
         purpose: if template { "template" } else { "document" }.into(),
-        saved: None,
+        // A scope that may not read the file gets no comparison of its bytes.
+        saved: st.path.as_deref().and_then(|p| unreadable_baseline(Path::new(p))),
         directory: s.directory,
     };
     let filters = document.filters.clone();

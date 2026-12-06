@@ -673,6 +673,24 @@ fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, V
     (d, path, app)
 }
 
+/// An automation save whose read roots leave out the document's file does not compare the file's
+/// bytes: it asks about the changed file at once and writes nothing before the answer.
+#[test]
+fn a_save_whose_scope_may_not_read_the_file_asks_without_comparing() {
+    let (d, path, mut app) = opened_then_put_back("compare-unreadable", true);
+    let before = std::fs::read(&path).unwrap();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[d.as_path()]).unwrap();
+    let out = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.save", json!({})));
+    let pending = io::save::checks_pending(&app);
+    let asked = app.any_dialog_open();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(out.unwrap()["pending"], "changedOnDisk", "the save asks without starting a comparison");
+    assert!(!pending, "no comparison runs");
+    assert!(asked, "the changed-on-disk question is open");
+    assert_eq!(after, before, "nothing is written before the answer");
+}
+
 /// A comparison that answers after the document took another file does not ask about the old one.
 #[test]
 fn a_comparison_for_a_file_the_document_no_longer_uses_asks_nothing() {
