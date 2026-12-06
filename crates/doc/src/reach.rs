@@ -331,7 +331,18 @@ impl StrokeLayer {
             // The renderer aligns the stroke along every subpath by whether the path ends closed.
             let side = self.side_reach(matches!(bp.elements().last(), Some(vectorcraft_geom::PathEl::ClosePath)));
             for (r, closed) in subpaths(&pieces.line) {
-                if closed || side <= 0.0 {
+                if side <= 0.0 {
+                    continue;
+                }
+                if closed {
+                    // A closed subpath with no length, a lone anchor included, paints the dot at the
+                    // whole path's reach when the stroke draws dots.
+                    if !self.draws_dots() || vectorcraft_geom::kurbo::segments(line[r.clone()].iter().copied()).any(|s| has_length(&s)) {
+                        continue;
+                    }
+                    let lone = line[r.start].end_point().map(|p| Rect::from_points(p, p));
+                    let dot = segments(&line[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)).or(lone);
+                    out = dot.map_or(out, |d| out.union(d.inflate(side, side)));
                     continue;
                 }
                 let segs = drawn(&line[r.clone()]);
@@ -766,6 +777,28 @@ mod tests {
         assert_eq!(bounds.x1, 100.0, "{bounds:?}");
         // The start has no head, and its cap projects 5 in front of it.
         assert_eq!(bounds.x0, -5.0, "{bounds:?}");
+    }
+
+    /// A closed lone anchor in a path that ends open is painted as a dot at the whole path's reach,
+    /// so the box takes it in when a Tip-aligned arrowhead moves the start cap off that anchor.
+    #[test]
+    fn closed_lone_anchors_keep_their_dot_under_tip_aligned_arrowheads() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((100.0, 0.0));
+        p.move_to((0.0, 0.0));
+        p.close_path();
+        p.move_to((110.0, 0.0));
+        p.line_to((120.0, 0.0));
+        let st = stroke(10.0, |s| {
+            s.cap = LineCap::Square;
+            s.join = LineJoin::Bevel;
+            s.align = StrokeAlign::Inside;
+            s.start_arrow = Some(Arrowhead::Triangle);
+            s.arrow_align = ArrowAlign::Tip;
+        });
+        let bounds = st.bounds_on(&p, p.bounding_box());
+        assert_eq!(bounds.x0, -5.0, "the lone anchor's square dot reaches 5 left of it: {bounds:?}");
     }
 
     #[test]
