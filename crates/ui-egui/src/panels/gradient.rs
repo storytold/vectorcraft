@@ -158,6 +158,9 @@ pub(crate) struct LocationScrub {
     began: Vec<GradientStop>,
     /// The whole stop list after the gesture's last write, or when it began.
     stops: Vec<GradientStop>,
+    /// The earlier gesture's `start` and `began` when this gesture took over its interaction, used to settle the
+    /// selection until this gesture writes.
+    inherited: Option<(usize, Vec<GradientStop>)>,
 }
 
 /// The preview's document revision, starting and written documents, and selection snapshot unique to its interaction.
@@ -234,27 +237,43 @@ fn select_location_scrub_stop(app: &mut VectorcraftApp) {
 /// open and its starting stop is still selected on the same owner. A missing or ambiguous stop in a kept preview
 /// clears the selection. An undone or canceled preview leaves selection unchanged, as do restored starting stops unless
 /// the gesture began on another stop than the selected one, which is then selected when it is unique.
-/// Document pointers identify a canceled or undone preview only when the gesture's write replaced the document; a
-/// preview is canceled when the document, or the start of the interaction open now, is the one the gesture began on.
+/// [`rolled_back`] tells a canceled or undone preview.
 /// Returns true when the selection was cleared.
 fn settle_lost_location_scrub(app: &mut VectorcraftApp, stops: &[GradientStop]) -> bool {
     let Some(s) = scrub_of(app).filter(|s| s.interaction.is_some() && !owns_location_interaction(s, app)) else { return false };
     let Some(interaction) = &s.interaction else { return false };
-    if app.session.active().is_none() || rolled_back(interaction, app) {
+    if app.session.active().is_none() {
         return false;
+    }
+    if rolled_back(interaction, app) {
+        // A canceled preview of the tool's paints is not tied to a document, so a later edit may have changed the
+        // restored stops. A selected stop that differs from the one at its index when the canceled interaction began
+        // clears the selection.
+        let paints_only = interaction.started.as_ptr() == interaction.wrote.as_ptr();
+        let restored = app.session.active().and_then(|state| state.canceled_paints(&interaction.selection)).is_some_and(|(fill, stroke)| {
+            matches!(if app.session.fill_active { fill } else { stroke }, Paint::Gradient(g) if g.gradient.stops.get(s.from) == stops.get(s.from))
+        });
+        if !paints_only || restored {
+            return false;
+        }
+        select_stop(app, None);
+        let lost = app.session.selected_stop().is_none();
+        app.ui.gradient_panel.location_lost |= lost;
+        return lost;
     }
     let at = scrub_at(s, stops);
     // Restored starting stops, or the unchanged starting stop back at its starting index, mean the move was rolled
     // back before a later edit. A gesture begun on another index than the selected one selects the restored stop, or
     // clears the selection when the starting or the changed list holds that stop more than once.
     // Any other missing stop clears the selection rather than leave another stop selected.
-    if stops == s.began || (at.is_none() && stops.get(s.start) == s.began.get(s.start)) {
-        let (start, from) = (s.start, s.from);
-        if start == from {
+    // A gesture that has not written yet settles with the starting state it took over from the earlier gesture.
+    let (start, began) = s.inherited.as_ref().map_or((s.start, s.began.as_slice()), |(start, began)| (*start, began.as_slice()));
+    if stops == began || (at.is_none() && stops.get(start) == began.get(start)) {
+        if start == s.from {
             return false;
         }
-        let once = |list: &[GradientStop]| list.iter().filter(|stop| Some(*stop) == s.began.get(start)).count() == 1;
-        let unique = stops == s.began || (once(&s.began) && once(stops));
+        let once = |list: &[GradientStop]| list.iter().filter(|stop| Some(*stop) == began.get(start)).count() == 1;
+        let unique = stops == began || (once(began) && once(stops));
         let pick = unique.then_some(start);
         select_stop(app, pick);
         let lost = pick.is_none() && app.session.selected_stop().is_none();
@@ -267,15 +286,19 @@ fn settle_lost_location_scrub(app: &mut VectorcraftApp, stops: &[GradientStop]) 
     lost
 }
 
-/// Whether the ended `interaction` was canceled or undone. Document pointers identify that only when the gesture's
-/// write replaced the document; a preview is canceled when the document, or the start of the interaction open now, is
-/// the one the interaction started from.
+/// Whether the ended `interaction` was canceled or undone. When the gesture's write replaced the document, a preview
+/// is canceled when the document, or the start of the interaction open now, is the one the interaction started from.
+/// When the write left the document in place (a preview of the tool's paints), the preview is canceled when its
+/// interaction is among those the document canceled. Only a replaced document can be undone.
 fn rolled_back(interaction: &LocationInteraction, app: &VectorcraftApp) -> bool {
     let Some(state) = app.session.active() else { return false };
     let replaced_document = interaction.started.as_ptr() != interaction.wrote.as_ptr();
-    let canceled = replaced_document
-        && (interaction.started.as_ptr() == Arc::as_ptr(&state.doc)
-            || state.interaction.as_ref().is_some_and(|open| interaction.started.as_ptr() == Arc::as_ptr(&open.doc)));
+    let canceled = if replaced_document {
+        interaction.started.as_ptr() == Arc::as_ptr(&state.doc)
+            || state.interaction.as_ref().is_some_and(|open| interaction.started.as_ptr() == Arc::as_ptr(&open.doc))
+    } else {
+        state.was_canceled(&interaction.selection)
+    };
     let undone = replaced_document && state.history.redo.iter().any(|entry| interaction.wrote.as_ptr() == Arc::as_ptr(&entry.doc));
     canceled || undone
 }
@@ -1164,13 +1187,18 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
                     Some(s) => s.origin.clone(),
                     None => sel.map(|i| stops[i].clone()),
                 };
+                // It also keeps that gesture's interaction, so the owner's commit or cancel before this gesture writes
+                // still settles the selection on the stop shown.
+                let (interaction, opened, inherited) = scrub_of(app).filter(|s| live && s.interaction.is_some()).map_or((None, false, None), |s| {
+                    (s.interaction.clone(), s.opened, Some(s.inherited.clone().unwrap_or_else(|| (s.start, s.began.clone()))))
+                });
                 app.ui.gradient_panel.location_scrub =
                     app.session.selected_stop().filter(|_| mid.is_none()).zip(target).map(|(i, at)| LocationScrub {
                         id: *id,
                         retired: false,
                         owner,
-                        interaction: None,
-                        opened: false,
+                        interaction,
+                        opened,
                         from: i,
                         origin,
                         start: at,
@@ -1178,6 +1206,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
                         stop: stops[at].clone(),
                         began: stops.clone(),
                         stops,
+                        inherited,
                     });
                 continue;
             }
@@ -1231,6 +1260,7 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
                     s.at = ni;
                     s.stop = stop;
                     s.stops = stops;
+                    s.inherited = None;
                     s.interaction = app.session.active().and_then(|state| {
                         let interaction = state.interaction.as_ref()?;
                         if s.interaction.is_none() {

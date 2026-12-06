@@ -623,6 +623,7 @@ fn a_location_step_moves_the_stop_from_the_stops_shown() {
         stop,
         began: stops.clone(),
         stops,
+        inherited: None,
     });
     rig.fixture.key(Key::ArrowUp, Modifiers::NONE).settle();
     let expected = vec![(0.0, "#ffffff".to_owned()), (41.0, "#808080".to_owned()), (60.0, "#404040".to_owned()), (100.0, "#000000".to_owned())];
@@ -1758,6 +1759,215 @@ fn a_rolled_back_joined_preview_restores_the_stop_a_lost_location_scrub_began_on
             assert_eq!(app.session.selected_stop(), None, "after the gesture's {end}, the committed lost stop stays unselected");
         }
     }
+}
+
+/// With the Live Paint Bucket active, the joined preview edits the tool's fill and leaves the document in place:
+/// canceling it still selects the stop a lost Location scrub began on, and committing it keeps the selection cleared.
+#[test]
+fn a_rolled_back_bucket_preview_restores_the_stop_a_lost_location_scrub_began_on() {
+    for owner_cancels in [true, false] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.select_tool("livePaintBucket");
+        app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let doc = Arc::clone(&app.session.active().unwrap().doc);
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+        assert!(Arc::ptr_eq(&doc, &app.session.active().unwrap().doc), "the preview edits the tool's fill, not the document");
+        let mut cancel = EditEvents::new();
+        cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+        apply_location(&mut app, &cancel, true);
+        assert_eq!(app.session.selected_stop(), None, "the lost stop is no longer selected");
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            app.begin_interaction("Later edit").unwrap();
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops, before, "canceling the other edit restores the original four stops");
+            assert_eq!(app.session.selected_stop(), Some(1), "the original stop is selected again after a later canceled edit");
+        } else {
+            app.session.commit_interaction().unwrap();
+            app.begin_interaction("Later edit").unwrap();
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), None, "a later canceled edit does not restore the committed lost stop");
+        }
+    }
+}
+
+/// With the Live Paint Bucket active, an edit that removes the original stop after the joined preview is canceled and
+/// before the panel settles clears the selection rather than leave its neighbor selected.
+#[test]
+fn a_canceled_bucket_preview_then_a_removed_stop_clears_the_selection() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    let removed = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": removed})).unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), None, "the 60 percent neighbor is not left selected");
+}
+
+/// With the Live Paint Bucket active, a second Location scrub that moves the stop back before the joined preview is
+/// canceled keeps the original stop selected.
+#[test]
+fn a_canceled_bucket_preview_after_a_second_scrub_moved_the_stop_back_keeps_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    events.push(EditEvent::update(GestureId::new(1), Some(40.0)));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop stays selected");
+}
+
+/// A Location scrub of an object's fill that ends back on its starting location keeps the stop selected when the
+/// joined preview is canceled, while the new-art fill is a plain color.
+#[test]
+fn a_canceled_joined_preview_after_a_scrub_back_to_the_start_keeps_the_objects_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0, 40.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(40.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(40.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling keeps the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the 40 percent stop stays selected");
+}
+
+/// With the Live Paint Bucket active, an edit that recolors only a neighbor after the joined preview is canceled keeps
+/// the original stop selected.
+#[test]
+fn a_canceled_bucket_preview_then_a_recolored_neighbor_keeps_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+    events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    app.session.cancel_interaction().unwrap();
+    let recolored = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#ff0000"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stroke": false, "stops": recolored})).unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(app.session.selected_stop(), Some(1), "the unchanged 40 percent stop stays selected");
+}
+
+/// With the Live Paint Bucket active, a joined preview that moved the stop before a Location scrub moved it back keeps
+/// the original stop selected when it is canceled.
+#[test]
+fn a_canceled_bucket_preview_that_moved_the_stop_first_keeps_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.select_tool("livePaintBucket");
+    app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let moved = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.5, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    apply_location(&mut app, &location_gesture(50.0, &[40.0]), true);
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    app.session.cancel_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "canceling restores the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop stays selected");
+}
+
+/// A second Location scrub begun after a released one in a joined preview keeps the first one's settlement when the
+/// owner ends that preview before the second scrub writes: a commit selects the moved stop, now at index 2, and a
+/// cancel keeps the original stop at index 1, for the object's fill and for the Live Paint Bucket's.
+#[test]
+fn a_joined_preview_ended_before_a_second_scrub_writes_settles_the_first_scrubs_stop() {
+    for (bucket, owner_cancels) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        if bucket {
+            app.select_tool("livePaintBucket");
+            app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        }
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[70.0]), true);
+        let mut events = EditEvents::new();
+        events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(80.0)));
+        events.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+        apply_location(&mut app, &events, true);
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops, before, "bucket {bucket}: canceling restores the original four stops");
+            assert_eq!(app.session.selected_stop(), Some(1), "bucket {bucket}: the original 40 percent stop stays selected");
+        } else {
+            app.session.commit_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(fill(&app).gradient.stops[2].color.to_hex(), "#808080", "bucket {bucket}: the commit keeps the moved stop at index 2");
+            assert_eq!(app.session.selected_stop(), Some(2), "bucket {bucket}: the moved stop is selected, not its 60 percent neighbor");
+        }
+    }
+}
+
+/// When the owner of a joined preview puts the original stops back and commits before a second Location scrub writes,
+/// the original stop, back at index 1, stays selected.
+#[test]
+fn a_joined_preview_committed_with_the_original_stops_before_a_second_scrub_writes_keeps_the_stop() {
+    let (mut app, before) = released_into_a_joined_preview();
+    let mut begin = EditEvents::new();
+    begin.push(EditEvent::begin(GestureId::new(1), Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &begin, true);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    app.session.commit_interaction().unwrap();
+    end_lost_location_scrub(&mut app);
+    assert_eq!(fill(&app).gradient.stops, before, "the commit keeps the original four stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the original 40 percent stop stays selected");
 }
 
 /// Joins another edit's preview showing `preview`, selects stop `select`, scrubs it to 80 percent, previews `lost` so its
