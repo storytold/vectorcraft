@@ -101,6 +101,16 @@ fn flattening_stops_once_the_points_pass_the_budget() {
 }
 
 #[test]
+fn collect_refuses_a_tolerance_that_is_not_a_positive_number() {
+    let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    assert!(collect(&[&circle], 0.1).is_ok());
+    // Zero last: without the check it asks the flattener for an unbounded number of points.
+    for tolerance in [-0.1, f64::NAN, f64::INFINITY, 0.0] {
+        assert!(matches!(collect(&[&circle], tolerance), Err(Error::Invalid(_))), "{tolerance}");
+    }
+}
+
+#[test]
 fn inner_paths_are_cut_first_and_then_the_nearest_path_next() {
     // Paint order: the far square, the outer square, the near square, the square inside the outer one.
     let far = square(1, 300.0, 0.0, 20.0);
@@ -222,7 +232,35 @@ fn passes_are_traced_and_measured() {
     assert!((plan.cut_length_mm - 50.8).abs() < 1e-9, "{}", plan.cut_length_mm);
     // The second pass travels back from the end to the start.
     assert!((plan.travel_length_mm - 25.4).abs() < 1e-9, "{}", plan.travel_length_mm);
-    assert!((plan.estimated_seconds(10.0) - 7.62).abs() < 1e-9);
+    assert!((plan.estimated_seconds(10.0, Language::Hpgl) - 7.62).abs() < 1e-9);
+}
+
+#[test]
+fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
+    // 25.4 mm right, then 25.4 mm down, placed 5 mm from the left edge and 8 mm from the top.
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let options = Options { layout: Layout { position_mm: (5.0, 8.0), ..Layout::default() }, ..Options::default() };
+    let plan = plan(&[&corner], &options).unwrap();
+    let end = *plan.toolpaths.last().unwrap().last().unwrap();
+    // HP-GL lifts the head where the cut ends.
+    assert_eq!(plan.closing_move(Language::Hpgl), None);
+    assert_eq!(plan.travel_in(Language::Hpgl), plan.travel);
+    // GP-GL's last command moves the head to `M<down>,<right>`, in 0.1 mm steps.
+    let program = encoded(&plan, Language::Gpgl).0;
+    let last = program.split(|&b| b == 0x03).rfind(|c| !c.is_empty()).unwrap();
+    let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
+    let (down, right) = last.split_once(',').unwrap();
+    let parked = (right.parse::<f64>().unwrap() / 10.0, down.parse::<f64>().unwrap() / 10.0);
+    let [from, to] = plan.closing_move(Language::Gpgl).unwrap();
+    assert!(near(from, end), "{from:?} {end:?}");
+    assert!(near(to, parked), "{to:?} {parked:?}");
+    let travel = plan.travel_in(Language::Gpgl);
+    assert_eq!(travel[..plan.travel.len()], plan.travel[..]);
+    assert_eq!(travel.len(), plan.travel.len() + 1);
+    let closing = dist(from, to);
+    assert!(closing > 0.0);
+    assert!((plan.travel_length_in(Language::Gpgl) - plan.travel_length_mm - closing).abs() < 1e-9);
+    assert!((plan.estimated_seconds(10.0, Language::Gpgl) - plan.estimated_seconds(10.0, Language::Hpgl) - closing / 10.0).abs() < 1e-9);
 }
 
 #[test]

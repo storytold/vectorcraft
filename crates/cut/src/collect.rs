@@ -36,9 +36,13 @@ pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
 /// The lines of the visible paths among `nodes` and inside them (groups, compound paths, layers),
 /// in paint order, each curve flattened to straight moves no further than `tolerance_pt` from it.
 /// Guides, hidden objects and objects of other kinds are left out; [`Design::warnings`] names the
-/// kinds left out. [`Error::NothingToCut`] when no path has a length, [`Error::TooManyPoints`] past
-/// craft-plotter's point limit.
+/// kinds left out. [`Error::Invalid`] when `tolerance_pt` is not a positive number,
+/// [`Error::NothingToCut`] when no path has a length, [`Error::TooManyPoints`] past craft-plotter's
+/// point limit.
 pub fn collect(nodes: &[&Node], tolerance_pt: f64) -> Result<Design, Error> {
+    if !(tolerance_pt.is_finite() && tolerance_pt > 0.0) {
+        return Err(Error::Invalid("the curve tolerance must be a positive number of points".to_string()));
+    }
     let mut design = Design::default();
     let mut points = 0usize;
     // Depth first, in paint order, without recursion: a selection can nest groups deeply.

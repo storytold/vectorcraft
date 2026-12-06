@@ -13966,14 +13966,16 @@ machine that takes its speed or force from its panel, each is refused, and a ste
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the media's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
-same in media mm; `pathCount` (the paths cut, each copy counted and the passes not), `cutLength` and `travelLength`
-in mm, `seconds` at `speed` mm per second (default 100, from 1 to 10,000) for both cutting and travel, `bounds`
-(`[x0, y0, x1, y1]` on the media, mm), `mediaWidth` and `mediaLength` when given or set by the machine, `language`
-and `warnings`.
+same in media mm. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
+`cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
+(default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
+`mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
 
 `cut.dryRun` takes the same keys and returns the program `cut.export` would write as `transcript`, one command per
 line (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
-and `warnings`. It writes and sends nothing.
+and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
+travel the same way as `cut.preview`.
 
 `cut.export` takes the same keys and writes the job to `path` in `language`: `"hpgl"` (the default: `IN;`, `SP1;`,
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's

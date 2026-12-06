@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Cut",
             [],
             None,
-            "{ids?: [object ids] (default: the selection), machine?: a cut.machines id (its languages, tools, speed and force ranges are checked, and its media size is used where mediaWidth or mediaLength is left out), language?: \"hpgl\"|\"gpgl\"|\"silhouetteLegacy\"|\"silhouetteCameo3\"|\"silhouetteCameo4\" (the machine's first, else hpgl), tool?: \"blade\"|\"ratchet\"|\"autoblade\"|\"deepCut\"|\"kraft\"|\"rotary\"|\"punch\"|\"pen\" (the machine's first, else blade; with a machine, only its listed tools for holder 1), toolSpeed?: the machine's own speed steps (GP-GL languages only; within the machine's range, else from 1 to 255; left out: set on the panel), toolForce?: force steps (Silhouette languages only; as toolSpeed), bladeOffset?: mm (Silhouette languages only, not with a pen; from 0 to 2; default 0.9), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000, at most the machine's; unchecked when left out without a machine), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), mediaPaths and mediaTravel: the same in media mm, pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, mediaWidth?: mm, mediaLength?: mm (given, or the machine's), language, warnings}",
+            "{ids?: [object ids] (default: the selection), machine?: a cut.machines id (its languages, tools, speed and force ranges are checked, and its media size is used where mediaWidth or mediaLength is left out), language?: \"hpgl\"|\"gpgl\"|\"silhouetteLegacy\"|\"silhouetteCameo3\"|\"silhouetteCameo4\" (the machine's first, else hpgl; gpgl and the Silhouette languages end with a head-up move below the cut, counted in travel), tool?: \"blade\"|\"ratchet\"|\"autoblade\"|\"deepCut\"|\"kraft\"|\"rotary\"|\"punch\"|\"pen\" (the machine's first, else blade; with a machine, only its listed tools for holder 1), toolSpeed?: the machine's own speed steps (GP-GL languages only; within the machine's range, else from 1 to 255; left out: set on the panel), toolForce?: force steps (Silhouette languages only; as toolSpeed), bladeOffset?: mm (Silhouette languages only, not with a pen; from 0 to 2; default 0.9), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000, at most the machine's; unchecked when left out without a machine), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), mediaPaths and mediaTravel: the same in media mm, pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, mediaWidth?: mm, mediaLength?: mm (given, or the machine's), language, warnings}",
             has_doc,
             preview
         ),
@@ -115,9 +115,10 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let on_media = |&(x, y): &(f64, f64)| json!([round(x), round(y)]);
     let paths: Vec<Value> = plan.toolpaths.iter().map(|path| Value::Array(path.iter().map(to_doc).collect())).collect();
-    let travel: Vec<Value> = plan.travel.iter().map(|m| json!([to_doc(&m[0]), to_doc(&m[1])])).collect();
+    let moves = plan.travel_in(plan.language);
+    let travel: Vec<Value> = moves.iter().map(|m| json!([to_doc(&m[0]), to_doc(&m[1])])).collect();
     let media_paths: Vec<Value> = plan.toolpaths.iter().map(|path| Value::Array(path.iter().map(on_media).collect())).collect();
-    let media_travel: Vec<Value> = plan.travel.iter().map(|m| json!([on_media(&m[0]), on_media(&m[1])])).collect();
+    let media_travel: Vec<Value> = moves.iter().map(|m| json!([on_media(&m[0]), on_media(&m[1])])).collect();
     let mut out = json!({
         "paths": paths,
         "travel": travel,
@@ -125,8 +126,8 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
         "mediaTravel": media_travel,
         "pathCount": plan.path_count,
         "cutLength": round(plan.cut_length_mm),
-        "travelLength": round(plan.travel_length_mm),
-        "seconds": round(plan.estimated_seconds(speed)),
+        "travelLength": round(plan.travel_length_in(plan.language)),
+        "seconds": round(plan.estimated_seconds(speed, plan.language)),
         "bounds": plan.bounds_mm.map(round),
         "language": plan.language.id(),
         "warnings": plan.warnings,
@@ -155,7 +156,7 @@ fn dry_run(s: &mut Session, p: &Value) -> Result<Value> {
         "bytes": program.to_stream().len(),
         "pathCount": plan.path_count,
         "cutLength": round(plan.cut_length_mm),
-        "seconds": round(plan.estimated_seconds(speed)),
+        "seconds": round(plan.estimated_seconds(speed, plan.language)),
         "warnings": plan.warnings,
     }))
 }
@@ -174,7 +175,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         "bytes": bytes.len(),
         "pathCount": plan.path_count,
         "cutLength": round(plan.cut_length_mm),
-        "seconds": round(plan.estimated_seconds(speed)),
+        "seconds": round(plan.estimated_seconds(speed, plan.language)),
         "warnings": plan.warnings,
     });
     match path {
