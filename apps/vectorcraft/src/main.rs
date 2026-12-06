@@ -528,7 +528,7 @@ fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<Stri
 /// whole run and the link stays off. A nightly and a run without preferences have no link.
 fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
-    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, SaveFn};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn};
     let dir = prefs_dir::prefs_dir()?;
     remove_stale_connection(&dir);
     let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
@@ -541,8 +541,17 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
             .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
     });
     let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
-    let agents = Agents::new(Some(dir.clone()), version, switch, agent_settings::read_settings(&dir), save)
-        .with_connect_agents(agent_settings::read_connect_agents(&dir));
+    // Settings and consent from one read of the file; read again whenever its time stamp changes
+    // (another window saved), so a revoke there stops this window's link too.
+    let stamp = |dir: &std::path::Path| std::fs::metadata(dir.join(agent_settings::SETTINGS_FILE)).and_then(|m| m.modified()).ok();
+    let read_at = std::cell::Cell::new(stamp(&dir));
+    let (settings, connect_agents) = agent_settings::read_agents(&dir);
+    let reload_dir = dir.clone();
+    let reload: ReloadFn = Box::new(move || {
+        let now = stamp(&reload_dir);
+        (now != read_at.replace(now)).then(|| agent_settings::read_agents(&reload_dir))
+    });
+    let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
 }

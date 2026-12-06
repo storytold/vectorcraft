@@ -41,6 +41,11 @@ pub const CONNECT_AGENTS: &str = "connectAgents";
 /// reads them; `Err` says why it couldn't.
 pub type SaveFn = Box<dyn Fn(&AgentSettings, bool) -> Result<(), String>>;
 
+/// Reads the saved agent settings and “Let AI agents use this window” again when they changed
+/// since the last read (another VectorCraft window on the same settings folder may have saved
+/// them); `None` when nothing changed.
+pub type ReloadFn = Box<dyn Fn() -> Option<(AgentSettings, bool)>>;
+
 /// The agents link of the open window.
 pub struct Agents {
     /// The link; `None` while the launch options (`--control`) manage the control channel.
@@ -52,6 +57,8 @@ pub struct Agents {
     /// “Let AI agents use this window” ([`CONNECT_AGENTS`]).
     connect_agents: bool,
     save: SaveFn,
+    /// Follows what another window saves ([`Self::with_reload`]).
+    reload: Option<ReloadFn>,
     default_folder: Option<PathBuf>,
 }
 
@@ -67,6 +74,7 @@ impl Agents {
             settings,
             connect_agents: false,
             save,
+            reload: None,
             default_folder: craft::control::agents::default_folder(APP_NAME),
         }
     }
@@ -74,6 +82,13 @@ impl Agents {
     /// `on` is the saved “Let AI agents use this window” ([`CONNECT_AGENTS`]).
     pub fn with_connect_agents(mut self, on: bool) -> Self {
         self.connect_agents = on;
+        self
+    }
+
+    /// Each pass first takes the settings `reload` read when they were saved elsewhere, so turning
+    /// agents off in one window stops them in every window on the same settings folder.
+    pub fn with_reload(mut self, reload: ReloadFn) -> Self {
+        self.reload = Some(reload);
         self
     }
 
@@ -171,6 +186,10 @@ pub(crate) fn folders(roots: Option<&AutomationRoots>) -> Value {
 /// and run inside the agent folders ([`VectorcraftApp::run_control`]).
 pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(agents) = app.agents.as_mut() else { return };
+    if let Some((settings, connect_agents)) = agents.reload.as_ref().and_then(|reload| reload()) {
+        agents.settings = settings;
+        agents.connect_agents = connect_agents;
+    }
     let allowed = agents.allowed();
     let Some(link) = agents.link.as_mut() else { return };
     let update = link.sync(allowed.then_some(&agents.settings), &WindowHost::of(ctx));

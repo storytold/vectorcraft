@@ -145,8 +145,29 @@ fn without_the_flag_connect_agents_lets_agents_into_the_window() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-// An agent can't grant or keep its own access: a request over the agent link that sets Connect
-// Agents, Allow Agent Control or Control Port is refused, and nothing is saved or changed.
+// Turning agents off in another window on the same settings folder stops this window's link on its
+// next pass, before it serves another request.
+#[test]
+fn a_revoke_saved_by_another_window_stops_the_link() {
+    let base = folders("revoked-elsewhere");
+    let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(false, true));
+    let ctx = app.ui_ctx.clone().unwrap_or_default();
+    app.run("prefs.agents", json!({"connectAgents": true})).unwrap();
+    super::sync(&mut app, &ctx);
+    assert!(app.agents.as_ref().and_then(|a| a.status().port).is_some(), "the link starts");
+    let Some(agents) = app.agents.as_mut() else { panic!("the app has its agents link") };
+    let saved_elsewhere = std::cell::Cell::new(Some((agents.settings().clone(), false)));
+    agents.reload = Some(Box::new(move || saved_elsewhere.take()));
+    super::sync(&mut app, &ctx);
+    assert!(app.channel.is_none());
+    assert_eq!(app.agents.as_ref().and_then(|a| a.status().port), None, "the revoke stops the link");
+    let now = app.run("prefs.agents", json!({})).unwrap();
+    assert_eq!(now["settings"]["connectAgents"], false);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+// An agent can't grant or keep its own access: a request over the agent link that sets “Let AI
+// agents use this window”, Allow Agent Control or Control Port is refused, and nothing is saved or changed.
 #[test]
 fn an_agent_cannot_set_its_own_consent() {
     let base = folders("own-consent");
