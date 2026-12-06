@@ -11,8 +11,8 @@ pub struct Interaction {
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
-    /// The document's [`crate::DocState::revision`] when the interaction began. The previews change the document's
-    /// revision, and this value stays the same until the interaction ends.
+    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
+    /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its

@@ -221,19 +221,25 @@ pub(crate) struct Reads {
     /// Pattern paints: the pattern definitions. Their art can hold anything, so content painted
     /// with a pattern reads everything else too.
     pub(super) patterns: bool,
-    /// Symbol instances and type with inline graphics: the symbols' art. Symbol art can hold
-    /// anything, so content that shows a symbol reads everything else too.
+    /// Symbol instances, type with inline graphics, pattern art and brush art: the symbols' art.
+    /// Symbol art can hold anything, so content that shows a symbol reads everything else too.
     pub(super) symbols: bool,
-    /// Images and placed documents: their pixels and files, and the options and the layer's Dim
-    /// Images they are drawn with.
+    /// Images, placed documents, symbol art, pattern art and brush art: their pixels and files,
+    /// and the options and the layer's Dim Images they are drawn with.
     pub(super) images: bool,
-    /// Brushed strokes: the brush library.
+    /// Placed documents, symbol art and brushed strokes: the global bitmap generation while
+    /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
+    /// draw with progressive previews off.
+    pub(super) placed_documents: bool,
+    /// Brushed strokes, symbol art and pattern art: the brush library. Brush art can hold
+    /// anything, so content that uses a brushed stroke reads everything else too.
     pub(super) brushes: bool,
     /// Type: the fonts, whether overprinting shows ([`crate::proof::overprints`]) and the
     /// substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
-    /// it shows are found with the document's inputs ([`DocInputs`]).
+    /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
+    /// with the brush library ([`crate::brush_fx::BrushCache`]).
     pub(super) plugins: bool,
 }
 
@@ -243,13 +249,24 @@ impl Reads {
         Self::of_all(std::iter::once(n))
     }
 
-    /// What the content of `nodes` reads together. A pattern's art can hold anything, as a
-    /// symbol's can, so content painted with a pattern reads everything else too (#1723).
+    /// What the content of `nodes` reads together. Pattern, symbol and brush art can hold anything,
+    /// so content showing any of them reads the other document resources too (#1723). Progressive bitmap
+    /// readiness follows content that holds placed documents, shows symbol art or uses brushed
+    /// strokes. Pattern tiles draw with progressive previews off.
     pub(crate) fn of_all<'a>(nodes: impl Iterator<Item = &'a Node>) -> Self {
         let mut reads = Self::default();
         nodes.for_each(|n| reads.add(n));
-        if reads.symbols || reads.patterns {
-            return Self { patterns: true, symbols: true, images: true, brushes: true, text: true, plugins: reads.plugins };
+        reads.placed_documents |= reads.symbols || reads.brushes;
+        if reads.symbols || reads.patterns || reads.brushes {
+            return Self {
+                patterns: true,
+                symbols: true,
+                images: true,
+                placed_documents: reads.placed_documents,
+                brushes: true,
+                text: true,
+                plugins: reads.plugins,
+            };
         }
         reads
     }
@@ -280,7 +297,11 @@ impl Reads {
             }
             match &c.kind {
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
-                NodeKind::Image(_) | NodeKind::PlacedDocument(_) => self.images = true,
+                NodeKind::Image(_) => self.images = true,
+                NodeKind::PlacedDocument(_) => {
+                    self.images = true;
+                    self.placed_documents = true;
+                }
                 NodeKind::Text(t) => {
                     self.text = true;
                     self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
