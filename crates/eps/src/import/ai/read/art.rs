@@ -349,9 +349,10 @@ impl<'a> Reader<'a> {
     }
 
     /// A gradient mesh's `X#` entry `vals`. In a symbol's art, corners are in the space an image's
-    /// matrix is in there; a mesh there in a file that doesn't say where the canvas is is unread.
+    /// matrix is in there; a mesh there in a file that doesn't say where the canvas is is unread. In
+    /// a pattern's definition they are read in plain art space: no file at hand has a mesh there.
     pub(super) fn mesh_entry(&mut self, vals: &[V]) {
-        let to_doc = self.image_space();
+        let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
                 Some(to_doc) => m.entry(vals, to_doc),

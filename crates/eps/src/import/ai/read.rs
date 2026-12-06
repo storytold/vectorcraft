@@ -71,7 +71,11 @@
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
 //!   read by a reader of its own and becomes a pattern swatch. An unpainted path whose dictionary
-//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. In
+//!   marks it as the tile's box (`AIPattern_Editor_Backing_Tile_Rect`) is left out of the art. An
+//!   image's matrix there, like a gradient's, is written about the canvas point of art space's
+//!   origin (the template box's), not in art space (`Reader::image_space`), in Illustrator's data
+//!   and in VectorCraft's that says so (`%%VectorCraftPatternRasterSpace: CanvasOrigin`); others
+//!   are read in the tile's own space, where VectorCraft's earlier saves have it. In
 //!   the version 7 form (§3.4) a list
 //!   of layers follows the tile, `[ (colors) @ (tile) & … ] E`, each layer's tile read from its
 //!   string with the colors' state (`_ &`: the tile's box filled). A fill or stroke with one:
@@ -730,6 +734,13 @@ struct Reader<'a> {
     canvas_scale: f64,
     /// [`Structure::symbols_own_size`], from the header's `%%Creator`.
     symbols_own_size: bool,
+    /// The header's `%%Creator` names Illustrator.
+    illustrator_creator: bool,
+    /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
+    pattern_raster_canvas: bool,
+    /// This reader reads a pattern's definition whose images are written about the canvas point of
+    /// art space's origin ([`Reader::image_space`]): Illustrator's data, and VectorCraft's that says so.
+    tile_images_about_canvas: bool,
     /// `%AI5_RulerUnits` from the header (Illustrator 7 spec table 3, plus centimeters and pixels).
     ruler_units: Option<u8>,
     /// This reader reads a pattern's definition (see [`Reader::define_pattern`]).
@@ -949,6 +960,9 @@ impl<'a> Reader<'a> {
             page_art: false,
             canvas_scale: 1.0,
             symbols_own_size: false,
+            illustrator_creator: false,
+            pattern_raster_canvas: false,
+            tile_images_about_canvas: false,
             ruler_units: None,
             pattern: None,
             pattern_tiles: HashMap::new(),
