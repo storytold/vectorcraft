@@ -255,9 +255,8 @@ pub struct Plan {
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
     pub toolpaths: Vec<craft_plotter::Path>,
-    /// The head-up moves every language makes, media mm: from the media's origin to the first
-    /// path, then from the end of each path to the start of the next. [`Plan::travel_in`] adds the
-    /// move a language ends the job with.
+    /// The head-up moves every language makes, media mm: from the end of each path to the start of
+    /// the next. [`Plan::travel_in`] adds the moves a language starts and ends the job with.
     pub travel: Vec<[(f64, f64); 2]>,
     /// The paths cut, counting each copy and not the passes.
     pub path_count: usize,
@@ -277,6 +276,20 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// The head-up move `language` starts the job with, media mm: from the program's origin to the
+    /// start of the first path. HP-GL's origin is the bottom-left corner that [`encode`] measures
+    /// `y` up from; GP-GL's, and the Silhouette dialect's, is the media's top-left corner, less the
+    /// job's origin offsets, which craft-plotter adds to every point.
+    pub fn opening_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
+        let first = *self.toolpaths.iter().find_map(|p| p.first())?;
+        let job = &self.job;
+        let origin = match language {
+            Language::Hpgl => (0.0, self.hpgl_bottom_mm()),
+            Language::Gpgl | Language::Silhouette(_) => (-job.origin_right_mm, -job.origin_down_mm),
+        };
+        Some([origin, first])
+    }
+
     /// The head-up move `language` ends the job with, media mm: GP-GL and the Silhouette dialect
     /// park the head below the cut at the media's left edge, as craft-plotter writes it. HP-GL lifts
     /// the head where the last path ends, so it has none.
@@ -293,14 +306,22 @@ impl Plan {
         Some([end, (-job.origin_right_mm, self.bounds_mm[3] + end_feed_mm)])
     }
 
-    /// The head-up moves in `language`, media mm: [`Plan::travel`], then [`Plan::closing_move`].
+    /// The head-up moves in `language`, media mm: [`Plan::opening_move`], [`Plan::travel`], then
+    /// [`Plan::closing_move`].
     pub fn travel_in(&self, language: Language) -> Vec<[(f64, f64); 2]> {
-        self.travel.iter().copied().chain(self.closing_move(language)).collect()
+        self.opening_move(language).into_iter().chain(self.travel.iter().copied()).chain(self.closing_move(language)).collect()
     }
 
     /// How far the head moves up in `language`, mm.
     pub fn travel_length_in(&self, language: Language) -> f64 {
-        self.travel_length_mm + self.closing_move(language).map_or(0.0, |[a, b]| dist(a, b))
+        let length = |m: Option<[(f64, f64); 2]>| m.map_or(0.0, |[a, b]| dist(a, b));
+        length(self.opening_move(language)) + self.travel_length_mm + length(self.closing_move(language))
+    }
+
+    /// The media `y` HP-GL measures up from, mm: the media's length when the plan has it, else the
+    /// lowest point the cut reaches.
+    fn hpgl_bottom_mm(&self) -> f64 {
+        self.media_length_mm.unwrap_or(self.bounds_mm[3])
     }
 
     /// Seconds to cut the job in `language` when the head cuts and travels at `speed_mm_s`.
@@ -345,11 +366,13 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let bounds_mm = [x0, y0, x1, y1];
     check_media(&bounds_mm, &limits)?;
     let toolpaths: Vec<craft_plotter::Path> = prepared.operations.into_iter().flatten().collect();
-    let (mut travel, mut at) = (Vec::with_capacity(toolpaths.len()), (0.0, 0.0));
+    let (mut travel, mut at) = (Vec::with_capacity(toolpaths.len()), None);
     for path in &toolpaths {
         if let (Some(&first), Some(&last)) = (path.first(), path.last()) {
-            travel.push([at, first]);
-            at = last;
+            if let Some(at) = at {
+                travel.push([at, first]);
+            }
+            at = Some(last);
         }
     }
     let length = |p: &[(f64, f64)]| p.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>();
@@ -437,7 +460,7 @@ fn hpgl(plan: &Plan) -> (Program, Vec<String>) {
     const CLASSIC_RANGE: RangeInclusive<i64> = -32_768..=32_767;
     const PAST_CLASSIC_RANGE: &str =
         "the job has coordinates past 32,767 plotter units (about 819 mm) from the origin, which older HP-GL devices may not read";
-    let bottom = plan.media_length_mm.unwrap_or(plan.bounds_mm[3]);
+    let bottom = plan.hpgl_bottom_mm();
     let unit = |mm: f64| (mm * craft_plotter::hpgl::UNITS_PER_MM).round() as i64;
     let mut past_classic_range = false;
     let mut at = |&(x, y): &(f64, f64)| {
