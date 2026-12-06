@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Cut",
             [],
             None,
-            "{ids?: [object ids] (default: the selection), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000; unchecked when left out), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, warnings}",
+            "{ids?: [object ids] (default: the selection), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000; unchecked when left out), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), language?: \"hpgl\"|\"gpgl\" (hpgl; gpgl ends with a head-up move below the cut, counted in travel), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, warnings}",
             has_doc,
             preview
         ),
@@ -40,20 +40,21 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
+    let language = language(p, C)?;
     let (plan, speed) = planned(s, p, C)?;
     let to_doc = |&(x, y): &(f64, f64)| {
         let q = plan.to_document * vectorcraft_geom::Point::new(x, y);
         json!([round(q.x), round(q.y)])
     };
     let paths: Vec<Value> = plan.toolpaths.iter().map(|path| Value::Array(path.iter().map(to_doc).collect())).collect();
-    let travel: Vec<Value> = plan.travel.iter().map(|m| json!([to_doc(&m[0]), to_doc(&m[1])])).collect();
+    let travel: Vec<Value> = plan.travel_in(language).iter().map(|m| json!([to_doc(&m[0]), to_doc(&m[1])])).collect();
     Ok(json!({
         "paths": paths,
         "travel": travel,
         "pathCount": plan.path_count,
         "cutLength": round(plan.cut_length_mm),
-        "travelLength": round(plan.travel_length_mm),
-        "seconds": round(plan.estimated_seconds(speed)),
+        "travelLength": round(plan.travel_length_in(language)),
+        "seconds": round(plan.estimated_seconds(speed, language)),
         "bounds": plan.bounds_mm.map(round),
         "warnings": plan.warnings,
     }))
@@ -61,10 +62,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.export";
-    let language = match text_param(p, "language", C)? {
-        None => Language::default(),
-        Some(id) => Language::from_id(id).ok_or_else(|| bad(C, format!("`language` must be \"hpgl\" or \"gpgl\", not {id:?}")))?,
-    };
+    let language = language(p, C)?;
     let path = text_param(p, "path", C)?;
     if path.is_some_and(str::is_empty) {
         return Err(bad(C, "`path` is empty"));
@@ -81,7 +79,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         "bytes": bytes.len(),
         "pathCount": plan.path_count,
         "cutLength": round(plan.cut_length_mm),
-        "seconds": round(plan.estimated_seconds(speed)),
+        "seconds": round(plan.estimated_seconds(speed, language)),
         "warnings": plan.warnings,
     });
     match path {
@@ -125,6 +123,14 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
         }
     }
     Ok((plan, speed))
+}
+
+/// The cutter language `p` names, HP-GL when it names none.
+fn language(p: &Value, cmd: &str) -> Result<Language> {
+    match text_param(p, "language", cmd)? {
+        None => Ok(Language::default()),
+        Some(id) => Language::from_id(id).ok_or_else(|| bad(cmd, format!("`language` must be \"hpgl\" or \"gpgl\", not {id:?}"))),
+    }
 }
 
 /// The cut options `p` gives, its omitted values at their defaults.

@@ -152,14 +152,15 @@ pub struct Plan {
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
     pub toolpaths: Vec<craft_plotter::Path>,
-    /// The head-up moves, media mm: from the media's origin to the first path, then from the end
-    /// of each path to the start of the next.
+    /// The head-up moves every language makes, media mm: from the media's origin to the first
+    /// path, then from the end of each path to the start of the next. [`Plan::travel_in`] adds the
+    /// move a language ends the job with.
     pub travel: Vec<[(f64, f64); 2]>,
     /// The paths cut, counting each copy and not the passes.
     pub path_count: usize,
     /// How far the blade cuts, mm.
     pub cut_length_mm: f64,
-    /// How far the head moves up, mm.
+    /// The length of [`Plan::travel`], mm.
     pub travel_length_mm: f64,
     /// The box of everything cut on the media, mm: `[x0, y0, x1, y1]`.
     pub bounds_mm: [f64; 4],
@@ -174,9 +175,34 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Seconds to cut the job when the head cuts and travels at `speed_mm_s`.
-    pub fn estimated_seconds(&self, speed_mm_s: f64) -> f64 {
-        (self.cut_length_mm + self.travel_length_mm) / speed_mm_s
+    /// The head-up move `language` ends the job with, media mm: GP-GL parks the head below the cut
+    /// at the media's left edge, as craft-plotter writes it. HP-GL lifts the head where the last
+    /// path ends, so it has none.
+    pub fn closing_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
+        let end = *self.toolpaths.iter().rev().find_map(|p| p.last())?;
+        match language {
+            Language::Hpgl => None,
+            Language::Gpgl => {
+                let job = &self.job;
+                let park = (-job.origin_right_mm, self.bounds_mm[3] + job.end_feed_mm.max(0.0) - job.origin_down_mm);
+                Some([end, park])
+            }
+        }
+    }
+
+    /// The head-up moves in `language`, media mm: [`Plan::travel`], then [`Plan::closing_move`].
+    pub fn travel_in(&self, language: Language) -> Vec<[(f64, f64); 2]> {
+        self.travel.iter().copied().chain(self.closing_move(language)).collect()
+    }
+
+    /// How far the head moves up in `language`, mm.
+    pub fn travel_length_in(&self, language: Language) -> f64 {
+        self.travel_length_mm + self.closing_move(language).map_or(0.0, |[a, b]| dist(a, b))
+    }
+
+    /// Seconds to cut the job in `language` when the head cuts and travels at `speed_mm_s`.
+    pub fn estimated_seconds(&self, speed_mm_s: f64, language: Language) -> f64 {
+        (self.cut_length_mm + self.travel_length_in(language)) / speed_mm_s
     }
 }
 
