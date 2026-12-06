@@ -12,7 +12,9 @@ use crate::*;
 /// image whose pixels can't be decoded over its left half, one whose bytes start with `pict` also
 /// shows a linked red image over its left half (its own Show Images in Outline Mode off), one
 /// whose bytes start with `checker` also shows a 2×2 black and white checker image over all of it,
-/// and one whose bytes start with `bad` can't be read.
+/// one whose bytes start with `missing-type` also shows type in a family no font has, one whose
+/// bytes start with `plugin` also shows a 20×20 black square at its top left with live-effect
+/// plug-in [`PLACED_PLUGIN`] as its effect, and one whose bytes start with `bad` can't be read.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
@@ -67,6 +69,22 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         };
         children.push(Arc::new(Node::new(NodeId(5), NodeKind::Image(Box::new(im)))));
     }
+    if bytes.starts_with(b"missing-type") {
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        let style = CharStyle { size: 12.0, font_family: "No Such Family".into(), ..Default::default() };
+        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 14.0), "Hamburg", style);
+        children.push(Arc::new(Node::new(NodeId(6), NodeKind::Text(Box::new(t)))));
+    }
+    if bytes.starts_with(b"plugin") {
+        let mut square = Node::path(
+            NodeId(7),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        square.appearance.effects =
+            vec![vectorcraft_doc::Effect { id: format!("plugin.{PLACED_PLUGIN}"), params: serde_json::json!({}), visible: true }];
+        children.push(Arc::new(square));
+    }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
@@ -74,6 +92,9 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     }
     Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: false }), Rect::new(0.0, 0.0, 40.0, 20.0)))
 }
+
+/// The live-effect plug-in that files read by [`blue_page`] whose bytes start with `plugin` use.
+const PLACED_PLUGIN: &str = "test.render.placed-art";
 
 /// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50).
 fn doc_with(key: &str, bytes: &[u8]) -> Document {
@@ -648,6 +669,166 @@ fn overprint_preview_filters_the_whole_object_raster_again_after_a_pan() {
     assert!(pixels == fresh, "Overprint Preview filters the content again after a whole-pixel pan");
     drop(gate);
     settle();
+}
+
+/// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50),
+/// in a group with a Gaussian blur.
+fn blurred_placed(key: &str, bytes: &[u8]) -> Document {
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(placed)]);
+    group.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    d
+}
+
+/// A group with a whole-object effect whose only type is in a placed document filters its content
+/// again when Highlight Substituted Fonts turns off and the view pans by whole pixels.
+#[test]
+fn turning_off_substitution_highlights_filters_a_placed_documents_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let d = blurred_placed("whole-object-highlights-1", b"missing-type whole-object highlights");
+    let on = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, highlight_substitutions: true, ..Default::default() };
+    let off = RenderOptions { highlight_substituted_fonts: false, ..on.clone() };
+    // The first lookup of the missing family catalogs the installed fonts, which changes the font
+    // generation: a frame drawn first does that.
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &on);
+    for _ in 0..5 {
+        let mut r = Renderer::new();
+        let before = vectorcraft_text::layout_inputs();
+        let _ = r.render(&d, 100, 100, Affine::IDENTITY, &on);
+        let view = Affine::translate((4.0, 0.0));
+        let highlighted = Renderer::new().render(&d, 100, 100, view, &on).pixels;
+        let pixels = r.render(&d, 100, 100, view, &off).pixels;
+        let fresh = Renderer::new().render(&d, 100, 100, view, &off).pixels;
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert!(fresh != highlighted, "the highlight shows on the placed type");
+        assert!(pixels == fresh, "turning off the highlight filters the content again after a whole-pixel pan");
+        return;
+    }
+    panic!("the fonts changed during all 5 placed document highlight attempts");
+}
+
+/// A group with a whole-object effect that holds a placed document filters its content again when
+/// a plug-in used only in the placed art is installed and the view pans by whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_filters_its_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let d = blurred_placed("whole-object-plugin-1", b"plugin whole-object");
+    installing_the_placed_plugin_filters_again(&d, "a placed document");
+}
+
+/// A group with a whole-object effect that shows a symbol whose art holds a placed document filters
+/// its content again when a plug-in used only in the placed art is installed and the view pans by
+/// whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_in_symbol_art_filters_its_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "whole-object-plugin-symbol-1";
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"plugin whole-object symbol".to_vec()));
+    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::scale(2.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(placed) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((10.0, 10.0)) });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    group.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    installing_the_placed_plugin_filters_again(&d, "a placed document in symbol art");
+}
+
+/// A stroke with a whole-object effect whose scatter brush shows a placed document filters its
+/// content again when a plug-in used only in the placed art is installed and the view pans by
+/// whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_in_brush_art_filters_its_raster_again_after_a_pan() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "whole-object-plugin-brush-1";
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"plugin whole-object brush".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((-20.0, -10.0)));
+    vectorcraft_brush::store(
+        &mut d,
+        &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    if let Some(s) = appearance.stroke_mut() {
+        s.brush = Some("Cards".into());
+    }
+    let mut n = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    n.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    installing_the_placed_plugin_filters_again(&d, "a placed document in brush art");
+}
+
+/// A path with a whole-object effect filled with a pattern whose art is a placed document filters
+/// its content again when a plug-in used only in the placed art is installed and the view pans by
+/// whole pixels.
+#[test]
+fn installing_a_plugin_used_in_a_placed_document_in_pattern_art_filters_its_raster_again_after_a_pan() {
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "whole-object-plugin-pattern-1";
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"plugin whole-object pattern".to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 50.0, 30.0);
+    d.patterns.push(def);
+    let fill = vectorcraft_doc::pattern::pattern_paint("Cards");
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::basic(fill, Paint::None, 0.0));
+    n.appearance.effects = vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    installing_the_placed_plugin_filters_again(&d, "a placed document in pattern art");
+}
+
+/// Draws `d` (100×100), whose only plug-in effect is [`PLACED_PLUGIN`] in the art of a placed
+/// document it shows somewhere (`what`), installs that plug-in and draws it again after a 4 px pan
+/// with the same renderer. Checks that the plug-in changes the pixels and that the renderer draws
+/// what a new renderer draws.
+fn installing_the_placed_plugin_filters_again(d: &Document, what: &str) {
+    use vectorcraft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    for _ in 0..5 {
+        let mut r = Renderer::new();
+        let before = vectorcraft_text::layout_inputs();
+        let _ = r.render(d, 100, 100, Affine::IDENTITY, &opts);
+        let view = Affine::translate((4.0, 0.0));
+        let without = Renderer::new().render(d, 100, 100, view, &opts).pixels;
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+        let pixels = r.render(d, 100, 100, view, &opts).pixels;
+        let fresh = Renderer::new().render(d, 100, 100, view, &opts).pixels;
+        assert!(vectorcraft_plugins::registry::remove(PLACED_PLUGIN), "the plug-in was installed");
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert!(fresh != without, "the plug-in changes {what} through the effect");
+        assert!(pixels == fresh, "installing the plug-in used in {what} filters the content again after a whole-pixel pan");
+        return;
+    }
+    panic!("the fonts changed during all 5 attempts with {what}");
 }
 
 /// A group with a whole-object effect that holds only an ordinary image keeps its raster after a

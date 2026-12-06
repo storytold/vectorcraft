@@ -10,6 +10,11 @@ use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind
 
 use crate::{EngineError, Prefs, Result, Session};
 
+pub(crate) struct FreeformPointPick {
+    document: (u64, u64, u64),
+    index: usize,
+}
+
 /// What a hover's lend decision holds for ([`Session::hover_tool_at`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct HoverKey {
@@ -229,6 +234,7 @@ impl Session {
         self.tool = self.make_tool(id);
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
+        self.freeform_point_pick = None;
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
         }
@@ -248,7 +254,7 @@ impl Session {
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
     /// Selection, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection, which
     /// selects whole objects, does not.
-    fn picks_mesh_points(id: &str) -> bool {
+    pub fn picks_mesh_points(id: &str) -> bool {
         matches!(id, "mesh" | "directSelection" | "lasso" | "polygonalLasso" | "eyedropper")
     }
 
@@ -633,7 +639,7 @@ impl Session {
             appearance_item: self.appearance_item(),
             constrain_angle: self.prefs.constrain_angle,
             keyboard_increment: self.prefs.keyboard_increment,
-            freeform_point: self.selected_freeform_point(),
+            freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
             scale_strokes: self.prefs.scale_strokes,
@@ -1637,6 +1643,9 @@ impl Session {
         let sets_pressed = self.press_taken_by(self.tool.id());
         self.tool.set_option(key, v);
         self.note_stop_pick(key, self.tool.id() == "eyedropper");
+        if key == "freeformPoint" && self.tool.id() == "eyedropper" {
+            self.note_freeform_point_pick(v);
+        }
         self.tool_set_since_reset = true;
         self.keep_tool_settings();
         self.keep_press_set(before_press, |k| sets_pressed && k == key, sets_pressed);
@@ -1733,9 +1742,14 @@ impl Session {
         };
         self.keep_press_set(before_press, |k| values.contains_key(k) && (sets_pressed || shared.contains(&k)), sets_pressed);
         // The Eyedropper waiting for a Cmd-drag it lent a selection tool to is armed as the active one.
-        if (active || lender) && values.contains_key("stop") {
+        if active || lender {
             let eyedropper = id.unwrap_or(self.tool.id()) == "eyedropper";
-            self.note_stop_pick("stop", eyedropper);
+            if values.contains_key("stop") {
+                self.note_stop_pick("stop", eyedropper);
+            }
+            if eyedropper && let Some(v) = values.get("freeformPoint") {
+                self.note_freeform_point_pick(v);
+            }
         }
         out
     }
@@ -1759,6 +1773,24 @@ impl Session {
             Some(owner) => (self.selected_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner)), true),
             None => (self.selected_stop(), false),
         }
+    }
+
+    fn note_freeform_point_pick(&mut self, option: &Value) {
+        self.freeform_point_pick = None;
+        if option.is_string()
+            && let Some(doc) = self.active()
+            && let Some(index) = self.selected_freeform_point()
+            && self.proxy_freeform(!self.fill_active).is_some_and(|(f, _)| index < f.points.len())
+        {
+            self.freeform_point_pick = Some(FreeformPointPick { document: (doc.uid, doc.revision, doc.reverts), index });
+        }
+    }
+
+    /// An index can outlive its point after a deletion or another paint is applied.
+    fn pick_freeform_point(&self) -> Option<usize> {
+        let pick = self.freeform_point_pick.as_ref()?;
+        let doc = self.active()?;
+        self.selected_freeform_point().filter(|&index| index == pick.index && pick.document == (doc.uid, doc.revision, doc.reverts))
     }
 
     /// The tool that took the press under way: the active tool, or the tool that lent a selection

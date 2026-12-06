@@ -11,11 +11,10 @@ use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
-// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
-#[cfg(feature = "cgm")]
 mod cgm;
 mod import;
 mod pict;
+mod pict_export;
 
 /// Add `n` (with a fresh id) on top of `d`'s first layer.
 pub(crate) fn add(d: &mut Document, mut n: Node) {
