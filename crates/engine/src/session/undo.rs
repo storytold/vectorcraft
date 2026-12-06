@@ -118,6 +118,7 @@ impl Session {
                 }
                 let undone = std::mem::replace(&mut st.doc, e.doc);
                 st.selection = Arc::unwrap_or_clone(e.selection);
+                st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                 st.restore_isolation(g.isolation, &undone);
                 st.sync_new_art();
@@ -276,6 +277,7 @@ impl Session {
         }
         let undone = std::mem::replace(&mut st.doc, doc);
         st.selection = selection;
+        st.selections = st.selections.wrapping_add(1);
         st.restore_isolation(scope.isolation, &undone);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();

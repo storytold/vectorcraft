@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
@@ -224,6 +226,8 @@ pub(crate) struct Frame<'a> {
     /// Size of one of this frame's pixels in document units.
     pub(crate) px: f64,
     pub(crate) opts: &'a RenderOptions,
+    /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
+    pub(crate) hidden_inputs: u64,
     /// What colours paint as: screen colours, or one ink plane of a CMYK document (see [`ink`]).
     pub(crate) ink: Ink,
     /// Document → pixels of the output being drawn: `view` itself, except while an export draws
@@ -236,6 +240,15 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Hash the hidden objects once for the options a frame draws with.
+    pub(crate) fn hidden_inputs(opts: &RenderOptions) -> u64 {
+        let mut hidden: Vec<_> = opts.hidden.iter().collect();
+        hidden.sort_unstable();
+        let mut h = DefaultHasher::new();
+        hidden.hash(&mut h);
+        h.finish()
+    }
+
     pub(crate) fn reject_patch(&self) -> bool {
         self.patch.is_some_and(|hit| {
             hit.set(true);
