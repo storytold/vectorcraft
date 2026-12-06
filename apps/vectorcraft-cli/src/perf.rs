@@ -119,13 +119,27 @@ fn native_io(doc: &Document) -> Result<(), String> {
     Ok(())
 }
 
+/// The text of a `/proc` file, None when the system has no such file; any other read error is
+/// reported on stderr.
+#[cfg(not(windows))]
+fn read_proc(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("vectorcraft-cli: can't read {path}: {e}");
+            None
+        }
+    }
+}
+
 /// 1-minute load average (macOS / Linux), if available.
 #[cfg(not(windows))]
 fn load_average() -> Option<f64> {
     let out = std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().ok().filter(|o| o.status.success());
     let text = match out {
         Some(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        None => std::fs::read_to_string("/proc/loadavg").ok()?,
+        None => read_proc("/proc/loadavg")?,
     };
     text.split_whitespace().map(|t| t.trim_matches(|c| c == '{' || c == '}')).find_map(|t| t.parse().ok())
 }
@@ -201,7 +215,7 @@ fn edit_drags(n: usize) -> Result<(f64, f64), String> {
 fn rss_mb() -> Option<(f64, Option<f64>)> {
     let pid = std::process::id().to_string();
     let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output().ok().filter(|o| o.status.success())?;
-    let peak = std::fs::read_to_string("/proc/self/status").ok().and_then(|status| vm_hwm_mb(&status));
+    let peak = read_proc("/proc/self/status").and_then(|status| vm_hwm_mb(&status));
     String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().map(|kb| (kb / 1024.0, peak))
 }
 
