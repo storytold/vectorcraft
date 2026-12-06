@@ -703,6 +703,27 @@ fn direction_slant_and_origin_place_a_label() {
     assert!((pen.x - (left.x + right.x) / 2.0).abs() < 1e-3 && left.y > pen.y, "{left:?} {right:?} {pen:?}");
     let (tr, pen) = one("LO9;");
     assert!(at(&tr, 0.0, 0.0).x < pen.x && at(&tr, 0.0, 0.0).y > pen.y);
+    // LO 11 to 19 center the reference character on the pen: a single character sits the same from
+    // the bottom left and the top right.
+    let single = |lo: &str| {
+        let d = plot(&format!("IN;SP1;PU2000,2000;PD2000,1000;PU2000,2000;SI0.3,0.5;{lo}LBA\x03")).document;
+        let t = texts(&d)[0].clone();
+        let (left, right) = (at(&t, 0.0, 0.0), at(&t, c_width(&t), 0.0));
+        (left, right, ends(&bez(&leaves(&d)[0]))[0])
+    };
+    let (left, right, pen) = single("LO11;");
+    assert!(left.x < pen.x && right.x > pen.x && left.y > pen.y, "{left:?} {right:?} {pen:?}");
+    let (l19, r19, _) = single("LO19;");
+    assert!(near(left, l19) && near(right, r19), "one character is centered on the pen from either corner");
+}
+
+#[test]
+fn a_carriage_return_goes_back_to_where_its_own_label_started() {
+    // LO 5 sends the pen back to where each label started: the next label's CR returns to its own
+    // first line, not to the last line of the one before.
+    let t = texts(&plot("IN;SP1;PU2000,2000;SI0.3,0.5;LO5;LBa\r\nb\x03LBc\rd\x03").document);
+    let (c, d) = (at(&t[2], 0.0, 0.0), at(&t[3], 0.0, 0.0));
+    assert!((c.y - d.y).abs() < 1e-6 && (c.x - d.x).abs() < 1e-6, "{c:?} {d:?}");
 }
 
 /// How far across a label line's characters reach, in its text space.

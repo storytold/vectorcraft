@@ -238,7 +238,7 @@ impl Plot<'_> {
         let origin = self.lettering.origin;
         // 1 to 3 at the left, 4 to 6 centered, 7 to 9 at the right; bottom, middle, top in each.
         let (along, rise) = (f64::from((origin % 10 - 1) / 3) / 2.0, f64::from((origin % 10 - 1) % 3) / 2.0);
-        let offset = if origin > 10 { across * (0.5 * w * (1.0 - 2.0 * along)) + up * (0.5 * h * (1.0 - 2.0 * rise)) } else { Vec2::ZERO };
+        let offset = if origin > 10 { across * (0.5 * w * (2.0 * along - 1.0)) + up * (0.5 * h * (2.0 * rise - 1.0)) } else { Vec2::ZERO };
         let color = self.stroke().map(|s| s.color);
         let mut lines = vec![];
         for (from, text) in runs {
@@ -273,6 +273,6 @@ impl Plot<'_> {
         if end.x.is_finite() && end.y.is_finite() {
             self.pos = end;
         }
-        self.lettering.after = Some((self.pos, line_start));
+        self.lettering.after = Some((self.pos, if origin % 10 == 1 { line_start } else { start }));
     }
 }
