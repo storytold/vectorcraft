@@ -137,6 +137,26 @@ fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
 }
 
 #[test]
+fn silhouette_previews_and_times_its_closing_move_in_every_command() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let run = |s: &mut Session, cmd: &str, language: &str| s.execute(cmd, &json!({"ids": [l], "speed": 10, "language": language})).unwrap();
+    let hpgl = run(&mut s, "cut.preview", "hpgl");
+    let cameo = run(&mut s, "cut.preview", "silhouetteCameo4");
+    // The Silhouette dialect parks the head 25.4 mm left of where the cut ends, as GP-GL does.
+    for key in ["travel", "mediaTravel"] {
+        assert_eq!(cameo[key].as_array().unwrap().len(), hpgl[key].as_array().unwrap().len() + 1, "{key} {cameo}");
+    }
+    let length = |v: &Value| v["travelLength"].as_f64().unwrap();
+    assert!((length(&cameo) - length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {cameo}");
+    assert!((cameo["seconds"].as_f64().unwrap() - hpgl["seconds"].as_f64().unwrap() - 2.54).abs() < 1e-3, "{hpgl} {cameo}");
+    // Dry Run and Export give the same estimate as the preview.
+    assert_eq!(run(&mut s, "cut.dryRun", "silhouetteCameo4")["seconds"], cameo["seconds"]);
+    assert_eq!(run(&mut s, "cut.export", "silhouetteCameo4")["seconds"], cameo["seconds"]);
+    assert_eq!(run(&mut s, "cut.dryRun", "hpgl")["seconds"], hpgl["seconds"]);
+}
+
+#[test]
 fn export_appends_encoding_warnings_after_plan_warnings() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);

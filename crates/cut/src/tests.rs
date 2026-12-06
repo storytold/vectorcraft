@@ -264,6 +264,30 @@ fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
 }
 
 #[test]
+fn gpgl_and_silhouette_travel_ends_where_the_program_parks_the_head() {
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let options = Options { layout: Layout { position_mm: (5.0, 8.0), ..Layout::default() }, ..Options::default() };
+    let mut plan = plan(&[&corner], &options).unwrap();
+    // Offsets and an end feed the program writes into the park, so the reading must take them off.
+    (plan.job.origin_right_mm, plan.job.origin_down_mm, plan.job.end_feed_mm) = (2.0, 3.0, 4.0);
+    let end = *plan.toolpaths.last().unwrap().last().unwrap();
+    for language in [Language::Gpgl, Language::Silhouette(Generation::Cameo4)] {
+        let lines = program(&Plan { language, ..plan.clone() }).unwrap().0.transcript();
+        // The last move, `M<down>,<right>` in the language's steps, parks the head.
+        let park = lines.iter().rfind(|l| l.starts_with('M')).unwrap();
+        let (down, right) = park[1..].split_once(',').unwrap();
+        let step = language.step_mm();
+        let parked = (right.parse::<f64>().unwrap() * step - 2.0, down.parse::<f64>().unwrap() * step - 3.0);
+        let [from, to] = plan.closing_move(language).unwrap_or_else(|| panic!("{language:?} has no closing move"));
+        assert!(near(from, end), "{language:?} {from:?} {end:?}");
+        assert!(near(to, parked), "{language:?} {to:?} {parked:?}");
+        let closing = dist(from, to);
+        assert!((plan.travel_length_in(language) - plan.travel_length_mm - closing).abs() < 1e-9, "{language:?}");
+        assert!((plan.estimated_seconds(10.0, language) - plan.estimated_seconds(10.0, Language::Hpgl) - closing / 10.0).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn export_writes_the_program_in_each_language() {
     // 25.4 mm right, then 25.4 mm down.
     let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);

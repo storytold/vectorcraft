@@ -267,19 +267,20 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The head-up move `language` ends the job with, media mm: GP-GL parks the head below the cut
-    /// at the media's left edge, as craft-plotter writes it. HP-GL lifts the head where the last
-    /// path ends, so it has none.
+    /// The head-up move `language` ends the job with, media mm: GP-GL and the Silhouette dialect
+    /// park the head below the cut at the media's left edge, as craft-plotter writes it. HP-GL lifts
+    /// the head where the last path ends, so it has none.
     pub fn closing_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let end = *self.toolpaths.iter().rev().find_map(|p| p.last())?;
-        match language {
-            Language::Hpgl | Language::Silhouette(_) => None,
-            Language::Gpgl => {
-                let job = &self.job;
-                let park = (-job.origin_right_mm, self.bounds_mm[3] + job.end_feed_mm.max(0.0) - job.origin_down_mm);
-                Some([end, park])
-            }
-        }
+        let job = &self.job;
+        // craft-plotter adds the job's origin offsets to every media point, and parks at `right` 0
+        // and the box's bottom plus the offset and the end feed, which GP-GL keeps from going negative.
+        let end_feed_mm = match language {
+            Language::Hpgl => return None,
+            Language::Gpgl => job.end_feed_mm.max(0.0),
+            Language::Silhouette(_) => job.end_feed_mm,
+        };
+        Some([end, (-job.origin_right_mm, self.bounds_mm[3] + end_feed_mm)])
     }
 
     /// The head-up moves in `language`, media mm: [`Plan::travel`], then [`Plan::closing_move`].
