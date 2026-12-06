@@ -206,6 +206,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "effect.remove",
     "effect.setParams",
     "flattener.preview",
+    "gradient.selectMidpoint",
     "gradient.selectStop",
     "graph.column",
     "graph.create",

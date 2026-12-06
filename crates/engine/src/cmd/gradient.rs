@@ -42,9 +42,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Gradient Stop",
             [],
             None,
-            "{index: stop index (0 = the start) | null to clear} select a stop of the gradient behind the active proxy (the first selected object's, else the default paint; the default paint's while the Live Paint Bucket, or with the Fill proxy in front the Shape Builder, is the active tool): the stop the Gradient tool's annotator, the Gradient and Color panels and Delete/arrow keys act on; refused while an object of a symbol instance's art is selected, except while the proxy in front shows the default paint that way → {index}",
+            "{index: stop index (0 = the start) | null to clear} select a stop of the gradient behind the active proxy (the first selected object's, else the default paint; the default paint's while the Live Paint Bucket, or with the Fill proxy in front the Shape Builder, is the active tool), and with an index clear the selected midpoint (`gradient.selectMidpoint`): the stop the Gradient tool's annotator, the Gradient and Color panels and Delete/arrow keys act on; Undo selects the stop that was selected before the step it undoes, and Redo the stop that was selected before that Undo; refused while an object of a symbol instance's art is selected, except while the proxy in front shows the default paint that way → {index}",
             always,
             select_stop
+        ),
+        cmd!(
+            "gradient.selectMidpoint",
+            "Select Gradient Midpoint",
+            [],
+            None,
+            "{index: index of the stop the midpoint follows (0 = between the first two stops) | null to clear} select the midpoint diamond between stop `index` and the next stop of the gradient behind the active proxy, as a click on it in the Gradient panel does, and with an index clear the selected stop: the panel's Location field then shows and sets that midpoint; Undo selects the midpoint that was selected before the step it undoes, and Redo the midpoint that was selected before that Undo; refused on a freeform gradient unless the proxy in front shows the Live Paint Bucket's default paint or the Shape Builder's default fill, and while an object of a symbol instance's art is selected, except while the proxy in front shows the default paint that way → {index}",
+            always,
+            select_midpoint
         ),
     ]
 }
@@ -78,8 +87,135 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
             Some(i)
         }
     };
+    if index.is_some() && s.gradient_mid.is_some_and(|(_, owner)| owner == StopOwner::of(s)) {
+        s.gradient_mid = None;
+    }
     s.gradient_stop = index.map(|i| (i, StopOwner::of(s)));
     Ok(json!({ "index": index }))
+}
+
+fn select_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "gradient.selectMidpoint";
+    if !s.tool_paints(!s.fill_active) && s.active().is_some_and(|st| st.selection.symbol_part.is_some()) {
+        return Err(super::brushsym::part_only());
+    }
+    let index = match p.get("index") {
+        None => return Err(bad(C, "missing `index` (the index of the stop the midpoint follows, or null to clear)")),
+        Some(Value::Null) => None,
+        Some(v) => {
+            let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`index` must be a whole number or null"))?;
+            let g = active_gradient(s).ok_or_else(|| bad(C, "the active paint is not a gradient"))?;
+            if g.gradient.kind == GradientKind::Freeform && !s.tool_paints(!s.fill_active) {
+                return Err(bad(C, "a freeform gradient has no midpoints"));
+            }
+            let n = g.gradient.stops.len();
+            if n < 2 || i > n - 2 {
+                return Err(bad(C, format!("no midpoint after stop {i} (the gradient has {n} stops)")));
+            }
+            Some(i)
+        }
+    };
+    if index.is_some() && s.gradient_stop.is_some_and(|(_, owner)| owner == StopOwner::of(s)) {
+        s.gradient_stop = None;
+    }
+    s.select_gradient_midpoint(index);
+    Ok(json!({ "index": index }))
+}
+
+/// The selected gradient stop, midpoint diamond and freeform point, each with whose gradient it was selected on, as an
+/// undo step keeps them ([`crate::HistoryEntry`]): Undo puts back the ones from before the step, and Redo the ones
+/// from before it was undone, so each names the same stop or point in the stops and points the step puts back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GradientMarks {
+    stop: Option<(usize, StopOwner)>,
+    mid: Option<(usize, StopOwner)>,
+    point: Option<(usize, StopOwner)>,
+}
+
+impl GradientMarks {
+    pub(crate) fn new(stop: Option<(usize, StopOwner)>, mid: Option<(usize, StopOwner)>, point: Option<(usize, StopOwner)>) -> Self {
+        Self { stop, mid, point }
+    }
+
+    /// Pair the edit's art marks with the default-paint marks captured with the group's paints.
+    pub(crate) fn with_group_defaults(self, group: Self) -> Self {
+        let pick = |edit: Option<(usize, StopOwner)>, start: Option<(usize, StopOwner)>| {
+            edit.filter(|(_, o)| o.source.is_some() && o.painter.is_none())
+                .or_else(|| start.filter(|(_, o)| o.source.is_none() || o.painter.is_some()))
+        };
+        Self::new(pick(self.stop, group.stop), pick(self.mid, group.mid), pick(self.point, group.point))
+    }
+
+    /// Keep object marks and default-paint marks whose fill or stroke matches the snapshot the reverse step restores.
+    pub(crate) fn matching_defaults(self, now: &vectorcraft_tools::PaintDefaults, restored: &vectorcraft_tools::PaintDefaults) -> Self {
+        let matching = |mark: Option<(usize, StopOwner)>| {
+            mark.filter(|(_, o)| {
+                (o.source.is_some() && o.painter.is_none()) || if o.fill { now.fill == restored.fill } else { now.stroke == restored.stroke }
+            })
+        };
+        Self::new(matching(self.stop), matching(self.mid), matching(self.point))
+    }
+
+    /// Clear marks on art in the document being restored, keeping default-paint marks.
+    pub(crate) fn without_art_in(self, doc: u64) -> Self {
+        let keep = |mark: Option<(usize, StopOwner)>| mark.filter(|(_, o)| !o.restored_with(doc, false));
+        Self::new(keep(self.stop), keep(self.mid), keep(self.point))
+    }
+}
+
+impl Session {
+    /// The selected stop, midpoint diamond and freeform point now.
+    pub(crate) fn gradient_marks(&self) -> GradientMarks {
+        GradientMarks::new(self.gradient_stop, self.gradient_mid, self.freeform_point)
+    }
+
+    /// Select the stop, midpoint diamond and freeform point `marks` holds.
+    pub(crate) fn put_gradient_marks(&mut self, marks: GradientMarks) {
+        self.gradient_stop = marks.stop;
+        self.gradient_mid = marks.mid;
+        self.freeform_point = marks.point;
+    }
+
+    /// After Undo or Redo in document `doc`: each of the selected stop, midpoint diamond and freeform point keeps its
+    /// current mark on another document's art. A default-paint mark stays only when the step leaves its fill or stroke
+    /// unchanged; `paints` holds the defaults before and after a restore. Otherwise it takes this document's mark in
+    /// `marks` when the step puts that mark's gradient back, and is cleared when it does not.
+    pub(crate) fn restore_gradient_marks(
+        &mut self,
+        doc: u64,
+        marks: GradientMarks,
+        paints: Option<(&vectorcraft_tools::PaintDefaults, &vectorcraft_tools::PaintDefaults)>,
+    ) {
+        let paint_restored = paints.is_some();
+        let kept = match paints {
+            Some((before, after)) => self.gradient_marks().matching_defaults(before, after),
+            None => self.gradient_marks(),
+        };
+        self.put_gradient_marks(kept);
+        self.apply_restored_gradient_marks(doc, marks, paint_restored);
+    }
+
+    /// Apply a document's saved marks after invalidating current marks whose default paints changed.
+    pub(crate) fn apply_restored_gradient_marks(&mut self, doc: u64, marks: GradientMarks, paint_restored: bool) {
+        let ours = |m: &Option<(usize, StopOwner)>| m.is_some_and(|(_, o)| o.restored_with(doc, paint_restored));
+        let pick = |now: Option<(usize, StopOwner)>, then: Option<(usize, StopOwner)>| {
+            let now = now.filter(|(_, o)| o.doc.is_none_or(|doc| self.docs.iter().any(|st| st.uid == doc)));
+            if now.is_some() && !ours(&now) { now } else { then.filter(|(_, o)| o.restored_with(doc, paint_restored)) }
+        };
+        let (stop, mid, point) = (pick(self.gradient_stop, marks.stop), pick(self.gradient_mid, marks.mid), pick(self.freeform_point, marks.point));
+        self.put_gradient_marks(GradientMarks::new(stop, mid, point));
+    }
+
+    /// The Gradient panel's selected midpoint diamond, the one after stop `i`, while the gradient it was selected on
+    /// is still the one behind the active proxy. Callers check it against the stop count.
+    pub fn selected_gradient_midpoint(&self) -> Option<usize> {
+        self.gradient_mid.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+    }
+
+    /// Select the midpoint diamond after stop `index` of the gradient behind the active proxy, or none.
+    fn select_gradient_midpoint(&mut self, index: Option<usize>) {
+        self.gradient_mid = index.map(|i| (i, StopOwner::of(self)));
+    }
 }
 
 /// Whose gradient a selected stop belongs to: the active document, its first selected object
@@ -121,6 +257,12 @@ impl StopOwner {
     /// The tool whose gradient the stop is on; None for the selection's paint.
     pub(crate) fn painter(&self) -> Option<&'static str> {
         self.painter
+    }
+
+    /// Whether Undo or Redo in document `doc` puts back the gradient this stop is on: the gradient of an object in
+    /// `doc`, or the paint defaults while `doc` was active, when the step puts those back too (`paint_restored`).
+    fn restored_with(&self, doc: u64, paint_restored: bool) -> bool {
+        self.doc == Some(doc) && ((self.painter.is_none() && self.source.is_some()) || paint_restored)
     }
 }
 
