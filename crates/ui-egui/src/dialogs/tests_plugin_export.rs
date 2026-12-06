@@ -72,6 +72,29 @@ fn an_exporter_with_parameters_asks_for_them_once_the_file_is_picked() {
     app.run("plugin.remove", json!({"id": "test.ui.params"})).unwrap();
 }
 
+/// Export As run at once, with Background Export off, gives a heavy exporter its heavy budget: it
+/// writes its file where a plain exporter of the same work is stopped and writes nothing.
+#[test]
+fn a_heavy_exporter_run_at_once_gets_its_heavy_budget() {
+    let (mut app, written) = app(1);
+    app.session.prefs.background_export = false;
+    let limits = vectorcraft_plugins::Limits { fuel_per_byte: 0, export_fuel: 500_000, heavy_export_fuel: 100_000_000, ..Default::default() };
+    let plain = tpl::exporter("test.ui.plain", r#"["tup"]"#, "{}");
+    let heavy = tpl::exporter("test.ui.heavy", r#"["tuh"]"#, "{}").replace(r#""kind":"exporter""#, r#""kind":"exporter","budget":"heavy""#);
+    for manifest in [&plain, &heavy] {
+        let wasm = wat::parse_str(tpl::spinning(manifest, 1_000_000, r#"{"dataBase64":"SGk="}"#)).unwrap();
+        vectorcraft_plugins::registry::install(vectorcraft_plugins::Plugin::load(&wasm, limits.clone()).unwrap()).unwrap();
+    }
+    let e = crate::io::export(&mut app, Some("plugin.test.ui.plain"), Some("/out/plain.tup".into()), &Value::Null).unwrap_err();
+    assert!(e.contains("instruction budget"), "{e}");
+    assert!(written.borrow().is_empty(), "nothing written");
+    crate::io::export(&mut app, Some("plugin.test.ui.heavy"), Some("/out/heavy.tuh".into()), &Value::Null).unwrap();
+    assert_eq!(names(&written), ["/out/heavy.tuh"]);
+    for id in ["test.ui.plain", "test.ui.heavy"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+}
+
 /// [`app`] with a second drawing that has no ellipse, the first active and saved in `dir`, so it
 /// closes without asking and can be reverted.
 fn two_drawings(dir: &vectorcraft_testkit::TempDir) -> (VectorcraftApp, Written) {
