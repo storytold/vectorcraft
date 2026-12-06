@@ -62,7 +62,8 @@ fn scene_of(n: &Node) -> (Vec<SolidMesh>, Lighting) {
     (crate::three_d_meshes(n).unwrap(), lighting(&fx.id, &p))
 }
 
-const MEDIUM: RenderSettings = RenderSettings { quality: 1, resolution: None, white: false };
+const MEDIUM: RenderSettings =
+    RenderSettings { quality: 1, resolution: None, white: false, color_model: vectorcraft_doc::RasterColorModel::Document };
 
 const FOUR: [&str; 4] = [super::super::EXTRUDE, crate::REVOLVE, super::super::INFLATE, super::super::ROTATE];
 
@@ -445,6 +446,89 @@ fn the_background_is_white_or_clear() {
     assert!(corners(&clear).iter().any(|p| p[3] == 0), "{:?}", corners(&clear));
     assert!(white.pixels.chunks(4).all(|p| p[3] == 255));
     assert!(corners(&white).contains(&[255; 4]), "{:?}", corners(&white));
+}
+
+#[test]
+fn color_model_maps_straight_color_before_rounding_coverage() {
+    let dark = 127.0 / 255.0;
+    let edge = [dark * 0.25, dark * 0.25, dark * 0.25, 0.25];
+    assert_eq!(color_model_pixel(edge, RasterColorModel::Bitmap), [0, 0, 0, 64]);
+    assert_eq!(color_model_pixel(edge, RasterColorModel::Grayscale), [127, 127, 127, 64]);
+    assert_eq!(color_model_pixel([0.125, 0.125, 0.125, 0.25], RasterColorModel::Bitmap), [255, 255, 255, 64]);
+    for model in [RasterColorModel::Grayscale, RasterColorModel::Bitmap] {
+        assert_eq!(color_model_pixel([0.0; 4], model), [0; 4]);
+        for rgb in [[127, 127, 127], [128, 128, 128], [255, 0, 0], [0, 255, 0], [0, 0, 255]] {
+            let mut expected = [rgb[0], rgb[1], rgb[2], 255];
+            vectorcraft_doc::RasterEffectsSettings { color_model: model, ..Default::default() }.finish_pixels(&mut expected);
+            let p = [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, 1.0];
+            assert_eq!(color_model_pixel(p, model), expected, "{model:?}: {rgb:?}");
+        }
+    }
+}
+
+/// Grayscale gives each pixel the Rec. 709 luma of the pixel the document's color mode gives, and
+/// Bitmap makes each pixel black or white, after the background, with the same coverage. The
+/// effect's `colorModel` sets the model, and a new model makes a new image.
+#[test]
+fn the_color_model_makes_gray_or_black_and_white_pixels() {
+    use vectorcraft_doc::RasterColorModel;
+    let n = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({}));
+    let (meshes, lighting) = scene_of(&n);
+    let at = |color_model, white| {
+        render(&meshes, &lighting, RenderSettings { color_model, white, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap().pixels
+    };
+    for white in [false, true] {
+        let (color, gray, bitmap) =
+            (at(RasterColorModel::Document, white), at(RasterColorModel::Grayscale, white), at(RasterColorModel::Bitmap, white));
+        assert_eq!((color.len(), gray.len(), bitmap.len()), (color.len(), color.len(), color.len()));
+        let (mut colored, mut blacks, mut whites) = (0, 0, 0);
+        for ((c, g), b) in color.chunks(4).zip(gray.chunks(4)).zip(bitmap.chunks(4)) {
+            assert_eq!((g[3], b[3]), (c[3], c[3]), "white {white}: the color model keeps each pixel's coverage");
+            assert!(g[0] == g[1] && g[1] == g[2], "white {white}: grayscale pixel {g:?}");
+            if c[3] == 255 {
+                let luma = 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+                assert!((f64::from(g[0]) - luma).abs() <= 1.0, "white {white}: gray {g:?} for {c:?}, luma {luma}");
+                assert!(b[..3] == [0; 3] || b[..3] == [255; 3], "white {white}: bitmap pixel {b:?}");
+                blacks += usize::from(b[0] == 0);
+                whites += usize::from(b[0] == 255);
+            }
+            colored += usize::from(c[0] != c[1] || c[1] != c[2]);
+        }
+        assert!(colored > 0, "white {white}: the document's color mode keeps the paint's color");
+        // Over white, the background is white and the blue solid has dark pixels.
+        assert!(blacks > 0 && (whites > 0 || !white), "white {white}: bitmap gives {blacks} black and {whites} white pixels");
+    }
+    // Grayscale and Bitmap images are stored as gray PNGs, and the document's color mode as RGBA.
+    for (color_model, kinds) in [
+        (RasterColorModel::Document, [image::ColorType::Rgba8, image::ColorType::Rgba8]),
+        (RasterColorModel::Grayscale, [image::ColorType::La8, image::ColorType::L8]),
+        (RasterColorModel::Bitmap, [image::ColorType::La8, image::ColorType::L8]),
+    ] {
+        for (white, kind) in [false, true].into_iter().zip(kinds) {
+            let image = render(&meshes, &lighting, RenderSettings { color_model, white, ..MEDIUM }, 72.0, false, &Limits::default()).unwrap();
+            let object = image_object(&image).unwrap();
+            let blob = object.pixels.unwrap();
+            let decoded = image::load_from_memory(&blob.bytes).unwrap();
+            assert_eq!(decoded.color(), kind, "{color_model:?}, white {white}");
+            assert_eq!(decoded.to_rgba8().into_raw(), image.pixels, "{color_model:?}, white {white}: the PNG holds the pixels");
+        }
+    }
+    let settings = |model: &str| crate::render_settings(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "colorModel": model}}));
+    assert_eq!(settings("bitmap").map(|s| s.color_model), Some(RasterColorModel::Bitmap));
+    assert_eq!(settings("grayscale").map(|s| s.color_model), Some(RasterColorModel::Grayscale));
+    assert_eq!(settings("document").map(|s| s.color_model), Some(RasterColorModel::Document));
+    let default = crate::render_settings(super::super::EXTRUDE, &json!({"render": {"mode": "rendered"}}));
+    assert_eq!(default.map(|s| s.color_model), Some(RasterColorModel::Document), "the document's color mode is the default");
+    assert_eq!(settings("rgb"), None, "a model outside the three draws shaded");
+    let count = || RASTERIZATIONS.with(|count| count.get());
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mut lit = solid_square(super::super::EXTRUDE, Color::rgb(0.2, 0.5, 0.8), json!({"render": {"mode": "rendered", "quality": "low"}}));
+    let draw = |n: &Node| images(&super::super::solid_art_drawn_in(Some(&doc), n).unwrap()).len();
+    assert_eq!(draw(&lit), 1);
+    let start = count();
+    lit.appearance.effects[0].params["render"]["colorModel"] = json!("grayscale");
+    assert_eq!(draw(&lit), 1);
+    assert_eq!(count(), start + 1, "a new color model makes a new image");
 }
 
 /// A mesh without a projection, or meshes with different ones, can't be placed: the image is refused.
@@ -1203,7 +1287,7 @@ fn a_medium_render_stays_within_its_work_bound() {
     let mut n = Node::path(NodeId(1), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
     n.appearance.effects.push(crate::new_effect(super::super::EXTRUDE, &json!({"render": {"mode": "rendered", "resolution": 300}})).unwrap());
     let (meshes, lighting) = scene_of(&n);
-    let settings = RenderSettings { quality: 1, resolution: Some(300.0), white: false };
+    let settings = RenderSettings { quality: 1, resolution: Some(300.0), ..MEDIUM };
     let m = measure(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
     assert_eq!(m.samples, 2);
     let samples = u64::from(m.cols) * u64::from(m.rows) * 4;
@@ -1245,7 +1329,7 @@ fn edge_values_render_or_are_refused() {
     meshes[0].mesh.triangles.push([first[0], first[0], first[1]]);
     assert!(render(&meshes, &lighting, MEDIUM, 72.0, false, &Limits::default()).is_ok(), "zero-area triangle");
     for resolution in [1.0, 2400.0] {
-        let settings = RenderSettings { quality: 0, resolution: Some(resolution), white: false };
+        let settings = RenderSettings { quality: 0, resolution: Some(resolution), ..MEDIUM };
         let image = render(&meshes, &lighting, settings, 72.0, false, &Limits::default()).unwrap();
         assert!(image.cols >= 1 && image.rows >= 1, "{resolution} ppi");
     }

@@ -68,11 +68,20 @@ pages describe it.
   off, no light casts a shadow. Low takes one sample a pixel, Medium 2 × 2 and High 3 × 3 (VectorCraft's own
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution.
   **Render Settings › Raster Settings…** sets Use Document Raster Effects Resolution, Resolution (1 to 2400 ppi) and
-  Background (Transparent or White). OK sets the objects selected when the dialog opened in one undo step.
+  Background (Transparent or White), and Color: RGB, Grayscale or Bitmap (`colorModel`: `document`, the default,
+  `grayscale` or `bitmap`). Grayscale gives each pixel the Rec. 709 luma of its color, and Bitmap makes each pixel
+  black or white; both apply after the background, as Effect › Rasterize applies its color model, and keep each
+  pixel's transparency. RGB is shown in every document because the image is made in RGB: in a CMYK document, PDF
+  export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
+  conversion, and Expand Appearance embeds it in RGB. Grayscale and Bitmap images are stored as gray images. OK sets
+  the objects selected when the dialog opened in one undo step.
   When nothing changed, OK closes the dialog and records nothing. When there are changes to apply, OK keeps the
   dialog open with the reason while its document is not active, after it was reverted or had an Undo,
   a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
-  The Render 3D vector artwork page describes Raster Settings changing the resolution and background. A setting
+  The Render 3D vector artwork page describes Raster Settings changing the resolution, color and background, and
+  the public
+  [Rasterization options](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/apply-filter-effects/rasterization-options.html)
+  page lists the color models of a rasterized image as the document's RGB or CMYK, Grayscale and Bitmap. A setting
   the selected objects hold differently opens blank and is left as each object has it; Rendered and the qualities
   show unchecked for such a selection.
   The selection box, Use Preview Bounds, Align, hit testing and snapping measure the shaded faces, and the image is

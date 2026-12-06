@@ -7,7 +7,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
-use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
 use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_three_d::{Light, MeshProjection};
 
@@ -149,7 +149,8 @@ pub(crate) fn with_receiver(
 }
 
 /// A rendered image: `cols` × `rows` straight-alpha sRGB RGBA8 pixels covering `rect` on the page,
-/// made with `samples` × `samples` samples a pixel.
+/// made with `samples` × `samples` samples a pixel. `gray` when the color model is Grayscale or
+/// Bitmap: every pixel's red, green and blue are equal, and the image is stored as a gray PNG.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendered {
     pub rect: Rect,
@@ -157,6 +158,7 @@ pub struct Rendered {
     pub rows: u32,
     pub samples: u32,
     pub pixels: Vec<u8>,
+    pub gray: bool,
 }
 
 /// The margin, as a share of the depth range, the solids' nearest and farthest points keep from the
@@ -197,12 +199,28 @@ pub fn render(
         .iter()
         .flat_map(|p| {
             let p = if settings.white { [p[0] + 1.0 - p[3], p[1] + 1.0 - p[3], p[2] + 1.0 - p[3], 1.0] } else { *p };
-            let a = p[3].clamp(0.0, 1.0);
-            let straight = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
-            [straight(p[0]), straight(p[1]), straight(p[2]), a].map(|c| (c * 255.0).round() as u8)
+            color_model_pixel(p, settings.color_model)
         })
         .collect();
-    Ok(Rendered { rect, cols, rows, samples: k, pixels })
+    Ok(Rendered { rect, cols, rows, samples: k, pixels, gray: settings.color_model != RasterColorModel::Document })
+}
+
+/// Premultiplied sRGB float pixel `p` as a straight RGBA8 pixel in color model `model`. Grayscale
+/// and Bitmap map the straight color before the coverage is rounded, so an edge pixel takes the
+/// gray or the black or white of the surface it covers.
+fn color_model_pixel(p: [f32; 4], model: RasterColorModel) -> [u8; 4] {
+    let a = p[3].clamp(0.0, 1.0);
+    let straight = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
+    if model == RasterColorModel::Document {
+        return [straight(p[0]), straight(p[1]), straight(p[2]), a].map(|c| (c * 255.0).round() as u8);
+    }
+    let alpha = (a * 255.0).round() as u8;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let luma = 0.2126 * straight(p[0]) + 0.7152 * straight(p[1]) + 0.0722 * straight(p[2]);
+    let gray = if model == RasterColorModel::Bitmap { if luma < 0.5 { 0 } else { 255 } } else { (luma * 255.0).round() as u8 };
+    [gray, gray, gray, alpha]
 }
 
 #[cfg(test)]
@@ -585,11 +603,23 @@ pub fn image_node(id: NodeId, image: &Rendered) -> Option<Arc<Node>> {
     Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(image_object(image)?)))))
 }
 
-/// `image` as an image object holding its pixels as a PNG; `None` when it can't be encoded.
+/// `image` as an image object holding its pixels as a PNG: RGBA, or for a [`Rendered::gray`] image
+/// gray, with alpha unless every pixel is opaque. `None` when it can't be encoded.
 fn image_object(image: &Rendered) -> Option<ImageObject> {
-    let raw = image::RgbaImage::from_raw(image.cols, image.rows, image.pixels.clone())?;
     let mut png = vec![];
-    raw.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    let mut out = Cursor::new(&mut png);
+    if image.gray {
+        let pixels = image.pixels.as_chunks::<4>().0;
+        if pixels.iter().all(|p| p[3] == 255) {
+            let levels = pixels.iter().map(|p| p[0]).collect();
+            image::GrayImage::from_raw(image.cols, image.rows, levels)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        } else {
+            let gray_alpha = pixels.iter().flat_map(|p| [p[0], p[3]]).collect();
+            image::GrayAlphaImage::from_raw(image.cols, image.rows, gray_alpha)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        }
+    } else {
+        image::RgbaImage::from_raw(image.cols, image.rows, image.pixels.clone())?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    }
     let blob = ImageBlob::png(png);
     let cell = image.rect.width() / f64::from(image.cols);
     Some(ImageObject {
@@ -728,6 +758,7 @@ fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings
             .into_iter()
             .for_each(&mut f);
         [settings.quality as f64, settings.resolution.unwrap_or(f64::NAN), f64::from(u8::from(settings.white)), ppi].into_iter().for_each(&mut f);
+        settings.color_model.id().hash(&mut h);
         for m in meshes {
             m.mesh.triangles.hash(&mut h);
         }
