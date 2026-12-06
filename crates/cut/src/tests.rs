@@ -487,3 +487,24 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
     assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
 }
+
+#[test]
+fn an_export_checks_the_media_with_the_job_origin_offsets() {
+    // A 25.4 mm line across and one along 30 mm of media, then moved 10 mm by the job's origin.
+    let across = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let along = poly(1, &[(0.0, 0.0), (0.0, 72.0)], false);
+    let media = Limits { media_width_mm: Some(30.0), media_length_mm: Some(30.0), ..Limits::default() };
+    let export = |line: &Node, language: Language, right: f64, down: f64| {
+        let mut plan = plan(&[line], &Options { limits: media, language, ..Options::default() }).unwrap();
+        plan.job.origin_right_mm = right;
+        plan.job.origin_down_mm = down;
+        encode(&plan).map(|_| ())
+    };
+    for language in [Language::Gpgl, Language::Silhouette(Generation::Cameo4)] {
+        assert!(export(&across, language, 0.0, 0.0).is_ok());
+        assert!(matches!(export(&across, language, 10.0, 0.0), Err(Error::PastLimits(_))), "{language:?}");
+        assert!(matches!(export(&along, language, 0.0, 10.0), Err(Error::PastLimits(_))), "{language:?}");
+    }
+    // HP-GL does not write the offsets.
+    assert!(export(&across, Language::Hpgl, 10.0, 10.0).is_ok());
+}

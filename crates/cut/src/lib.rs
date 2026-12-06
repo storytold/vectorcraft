@@ -400,11 +400,18 @@ pub fn encode(plan: &Plan) -> Result<(Vec<u8>, Vec<String>), Error> {
 
 /// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
 /// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. Each
-/// coordinate is multiplied by the units to the millimeter and rounded, as the writers do.
+/// coordinate is multiplied by the units to the millimeter and rounded, as the writers do. GP-GL and
+/// the Silhouette dialect add the job's origin offsets to every point first, as craft-plotter writes
+/// them; [`hpgl`] does not use them.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
+    let (right, down) = match plan.language {
+        Language::Hpgl => (0.0, 0.0),
+        Language::Gpgl | Language::Silhouette(_) => (plan.job.origin_right_mm, plan.job.origin_down_mm),
+    };
     let [x0, y0, x1, y1] = plan.bounds_mm;
+    let [x0, y0, x1, y1] = [x0 + right, y0 + down, x1 + right, y1 + down];
     let (top, bottom) = match plan.language {
         // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
         // the width is checked.
