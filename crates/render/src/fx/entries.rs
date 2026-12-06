@@ -310,9 +310,10 @@ impl Reads {
     }
 
     /// Scans `n` and everything under it. The grid checks and mapped 3D symbols count only nodes
-    /// that are visible, or `n` itself when `mask` is set, since an opacity mask's art draws
-    /// whether or not its root is visible. With `root` set, only `n`'s outer hard effects are left
-    /// to the raster chain, which checks them at its pixel size. Carried effects are checked here.
+    /// that can draw ([`collect_drawn`]). With `mask` set, `n` counts whether or not it is
+    /// visible, since an opacity mask's art draws either way. With `root` set, only `n`'s outer
+    /// hard effects are left to the raster chain, which checks them at its pixel size; carried
+    /// effects are checked here.
     fn add(&mut self, n: &Node, root: bool, mask: bool) {
         use vectorcraft_color::{GradientKind, Paint};
 
@@ -324,9 +325,11 @@ impl Reads {
                 && g.gradient.kind != GradientKind::Freeform
                 && (g.gradient.kind == GradientKind::Diamond || (fill && g.gradient.dither)))
         };
+        let mut drawn_nodes = std::collections::HashSet::new();
+        collect_drawn(n, mask, &mut drawn_nodes);
         n.walk(&mut |c| {
             let top = std::ptr::eq(c, n);
-            let drawn = c.visible || (mask && top);
+            let drawn = drawn_nodes.contains(&std::ptr::from_ref(c));
             let hard_count = c.appearance.effects.len() - if root && top { effects::outer_effects(c).len() } else { 0 };
             self.plugins |= effects::has_plugin_effect(c);
             self.symbols |= drawn
@@ -376,6 +379,24 @@ impl Reads {
                 self.add(&m.art, false, true);
             }
         });
+    }
+}
+
+/// Records the nodes under `n` that can draw: visible nodes under visible parents, and `n` itself
+/// when `force` is set. Everything under a visible blend with two or more keys counts, since
+/// its generated steps can show hidden keys and their hidden children.
+fn collect_drawn(n: &Node, force: bool, drawn: &mut std::collections::HashSet<*const Node>) {
+    if !(n.visible || force) || !drawn.insert(std::ptr::from_ref(n)) {
+        return;
+    }
+    if matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1) {
+        n.walk(&mut |c| {
+            drawn.insert(std::ptr::from_ref(c));
+        });
+    } else if let Some(children) = n.children() {
+        for child in children {
+            collect_drawn(child, false, drawn);
+        }
     }
 }
 

@@ -62,6 +62,44 @@ fn reads_follow_gradient_paint_grids() {
     }
 }
 
+/// A visible blend with two or more keys reads the grid paints of hidden keys and of hidden
+/// children of its keys. A hidden blend and a blend with one key read neither.
+#[test]
+fn reads_follow_hidden_blend_key_grids() {
+    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId, NodeKind};
+
+    let key = |dither, visible| {
+        let gradient = Gradient { kind: GradientKind::Linear, dither, ..Default::default() };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let blend = |children, visible| {
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut n = Node::new(NodeId(0), NodeKind::Blend { children, spec });
+        n.visible = visible;
+        n
+    };
+    for grouped in [false, true] {
+        for (dither, key_visible, blend_visible, expected) in [(true, false, true, true), (true, true, false, false), (false, false, true, false)] {
+            let mut children = vec![key(dither, key_visible), key(false, true)];
+            if grouped {
+                children = children.into_iter().map(|n| Arc::new(Node::group(NodeId(0), vec![n]))).collect();
+            }
+            let n = blend(children, blend_visible);
+            assert_eq!(super::Reads::of(&n).grid, expected, "grouped {grouped}, dither {dither}, key {key_visible}, blend {blend_visible}");
+        }
+    }
+
+    let hidden_child = Arc::new(Node::group(NodeId(0), vec![key(true, false)]));
+    let n = blend(vec![hidden_child, Arc::new(Node::group(NodeId(0), vec![]))], true);
+    assert!(super::Reads::of(&n).grid, "every node under a blend with two keys counts");
+    let n = blend(vec![key(true, false)], true);
+    assert!(!super::Reads::of(&n).grid, "a single key produces no intermediate steps");
+}
+
 /// Torn Edges filters raster-grid gradient content again after a fractional pan and reuses
 /// content painted with an undithered linear gradient.
 #[test]
