@@ -10,7 +10,7 @@ use craft_cdr::Warning;
 use craft_cdr::model::{self as cd, Pixels, Raster};
 use kurbo::{Affine, Point};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{ImageObject, Node, NodeKind};
+use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
 
 use super::shapes::{Builder, affine, blend};
 use crate::Result;
@@ -132,10 +132,9 @@ fn raster(r: &Raster, colors: MonoColors) -> Result<RasterImage> {
             // Opaque inks are kept as they are; with transparency, or past the size kept as
             // inks, the pixels become sRGB in the active color settings.
             if alpha.is_none() && count <= vectorcraft_doc::cmyk::MAX_CMYK_PIXELS {
-                use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType};
-                let native = Image::from_raw(w, h, ChannelLayout::Cmyk, SampleType::U8, px.clone()).map_err(err)?;
-                let tiff = craft_image_codecs::encode(&native, Format::Tiff, &EncodeOptions::default()).map_err(err)?;
-                return stored(tiff, "image/tiff", (w, h), None);
+                let inks = vectorcraft_doc::cmyk::Inks::new(w, h, px.clone()).ok_or_else(bad)?;
+                let tiff = ImageBlob::cmyk_tiff(&inks).ok_or_else(|| err("the bitmap's inks couldn't be stored"))?;
+                return stored(Arc::unwrap_or_clone(tiff.bytes), "image/tiff", (w, h), None);
             }
             let cms = vectorcraft_color::cms::active();
             let rgb: Vec<[u8; 3]> = px
@@ -223,6 +222,18 @@ mod tests {
         let img = raster(&raster_of(Pixels::Lab(vec![255, 128, 128, 0, 128, 128]), None), [None, None]).unwrap();
         let px: Vec<[u8; 4]> = decoded(&img).pixels().map(|p| p.0).collect();
         assert_eq!(px, [[255, 255, 255, 255], [0, 0, 0, 255]]);
+    }
+
+    /// Opaque CMYK pixels are stored compressed as a CMYK TIFF that keeps their inks.
+    #[test]
+    fn opaque_cmyk_pixels_keep_their_inks_compressed() {
+        let r = Raster { width: 64, height: 64, pixels: Pixels::Cmyk([10, 20, 30, 40].repeat(64 * 64)), alpha: None };
+        let img = raster(&r, [None, None]).unwrap();
+        assert_eq!(img.blob.mime, "image/tiff");
+        assert!(img.blob.bytes.len() < 64 * 64 * 4, "{} bytes", img.blob.bytes.len());
+        let inks = img.blob.cmyk().unwrap();
+        assert_eq!((inks.width, inks.height), (64, 64));
+        assert!(inks.data.as_chunks::<4>().0.iter().all(|c| *c == [10, 20, 30, 40]));
     }
 
     /// With transparency, CMYK pixels become sRGB that keeps their alpha; no ink is white.
