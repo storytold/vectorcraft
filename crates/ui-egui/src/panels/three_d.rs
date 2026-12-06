@@ -550,6 +550,7 @@ fn render_value(render: &Map<String, Value>, key: &str) -> Value {
         "mode" => json!("shaded"),
         "quality" => json!("medium"),
         "background" => json!("transparent"),
+        "colorModel" => json!("document"),
         _ => Value::Null,
     })
 }

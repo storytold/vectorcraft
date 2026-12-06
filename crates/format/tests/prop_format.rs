@@ -136,7 +136,7 @@ proptest! {
         without_live_stars(&mut older);
         for o in [SaveOptions { compress: true, ..SaveOptions::default() }, SaveOptions { version: 2, ..SaveOptions::default() }, SaveOptions { version: 1, pretty: true, ..SaveOptions::default() }] {
             let back = load(&save_with(&d, &o).unwrap()).unwrap();
-            let want = if o.version < vectorcraft_format::VERSION { &older } else { &want };
+            let want = if o.version < vectorcraft_format::LIVE_STAR_SINCE { &older } else { &want };
             prop_assert!(json_approx_eq(&doc_json(&back), want, 1e-12), "{:?} differs", o);
         }
     }

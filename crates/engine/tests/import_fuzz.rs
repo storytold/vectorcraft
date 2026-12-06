@@ -4161,10 +4161,7 @@ proptest! {
 
 // ---------- Binary CGM files: opened and placed ----------
 
-// The CGM reader waits on craft-libs#5410: everything here is behind the `cgm` feature.
-
 /// One CGM element, in the long form past 30 bytes, padded to an even length.
-#[cfg(feature = "cgm")]
 fn cgm_el(class: u16, id: u16, data: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     if data.len() < 31 {
@@ -4181,7 +4178,6 @@ fn cgm_el(class: u16, id: u16, data: &[u8]) -> Vec<u8> {
 }
 
 /// A metafile of one picture holding `body`.
-#[cfg(feature = "cgm")]
 fn cgm_of(body: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
     let mut b = cgm_el(0, 1, b"\x01x");
     b.extend(cgm_el(1, 1, &be16(&[3])));
@@ -4198,7 +4194,6 @@ fn cgm_of(body: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// A picture with lines, shapes, arcs, a figure, markers, text, a cell array and a clip.
-#[cfg(feature = "cgm")]
 fn cgm_sample() -> Vec<u8> {
     cgm_of(&[
         (5, 34, vec![8, 10, 20, 30, 40, 50, 60]),
@@ -4232,7 +4227,6 @@ fn cgm_sample() -> Vec<u8> {
 }
 
 /// The sample the mutations start from opens with art, type and an image.
-#[cfg(feature = "cgm")]
 #[test]
 fn the_cgm_sample_opens() {
     let l = vectorcraft_engine::cmd::fileio::load("x.cgm", &cgm_sample()).unwrap();
@@ -4249,14 +4243,12 @@ fn the_cgm_sample_opens() {
 
 /// CGM elements VectorCraft reads, and some it skips: the class in the high byte, the id in the
 /// low one.
-#[cfg(feature = "cgm")]
 const CGM_ELEMENTS: [u16; 44] = [
     0x0008, 0x0009, 0x0103, 0x0104, 0x0105, 0x0107, 0x010A, 0x010C, 0x010D, 0x0113, 0x0201, 0x0202, 0x0203, 0x0207, 0x0301, 0x0302, 0x0305, 0x0306,
     0x030A, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407, 0x0408, 0x0409, 0x040B, 0x040C, 0x040D, 0x040F, 0x0411, 0x0412, 0x0414, 0x0418,
     0x041A, 0x0503, 0x0504, 0x050F, 0x0510, 0x0512, 0x0522, 0x0801,
 ];
 
-#[cfg(feature = "cgm")]
 proptest! {
     #![proptest_config(config())]
 
