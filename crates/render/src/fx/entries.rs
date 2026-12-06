@@ -57,12 +57,12 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The last value records whether an image was left out while making the grid.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool),
+    /// The last two values record whether an image was left out and whether draft fallback pixels were drawn.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures and whether an image was left out.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool),
+    /// document space. The remaining values record decode failures, omitted images and draft fallback pixels.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -98,6 +98,8 @@ pub(crate) struct ShadowEntry {
 /// A shadow or glow raster ready to draw ([`Renderer::draw_shadow`]).
 pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// Whether the silhouette contains draft fallback pixels.
+    pub(super) showed_still: bool,
     /// Raster to view pixels.
     pub(super) at: Affine,
     pub(super) mode: vectorcraft_doc::color::BlendMode,

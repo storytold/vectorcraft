@@ -25,7 +25,7 @@ thread_local! {
 
 /// [`SILHOUETTES`] of this thread.
 #[cfg(test)]
-pub(super) fn silhouettes() -> u64 {
+pub(crate) fn silhouettes() -> u64 {
     SILHOUETTES.get()
 }
 
@@ -83,7 +83,7 @@ impl Renderer {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
-        let (image, x, y, scale, moved, cropped) = match hit {
+        let (image, x, y, scale, moved, cropped, showed_still) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -92,7 +92,7 @@ impl Renderer {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)))
+                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false)
             }
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -153,9 +153,13 @@ impl Renderer {
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
+                let stills = crate::pattern::stills_in_draft();
                 #[cfg(test)]
                 note_silhouette();
                 self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
+                // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
+                // what later drafts draw: its shadow is not kept for later frames.
+                let showed_still = crate::pattern::stills_in_draft() != stills;
                 let failed = crate::paint::decode_failures() - decoded;
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -205,16 +209,17 @@ impl Renderer {
                 let node = Drawn::of(n, owner);
                 let rel = (x0 - p.x, y0 - p.y);
                 let view = cropped.map(|room| ViewCrop::of(f.view, room));
-                self.shadows.insert(
-                    key,
-                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp },
-                );
-                self.trim_fx_rasters(FX_RASTER_BUDGET);
-                (image, x0, y0, scale, moved, cropped)
+                let entry =
+                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp };
+                if !showed_still {
+                    self.shadows.insert(key, entry);
+                    self.trim_fx_rasters(FX_RASTER_BUDGET);
+                }
+                (image, x0, y0, scale, moved, cropped, showed_still)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
-        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped })
+        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -222,6 +227,7 @@ impl Renderer {
     /// pass per shadow. A full-size raster drawn as made sits on whole pixels, so the cheapest
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
+        crate::pattern::note_still_in_draft(s.showed_still);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
         ctx.set_transform(at);

@@ -154,6 +154,18 @@ pub(crate) fn images_left_out() -> u64 {
     IMAGES_LEFT_OUT.with(std::cell::Cell::get)
 }
 
+/// How many times a draft on this thread showed a tile kept at stored quality, or grey, for a
+/// pattern nested too deep to draw at Low quality: a raster drawn around one isn't kept.
+pub(crate) fn stills_in_draft() -> u64 {
+    STILL_IN_DRAFT.with(std::cell::Cell::get)
+}
+
+/// Count a draw of pixels that hold a tile kept at stored quality, or grey, in a draft, when
+/// `showed_still` is true.
+pub(crate) fn note_still_in_draft(showed_still: bool) {
+    STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(u64::from(showed_still))));
+}
+
 fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
 }
