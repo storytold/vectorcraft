@@ -73,6 +73,15 @@ pub fn specs() -> Vec<CommandSpec> {
             profile_delete
         ),
         cmd!(
+            "stroke.widthProfile.rename",
+            "Rename Profile",
+            [],
+            None,
+            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in its place in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
+            has_saved_profiles,
+            profile_rename
+        ),
+        cmd!(
             "stroke.widthProfile.reset",
             "Reset Profiles",
             [],
@@ -757,7 +766,7 @@ impl Session {
 
     /// Does a listed profile have `name` as its id or label (ignoring case)?
     fn profile_name_taken(&self, name: &str) -> bool {
-        self.profile_entries().any(|e| e.id.eq_ignore_ascii_case(name) || e.label.eq_ignore_ascii_case(name))
+        self.profile_entries().any(|e| same_profile_name(e.id, name) || same_profile_name(e.label, name))
     }
 
     /// The variable width Add to Profiles saves: the shown stroke's profile, when it isn't listed.
@@ -768,6 +777,11 @@ impl Session {
             None => Ok(p),
         }
     }
+}
+
+/// Are `a` and `b` the same profile name apart from the case of their letters, non-ASCII letters included?
+fn same_profile_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
 fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
@@ -829,6 +843,37 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
         set_profile_order(s, order);
     }
     Ok(json!({ "deleted": name }))
+}
+
+fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.rename";
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
+    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad(C, "missing `to`"))?;
+    if WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, name) || same_profile_name(b.label, name)) {
+        return Err(bad(C, format!("{name} is built in and can't be renamed")));
+    }
+    let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
+    if to.is_empty() {
+        return Err(bad(C, "the name is empty"));
+    }
+    if to == name {
+        return Err(bad(C, format!("{name} already has that name")));
+    }
+    // Every listed profile but the renamed one counts, so a change of case alone is allowed unless another profile
+    // (one saved before names were compared without case) already has the name in some case.
+    let taken = WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, to) || same_profile_name(b.label, to))
+        || s.prefs.width_profiles.iter().enumerate().any(|(j, sp)| j != i && same_profile_name(&sp.name, to));
+    if taken {
+        return Err(bad(C, format!("a profile is already called {to}")));
+    }
+    s.prefs.width_profiles[i].name = to.to_string();
+    // The order names saved profiles by name, so the renamed one keeps its place under its new name.
+    let order = &mut s.prefs.width_profile_order;
+    order.retain(|id| id != to);
+    for id in order.iter_mut().filter(|id| *id == name) {
+        *id = to.to_string();
+    }
+    Ok(json!({ "name": to }))
 }
 
 fn profile_reset(s: &mut Session, _: &Value) -> Result<Value> {

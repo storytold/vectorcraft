@@ -1130,6 +1130,9 @@ fn apply_profile_action(app: &mut VectorcraftApp, action: ProfileAction) {
         ProfileAction::Delete(None) => {
             crate::menus::invoke(app, "stroke.widthProfile.delete", json!({}));
         }
+        ProfileAction::Rename { name, to } => {
+            crate::menus::invoke(app, "stroke.widthProfile.rename", json!({"name": name, "to": to}));
+        }
         ProfileAction::Reset => {
             crate::dialogs::confirm::ask(app, tl!("Do you want to reset profiles?"), "", "stroke.widthProfile.reset", json!({}));
         }

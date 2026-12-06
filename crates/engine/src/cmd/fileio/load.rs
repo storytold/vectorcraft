@@ -472,8 +472,13 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
             let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
-            // Relative links are found in the SVG's folder (when `name` is a path).
-            let folder = std::path::Path::new(name).parent().map(|f| f.to_string_lossy()).filter(|f| !f.is_empty()).map(|f| absolute_path(&f));
+            // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
+            let file = opts.path.as_deref().map(absolute_path);
+            let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
+                .parent()
+                .map(|f| f.to_string_lossy())
+                .filter(|f| !f.is_empty())
+                .map(|f| absolute_path(&f));
             restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
         }
         "pdf" | "ai" | "ait" => {
@@ -571,9 +576,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             }
             read
         }
-        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to.
+        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to. External
+        // references are found from the drawing's folder (when it has a path).
         "dxf" | "dwg" | "dwt" => {
-            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf)?;
+            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref())?;
             (doc, warnings, false)
         }
         "emf" | "wmf" => {
@@ -836,7 +842,7 @@ pub fn read_for_open_asking(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
-    let opts = LoadOptions::from_params("document.open", p)?;
+    let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
     let (loaded, color_mode) = if opts.link_pages {
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
@@ -1427,7 +1433,7 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }

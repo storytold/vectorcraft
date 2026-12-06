@@ -183,21 +183,23 @@ pub struct Plan {
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
     pub toolpaths: Vec<craft_plotter::Path>,
-    /// The head-up moves, media mm: from the media's origin to the first path, then from the end
-    /// of each path to the start of the next.
+    /// The head-up moves every language makes, media mm: from the media's origin to the first
+    /// path, then from the end of each path to the start of the next. [`Plan::travel_in`] adds the
+    /// move a language ends the job with.
     pub travel: Vec<[(f64, f64); 2]>,
     /// The paths cut, counting each copy and not the passes.
     pub path_count: usize,
     /// How far the blade cuts, mm.
     pub cut_length_mm: f64,
-    /// How far the head moves up, mm.
+    /// The length of [`Plan::travel`], mm.
     pub travel_length_mm: f64,
     /// The box of everything cut on the media, mm: `[x0, y0, x1, y1]`.
     pub bounds_mm: [f64; 4],
     /// The media's length when the job was given one ([`Limits::media_length_mm`]): HP-GL measures
     /// `y` up from it.
     pub media_length_mm: Option<f64>,
-    /// The media's width when the job was given one ([`Limits::media_width_mm`]).
+    /// The media's width when the job was given one ([`Limits::media_width_mm`]): [`encode`]
+    /// checks the rounded coordinates against it.
     pub media_width_mm: Option<f64>,
     /// The registration marks of a print-and-cut job. Its toolpaths and bounds are measured from
     /// the first mark, as the machine measures them once it has found the marks.
@@ -219,9 +221,34 @@ pub struct Encoded {
 }
 
 impl Plan {
-    /// Seconds to cut the job when the head cuts and travels at `speed_mm_s`.
-    pub fn estimated_seconds(&self, speed_mm_s: f64) -> f64 {
-        (self.cut_length_mm + self.travel_length_mm) / speed_mm_s
+    /// The head-up move `language` ends the job with, media mm: GP-GL and its Silhouette dialect
+    /// park the head below the cut at the left edge, as craft-plotter writes it. HP-GL lifts the
+    /// head where the last path ends, so it has none.
+    pub fn closing_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
+        let end = *self.toolpaths.iter().rev().find_map(|p| p.last())?;
+        match language {
+            Language::Hpgl => None,
+            Language::Gpgl | Language::Silhouette => {
+                let job = &self.job;
+                let park = (-job.origin_right_mm, self.bounds_mm[3] + job.end_feed_mm.max(0.0) - job.origin_down_mm);
+                Some([end, park])
+            }
+        }
+    }
+
+    /// The head-up moves in `language`, media mm: [`Plan::travel`], then [`Plan::closing_move`].
+    pub fn travel_in(&self, language: Language) -> Vec<[(f64, f64); 2]> {
+        self.travel.iter().copied().chain(self.closing_move(language)).collect()
+    }
+
+    /// How far the head moves up in `language`, mm.
+    pub fn travel_length_in(&self, language: Language) -> f64 {
+        self.travel_length_mm + self.closing_move(language).map_or(0.0, |[a, b]| dist(a, b))
+    }
+
+    /// Seconds to cut the job in `language` when the head cuts and travels at `speed_mm_s`.
+    pub fn estimated_seconds(&self, speed_mm_s: f64, language: Language) -> f64 {
+        (self.cut_length_mm + self.travel_length_in(language)) / speed_mm_s
     }
 }
 
@@ -328,7 +355,8 @@ fn on_page(paths: &[Vec<kurbo::Point>], page: &PrintAndCut) -> Result<layout::Pl
 /// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
 /// edge. GP-GL keeps the media's own axes, feed first.
 ///
-/// A print-and-cut plan is refused in HP-GL and plain GP-GL, which have no command that makes the
+/// An error when a coordinate, rounded to the language's units, falls outside the media. A
+/// print-and-cut plan is refused in HP-GL and plain GP-GL, which have no command that makes the
 /// machine search for the marks.
 pub fn encode(plan: &Plan, language: Language) -> Result<Encoded, Error> {
     let plain = |bytes, warnings| Encoded { bytes, warnings, wait_at_byte: None };
@@ -340,10 +368,14 @@ pub fn encode(plan: &Plan, language: Language) -> Result<Encoded, Error> {
     }
     match language {
         Language::Hpgl => {
+            check_rounded(plan, language)?;
             let (bytes, warnings) = hpgl(plan);
             Ok(plain(bytes, warnings))
         }
-        Language::Gpgl => Ok(plain(craft_plotter::gpgl::encode(&plan.job)?.to_stream(), Vec::new())),
+        Language::Gpgl => {
+            check_rounded(plan, language)?;
+            Ok(plain(craft_plotter::gpgl::encode(&plan.job)?.to_stream(), Vec::new()))
+        }
         Language::Silhouette => encode_silhouette(plan, Generation::Cameo4),
     }
 }
@@ -351,9 +383,11 @@ pub fn encode(plan: &Plan, language: Language) -> Result<Encoded, Error> {
 /// The program `plan` cuts in the GP-GL dialect of Silhouette machines of `generation`. The
 /// cutting region it announces is the media's size when the plan has it, else the extent of the
 /// cut and any registration marks on the page. With marks the program searches for them after
-/// the setup, and [`Encoded::wait_at_byte`] says where.
+/// the setup, and [`Encoded::wait_at_byte`] says where. An error when a coordinate, rounded to
+/// 0.05 mm, falls outside the media.
 pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded, Error> {
     use craft_plotter::gpgl::silhouette::{Setup, encode};
+    check_rounded(plan, Language::Silhouette)?;
     let (right, down) = match plan.marks {
         Some(m) => {
             let extent = m.extent();
@@ -370,6 +404,31 @@ pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded,
     let program = encode(&setup, &plan.job)?;
     let wait_at_byte = program.registration_wait.map(|_| craft_plotter::stream(program.split_at_registration().0, program.framing).len());
     Ok(Encoded { bytes: program.to_stream(), warnings: Vec::new(), wait_at_byte })
+}
+
+/// An error when the plan's box, with each coordinate rounded as `language` writes it, reaches
+/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. A
+/// print-and-cut plan's coordinates are rounded from the first mark, then placed on the page.
+fn check_rounded(plan: &Plan, language: Language) -> Result<(), Error> {
+    let per_mm = match language {
+        Language::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
+        Language::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
+        Language::Silhouette => craft_plotter::gpgl::silhouette::SU_PER_MM,
+    };
+    let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm);
+    let q = |mm: f64| (mm * per_mm).round() / per_mm;
+    let [x0, y0, x1, y1] = plan.bounds_mm;
+    let (top, bottom) = match language {
+        // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
+        // the width is checked.
+        Language::Hpgl => match plan.media_length_mm {
+            Some(from) => (from - q(from - y0), from - q(from - y1)),
+            None => (y0, y1),
+        },
+        Language::Gpgl | Language::Silhouette => (q(y0), q(y1)),
+    };
+    let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
+    check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
 }
 
 /// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and

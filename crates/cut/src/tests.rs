@@ -101,6 +101,16 @@ fn flattening_stops_once_the_points_pass_the_budget() {
 }
 
 #[test]
+fn collect_refuses_a_tolerance_that_is_not_a_positive_number() {
+    let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    assert!(collect(&[&circle], 0.1).is_ok());
+    // Zero last: without the check it asks the flattener for an unbounded number of points.
+    for tolerance in [-0.1, f64::NAN, f64::INFINITY, 0.0] {
+        assert!(matches!(collect(&[&circle], tolerance), Err(Error::Invalid(_))), "{tolerance}");
+    }
+}
+
+#[test]
 fn inner_paths_are_cut_first_and_then_the_nearest_path_next() {
     // Paint order: the far square, the outer square, the near square, the square inside the outer one.
     let far = square(1, 300.0, 0.0, 20.0);
@@ -183,6 +193,7 @@ fn copies_follow_in_rows_of_the_given_columns() {
     }
     // Without columns every copy is in one row.
     let placed = Layout { copies: 3, ..Layout::default() }.place(&pts).unwrap();
+    assert_eq!(placed.paths.len(), 3);
     assert!(placed.paths.iter().all(|p| p[0].1.abs() < 1e-9), "{:?}", first_points(&placed.paths));
 }
 
@@ -207,6 +218,7 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
     let far = at((20.0 + 399.0 * 10.0, 20.0));
     assert!(far > 0 && ordered[0][0] == (20.0, 20.0), "{:?}", &ordered[..3]);
     assert!(far < ordered.len() / 2, "the far end is cut at {far} of {}", ordered.len());
+    // test-lint: allow all-unguarded the asserts above leave more than 200 paths from `far` on
     assert!(ordered[far..].windows(2).all(|w| w[1][0].0 < w[0][0].0), "the rest keep paint order");
 }
 
@@ -220,7 +232,45 @@ fn passes_are_traced_and_measured() {
     assert!((plan.cut_length_mm - 50.8).abs() < 1e-9, "{}", plan.cut_length_mm);
     // The second pass travels back from the end to the start.
     assert!((plan.travel_length_mm - 25.4).abs() < 1e-9, "{}", plan.travel_length_mm);
-    assert!((plan.estimated_seconds(10.0) - 7.62).abs() < 1e-9);
+    assert!((plan.estimated_seconds(10.0, Language::Hpgl) - 7.62).abs() < 1e-9);
+}
+
+#[test]
+fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
+    // 25.4 mm right, then 25.4 mm down, placed 5 mm from the left edge and 8 mm from the top.
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let options = Options { layout: Layout { position_mm: (5.0, 8.0), ..Layout::default() }, ..Options::default() };
+    let plan = plan(&[&corner], &options).unwrap();
+    let end = *plan.toolpaths.last().unwrap().last().unwrap();
+    // HP-GL lifts the head where the cut ends.
+    assert_eq!(plan.closing_move(Language::Hpgl), None);
+    assert_eq!(plan.travel_in(Language::Hpgl), plan.travel);
+    // GP-GL's last command moves the head to `M<down>,<right>`, in 0.1 mm steps.
+    let program = encode(&plan, Language::Gpgl).unwrap().bytes;
+    let last = program.split(|&b| b == 0x03).rfind(|c| !c.is_empty()).unwrap();
+    let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
+    let (down, right) = last.split_once(',').unwrap();
+    let parked = (right.parse::<f64>().unwrap() / 10.0, down.parse::<f64>().unwrap() / 10.0);
+    let [from, to] = plan.closing_move(Language::Gpgl).unwrap();
+    assert!(near(from, end), "{from:?} {end:?}");
+    assert!(near(to, parked), "{to:?} {parked:?}");
+    let travel = plan.travel_in(Language::Gpgl);
+    assert_eq!(travel[..plan.travel.len()], plan.travel[..]);
+    assert_eq!(travel.len(), plan.travel.len() + 1);
+    let closing = dist(from, to);
+    assert!(closing > 0.0);
+    assert!((plan.travel_length_in(Language::Gpgl) - plan.travel_length_mm - closing).abs() < 1e-9);
+    assert!((plan.estimated_seconds(10.0, Language::Gpgl) - plan.estimated_seconds(10.0, Language::Hpgl) - closing / 10.0).abs() < 1e-9);
+    // The Silhouette dialect parks the head with its last move, in 0.05 mm steps, too.
+    let program = encode(&plan, Language::Silhouette).unwrap().bytes;
+    let last = program.split(|&b| b == 0x03).rfind(|c| c.starts_with(b"M")).unwrap();
+    let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
+    let (down, right) = last.split_once(',').unwrap();
+    let parked = (right.parse::<f64>().unwrap() / 20.0, down.parse::<f64>().unwrap() / 20.0);
+    let [from, to] = plan.closing_move(Language::Silhouette).unwrap();
+    assert!(near(from, end), "{from:?} {end:?}");
+    assert!(near(to, parked), "{to:?} {parked:?}");
+    assert!((plan.travel_length_in(Language::Silhouette) - plan.travel_length_mm - dist(from, to)).abs() < 1e-9);
 }
 
 #[test]
@@ -482,4 +532,32 @@ fn the_silhouette_program_searches_for_the_marks_and_waits_before_the_cut() {
     for language in [Language::Hpgl, Language::Gpgl] {
         assert!(matches!(encode(&plan, language), Err(Error::Invalid(_))), "{language:?}");
     }
+}
+
+#[test]
+fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
+    let pt = |mm: f64| mm / MM_PER_PT;
+    let across = |mm: f64| poly(1, &[(0.0, 0.0), (pt(mm), 0.0)], false);
+    let along = |mm: f64| poly(1, &[(0.0, 0.0), (0.0, pt(mm))], false);
+    let export = |line: &Node, limits: Limits, language: Language| {
+        let plan = plan(&[line], &Options { limits, ..Options::default() }).unwrap();
+        encode(&plan, language).map(|_| ())
+    };
+    let width = |w: f64| Limits { media_width_mm: Some(w), ..Limits::default() };
+    let length = |l: f64| Limits { media_length_mm: Some(l), ..Limits::default() };
+    // GP-GL rounds 1.06 mm to 1.1 mm and 1.04 mm to 1.0 mm.
+    assert!(matches!(export(&across(1.06), width(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.04), width(1.04), Language::Gpgl).is_ok());
+    assert!(matches!(export(&along(1.06), length(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
+    assert!(export(&along(1.04), length(1.04), Language::Gpgl).is_ok());
+    // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
+    assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
+    // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
+    assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
+    // The Silhouette dialect rounds 1.08 mm to 1.1 mm and 1.06 mm to 1.05 mm.
+    assert!(matches!(export(&across(1.08), width(1.08), Language::Silhouette), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.06), width(1.06), Language::Silhouette).is_ok());
+    assert!(matches!(export(&along(1.08), length(1.08), Language::Silhouette), Err(Error::PastLimits(_))));
+    assert!(export(&along(1.06), length(1.06), Language::Silhouette).is_ok());
 }

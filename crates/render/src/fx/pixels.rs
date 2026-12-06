@@ -613,15 +613,26 @@ impl Renderer {
     /// image store holds); for content that holds placed documents, shows symbol art or uses
     /// brushed strokes, whether placed documents draw from background bitmaps
     /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
-    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for type the fonts and the
-    /// hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and
-    /// Document Setup's substitution highlights; and the plug-ins installed, with the names of the
-    /// document's swatches and patterns and its pattern definitions (a plug-in's painted pieces
-    /// can name them), when an object in the content has a plug-in effect, when it uses brushed
-    /// strokes and an object in the document's brush art has one, and when it shows symbol or
-    /// pattern art and an object in the document's symbol or pattern art has one.
+    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for placed documents in
+    /// the content or its opacity masks, in the symbol and pattern art it shows and in the brush art
+    /// it uses, the installed plug-ins that effects in the placed art draw with; for type and
+    /// placed documents the fonts and the hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and Document Setup's substitution
+    /// highlights; and the plug-ins installed, with the names of the document's swatches and
+    /// patterns and its pattern definitions (a plug-in's painted pieces can name them), when an
+    /// object in the content has a plug-in effect, when it uses brushed strokes and an object in the
+    /// document's brush art has one, and when it shows symbol or pattern art and an object in the
+    /// document's symbol or pattern art has one. When those plug-ins count, an installed plug-in can
+    /// return painted output and the document has patterns, the content also reads what pattern art
+    /// can hold ([`Reads::with_definitions`]).
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
+        // The frame's brush library is found before asking whether its art has a plug-in effect.
+        let library = reads.brushes.then(|| self.brushes.library_key(f.doc, self.stamp));
+        let plugins = reads.plugins || (library.is_some() && self.brushes.has_plugins()) || (doc.plugins && reads.shows_definitions());
+        // A plug-in's painted pieces can be painted with any of the document's patterns, and
+        // pattern art can hold anything. `painting_plugins` is the renderer's record of whether
+        // an installed plug-in paints its pieces.
+        let hashed = if plugins && !f.doc.patterns.is_empty() && self.painting_plugins { reads.with_definitions() } else { reads };
         let mut h = DefaultHasher::new();
         (doc.cms, f.opts.precise, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
@@ -638,13 +649,13 @@ impl Renderer {
         {
             isolated.hash(&mut h);
         }
-        if reads.patterns {
+        if hashed.patterns {
             doc.patterns.hash(&mut h);
         }
-        if reads.symbols {
+        if hashed.symbols {
             doc.symbols.hash(&mut h);
         }
-        if reads.images {
+        if hashed.images {
             let o = f.opts;
             (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.image_mips, o.trace_views, o.progressive_placed).hash(&mut h);
             self.shows_outline_images(f).hash(&mut h);
@@ -654,17 +665,27 @@ impl Renderer {
             // or notes an image as undecodable.
             o.kept_images_only.then(|| crate::images::store().added()).hash(&mut h);
         }
-        if reads.placed_documents {
+        if hashed.placed_documents {
             let progressive = crate::placed_document::progressive_bitmaps(f);
             progressive.hash(&mut h);
             if f.opts.progressive_placed {
                 crate::placed_document::generation().hash(&mut h);
             }
         }
-        if reads.brushes {
-            self.brushes.library_key(f.doc, self.stamp).hash(&mut h);
+        let library = hashed.brushes.then(|| library.unwrap_or_else(|| self.brushes.library_key(f.doc, self.stamp)));
+        if let Some(key) = library {
+            key.hash(&mut h);
         }
-        if reads.text {
+        // A placed document too large to keep as a bitmap draws its art exactly, with progressive
+        // previews on too. Placed documents can be in the content, in the symbol and pattern art it
+        // shows and in the brush art it uses.
+        if hashed.holds_placed_documents
+            || (doc.placed_documents && hashed.shows_definitions())
+            || (library.is_some() && self.brushes.has_placed_documents())
+        {
+            effects::plugin_revision().hash(&mut h);
+        }
+        if hashed.text {
             let o = f.opts;
             let highlights = o.highlight_substitutions.then_some((
                 o.highlight_substituted_fonts,
@@ -674,7 +695,7 @@ impl Renderer {
             // Color bitmap glyphs are sampled as images are (`draw_glyph_image`).
             (vectorcraft_text::layout_inputs(), crate::proof::overprints(f.opts), highlights, o.smooth_images).hash(&mut h);
         }
-        if reads.plugins || (reads.brushes && self.brushes.has_plugins()) || (doc.plugins && (reads.symbols || reads.patterns)) {
+        if plugins {
             (effects::plugin_revision(), doc.names, doc.patterns).hash(&mut h);
         }
         Inputs { reads, key: h.finish(), _doc: doc }
@@ -713,6 +734,7 @@ impl Renderer {
                 let art = doc_art().map(Arc::downgrade).collect();
                 let pixels = doc.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy)).map(Arc::downgrade).collect();
                 let plugins = doc_art().any(|a| crate::holds_plugin_effect(a));
+                let placed_documents = doc_art().any(|a| crate::holds_placed_document(a));
                 Arc::new(DocInputs {
                     patterns,
                     symbols,
@@ -721,6 +743,7 @@ impl Renderer {
                     cms: found.4,
                     raster_ppi,
                     plugins,
+                    placed_documents,
                     _held: (art, pixels, Arc::downgrade(&cms)),
                 })
             }

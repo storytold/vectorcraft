@@ -109,6 +109,34 @@ fn export_writes_the_program_to_a_file_or_returns_it() {
 }
 
 #[test]
+fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
+    let mut s = session();
+    // 25.4 mm right, then 25.4 mm down: GP-GL then moves 25.4 mm left to park below the cut.
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let hpgl = s.execute("cut.preview", &json!({"ids": [l], "speed": 10})).unwrap();
+    let gpgl = s.execute("cut.preview", &json!({"ids": [l], "speed": 10, "language": "gpgl"})).unwrap();
+    let hpgl_travel = hpgl["travel"].as_array().unwrap();
+    let gpgl_travel = gpgl["travel"].as_array().unwrap();
+    assert_eq!(&gpgl_travel[..hpgl_travel.len()], hpgl_travel.as_slice());
+    assert_eq!(gpgl_travel.len(), hpgl_travel.len() + 1, "{gpgl}");
+    // The closing move starts where the cut ends and goes to the media's left edge, which the art's
+    // left edge lies on.
+    let [from, to] = [point(&gpgl_travel.last().unwrap()[0]), point(&gpgl_travel.last().unwrap()[1])];
+    let end = point(gpgl["paths"].as_array().unwrap().last().unwrap().as_array().unwrap().last().unwrap());
+    assert_eq!(from, end);
+    assert!((to.0 - 10.0).abs() < 1e-3 && (to.1 - end.1).abs() < 1e-3, "{gpgl}");
+    let length = |v: &Value| v["travelLength"].as_f64().unwrap();
+    assert!((length(&gpgl) - length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {gpgl}");
+    for out in [&hpgl, &gpgl] {
+        assert!((out["seconds"].as_f64().unwrap() - (out["cutLength"].as_f64().unwrap() + length(out)) / 10.0).abs() < 1e-3, "{out}");
+    }
+    let mut export = |language: &str| s.execute("cut.export", &json!({"ids": [l], "speed": 10, "language": language})).unwrap()["seconds"].clone();
+    assert_eq!(export("gpgl"), gpgl["seconds"]);
+    assert_eq!(export("hpgl"), hpgl["seconds"]);
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "language": "dxf"})).is_err());
+}
+
+#[test]
 fn export_appends_encoding_warnings_after_plan_warnings() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
