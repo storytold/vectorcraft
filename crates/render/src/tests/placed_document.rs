@@ -14,7 +14,9 @@ use crate::*;
 /// whose bytes start with `checker` also shows a 2×2 black and white checker image over all of it,
 /// one whose bytes start with `missing-type` also shows type in a family no font has, one whose
 /// bytes start with `plugin` also shows a 20×20 black square at its top left with live-effect
-/// plug-in [`PLACED_PLUGIN`] as its effect, and one whose bytes start with `bad` can't be read.
+/// plug-in [`PLACED_PLUGIN`] as its effect, one whose bytes start with `type ` also shows black
+/// 16 pt type in the family named by the rest of its first line, and one whose bytes start with
+/// `bad` can't be read.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
@@ -84,6 +86,13 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         square.appearance.effects =
             vec![vectorcraft_doc::Effect { id: format!("plugin.{PLACED_PLUGIN}"), params: serde_json::json!({}), visible: true }];
         children.push(Arc::new(square));
+    }
+    if let Some(family) = bytes.strip_prefix(b"type ") {
+        use vectorcraft_doc::text::{CharStyle, TextObject};
+        let family = String::from_utf8_lossy(family.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
+        let style = CharStyle { size: 16.0, font_family: family, ..Default::default() };
+        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 16.0), "Hamburg", style);
+        children.push(Arc::new(Node::new(NodeId(8), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -878,6 +887,77 @@ fn an_ordinary_image_keeps_its_whole_object_raster_when_a_placed_bitmap_elsewher
     );
 }
 
+/// A duplicate request while a bitmap is being made leaves it made once when its inputs stay
+/// current, queues no new job, and stops being pending after the make.
+#[test]
+fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
+    let _serial = serial();
+    settle();
+    let d = doc("inline-retry-1");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let Some(blob) = d.images.get("inline-retry-1") else { panic!("the file's bytes") };
+    let during = d.clone();
+    let generation = placed_document::generation();
+    placed_document::make_here(
+        p,
+        blob.clone(),
+        2.0,
+        Box::new(move |make| {
+            render(&during, true);
+            assert!(placed_document::pending_for("inline-retry-1"), "the first make is still pending");
+            make();
+        }),
+    );
+    assert_eq!(placed_document::generation(), generation.wrapping_add(1), "the duplicate request makes the bitmap once");
+    assert_eq!(placed_document::scheduled("inline-retry-1"), 0, "the pending request queues no job");
+    assert!(!placed_document::pending_for("inline-retry-1"), "the make finishes before the job stops being pending");
+}
+
+/// A bitmap asked for again after its drawn inputs become stale is made again before it stops
+/// being pending, queues no new job, and keeps the art drawn with the current plug-in.
+#[test]
+fn a_bitmap_out_of_date_when_made_and_asked_for_meanwhile_is_made_again() {
+    use vectorcraft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    settle();
+    // Another test's install or removal would make the bitmap stale once more, or not stale.
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let d = doc_with("inline-stale-retry-1", b"plugin stale retry");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let Some(blob) = d.images.get("inline-stale-retry-1") else { panic!("the file's bytes") };
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    let during = d.clone();
+    let generation = placed_document::generation();
+    placed_document::make_here(
+        p,
+        blob.clone(),
+        2.0,
+        Box::new(move |make| {
+            placed_document::after_draw(move || {
+                vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+                render(&during, true);
+                assert!(placed_document::pending_for("inline-stale-retry-1"), "the first make is still pending");
+            });
+            make();
+        }),
+    );
+    let made_generation = placed_document::generation();
+    let pending = placed_document::pending_for("inline-stale-retry-1");
+    // (40, 40) is inside the original square, past the installed triangle's long side.
+    let kept = render(&d, true).pixel(40, 40)[..3].to_vec();
+    let scheduled = placed_document::scheduled("inline-stale-retry-1");
+    let was_installed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    assert!(was_installed, "the plug-in was installed");
+    assert_eq!(made_generation, generation.wrapping_add(2), "the stale bitmap is made again before the job finishes");
+    assert_eq!(scheduled, 0, "the pending request and the current bitmap queue no job");
+    assert!(!pending, "both makes finish before the job stops being pending");
+    assert!(kept.iter().zip([0, 0, 255]).all(|(a, b)| a.abs_diff(b) <= 24), "the kept bitmap draws the installed triangle: {kept:?}");
+}
+
 #[test]
 fn a_bitmap_that_panics_while_made_on_the_drawing_thread_stops_being_pending() {
     let _serial = serial();
@@ -1017,6 +1097,115 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
     assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
     assert_eq!(greys(false), 0, "not smoothed again: the smoothed bitmap is not shown");
     assert_eq!(placed_document::scheduled("checker-1"), 2, "one for each");
+}
+
+/// On screen, a placed document whose file uses a plug-in shows a bitmap made again once that
+/// plug-in is installed, and again once it is removed. The plug-in draws a triangle in place of
+/// the file's black square, leaving its lower right corner to the blue page.
+#[test]
+fn a_placed_bitmap_is_made_again_when_a_plugin_its_file_uses_is_installed_or_removed() {
+    use vectorcraft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    // Another test's install or removal would make the bitmap again between the frames compared.
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let d = doc_with("plugin-bitmap-1", b"plugin bitmap");
+    // (40, 40) shows (15, 15) of the file: in the square, and past the triangle's long side.
+    let shown = |d: &Document| {
+        render(d, true);
+        settle();
+        render(d, true).pixel(40, 40)[..3].to_vec()
+    };
+    let near = |got: &[u8], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24);
+    let without = shown(&d);
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 20.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let installed = shown(&d);
+    let was_installed = vectorcraft_plugins::registry::remove(PLACED_PLUGIN);
+    let removed = shown(&d);
+    assert!(was_installed, "the plug-in was installed");
+    assert!(near(&without, [0, 0, 0]), "without the plug-in the square draws as it is: {without:?}");
+    assert!(near(&installed, [0, 0, 255]), "installing the plug-in makes the bitmap again with its triangle: {installed:?}");
+    assert!(near(&removed, [0, 0, 0]), "removing the plug-in makes the bitmap again without it: {removed:?}");
+}
+
+/// On screen, a placed document whose file shows type in a missing font shows a bitmap made again
+/// once that font arrives.
+#[test]
+fn a_placed_bitmap_is_made_again_when_the_font_its_type_uses_arrives() {
+    let _serial = serial();
+    let _adding = crate::tests_fontchange::adding_fonts();
+    // A family no other test adds: the fonts are shared by every test in the process.
+    const FAMILY: &str = "Remade Serif 4";
+    let d = doc_with("type-bitmap-1", format!("type {FAMILY}").as_bytes());
+    let shown = |d: &Document| {
+        for _ in 0..10 {
+            let scheduled = placed_document::scheduled("type-bitmap-1");
+            let frame = render(d, true);
+            settle();
+            if placed_document::scheduled("type-bitmap-1") == scheduled {
+                return frame.pixels;
+            }
+        }
+        panic!("the bitmap did not settle within 10 rounds");
+    };
+    let before = shown(&d);
+    assert!(vectorcraft_text::FontDb::global().add_font(crate::tests_fontchange::serif_as(FAMILY)) > 0);
+    let after = shown(&d);
+    assert!(before != after, "the font that arrived makes the bitmap again with the type set in it");
+}
+
+/// A placed document whose file shows type keeps its bitmap in a document with a composite font
+/// of its own, which the frame lends while it draws: the bitmap is not asked for again. Each
+/// attempt uses a file of its own, and one in which the fonts changed is not counted.
+#[test]
+fn a_placed_bitmap_of_type_is_kept_in_a_document_with_its_own_composite_font() {
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts};
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    for attempt in 0..5 {
+        let key = format!("type-lent-{attempt}");
+        let mut d = doc_with(&key, b"type Source Sans 3");
+        let parts = CompositeParts::all(CompositePart::new("Source Sans 3", "Regular"));
+        d.composite_fonts.push(CompositeFont { name: "CF Placed Host".into(), parts, custom: Vec::new() });
+        let before = vectorcraft_text::layout_inputs();
+        for _ in 0..3 {
+            render(&d, true);
+            settle();
+        }
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert_eq!(placed_document::scheduled(&key), 1, "the bitmap is asked for once");
+        return;
+    }
+    panic!("the fonts changed during all 5 attempts");
+}
+
+/// A bitmap made on the thread drawing a document draws its file's type with the file's own
+/// composite fonts, not with those the document lends meanwhile: the file sets its type in a name
+/// only that document defines, which the file draws as a missing font in any case.
+#[test]
+fn a_bitmap_made_while_a_document_lends_its_composite_fonts_draws_the_files_own() {
+    use vectorcraft_doc::{CompositeFont, CompositePart, CompositeParts};
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let d = doc_with("type-lent-host-1", b"type CF Placed Host Only");
+    let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(50)).map(|n| &n.kind) else { panic!("a placed document") };
+    let Some(blob) = d.images.get("type-lent-host-1") else { panic!("the file's bytes") };
+    let made =
+        || crate::tests_fontchange::with_fonts_unchanged(|| placed_document::bitmap(p, blob, 2.0, false).map(|pm| pm.data_as_u8_slice().to_vec()));
+    let alone = made();
+    let parts = CompositeParts::all(CompositePart::new("JetBrains Mono", "Regular"));
+    let host = [CompositeFont { name: "CF Placed Host Only".into(), parts, custom: Vec::new() }];
+    let lent = {
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&host);
+        made()
+    };
+    assert!(alone.is_some(), "a bitmap");
+    assert!(lent == alone, "the document's composite font does not reach the file's type");
 }
 
 /// Once bitmaps are ready, drawing again where [`placed_area`] says gives what drawing the whole
