@@ -2189,7 +2189,7 @@ dependencies = [
 [[package]]
 name = "craft-theme-editor"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=f9e5cecc9cf1b701b22f6f24a88719b14456323e#f9e5cecc9cf1b701b22f6f24a88719b14456323e"
+source = "git+https://github.com/storytold/craft-libs?rev=6b67abe4b3deead5a1437dc6987a85b35afd40f6#6b67abe4b3deead5a1437dc6987a85b35afd40f6"
 dependencies = [
  "craft-behavior",
  "craft-theme",
