@@ -231,11 +231,14 @@ pub(crate) struct Reads {
     /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
     /// draw with progressive previews off.
     pub(super) placed_documents: bool,
+    /// Placed document nodes in the content or its opacity masks: the installed plug-ins that
+    /// effects in the placed art draw with.
+    pub(super) holds_placed_documents: bool,
     /// Brushed strokes, symbol art and pattern art: the brush library. Brush art can hold
     /// anything, so content that uses a brushed stroke reads everything else too.
     pub(super) brushes: bool,
-    /// Type: the fonts, whether overprinting shows ([`crate::proof::overprints`]) and the
-    /// substitution highlights.
+    /// Type and placed documents, whose art can hold type: the fonts, whether overprinting shows
+    /// ([`crate::proof::overprints`]) and the substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
@@ -263,6 +266,7 @@ impl Reads {
                 symbols: true,
                 images: true,
                 placed_documents: reads.placed_documents,
+                holds_placed_documents: reads.holds_placed_documents,
                 brushes: true,
                 text: true,
                 plugins: reads.plugins,
@@ -287,6 +291,13 @@ impl Reads {
         self.symbols || self.patterns
     }
 
+    /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,
+    /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
+    /// the plug-ins as `self` reads them.
+    pub(super) fn with_definitions(self) -> Self {
+        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
+    }
+
     fn add(&mut self, n: &Node) {
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
         n.walk(&mut |c| {
@@ -298,7 +309,10 @@ impl Reads {
             match &c.kind {
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
                 NodeKind::Image(_) => self.images = true,
+                // A placed document's art can hold type, drawn with the frame's type options.
                 NodeKind::PlacedDocument(_) => {
+                    self.holds_placed_documents = true;
+                    self.text = true;
                     self.images = true;
                     self.placed_documents = true;
                 }

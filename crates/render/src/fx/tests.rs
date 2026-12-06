@@ -31,14 +31,17 @@ fn reads_follow_progressive_placed_documents_in_content_and_art() {
         })),
     );
     assert!(Reads::of(&placed).placed_documents, "a placed document reads progressive bitmap readiness");
+    assert!(Reads::of(&placed).holds_placed_documents, "a placed document reads plug-in revisions in its art");
 
     let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
     assert!(Reads::of(&symbol).placed_documents, "a symbol instance reads progressive bitmap readiness");
+    assert!(!Reads::of(&symbol).holds_placed_documents, "a symbol instance does not hold placed document nodes");
 
     let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
     let brushed = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
     assert!(Reads::of(&brushed).placed_documents, "a brushed stroke reads progressive bitmap readiness");
+    assert!(!Reads::of(&brushed).holds_placed_documents, "a brushed stroke does not hold placed document nodes");
 
     let image = Node::new(
         d.alloc_id(),
@@ -78,6 +81,80 @@ fn reads_follow_images_in_brush_and_symbol_art() {
 
     let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
     assert!(Reads::of(&symbol).images, "a symbol instance reads images");
+}
+
+/// Editing a symbol in a pattern's art filters an object again after a whole-pixel pan when a
+/// plug-in on it paints its piece with that pattern, which the object's own paints do not name.
+#[test]
+fn editing_a_symbol_in_pattern_art_filters_a_painted_plugins_raster_again_after_a_pan() {
+    use vectorcraft_doc::pattern::PatternDef;
+    use vectorcraft_doc::{NodeKind, Symbol};
+    use vectorcraft_geom::{PathData, SubPath};
+
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.fx.painted-pattern";
+    let piece = PathData::single(SubPath::polyline(
+        &[Point::new(40.0, 30.0), Point::new(120.0, 30.0), Point::new(120.0, 70.0), Point::new(40.0, 70.0)],
+        true,
+    ));
+    let stamps = serde_json::to_value(Paint::Pattern { pattern: "Stamps".into(), xf: Affine::IDENTITY }).unwrap();
+    let output = json!({"objects": [{"path": piece, "fills": [stamps]}]}).to_string();
+    let manifest = format!(r#"{{"id":"{ID}","name":"Test {ID}","version":"1","kind":"effect","api":3,"paintOutput":true,"params":{{}}}}"#);
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let plugins = vectorcraft_plugins::steady::steady_plugins();
+
+    let mut d = Document::new(160.0, 100.0);
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Stamp".into(), art: Arc::new(art.clone()) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let mut def = PatternDef::new("Stamps", vec![Arc::new(instance)]);
+    def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    d.patterns.push(def);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(40.0, 30.0, 120.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    n.appearance.effects = vec![
+        Effect { id: format!("plugin.{ID}"), params: json!({}), visible: true },
+        Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true },
+    ];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    let opts = RenderOptions { precise: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    for _ in 0..5 {
+        let mut d = d.clone();
+        let mut art = art.clone();
+        let mut r = Renderer::new();
+        let before = vectorcraft_text::layout_inputs();
+        let _ = r.render(&d, 160, 100, Affine::IDENTITY, &opts);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.view.is_none(), "a raster of the whole object");
+        let image = kept.image.clone();
+        let view = Affine::translate((4.0, 0.0));
+        let unchanged = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+        art.appearance = Appearance::basic(Paint::solid(Color::rgb(0.1, 0.4, 0.9)), Paint::None, 0.0).into();
+        d.symbols[0].art = Arc::new(art);
+        let pixels = r.render(&d, 160, 100, view, &opts).pixels;
+        let fresh = Renderer::new().render(&d, 160, 100, view, &opts).pixels;
+        if before != vectorcraft_text::layout_inputs() {
+            continue;
+        }
+        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "editing a symbol in the painted pattern filters the content again");
+        assert!(pixels == fresh, "the edited symbol draws as a new renderer does");
+        assert!(pixels != unchanged, "the edited symbol changes the painted piece through the effect");
+        drop(plugins);
+        assert!(vectorcraft_plugins::registry::remove(ID), "the plug-in was installed");
+        return;
+    }
+    drop(plugins);
+    assert!(vectorcraft_plugins::registry::remove(ID), "the plug-in was installed");
+    panic!("the fonts changed during all 5 painted pattern attempts");
 }
 
 /// Rasterize and culling include the complete rendered image under lights from opposite sides.
