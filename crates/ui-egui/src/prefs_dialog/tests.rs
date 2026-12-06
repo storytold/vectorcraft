@@ -1748,8 +1748,11 @@ fn only_the_persons_click_lets_agents_use_the_window() {
         pass(&mut a, vec![]);
     }
     let ctx = a.ui_ctx.clone().expect("a window context");
-    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME}}));
-    let _ = crate::control::handle(&mut a, &ctx, &request);
+    // Named by role too, so no other node with the same name (a label beside it) makes the target ambiguous.
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME, "role": "CheckBox"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
     for _ in 0..3 {
         pass(&mut a, vec![]);
     }
