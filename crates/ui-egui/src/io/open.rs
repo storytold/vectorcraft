@@ -9,6 +9,7 @@ use craft::platform::open::same_file;
 use super::save::{notes_of, show_with_notes, suggested};
 use super::{Value, VectorcraftApp, dialogs, fileio, json};
 use crate::file_asks::{self, Owner};
+use crate::i18n::LangExt as _;
 
 /// Template extensions New from Template's open dialog lists first.
 const TEMPLATE_EXTS: &[&str] = &["vctemplate", "ait", "vectorcraft", "drawcraft"];
@@ -26,9 +27,15 @@ pub fn open_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opti
 /// [`open_bytes`], a document opening with `document.open`'s params `p`.
 fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
     let opens = opens_as(name);
-    // A WebAssembly plug-in is installed.
+    // A plug-in is installed: a JavaScript plug-in's manifest by its path, which the script it
+    // names is read beside. Without a path the manifest's bytes alone are refused, since they hold
+    // no script (`vectorcraft_plugins::js::SOURCE_RULE`).
     if opens == Some(OpensAs::Plugin) {
-        let module = json!({"dataBase64": vectorcraft_format::base64_encode(bytes), "name": path.as_deref().unwrap_or(name)});
+        let js = vectorcraft_plugins::registry::is_js_package(std::path::Path::new(name));
+        let module = match path.as_deref() {
+            Some(path) if js => json!({ "path": path }),
+            _ => json!({"dataBase64": vectorcraft_format::base64_encode(bytes), "name": path.as_deref().unwrap_or(name)}),
+        };
         return install_module(app, module).map(|_| Value::Null);
     }
     if opens == Some(OpensAs::ShortcutSet) {
@@ -62,10 +69,12 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return load(app, p).map(|_| Value::Null);
     }
     // A PDF with several pages or a password asks first (the Import PDF dialog), and so do a DXF
-    // drawing (DXF Import Options) and a PSD file with several layers or with slices (PSD Import
-    // Options), unless `p` says how its layers come in.
+    // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
+    // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
+    // layers come in.
     if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
         || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
+        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
         || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
     {
         return Ok(Value::Null);
@@ -143,9 +152,10 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
 /// Open a document through the engine loader with the `document.open` options in `p` →
 /// `document.open`'s result, or `{dialog}` when Edit › Color Settings asks about its profile first
 /// ([`dialogs::profile_mismatch::open_or_ask`]): the document then opens, and goes on the recent
-/// files, once the question is answered. A PDF opens with the `pdfTextAs` preference unless `p`
-/// gives `textAs` ([`dialogs::import_pdf::with_preferred_text_as`]).
+/// files, once the question is answered. PDF font and Text As preferences supply missing options;
+/// explicit `embeddedFonts` and `textAs` choices keep their precedence.
 pub fn open_document(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
+    let p = app.session.prefs.with_pdf_font_choice(p);
     let p = &dialogs::import_pdf::with_preferred_text_as(app, name, bytes, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
@@ -170,7 +180,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.watch.known_now(st.uid, Path::new(path));
+        app.saves.known_now(st.uid, Path::new(path));
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -226,22 +236,27 @@ fn open_request<'a>(purpose: &str, folder: Option<String>, filters: impl IntoIte
 
 /// Asks for a file to open with `request`; `then` gets its path. The web answers with the file's
 /// bytes, which open as File › Open opens them (the extension decides). A cancelled picker runs
-/// nothing. While it is open the reply is `{pending: "fileDialog"}`.
+/// nothing, and a picker that failed (the browser could not read the file) reports why. While it is
+/// open the reply is `{pending: "fileDialog"}`. While another file dialog is still open, which can
+/// be a window the system placed out of sight, the reply is an error saying so (#6160): a second
+/// picker would only wait behind the first.
 fn ask_open(
     app: &mut VectorcraftApp,
     request: PickRequest,
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    if app.file_dialog_open() {
+        return Err(file_asks::busy().into());
+    }
     Ok(file_asks::ask(app, request, owner, move |app, picked| match picked {
         Picked::Contents(files) => {
             for (name, bytes) in &files {
-                if let Err(e) = open_bytes(app, name, bytes, None) {
-                    report_open_error(app, name, &e);
-                }
+                open_bytes_reporting(app, name, bytes);
             }
             Ok(Value::Null)
         }
+        Picked::Failed(error) => Err(error),
         picked => match picked.first_path() {
             Some(path) => then(app, path.to_string_lossy().into_owned()),
             None => Err("cancelled".into()),
@@ -282,6 +297,7 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Progress) => tl!("Show its progress, see Cancel and write log lines"),
         Some(permissions::Permission::Settings) => tl!("Keep settings of its own"),
         Some(permissions::Permission::Cache) => tl!("Keep a cache of its own, which you can clear"),
+        Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()
@@ -290,19 +306,30 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
 /// Installs the plug-in module that `module` names (`plugin.install`'s `path`, or `dataBase64`
 /// with `name`) → `plugin.install`'s result. A plug-in that lists permissions no person has granted
 /// it yet asks first, showing its name, id, version, file hash and what each permission lets it
-/// do, so does a filter that asks for a heavy budget, and so does a module that would take the
-/// place of another one with its id and get its settings and cache (`replace`); OK installs it if
-/// the module still has the hash the prompt showed, Cancel installs nothing → `{pending}` while it
-/// asks. The `grant` and `allowHeavy` of a request are ignored: only the dialog's OK approves.
+/// do, so does a filter that asks for a heavy budget, showing its id and file hash, and so does a
+/// module that would take the place of another one with its id and get its settings and cache
+/// (`replace`). When the name shown is a translation, the id lines also give the manifest's own
+/// name. OK installs it if the module still has the hash the prompt showed, Cancel installs
+/// nothing → `{pending}` while it asks. The `grant` and `allowHeavy` of a request are ignored: only the dialog's OK approves.
 /// Every question opens the approval dialog ([`dialogs::plugin::ask_install`]). When automation
 /// asked ([`VectorcraftApp::automation_asked`]), the question has no OK that installs, its
 /// `replace: true` doesn't skip asking about replacing, and the answer while it asks adds
 /// `approval: "personMustStartInstall"`: the person starts Install Plug-in… to install it.
 /// Every text from the manifest is shown with its hidden characters escaped and its length capped
-/// ([`permissions::display_text`]).
+/// ([`permissions::display_text`]). On the web a worker checks the module first
+/// ([`crate::plugin_runs::check_install`]) → `{pending: true}` while it does; the install then goes
+/// on, and the page runs none of the module's code.
 pub fn install_module(app: &mut VectorcraftApp, module: Value) -> Result<Value, String> {
-    let origin = if app.automation_asked() { dialogs::plugin::InstallOrigin::Automation } else { dialogs::plugin::InstallOrigin::Person };
-    let automated = origin == dialogs::plugin::InstallOrigin::Automation;
+    let automated = app.automation_asked();
+    install_module_as(app, module, automated)
+}
+
+/// [`install_module`], as automation's install when `automated`.
+pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automated: bool) -> Result<Value, String> {
+    if let Some(r) = crate::plugin_runs::check_install(app, &module, automated) {
+        return r;
+    }
+    let origin = if automated { dialogs::plugin::InstallOrigin::Automation } else { dialogs::plugin::InstallOrigin::Person };
     let given = |k: &str| module.get(k).map(|v| (k.to_string(), v.clone()));
     let source = Value::Object(["path", "dataBase64", "name"].into_iter().filter_map(given).collect());
     let mut install = Value::Object(["path", "dataBase64", "name", "replace", "hash"].into_iter().filter_map(given).collect());
@@ -322,12 +349,25 @@ pub fn install_module(app: &mut VectorcraftApp, module: Value) -> Result<Value, 
         install["hash"] = info["hash"].clone();
     }
     let shown = |k: &str, max: usize| permissions::display_text(info[k].as_str().unwrap_or_default(), max);
-    let name = shown("name", permissions::MAX_SHOWN_NAME);
-    let identity = [
-        crate::i18n::fmt(tl!("ID: {id}"), &[("id", &shown("id", permissions::MAX_SHOWN_FIELD))]),
-        crate::i18n::fmt(tl!("File SHA-256: {hash}"), &[("hash", &shown("hash", 64))]),
-    ]
-    .join("\n");
+    // The question names the plug-in in the UI language when its manifest translates the name, and
+    // then also gives the manifest's own name; both are fixed while the question is asked.
+    let own_name = shown("name", permissions::MAX_SHOWN_NAME);
+    let translations: vectorcraft_plugins::translations::Translations = serde_json::from_value(info["translations"].clone()).unwrap_or_default();
+    let name = translations
+        .name_in(crate::i18n::current().code())
+        .map(|n| permissions::display_text(n.trim(), permissions::MAX_SHOWN_NAME))
+        .unwrap_or_else(|| own_name.clone());
+    let id_lines = |id_line: String| {
+        let mut lines = vec![id_line];
+        if name != own_name {
+            lines.push(crate::i18n::fmt(tl!("Manifest name: {name}"), &[("name", &own_name)]));
+        }
+        lines
+    };
+    let id_line = crate::i18n::fmt(tl!("ID: {id}"), &[("id", &shown("id", permissions::MAX_SHOWN_FIELD))]);
+    let mut identity = id_lines(id_line.clone());
+    identity.push(crate::i18n::fmt(tl!("File SHA-256: {hash}"), &[("hash", &shown("hash", 64))]));
+    let identity = identity.join("\n");
     let takes_place = tl!("This file is not the plug-in installed before with this ID. It gets the settings and cache kept for that ID.");
     if asks_replace {
         install["replace"] = json!(true);
@@ -337,7 +377,7 @@ pub fn install_module(app: &mut VectorcraftApp, module: Value) -> Result<Value, 
     let asked = info["permissions"].as_array().cloned().unwrap_or_default();
     let mut paragraphs = vec![];
     if needs_grant {
-        let mut lines = vec![crate::i18n::fmt(tl!("ID: {id}"), &[("id", &shown("id", permissions::MAX_SHOWN_FIELD))])];
+        let mut lines = id_lines(id_line);
         let version = shown("version", permissions::MAX_SHOWN_FIELD);
         if !version.is_empty() {
             lines.push(crate::i18n::fmt(tl!("Version: {version}"), &[("version", &version)]));
@@ -354,6 +394,10 @@ pub fn install_module(app: &mut VectorcraftApp, module: Value) -> Result<Value, 
         install["grant"] = Value::Array(asked.clone());
     }
     if heavy {
+        // A heavy filter that asks nothing else shows its id and file hash first.
+        if !needs_grant && !asks_replace {
+            paragraphs.push(identity.clone());
+        }
         let (minutes, times) = vectorcraft_plugins::heavy_terms();
         paragraphs.push(crate::i18n::fmt(
             tl!(
@@ -471,7 +515,9 @@ fn check_import_size(path: &str, explicit: bool) -> Result<(), String> {
     use std::io::Read as _;
     use vectorcraft_plugins::import;
     let ext = fileio::extension(path);
-    if !explicit && (fileio::readable_format(&ext).is_some() || import::for_extension(&ext).is_empty()) {
+    if !explicit
+        && (fileio::readable_format(&ext).is_some() || fileio::TEXT_DOCUMENT_EXTS.contains(&ext.as_str()) || import::for_extension(&ext).is_empty())
+    {
         return Ok(());
     }
     if std::fs::metadata(path).map_or(true, |m| m.len() <= import::MAX_INPUT_BYTES as u64) {
@@ -500,6 +546,17 @@ pub fn report_open_error(app: &mut VectorcraftApp, name: &str, e: &str) {
     app.status(format!("Couldn't open {name}: {e}"));
     let message = crate::i18n::fmt(tl!("Can't open “{name}”."), &[("name", name)]);
     dialogs::confirm::tell(app, &message, &crate::i18n::message(crate::i18n::current(), e));
+}
+
+/// [`open_bytes`] for a file the user asked to open, a failure reported ([`report_open_error`]),
+/// also one that a worker's check of a plug-in module finds after it returned
+/// ([`crate::plugin_runs::report_checks_as_opened`]).
+pub fn open_bytes_reporting(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) {
+    let from = crate::plugin_runs::checks_started(app);
+    match open_bytes(app, name, bytes, None) {
+        Ok(_) => crate::plugin_runs::report_checks_as_opened(app, from, name),
+        Err(e) => report_open_error(app, name, &e),
+    }
 }
 
 /// [`open_path`] for a file the user asked for, a failure reported ([`report_open_error`]). On
@@ -588,7 +645,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
     if let Some(r) = try_activate_open_document(app, path, canonical.as_deref())? {
         return Ok(r);
     }
-    if app.opening.pending.iter().any(|p| same(&p.path)) {
+    if app.opening.pending.iter().any(|p| same(&p.path)) || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(&same)) {
         return Ok(Value::Null);
     }
     // A shortcut set is read by Import Shortcut Set, up to its reader's cap.
@@ -609,20 +666,31 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         note_recent(app, path);
         return Ok(Value::Null);
     }
+    // A JavaScript plug-in's manifest is read by `plugin.install {path}`, with the script it names.
+    if opens_as(path) == Some(OpensAs::Plugin) && vectorcraft_plugins::registry::is_js_package(std::path::Path::new(path)) {
+        install_module(app, json!({ "path": path }))?;
+        note_recent(app, path);
+        return Ok(Value::Null);
+    }
     // A file only an importer plug-in reads is not read past the importer's input limit.
     check_import_size(path, false)?;
     let bytes = read(app, path)?;
     if background && opens_as(path).is_none() {
-        // A PDF with several pages or a password, a DXF drawing, or a PSD file with several layers
-        // or with slices asks first, as at once.
+        // A DWG drawing is converted off the UI thread too, before its import options open.
+        if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
+            return Ok(Value::Null);
+        }
+        // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
+        // several layers or with slices asks first, as at once.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
+            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
             note_recent(app, path);
             return Ok(Value::Null);
         }
-        let params = crate::dialogs::import_pdf::with_preferred_text_as(app, path, &bytes, &Value::Null);
+        let params = crate::dialogs::import_pdf::with_preferred_text_as(app, path, &bytes, Value::Null);
         return Ok(crate::opening::start_with(app, path, bytes, params));
     }
     let r = open_bytes_with(app, path, &bytes, Some(path.to_string()), p)?;
@@ -634,13 +702,25 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
 }
 
 /// File → New from Template…: a template (or any readable file) as a new untitled document. Without
-/// a path the open dialog starts in the Templates folder. On the web the browser's file picker
-/// opens it (`.vctemplate`, `.ait` and template files open untitled there too).
+/// a path the open dialog starts in the Templates folder. The browser supplies the picked file's
+/// name and bytes for the same template loader.
 pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
     let Some(path) = path else {
         let filters = std::iter::once(("Templates", TEMPLATE_EXTS)).chain(fileio::builtin_open_filters());
         let request = open_request("template", fileio::templates_dialog_folder(&app.session.prefs), filters);
-        return ask_open(app, request, Owner::Free, new_from_path);
+        return Ok(file_asks::ask(app, request, Owner::Free, |app, picked| match picked {
+            Picked::Contents(files) => {
+                let (name, bytes) = files.into_iter().next().ok_or("cancelled")?;
+                if let Err(error) = open_template(app, &name, &bytes, None) {
+                    report_open_error(app, &name, &error);
+                }
+                Ok(Value::Null)
+            }
+            picked => {
+                let path = picked.first_path().ok_or("cancelled")?;
+                new_from_path(app, path.to_string_lossy().into_owned())
+            }
+        }));
     };
     new_from_path(app, path)
 }
@@ -648,7 +728,11 @@ pub fn new_from_template(app: &mut VectorcraftApp, path: Option<String>) -> Resu
 /// [`new_from_template`] for the file at `path`.
 fn new_from_path(app: &mut VectorcraftApp, path: String) -> Result<Value, String> {
     let bytes = read(app, &path)?;
-    let r = fileio::open_template(&mut app.session, &path, &bytes, Some(&path)).map_err(|e| e.to_string())?;
+    open_template(app, &path, &bytes, Some(&path))
+}
+
+fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value, String> {
+    let r = fileio::open_template(&mut app.session, name, bytes, path).map_err(|e| e.to_string())?;
     opened(app, &r);
     Ok(r)
 }
@@ -677,7 +761,13 @@ pub fn ask_revert(app: &mut VectorcraftApp) -> Result<Value, String> {
     (c.enabled)(&app.session)?;
     let name = app.session.active().map(|d| d.title()).unwrap_or_default();
     let message = crate::i18n::fmt(tl!("Revert to the saved version of “{name}”?"), &[("name", &name)]);
-    dialogs::confirm::ask(app, &message, tl!("Changes made since it was last saved will be lost."), "file.revert", json!({ "confirmed": true }));
+    dialogs::confirm::ask_in_document(
+        app,
+        &message,
+        tl!("Changes made since it was last saved will be lost."),
+        "file.revert",
+        json!({ "confirmed": true }),
+    );
     Ok(json!({ "pending": dialogs::confirm::KIND }))
 }
 

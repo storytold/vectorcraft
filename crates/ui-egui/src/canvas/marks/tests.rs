@@ -122,6 +122,32 @@ fn hidden_characters_off_and_a_closed_document_release_the_text_nodes() {
     assert!(app.canvas.text_nodes.list.is_none(), "no list of the closed document's text objects is kept");
 }
 
+/// Closing the last document drops the memos' text nodes on the canvas's next frame, whether it
+/// shows the Home screen or, with Show The Home Screen When No Documents Are Open off, an empty window.
+#[test]
+fn a_canvas_frame_without_a_document_releases_the_text_nodes() {
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+        crate::testing::part_frame(app, &ctx, raw, crate::canvas::show);
+    };
+    for home in [true, false] {
+        let mut app = app();
+        app.session.execute("prefs.set", &json!({"key": "showHomeScreen", "value": home})).unwrap();
+        text(&mut app, 20, 60, "one\ttwo qzxv\nthree");
+        app.ui.view.hidden_chars = true;
+        app.ui.view.auto_spell_check = true;
+        frame(&mut app);
+        assert!(app.canvas.text_nodes.list.is_some() && !app.canvas.hidden_chars.marks.is_empty(), "home {home}: the canvas keeps the memos");
+        app.session.execute("file.close", &json!({})).unwrap();
+        assert_eq!(crate::menus::home_showing(&app), home);
+        frame(&mut app);
+        assert!(app.canvas.text_nodes.list.is_none(), "home {home}: no list of the closed document's text objects is kept");
+        assert!(app.canvas.hidden_chars.marks.is_empty(), "home {home}: no hidden-character marks of the closed document are kept");
+        assert!(app.canvas.spelling.lines.is_empty(), "home {home}: no spelling marks of the closed document are kept");
+    }
+}
+
 /// `paths` small rectangles and three point type objects with hidden characters and words no
 /// dictionary knows: the first on the first layer, the second in a group on that layer and the
 /// third on a second layer. Show Hidden Characters and Auto Spell Check are on. Returns the type
@@ -333,6 +359,46 @@ fn live_paint_gaps_follow_the_selected_groups() {
     assert!(live_paint_gap_overlays(&mut app).is_empty());
 }
 
+/// View → Show Curvature Comb: a selected circle of radius 100 gets teeth 20 screen points long at
+/// zoom 1 and 10 at zoom 2, where it shows twice as large (within 3%: the circle is made of cubics),
+/// and a line through their tips; a compound path gets a comb on each of its paths; nothing
+/// selected draws nothing.
+#[test]
+fn the_curvature_comb_follows_the_selection_and_the_zoom() {
+    let mut app = app();
+    let id = app.session.execute("shape.ellipse", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let teeth = |o: &[Overlay], zoom: f64| -> Vec<f64> {
+        o.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some(a.distance(*b) * zoom) } else { None }).collect()
+    };
+    let at_one = teeth(&curvature_comb_overlays(&app, 1.0), 1.0);
+    for zoom in [1.0, 2.0] {
+        let o = curvature_comb_overlays(&app, zoom);
+        let got = teeth(&o, zoom);
+        assert_eq!(got.len(), 64, "16 teeth on each of the circle's four segments");
+        let want = 2000.0 / (100.0 * zoom);
+        assert!(got.iter().all(|t| (t - want).abs() < 0.03 * want), "{zoom}: {got:?}");
+        assert!(got.iter().zip(&at_one).all(|(t, one)| (t * zoom - one).abs() < 1e-9), "zoom divides each tooth's screen length");
+        assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 1, "one line through the tips");
+        let Some(Overlay::Path { path, .. }) = o.iter().find(|o| matches!(o, Overlay::Path { .. })) else { panic!("no line through the tips") };
+        let ends: Vec<_> = path.elements().iter().filter_map(|e| e.end_point()).collect();
+        assert_eq!(ends.first(), ends.last(), "the closed circle's line through the tips closes");
+    }
+    let other = app.session.execute("shape.ellipse", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id, other]})).unwrap();
+    app.session.execute("object.compoundPath.make", &json!({})).unwrap();
+    let o = curvature_comb_overlays(&app, 1.0);
+    assert_eq!(o.iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), 2, "the compound path's two paths");
+    assert_eq!(teeth(&o, 1.0).len(), 128);
+    app.session.execute("select.set", &json!({"ids": []})).unwrap();
+    assert!(curvature_comb_overlays(&app, 1.0).is_empty());
+    assert!(app.run("view.curvatureComb", json!({"on": true})).is_err(), "it takes no parameters");
+    assert!(!app.ui.view.curvature_comb, "a refused call leaves it off");
+    assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(true));
+    assert!(app.ui.view.curvature_comb);
+    assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(false));
+}
+
 /// Draw Inside's arms: an open rectangle round the object, each arm a third of its side or 16
 /// points at most, kept with the object deselected and gone with the mode.
 #[test]
@@ -425,4 +491,48 @@ fn auto_spell_check_is_a_toggle_of_the_canvas_lines() {
     assert_eq!(app.run("edit.autoSpellCheck", json!({})).unwrap(), json!(false));
     assert_eq!(segments(&mut app), 0, "off");
     assert!(app.canvas.spelling.lines.is_empty(), "no node is kept");
+}
+
+/// A document with a placed document whose file is gone, View › Show Missing Links on and its markers
+/// inspected → (app, the placed object).
+fn missing_placed(name: &str) -> (VectorcraftApp, NodeId) {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-marks-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("placed.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&vectorcraft_doc::Document::new(80.0, 40.0))).unwrap();
+    let mut app = app();
+    let r = app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150]})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    app.run("view.showMissingLinks", json!({"on": true})).unwrap();
+    // The synchronous inspection stands in for the link watcher's scan.
+    app.run("links.marked", json!({})).unwrap();
+    (app, id)
+}
+
+/// A missing link is outlined round its box and badged at its corner in any view, turned or zoomed,
+/// and nothing is marked once the toggle is off.
+#[test]
+fn missing_links_are_marked_round_their_box_in_any_view_until_turned_off() {
+    let (mut app, id) = missing_placed("follow");
+    let bounds = app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    for (zoom, rotation) in [(0.25, 0.0), (1.0, 37.0), (8.0, 90.0)] {
+        let view = CanvasView::new(view().rect, bounds.center(), zoom).rotation(rotation);
+        let m = marks_of(&mut app, &view);
+        assert_eq!(m.missing, vec![(view.quad(bounds), view.to_screen(Point::new(bounds.x0, bounds.y0)))], "zoom {zoom}, {rotation}°");
+    }
+    app.run("view.showMissingLinks", json!({"on": false})).unwrap();
+    assert!(marks_of(&mut app, &view()).missing.is_empty());
+}
+
+/// The menu item runs the engine's toggle, and its label follows it.
+#[test]
+fn the_missing_links_menu_item_uses_the_engine_toggle() {
+    let mut app = app();
+    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Show Missing Links");
+    app.run("view.showMissingLinks", json!({"on": true})).unwrap();
+    assert!(app.session.active().unwrap().show_missing_links);
+    assert_eq!(crate::menus::dynamic_label(&app, "view.showMissingLinks", ""), "Hide Missing Links");
+    app.run("view.showMissingLinks", json!({"on": false})).unwrap();
+    assert!(!app.session.active().unwrap().show_missing_links);
 }

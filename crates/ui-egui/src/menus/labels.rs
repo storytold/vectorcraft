@@ -29,6 +29,7 @@ fn view_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         "type.hiddenCharacters" => if v.hidden_chars { "Hide Hidden Characters" } else { "Show Hidden Characters" }.into(),
         "view.gradientAnnotator" => if v.gradient_annotator { "Hide Gradient Annotator" } else { "Show Gradient Annotator" }.into(),
         "view.livePaintGaps" => if v.live_paint_gaps { "Hide Live Paint Gaps" } else { "Show Live Paint Gaps" }.into(),
+        "view.curvatureComb" => if v.curvature_comb { "Hide Curvature Comb" } else { "Show Curvature Comb" }.into(),
         _ => return None,
     };
     Some(text)
@@ -50,6 +51,9 @@ fn window_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         "view.boundingBox" => if v.bounding_box { "Hide Bounding Box" } else { "Show Bounding Box" }.into(),
         "view.transparencyGrid" => {
             if app.session.active().is_some_and(|d| d.transparency_grid) { "Hide Transparency Grid" } else { "Show Transparency Grid" }.into()
+        }
+        "view.showMissingLinks" => {
+            if app.session.active().is_some_and(|d| d.show_missing_links) { "Hide Missing Links" } else { "Show Missing Links" }.into()
         }
         "view.guides" => if v.guides { "Hide Guides" } else { "Show Guides" }.into(),
         "view.grid" => if v.grid { "Hide Grid" } else { "Show Grid" }.into(),
@@ -93,11 +97,22 @@ fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
     Some(text)
 }
 
+/// The name Last Effect gives effect `e`: its Effect menu label, a plug-in's name in the UI language
+/// as Effect › Plug-ins shows it ([`crate::dialogs::plugin::effect_item_label`]).
+fn last_effect_name(e: &str) -> &str {
+    vectorcraft_effects::effect_info(e).map(|i| crate::dialogs::plugin::effect_item_label(&i)).unwrap_or(e)
+}
+
 /// The labels that follow the last effect, the envelope being edited, the history and the perspective grid.
 fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> {
     let text: String = match id {
         "effect.last" => match &app.last_effect {
-            Some((e, _)) => format!("Last Effect: {}", vectorcraft_effects::effect_info(e).map(|i| i.label).unwrap_or(e.as_str())),
+            Some((e, _)) => format!("Last Effect: {}", last_effect_name(e)),
+            None => label.into(),
+        },
+        // Repeat Pathfinder is named after the Shape Mode or Pathfinder operation that ran last.
+        "pathfinder.repeat" => match last_pathfinder_label(app) {
+            Some(name) => format!("Repeat {name}"),
             None => label.into(),
         },
         // Apply Last Filter and Last Filter… are named after the filter that ran last.
@@ -130,6 +145,11 @@ fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> 
     Some(text)
 }
 
+/// The Pathfinder panel's name for the Shape Mode or Pathfinder operation that ran last.
+fn last_pathfinder_label(app: &VectorcraftApp) -> Option<&'static str> {
+    app.last_pathfinder.as_deref().and_then(crate::panels::pathfinder::operation_label)
+}
+
 /// Does the menu item `id` show a name that is user, file or system data rather than an interface
 /// label: a recent file, a saved view, a font, a user library or preset, a custom workspace, a
 /// plug-in, an SVG filter, a script of the Scripts folder? Such names are shown as they are, never
@@ -159,7 +179,8 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
         )
         || vectorcraft_engine::cmd::plugin::is_command_id(id)
         || (id == "window.workspace" && !crate::workspaces::builtins().iter().any(|w| w.name.eq_ignore_ascii_case(label.trim())))
-        || (matches!(id, "effect.apply" | "effect.dialog") && vectorcraft_effects::plugin_effects().iter().any(|e| e.label == label))
+        || (matches!(id, "effect.apply" | "effect.dialog")
+            && vectorcraft_effects::plugin_effects().iter().any(|e| e.label == label || crate::dialogs::plugin::effect_item_label(e) == label))
 }
 
 /// Does the menu item `id` with `params` list an installed plug-in (an Object › Plug-ins filter, an
@@ -197,9 +218,18 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
         "window.toolbarAdvanced" => crate::i18n::tr(lang, label).to_string(),
         "effect.last" => match &app.last_effect {
             Some((e, _)) => {
-                let name = vectorcraft_effects::effect_info(e).map(|i| i.label).unwrap_or(e.as_str());
-                fmt(tl!("Last Effect: {name}"), &[("name", crate::i18n::tr_id(lang, e, name))])
+                // A plug-in's name is already in the UI language from its translations.
+                let name = if vectorcraft_plugins::effect::plugin_id(e).is_some() {
+                    last_effect_name(e).to_string()
+                } else {
+                    crate::i18n::effect_menu_label(lang, e).unwrap_or_else(|| e.clone())
+                };
+                fmt(tl!("Last Effect: {name}"), &[("name", &name)])
             }
+            None => crate::i18n::tr_id(lang, id, label).to_string(),
+        },
+        "pathfinder.repeat" => match last_pathfinder_label(app) {
+            Some(name) => fmt(tl!("Repeat {name}"), &[("name", tl!(name))]),
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
         // The filter's name is the plug-in's own text, never translated.
@@ -218,17 +248,19 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
     }
 }
 
-/// The label of an Effect menu item in the UI language, by the effect's own id. Every effect item
-/// runs `effect.apply` or `effect.dialog`, so the command id can't tell them apart; an `@id` row
-/// for the effect id (for example `pathfinder.add`) wins over the plain row of the English label.
-/// `None` when the catalog has no such row, and the plain translation applies.
-pub(super) fn effect_item_label(id: &str, p: &Value) -> Option<String> {
+/// The label of an Effect menu item in `lang`, by the effect's own id
+/// ([`crate::i18n::effect_menu_label`]). Every effect item runs `effect.apply` or `effect.dialog`,
+/// so the command id can't tell them apart. `None` for any other item, and for a plug-in effect,
+/// whose item shows the plug-in's own text.
+pub(crate) fn effect_item_label(id: &str, p: &Value, lang: crate::i18n::Lang) -> Option<String> {
     if !matches!(id, "effect.apply" | "effect.dialog") {
         return None;
     }
     let effect = p.get("effect")?.as_str()?;
-    let shown = crate::i18n::tr_id(crate::i18n::current(), effect, "");
-    (!shown.is_empty()).then(|| shown.to_string())
+    if vectorcraft_plugins::effect::plugin_id(effect).is_some() {
+        return None;
+    }
+    crate::i18n::effect_menu_label(lang, effect)
 }
 
 /// The label of an item of the canvas context menu's Unlock submenu (`layer.setProps` with one id
@@ -328,6 +360,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Gradient Annotator",
     "Hide Live Paint Gaps",
     "Show Live Paint Gaps",
+    "Hide Curvature Comb",
+    "Show Curvature Comb",
     "Hide Artboards",
     "Show Artboards",
     "Hide Rulers",
@@ -340,6 +374,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Bounding Box",
     "Hide Transparency Grid",
     "Show Transparency Grid",
+    "Show Missing Links",
+    "Hide Missing Links",
     "Hide Guides",
     "Show Guides",
     "Hide Grid",

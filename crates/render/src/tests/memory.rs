@@ -10,6 +10,78 @@ use crate::blobs::blob_key;
 use crate::tests_fontchange::fonts_steady;
 use crate::*;
 
+#[test]
+fn geometry_from_measurement_only_frames_releases_old_node_versions() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let oldest = Arc::downgrade(&doc.layers[0].children().unwrap()[0]);
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions::default();
+    for _ in 0..12 {
+        let mut next = doc.clone();
+        next.node_mut(id).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+        assert!(matches!(renderer.changed(&doc, &next, &opts), Changed::Area(_)));
+        renderer.finish_measurement_only();
+        doc = next;
+    }
+    assert!(oldest.upgrade().is_none(), "obsolete measured nodes must be released without a full draw");
+}
+
+/// The canvas finishes a measurement in every frame that waits for another renderer's frame, also
+/// when it measured nothing (a zoom or a pan). Those frames keep the paths this renderer drew, so
+/// its next frame, the next step of a pan, does not build them all again.
+#[test]
+fn finishing_without_a_measurement_keeps_the_drawn_paths() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let drawn = Arc::as_ptr(&doc.layers[0].children().unwrap()[0]) as usize;
+    let mut renderer = Renderer::new();
+    renderer.render(&doc, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert!(renderer.geom.contains_key(&drawn), "the frame keeps the path it drew");
+    for _ in 0..8 {
+        renderer.finish_measurement_only();
+    }
+    assert!(renderer.geom.contains_key(&drawn), "frames that measured nothing keep the drawn path");
+}
+
+/// Comparing a document with itself measures nothing, so the frames that follow keep the paths
+/// this renderer drew.
+#[test]
+fn an_unchanged_document_keeps_the_drawn_paths() {
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    let id = doc.alloc_id();
+    let path = Node::path(
+        id,
+        vectorcraft_geom::shapes::rectangle(Rect::new(5.0, 10.0, 25.0, 30.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, path).unwrap();
+    let drawn = Arc::as_ptr(&doc.layers[0].children().unwrap()[0]) as usize;
+    let mut renderer = Renderer::new();
+    let opts = RenderOptions::default();
+    renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+    for _ in 0..4 {
+        assert!(matches!(renderer.changed(&doc, &doc, &opts), Changed::Nothing));
+        renderer.finish_measurement_only();
+    }
+    assert!(renderer.geom.contains_key(&drawn), "frames that measured nothing keep the drawn path");
+}
+
 /// A `w`×`h` PNG whose pixels depend on `seed` (each test its own image: the store is shared by
 /// the tests running alongside).
 fn png(w: u32, h: u32, seed: u8) -> Vec<u8> {
@@ -2431,8 +2503,8 @@ fn proof_previews_draw_changes_as_a_new_renderer_does() {
 }
 
 /// A thumbnail of an object under a filter that treats color channels apart (Color Halftone) is
-/// made again when the document's color mode changes: CMYK documents screen ink channels, RGB
-/// documents light ones.
+/// made again when the document's color mode changes. RGB documents screen three ink planes.
+/// CMYK documents screen four ink planes.
 #[test]
 fn filtered_thumbnails_follow_the_color_mode() {
     let _fonts = fonts_steady();
@@ -2440,9 +2512,9 @@ fn filtered_thumbnails_follow_the_color_mode() {
     let mut d = Document::new(200.0, 100.0);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let halftone = effect("pixelate.colorHalftone", serde_json::json!({"maxRadius": 4}));
-    let orange = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Paint::solid(Color::rgb(1.0, 0.5, 0.0)), vec![halftone]);
-    let id = orange.id;
-    let mut d = with_art(d, vec![orange]);
+    let gray = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Paint::solid(Color::rgb(0.5, 0.5, 0.5)), vec![halftone]);
+    let id = gray.id;
+    let mut d = with_art(d, vec![gray]);
     let mut r = Renderer::new();
     let before = r.render_thumbnail(&d, id, 128).unwrap().pixels;
     d.color_mode = vectorcraft_doc::ColorMode::Rgb;
@@ -2638,6 +2710,7 @@ fn a_reduced_cmyk_image_paints_its_own_inks() {
     let d = cmyk_doc_with("inks", blob, 8, 8);
     let on = RenderOptions { image_mips: true, ..Default::default() };
     let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 8.0, 8.0), 0.25, &on);
+    assert_eq!(inks.len(), 2 * 2 * 4, "2 × 2 pixels of four inks");
     for px in inks.as_chunks::<4>().0 {
         assert!(px.iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{px:?} vs {ink:?}");
     }
@@ -2781,6 +2854,7 @@ fn a_tiled_image_draws_what_the_whole_image_draws() {
     let plane = |ink| ink::ink_image(&key, &full, ink, d.images.get("seams"), false).1;
     let bytes = |pm: &Pixmap| pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect::<Vec<u8>>();
     let whole = ink::amounts(&bytes(&plane(Ink::Cmy)), &bytes(&plane(Ink::K)));
+    assert_eq!(drawn.len(), 300 * 40 * 4, "300 × 40 pixels of four inks");
     for (i, got) in drawn.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (x0 as usize + i % 300, i / 300);
         let want = &whole[(y * w as usize + x) * 4..][..4];

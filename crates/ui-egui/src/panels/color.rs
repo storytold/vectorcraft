@@ -6,7 +6,7 @@
 //!
 //! The mode follows the colour's own model: the last mode picked comes back for colours in its model
 //! and the defaults for new art, and the app keeps it between sessions. Alt on the spectrum, a chip
-//! or a recent colour targets the inactive proxy (the framework's `PanelTarget::Background`);
+//! or a recent colour targets the inactive proxy;
 //! Cmd/Ctrl-clicking the spectrum recolours (Complement, with Shift Invert).
 //!
 //! `ui.colorPanel` picks a mode, shows or hides the options and checks or unchecks Show Recent
@@ -180,6 +180,20 @@ pub(crate) fn gamut(_app: &VectorcraftApp) -> Gamut<'static> {
     })
 }
 
+/// The printable test of [`gamut`] in the CMYK space of `inks` instead of the active one, for a
+/// picker that edits a document other than the front one.
+pub(crate) fn gamut_of(inks: std::sync::Arc<cms::Cms>) -> Gamut<'static> {
+    Gamut::new(move |c: Srgba| {
+        // The picker samples display sRGB: the same color in the document's RGB space.
+        let color = crate::screen_color::sampled(&inks, [c.r, c.g, c.b]);
+        if !inks.out_of_gamut(&color) {
+            return c;
+        }
+        let [r, g, b] = inks.display_rgb(&inks.convert(&color, cms::Model::Cmyk, inks.settings().intent));
+        Srgba::new(r, g, b, c.a)
+    })
+}
+
 /// Serde reader for [`crate::UiState::color_panel`]: junk gives the default, so an unknown value
 /// doesn't lose the rest of the preferences.
 pub fn deserialize_panel_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ColorPanelState, D::Error> {
@@ -314,14 +328,14 @@ fn target(app: &VectorcraftApp, ui: &Ui) -> Target {
     target_with(app, super::active_mixed(app, ui.ctx()))
 }
 
-/// Whether the active proxy is "?", read from the session (the panel reads its per-frame cache).
+/// Whether the active proxy is "?", from the proxies' cache ([`super::mixed_paints_now`]).
 fn mixed_now(app: &VectorcraftApp) -> bool {
-    let (fill, stroke) = app.session.proxy_mixed();
+    let (fill, stroke) = super::mixed_paints_now(app);
     if app.session.fill_active { fill } else { stroke }
 }
 
 /// [`target`] with `mixed` for a "?" active proxy: the panel reads it from its per-frame cache,
-/// `ui.colorPanel` from the session.
+/// `ui.colorPanel` and the panel menus through [`mixed_now`].
 fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
     if mixed {
         return Target::Paint(None, None);
@@ -402,7 +416,7 @@ fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase
 
 /// Switch the panel to `mode`, converting the colour to its model (a tint becomes a process
 /// colour).
-fn set_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) {
+pub(crate) fn set_mode(app: &mut VectorcraftApp, tgt: &Target, mode: ColorPanelMode) {
     app.ui.color_panel.mode = mode;
     if let Some(c) = tgt.color() {
         let conv = convert_to(mode, &c);
@@ -432,22 +446,21 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
     }
 }
 
-/// Run what the panel reported this pass on the document: the edits (the inactive proxy for a
-/// `Background` target), the Tint row, None, a recolour click and the proxy's own events. The
+/// Run the panel's edits, Tint row, None, recolour clicks and proxy events on the document. The
 /// gradient stop popover, which embeds the panel, hands its output here too.
 pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
     let tgt = target_now(app);
-    apply_with(app, &tgt, out);
+    apply_with(app, &tgt, PanelTarget::Foreground, out);
 }
 
-/// [`target`] with the session's "?" state, for callers without the panel's pass.
+/// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.
 pub(crate) fn target_now(app: &VectorcraftApp) -> Target {
     target_with(app, mixed_now(app))
 }
 
-fn apply_with(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
+fn apply_with(app: &mut VectorcraftApp, tgt: &Target, active: PanelTarget, out: &ColorPanelOutput) {
     for (which, event) in &out.edits {
-        let behind = matches!(which, PanelTarget::Background);
+        let behind = *which != active;
         apply_event(app, event, &EditPath::Preview, &mut |app, picked: &PickedColor, phase| {
             choose(app, tgt, picked_color(picked), phase, behind);
         });
@@ -462,7 +475,7 @@ fn apply_with(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
         });
     }
     if let Some(which) = out.none {
-        let cmd = super::proxy_cmd(app, matches!(which, PanelTarget::Background));
+        let cmd = super::proxy_cmd(app, which != active);
         app.run(cmd, json!({"none": true})).ok();
     }
     if let Some(r) = out.recolor {
@@ -549,16 +562,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (fill, stroke) = super::current_paints(app);
     let (fill_well, fill_color) = well(tl!("Fill"), &fill, fill_mixed);
     let (stroke_well, stroke_color) = well(tl!("Stroke"), &stroke, stroke_mixed);
-    let fill_active = app.session.fill_active;
-    let colors = if fill_active { [fill_color, stroke_color] } else { [stroke_color, fill_color] };
-    let active = if fill_active { Well::Primary } else { Well::Secondary };
+    // The shared panel uses fixed slots for both the displayed colors and its edit targets.
+    let (active, active_target) =
+        if app.session.fill_active { (Well::Primary, PanelTarget::Foreground) } else { (Well::Secondary, PanelTarget::Background) };
     let edited = tgt.color().map(|c| PickedColor::in_model(srgba(&c), model_values(&c)));
     let rows = shown(app, &tgt);
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
     let before = app.ui.color_panel;
-    let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), colors)
+    let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
         .wells([fill_well, stroke_well], Bind::given(active))
         .edited(edited)
@@ -570,7 +583,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .working_rgb(&WorkingRgb)
         .show(ui);
     // PLAN: a click on a recent chip reports only its sRGB, so a CMYK recent colour paints as RGB; co.K18 needs the edit to name the chip.
-    apply_with(app, &tgt, &out);
+    apply_with(app, &tgt, active_target, &out);
     let now = app.ui.color_panel.mode;
     // Shift-click on the spectrum cycles the mode inside the panel; the colour follows it here.
     if now != before.mode && picked_mode(now).is_some() {
@@ -579,7 +592,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Carry out what the panel menu asked of the app.
-fn carry_out(app: &mut VectorcraftApp, tgt: &Target, action: ColorPanelAction) {
+fn carry_out(app: &mut VectorcraftApp, tgt: &Target, action: ColorPanelAction) -> Result<(), String> {
     match action {
         ColorPanelAction::Mode(m) => set_mode(app, tgt, m),
         ColorPanelAction::Copy(text) => {
@@ -590,17 +603,21 @@ fn carry_out(app: &mut VectorcraftApp, tgt: &Target, action: ColorPanelAction) {
         ColorPanelAction::Invert => recolor(app, tgt, true, false),
         ColorPanelAction::Complement => recolor(app, tgt, false, false),
         ColorPanelAction::NewSwatch => {
+            if app.session.active().is_none() {
+                return Err(tl!("No document").into());
+            }
             if let Some(c) = tgt.color() {
                 // A tint saves a tint swatch ("Name 40%"); a color keeps its model.
                 let p = match tgt.tint() {
                     Some(t) => json!({"swatch": t.swatch, "tint": t.tint * 100.0}),
                     None => json!({"color": color_json(&c), "keepModel": true}),
                 };
-                app.run("swatch.new", p).ok();
+                app.run("swatch.new", p)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// The panel menu: Hide Options and Show Recent Colors, the five modes, Invert, Complement, Create
@@ -612,9 +629,11 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 /// The checks, titles and enabled states of [`menu_rows`]: the mode the panel shows is checked, and
 /// the rows that need a colour are off without one.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    let tgt = target_now(app);
-    let has_color = tgt.color().is_some() || mixed_now(app);
+    let mixed = mixed_now(app);
+    let tgt = target_with(app, mixed);
+    let has_color = tgt.color().is_some() || mixed;
     for (command, state) in ColorPanelMenu::states(LAYOUT, &app.ui.color_panel, &shown(app, &tgt), has_color) {
+        let state = if command == ColorPanelCommand::NewSwatch && !crate::menus::enabled(app, "swatch.new") { state.enabled(false) } else { state };
         states.set(command, state);
     }
 }
@@ -624,10 +643,8 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
     let command = ColorPanelCommand::from_ref(&CommandRef::new(id))?;
     let tgt = target_now(app);
     let edited = srgba(&tgt.color().unwrap_or(Color::BLACK));
-    if let Some(action) = ColorPanelMenu::run_command(&mut app.ui.color_panel, command, edited) {
-        carry_out(app, &tgt, action);
-    }
-    Some(Ok(Value::Null))
+    let outcome = ColorPanelMenu::run_command(&mut app.ui.color_panel, command, edited).map_or(Ok(()), |action| carry_out(app, &tgt, action));
+    Some(outcome.map(|()| Value::Null))
 }
 
 #[cfg(test)]

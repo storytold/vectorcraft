@@ -25,6 +25,12 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
 }
 
 impl Session {
+    /// Run a command callback and keep warnings from every preview it settles or restores.
+    pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let (r, settled) = self.collect_settled_warnings(f);
+        r.map(|v| with_settled_warnings(v, &settled))
+    }
+
     /// `spec`'s `enabled` with `ids` selected instead of the selection, which is then put back.
     fn enabled_with_selection(&mut self, spec: &CommandSpec, ids: Vec<NodeId>) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
@@ -92,11 +98,19 @@ impl Session {
     fn execute_unwatched(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| cmd::params::unknown_command(id))?;
         // A clipboard import is a query that replaces the clipboard, which the end of a run sets too.
-        if self.depth == 0 && self.script_key.is_some() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
+        if self.depth == 0 && self.script_running() && (waits_for_tool_edit(id) || id.starts_with("clipboard.import")) {
             return Err(EngineError::Busy);
         }
+        // A command-calling plug-in run blocks external document, selection and preference changes.
+        // Its completion command can still apply the output.
+        let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
+        let changes = (waits_for_tool_edit(id) && !JOURNALED_READS.contains(&id) && (id != "document.find" || find_selects))
+            || id.starts_with("clipboard.import");
+        if self.depth == 0 && self.plugin_calls_open() && !self.plugin_calls_end_with(id) && changes {
+            return Err(EngineError::PluginBusy);
+        }
         // A step of a batch a script runs is held to the same rule as the script's own commands.
-        if self.script_in_run && crate::script::refused_to_scripts(id) {
+        if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
@@ -109,19 +123,23 @@ impl Session {
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
         // journaled (`Session::journal_query`), so it is one too.
-        let find_selects = id == "document.find" && params.get("select").and_then(Value::as_bool) == Some(true);
         let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let r = if self.depth == 0 {
-            let (r, settled) = self.collect_settled_warnings(|s| {
+            self.command_with_settled_warnings(|s| {
                 if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
-            });
-            r.map(|v| with_settled_warnings(v, &settled))
+            })
         } else {
             self.execute_spec(spec, id, params)
         };
         self.reading = outer;
+        if self.script_in_run && self.depth > 0 && r.is_ok() {
+            crate::script::note_style_lists(self);
+        }
+        if self.depth == 0 {
+            self.plugin_events_after_command();
+        }
         r
     }
 
@@ -240,6 +258,10 @@ impl Session {
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
         // back, and a batch step, before the next step converts through them.
         self.sync_front_profiles();
+        if self.depth != 0 {
+            // The next batch step can measure/outline definitions this step adopted.
+            cmd::compositefonts::sync(self);
+        }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
             // A failed or panicked command's documents are put back: type is drawn in their
@@ -451,9 +473,13 @@ impl Session {
                 for (uid, doc, selection, interaction, history) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
+                    if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
+                        st.rollbacks += 1;
+                    }
                     st.doc = doc;
                     st.selection = selection;
                     st.interaction = interaction;
+                    st.effect_step = None;
                     if let Some(history) = history {
                         st.history = history;
                     }

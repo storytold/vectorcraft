@@ -25,17 +25,18 @@ const TIP: PartKey = PartKey::new("tip");
 const CHIP: f32 = 5.0;
 const CHIP_RIM: f32 = 6.0;
 const CHIP_RING: f32 = 8.0;
-/// Where the Selection tool's rule badge sits from the pointer, in points.
-const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
+/// Where the Selection tool's rule badge and the loaded place cursor's file sit from the pointer, in points.
+pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
     let rect = space.view.rect;
-    let options = super::selection::path_options(&app.session.prefs);
+    let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
     let lists = [extra, overlays];
-    for (i, o) in extra.iter().chain(overlays).enumerate() {
+    // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
+    for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
     for (i, list) in lists.into_iter().enumerate() {
@@ -48,7 +49,27 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     });
 }
 
-/// The framework control `o` stands for, if it is one: a marquee, a settled outline or a distance.
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`].
+fn is_control(o: &Overlay) -> bool {
+    match o {
+        Overlay::Marquee(_) | Overlay::SelectionMarquee { .. } | Overlay::SharedPath { .. } | Overlay::Outlines { .. } | Overlay::Distance { .. } => {
+            true
+        }
+        Overlay::Path { .. }
+        | Overlay::Line { .. }
+        | Overlay::Anchor { .. }
+        | Overlay::CurvePoint { .. }
+        | Overlay::Handle { .. }
+        | Overlay::Label { .. }
+        | Overlay::Measure { .. }
+        | Overlay::Highlight { .. }
+        | Overlay::Swatch { .. }
+        | Overlay::GridLine { .. }
+        | Overlay::HoverText { .. } => false,
+    }
+}
+
+/// The framework control `o` stands for, if it is one: a marquee, a settled outline, a set of outlines or a distance.
 fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
     match o {
         Overlay::Marquee(r) => {
@@ -64,6 +85,11 @@ fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
             let revision = super::selection::outline_revision(paths, None, (*color, width.to_bits(), dash.map(f64::to_bits)));
             let outline = if dash.is_some() { SelectionOutline::dashed(Label::Empty, paths) } else { SelectionOutline::solid(Label::Empty, paths) };
             outline.color(data(*color)).revision(revision).show_at(ui, rect);
+        }
+        Overlay::Outlines { paths, color, revision } => {
+            // The overlay's revision changes whenever its paths do, so the lines are stroked again only then or when
+            // the view changes.
+            SelectionOutline::solid(Label::Empty, paths).color(data(*color)).revision(*revision).show_at(ui, rect);
         }
         Overlay::Distance { .. } => {
             if let Some((measure, color)) = distance_measure(o) {
@@ -180,7 +206,7 @@ impl Component for ToolMarks<'_> {
     }
 }
 
-/// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths and distances are controls
+/// Paints the marks of `overlays` through `draw` in `view`; the marquees, shared paths, outlines and distances are controls
 /// of their own and paint nothing here.
 // PLAN: contract cv.S14 gives `paint(draw, view, overlays, options)`; the pill, ink and ring colours come from the theme, so the style goes too.
 fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &PathOptionsSettings, style: &ToolMarksStyle) {
@@ -244,6 +270,7 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             Overlay::Marquee(_)
             | Overlay::SelectionMarquee { .. }
             | Overlay::SharedPath { .. }
+            | Overlay::Outlines { .. }
             | Overlay::Distance { .. }
             | Overlay::HoverText { .. } => {}
         }

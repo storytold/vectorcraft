@@ -4,11 +4,10 @@ use super::path_ops::PathOp;
 use super::simplify_slider::StripKind;
 use super::{
     blend_options, dimension, flare_options, graph_data, graph_design, graph_type, indexed_color, live_paint_gaps, object_mosaic, option_form,
-    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, slices, smooth_slider, transform, transform_each,
+    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, smooth_slider, step_repeat, transform, transform_each,
     width_point,
 };
 use crate::VectorcraftApp;
-use crate::dialogs::preview::LivePreview;
 
 /// What the object dialogs keep between frames. Held OK records are `app.held`, not here.
 #[derive(Default)]
@@ -17,6 +16,8 @@ pub(crate) struct ObjectDialogs {
     pub transform: Option<transform::Open>,
     /// The open Transform Each dialog's preview record.
     pub each: Option<transform_each::Open>,
+    /// The open Step and Repeat dialog's preview record.
+    pub step: Option<step_repeat::Open>,
     /// The open Average, Average & Join, Offset Path and Simplify dialogs' preview records.
     pub path: Vec<path_ops::Open>,
     /// The open Split Into Grid dialog's record.
@@ -27,10 +28,10 @@ pub(crate) struct ObjectDialogs {
     pub flare: Option<flare_options::Open>,
     /// The open shape dialog's Constrain state, shared with its link control.
     pub shape_link: bool,
-    /// The open Blend Options dialog's live preview.
-    pub blend: Option<LivePreview>,
+    /// The open Blend Options dialog's drawing and live preview.
+    pub blend: Option<blend_options::Open>,
     /// The open Indexed Color dialog's live preview.
-    pub indexed: Option<LivePreview>,
+    pub indexed: Option<indexed_color::Open>,
     /// The open Gap Options dialog's live preview.
     pub gaps: Option<live_paint_gaps::Open>,
     /// The Properties section's pending colour pick: dialog id, field key and target dimension.
@@ -48,6 +49,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     sync(app);
     transform::pump(app, ctx);
     transform_each::pump(app, ctx);
+    step_repeat::pump(app, ctx);
     path_ops::pump(app, ctx);
     shapes::pump(app, ctx);
     flare_options::pump(app, ctx);
@@ -59,7 +61,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     graph_design::pump(app, ctx);
     perspective_grid::pump(app, ctx);
     perspective_presets::pump(app, ctx);
-    slices::pump(app, ctx);
     blend_options::pump(app, ctx);
     saved_names::pump(app, ctx);
     object_mosaic::pump(app, ctx);
@@ -76,6 +77,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> bool {
     }
     match id {
         "object.transformEach" => transform_each::open(app),
+        step_repeat::CMD => step_repeat::open(app),
         "path.average" => path_ops::open(app, PathOp::Average),
         "path.averageJoin" => path_ops::open(app, PathOp::AverageJoin),
         "object.path.offsetPath" => path_ops::open(app, PathOp::OffsetPath),

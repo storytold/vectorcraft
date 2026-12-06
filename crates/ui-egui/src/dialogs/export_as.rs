@@ -2,8 +2,8 @@
 //! artboard, after a central file of the whole document for EPS with two or more when art shows,
 //! or one page each in a PDF); without artboards the export covers the visible art. OK
 //! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/PNG-8/GIF Options, SVG
-//! Options, Text Export Options, DXF Options, EPS Options, HP-GL Options, and Save PDF),
-//! else the file is written. DWG is listed, greyed out, with what to use instead. The formats of
+//! Options, Text Export Options, DXF Options, DWG Options, EPS Options, HP-GL Options, and Save
+//! PDF), else the file is written. The formats of
 //! installed exporter plug-ins come after the built-in ones: they write the whole document (from
 //! Export Selection, the selection), and one with parameters asks for them before writing
 //! (`plugin::open_export`). Export Selection ([`export_selection`]) takes the same route after its
@@ -19,7 +19,7 @@ use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, Format};
 
-use super::export_host::{self, After, Export, Open};
+use super::export_host::{self, After, Export};
 use super::{dxf_options, eps_options, form, hpgl_options, plugin, png_options, save_pdf, svg_options, text_export};
 use crate::{VectorcraftApp, io};
 
@@ -29,8 +29,6 @@ pub(super) const KIND: &str = "exportAs";
 /// The built-in formats Export As writes (the native format and `.ai` are Save As's).
 static BUILT_IN: LazyLock<Vec<&'static Format>> =
     LazyLock::new(|| fileio::FORMATS.iter().filter(|f| f.write && !matches!(f.id, "vectorcraft" | "ai")).collect());
-/// Formats listed after them that can't be written (`fileio::unsupported` ids), greyed out.
-const UNAVAILABLE: [(&str, &str); 1] = [("dwg", "DWG (use DXF)")];
 
 /// The formats Export As writes: the built-in ones, then those of the installed exporter plug-ins.
 pub(super) fn formats() -> Vec<&'static Format> {
@@ -40,13 +38,6 @@ pub(super) fn formats() -> Vec<&'static Format> {
 /// Is `f` an exporter plug-in's format?
 fn from_plugin(f: &Format) -> bool {
     vectorcraft_plugins::export::by_format(f.id).is_some()
-}
-
-/// What to use instead when the format field names a format that can't be written (DWG).
-fn unavailable(fields: &DialogFields) -> Option<(&'static str, &'static str)> {
-    let id = fields.text("format")?;
-    let (_, label) = UNAVAILABLE.iter().find(|u| u.0 == id)?;
-    Some((label, fileio::unsupported(id)?.hint))
 }
 
 /// The chosen format (PNG when the field names none Export As writes).
@@ -64,7 +55,7 @@ fn is_all(fields: &DialogFields) -> bool {
 /// The rows, from the formats installed now.
 fn params() -> Vec<Param> {
     let all = formats();
-    let choices = all.iter().map(|f| (f.id, f.label)).chain(UNAVAILABLE);
+    let choices = all.iter().map(|f| (f.id, f.label));
     // An exporter plug-in writes the whole document: Use Artboards is not its to apply.
     let whole: Vec<&str> = all.iter().filter(|f| !from_plugin(f)).map(|f| f.id).collect();
     vec![
@@ -72,8 +63,7 @@ fn params() -> Vec<Param> {
             "format",
             tl!("Format:"),
             ParamKind::choice(choices.map(|(id, label)| (id.to_string(), Label::from(label))).collect(), Some("png".into())),
-        )
-        .disabled_options(UNAVAILABLE.map(|u| u.0)),
+        ),
         Param::new("useArtboards", tl!("Use Artboards"), ParamKind::bool(false)).enabled_when_in("format", whole),
         Param::new(
             "all",
@@ -85,11 +75,8 @@ fn params() -> Vec<Param> {
     ]
 }
 
-/// The line under the rows: what the export writes, or what to use instead of DWG.
+/// The line under the rows: what the export writes.
 fn summary(fields: &DialogFields) -> String {
-    if let Some((_, hint)) = unavailable(fields) {
-        return hint.to_string();
-    }
     let Some(f) = chosen(fields) else { return String::new() };
     let whole = from_plugin(f);
     let use_artboards = fields.bool("useArtboards").unwrap_or(false) && !whole;
@@ -111,12 +98,10 @@ pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) {
 
 fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Result<(), String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let n = app.session.active().map_or(0, |s| s.doc.artboards.len());
-    let missing = format.and_then(|f| UNAVAILABLE.iter().find(|u| u.0.eq_ignore_ascii_case(f.trim_start_matches('.'))));
-    let format = match missing {
-        Some((id, _)) => id,
-        None => format.and_then(fileio::format).filter(|f| formats().iter().any(|g| g.id == f.id)).map_or("png", |f| f.id),
-    };
+    let source = app.session.active();
+    let document = source.map(|source| (source.uid, source.reverts));
+    let n = source.map_or(0, |source| source.doc.artboards.len());
+    let format = format.and_then(fileio::format).filter(|f| formats().iter().any(|g| g.id == f.id)).map_or("png", |f| f.id);
     let range = p.get("range").and_then(Value::as_str);
     let initial = json!({
         "format": format,
@@ -133,15 +118,23 @@ fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Res
             })
             .ok_label(Label::from("Export…"))
     });
-    export_host::open(app, Export::As, false, dialog).map(|_| ()).ok_or_else(|| "no window".into())
+    export_host::open(app, Export::As { document }, false, dialog).map(|_| ()).ok_or_else(|| "no window".into())
+}
+
+fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<(), String> {
+    let (uid, reverts) = document.ok_or_else(|| tl!("Open Export As from the drawing you want to export").to_owned())?;
+    let source =
+        app.session.active().filter(|source| source.uid == uid).ok_or_else(|| tl!("Return to the original drawing to export it").to_owned())?;
+    if source.reverts != reverts {
+        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+    }
+    Ok(())
 }
 
 /// Check the artboard range and that there is something to export; the save panel and the format's options or
 /// the file follow once the dialog has closed.
-pub(super) fn confirm(app: &mut VectorcraftApp, _open: &Open, fields: &DialogFields) -> Result<After, String> {
-    if let Some((_, hint)) = unavailable(fields) {
-        return Err(hint.into());
-    }
+pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fields: &DialogFields) -> Result<After, String> {
+    require_source(app, document)?;
     let f = chosen(fields).ok_or("no format to export to")?;
     let plugin = vectorcraft_plugins::export::by_format(f.id);
     let use_artboards = fields.bool("useArtboards").unwrap_or(false) && plugin.is_none();
@@ -162,7 +155,13 @@ pub(super) fn confirm(app: &mut VectorcraftApp, _open: &Open, fields: &DialogFie
     }
     let range = if all { "all".to_string() } else { range };
     let pages = Pages { use_artboards, all, range, selection: false };
-    Ok(Some(Box::new(move |app| io::export_path(app, None, f, move |app, path| options_or_write(app, f, plugin, path, pages)))))
+    Ok(Some(Box::new(move |app| {
+        require_source(app, document)?;
+        io::export_path(app, None, f, move |app, path| {
+            require_source(app, document)?;
+            options_or_write(app, f, plugin, path, pages)
+        })
+    })))
 }
 
 /// `params` of an options dialog for [`io::export`]: with [`io::EXPORT_SELECTION`] when
@@ -254,7 +253,7 @@ fn options_or_write(
                 return Ok(Value::Null);
             }
             match f.id {
-                "dxf" => dxf_options::open(app, &params),
+                "dxf" | "dwg" => dxf_options::open(app, &params),
                 "eps" => eps_options::open(app, &params),
                 "hpgl" => hpgl_options::open(app, &params),
                 _ => return io::export(app, Some(f.id), Some(path), &params),

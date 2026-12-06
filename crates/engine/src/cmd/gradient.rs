@@ -87,10 +87,12 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
 /// front, the Appearance panel's active item and the tool the proxy in front shows the default
 /// paint for (the Live Paint Bucket, or the Shape Builder's Fill proxy). Selecting other art,
 /// picking a part of the instance, toggling the proxy, picking another item or choosing such a
-/// tool or leaving it leaves no stop selected.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct StopOwner {
-    doc: Option<usize>,
+/// tool or leaving it leaves no stop selected. The Gradient panel keys its selected midpoint
+/// diamond and its fields' unfinished values by it as well ([`Session::gradient_owner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StopOwner {
+    /// The active document's uid, which stays the same when its tab moves.
+    doc: Option<u64>,
     object: Option<NodeId>,
     /// The object whose paint the active proxy shows: a Live Paint group without faces (or edges)
     /// first in the selection shows the next object's.
@@ -106,7 +108,7 @@ impl StopOwner {
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
         Self {
-            doc: s.active,
+            doc: st.map(|d| d.uid),
             object: st.and_then(|d| d.selection.objects.first().copied()),
             source: s.proxy_source(!s.fill_active).map(|(n, _)| n.id),
             part: st.is_some_and(|d| d.selection.symbol_part.is_some()),
@@ -122,6 +124,24 @@ impl StopOwner {
     }
 }
 
+/// The drawing paints affected by an edit from the Gradient panel.
+#[derive(PartialEq)]
+pub struct GradientEditPaints(Vec<EditedPaint>);
+
+impl GradientEditPaints {
+    /// Whether every edited paint, including every text run's paint, satisfies `matches`.
+    pub fn all_paints_match(&self, matches: impl FnMut(&Paint) -> bool) -> bool {
+        self.0.iter().flat_map(|target| &target.paints).all(matches)
+    }
+}
+
+#[derive(PartialEq)]
+struct EditedPaint {
+    id: NodeId,
+    item: Option<usize>,
+    paints: Vec<Paint>,
+}
+
 impl Session {
     /// Does `paint.editGradient` without `ids` edit objects on the fill (or the stroke, `stroke`)? It does not
     /// while the active tool paints with the chosen fill (or stroke: [`Session::tool_paints`]) or when nothing it
@@ -134,11 +154,46 @@ impl Session {
                 .is_ok_and(|item| item.of_kind(self, !stroke).targets_for(self, &p, !stroke).is_ok_and(|ids| !ids.is_empty()))
     }
 
+    /// Snapshot the paints a gradient edit without explicit targets would write, by object and
+    /// appearance item. Text without an item has one paint per run. The proxy can display just
+    /// the first paint when an edit goes to several objects or text runs.
+    pub fn gradient_edit_paints(&self, stroke: bool) -> Result<GradientEditPaints> {
+        const CMD: &str = "paint.editGradient";
+        let p = json!({ "stroke": stroke });
+        if super::paint::for_tool(self, &p, stroke) {
+            return Ok(GradientEditPaints(Vec::new()));
+        }
+        let doc = &self.doc()?.doc;
+        let item = item_target(self, &p, CMD)?.of_kind(self, !stroke);
+        let ids = item.targets_for(self, &p, !stroke)?;
+        let ids = super::appearance::drop_design_art_rows(self, ids, item, !stroke, CMD)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for (id, item) in ids.iter().copied().zip(item.per_target(self, &ids)) {
+            let (Some(node), Some(item)) = (doc.node(id), item) else { continue };
+            let index = item.resolve(&node.appearance, !stroke, CMD)?;
+            let (item, paints) = if index.is_none()
+                && let NodeKind::Text(text) = &node.kind
+            {
+                (None, text.runs.iter().map(|run| if stroke { run.style.stroke.clone() } else { run.style.fill.clone() }).collect())
+            } else {
+                let item = index.or_else(|| node.appearance.items.iter().rposition(|row| row.is_fill() != stroke));
+                (item, node.appearance.paint_at(index, !stroke).cloned().into_iter().collect())
+            };
+            out.push(EditedPaint { id, item, paints });
+        }
+        Ok(GradientEditPaints(out))
+    }
+
     /// The selected gradient stop (`gradient.selectStop`), while the gradient it was selected on
     /// is still the one behind the active proxy. Callers check it against the stop count (an undo
     /// can remove stops).
     pub fn selected_stop(&self) -> Option<usize> {
         self.gradient_stop.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+    }
+
+    /// Whose gradient the active proxy shows now, as a selected stop keeps it ([`StopOwner`]).
+    pub fn gradient_owner(&self) -> StopOwner {
+        StopOwner::of(self)
     }
 }
 
@@ -472,12 +527,20 @@ fn apply_gradient_edit_in_model(
             switched = true;
         }
     }
-    let recolor = p.get("stops").is_some() || bool_or(p, "reverse", false);
+    let reverse = bool_or(p, "reverse", false);
+    let recolor = p.get("stops").is_some() || reverse;
     if let Some(stops) = p.get("stops") {
-        gp.gradient.stops = parse_stops(stops)?;
-        gp.swatch = None;
-    }
-    if bool_or(p, "reverse", false) {
+        let stops = parse_stops(stops)?;
+        let before = std::mem::replace(&mut gp.gradient.stops, stops);
+        if reverse {
+            // Midpoints mirrored with their segments.
+            gp.gradient.reverse();
+        }
+        // A paint whose final stops stay as they are keeps its gradient swatch.
+        if gp.gradient.stops != before {
+            gp.swatch = None;
+        }
+    } else if reverse {
         // Midpoints mirrored with their segments.
         gp.gradient.reverse();
     }
@@ -845,4 +908,40 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "ids": targets.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_color::Color;
+
+    fn linked(stops: &[(f32, &str)]) -> Paint {
+        let stops = stops.iter().map(|(offset, hex)| GradientStop::new(*offset, Color::from_hex(hex).unwrap())).collect();
+        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        paint.swatch = Some("Linked".into());
+        Paint::Gradient(Box::new(paint))
+    }
+
+    fn swatch(paint: &Paint) -> Option<&str> {
+        match paint {
+            Paint::Gradient(g) => g.swatch.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn writing_the_stops_a_paint_already_has_keeps_its_gradient_swatch() {
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        let same = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &same, None).unwrap()), Some("Linked"));
+        let other = json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &other, None).unwrap()), None, "new stops unlink the swatch");
+    }
+
+    #[test]
+    fn writing_the_same_stops_reversed_unlinks_the_gradient_swatch() {
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        let reversed = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}], "reverse": true});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &reversed, None).unwrap()), None, "reversed stops unlink the swatch");
+    }
 }

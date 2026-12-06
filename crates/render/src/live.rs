@@ -119,7 +119,7 @@ fn resources_key(symbols: &SymbolBoxes, cms: usize, names: u64, n: &Node) -> (u6
     let mut shown = Shown::default();
     hash_resources(symbols, n, &mut shown, &mut h);
     let walked = Walked { hash: h.finish(), text: shown.text, plugins: shown.plugins };
-    (walked.key(cms, names), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
+    (walked.key(cms, names, symbols.document().raster_ppi().to_bits()), shown.reads, (!shown.placed && !shown.pixels).then_some(walked))
 }
 
 /// What [`hash_resources`] found in a node: the hash of what it walked, whether it found type or
@@ -135,10 +135,10 @@ impl Walked {
     /// The [`resources_key`] of the node walked: the walk's hash, the layout inputs (fonts and
     /// hyphenation exceptions, [`vectorcraft_text::layout_inputs`]) when it found type or a placed
     /// file, the plug-in revision and the hash of the document's swatch and pattern
-    /// names (`names`) when it found a plug-in effect, and the color settings `cms`. Whether a
-    /// plug-in paints its pieces depends on the plug-ins installed, so the names count for every
-    /// plug-in effect.
-    fn key(self, cms: usize, names: u64) -> u64 {
+    /// names (`names`) when it found a plug-in effect, the color settings `cms` and the document's
+    /// raster resolution `raster_ppi`. Whether a plug-in paints its pieces depends on the plug-ins
+    /// installed, so the names count for every plug-in effect.
+    fn key(self, cms: usize, names: u64, raster_ppi: u64) -> u64 {
         let mut h = DefaultHasher::new();
         self.hash.hash(&mut h);
         if self.text {
@@ -149,6 +149,7 @@ impl Walked {
             names.hash(&mut h);
         }
         cms.hash(&mut h);
+        raster_ppi.hash(&mut h);
         h.finish()
     }
 }
@@ -176,7 +177,8 @@ struct Shown {
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
 /// objects and of type's characters, the address of each symbol instance's art, and the address of
 /// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art`] shows (none before
-/// the file is read), and the address of the document's pixels for each image whose
+/// the file is read) with whether that art is the crossed box
+/// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
 /// and each symbol's art once ([`first_seen`]). `shown` records the type, placed files, reads,
@@ -214,6 +216,8 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::PlacedDocument(p) => {
                     let read = vectorcraft_doc::placed_document::read_cached(p);
                     read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+                    // The art is the crossed box instead in some Outline frames.
+                    vectorcraft_doc::placed_document::crossed().hash(h);
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
                     shown.text = true;
                     shown.placed = true;
@@ -481,7 +485,7 @@ impl Renderer {
             && std::ptr::eq(node.as_ptr(), Arc::as_ptr(n))
             && read.same_art(&inputs)
         {
-            return (walked.key(inputs.cms, inputs.names), inputs, vec![]);
+            return (walked.key(inputs.cms, inputs.names, inputs.raster_ppi), inputs, vec![]);
         }
         #[cfg(test)]
         {
@@ -583,7 +587,7 @@ impl Renderer {
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.blends_through(a);
-            let bounds = if blends { self.bounds_of(f.symbols, a) } else { None };
+            let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_live_body(c, fr, a, true));
         } else {
@@ -634,6 +638,10 @@ impl Renderer {
 
     fn draw_mesh(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, m: &GradientMesh, cache: bool) {
         if !m.is_valid() {
+            return;
+        }
+        // A cropped mesh may lose a covered neighbor that supplied a color at its fringe.
+        if f.reject_patch() {
             return;
         }
         if f.opts.outline {

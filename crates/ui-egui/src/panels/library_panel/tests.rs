@@ -6,12 +6,27 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::i18n::LangExt as _;
 use crate::panels::swatches::SwatchLibraries;
-use crate::tests::picks::{Picker, answer_dialog, open_dialogs, scripted};
+use crate::tests::picks::{Picker, answer_dialog, open_dialogs, scripted, scripted_browser};
 
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app
+}
+
+#[test]
+fn the_swatch_libraries_footer_button_uses_the_interface_language() {
+    use craft::ui::testing::Fixture;
+
+    for (locale, label) in [("en", "Swatch Libraries Menu"), ("de", "Menü „Farbfeldbibliotheken“"), ("ja", "スウォッチライブラリメニュー")]
+    {
+        let mut app = app();
+        app.session.prefs.interface_language = locale.into();
+        crate::i18n::set_current(app.ui_language());
+        let mut fixture = Fixture::new(move |ui| crate::panels::swatches::show(&mut app, ui));
+        fixture.settle();
+        assert!(fixture.by_label(label).is_some(), "missing {locale} Swatch Libraries button name: {label}");
+    }
 }
 
 /// A context whose frames report their accessibility tree, so rows are found by their names.
@@ -167,6 +182,73 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
     assert!(selected_names(&app, "library:swatches:brights").is_empty());
 }
 
+#[test]
+fn library_item_menu_adds_the_target_or_its_selection_without_applying_paint() {
+    for view in ["smallList", "smallThumb"] {
+        for target in ["Clay 1", "Clay 3"] {
+            let mut app = app();
+            let ctx = context();
+            app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+            let panel = shown(&app);
+            app.run("ui.libraryPanel", json!({"panel": panel, "view": view})).unwrap();
+            click(&mut app, &ctx, "Clay 1", Modifiers::COMMAND, 0.0);
+            click(&mut app, &ctx, "Clay 2", Modifiers::COMMAND, 1.0);
+            let paint = app.session.paint.fill.clone();
+            let undo = undo_len(&app);
+            let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+            let (_, at) = control(&mut app, &ctx, &draw, target);
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            draw_frame(&mut app, &ctx, &draw, vec![Event::PointerMoved(at)]);
+            draw_frame(&mut app, &ctx, &draw, vec![button(true)]);
+            draw_frame(&mut app, &ctx, &draw, vec![button(false)]);
+            draw_frame(&mut app, &ctx, &draw, vec![]);
+            let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            let (_, row) = nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MenuItem && n.label() == Some("Add to Swatches")).unwrap();
+            let bounds = row.bounds().unwrap();
+            assert_eq!(undo_len(&app), undo, "opening the item menu must not edit the drawing");
+            let expected = if target == "Clay 1" { vec!["Clay 1", "Clay 2"] } else { vec!["Clay 3"] };
+            assert_eq!(selected_names(&app, &panel), expected);
+            click_at(&mut app, &ctx, &draw, Pos2::new((bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5));
+            for name in ["Clay 1", "Clay 2", "Clay 3"] {
+                assert_eq!(app.session.doc().unwrap().doc.swatch(name).is_some(), expected.contains(&name), "{view}: {target}: {name}");
+            }
+            assert_eq!(app.session.paint.fill, paint);
+        }
+    }
+}
+
+#[test]
+fn adding_selected_library_items_requires_an_open_drawing() {
+    let mut app = app();
+    let ctx = context();
+    app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+    let panel = "library:swatches:earth-tones";
+    click(&mut app, &ctx, "Clay 3", Modifiers::COMMAND, 0.0);
+    assert_eq!(selected_names(&app, panel), ["Clay 3"]);
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, panel);
+    let command = CommandRef::with_params("ui.libraryPanel.add", json!({"panel": panel}));
+    let menu_enabled = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, panel, &mut states);
+        states.get(&command).is_some_and(CommandState::is_enabled)
+    };
+    assert!(control(&mut app, &ctx, &draw, "Add to Swatches").0);
+    assert!(menu_enabled(&app));
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    assert!(!control(&mut app, &ctx, &draw, "Add to Swatches").0);
+    assert!(!menu_enabled(&app));
+    assert_eq!(selected_names(&app, panel), ["Clay 3"], "the library remains browsable");
+    assert!(app.run("ui.libraryPanel.add", json!({"panel": panel})).is_err());
+
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    assert!(control(&mut app, &ctx, &draw, "Add to Swatches").0);
+    assert!(menu_enabled(&app));
+    app.run("ui.libraryPanel.add", json!({"panel": panel})).unwrap();
+    assert!(app.session.active().unwrap().doc.swatch("Clay 3").is_some());
+}
+
 const SWATCH_IDS: [&str; 9] = [
     "web-safe-216",
     "grays-neutrals",
@@ -245,6 +327,45 @@ fn saving_to_a_file_and_opening_a_palette_file() {
         assert_eq!(builtin_library(&l.id), !matches!(l.submenu, Some("User Defined" | "Other Libraries")), "{}", l.id);
     }
     assert!(!builtin_library(&open.id) && builtin_library(vectorcraft_engine::cmd::swatchlib::DOCUMENT_SWATCHES));
+}
+
+fn browser_library<K: LibraryKind>(filename: &str, bytes: &[u8], entry: &str) -> Option<String> {
+    let mut app = app();
+    app.services.download = Some(Box::new(|_, _| Ok(())));
+    let picker = scripted(&mut app);
+    let undo = undo_len(&app);
+    crate::tests::picks::asks(&mut app, &format!("{}.other", K::OPEN));
+    picker.answer_contents(&[(filename, bytes)]);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!((app.session.documents().len(), undo_len(&app)), (1, undo), "loading a library does not change the drawing");
+    let open = last_open(&app.ui)?;
+    assert_eq!(open.kind, K::KIND);
+    assert!(is_open(&app.ui, &open.panel()));
+    let (name, library) = K::get(&app, &open.id)?;
+    assert!(K::rows(&library, &open.id).iter().any(|row| row.name == entry && row.item.is_some()), "{entry} is in the {name} library");
+    Some(name)
+}
+
+#[test]
+fn other_library_opens_browser_pick_contents_for_each_panel_kind() {
+    use crate::panels::{brushes::BrushLibraries, graphic_styles::GraphicStyleLibraries, symbols::SymbolLibraries};
+
+    let mut source = app();
+    source.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    source.run("graphicStyle.new", json!({"name": "Studio Style"})).unwrap();
+    source.run("symbol.new", json!({"name": "Studio Symbol"})).unwrap();
+    source.run("brush.new", json!({"type": "bristle", "name": "Studio Brush"})).unwrap();
+    let encoded = source.run("document.serialize", json!({})).unwrap();
+    let document = vectorcraft_format::base64_decode(encoded["dataBase64"].as_str().unwrap()).unwrap();
+    let palette = b"GIMP Palette\nName: Browser Palette\n#\n255   0   0\tBrowser Red\n";
+    let loaded = [
+        browser_library::<SwatchLibraries>("Browser Palette.gpl", palette, "Browser Red"),
+        browser_library::<BrushLibraries>("Browser Studio.vectorcraft", &document, "Studio Brush"),
+        browser_library::<SymbolLibraries>("Browser Studio.vectorcraft", &document, "Studio Symbol"),
+        browser_library::<GraphicStyleLibraries>("Browser Studio.vectorcraft", &document, "Studio Style"),
+    ];
+    assert_eq!(loaded.map(|name| name.unwrap_or_default()), ["Browser Palette", "Browser Studio", "Browser Studio", "Browser Studio"]);
 }
 
 #[test]
@@ -401,13 +522,14 @@ fn persistent_panels_reopen_at_startup_with_their_settings() {
     assert_eq!((r["persistent"].as_bool(), r["view"].as_str(), r["showFind"].as_bool()), (Some(true), Some("largeList"), Some(false)));
     app.run("ui.libraryPanel", json!({"panel": brand, "persistent": true})).unwrap();
     app.run("window.panel.float", json!({"panel": pastels, "x": 40, "y": 90})).unwrap();
+    let saved = docking(&app).floating.iter().find(|g| g.contains(&pastels)).unwrap().rect;
     // A persistent panel reopens even when it was closed.
     app.run("window.panel.close", json!({"panel": brand})).unwrap();
     let next = restarted(&app);
     assert!(is_open(&next.ui, &pastels) && is_open(&next.ui, &brand), "{}", next.ui.status);
     assert!(!is_open(&next.ui, &brights), "a panel that isn't persistent closed with the app");
     let group = docking(&next).floating.iter().find(|g| g.contains(&pastels)).unwrap();
-    assert_eq!(group.rect.min, Pos2::new(40.0, 90.0), "where it was");
+    assert_eq!(group.rect.min, saved.min, "where it was");
     let s = settings(&next.ui, "swatches", "pastels").unwrap();
     assert_eq!((s.view, s.hide_find, s.persistent), (Some(View::LargeList), true, true));
     let (_, id) = parse(&brand).unwrap();
@@ -455,11 +577,13 @@ fn a_persistent_panel_whose_file_is_gone_is_listed_as_missing_until_located() {
     assert!(text.contains(&shown), "{text}");
     let ctx = context();
     let body = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &brand);
-    // Without a picker, Locate Library… reports it and the panel stays missing.
-    let (_, at) = control(&mut next, &ctx, &body, "Locate Library…");
+    // Without a picker, Locate Library… is dimmed, a click on it does nothing and the panel stays missing.
+    next.ui.status.clear();
+    let (enabled, at) = control(&mut next, &ctx, &body, "Locate Library…");
+    assert!(!enabled, "Locate Library… is dimmed without a picker");
     click_at(&mut next, &ctx, &body, at);
     draw_frame(&mut next, &ctx, &body, vec![]);
-    assert!(!next.ui.status.is_empty() && is_open(&next.ui, &brand), "{}", next.ui.status);
+    assert!(next.ui.status.is_empty() && is_open(&next.ui, &brand), "{}", next.ui.status);
     assert!(neighbour::<SwatchLibraries>(&next, gone, 1).is_none(), "no library to step from");
     let mut next = restarted(&next);
     assert!(is_open(&next.ui, &brand), "still listed after another restart");
@@ -469,8 +593,10 @@ fn a_persistent_panel_whose_file_is_gone_is_listed_as_missing_until_located() {
     std::fs::write(&moved, palette).unwrap();
     let picked = moved.to_string_lossy().into_owned();
     let picker = scripted(&mut next);
-    let (_, at) = control(&mut next, &ctx, &body, "Locate Library…");
+    let (enabled, at) = control(&mut next, &ctx, &body, "Locate Library…");
+    assert!(enabled, "Locate Library… is available with a picker");
     click_at(&mut next, &ctx, &body, at);
+    assert_eq!(picker.requests().len(), 1, "the click opens the picker");
     // The picker's answer arrives on a later pass.
     picker.answer(&[&picked]);
     let window = next.ui_ctx.clone().expect("a window context");
@@ -486,6 +612,93 @@ fn a_persistent_panel_whose_file_is_gone_is_listed_as_missing_until_located() {
     let last = restarted(&next);
     assert!(is_open(&last.ui, &located) && last.ui.status.is_empty(), "{}", last.ui.status);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn locate_library_loads_browser_contents_into_the_missing_panel() {
+    let path = std::env::temp_dir().join(format!("vc-browser-locate-{}.gpl", std::process::id()));
+    let palette = b"GIMP Palette\nName: Replacement\n#\n255   0   0\tNew Red\n";
+    std::fs::write(&path, palette).unwrap();
+    let mut app = app();
+    let missing = panel_of(app.run("window.swatchLibrary.other", json!({"path": path})).unwrap());
+    app.run("ui.libraryPanel", json!({"panel": missing, "persistent": true, "view": "smallList"})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let mut app = restarted(&app);
+    tidy(&mut app);
+    app.services.download = Some(Box::new(|_, _| Ok(())));
+    let picker = scripted_browser(&mut app);
+    let body = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &missing);
+    let (enabled, _) = control(&mut app, &context(), &body, "Locate Library…");
+    assert!(enabled, "a browser picker reads the library's contents");
+    assert_eq!(app.run("ui.libraryPanel.locate", json!({"panel": missing})), Ok(json!({"pending": "fileDialog"})));
+    picker.answer_contents(&[("Replacement.gpl", palette)]);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::poll(&mut app, &ctx);
+
+    assert!(!is_open(&app.ui, &missing), "the missing panel has been recovered");
+    let panel = last_open(&app.ui).unwrap();
+    assert!(is_open(&app.ui, &panel.panel()));
+    assert_eq!((panel.persistent, panel.view), (true, Some(View::SmallList)));
+    assert!(SwatchLibraries::get(&app, &panel.id).is_some_and(|(_, lib)| lib.swatch("New Red").is_some()));
+}
+
+/// The node screen readers name `label` in the frame `out`, and whether that frame focused it.
+fn focused(out: &egui::FullOutput, label: &str) -> (bool, bool) {
+    let update = out.platform_output.accesskit_update.as_ref().expect("an accessibility tree");
+    let node = update.nodes.iter().find(|(_, n)| n.label().map(str::trim) == Some(label));
+    (node.is_some(), node.is_some_and(|(id, _)| *id == update.focus))
+}
+
+#[test]
+fn locate_library_follows_the_web_shells_browser_picker_for_every_missing_library() {
+    let dir = std::env::temp_dir().join(format!("vc-web-locate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = app();
+    let mut panels = Vec::new();
+    for name in ["Brand", "Spring"] {
+        let gpl = dir.join(format!("{name}.gpl"));
+        std::fs::write(&gpl, format!("GIMP Palette\nName: {name}\n#\n255   0   0\tRed\n")).unwrap();
+        let panel = panel_of(app.run("window.swatchLibrary.other", json!({"path": gpl.to_string_lossy()})).unwrap());
+        app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+        panels.push(panel);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    let mut app = restarted(&app);
+    tidy(&mut app);
+    assert!(panels.iter().all(|p| is_open(&app.ui, p)), "{}", app.ui.status);
+    let tab = Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    for panel in &panels {
+        let body = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, panel);
+        let ctx = context();
+        assert!(!control(&mut app, &ctx, &body, "Locate Library…").0, "{panel}: dimmed without a picker");
+        for _ in 0..4 {
+            let out = draw_frame(&mut app, &ctx, &body, vec![tab.clone()]);
+            assert_eq!(focused(&out, "Locate Library…"), (true, false), "{panel}: Tab does not focus the dimmed button");
+        }
+    }
+    // The web shell installs its browser file service in the window's context only.
+    app.services.download = Some(Box::new(|_, _| Ok(())));
+    let picker = crate::tests::picks::scripted_web(&mut app);
+    for panel in &panels {
+        let body = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, panel);
+        let ctx = context();
+        let (enabled, at) = control(&mut app, &ctx, &body, "Locate Library…");
+        assert!(enabled, "{panel}: the window's browser picker reads the library's contents");
+        let mut reached = false;
+        for _ in 0..4 {
+            reached |= focused(&draw_frame(&mut app, &ctx, &body, vec![tab.clone()]), "Locate Library…").1;
+        }
+        assert!(reached, "{panel}: Tab reaches the available button");
+        click_at(&mut app, &ctx, &body, at);
+        let kind = picker.requests().last().map(|r| r.kind);
+        assert!(matches!(kind, Some(craft::host::PickKind::Open)), "{panel}: the click opens the picker");
+        picker.cancel();
+        let window = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &window);
+    }
+    assert_eq!(picker.requests().len(), panels.len(), "one pick for each missing library");
 }
 
 #[test]
@@ -600,11 +813,12 @@ fn previous_and_next_show_the_neighbouring_library_in_the_same_panel() {
     let first = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
     app.run("window.panel.float", json!({"panel": first, "x": 50, "y": 60})).unwrap();
     app.run("ui.libraryPanel", json!({"panel": first, "persistent": true, "view": "smallList"})).unwrap();
+    let saved = docking(&app).floating.iter().find(|g| g.contains(&first)).unwrap().rect;
     step::<SwatchLibraries>(&mut app, "pastels", 1);
     let next = panel_id("swatches", SWATCH_IDS[5]);
     assert!(!is_open(&app.ui, &first) && is_open(&app.ui, &next), "{}", app.ui.status);
     let group = docking(&app).floating.iter().find(|g| g.contains(&next)).unwrap();
-    assert_eq!((group.panels().count(), group.rect.min), (1, Pos2::new(50.0, 60.0)), "in its place");
+    assert_eq!((group.panels().count(), group.rect.min), (1, saved.min), "in its place");
     let s = settings(&app.ui, "swatches", SWATCH_IDS[5]).unwrap();
     assert_eq!((s.view, s.persistent), (Some(View::SmallList), true), "the panel keeps its settings");
     assert!(settings(&app.ui, "swatches", "pastels").is_none());
@@ -656,14 +870,12 @@ fn built_in_library_swatches_are_listed_in_the_ui_language() {
     let panel = shown(&app);
     app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
     let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
-    let mut texts = vec![];
-    for _ in 0..2 {
-        let out = draw_frame(&mut app, &ctx, &draw, vec![]);
-        texts =
-            out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_string()) } else { None }).collect();
-    }
-    assert!(texts.iter().any(|t| t == "Argile") && texts.iter().any(|t| t == "Argile 1"), "{texts:?}");
-    assert!(!texts.iter().any(|t| t == "Clay" || t == "Clay 1"), "{texts:?}");
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+    let painted = crate::tests_labels::shapes_text(&out);
+    let texts: Vec<_> = painted.lines().collect();
+    assert!(texts.contains(&"Argile") && texts.contains(&"Argile 1"), "{texts:?}");
+    assert!(!texts.contains(&"Clay") && !texts.contains(&"Clay 1"), "{texts:?}");
     let lib = SwatchLibraries::get(&app, "earth-tones").unwrap().1;
     // The browser's Find matches the shown name and the stored one.
     let rows = SwatchLibraries::rows(&lib, "earth-tones");
@@ -676,4 +888,28 @@ fn built_in_library_swatches_are_listed_in_the_ui_language() {
     click(&mut app, &ctx, "Argile 1", Modifiers::NONE, 1.0);
     assert!(app.session.doc().unwrap().doc.swatch("Clay 1").is_some(), "added under its own name");
     crate::i18n::set_current(crate::i18n::Lang::EN);
+}
+
+/// A library panel builds its browser rows once for the library it shows, not on every frame, and builds them again
+/// when the UI language changes the names it lists.
+#[test]
+fn library_panel_builds_its_rows_once_per_library_and_language() {
+    let mut app = app();
+    let ctx = context();
+    app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+    let panel = shown(&app);
+    app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    let before = row_builds();
+    for _ in 0..4 {
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+    }
+    assert_eq!(row_builds() - before, 1, "four frames of an unchanged library build its rows once");
+    crate::i18n::set_current(crate::i18n::Lang::from_code("fr").expect("fr registered"));
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let out = draw_frame(&mut app, &ctx, &draw, vec![]);
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(row_builds() - before, 2, "a new UI language builds the rows again, once");
+    let painted = crate::tests_labels::shapes_text(&out);
+    assert!(painted.lines().any(|l| l == "Argile 1"), "the rebuilt rows are in the new language: {painted}");
 }

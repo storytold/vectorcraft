@@ -18,6 +18,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showToolTips", "Shows a tip when the pointer rests on a button or field that has one."),
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
+    (
+        "runStartupScripts",
+        "Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.",
+    ),
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
     (
         "selectSameTintPercent",
@@ -135,6 +139,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Whether the Selection tool's box selects objects it touches or only those fully inside; Drag Direction selects those inside on a drag to the right. E reverses it mid-drag.",
     ),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
+    (
+        "selectInsideUnfilledShapes",
+        "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
+    ),
     (
         "snapToPointTolerance",
         "How near, in pixels, a point must come to an anchor or ruler guide for Snap to Point to snap it; with Smart Guides on, Smart Guides' Snapping Tolerance applies instead.",
@@ -263,6 +271,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
@@ -339,8 +348,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
     (
+        "smoothBitmaps",
+        "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
+         When off, image pixels have hard edges.",
+    ),
+    (
         "antiAliasedBitmaps",
-        "In Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges. Outside Pixel Preview, images are always smoothed.",
+        "Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. \
+         When off, image pixels have hard edges.",
     ),
     (
         "updateLinks",
@@ -371,7 +386,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "copyAsSvg",
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
-    ("copyAsPdf", "On Windows, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
+    ("copyAsPdf", "On Windows and macOS, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
     ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
     (
         "aicbMode",

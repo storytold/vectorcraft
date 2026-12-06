@@ -270,6 +270,39 @@ fn brushed_strokes_profiled_reads_the_strokes_stroke_set_edits() {
     assert_eq!(s.brushed_strokes_profiled(), None, "an object without a stroke row takes a plain stroke");
 }
 
+/// `edited_strokes_profiled` reads the same strokes, with or without a brush: one profiled member
+/// counts, and a group's own uniform stroke, which `stroke.set` edits instead, hides its members'
+/// profiles. With an object without a stroke row among the targets the answer is false, since a
+/// profile from `stroke.set` would give that object a plain stroke. Type without an Appearance row
+/// is left out.
+#[test]
+fn edited_strokes_profiled_reads_the_strokes_stroke_set_edits() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 250.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert!(!s.edited_strokes_profiled(), "neither has a profile");
+    run(&mut s, "stroke.set", json!({"ids": [b.0], "profile": "lens"}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert!(s.edited_strokes_profiled(), "the second one has a profile");
+    let g = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    assert!(s.edited_strokes_profiled(), "a group without its own stroke: its members'");
+    run(&mut s, "appearance.addStroke", json!({"ids": [g.0]}));
+    run(&mut s, "select.set", json!({"ids": [g.0]}));
+    assert!(!s.edited_strokes_profiled(), "the group's own uniform stroke");
+    let c = rect(&mut s, 400.0);
+    run(&mut s, "appearance.removeItem", json!({"ids": [c.0], "index": 1}));
+    run(&mut s, "select.set", json!({"ids": [b.0]}));
+    assert!(s.edited_strokes_profiled(), "the profiled member alone");
+    run(&mut s, "select.set", json!({"ids": [b.0, c.0]}));
+    assert!(!s.edited_strokes_profiled(), "an object without a stroke row");
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Hi"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [t.0, b.0]}));
+    assert!(s.edited_strokes_profiled(), "type is left out");
+    run(&mut s, "select.set", json!({"ids": []}));
+    assert!(!s.edited_strokes_profiled(), "nothing selected");
+}
+
 /// A compound shape's own stroke is the one `stroke.set` edits: brushed members do not count.
 #[test]
 fn brushed_strokes_profiled_reads_a_compound_shapes_own_stroke() {
@@ -853,6 +886,44 @@ fn apply_reports_the_index_in_the_object_whose_row_it_names() {
     let r = run(&mut s, "effect.apply", json!({"effect": "distort.twist", "item": 0}));
     assert_eq!(node(&s, c).appearance.items[0].effects().len(), 3);
     assert_eq!((r["item"].clone(), r["index"].clone()), (json!(0), json!(1)), "a's row 0 holds two effects");
+}
+
+#[test]
+fn aligned_effect_move_uses_the_shared_fill_or_stroke_in_each_target() {
+    let mut s = session();
+    let (a, b) = reversed_pair(&mut s);
+    for (id, item) in [(a, 1), (b, 2)] {
+        for effect in ["distort.twist", "distort.roughen"] {
+            run(&mut s, "effect.apply", json!({"ids": [id.0], "item": item, "effect": effect}));
+        }
+    }
+    run(&mut s, "select.set", json!({"ids": [b.0, a.0]}));
+    let appearances = |s: &Session| [a, b].map(|id| node(s, id).appearance.clone());
+    let before = appearances(&s);
+    for (params, reply_item) in [(json!({"from": 1, "to": 0, "aligned": true}), 2), (json!({"from": 1, "to": 0, "toItem": 1, "aligned": true}), 1)] {
+        run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+        let moved = run(&mut s, "effect.move", params);
+        assert_eq!(moved["item"], json!(reply_item), "the reply addresses the destination's anchor");
+        assert_eq!(moved["index"], json!(0));
+        for (appearance, item) in appearances(&s).iter().zip([1, 2]) {
+            let ids: Vec<_> = appearance.effects_at(Some(item)).unwrap().iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["distort.roughen", "distort.twist"]);
+            assert!(appearance.effects_at(Some(0)).unwrap().is_empty());
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(appearances(&s), before);
+    }
+
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    for destination in [0, 2] {
+        assert!(s.execute("effect.move", &json!({"from": 1, "to": 0, "toItem":destination, "aligned":true})).is_err());
+        assert_eq!(appearances(&s), before, "a different or invalid destination must not change either list");
+    }
+
+    run(&mut s, "effect.apply", json!({"ids": [a.0], "item": 1, "effect": "stylize.feather"}));
+    let before = appearances(&s);
+    assert!(s.execute("effect.move", &json!({"ids": [b.0, a.0], "fromItem": 2, "from": 1, "to": 0, "aligned": true})).is_err());
+    assert_eq!(appearances(&s), before, "no effect moves if a target lacks the shared row");
 }
 
 /// `effect.move`'s reply names where the effect landed in the object whose row the active item is

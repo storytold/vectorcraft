@@ -3752,7 +3752,8 @@ fn the_eraser_drag_area_matches_the_release_when_pressure_or_a_mode_starts_durin
     press(&mut t, upright, 0.5, PointerKind::Drag, 150.0);
     near(bounds(&t), (40.0, 147.5, 160.0, 152.5));
     let released = t.stroke_json();
-    assert!(released.as_array().is_some_and(|a| a.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 3))), "{released}");
+    // One entry per press so far (the press and two drags), each of three numbers.
+    assert!(released.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 3))), "{released}");
     press(&mut t, upright, 0.5, PointerKind::Up, 150.0);
 }
 
@@ -4128,4 +4129,27 @@ fn pencil_alt_toggles_to_smooth_when_enabled_and_closes_when_disabled() {
     let last = acts.last().unwrap();
     assert!(matches!(&last[0], Action::Preview(_, v) if v["closed"] == true && v["style"] == "pencil"));
     assert_eq!(last[1], Action::Commit);
+}
+
+#[test]
+fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    for id in ["pencil", "paintbrush", "blobBrush", "eraser"] {
+        assert!(!GestureTool::new(id).reads_wheel(&cx), "{id} at its defaults");
+    }
+    for value in ["angle", "roundness", "size"] {
+        let mut t = GestureTool::new("eraser");
+        t.set_option(&format!("{value}Mode"), &json!("stylusWheel"));
+        assert!(!t.reads_wheel(&cx), "{value} on Stylus Wheel with no Variation");
+        t.set_option(&format!("{value}Variation"), &json!(4));
+        assert!(t.reads_wheel(&cx), "{value} on Stylus Wheel");
+        t.set_option(&format!("{value}Mode"), &json!("pressure"));
+        assert!(!t.reads_wheel(&cx), "{value} on Pressure");
+    }
+    let mut t = GestureTool::new("blobBrush");
+    t.set_option("sizeMode", &json!("stylusWheel"));
+    t.set_option("sizeVariation", &json!(4));
+    assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
 }

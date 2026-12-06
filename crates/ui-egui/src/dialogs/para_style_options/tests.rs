@@ -200,9 +200,13 @@ fn invalid_values_keep_the_dialog_open() {
         ("word_min", "120"),
     ] {
         open(&mut app, "Body");
-        // The hyphenation rows take input while Hyphenation is on.
+        // The hyphenation rows take input while Hyphenation is on, and Hyphenation Zone also with a
+        // single-line composer.
         if HYPHENATION_COUNTS.contains(&key) {
             set(&app, "hyphenate", json!(true));
+        }
+        if key == "hyphenation_zone" {
+            set(&app, "composer", json!("singleLine"));
         }
         set(&app, key, json!(value));
         assert!(!ok(&mut app), "{key} = {value}");
@@ -219,6 +223,70 @@ fn invalid_values_keep_the_dialog_open() {
     set(&app, "auto_leading", json!("150"));
     assert!(ok(&mut app));
     assert_eq!(def(&app, "Body")["justification"]["auto_leading"], json!(150.0));
+}
+
+/// Hyphenation Zone takes input only while Hyphenation is on and Composition is unset or a
+/// single-line composer.
+#[test]
+fn the_hyphenation_zone_is_disabled_for_every_line_composers_or_with_hyphenation_off() {
+    let mut app = app();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {}})).unwrap();
+    for composer in [None, Some("singleLine"), Some("standardSingleLine"), Some("everyLine"), Some("standardEveryLine")] {
+        for hyphenate in [false, true] {
+            open(&mut app, "Body");
+            if let Some(composer) = composer {
+                set(&app, "composer", json!(composer));
+            }
+            set(&app, "hyphenate", json!(hyphenate));
+            let ctx = app.ui_ctx.clone().unwrap();
+            let changed = with_dialog(&app, |host, id| host.set_json_field(&ctx, id, "hyphenation_zone", json!("18")));
+            let takes_zone = matches!(composer, None | Some("singleLine" | "standardSingleLine"));
+            assert_eq!(changed.is_ok(), takes_zone && hyphenate, "composer {composer:?}, hyphenation {hyphenate}: {changed:?}");
+            cancel(&mut app);
+        }
+    }
+}
+
+/// An invalid zone left in the field does not block OK once an every-line composer disables it,
+/// and the style keeps its stored zone.
+#[test]
+fn an_invalid_zone_does_not_block_a_change_to_an_every_line_composer() {
+    let mut app = app();
+    let attrs = json!({"composer": "singleLine", "hyphenate": true, "hyphenation": {"zone": 18.0}});
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": attrs})).unwrap();
+    open(&mut app, "Body");
+    set(&app, "hyphenation_zone", json!("-1"));
+    assert!(!ok(&mut app), "the zone takes input and its value is invalid");
+    set(&app, "composer", json!("standardEveryLine"));
+    pump(&mut app);
+    assert!(ok(&mut app), "the disabled zone does not block OK");
+    let attrs = def(&app, "Body");
+    assert_eq!(attrs["composer"], json!("standardEveryLine"));
+    assert_eq!(attrs["hyphenation"]["zone"], json!(18.0));
+}
+
+/// An invalid value left in a Hyphenation option does not block OK once Hyphenation is turned off,
+/// and the style keeps its stored options.
+#[test]
+fn invalid_hyphenation_options_do_not_block_turning_hyphenation_off() {
+    let mut app = app();
+    let hyphenation = json!({"words_longer_than": 5, "after_first": 3, "before_last": 3, "hyphen_limit": 2, "zone": 18.0, "capitalized": false});
+    for (key, value) in
+        [("words_longer_than", "26"), ("after_first", "16"), ("before_last", "1.5"), ("hyphen_limit", "-1"), ("hyphenation_zone", "-1")]
+    {
+        let attrs = json!({"composer": "singleLine", "hyphenate": true, "hyphenation": hyphenation});
+        app.run("paraStyle.new", json!({"name": key, "attrs": attrs})).unwrap();
+        let stored = def(&app, key);
+        open(&mut app, key);
+        set(&app, key, json!(value));
+        assert!(!ok(&mut app), "{key} = {value} takes input and is invalid");
+        set(&app, "hyphenate", json!(false));
+        pump(&mut app);
+        assert!(ok(&mut app), "{key} = {value} is disabled and does not block OK");
+        let attrs = def(&app, key);
+        assert_eq!(attrs["hyphenate"], json!(false), "{key}");
+        assert_eq!(attrs["hyphenation"], stored["hyphenation"], "{key} keeps the stored options");
+    }
 }
 
 /// Reset Panel clears only the section shown, and General has none.
@@ -297,6 +365,212 @@ fn preview_cancel_and_ok_update_the_paragraphs_in_one_undo_step() {
     assert_eq!(app.session.doc().unwrap().doc, changed);
 }
 
+/// A paragraph style Body with the left indent `left_indent` and a selected text object that uses it.
+fn styled(app: &mut VectorcraftApp, left_indent: f64, text: &str) {
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": text})).unwrap()["id"].as_u64().unwrap();
+    app.run("paraStyle.new", json!({"name": "Body", "attrs": {"left_indent": left_indent}})).unwrap();
+    app.run("paraStyle.apply", json!({"name": "Body", "id": id})).unwrap();
+}
+
+/// Two documents that each have a paragraph style Body with their own left indent, with Paragraph
+/// Style Options open on Body in the first.
+fn options_in_the_first_of_two_documents() -> VectorcraftApp {
+    let mut app = app();
+    styled(&mut app, 6.0, "Opening document");
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    styled(&mut app, 3.0, "Other document");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    open(&mut app, "Body");
+    app
+}
+
+/// Preview changes only the document the dialog opened on: while another document is active it
+/// leaves that document's Body as it is, it resumes on switching back, and Cancel restores the
+/// opening document.
+#[test]
+fn the_style_preview_stays_in_its_opening_document() {
+    let mut app = options_in_the_first_of_two_documents();
+    let opening = app.session.doc().unwrap().doc.clone();
+    set(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other = app.session.doc().unwrap().doc.clone();
+    set(&app, "left_indent", json!("12"));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, other, "Preview leaves the other document's Body style unchanged");
+    assert!(!app.session.in_interaction());
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    assert!(app.session.doc().unwrap().doc.para_styles.iter().any(|style| style.name == "Revised"));
+    cancel(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, opening);
+}
+
+/// OK with another document active is refused and keeps the dialog open; OK back in the opening
+/// document saves the edit there.
+#[test]
+fn a_style_options_confirmation_stays_in_its_opening_document() {
+    let mut app = options_in_the_first_of_two_documents();
+    set(&app, "preview", json!(false));
+    set(&app, "name", json!("Revised"));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other = app.session.doc().unwrap().doc.clone();
+    let closed = ok(&mut app);
+
+    assert_eq!(app.session.doc().unwrap().doc, other, "OK leaves the other document's Body style unchanged");
+    assert!(!closed, "the same draft remains available");
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    assert!(ok(&mut app));
+    assert!(app.session.doc().unwrap().doc.para_styles.iter().any(|style| style.name == "Revised"));
+}
+
+/// After File > Revert the draft neither previews on nor commits to the restored document, and OK is refused.
+#[test]
+fn style_options_refuse_their_draft_after_file_revert() {
+    let mut app = app();
+    styled(&mut app, 6.0, "Opening document");
+    let dir = vectorcraft_testkit::TempDir::new("para-style-options-revert");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+    open(&mut app, "Body");
+    set(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let restored = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    set(&app, "left_indent", json!("12"));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, restored, "Preview leaves the restored document's Body style unchanged");
+    assert!(!ok(&mut app), "the dialog stays open with the refusal");
+    assert_eq!(app.session.doc().unwrap().doc, restored, "OK leaves the restored document's Body style unchanged");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+    let refusal = with_dialog(&app, |host, id| host.held_state(id));
+    assert!(matches!(refusal, Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("document was reverted")));
+}
+
+/// OK after the opening document has closed is refused and leaves the remaining document as it is.
+#[test]
+fn a_style_options_confirmation_is_refused_after_its_document_closes() {
+    let mut app = options_in_the_first_of_two_documents();
+    set(&app, "preview", json!(false));
+    set(&app, "name", json!("Revised"));
+    assert!(app.session.close_document(0));
+    let other = app.session.doc().unwrap().doc.clone();
+    assert!(!ok(&mut app), "the dialog stays open with the refusal");
+    assert_eq!(app.session.doc().unwrap().doc, other);
+}
+
+/// Cancel with another document active leaves that document's own gesture running.
+#[test]
+fn cancelling_style_options_leaves_the_other_documents_gesture() {
+    let mut app = options_in_the_first_of_two_documents();
+    set(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.session.begin_interaction("Another gesture").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let gesture = app.session.doc().unwrap().doc.clone();
+
+    cancel(&mut app);
+
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+/// A gesture started in the opening document after switching away and back is not the dialog's:
+/// Preview pauses, OK is refused, and Cancel leaves the gesture running.
+#[test]
+fn switching_back_leaves_a_new_gesture_in_the_opening_document() {
+    let mut app = options_in_the_first_of_two_documents();
+    set(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.session.begin_interaction("Another gesture").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let gesture = app.session.doc().unwrap().doc.clone();
+
+    set(&app, "left_indent", json!("12"));
+    pump(&mut app);
+    assert!(!ok(&mut app));
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    cancel(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+/// Paragraph Style Options open with a preview that a newer gesture of the same name replaced in
+/// the same document.
+fn options_with_a_newer_gesture() -> VectorcraftApp {
+    let mut app = app();
+    styled(&mut app, 6.0, "Opening document");
+    open(&mut app, "Body");
+    set(&app, "name", json!("Revised"));
+    pump(&mut app);
+    assert!(app.session.in_interaction());
+    let resets = app.session.tool_resets();
+    app.session.cancel_interaction().unwrap();
+    app.session.begin_interaction("Paragraph Style Options").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    assert_eq!(app.session.tool_resets(), resets);
+    app
+}
+
+/// Cancel leaves a newer gesture in the same document running.
+#[test]
+fn cancelling_style_options_preserves_a_newer_gesture_in_the_same_document() {
+    let mut app = options_with_a_newer_gesture();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    cancel(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+/// Preview does not replace a newer gesture in the same document.
+#[test]
+fn style_options_preview_preserves_a_newer_gesture_in_the_same_document() {
+    let mut app = options_with_a_newer_gesture();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    set(&app, "left_indent", json!("12"));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
+/// OK is refused while a newer gesture is active in the same document, and records no undo step.
+#[test]
+fn style_options_confirmation_preserves_a_newer_gesture_in_the_same_document() {
+    let mut app = options_with_a_newer_gesture();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    assert!(!ok(&mut app));
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+}
+
+/// The first preview does not replace a gesture that was already active when the dialog opened.
+#[test]
+fn a_first_style_preview_preserves_an_existing_gesture() {
+    let mut app = app();
+    styled(&mut app, 6.0, "Opening document");
+    open(&mut app, "Body");
+    app.session.begin_interaction("Paragraph Style Options").unwrap();
+    app.session.preview("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let gesture = app.session.doc().unwrap().doc.clone();
+    set(&app, "left_indent", json!("12"));
+    pump(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc, gesture);
+    assert!(app.session.in_interaction());
+}
+
 /// East Asian Composition Settings › Korean Line Break Anywhere sets the style's attribute, which
 /// its paragraphs take; unset, the style leaves it out and the paragraphs keep their own.
 #[test]
@@ -346,6 +620,48 @@ fn bunri_kinshi_is_set_by_the_east_asian_section() {
 /// The rows of the `tabs` field of the open dialog.
 fn tab_rows(app: &VectorcraftApp) -> Vec<Value> {
     fields(app)["tabs"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn clear_all_tabs_can_be_clicked_in_a_narrow_viewport() {
+    use egui::accesskit::Role;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    for width in [800.0, 540.0] {
+        let mut app = app();
+        app.run("paraStyle.new", json!({"name": "Body", "attrs": {"tabs": [{"position": 36.0}, {"position": 72.0}]}})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 500.0));
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events| {
+            time += 0.25;
+            crate::testing::app_frame(app, &ctx, RawInput { events, time: Some(time), screen_rect: Some(screen), ..Default::default() })
+        };
+        frame(&mut app, vec![]);
+        open_tabs(&mut app, "Body");
+        for _ in 0..5 {
+            frame(&mut app, vec![]);
+        }
+        // The dialog's first frames measure it before its body runs; the Tabs pane picked before them stays shown.
+        assert_eq!(fields(&app)["tab"], json!("tabs"), "the dialog left Tabs in its first frames at {width} points");
+        let out = frame(&mut app, vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let clear = nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("Clear All Tabs"))
+            .unwrap_or_else(|| panic!("Clear All Tabs is missing at {width} points"));
+        let bounds = clear.1.bounds().unwrap();
+        let at = pos2(((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32);
+        assert!(screen.contains(at), "Clear All Tabs at {bounds:?} is outside the {width}-point viewport");
+
+        assert_eq!(tab_rows(&app).len(), 2);
+        frame(&mut app, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(&mut app, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        frame(&mut app, vec![]);
+        assert!(tab_rows(&app).is_empty(), "Clear All Tabs at {bounds:?} was not reachable in a {width}-point viewport");
+    }
 }
 
 /// Tabs shows a style's stops in the General unit with their alignment, leader and Align On

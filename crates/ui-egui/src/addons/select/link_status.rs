@@ -80,11 +80,14 @@ pub(crate) fn rows() -> Vec<PanelRow> {
 }
 
 /// Dims the Select row of each status no image or placed document has ([`enabled`]), in the states of
-/// the commands the Links panel's menu shows.
+/// the commands the Links panel's menu shows, and names each row and its Shift alternate for its status: the
+/// catalog's label for the command is Select by Link Status's.
 pub(crate) fn states(app: &VectorcraftApp, states: &mut CommandStates) {
-    for &(status, ..) in &STATUSES {
+    for &(status, label, _) in &STATUSES {
         let params = json!({ "status": status });
-        states.set(CommandRef::with_params(COMMAND, params.clone()), CommandState::new().enabled(enabled(app, &params)));
+        let state = CommandState::new().enabled(enabled(app, &params)).title(crate::i18n::t(label));
+        states.set(CommandRef::with_params(COMMAND, with_shift(params.clone())), state.clone());
+        states.set(CommandRef::with_params(COMMAND, params), state);
     }
 }
 
@@ -290,10 +293,7 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
     TextField::search(label(tl!("Search images")), Bind::bound(&mut fields.search)).show(ui);
     let shows: Vec<Entry<String>> = SHOW.iter().map(|&(value, text)| Entry::new(value.to_owned(), label(tl!(text)))).collect();
     Field::new(label(tl!("Show:"))).show(ui, |ui, _| {
-        let picked = Select::new(label(tl!("Show:")), Bind::given(fields.show.clone()), &shows).show(ui).value().cloned();
-        if let Some(show) = picked {
-            fields.show = show;
-        }
+        Select::new(label(tl!("Show:")), Bind::bound(&mut fields.show), &shows).show(ui);
     });
     let visible = shown(rows, &fields.search, &fields.show, &Env::of(ui).folder());
     let lines: Vec<Line> = visible

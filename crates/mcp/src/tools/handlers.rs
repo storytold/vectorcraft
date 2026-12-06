@@ -11,7 +11,7 @@ pub(super) fn req_str<'a>(a: &'a Args, k: &str) -> Result<&'a str, String> {
 }
 
 /// A file tool's path made absolute against this process's working directory when it goes to the app
-/// (`--connect`). Headless, and for an empty path, it is returned as given.
+/// (the open window). Headless, and for an empty path, it is returned as given.
 pub(super) fn absolute_path(b: &dyn Backend, p: &str) -> Result<String, String> {
     if p.is_empty() || !b.has_ui() {
         return Ok(p.to_owned());
@@ -25,13 +25,8 @@ pub(super) fn exec(b: &mut dyn Backend, cmd: &str, params: Value) -> Result<Valu
 }
 
 pub(super) fn need_ui(b: &dyn Backend, tool: &str) -> Result<(), String> {
-    if b.has_ui() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{tool}` needs the desktop app: run `vectorcraft --control 7979` and start the server with `vectorcraft-cli mcp --connect 127.0.0.1:7979`"
-        ))
-    }
+    // A window that could not be reached says why, rather than that it isn't open.
+    if b.ui()? { Ok(()) } else { Err(format!("`{tool}` {}", crate::agents::NEEDS_WINDOW)) }
 }
 
 /// Paint argument → `paint.setFill` / `paint.setStroke` params.

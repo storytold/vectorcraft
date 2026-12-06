@@ -374,6 +374,11 @@ fn slices_that_cant_be_read_warn_and_the_file_still_opens() {
         // The count follows the version, the bounds and the group's name.
         ([&good[..34], &u32::MAX.to_be_bytes()[..], &good[38..]].concat(), "more than the 10000 read"),
         (v7(8, vec![D::Long(3)]), "other than a slice"),
+        // A descriptor's list of more slices than are read, refused before any is looked at.
+        (v7(7, (0..10_001).map(|_| D::Long(0)).collect()), "more than the 10000 read"),
+        // Objects, and lists, nested one level deeper than are read.
+        (deep(17, |d| D::Obj(vec![("in", d)])), "nests too deep"),
+        (deep(17, |d| D::List(vec![d])), "nests too deep"),
         // A whole record whose name is longer than a slice's text may be.
         (v6(&[user("a".repeat(65_537).leak(), [0, 0, 5, 5])], &[]), "more than the 65536 characters read"),
     ];
@@ -395,6 +400,21 @@ fn slices_that_cant_be_read_warn_and_the_file_still_opens() {
     // A file without slices opens without a word about them.
     let (s, r) = open(&psd(true), json!({}));
     assert!(warnings(&r).is_empty() && slices(&s).is_empty(), "{r}");
+    // Objects and lists nested as deep as are read come in.
+    for data in [deep(16, |d| D::Obj(vec![("in", d)])), deep(16, |d| D::List(vec![d]))] {
+        let (_, r) = open(&with_resource(&psd(false), 1050, &data), json!({}));
+        assert!(warnings(&r).is_empty(), "{r}");
+    }
+}
+
+/// Resource 1050 in version 7 with no slices, whose descriptor also holds `levels` values nested
+/// one in another by `wrap`, around a long.
+fn deep(levels: usize, wrap: fn(D) -> D) -> Vec<u8> {
+    let nested = (0..levels).fold(D::Long(0), |d, _| wrap(d));
+    let mut b = 7u32.to_be_bytes().to_vec();
+    b.extend(16u32.to_be_bytes());
+    b.extend(descriptor(&[("deep", nested), ("slices", D::List(vec![]))]));
+    b
 }
 
 #[test]
@@ -454,6 +474,30 @@ fn placed_embedded_files_bring_their_slices_with_the_art_in_one_undo_step() {
         assert!(r.get("slices").is_none());
         assert_eq!(slices(&s).len(), 2);
     }
+}
+
+/// A file placed with Replace over an image changed by Perspective Distort or Free Distort takes
+/// its corners, and its slices cover what the corners put their part of the pixels on.
+#[test]
+fn slices_placed_over_a_distorted_image_follow_its_corners() {
+    let f = with_resource(&psd(false), 1050, &v6(&[user("a", [0, 0, 10, 10])], &[]));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let png = crate::tests_links::png(4, 4, [0, 0, 255]);
+    s.execute("file.place", &json!({"name": "a.png", "dataBase64": b64(&png), "at": [100, 100]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[100, 100], [160, 104], [150, 140], [96, 136]]})).unwrap();
+    let r = s.execute("file.place", &json!({"name": "poster.psd", "dataBase64": b64(&f), "replace": true})).unwrap();
+    assert_eq!(r["slices"].as_array().map(Vec::len), Some(1), "{r}");
+    let d = &s.doc().unwrap().doc;
+    let image = d.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    assert!(image.is_distorted_image());
+    let vectorcraft_doc::NodeKind::Image(im) = &image.kind else { panic!("an image") };
+    // The top left quarter of the 20 × 20 px canvas.
+    let (w, h) = (f64::from(im.width) / 2.0, f64::from(im.height) / 2.0);
+    let want = image.image_map().unwrap().map_rect_bbox(Rect::new(0.0, 0.0, w, h)).unwrap();
+    let got = slices(&s)[0].0;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(near(got.x0, want.x0) && near(got.y0, want.y0) && near(got.x1, want.x1) && near(got.y1, want.y1), "{got:?} vs {want:?}");
 }
 
 #[test]

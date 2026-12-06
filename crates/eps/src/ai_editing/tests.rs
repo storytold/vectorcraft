@@ -8,7 +8,7 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind,
     OpacityMask, StrokeLayer, Symbol,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Rect, shapes};
+use vectorcraft_geom::{Affine, FillRule, PathData, Rect, Shape, shapes};
 
 use super::*;
 
@@ -1018,6 +1018,167 @@ fn hidden_layers_open_hidden() {
     doc.layers.push(Arc::new(hidden));
     let text = program(&doc);
     assert!(text.contains("%AI5_NumLayers: 3\n%AI5_OpenViewLayers: 776\n"), "{text}");
+}
+
+fn dash_painted_nodes(nodes: &[Arc<Node>], out: &mut Vec<Node>) {
+    for n in nodes {
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push((**n).clone()),
+            _ => {
+                if let Some(children) = n.children() {
+                    dash_painted_nodes(children, out);
+                }
+            }
+        }
+    }
+}
+
+/// Original synthetic rectangle, independent of the artwork in #10476.
+fn dash_compat_document(pattern: Vec<f64>) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut stroke = StrokeLayer::new(solid(Color::BLACK), 4.0);
+    stroke.dash = Some(Dash { pattern, offset: 2.5, align_corners: false });
+    stroke.overprint = true;
+    let ap = Appearance {
+        items: vec![AppearanceItem::Fill(FillLayer::new(solid(Color::rgb(0.0, 1.0, 0.0)))), AppearanceItem::Stroke(stroke)],
+        ..Appearance::default()
+    };
+    let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 180.0, 80.0)), ap);
+    doc.insert(Some(doc.layers[0].id), usize::MAX, n).unwrap();
+    doc
+}
+
+fn ai_dash_outputs(doc: &Document) -> Vec<(String, Vec<String>, Document)> {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    let legacy = crate::export_legacy_ai(doc, &crate::LegacyAiOptions::default()).unwrap();
+    let legacy_back = crate::import(&legacy.bytes).unwrap().document;
+    vec![
+        (String::from_utf8(out.program).unwrap().replace("\r\n", "\n"), out.warnings, read_back(doc)),
+        (String::from_utf8(legacy.bytes).unwrap().replace("\r\n", "\n"), legacy.warnings, legacy_back),
+    ]
+}
+
+#[test]
+fn ai_dash_lists_reduce_repetitions_and_keep_small_patterns_editable() {
+    for (pattern, emitted) in [
+        (vec![33.5673; 5], "[33.5673] 2.5 d"),
+        (vec![33.5673; 10], "[33.5673] 2.5 d"),
+        (vec![3.0, 2.0, 1.0, 3.0, 2.0, 1.0, 3.0, 2.0, 1.0], "[3 2 1] 2.5 d"),
+        (vec![0.25], "[0.25] 2.5 d"),
+        (vec![0.25, 0.5], "[0.25 0.5] 2.5 d"),
+        (vec![3.0, 2.0, 1.0], "[3 2 1] 2.5 d"),
+        (vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0], "[3 2 1 2 3 4] 2.5 d"),
+    ] {
+        let doc = dash_compat_document(pattern.clone());
+        for (text, warnings, back) in ai_dash_outputs(&doc) {
+            assert!(text.contains(emitted), "{pattern:?}: missing {emitted}: {text}");
+            assert!(warnings.is_empty(), "{pattern:?}: {warnings:?}");
+            let mut art = vec![];
+            dash_painted_nodes(&back.layers, &mut art);
+            assert_eq!(art.len(), 1);
+            let st = art[0].appearance.stroke().unwrap();
+            assert_eq!(st.width, 4.0);
+            assert!(st.overprint);
+            assert_eq!(st.dash.as_ref().unwrap().offset, 2.5);
+            let got = &st.dash.as_ref().unwrap().pattern;
+            for i in 0..pattern.len() * got.len() * 2 {
+                assert_eq!(pattern[i % pattern.len()], got[i % got.len()]);
+            }
+            assert!(art[0].appearance.fill().is_some());
+        }
+        assert_eq!(doc.layers[0].children().unwrap()[0].appearance.stroke().unwrap().dash.as_ref().unwrap().pattern, pattern);
+    }
+}
+
+#[test]
+fn ai_dash_lists_that_exceed_six_effective_lengths_are_outlined_with_a_warning() {
+    for pattern in [vec![3.0, 2.0, 1.0, 2.0, 3.0], vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0], vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]] {
+        let doc = dash_compat_document(pattern);
+        let original = &doc.layers[0].children().unwrap()[0];
+        let path = original.path_data().unwrap();
+        let expected = vectorcraft_effects::stroke::outline_region(path, FillRule::NonZero, original.appearance.stroke().unwrap()).to_bezpath();
+        for (text, warnings, back) in ai_dash_outputs(&doc) {
+            assert!(warnings.iter().any(|w| w.contains("filled outlines")), "{warnings:?}");
+            assert!(
+                !text.lines().filter(|l| l.ends_with(" d")).any(|l| {
+                    let array = l.rsplit_once('[').unwrap().1.split(']').next().unwrap();
+                    let n = array.split_whitespace().count();
+                    n > 6 || (n % 2 == 1 && n * 2 > 6)
+                }),
+                "{text}"
+            );
+            let mut art = vec![];
+            dash_painted_nodes(&back.layers, &mut art);
+            assert!(art.iter().all(|n| n.appearance.stroke().is_none()), "{art:?}");
+            assert_eq!(art.len(), 2, "fill and outlined stroke keep their paint order");
+            assert_eq!(art[0].appearance.fill().unwrap().paint, solid(Color::rgb(0.0, 1.0, 0.0)));
+            let fill = art[1].appearance.fill().unwrap();
+            assert_eq!(fill.paint, solid(Color::BLACK));
+            assert!(fill.overprint);
+            let got = art[1].stroke_path().unwrap();
+            for y in 5..85 {
+                for x in 5..185 {
+                    let p = vectorcraft_geom::Point::new(f64::from(x) + 0.123, f64::from(y) + 0.123);
+                    assert_eq!(got.winding(p) != 0, expected.winding(p) != 0, "at {p:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ai_dash_lists_in_linked_styles_also_respect_the_reader_limit() {
+    for (pattern, live) in [(vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], false), (vec![33.5673; 5], true)] {
+        let mut doc = dash_compat_document(pattern);
+        let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+        n.appearance.stroke_mut().unwrap().overprint = false;
+        n.extras_mut().graphic_style = Some(7);
+        let mut style = vectorcraft_doc::GraphicStyle::new("Dashed", (*n.appearance).clone());
+        style.id = 7;
+        doc.graphic_styles.push(style);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8(out.program).unwrap();
+        assert!(!text.contains("[3 2 1 2 3 4 5 6]"), "a style dictionary must not keep an incompatible dash list");
+        if live {
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            assert!(text.contains("1 (Dashed) XW"), "an equivalent dash representation keeps the style link");
+            assert!(text.contains("[33.5673] 2.5 d"));
+        } else {
+            assert!(out.warnings.iter().any(|w| w.contains("filled outlines")), "{:?}", out.warnings);
+        }
+    }
+}
+
+#[test]
+fn ai_dash_lists_in_legacy_text_reduce_or_outline_without_becoming_solid() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    // Existing licensed test face, with original single-letter artwork.
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    for (pattern, live) in [(vec![33.5673; 5], true), (vec![3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let st = CharStyle {
+            font_family: HEIGHT_FAMILY.into(),
+            size: 48.0,
+            fill: solid(Color::rgb(0.0, 1.0, 0.0)),
+            stroke: solid(Color::BLACK),
+            stroke_width: 2.0,
+            stroke_dash: Some(Dash { pattern, offset: 2.5, align_corners: false }),
+            ..CharStyle::default()
+        };
+        let t = TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), "T", st);
+        let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        doc.insert(Some(doc.layers[0].id), usize::MAX, n).unwrap();
+        let out = crate::export_legacy_ai(&doc, &crate::LegacyAiOptions::default()).unwrap();
+        let text = String::from_utf8(out.bytes).unwrap().replace("\r\n", "\n");
+        assert_eq!(text.contains("0 To\n"), live, "irreducible type strokes must take the outline fallback");
+        if live {
+            assert!(text.contains("[33.5673] 2.5 d"));
+        } else {
+            assert!(out.warnings.iter().any(|w| w.contains("filled outlines")), "{:?}", out.warnings);
+            assert!(text.matches("\nf\n").count() >= 2, "the glyph's fill and dashed stroke are both painted");
+        }
+    }
 }
 
 /// A 200 × 100 document of a gradient fill, a compound path, an image and a symbol instance, and
@@ -5088,6 +5249,89 @@ fn kinsoku_settings_come_back_on_each_paragraph() {
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
+/// Type in spot inks (CMYK, RGB and Lab) and a global process color, as its fill and as its
+/// stroke, at full strength and at a tint: each color reads back linked to its swatch at its tint, with no warning, as key 5
+/// of the run's paint names an art style of one paint that holds the link. A link to a process
+/// swatch that isn't global still warns: the editing data can't hold it.
+#[test]
+fn type_in_spot_and_global_colors_reads_back_linked_at_its_tint() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    use vectorcraft_geom::Point;
+    let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut doc = Document::new(300.0, 200.0);
+    doc.swatches = vec![
+        Swatch { name: "[None]".into(), paint: Paint::None, global: false, spot: false },
+        Swatch { name: "White Ink".into(), paint: solid(white), global: true, spot: true },
+        Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true },
+        Swatch { name: "Sky".into(), paint: solid(SKY), global: true, spot: true },
+        Swatch { name: "Mint".into(), paint: solid(MINT), global: true, spot: true },
+        Swatch { name: "Brand".into(), paint: solid(BRAND), global: true, spot: false },
+        Swatch { name: "Ink".into(), paint: solid(GOLD), global: false, spot: false },
+    ]
+    .into();
+    doc.swatch_groups = vec![].into();
+    let layer = doc.layers[0].id;
+    let stroked = |fill: Paint, stroke: Paint| CharStyle { size: 24.0, fill, stroke, stroke_width: 1.0, ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(20.0, 60.0), "", style(24.0, Color::BLACK));
+    t.runs = vec![
+        TextRun::new("WHITE ", stroked(linked("White Ink", white, 1.0), Paint::None)),
+        TextRun::new("RED ", stroked(linked("Red Ink", red, 0.4), linked("Brand", BRAND, 0.6))),
+        TextRun::new("SKY ", stroked(linked("Sky", SKY, 0.75), linked("Red Ink", red, 1.0))),
+        TextRun::new("MINT ", stroked(linked("Mint", MINT, 0.3), Paint::None)),
+        TextRun::new("BRAND", stroked(linked("Brand", BRAND, 1.0), linked("White Ink", white, 0.5))),
+    ];
+    let n = text_node(&mut doc, t);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let runs = |d: &Document| {
+        let mut all = vec![];
+        paths(&d.layers, &mut all);
+        all.iter()
+            .filter_map(|n| match &n.kind {
+                NodeKind::Text(t) => Some(t.runs.iter().map(|r| (r.text.clone(), paint(&r.style.fill), paint(&r.style.stroke))).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(runs(&read_back(&doc)), runs(&doc));
+    let mut process = doc.clone();
+    let id = process.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = process.node_mut(id).map(|n| &mut n.kind) {
+        t.runs[0].style.fill = linked("Ink", GOLD, 1.0);
+    }
+    assert_eq!(export_ai_editing(&process, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+}
+
+/// Type whose story isn't written (a thread the text document can't hold, written as outlines)
+/// leaves no art style for its colors behind.
+#[test]
+fn type_written_as_outlines_leaves_no_style_for_its_colors() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
+    use vectorcraft_geom::Point;
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut doc = Document::new(300.0, 200.0);
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().cloned().collect();
+    swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+    doc.swatches = swatches.into();
+    let inked = CharStyle { size: 12.0, fill: linked("Red Ink", red, 1.0), ..CharStyle::default() };
+    let mut first = TextObject::point(Point::ZERO, "A story in a spot ink that runs on.", inked.clone());
+    first.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)) };
+    first.xf = Affine::IDENTITY;
+    // Point type can't be a frame of a thread: the text document doesn't hold the thread.
+    let mut second = TextObject::point(Point::new(20.0, 120.0), "", inked.clone());
+    second.runs = vec![TextRun::new("", inked)];
+    let (first, second) = (text_node(&mut doc, first), text_node(&mut doc, second));
+    doc.text_threads.push(vec![first.id, second.id]);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, first).unwrap();
+    doc.insert(Some(layer), usize::MAX, second).unwrap();
+    let text = program(&doc);
+    assert!(!text.contains("%AI11_BeginTextDocument"), "the thread was written as type");
+    assert!(!text.contains("/SimpleStyle"), "{text}");
+}
+
 #[test]
 fn type_is_written_again_as_the_same_bytes() {
     let doc = typed();
@@ -8122,11 +8366,12 @@ fn a_masks_art_with_an_effect_no_style_holds_is_written_as_it_draws() {
     assert!(apart <= 4, "{apart} pixels differ");
 }
 
-/// On a large canvas no art style is written (the reader scales the styles of a large canvas):
-/// objects with effects are written as their vector art with their geometry effects applied, with a
-/// warning.
+/// On a large canvas no art style of an object is written (the reader scales the styles of a large
+/// canvas): objects with effects are written as their vector art with their geometry effects
+/// applied, with a warning. Type's colors keep their swatch links there: their styles hold no
+/// lengths.
 #[test]
-fn a_large_canvas_writes_no_art_styles() {
+fn a_large_canvas_writes_only_the_art_styles_of_type_colors() {
     let mut doc = Document::new(20000.0, 100.0);
     let n = styled_rect(
         &mut doc,
@@ -8141,6 +8386,33 @@ fn a_large_canvas_writes_no_art_styles() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
     assert!(!String::from_utf8(out.program).unwrap().contains("ArtStyle"));
+
+    let mut typed = Document::new(20000.0, 100.0);
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut swatches: Vec<Swatch> = typed.swatches.iter().cloned().collect();
+    swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+    typed.swatches = swatches.into();
+    let fill = linked("Red Ink", red, 0.4);
+    let t = vectorcraft_doc::TextObject::point(
+        vectorcraft_geom::Point::new(20.0, 60.0),
+        "FAR",
+        vectorcraft_doc::CharStyle { size: 24.0, fill: fill.clone(), ..vectorcraft_doc::CharStyle::default() },
+    );
+    let n = text_node(&mut typed, t);
+    let layer = typed.layers[0].id;
+    typed.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&typed, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let mut all = vec![];
+    paths(&read_back(&typed).layers, &mut all);
+    let fills: Vec<String> = all
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(paint(&t.runs[0].style.fill)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, [paint(&fill)]);
 }
 
 #[test]
@@ -10277,6 +10549,8 @@ fn brush_library() -> Vec<vectorcraft_brush::Brush> {
                 rotation_relative_to_path: true,
                 colorization: Colorization::Tints,
                 hue_jitter: 0.0,
+                saturation_jitter: 0.0,
+                brightness_jitter: 0.0,
                 modes: Some([Variation::Random, Variation::Fixed, Variation::Pressure, Variation::Random]),
             }),
         },
@@ -10391,6 +10665,36 @@ fn a_scatter_brush_with_hue_jitter_is_left_out() {
     let mut lib = brush_library();
     let BrushKind::Scatter(s) = &mut lib[1].kind else { panic!("scatter") };
     s.hue_jitter = 60.0;
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
+    let back = vectorcraft_brush::library(&read_back(&doc));
+    assert_eq!(back.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Nib", "Ribbon", "Plain ribbon"]);
+}
+
+/// Nor its saturation jitter: such a brush is left out and reported too.
+#[test]
+fn a_scatter_brush_with_saturation_jitter_is_left_out() {
+    use vectorcraft_brush::BrushKind;
+    let mut lib = brush_library();
+    let BrushKind::Scatter(s) = &mut lib[1].kind else { panic!("scatter") };
+    s.saturation_jitter = 30.0;
+    let mut doc = Document::new(300.0, 200.0);
+    vectorcraft_brush::store(&mut doc, &lib);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
+    let back = vectorcraft_brush::library(&read_back(&doc));
+    assert_eq!(back.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Nib", "Ribbon", "Plain ribbon"]);
+}
+
+/// Nor its brightness jitter: such a brush is left out and reported too.
+#[test]
+fn a_scatter_brush_with_brightness_jitter_is_left_out() {
+    use vectorcraft_brush::BrushKind;
+    let mut lib = brush_library();
+    let BrushKind::Scatter(s) = &mut lib[1].kind else { panic!("scatter") };
+    s.brightness_jitter = 30.0;
     let mut doc = Document::new(300.0, 200.0);
     vectorcraft_brush::store(&mut doc, &lib);
     let out = export_ai_editing(&doc, &opts()).unwrap();
@@ -10730,6 +11034,8 @@ fn more_brush_settings_are_read_back() {
         rotation_relative_to_path: false,
         colorization: Colorization::None,
         hue_jitter: 0.0,
+        saturation_jitter: 0.0,
+        brightness_jitter: 0.0,
         modes: Some([Variation::Tilt, Variation::Bearing, Variation::Fixed, Variation::Rotation]),
     };
     let lib = vec![
@@ -12515,6 +12821,36 @@ fn an_envelope_mapping_from_its_contents_strokes_is_read_back() {
     options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
     let margin = options.bounds_margin;
     assert!(margin.iter().all(|m| *m > 0.0), "{margin:?}");
+    doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    let (back, warnings, notes) = envelope_back(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
+    let NodeKind::Envelope { options, .. } = &back.kind else { panic!("{back:#?} {notes:?}") };
+    assert!(options.bounds_margin.iter().zip(margin).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} {margin:?}", options.bounds_margin);
+}
+
+/// A stroked straight line, with no height without its stroke, saves the size of its box with its
+/// stroke, and opens mapping from that box.
+#[test]
+fn a_stroked_straight_line_mapping_from_its_stroke_is_read_back() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_content_boxes, envelope_stroke_margin};
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut envelope = envelope_node(
+        &mut doc,
+        EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] },
+        50.0,
+        false,
+        EnvelopeOptions::NEW,
+    );
+    let line = shapes::line(kurbo::Point::new(40.0, 50.0), kurbo::Point::new(160.0, 50.0));
+    let line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 10.0));
+    let NodeKind::Envelope { content, options, .. } = &mut envelope.kind else { unreachable_envelope() };
+    *content = vec![Arc::new(line)];
+    let (stroked, plain) = envelope_content_boxes(content, Affine::IDENTITY).unwrap();
+    assert!(plain.height() < 1e-9 && stroked.height() > 9.0, "{plain:?} {stroked:?}");
+    options.bounds_margin = envelope_stroke_margin(stroked, plain).unwrap();
+    let margin = options.bounds_margin;
+    assert!(margin[0] > 0.0 && margin[1] > 0.0, "{margin:?}");
     doc.insert(Some(layer), usize::MAX, envelope).unwrap();
     let (back, warnings, notes) = envelope_back(&doc);
     assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{warnings:?}");
@@ -16084,6 +16420,281 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
     assert_eq!(got, want);
     assert_ne!(got[0], got[1]);
     assert!(got[2].is_empty());
+}
+
+/// A document with one instance of dynamic symbol "Leaf", whose art is `art`, with changes `overrides`.
+fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<vectorcraft_doc::SymbolOverride>) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let art = art(&mut doc);
+    doc.symbols.push(Symbol { dynamic: true, name: "Leaf".into(), art: Arc::new(art) });
+    let layer = doc.layers[0].id;
+    let mut i = instance(&mut doc, "Leaf", Affine::translate((10.0, 10.0)));
+    i.extras_mut().symbol_overrides = overrides;
+    doc.insert(Some(layer), usize::MAX, i).unwrap();
+    doc
+}
+
+/// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
+/// returns the fills of the paths it reads back as and the opacities of all its objects.
+fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {
+    let out = export_ai_editing(doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::SYMBOL_CHANGES), "{:?}", out.warnings);
+    let back = read_back(doc);
+    let kids = back.layers[0].children().unwrap();
+    assert!(!kids.iter().any(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })), "the instance stays live");
+    let (mut fills, mut opacities) = (vec![], vec![]);
+    for k in kids {
+        vectorcraft_doc::swatches::walk_with_masks(k, &mut |n| {
+            opacities.push(n.opacity);
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                fills.extend(n.appearance.items.iter().filter_map(|i| match i {
+                    AppearanceItem::Fill(f) => Some(f.paint.clone()),
+                    _ => None,
+                }));
+            }
+        });
+    }
+    (fills, opacities)
+}
+
+#[test]
+fn a_dynamic_instance_whose_changed_part_follows_an_empty_path_is_written_as_its_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            Node::group(doc.alloc_id(), vec![Arc::new(empty), Arc::new(sq)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(solid(red)), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn a_dynamic_instance_whose_art_loses_an_empty_path_after_the_changed_part_is_written_as_its_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            Node::group(doc.alloc_id(), vec![Arc::new(sq), Arc::new(empty)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(red)), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn a_dynamic_instance_stays_live_when_an_empty_path_after_its_changed_part_moves_nothing() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            Node::group(doc.alloc_id(), vec![Arc::new(a), Arc::new(b), Arc::new(empty)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(red)), ..Default::default() }],
+    );
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    let kids = back.layers[0].children().unwrap();
+    assert!(matches!(kids[0].kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(kids[0].extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+}
+
+#[test]
+fn a_dynamic_instance_with_a_named_or_transparent_root_and_one_kept_child_is_written_as_its_art() {
+    for named in [true, false] {
+        let doc = dynamic_instance_doc(
+            |doc| {
+                let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+                let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+                let mut root = Node::group(doc.alloc_id(), vec![Arc::new(sq), Arc::new(empty)]);
+                if named {
+                    root.name = Some("Branch".into());
+                } else {
+                    root.opacity = 0.5;
+                }
+                root
+            },
+            vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+        );
+        let (fills, opacities) = dynamic_instance_as_art(&doc);
+        assert_eq!(fills.len(), 1, "{fills:?}");
+        assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+        if !named {
+            assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
+        }
+    }
+}
+
+#[test]
+fn a_dynamic_instance_with_a_root_override_and_one_kept_child_is_written_as_its_art() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+            let mut sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            sq.opacity = 0.5;
+            Node::group(doc.alloc_id(), vec![Arc::new(empty), Arc::new(sq)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![], opacity: Some(0.5), ..Default::default() }],
+    );
+    dynamic_instance_as_art(&doc);
+    let back = read_back(&doc);
+    fn path_opacities(n: &Node, parent: f32, out: &mut Vec<f32>) {
+        let opacity = parent * n.opacity;
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            out.push(opacity);
+        }
+        for child in n.children().into_iter().flatten() {
+            path_opacities(child, opacity, out);
+        }
+    }
+    let mut opacities = vec![];
+    for child in back.layers[0].children().unwrap() {
+        path_opacities(child, 1.0, &mut opacities);
+    }
+    assert_eq!(opacities.len(), 1, "{opacities:?}");
+    assert!((opacities[0] - 0.25).abs() < 1e-3, "{opacities:?}");
+}
+
+#[test]
+fn a_dynamic_instance_whose_override_targets_an_omitted_child_is_written_as_its_art() {
+    for nested in [false, true] {
+        let doc = dynamic_instance_doc(
+            |doc| {
+                let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+                let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+                let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+                let root = Node::group(doc.alloc_id(), vec![Arc::new(empty), Arc::new(a), Arc::new(b)]);
+                if nested { Node::group(doc.alloc_id(), vec![Arc::new(root)]) } else { root }
+            },
+            vec![vectorcraft_doc::SymbolOverride {
+                path: if nested { vec![0, 0] } else { vec![0] },
+                fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))),
+                ..Default::default()
+            }],
+        );
+        let (fills, _) = dynamic_instance_as_art(&doc);
+        assert_eq!(fills.len(), 2, "{fills:?}");
+        assert!(fills.iter().all(|f| *f == solid(LEAF)), "the squares keep their original fills: {fills:?}");
+    }
+}
+
+#[test]
+fn a_dynamic_instance_with_a_root_note_and_one_kept_child_is_written_as_its_art() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+            let mut root = Node::group(doc.alloc_id(), vec![Arc::new(sq), Arc::new(empty)]);
+            root.extras_mut().attrs = Some(Box::new(vectorcraft_doc::ObjectAttributes { note: "Branch note".into(), ..Default::default() }));
+            root
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn dynamic_instances_on_a_large_canvas_or_in_clipped_art_do_not_serialize_overrides() {
+    for clipped in [false, true] {
+        let o = vectorcraft_doc::SymbolOverride { fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() };
+        let mut doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![o; 40_000]);
+        if clipped {
+            let layer = doc.layers[0].id;
+            let id = doc.layers[0].children().unwrap()[0].id;
+            let art = doc.remove(id).unwrap();
+            let outline = square(&mut doc, Rect::new(0.0, 0.0, 15.0, 15.0), LEAF);
+            let clip = group(&mut doc, vec![outline], false);
+            let g = group(&mut doc, vec![clip, (*art).clone()], true);
+            doc.insert(Some(layer), usize::MAX, g).unwrap();
+        } else {
+            doc = on_large_canvas(doc);
+        }
+        writer::OVERRIDE_SERIALIZATIONS.with(|count| count.set(0));
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        writer::OVERRIDE_SERIALIZATIONS.with(|count| assert_eq!(count.get(), 0));
+        assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::SYMBOL_CHANGES), "{:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_live_dynamic_instance_serializes_its_overrides_once() {
+    let doc = dynamic_instance_doc(
+        |doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF),
+        vec![vectorcraft_doc::SymbolOverride { opacity: Some(0.5), ..Default::default() }],
+    );
+    writer::OVERRIDE_SERIALIZATIONS.with(|count| count.set(0));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    writer::OVERRIDE_SERIALIZATIONS.with(|count| assert_eq!(count.get(), 1));
+    assert_eq!(out.warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    let got = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(got.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+}
+
+#[test]
+fn a_dynamic_instance_stays_live_with_an_out_of_range_override_after_an_empty_path() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            Node::group(doc.alloc_id(), vec![Arc::new(a), Arc::new(b), Arc::new(empty)])
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![5], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    let got = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }));
+    assert_eq!(got.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+    assert!(vectorcraft_doc::symbol_overrides::part(&doc.symbols[0].art, &[5]).is_none());
+    assert!(vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &[5]).is_none());
+}
+
+#[test]
+fn a_dynamic_instance_whose_changed_part_follows_an_empty_compound_path_is_written_as_its_art() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let empty = Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0));
+            let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(empty)], rule: FillRule::EvenOdd });
+            let sq = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            let mut root = Node::group(doc.alloc_id(), vec![Arc::new(compound), Arc::new(sq)]);
+            root.name = Some("Branch".into());
+            root
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let (fills, _) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+}
+
+#[test]
+fn a_dynamic_instance_whose_changes_pass_the_size_limit_is_written_as_its_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let o = vectorcraft_doc::SymbolOverride { fill: Some(solid(red)), opacity: Some(0.5), ..Default::default() };
+    let doc = dynamic_instance_doc(|doc| square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF), vec![o; 40_000]);
+    assert!(serde_json::to_vec(&doc.layers[0].children().unwrap()[0].extras().symbol_overrides).unwrap().len() > 1 << 20);
+    let (fills, opacities) = dynamic_instance_as_art(&doc);
+    assert_eq!(fills.len(), 1, "{fills:?}");
+    assert_ne!(fills[0], solid(LEAF), "the square keeps its changed fill");
+    assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
 }
 
 #[test]

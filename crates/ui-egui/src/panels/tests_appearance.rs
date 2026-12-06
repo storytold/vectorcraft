@@ -43,18 +43,10 @@ pub(super) fn frame_raw(
 ) -> Vec<(String, egui::Rect)> {
     let mut out = ctx.run_ui(raw, |ui| f(app, ui));
     out.textures_delta.clear();
-    fn collect(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-            _ => {}
-        }
-    }
-    let mut texts = vec![];
-    for c in &out.shapes {
-        collect(&c.shape, &mut texts);
-    }
-    texts
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+        .collect()
 }
 
 /// Click at `pos` over three frames of `f` (hover, press, release).

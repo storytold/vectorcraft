@@ -32,6 +32,12 @@
 //! that adapter, as the next one in the order would be tried. Each restart leaves out one more
 //! adapter, so it ends when none is left.
 //!
+//! When no adapter is picked at all, because none is left or no graphics backend started (wgpu
+//! needs Vulkan, OpenGL 3.3 or OpenGL ES 3.0, and the driver of Intel's Ironlake graphics offers
+//! none of them, so the window's surface failed "for any enabled backend" with no backend listed,
+//! #2654), Linux and the BSDs start once more on Mesa's software renderer ([`Software`]); after
+//! that, the error that ends the app says what the graphics driver needs.
+//!
 //! An adapter can also hang instead of failing: on a hybrid laptop with High Performance chosen,
 //! the discrete GPU never put the window's first frame on the screen, with no error and no panic,
 //! and the app stayed in the background without a window (#964). [`watch_first_frame`] gives the
@@ -629,6 +635,15 @@ struct StartFile {
     record: StartRecord,
 }
 
+impl Drop for StartFile {
+    /// Frees the lock when the start releases the file. A child process that any thread starts holds
+    /// a copy of the file's handle until it runs its program, and the lock is only freed by closing
+    /// every copy or by unlocking.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl StartFile {
     /// Open `dir`'s [`START_FILE`], with the record the last start left in it (`None` when there is
     /// none or it can't be read). `Ok(None)` when another copy of the app holds it.
@@ -844,7 +859,7 @@ pub fn watch_first_frame(startup: Arc<Startup>) {
         // The new app records its own start.
         startup.ended();
         skip.push(failed.to_string());
-        match restart(&skip.join(",")) {
+        match restart(&skip.join(","), false) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 log::error!("starting again failed: {e}");
@@ -941,6 +956,94 @@ fn restart_without<'a>(graphics_failed: bool, frames: u64, picked: Option<&'a st
     picked.filter(|p| graphics_failed && frames < STARTUP_FRAMES && !skip.iter().any(|s| s == p))
 }
 
+/// Whether a start whose window no graphics adapter could show may start again on Mesa's software
+/// renderer, which draws OpenGL on the CPU (llvmpipe).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Software {
+    /// Linux and the BSDs, where Mesa provides OpenGL, and this start isn't on it yet.
+    Possible,
+    /// This start already draws on it: the app started again with [`SOFTWARE_ENV`], or the user
+    /// set `LIBGL_ALWAYS_SOFTWARE`.
+    Tried,
+    /// Windows and macOS, or a start that `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` chooses.
+    Unavailable,
+}
+
+impl Software {
+    /// This start's [`Software`], from the platform and the environment.
+    pub fn from_env() -> Self {
+        if cfg!(any(windows, target_os = "macos")) || explicit_choice() {
+            Software::Unavailable
+        } else if software_start() || std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some() {
+            Software::Tried
+        } else {
+            Software::Possible
+        }
+    }
+}
+
+/// Set by the app when it starts again on Mesa's software renderer because no graphics adapter
+/// could show the window (#2654).
+pub const SOFTWARE_ENV: &str = "VECTORCRAFT_GPU_SOFTWARE";
+
+/// Whether this start is the one the app made on Mesa's software renderer ([`SOFTWARE_ENV`]).
+pub fn software_start() -> bool {
+    std::env::var_os(SOFTWARE_ENV).is_some()
+}
+
+/// The graphics APIs the window can draw with on this platform, for the error that ends the app
+/// when no adapter can show it and for the note of a start on Mesa's software renderer.
+pub const NEEDS: &str = if cfg!(windows) {
+    "Direct3D 12, OpenGL 3.3 or OpenGL ES 3.0"
+} else if cfg!(target_os = "macos") {
+    "Metal"
+} else {
+    "Vulkan, OpenGL 3.3 or OpenGL ES 3.0"
+};
+
+/// What follows the window's run ([`next`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// The window closed normally.
+    Done,
+    /// Start again without the adapters in `skip`, on Mesa's software renderer when `software`.
+    Restart { skip: Vec<String>, software: bool },
+    /// End the app with this error.
+    Stop(String),
+}
+
+/// What follows the window's run: `why` it failed (`None` when it closed normally), whether the
+/// graphics failed, the `frames` the UI ran, the adapter `picked`, those left out (`skip`) and
+/// whether the software renderer is still to try. A failure on an adapter while starting up starts
+/// again without it. When no adapter was picked, because none can show the window or no graphics
+/// backend started at all (an old GPU whose driver offers neither Vulkan nor OpenGL 3.3 or OpenGL
+/// ES 3.0, such as Intel's Ironlake graphics, #2654), Linux and the BSDs start once more on Mesa's
+/// software renderer, and after that the error says what the window needs.
+fn next(why: Option<String>, graphics_failed: bool, frames: u64, picked: Option<&str>, mut skip: Vec<String>, software: Software) -> Next {
+    let Some(why) = why else { return Next::Done };
+    if let Some(failed) = restart_without(graphics_failed, frames, picked, &skip) {
+        log::error!("the window failed on graphics adapter {failed} ({why}): starting again without it");
+        skip.push(failed.to_string());
+        return Next::Restart { skip, software: false };
+    }
+    if !graphics_failed {
+        return Next::Stop(why);
+    }
+    if picked.is_some() || frames >= STARTUP_FRAMES {
+        return Next::Stop(format!("{why} ({HELP})"));
+    }
+    match software {
+        Software::Possible => {
+            log::error!("no graphics adapter could show the window ({why}): starting again on Mesa's software renderer, which draws on the CPU");
+            Next::Restart { skip, software: true }
+        }
+        Software::Tried => Next::Stop(format!(
+            "{why}: no graphics adapter could show the window, not even Mesa's software renderer (the graphics driver needs {NEEDS}; {HELP})"
+        )),
+        Software::Unavailable => Next::Stop(format!("{why}: no graphics adapter could show the window (the graphics driver needs {NEEDS}; {HELP})")),
+    }
+}
+
 /// After the window's run: `Ok` when it closed normally or the app started again (see the module
 /// docs), otherwise why it failed. `outcome` is eframe's result, or the message of a panic that
 /// ended it.
@@ -948,28 +1051,35 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
     // Whatever follows, this start didn't crash; a new app records its own start.
     startup.ended();
     let (why, graphics_failed) = match outcome {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(e @ eframe::Error::Wgpu(_))) => (e.to_string(), true),
-        Ok(Err(e)) => (e.to_string(), false),
-        Err(panic) => (panic, GRAPHICS_PANIC.load(Ordering::Relaxed)),
+        Ok(Ok(())) => (None, false),
+        Ok(Err(e @ eframe::Error::Wgpu(_))) => (Some(e.to_string()), true),
+        Ok(Err(e)) => (Some(e.to_string()), false),
+        Err(panic) => (Some(panic), GRAPHICS_PANIC.load(Ordering::Relaxed)),
     };
     let frames = startup.ui.get().map_or(0, egui::Context::cumulative_frame_nr);
-    let mut skip = skipped();
-    let Some(failed) = restart_without(graphics_failed, frames, startup.adapter.get().map(String::as_str), &skip) else {
-        return Err(if graphics_failed { format!("{why} ({HELP})") } else { why });
-    };
-    log::error!("the window failed on graphics adapter {failed} ({why}): starting again without it");
-    skip.push(failed.to_string());
-    restart(&skip.join(",")).map_err(|e| format!("{why}; starting again failed: {e}"))
+    let picked = startup.adapter.get().map(String::as_str);
+    match next(why.clone(), graphics_failed, frames, picked, skipped(), Software::from_env()) {
+        Next::Done => Ok(()),
+        Next::Stop(e) => Err(e),
+        Next::Restart { skip, software } => {
+            let why = why.unwrap_or_default();
+            restart(&skip.join(","), software).map_err(|e| format!("{why}; starting again failed: {e}"))
+        }
+    }
 }
 
-/// Start the app again with the same arguments, leaving out the adapters in `skip`. On Unix the
-/// new app replaces this process (same process id, so an AppImage keeps its files mounted), and
-/// this returns only on failure; on Windows it starts beside this one, which then exits.
-fn restart(skip: &str) -> std::io::Result<()> {
+/// Start the app again with the same arguments, leaving out the adapters in `skip`, and on Mesa's
+/// software renderer when `software` (`LIBGL_ALWAYS_SOFTWARE`, with [`SOFTWARE_ENV`] so it is
+/// tried once). On Unix the new app replaces this process (same process id, so an AppImage keeps
+/// its files mounted), and this returns only on failure; on Windows it starts beside this one,
+/// which then exits.
+fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     log::logger().flush();
     let mut c = std::process::Command::new(std::env::current_exe()?);
     c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
+    if software {
+        c.env("LIBGL_ALWAYS_SOFTWARE", "1").env(SOFTWARE_ENV, "1");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

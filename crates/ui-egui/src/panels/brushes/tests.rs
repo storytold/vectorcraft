@@ -258,8 +258,8 @@ fn drops_on_the_panel_run_their_commands() {
         let star = t.run("shape.star", json!({"cx": 50, "cy": 50, "radius1": 20, "radius2": 9, "points": 5}))["id"].as_u64().unwrap();
         // Nothing selected: what New Brush makes comes from the dropped art.
         t.run("select.none", json!({}));
-        let document = t.app().session.active().unwrap().uid;
-        t.drags(PanelDrag::Art { document, ids: vec![NodeId(star)] });
+        let (document, reverts) = t.app().session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        t.drags(PanelDrag::Art { document, reverts, ids: vec![NodeId(star)] });
         let (lib, before) = (t.run("brush.list", json!({})), brushes(&t.app()).0);
         let at = t.target(on).center();
         t.drop_at(at, modifiers);
@@ -275,8 +275,8 @@ fn drops_on_the_panel_run_their_commands() {
     for (name, part) in [("Dots", "art"), ("Arrow", "art"), ("Chain", "side")] {
         let mut t = Trial::new();
         let id = t.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 12}))["id"].as_u64().unwrap();
-        let document = t.app().session.active().unwrap().uid;
-        t.drags(PanelDrag::Art { document, ids: vec![NodeId(id)] });
+        let (document, reverts) = t.app().session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        t.drags(PanelDrag::Art { document, reverts, ids: vec![NodeId(id)] });
         let steps = undo_count(&t.app());
         let at = t.target(name).center();
         t.drop_at(at, Modifiers::ALT);
@@ -533,7 +533,8 @@ fn a_brush_dragged_onto_another_of_its_type_moves_before_it() {
     let mut t = Trial::new();
     let app = t.app();
     let st = app.session.active().unwrap();
-    let order: Vec<String> = rows(st.uid, &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
+    let order: Vec<String> =
+        rows((st.uid, st.reverts), &document_brushes(st), &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.label).collect();
     drop(app);
     assert_eq!(order[..4], ["3 pt. Round", "6 pt. Flat", "10 pt. Oval", "Dots"]);
     let undo = |t: &Trial| undo_count(&t.app());
@@ -886,8 +887,8 @@ fn rows_of_two_brushes_with_one_name_show_the_first() {
     let shown = by_name(&raw)["Twin"];
     assert_eq!(shown.ty, "art");
     assert_eq!(shown.def, got, "the first of two rows of one name is the one shown");
-    let keys: Vec<BrushKey> = rows(st.uid, &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
-    assert_eq!(keys, [BrushKey::brush(st.uid, "Twin")], "one row, under the first one's type");
+    let keys: Vec<BrushKey> = rows((st.uid, st.reverts), &raw, &[]).into_iter().filter(|row| !row.is_group()).map(|row| row.key).collect();
+    assert_eq!(keys, [BrushKey::brush((st.uid, st.reverts), "Twin")], "one row, under the first one's type");
 }
 
 /// A brush's menu acts on it alone, or on the multi-selection when the brush is one of several

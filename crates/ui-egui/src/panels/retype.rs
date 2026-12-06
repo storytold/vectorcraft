@@ -2,19 +2,22 @@
 //! by how many of its shapes each matches (`type.retypeFonts`), each with a sample
 //! (<https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/identify-fonts-using-retype.html>,
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/apply-retype-suggested-fonts-to-live-text.html>).
-//! Find Matching Fonts lists ten, and Find more font matches at the end of the list five more. The
+//! Find Matching Fonts lists ten, after reading the installed fonts not loaded yet off the UI
+//! thread ([`crate::retype_runs`]), and Find more font matches at the end of the list five more. The
 //! list stays after the selection changes, so choosing a font in it sets that font on the live text
 //! selected then, as the font menus do. The sample field sets the text the samples show, and the
 //! panel menu sets their size; Reset Retype Panel clears the list. `retype.find`, `retype.list`,
-//! `retype.preview` and `retype.reset` do the same.
+//! `retype.preview` and `retype.reset` do the same. A font's menu (a secondary click on its row, or
+//! Shift+F10 on the focused row) selects the row and holds Apply Font, which sets that font as a
+//! click does, then the panel menu's sample sizes and Reset Retype Panel.
 
 use craft::behavior::{EditEvent, Mixed, keyed};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, Link};
-use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _};
+use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
-use craft::ui::menu::PanelRow;
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::style::Variant;
@@ -49,7 +52,7 @@ const SIZES: [(Size, &str, ThumbSize); 3] =
     [(Size::Small, "small", ThumbSize::Small), (Size::Medium, "medium", ThumbSize::Medium), (Size::Large, "large", ThumbSize::Large)];
 
 /// One font in the list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Found {
     pub family: String,
     pub style: String,
@@ -84,14 +87,18 @@ fn size_name(size: Size) -> &'static str {
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut run: Option<(&str, Value)> = None;
     let has_path = vectorcraft_engine::cmd::has_selected_path(&app.session).is_ok();
-    if Button::new(tl!("Find Matching Fonts")).variant(Variant::PRIMARY).enabled(has_path).show(ui).clicked() {
-        run = Some(("retype.find", json!({})));
+    // The button searches the installed fonts off the UI thread, as `retype.find` from a menu does.
+    if Button::new(tl!("Find Matching Fonts")).variant(Variant::PRIMARY).enabled(has_path).show(ui).clicked()
+        && let Err(e) = find_in_background(app, &json!({}))
+    {
+        app.status(e);
     }
     let typed = TextField::new(tl!("Type your text to preview"), Bind::given(Mixed::Same(app.ui.retype.text.clone())))
         .placeholder(tl!("Type your text to preview"))
+        .keeps_on_escape()
         .limit(MAX_TEXT)
         .show(ui);
-    if let Some(text) = typed.events.committed() {
+    if let Some(text) = typed.events.value().filter(|text| **text != app.ui.retype.text) {
         run = Some(("retype.preview", json!({ "text": text })));
     }
     Divider::horizontal().show(ui);
@@ -109,21 +116,47 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let on_white = app.session.prefs.font_samples_on_white;
         let indexed: Vec<(usize, &Found)> = view.fonts.iter().enumerate().collect();
         let source = keyed(&indexed, |(at, _)| *at);
-        // A click activates a row, so the same row chosen again sets its font again.
-        let list = List::<usize>::new(tl!("Matching fonts")).select(SelectMode::Single).activate(ActivateOn::Click).show_items(
-            ui,
-            &source,
-            &mut |key, _| {
+        // The rows are keyed by place, so a list with other fonts, or another document, is another
+        // list: a row's menu closes rather than act on the font that took its place.
+        let document = app.session.active().map(|st| st.uid);
+        // A click activates a row, so the same row chosen again sets its font again. A secondary
+        // click selects its row and asks for the row's menu; it does not activate the row.
+        let list = List::<usize>::new(tl!("Matching fonts"))
+            .id(ui.scope_id().with(("matching-fonts", document, &view.fonts)))
+            .select(SelectMode::Single)
+            .activate(ActivateOn::Click)
+            .row_menu()
+            .show_items(ui, &source, &mut |key, _| {
                 let (family, style) = indexed.get(*key).map_or(("", ""), |(_, f)| (f.family.as_str(), f.style.as_str()));
                 ListRow::new(format!("{family} {style}")).thumb_aspect(size, ThumbAspect::new(8, 1), move |cx: &ContentPainterCx, rect: Rect| {
                     crate::font_menu::paint_family_sample(cx, rect, family, style, sample, on_white);
                 })
-            },
-        );
-        let chosen = list.events.iter().find_map(|e| match e {
+            });
+        let mut chosen = list.events.iter().find_map(|e| match e {
             CollectionEvent::Activate(at) => view.fonts.get(*at),
             _ => None,
         });
+        if let Some(request) = list.menu
+            && let Some(f) = view.fonts.get(request.key)
+        {
+            // Apply Font is off while choosing the font would set it on nothing.
+            let live = live_text_selected(app);
+            Menu::context(format!("{} {}", f.family, f.style), &list.response).show(ui, |ui, _| {
+                if MenuItem::new(tl!("Apply Font")).enabled(live).show(ui).ran {
+                    chosen = Some(f);
+                }
+                Divider::horizontal().show(ui);
+                for (size, name, _) in SIZES {
+                    if MenuItem::new(size_label(size)).check(view.size == size).show(ui).ran {
+                        run = Some(("retype.preview", json!({ "size": name })));
+                    }
+                }
+                Divider::horizontal().show(ui);
+                if MenuItem::new(tl!("Reset Retype Panel")).show(ui).ran {
+                    run = Some(("retype.reset", json!({})));
+                }
+            });
+        }
         if let Some(f) = chosen
             && live_text_selected(app)
         {
@@ -180,6 +213,8 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         "retype.list" => Ok(list(&app.ui.retype)),
         "retype.preview" => preview(app, p),
         "retype.reset" => {
+            // A search Find Matching Fonts started does not fill the list again.
+            crate::retype_runs::drop_panel_search(app);
             let v = &mut app.ui.retype;
             (v.searched, v.fonts, v.rest, v.shapes, v.truncated) = (false, vec![], vec![], 0, false);
             Ok(list(&app.ui.retype))
@@ -202,11 +237,16 @@ fn list(v: &View) -> Value {
     })
 }
 
-/// `retype.find {more?}`: show the panel and list the first ten fonts matching the selected
-/// outlined text, or with `more` add the next five the last search found, whatever is selected
-/// now → what `retype.list` returns. The list stays as it was when the search fails.
+/// `retype.find {more?, installed?}`: show the panel and list the first ten fonts matching the
+/// selected outlined text (with `installed` false, the loaded fonts only), or with `more` add the
+/// next five the last search found, whatever is selected now → what `retype.list` returns. The
+/// list stays as it was when the search fails.
 fn find(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let more = crate::menus::opt_bool(p, "more")?.unwrap_or(false);
+    // A bad installed is an error even when no search runs.
+    if p.get("installed").is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+        return Err("`installed` must be true, false or null".into());
+    }
     if more && app.ui.retype.searched {
         // The panel shows first: a failure leaves the list as it was.
         crate::panel_docking::reveal_panel(app, ID)?;
@@ -215,7 +255,34 @@ fn find(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         v.fonts.extend(next);
         return Ok(list(&app.ui.retype));
     }
-    let r = app.session.execute("type.retypeFonts", &json!({ "count": MAX })).map_err(|e| e.to_string())?;
+    // A search Find Matching Fonts started in the background does not replace this one's list.
+    crate::retype_runs::drop_panel_search(app);
+    search(app, &search_params(p))
+}
+
+/// Find Matching Fonts as the user asks for it (the panel's button, `retype.find` from a menu or the
+/// command palette, `p` its params without `more`): the installed fonts are searched off the UI
+/// thread ([`crate::retype_runs`]), then the list is filled.
+pub(crate) fn find_in_background(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    // A bad more is an error here too, as `retype.find` has it.
+    crate::menus::opt_bool(p, "more")?;
+    crate::retype_runs::start(app, "type.retypeFonts", search_params(p), true)
+}
+
+/// `type.retypeFonts`' params for a new search with `retype.find`'s params `p`.
+fn search_params(p: &Value) -> Value {
+    let mut q = json!({ "count": MAX });
+    if let Some(installed) = p.get("installed") {
+        q["installed"] = installed.clone();
+    }
+    q
+}
+
+/// Shows the panel and lists the first ten fonts `type.retypeFonts` with params `p` finds for the
+/// selected outlined text → what `retype.list` returns. The list stays as it was when the search
+/// fails.
+pub(crate) fn search(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let r = app.session.execute("type.retypeFonts", p).map_err(|e| e.to_string())?;
     crate::panel_docking::reveal_panel(app, ID)?;
     let mut fonts: Vec<Found> = r["fonts"]
         .as_array()

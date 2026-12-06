@@ -3,10 +3,15 @@ name = "vectorcraft-metafile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "VectorCraft metafiles: EMF and WMF export and EMF, EMF+, WMF and QuickDraw PICT import through craft-metafile"
+description = "VectorCraft metafiles: EMF and WMF export and EMF, EMF+, WMF, QuickDraw PICT and binary CGM import through craft-metafile"
 
 [lints]
 workspace = true
+
+[features]
+# The binary CGM reader (`import_cgm`). Off until the craft-metafile CGM reader (craft-libs#5410)
+# merges and the workspace pins it; without it, `is_cgm` is false and `import_cgm` is refused.
+cgm = []
 
 [dependencies]
 vectorcraft-geom = { workspace = true }

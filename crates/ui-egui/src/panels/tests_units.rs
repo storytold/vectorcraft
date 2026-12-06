@@ -58,6 +58,7 @@ fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
 pub(crate) fn reads(value: Option<String>, unit: Unit, pt: f64) -> bool {
     value.is_some_and(|v| {
         let Some(number) = v.strip_suffix(unit.suffix()).map(str::trim_end) else { return false };
+        let number = vectorcraft_doc::decimal_point(number);
         let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
         number.parse::<f64>().is_ok_and(|shown| (shown - unit.from_pt(pt)).abs() <= 0.5 * 10f64.powi(-(decimals as i32)) + 1e-9)
     })
@@ -101,6 +102,8 @@ fn dialog_lengths_show_in_the_general_unit() {
     window.type_text("10 mm");
     window.key(egui::Key::Tab, egui::Modifiers::NONE);
     confirm_dialog(&mut window.app());
+    // The Move dialog holds its OK, so it leaves the stack in the next frame.
+    window.frame();
     let square = {
         let app = window.app();
         let st = app.session.active().unwrap();

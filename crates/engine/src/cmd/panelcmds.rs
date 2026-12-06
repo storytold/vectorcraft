@@ -8,6 +8,7 @@ use vectorcraft_geom::{Rect, Vec2};
 use super::{Affine, CommandSpec, NodeId, Result, Session, bad, bool_or, check_switches, cmd, has_doc, index, ok, switch_or};
 use crate::{Clipboard, EngineError};
 
+/// The panel command specifications registered with the engine.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("artboard.reorder", "Move Artboard Up/Down", [], None, "{index, to} change an artboard's number", has_doc, artboard_reorder),
@@ -16,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Artboard",
             ["Window", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (default: the artboards the Artboard tool has selected), selectedArtboards?: [n…] (the journal records that default here, for a replay), art?: bool (default: the Artboard tool's moveArt option), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (locked and hidden art goes too; default: prefs moveLockedWithArtboard), side?: \"left\"|\"right\"|\"top\"|\"bottom\" (the copies go together on that side of the artboards they copy, 20 pt away)} a copy of each artboard, the copies placed together right of the last artboard as they lay (or on `side`), with copies of the art fully inside each when `art`, in one undo step → {index: the first copy's index, indices: the copies' indices, ids: the art's copies}",
+            "{index?: n | indices?: [n…] (default: the artboards the Artboard tool has selected), selectedArtboards?: [n…] (the journal records that default here, for a replay), art?: bool (default: the Artboard tool's moveArt option), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the art; default: prefs transformPatternTiles), lockedAndHidden?: bool (locked and hidden art goes too; default: prefs moveLockedWithArtboard), side?: \"left\"|\"right\"|\"top\"|\"bottom\" (the copies go together on that side of the artboards they copy, 20 pt away)} a copy of each artboard, the copies placed together right of the last artboard as they lay (or on `side`), with copies of the art on each (fully inside, within its bleed or centered/overlapping on it, #4479) when `art`, in one undo step → {index: the first copy's index, indices: the copies' indices, ids: the art's copies}",
             has_doc,
             artboard_duplicate
         ),
@@ -25,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Artboard",
             [],
             None,
-            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} (defaults as artboard.duplicate) put the artboards, and the art fully inside each when `art`, on the clipboard: edit.paste adds a copy of each, together right of the last artboard as they lay, edit.pasteInPlace/InFront/InBack where they were, in this or another document (one undo step; edit.pasteOnAllArtboards pastes only the art); edit.copy runs this while the Artboard tool is chosen → {copied: objects}",
+            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} (defaults as artboard.duplicate) put the artboards, and the art on each (fully inside, within its bleed or centered/overlapping on it, #4479) when `art`, on the clipboard: edit.paste adds a copy of each, together right of the last artboard as they lay, edit.pasteInPlace/InFront/InBack where they were, in this or another document (one undo step; edit.pasteOnAllArtboards pastes only the art); edit.copy runs this while the Artboard tool is chosen → {copied: objects}",
             has_doc,
             |s, p| {
                 boards_and_art_noted(s, p, "artboard.copy")?;
@@ -37,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Artboard",
             [],
             None,
-            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} artboard.copy, then delete the artboards and that art in one undo step (one artboard is always left: the cut fails when it names every artboard, or a locked one; art also on another locked artboard stays, and is left off the clipboard, unless lockedAndHidden); edit.cut runs this while the Artboard tool is chosen → {copied: objects}",
+            "{index? | indices?, selectedArtboards?, art?, lockedAndHidden?} put the artboards and the art fully inside each on the clipboard (leaving oversized or overhanging art on the canvas and off the clipboard), then delete the artboards and that art in one undo step (one artboard is always left: the cut fails when it names every artboard, a locked one, or the one an open Create Font Sheet dialog uses; art also on another locked artboard stays, and is left off the clipboard, unless lockedAndHidden). With art, screen print marks go with their recorded owner artboard even outside its bounds, subject to lockedAndHidden; edit.cut runs this while the Artboard tool is chosen → {copied: objects}",
             has_doc,
             |s, p| {
                 boards_and_art_noted(s, p, "artboard.cut")?;
@@ -288,30 +289,91 @@ pub(crate) fn locked_and_hidden(s: &mut Session, p: &Value, art: bool, cmd: &str
     Ok(all)
 }
 
-/// The art that goes with artboard `i` when `art`: the objects fully inside it (locked and hidden
-/// ones only when `all`), in paint order. With `moving` (a move or a cut), the art also on another
-/// locked artboard stays unless `all` ([`vectorcraft_doc::Document::art_moving_with`]); a copy
-/// takes it.
+/// The art that goes with artboard `i` when `art`: when copying, the art on the artboard (fully
+/// inside, within its bleed or centered/overlapping on it, #4479); with `moving` (a move or a cut),
+/// the objects fully inside it (locked and hidden ones only when `all`), in paint order. With
+/// `moving`, the art also on another locked artboard stays unless `all`
+/// ([`vectorcraft_doc::Document::art_moving_with`]); a copy takes it.
 pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: bool) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
-    let rect = d.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+    if i >= d.artboards.len() {
+        return Err(EngineError::Other("no such artboard".into()));
+    }
     Ok(match (art, moving) {
         (false, _) => vec![],
-        (true, false) => d.art_on_artboard(rect, all),
+        (true, false) => d.art_for_artboard_copy(i, all),
         (true, true) => d.art_moving_with(i, all),
     })
 }
 
+/// `arts` (artboard indices with their art) with each artboard's screen print marks group in its
+/// own artboard's entry: another artboard's group lying on one of them goes with its own artboard
+/// when that one is among `arts`, and is left out when it is not. Only the groups on the marks
+/// layer count; a group whose artboard was deleted stays where it is.
+/// `held(i, id)` says group `id` stays put for artboard `i`.
+pub(crate) fn marks_with_owners(
+    d: &vectorcraft_doc::Document,
+    arts: Vec<(usize, Vec<NodeId>)>,
+    held: impl Fn(usize, NodeId) -> bool,
+) -> Vec<(usize, Vec<NodeId>)> {
+    let owners = super::addons::screen_marks_owners(d);
+    if owners.is_empty() {
+        return arts;
+    }
+    let board = |i: usize| d.artboards.get(i).map(|a| a.id);
+    let owner = |id: NodeId| owners.get(&id).copied().filter(|o| d.artboards.iter().any(|a| a.id == *o));
+    let mut moved: Vec<(u32, NodeId)> = vec![];
+    let mut arts: Vec<(usize, Vec<NodeId>)> = arts
+        .into_iter()
+        .map(|(i, art)| {
+            let art = art
+                .into_iter()
+                .filter(|id| match owner(*id) {
+                    Some(o) if Some(o) != board(i) => {
+                        moved.push((o, *id));
+                        false
+                    }
+                    _ => true,
+                })
+                .collect();
+            (i, art)
+        })
+        .collect();
+    for (o, id) in moved {
+        if let Some((i, art)) = arts.iter_mut().find(|(i, _)| board(*i) == Some(o))
+            && !held(*i, id)
+        {
+            art.push(id);
+        }
+    }
+    arts
+}
+
 /// Each of `indices` with the art that goes with it when `art` ([`artboard_art`]), an object
-/// counted once, with the first of them it is on (artboards can overlap).
+/// counted once, with the first of them it is on (artboards can overlap). With `art`, each
+/// artboard takes its own eligible screen print marks group, wherever the group lies.
 pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool, moving: bool) -> Result<Vec<(usize, Vec<NodeId>)>> {
     let mut seen = std::collections::HashSet::new();
     let mut arts = vec![];
     for &i in indices {
-        let art = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
+        let art: Vec<NodeId> = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
         arts.push((i, art));
     }
-    Ok(arts)
+    let d = &s.doc()?.doc;
+    // A move or a cut leaves a group lying on an artboard locked other than its own, as it leaves
+    // other art there, unless locked and hidden art goes too.
+    let held = |i: usize, id: NodeId| moving && !all && d.node(id).is_some_and(|n| d.locked_artboards_except(i).holds(n));
+    if art {
+        for (id, o) in super::addons::screen_marks_copied(d, all) {
+            if let Some((i, own)) = arts.iter_mut().find(|(i, _)| d.artboards.get(*i).is_some_and(|a| a.id == o))
+                && !held(*i, id)
+                && seen.insert(id)
+            {
+                own.push(id);
+            }
+        }
+    }
+    Ok(marks_with_owners(d, arts, held))
 }
 
 /// How far a copy of `rect` moves to sit right of the last artboard (Duplicate Artboards, Paste).
@@ -362,6 +424,7 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
         return Err(EngineError::Other("a document needs at least one artboard".into()));
     }
     if cut {
+        super::layer::refuse_guarded(s, &indices)?;
         refuse_locked(&st.doc, &indices)?;
     }
     let art = st.doc.paint_order(arts.into_iter().flat_map(|(_, a)| a));
@@ -380,6 +443,7 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
         }
     }
     s.clipboard = clip;
+    s.note_copy();
     Ok(json!({"copied": copied}))
 }
 
@@ -393,7 +457,12 @@ pub(crate) fn copy_artboard(d: &mut vectorcraft_doc::Document, i: usize, dv: Vec
     if let Some(id) = d.artboards.get(index).map(|a| a.id) {
         d.copy_artboard_guides(src.id, id, dv);
     }
+    let to = d.artboards.get(index).map(|a| a.id);
     let copies = super::edit::copy_above(d, art, |_, _, c| {
+        // A copy of the artboard's screen print marks belongs to the copy.
+        if let Some(to) = to {
+            let _ = super::addons::retag_screen_marks(c, src.id, to);
+        }
         c.transform(Affine::translate(dv), sc);
         super::object::keep_pixel_aligned(c, sc);
     })?;

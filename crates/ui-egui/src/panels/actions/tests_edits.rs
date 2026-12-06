@@ -203,6 +203,29 @@ fn options_with_a_field_that_is_not_an_index_change_nothing() {
     }
 }
 
+#[test]
+fn stale_action_options_do_not_rename_the_copy_that_took_its_index() {
+    let mut app = app_with_sets();
+    crate::dialogs::action_set_options::open_action(&mut app, 1, 1);
+    set_dialog::<SetOptionsDialog>(&mut app, "name", json!("Wrong target"));
+    assert_eq!(app.run(DUPLICATE, json!({"set": 1, "action": 0})).unwrap(), json!({"set": 1, "action": 1}));
+    let before = action_names(&app, 1);
+    assert!(confirm_dialog::<SetOptionsDialog>(&mut app).is_err(), "an index taken by a copy must refuse OK");
+    assert!(is_open::<SetOptionsDialog>(&app));
+    assert_eq!(action_names(&app, 1), before);
+}
+
+#[test]
+fn stale_set_options_do_not_rename_the_set_that_took_its_index() {
+    let mut app = app_with_sets();
+    crate::dialogs::action_set_options::open(&mut app, 1);
+    set_dialog::<SetOptionsDialog>(&mut app, "name", json!("Wrong target"));
+    app.ui.actions.delete_set("Mine").unwrap();
+    assert!(confirm_dialog::<SetOptionsDialog>(&mut app).is_err(), "an index taken by the next set must refuse OK");
+    assert!(is_open::<SetOptionsDialog>(&app));
+    assert_eq!(set_names(&app), ["Default Actions", "Other"]);
+}
+
 /// `ui.actionSet.delete` moves the panel's selected action down with its set, and clears it
 /// when its set is deleted.
 #[test]
@@ -902,8 +925,12 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
 /// artboard to both.
 #[test]
 fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
+    // The View menu's proof items change the whole process's proof view.
+    let _view = crate::testing::DefaultProofView::new();
+    // A new app for each item, all in one window.
+    let window = crate::testing::window_context();
     for item in crate::menus::insertable_items(false, &crate::menus::Listed::default()) {
-        let (mut app, _) = app_with_three_moves();
+        let (mut app, _) = three_moves_in(new_app_in(&window));
         app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": item.command, "params": item.params})).unwrap();
         let held = steps(&app, 0, 0)[3].1.clone();
         let start = app.session.journal.len();
@@ -1316,4 +1343,18 @@ fn insert_select_object_refuses_bad_params_and_changes_nothing() {
         assert_eq!(steps(&app, 0, 0).len(), 3, "{params}");
     }
     assert!(app.run(INSERT_SELECT_OBJECT, place(json!({"note": "x".repeat(1024)}))).is_ok(), "1,024 bytes goes in");
+}
+
+/// The panel menu's Reset Actions asks in the dialog whose `key` the params text of [`RESET`] names, as `ui.inspect`
+/// lists it.
+#[test]
+fn reset_params_text_names_the_question_key_ui_inspect_lists() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == RESET).expect("registered").3;
+    let mut app = new_app();
+    edits::ask_reset(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, "actionsQuestion");
+    assert!(doc.contains(&format!("dialog `{key}`")), "Reset Actions opens `{key}`, which the params text of {RESET} does not name");
 }
