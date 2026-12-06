@@ -48,6 +48,7 @@ mod containers;
 mod css;
 mod curvature_circle;
 mod cut;
+mod cutjob;
 mod dashalign;
 pub(super) mod dcs;
 mod delete_keeps_joined;

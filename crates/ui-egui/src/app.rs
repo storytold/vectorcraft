@@ -162,6 +162,7 @@ impl VectorcraftApp {
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),
+                font_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 hover_cursor: None,

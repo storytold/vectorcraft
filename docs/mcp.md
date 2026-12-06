@@ -1621,7 +1621,7 @@ Export As PDF continues in the Save PDF dialog with Use Artboards on or off; wit
 Artboards section and the page is the bounds of the visible art. `document.exportSelection` run in the app with no
 params or `{}` (a shortcut, or an automation call) opens the save panel, and the picked format's options dialog
 follows as after Export As: Save PDF without its Artboards section, SVG Options without its artboards, the raster
-options, EPS Options, DXF Options without Export Selected Art Only, Text Export Options with Selection Only on, or an
+options, EPS Options, DXF Options and DWG Options without Export Selected Art Only, Text Export Options with Selection Only on, or an
 exporter plug-in's parameters. Other formats are written at once. OK writes the selection alone, cropped to it, as
 `document.exportSelection` writes it, with the chosen options. While a dialog is open the call returns `null`, and
 OK returns what `file.exportAs` returns, which has no `format` or `bounds` (Text Export Options: `{path}`). Any
@@ -13923,6 +13923,70 @@ pen when that art draws nothing. When the export refuses the options or the artb
 chosen and the dialog shows why. OK checks the options and the artboard choice, and remembers the options for the
 next export; a canceled save panel writes nothing and keeps the options remembered before. When another document has
 become the active one since the dialog opened, OK closes it and writes nothing.
+
+## Cut jobs
+
+`cut.preview` and `cut.export` plan how a vinyl cutter or pen plotter cuts the selected objects, or the objects
+`ids` names. They walk groups, compound paths and layers down to their paths and cut each visible path once along
+its line: a filled shape is its closed outline and a stroked path is its center line. Guides and hidden objects are
+left out. Clipping masks, opacity masks, live effects and compound shapes are not applied: a clip group's art and
+its clipping path are cut whole, masked art is cut whole, a path with effects is cut along its own line, and each
+path of a compound shape is cut along its own line, each with a warning. Type,
+placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents are left out too, each kind
+with a warning; create outlines or expand them to cut them. Curves become straight moves no further
+than `tolerance` mm from the curve on the media (default 0.05, from 0.005 to 1), measured after `scale`. Neither
+command changes the document or records an undo step.
+
+The layout is in millimeters, `x` right and `y` down from the media's top-left corner. The design is scaled
+(`scale`, default 1, from 0.01 to 100), flipped (`mirrorHorizontal`, `mirrorVertical`) and turned `rotation`
+degrees clockwise (from -360 to 360) about the center of its box. Then the top-left corner of the result's box, or
+its center with `origin: "center"`, is moved to `position` (default `[0, 0]`). `copies` (default 1, from 1 to
+1,000) repeat the design in rows of `columns` (default: every copy in one row), each copy its box's width plus
+`spacing` mm (default 5) right of the one before, and each row its box's height plus `spacing` below the one before.
+
+A path is cut only after every path that lies inside it, for example a letter's counter before the letter and a
+part's holes before the part, by the rule HP-GL export's `insideFirst` uses. Of the paths free to cut, the next is
+the one that starts nearest where the blade stopped, starting from the media's origin: an open path may be cut from
+its other end, and a closed path starts at its own first point. `passes` (default 1, from 1 to 10) cuts each path
+that many times in a row, and `overcut` (default 0, up to 2 mm) runs the blade that far past each corner where the
+path turns by more than 30° and back. Finding which paths lie inside others and picking the nearest next path each have a work budget
+of 200 million comparisons. When picking runs out of it, the rest of the paths keep the order they came in, each
+still after the paths inside it. When finding the paths inside others runs out of it, every path keeps the order it
+came in. Both cases add a warning.
+
+`mediaWidth`, `mediaLength` (mm, from 1 to 100,000), `maxPasses` and `maxOvercut` give a machine's limits. A job
+whose toolpaths, overcut included, reach past the media's width or length, or left of or above its top-left corner,
+is refused, and so is one with more passes or a larger overcut than the machine takes. A limit left out is not
+checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
+
+`cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
+moves from the program's origin to the first path and from the end of each path to the start of the next, both in
+document points (the first copy lies over the art and the others beside it). The origin is the one `cut.export`
+writes in `language`: for `"hpgl"` (the default) the bottom-left corner its `y` is measured up from, and for `"gpgl"`
+the media's top-left corner. With `"gpgl"` the travel also holds the closing move below the cut that `cut.export`
+writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths cut, each copy counted and the passes not), `cutLength` and
+`travelLength` in mm, `seconds` at `speed` mm per second (default 100, from 1 to 10,000) for both cutting and travel,
+`bounds` (`[x0, y0, x1, y1]` on the media, mm) and `warnings`. The `seconds` of `cut.export` count its language's travel
+the same way.
+
+`cut.export` takes the same keys and writes the job to `path` in `language`: `"hpgl"` (the default: `IN;`, `SP1;`,
+then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's
+left edge and `y` up from the media's bottom edge when `mediaLength` is given, else from the lowest point the cut
+reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
+[book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146))
+or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
+followed by ETX, then a move below the cut, as the
+[GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
+describes; the cutter's panel must be set to 0.1 mm steps). An HP-GL job with a coordinate outside -32,768 to 32,767
+units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
+with a coordinate that, rounded to the language's units, falls outside `mediaWidth` or `mediaLength` is refused. Without
+`path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
+ranges, layout and order rules above are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"cut.preview","params":{"position":[10,10],"copies":4,"columns":2,"mediaWidth":300}}}
+{"name":"run_command","arguments":{"command":"cut.export","params":{"path":"/tmp/decal.plt","rotation":90,"mirrorHorizontal":true,"passes":2,"overcut":0.5,"position":[5,5]}}}
+```
 
 ## TIFF, BMP and Targa export
 
