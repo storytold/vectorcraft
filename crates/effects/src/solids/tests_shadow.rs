@@ -344,6 +344,7 @@ fn a_shadowed_3d_object_builds_each_solid_once() {
 
 /// The shadow of the faces Extrude & Bevel, Inflate and Rotate kept when they drew their solids,
 /// to the bit: the shadow [`cast_shadow`] casts from solids built for the shadow alone.
+/// Object-level art keeps the default combined render plan.
 #[test]
 fn the_shadow_cast_from_the_solids_drawn_is_the_shadow_of_solids_built_for_it() {
     for id in [EXTRUDE, INFLATE, ROTATE] {
@@ -356,7 +357,7 @@ fn the_shadow_cast_from_the_solids_drawn_is_the_shadow_of_solids_built_for_it() 
                     let (path, rule) = profile(&n).unwrap();
                     vec![Profile { path, rule, items: solid_paint_sources(&n).1, opacity: 1.0, scopes: vec![] }]
                 };
-                let (drawn, _) = art_for(None, &n, std::slice::from_ref(fx), &shapes, Build::Vector, &mut None).unwrap();
+                let (drawn, _) = art_for(None, &n, std::slice::from_ref(fx), &shapes, Build::Vector, false, &mut None).unwrap();
                 let p = crate::merged_params(&fx.id, &fx.params);
                 let (caster, settings, cast) = cast_shadow(&fx.id, &p, &shapes).unwrap().unwrap();
                 let alone = shadow::scoped_art(n.id, &caster, settings, cast, has_masks(&shapes));

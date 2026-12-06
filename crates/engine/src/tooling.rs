@@ -254,7 +254,7 @@ impl Session {
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
     /// Selection, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection, which
     /// selects whole objects, does not.
-    fn picks_mesh_points(id: &str) -> bool {
+    pub fn picks_mesh_points(id: &str) -> bool {
         matches!(id, "mesh" | "directSelection" | "lasso" | "polygonalLasso" | "eyedropper")
     }
 

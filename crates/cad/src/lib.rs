@@ -39,7 +39,7 @@ use vectorcraft_geom::Rect;
 
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;
-pub use import::{DxfInfo, ImportOptions, Imported, import, info, is_dxf};
+pub use import::{DxfInfo, ImportOptions, Imported, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs, import, import_with, info, is_dxf};
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;

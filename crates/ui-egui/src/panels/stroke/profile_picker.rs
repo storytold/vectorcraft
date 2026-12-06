@@ -1,7 +1,7 @@
 //! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
 //! profile list with built-in labels and captionless user-added thumbnails, rows that drag to a new
-//! place below Uniform, a right-click Delete Profile on saved rows, and a footer bar with Add to
-//! Profiles…, Delete Profile, and Reset Profiles.
+//! place below Uniform, a right-click Rename… (in place) and Delete Profile on saved rows, and a
+//! footer bar with Add to Profiles…, Delete Profile, and Reset Profiles.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -16,7 +16,7 @@ use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
     LeadOnOpen, LeadSource, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
-    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _,
+    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
 };
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
@@ -147,7 +147,7 @@ pub(super) struct ProfileOption {
     pub label: String,
     /// Profile silhouette samples (`None` for Uniform).
     pub points: Option<Vec<ProfileSample>>,
-    /// Built-in profiles keep their text captions in the dropdown and cannot be deleted.
+    /// Built-in profiles keep their text captions in the dropdown and cannot be renamed or deleted.
     pub built_in: bool,
 }
 
@@ -159,11 +159,15 @@ pub(super) struct ProfileActions {
     pub can_reset: bool,
 }
 
-/// A management action requested by the dropdown footer, a saved row's menu or a row drag.
+/// A management action requested by the dropdown footer, a saved row's menu, a saved row's rename field or a row drag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProfileAction {
     Add,
     Delete(Option<String>),
+    Rename {
+        name: String,
+        to: String,
+    },
     Reset,
     /// Move the profile `name` to place `to` among the rows after Uniform (`stroke.widthProfile.move`).
     Move {
@@ -208,6 +212,11 @@ struct PickerMemory {
     reveal_on_open: Option<String>,
     /// Whether a preview proposal was issued during this open popup session.
     previewed: bool,
+    /// Whether a row of the list drew with its rename field open in this pass.
+    renaming: bool,
+    /// The old and new names of a rename committed in the last pass that had list events: once the rename is applied,
+    /// the lead moves to the new name's row.
+    renamed: Option<(String, String)>,
 }
 
 /// The Profile drop-down: the width profile list, with a footer that adds the stroke's profile, deletes a saved one
@@ -470,6 +479,7 @@ impl Component for ProfileSelect {
         if fresh {
             let mem = cx.memory::<PickerMemory>();
             mem.menu = None;
+            mem.renamed = None;
             if mem.reveal_on_open.is_none() {
                 mem.previewed = false;
             }
@@ -531,18 +541,43 @@ impl Component for ProfileSelect {
 
 impl ProfileSelect {
     fn handle_list_events(&mut self, cx: &mut Cx<'_, Self>, popup: PopupHandle, events: &[CollectionEvent<ProfileRowKey, RowEvent>]) {
+        if events.is_empty() {
+            return;
+        }
+        // While a row's rename field is open, and in the passes that open and end it, the keys belong to the field. Opening
+        // it moves the lead to the row as an arrow key does, the Enter that ends it (with or without a new name) also
+        // reaches the list as an activation, and in the pass after a rename the lead moves from the old name to the new
+        // one; none of these picks a profile.
+        let renaming = cx.memory::<PickerMemory>().renaming || events.iter().any(|event| matches!(event, CollectionEvent::Rename(_)));
+        // A refused rename leaves the old name listed, and the lead has no new row to move to.
+        let renamed = cx.memory::<PickerMemory>().renamed.take().filter(|(from, _)| self.option(from).is_none()).map(|(_, to)| to);
         for event in events {
             match event {
-                CollectionEvent::LeadMoved { key: ProfileRowKey::Profile(key), by: LeadSource::Keys } => {
+                CollectionEvent::LeadMoved { key: ProfileRowKey::Profile(key), by: LeadSource::Keys }
+                    if !renaming && renamed.as_ref() != Some(key) =>
+                {
                     cx.memory::<PickerMemory>().previewed = true;
                     cx.propose(key.clone());
                 }
+                CollectionEvent::Activate(ProfileRowKey::Profile(_)) if renaming => {}
                 CollectionEvent::Activate(ProfileRowKey::Profile(key))
                 | CollectionEvent::Item(ProfileRowKey::Profile(key), RowEvent::ThumbClicked { .. }) => {
                     cx.propose(key.clone());
                     cx.commit();
                     cx.memory::<PickerMemory>().previewed = false;
                     popup.close(cx);
+                }
+                CollectionEvent::Rename(edit) => {
+                    let ended = matches!(edit.phase(), Some(GesturePhase::Commit) | None);
+                    if let Some(rename) = edit.value().filter(|_| ended)
+                        && let ProfileRowKey::Profile(key) = &rename.key
+                    {
+                        let to = rename.name.trim();
+                        if !to.is_empty() && to != key {
+                            cx.memory::<PickerMemory>().renamed = Some((key.clone(), to.to_owned()));
+                            self.action = Some(ProfileAction::Rename { name: key.clone(), to: to.to_owned() });
+                        }
+                    }
                 }
                 // `to` counts the rows left once the dragged one is out, Uniform and the divider among them.
                 CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => {
@@ -575,6 +610,7 @@ fn show_popup_body(
     let mut footer_action = None;
     let mut events = Vec::new();
     let mut list_resp = None;
+    let mut renaming_row = false;
 
     let label = cx.label();
     let rows = ProfileRows { entries: &picker.entries, separator: picker.has_separator() };
@@ -595,7 +631,9 @@ fn show_popup_body(
                 .hover_lead(HoverLead::Lead)
                 .activate(ActivateOn::Click)
                 .lead_on_open(LeadOnOpen::First)
-                .selection(Bind::given(view.selection.clone()));
+                .selection(Bind::given(view.selection.clone()))
+                .rename(true)
+                .can_rename(|key: &ProfileRowKey| key.profile().is_some_and(|id| view.saved.contains(id)));
             if rows.separator {
                 list = list
                     .can_drag(|key: &ProfileRowKey| key.is_reorderable())
@@ -607,6 +645,7 @@ fn show_popup_body(
             }
 
             let out = list.show_items(ui, &rows, &mut |key, icx| {
+                renaming_row |= icx.row.renaming;
                 let ProfileRowKey::Profile(id) = key else {
                     return ListRow::separator();
                 };
@@ -632,9 +671,10 @@ fn show_popup_body(
             list_resp = Some(out.response);
         });
 
+    cx.memory::<PickerMemory>().renaming = renaming_row;
     let list_response = list_resp.unwrap_or_else(|| ui.response().clone());
     for event in &events {
-        // Only a saved row has a menu: its one item deletes it, and a built-in can't be deleted.
+        // Only a saved row has a menu, to rename or delete it: a built-in can't be renamed or deleted.
         if let CollectionEvent::ContextMenu(request) = event
             && let Some(id) = request.key.profile()
             && view.saved.contains(id)
@@ -642,7 +682,7 @@ fn show_popup_body(
             cx.memory::<PickerMemory>().menu = Some(id.to_owned());
         }
     }
-    let menu_action = show_row_menu(ui, cx, picker, &list_response);
+    let menu_action = show_row_menu(ui, cx, picker, &list_response, view.list_id);
     (events, footer_action, menu_action)
 }
 
@@ -664,7 +704,13 @@ fn show_footer(ui: &mut egui::Ui, actions: ProfileActions) -> Option<ProfileActi
     }
 }
 
-fn show_row_menu(ui: &mut egui::Ui, cx: &mut Cx<'_, ProfileSelect>, picker: &ProfileSelect, anchor: &Response) -> Option<ProfileAction> {
+fn show_row_menu(
+    ui: &mut egui::Ui,
+    cx: &mut Cx<'_, ProfileSelect>,
+    picker: &ProfileSelect,
+    anchor: &Response,
+    list_id: egui::Id,
+) -> Option<ProfileAction> {
     let target = cx.memory::<PickerMemory>().menu.clone()?;
     let Some(entry) = picker.option(&target).filter(|e| !e.built_in) else {
         cx.memory::<PickerMemory>().menu = None;
@@ -673,12 +719,18 @@ fn show_row_menu(ui: &mut egui::Ui, cx: &mut Cx<'_, ProfileSelect>, picker: &Pro
     let title = entry.label.clone();
 
     let mut action = None;
+    let mut rename = false;
     let shown = Menu::context(title, anchor).show(ui, |ui, _| {
+        rename = MenuItem::new(tl!("Rename…")).show(ui).ran;
         if MenuItem::new(tl!("Delete Profile")).show(ui).ran {
             action = Some(ProfileAction::Delete(Some(target.clone())));
         }
     });
-    if action.is_some() || shown.closed.is_some() {
+    // The list opens the row's rename field at its next pass; the commit comes back as `CollectionEvent::Rename`.
+    if rename {
+        request_rename(ui.ctx(), list_id, &ProfileRowKey::Profile(target));
+    }
+    if action.is_some() || rename || shown.closed.is_some() {
         cx.memory::<PickerMemory>().menu = None;
     }
     action
