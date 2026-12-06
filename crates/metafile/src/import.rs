@@ -95,12 +95,9 @@ pub(crate) fn import_pict(bytes: &[u8]) -> Result<crate::Picture, String> {
 }
 
 /// The longer side of a CGM picture without a metric scale, points (8 inches).
-#[cfg(feature = "cgm")]
 const CGM_SIDE: f64 = 576.0;
 
 /// Read the first picture of a binary CGM (ISO/IEC 8632-3) through `craft_metafile`.
-/// `craft_metafile::parse_cgm` comes with craft-libs#5410, so this waits on the `cgm` feature.
-#[cfg(feature = "cgm")]
 pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
     let cgm = craft_metafile::parse_cgm(bytes, CGM_SIDE).map_err(|e| e.to_string())?;
     let n = cgm.notes;
@@ -113,6 +110,11 @@ pub(crate) fn import_cgm(bytes: &[u8]) -> Result<crate::Picture, String> {
         (n.restricted_text, "restricted text was set at its character height without fitting it to its box"),
         (n.character_spacing, "character spacing was not applied"),
         (n.text_cut, "text past 16,384 characters in one string was cut"),
+        (n.fonts_cut, "fonts past the first 256 of the font list were not read: their text uses the default font"),
+        (n.append_attributes, "appended text that followed a change to the text's look was set as its text began"),
+        (n.text_alignment, "text with continuous alignment was aligned left or on its baseline"),
+        (n.marker_types, "markers of types other than dot, plus, asterisk, circle and cross were drawn as plus signs"),
+        (n.unsupported_char_set, "text in a character set other than ASCII, Latin-1, UTF-8 and UTF-16 was read as Latin-1"),
     ];
     p.warnings.extend(notes.iter().filter(|(on, _)| *on).map(|(_, w)| (*w).to_string()));
     if n.damaged_elements > 0 {
