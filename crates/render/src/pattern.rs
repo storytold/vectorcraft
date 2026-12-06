@@ -373,7 +373,7 @@ impl Renderer {
         self.group(ctx, f, comp, &mut |r, c, fr| {
             for o in offsets {
                 let moved = Affine::translate(*o);
-                let frame = Frame { view: fr.view * moved, visible: fr.visible - *o, output: fr.output * moved, ..*fr };
+                let frame = Frame { exact_pans: true, view: fr.view * moved, visible: fr.visible - *o, output: fr.output * moved, ..*fr };
                 for a in children {
                     r.draw_arc(c, &frame, a);
                 }
@@ -393,7 +393,9 @@ impl Renderer {
             let dim = (def.dim_copies / 100.0).clamp(0.0, 1.0);
             let (before, after) = def.preview_offsets_dimmed_sides();
             self.draw_dimmed_pattern_copies(ctx, f, dim, &before, &children);
-            self.draw_arc(ctx, f, layer);
+            // The tile and its copies share the art's raster cache, so each draws at its own pixel phase.
+            let frame = Frame { exact_pans: true, ..*f };
+            self.draw_arc(ctx, &frame, layer);
             self.draw_dimmed_pattern_copies(ctx, f, dim, &after, &children);
         } else {
             self.draw_arc(ctx, f, layer);

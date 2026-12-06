@@ -185,12 +185,13 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
             if let Some(k) = supersample_factor(w, h) {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, exact_pans, k, patch);
+                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, true, k, patch);
                 self.hairline = hairline;
                 let mut pixels = P::blank(w as usize * h as usize);
                 downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());

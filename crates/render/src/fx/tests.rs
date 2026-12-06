@@ -9,205 +9,6 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
-/// Paints sampled without bilinear smoothing require the grid through appearance items,
-/// descendants and opacity masks. Dither applies only to fills and excludes freeform gradients.
-#[test]
-fn reads_follow_gradient_paint_grids() {
-    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint};
-    use vectorcraft_doc::{AppearanceItem, FillLayer, OpacityMask, StrokeLayer};
-
-    for kind in GradientKind::ALL {
-        for dither in [false, true] {
-            for fill in [false, true] {
-                for empty in [false, true] {
-                    let mut gradient = Gradient { kind, dither, ..Default::default() };
-                    if empty {
-                        gradient.stops.clear();
-                    }
-                    let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
-                    let item = if fill { AppearanceItem::Fill(FillLayer::new(paint)) } else { AppearanceItem::Stroke(StrokeLayer::new(paint, 2.0)) };
-                    let mut d = doc_with(Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK, vec![]);
-                    let id = d.layers[0].children().unwrap()[0].id;
-                    // Keep the tested paint above a separate appearance item.
-                    d.node_mut(id).unwrap().appearance.items.push(item);
-                    let expected = !empty && kind != GradientKind::Freeform && (kind == GradientKind::Diamond || (fill && dither));
-                    let what = format!("{kind:?}, dither {dither}, fill {fill}, empty {empty}");
-                    assert_eq!(super::Reads::of(d.node(id).unwrap()).grid, expected, "object: {what}");
-                    assert_eq!(super::Reads::of(&d.layers[0]).grid, expected, "descendant: {what}");
-                    let mut masked = Node::group(d.alloc_id(), vec![]);
-                    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(d.node(id).unwrap().clone(), true)));
-                    assert_eq!(super::Reads::of(&masked).grid, expected, "opacity mask: {what}");
-                    let n = d.node_mut(id).unwrap();
-                    match n.appearance.items.last_mut().unwrap() {
-                        AppearanceItem::Fill(f) => f.visible = false,
-                        AppearanceItem::Stroke(s) => s.visible = false,
-                    }
-                    assert!(!super::Reads::of(n).grid, "hidden item: {what}");
-                    {
-                        let mut extras = masked.extras_mut();
-                        Arc::make_mut(&mut extras.mask.as_deref_mut().unwrap().art).visible = false;
-                    }
-                    assert_eq!(super::Reads::of(&masked).grid, expected, "hidden mask root: {what}");
-                    let n = d.node_mut(id).unwrap();
-                    match n.appearance.items.last_mut().unwrap() {
-                        AppearanceItem::Fill(f) => f.visible = true,
-                        AppearanceItem::Stroke(s) => s.visible = true,
-                    }
-                    n.visible = false;
-                    assert!(!super::Reads::of(n).grid, "hidden object: {what}");
-                    assert!(!super::Reads::of(&d.layers[0]).grid, "hidden descendant: {what}");
-                }
-            }
-        }
-    }
-}
-
-/// A visible blend with two or more keys reads the grid paints of hidden keys and of hidden
-/// children of its keys. A hidden blend and a blend with one key read neither.
-#[test]
-fn reads_follow_hidden_blend_key_grids() {
-    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint};
-    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId, NodeKind};
-
-    let key = |dither, visible| {
-        let gradient = Gradient { kind: GradientKind::Linear, dither, ..Default::default() };
-        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
-        let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
-        n.visible = visible;
-        Arc::new(n)
-    };
-    let blend = |children, visible| {
-        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
-        let mut n = Node::new(NodeId(0), NodeKind::Blend { children, spec });
-        n.visible = visible;
-        n
-    };
-    for grouped in [false, true] {
-        for (dither, key_visible, blend_visible, expected) in [(true, false, true, true), (true, true, false, false), (false, false, true, false)] {
-            let mut children = vec![key(dither, key_visible), key(false, true)];
-            if grouped {
-                children = children.into_iter().map(|n| Arc::new(Node::group(NodeId(0), vec![n]))).collect();
-            }
-            let n = blend(children, blend_visible);
-            assert_eq!(super::Reads::of(&n).grid, expected, "grouped {grouped}, dither {dither}, key {key_visible}, blend {blend_visible}");
-        }
-    }
-
-    let hidden_child = Arc::new(Node::group(NodeId(0), vec![key(true, false)]));
-    let n = blend(vec![hidden_child, Arc::new(Node::group(NodeId(0), vec![]))], true);
-    assert!(super::Reads::of(&n).grid, "every node under a blend with two keys counts");
-    let n = blend(vec![key(true, false)], true);
-    assert!(!super::Reads::of(&n).grid, "a single key produces no intermediate steps");
-}
-
-/// Torn Edges filters raster-grid gradient content again after a fractional pan and reuses
-/// content painted with an undithered linear gradient.
-#[test]
-fn fractional_pans_filter_gradient_grids_and_reuse_analytic_gradient_rasters() {
-    use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint};
-
-    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
-    for (kind, dither, reuse) in [(GradientKind::Linear, true, false), (GradientKind::Diamond, false, false), (GradientKind::Linear, false, true)] {
-        let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::BLACK, vec![("sketch.tornEdges", json!({}))]);
-        let id = d.layers[0].children().unwrap()[0].id;
-        let gradient = Gradient { kind, dither, ..Default::default() };
-        *d.node_mut(id).unwrap().appearance.items[0].paint_mut() = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
-        let mut r = Renderer::new();
-        let _ = r.render(&d, 1280, 800, view, &opts);
-        let kept = r.pixel_fx.values().find(|e| e.node.id() == id).unwrap();
-        assert!(kept.k < 1.0 && kept.pan.is_some() && kept.view.is_none(), "a lower-resolution whole-object raster");
-        let image = kept.image.clone();
-        let panned = Affine::translate((0.5, 0.5)) * view;
-        let pixels = r.render(&d, 1280, 800, panned, &opts).pixels;
-        assert_eq!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), reuse, "{kind:?}, dither {dither}");
-        if !reuse {
-            assert!(pixels == Renderer::new().render(&d, 1280, 800, panned, &opts).pixels, "{kind:?}, dither {dither}: fresh filtering");
-        }
-    }
-}
-
-/// A hidden opacity-mask root, and the visible children of a hidden mask root, read what the
-/// same visible art reads.
-#[test]
-fn hidden_mask_roots_read_what_visible_mask_roots_read() {
-    use super::Reads;
-    use vectorcraft_doc::color::{Gradient, GradientPaint};
-    use vectorcraft_doc::text::{CharStyle, TextObject};
-    use vectorcraft_doc::{GradientMesh, ImageObject, LinkInfo, NodeKind, OpacityMask, PlacedDocument};
-
-    let mut d = Document::new(100.0, 100.0);
-    let base =
-        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient { dither: true, ..Default::default() })));
-    let mut painted = base.clone();
-    *painted.appearance.items[0].paint_mut() = gradient.clone();
-    let mut patterned = base.clone();
-    *patterned.appearance.items[0].paint_mut() = vectorcraft_doc::pattern::pattern_paint("Tile");
-    let mut brushed = base.clone();
-    brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
-    brushed.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
-    let mut plugin = base.clone();
-    plugin.appearance.effects.push(Effect { id: "plugin.test.mask-reads".into(), params: json!({}), visible: true });
-    let mut grid_effect = base.clone();
-    grid_effect.appearance.effects.push(Effect { id: "video.deinterlace".into(), params: json!({}), visible: true });
-    let style = CharStyle { fill: gradient, ..Default::default() };
-    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 20.0), "Mask", style))));
-    let mesh =
-        Node::new(d.alloc_id(), NodeKind::Mesh(GradientMesh::from_surface(2, 2, &|u, v| Point::new(u * 20.0, v * 20.0), &|_, _| Color::BLACK)));
-    let image = Node::new(
-        d.alloc_id(),
-        NodeKind::Image(Box::new(ImageObject {
-            key: "mask".into(),
-            width: 20,
-            height: 20,
-            xf: Affine::IDENTITY,
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        })),
-    );
-    let placed = Node::new(
-        d.alloc_id(),
-        NodeKind::PlacedDocument(Box::new(PlacedDocument {
-            link: LinkInfo::new("/art/mask.vectorcraft"),
-            key: "mask".into(),
-            bounding: false,
-            page_box: Default::default(),
-            width: 20.0,
-            height: 20.0,
-            xf: Affine::IDENTITY,
-            placement: Default::default(),
-        })),
-    );
-    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
-    for (name, mut art) in [
-        ("gradient", painted),
-        ("pattern", patterned),
-        ("brush", brushed),
-        ("plugin", plugin),
-        ("grid effect", grid_effect),
-        ("text", text),
-        ("mesh", mesh),
-        ("image", image),
-        ("placed document", placed),
-        ("symbol", symbol),
-    ] {
-        let mut masked = base.clone();
-        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
-        let expected = Reads::of(&masked);
-        assert_ne!(expected, Reads::default(), "{name}: the visible mask contributes reads");
-        art.visible = false;
-        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art.clone(), true)));
-        assert_eq!(Reads::of(&masked), expected, "{name}: the hidden mask root still draws");
-        art.visible = true;
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
-        group.visible = false;
-        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(group, true)));
-        assert_eq!(Reads::of(&masked), expected, "{name}: visible children of a hidden mask root still draw");
-    }
-}
-
 /// Placed documents, symbol art and brushed strokes follow progressive bitmap readiness.
 /// Plain images and paths painted only with patterns keep their rasters when a bitmap is ready.
 #[test]
@@ -280,6 +81,65 @@ fn reads_follow_images_in_brush_and_symbol_art() {
 
     let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
     assert!(Reads::of(&symbol).images, "a symbol instance reads images");
+}
+
+/// Hidden opacity-mask roots and their children retain every external dependency of their art.
+#[test]
+fn hidden_mask_roots_read_plugins_images_and_text() {
+    use super::Reads;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{ImageObject, LinkInfo, NodeKind, OpacityMask, PlacedDocument};
+
+    let mut d = Document::new(100.0, 100.0);
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "mask-image".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 20.0), "Mask", CharStyle::default()))));
+    let mut plugin =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    plugin.appearance.effects = vec![Effect { id: "plugin.test.render.mask-reads".into(), params: json!({}), visible: true }];
+    let pattern = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0),
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Stamp".into());
+    let brush = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (20.0, 20.0).into()), appearance);
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+    let placed = Node::new(
+        d.alloc_id(),
+        NodeKind::PlacedDocument(Box::new(PlacedDocument {
+            link: LinkInfo::new("/art/card.vectorcraft"),
+            key: "mask-placed".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        })),
+    );
+    let mut fixtures = vec![plugin, image, text, pattern, brush, symbol, placed];
+    fixtures.push(Node::group(d.alloc_id(), fixtures.iter().cloned().map(Arc::new).collect()));
+    for art in fixtures {
+        let expected = Reads::of(&art);
+        assert!(expected.any(), "the mask art reads external resources");
+        let mut masked = Node::group(d.alloc_id(), vec![]);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        assert_eq!(Reads::of(&masked), expected, "visible mask roots retain the art's reads");
+        Arc::make_mut(&mut masked.extras_mut().mask.as_deref_mut().unwrap().art).visible = false;
+        assert_eq!(Reads::of(&masked), expected, "hidden mask roots retain every read of the visible art");
+    }
 }
 
 /// Editing a symbol in a pattern's art filters an object again after a whole-pixel pan when a
@@ -2369,6 +2229,44 @@ fn panned_region_inks_filter_whole_object_rasters_again() {
     assert!(inks == Renderer::new().render_region_inks(&d, panned, 64.0, &opts), "the ink amounts match a fresh renderer's");
 }
 
+/// A fractional group shadow leaves its child's lower-resolution Torn Edges raster at the foreground's own phase on the first frame.
+#[test]
+fn a_fractional_group_shadow_keeps_the_foreground_at_its_own_phase() {
+    // The bar exceeds the child's raster side limit while keeping its pixel buffer small.
+    let mut d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let layer = d.layers[0].id;
+    let child = d.layers[0].children().unwrap()[0].clone();
+    let child_id = child.id;
+    d.remove(child_id).unwrap();
+    let mut group = Node::group(d.alloc_id(), vec![child]);
+    group.appearance.effects = vec![Effect {
+        id: "stylize.dropShadow".into(),
+        // At this zoom the shadow moves the source by 19.2 and 12.8 device pixels.
+        params: json!({"x": 0.3, "y": 0.2, "blur": 0}),
+        visible: true,
+    }];
+    d.insert(Some(layer), 0, group).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((4500.0, 64.0)) * Affine::scale(64.0) * Affine::translate((-1100.0, -100.5));
+    let mut r = Renderer::new();
+    // Keep the filter layer on the caller's grid so only the shadow offset changes its phase.
+    r.threads = 0;
+    // Even cropped to this view, the unblurred shadow exceeds its 8192-pixel raster side limit.
+    let before = super::renderer::silhouettes();
+    let pixels = r.render(&d, 9000, 128, view, &opts).pixels;
+    assert_eq!(super::renderer::silhouettes() - before, 1, "the shadow draws its source once");
+    assert!(r.shadows.is_empty(), "the shadow uses a filter layer instead of a shadow raster");
+    assert!(
+        r.pixel_fx.values().any(|e| e.node.id() == child_id && e.k < 1.0 && e.view.is_none() && e.pan.is_some()),
+        "the child keeps a lower-resolution whole-object raster"
+    );
+    let exact = RenderOptions { skip_templates: true, ..opts };
+    let mut fresh = Renderer::new();
+    fresh.threads = 0;
+    let expected = fresh.render(&d, 9000, 128, view, &exact).pixels;
+    assert!(pixels == expected, "the first frame renders the shadow source and foreground at their own phases");
+}
+
 /// The canvas centers its view on a document point and pans by moving that point by the pan's
 /// device pixels over the scale, here across and down in turn. At scales from 50 to 120, with
 /// centers on whole points and between them, each whole-pixel pan keeps the raster's origin, scale
@@ -2462,29 +2360,104 @@ fn a_pan_by_part_of_a_pixel_draws_the_lower_resolution_raster_of_the_whole_objec
     }
 }
 
-/// At 6400% a default Glowing Edges effect filters again after pans by part of a pixel and matches
-/// a fresh renderer exactly.
-#[test]
-fn fractional_pans_filter_the_default_glowing_edges_raster_again() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("stylize.glowingEdges", json!({}))]);
-    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-    let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
-    let mut r = Renderer::new();
-    let _ = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
-    let kept = r.pixel_fx.values().next().unwrap();
-    assert!(kept.k < 1.0 && kept.pan.is_some() && kept.view.is_none(), "a raster of the whole object at a lower resolution");
-    assert!(!kept.inputs.reads.grid, "the root's Glowing Edges effect uses the raster chain's pixel size");
-    let mut image = kept.image.clone();
-    let pans = [(0.5, 0.0), (0.0, 0.5), (40.25, -0.75), (-0.3, 12.6)];
-    for (dx, dy) in pans {
-        let pixels = r.render(&d, 1280, 800, view(dx, dy), &opts).pixels;
-        let draws_kept = r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image));
-        assert!(!draws_kept, "a pan of ({dx}, {dy}) px filters the preceding raster again");
-        assert_eq!(r.pixel_fx.len(), 1);
-        let fresh = Renderer::new().render(&d, 1280, 800, view(dx, dy), &opts).pixels;
-        assert!(pixels == fresh, "a pan of ({dx}, {dy}) px matches fresh filtering exactly");
-        image = r.pixel_fx.values().next().unwrap().image.clone();
+/// How many of `a`'s channel values lie more than `slack` outside the range of the values of the
+/// same channel in the frames `b` within `r` pixels across and down (all `width` pixels wide, 4
+/// bytes a pixel), and the farthest any lies outside that range.
+fn outside_nearby_range(a: &[u8], b: &[&[u8]], width: usize, r: usize, slack: u8) -> (usize, u8) {
+    let height = a.len() / 4 / width;
+    let at = |x: usize, y: usize, c: usize| (y * width + x) * 4 + c;
+    let mut rows = vec![(0u8, 0u8); a.len()];
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..4 {
+                let near = (x.saturating_sub(r)..=(x + r).min(width - 1)).flat_map(|i| b.iter().map(move |b| b[at(i, y, c)]));
+                rows[at(x, y, c)] = near.fold((u8::MAX, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            }
+        }
     }
+    let (mut over, mut most) = (0, 0);
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..4 {
+                let near = (y.saturating_sub(r)..=(y + r).min(height - 1)).map(|j| rows[at(x, j, c)]);
+                let (lo, hi) = near.fold((u8::MAX, 0), |(lo, hi), (l, h)| (lo.min(l), hi.max(h)));
+                let v = a[at(x, y, c)];
+                let outside = lo.saturating_sub(v).max(v.saturating_sub(hi));
+                most = most.max(outside);
+                over += usize::from(outside > slack);
+            }
+        }
+    }
+    (over, most)
+}
+
+/// The frames `r` draws of `d` through `view` at the whole-pixel pans around (`dx`, `dy`).
+fn whole_pans_around(
+    r: &mut Renderer,
+    d: &Document,
+    (w, h): (u32, u32),
+    view: impl Fn(f64, f64) -> Affine,
+    (dx, dy): (f64, f64),
+    opts: &RenderOptions,
+) -> Vec<Vec<u8>> {
+    let mut pans = Vec::new();
+    for pan in [(dx.floor(), dy.floor()), (dx.ceil(), dy.floor()), (dx.floor(), dy.ceil()), (dx.ceil(), dy.ceil())] {
+        if !pans.contains(&pan) {
+            pans.push(pan);
+        }
+    }
+    pans.into_iter().map(|(x, y)| r.render(d, w, h, view(x, y), opts).pixels).collect()
+}
+
+/// At 6400% the rasters of Torn Edges, Cutout, Glowing Edges and Radial Blur on a 200 × 150 pt
+/// rectangle hold the whole object at a lower resolution, filled flat or with stripes 0.25 pt
+/// wide. A pan by part of a device pixel draws the kept raster resampled at the pan's offset. Each
+/// channel value lies within 4 of the range the frames of the whole-pixel pans around it show
+/// within one device pixel.
+#[test]
+fn a_pan_by_part_of_a_pixel_draws_kept_rasters_of_detailed_and_thresholded_content() {
+    use vectorcraft_geom::PathData;
+
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = |dx: f64, dy: f64| Affine::translate((320.0 + dx, 200.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let stripes = PathData::new(
+        (0..400).flat_map(|i| shapes::rectangle(Rect::new(100.0 + f64::from(i) * 0.5, 100.0, 100.25 + f64::from(i) * 0.5, 250.0)).subpaths).collect(),
+    );
+    let effects = [
+        ("sketch.tornEdges", json!({})),
+        ("artistic.cutout", json!({})),
+        ("stylize.glowingEdges", json!({})),
+        ("blur.radial", json!({"amount": 1, "quality": "draft"})),
+    ];
+    let mut outside = Vec::new();
+    for (id, params) in effects {
+        for striped in [false, true] {
+            let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![(id, params.clone())]);
+            if striped {
+                let node = d.layers[0].children().unwrap()[0].id;
+                let vectorcraft_doc::NodeKind::Path { path, .. } = &mut d.node_mut(node).unwrap().kind else { panic!("the rectangle is a path") };
+                *path = stripes.clone();
+            }
+            let mut r = Renderer::new();
+            let _ = r.render(&d, 640, 400, view(0.0, 0.0), &opts);
+            let kept = r.pixel_fx.values().next().unwrap();
+            assert!(kept.k < 1.0 && kept.pan.is_some() && kept.view.is_none(), "{id}, striped {striped}: a lower-resolution whole-object raster");
+            let image = kept.image.clone();
+            for (dx, dy) in [(0.5, 0.0), (40.25, -0.75)] {
+                let pixels = r.render(&d, 640, 400, view(dx, dy), &opts).pixels;
+                assert!(
+                    r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)),
+                    "{id}, striped {striped}: a pan of ({dx}, {dy}) px draws the kept raster"
+                );
+                let whole = whole_pans_around(&mut r, &d, (640, 400), view, (dx, dy), &opts);
+                let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 640, 1, 4);
+                if over > 0 {
+                    outside.push(format!("{id}, striped {striped}, pan ({dx}, {dy}): {over} channel values, up to {most} outside"));
+                }
+            }
+        }
+    }
+    assert!(outside.is_empty(), "channel values outside a fresh render's nearby range: {outside:#?}");
 }
 
 /// Returning from a fractional pan samples the kept raster at the original phase, including
@@ -2544,14 +2517,17 @@ fn cmyk_pans_filter_both_planes_at_fractional_offsets_and_reuse_both_at_whole_of
     }
 }
 
-/// A pan by part of a pixel filters a whole-object raster again, as a fresh renderer draws it, when
-/// the frame draws with hard edges, an effect uses a document or image grid, the object holds an
-/// image or placed document, an effect renders an image, or the frame uses export or bitmap
-/// printing options.
+/// In a screen view a pan by part of a pixel draws the kept whole-object raster resampled, within
+/// 2 of the range the frames of the whole-pixel pans around it show within one device pixel, for
+/// hard edges, thresholded and grid effects, images, placed documents and rendered 3D. A frame
+/// with export, supersampling or bitmap printing options, or without image mips, filters the
+/// content again, as a fresh renderer draws it.
 #[test]
-fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_rasters_again() {
+fn a_pan_by_part_of_a_pixel_draws_screen_rasters_and_filters_export_rasters_again() {
     use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, NodeKind, PlacedDocument};
 
+    let _fonts = fonts_steady();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
     let torn = || ("sketch.tornEdges", json!({}));
     let plain = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![torn()]);
     let thresholded =
@@ -2624,11 +2600,9 @@ fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_raste
     let child = meshed.node_mut(child_id).unwrap();
     child.kind = NodeKind::Mesh(mesh);
     child.appearance.effects.clear();
-    assert!(super::Reads::of(child).grid, "a visible gradient mesh depends on the pixel grid");
-    child.visible = false;
-    assert!(!super::Reads::of(child).grid, "a hidden gradient mesh does not require the pixel grid");
-    child.visible = true;
-    let mut placed = Document::new(100.0, 100.0);
+    let mut placed = crate::tests::placed_document::doc_with("fractional-pan-placed", b"blue fractional pan");
+    let layer = placed.layers[0].id;
+    placed.node_mut(layer).unwrap().children_mut().unwrap().clear();
     let square = Node::path(
         placed.alloc_id(),
         shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
@@ -2638,10 +2612,10 @@ fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_raste
         placed.alloc_id(),
         NodeKind::PlacedDocument(Box::new(PlacedDocument {
             link: LinkInfo::new("/art/card.vectorcraft"),
-            key: "placed".into(),
+            key: "fractional-pan-placed".into(),
             bounding: false,
             page_box: Default::default(),
-            width: 20.0,
+            width: 40.0,
             height: 20.0,
             xf: Affine::translate((280.0, 170.0)),
             placement: Default::default(),
@@ -2675,6 +2649,7 @@ fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_raste
     let smooth = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let hard = RenderOptions { anti_alias: crate::AntiAlias::None, ..smooth.clone() };
     let export = RenderOptions { precise: true, ..smooth.clone() };
+    let supersampled = RenderOptions { supersample: true, ..smooth.clone() };
     let print = RenderOptions { skip_templates: true, ..smooth.clone() };
     let texture = RenderOptions { image_mips: false, ..smooth.clone() };
     let nearest = RenderOptions { smooth_images: false, ..smooth.clone() };
@@ -2698,45 +2673,116 @@ fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_raste
         0,
         crate::effects::new_effect("threeD.extrude", &json!({"position": "front", "depth": 20, "graphics": [{"symbol": "Mapped"}]})).unwrap(),
     );
-    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
-    for (what, d, opts) in [
-        ("hard edges", &plain, &hard),
-        ("Torn Edges at its hard threshold", &thresholded, &smooth),
-        ("Cutout", &cutout, &smooth),
-        ("Cutout carried by Transform copies before Torn Edges", &copied_cutout, &smooth),
-        ("Smart Blur Edge Only after Torn Edges", &smart_edges, &smooth),
-        ("Poster Edges after Torn Edges", &poster_edges, &smooth),
-        ("a smooth group holding Torn Edges at contrast 18", &hard_child, &smooth),
-        ("a Rasterize without anti-aliasing", &rasterized, &smooth),
-        ("De-Interlace after Torn Edges", &interlaced, &smooth),
-        ("Crystallize after Torn Edges", &crystallized, &smooth),
-        ("a group with Torn Edges holding a child with De-Interlace", &nested, &smooth),
-        ("a group with Torn Edges holding a child with Vector Halftone", &halftone, &smooth),
-        ("a group with Torn Edges holding a child with Scribble", &scribble, &smooth),
-        ("a group with Torn Edges holding a child with default Glowing Edges", &glowing, &smooth),
-        ("a group with Torn Edges holding a child masked by a hidden dithered gradient", &masked, &smooth),
-        ("a group with Torn Edges holding a gradient mesh", &meshed, &smooth),
-        ("a placed document", &placed, &smooth),
-        ("an export", &plain, &export),
-        ("bitmap printing", &plain, &print),
-        ("a texture export without image mips", &plain, &texture),
-        ("a group holding an image", &imaged, &smooth),
-        ("an image without smoothing", &imaged, &nearest),
-        ("a rendered extrusion without image smoothing", &rendered, &nearest),
-        ("a pixelated image", &pixelated, &smooth),
-        ("a shaded extrusion with mapped pattern art", &mapped, &nearest),
+    let mut outside = Vec::new();
+    for (what, d, opts, reuse) in [
+        ("hard edges", &plain, &hard, true),
+        ("Torn Edges at contrast 18", &thresholded, &smooth, true),
+        ("Cutout", &cutout, &smooth, true),
+        ("Cutout carried by Transform copies before Torn Edges", &copied_cutout, &smooth, true),
+        ("Smart Blur Edge Only after Torn Edges", &smart_edges, &smooth, true),
+        ("Poster Edges after Torn Edges", &poster_edges, &smooth, true),
+        ("a smooth group holding Torn Edges at contrast 18", &hard_child, &smooth, true),
+        ("a Rasterize without anti-aliasing", &rasterized, &smooth, true),
+        ("De-Interlace after Torn Edges", &interlaced, &smooth, true),
+        ("Crystallize after Torn Edges", &crystallized, &smooth, true),
+        ("a group with Torn Edges holding a child with De-Interlace", &nested, &smooth, true),
+        ("a group with Torn Edges holding a child with Vector Halftone", &halftone, &smooth, true),
+        ("a group with Torn Edges holding a child with Scribble", &scribble, &smooth, true),
+        ("a group with Torn Edges holding a child with default Glowing Edges", &glowing, &smooth, true),
+        ("a group with Torn Edges holding a child masked by a hidden dithered gradient", &masked, &smooth, true),
+        ("a group with Torn Edges holding a gradient mesh", &meshed, &smooth, true),
+        ("a placed document", &placed, &smooth, true),
+        ("a group holding an image", &imaged, &smooth, true),
+        ("an image without smoothing", &imaged, &nearest, true),
+        ("a rendered extrusion without image smoothing", &rendered, &nearest, true),
+        ("a pixelated image", &pixelated, &smooth, true),
+        ("a shaded extrusion with mapped pattern art", &mapped, &nearest, true),
+        ("an export", &plain, &export, false),
+        ("a supersampled export with image mips", &plain, &supersampled, false),
+        ("bitmap printing", &plain, &print, false),
+        ("a texture export without image mips", &plain, &texture, false),
     ] {
+        // A supersampled render draws at the supersampling factor times the view's zoom; dividing
+        // the zoom by it keeps the whole-object raster at a lower resolution.
+        let sampling = if opts.supersample { f64::from(crate::supersample_factor(640, 400).unwrap()) } else { 1.0 };
+        let view =
+            |dx: f64, dy: f64| Affine::translate((320.0 + dx, 200.0 + dy)) * Affine::scale(64.0 / sampling) * Affine::translate((-295.0, -175.0));
+        let (first, reused, pixels, comparisons) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            let first = r.render(d, 640, 400, view(0.0, 0.0), opts);
+            let root = d.layers[0].children().unwrap()[0].id;
+            let kept = r.pixel_fx.values().find(|e| e.node.id() == root && e.k < 1.0 && e.pan.is_some()).unwrap();
+            assert!(kept.k < 1.0 && kept.pan.is_some(), "{what}: a raster of the whole object at a lower resolution");
+            let image = kept.image.clone();
+            let pixels = r.render(d, 640, 400, view(0.5, 0.5), opts).pixels;
+            let reused = r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image));
+            let comparisons = if reuse {
+                whole_pans_around(&mut r, d, (640, 400), view, (0.5, 0.5), opts)
+            } else {
+                vec![Renderer::new().render(d, 640, 400, view(0.5, 0.5), opts).pixels]
+            };
+            (first, reused, pixels, comparisons)
+        });
+        if what == "a placed document" {
+            let mut missing = d.clone();
+            missing.images.remove("fractional-pan-placed");
+            let without_art = Renderer::new().render(&missing, 640, 400, view(0.0, 0.0), opts);
+            assert!(first.pixels != without_art.pixels, "the first frame shows the placed art through Torn Edges");
+        }
+        assert_eq!(reused, reuse, "{what}: a pan by part of a pixel draws the kept raster");
+        if reuse {
+            let (over, most) = outside_nearby_range(&pixels, &comparisons.iter().map(Vec::as_slice).collect::<Vec<_>>(), 640, 1, 2);
+            if over > 0 {
+                outside.push(format!("{what}: {over} channel values, up to {most} outside"));
+            }
+        } else {
+            assert!(pixels == comparisons[0], "{what}: after a pan by part of a pixel");
+        }
+    }
+    assert!(outside.is_empty(), "channel values outside the range the whole-pixel pans around draw: {outside:#?}");
+}
+
+/// A render that asks for supersampling but is too large to supersample filters the whole-object
+/// raster again after a pan by part of a pixel, as a fresh renderer draws it, and does not draw
+/// the fractional view copy that cache trimming keeps from a screen render.
+#[test]
+fn a_supersampled_render_too_large_to_supersample_filters_again_after_a_fractional_pan() {
+    let (w, h) = (16_385, 32);
+    assert!(crate::supersample_factor(w, h).is_none());
+    let _fonts = fonts_steady();
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    let opts = RenderOptions { supersample: true, image_mips: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let view = |dx: f64, dy: f64| Affine::translate((8192.0 + dx, 16.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    with_fonts_unchanged(|| {
         let mut r = Renderer::new();
-        let _ = r.render(d, 1280, 800, view(0.0), opts);
+        let _ = r.render(&d, w, h, view(0.0, 0.0), &opts);
         let root = d.layers[0].children().unwrap()[0].id;
         let kept = r.pixel_fx.values().find(|e| e.node.id() == root && e.k < 1.0 && e.pan.is_some()).unwrap();
-        assert!(kept.k < 1.0 && kept.pan.is_some(), "{what}: a raster of the whole object at a lower resolution");
+        assert!(kept.k < 1.0 && kept.pan.is_some(), "a raster of the whole object at a lower resolution");
         let image = kept.image.clone();
-        let panned = Affine::translate((0.0, 0.5)) * view(0.5);
-        let pixels = r.render(d, 1280, 800, panned, opts).pixels;
-        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "{what}: a pan by part of a pixel filters the content again");
-        assert!(pixels == Renderer::new().render(d, 1280, 800, panned, opts).pixels, "{what}: after a pan by part of a pixel");
-    }
+        let pixels = r.render(&d, w, h, view(0.5, 0.5), &opts).pixels;
+        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "the fractional pan filters the content again");
+        let fresh = Renderer::new().render(&d, w, h, view(0.5, 0.5), &opts);
+        assert!(pixels == fresh.pixels, "the fractional pan matches a fresh renderer");
+
+        let screen = RenderOptions { supersample: false, ..opts.clone() };
+        let mut r = Renderer::new();
+        let _ = r.render(&d, w, h, view(0.0, 0.0), &screen);
+        let image = r.pixel_fx.values().find(|e| e.node.id() == root).unwrap().image.clone();
+        let _ = r.render(&d, w, h, view(0.5, 0.5), &screen);
+        let kept = r.pixel_fx.values().find(|e| e.node.id() == root).unwrap();
+        assert!(Arc::ptr_eq(&kept.image, &image), "the fractional screen pan reuses the whole raster");
+        let copy = kept.shown.as_ref().unwrap().1.clone();
+        let budget = kept.bytes() - super::entries::raster_bytes(&kept.image);
+        r.trim_fx_rasters(budget);
+        assert_eq!(r.pixel_fx.len(), 1);
+        let kept = r.pixel_fx.values().next().unwrap();
+        assert!(kept.view.is_some() && kept.pan.is_none() && kept.shown.is_none(), "the entry holds only its fractional view copy");
+        assert!(Arc::ptr_eq(&kept.image, &copy), "the fractional copy replaces the whole raster");
+        let pixels = r.render(&d, w, h, view(0.5, 0.5), &opts).pixels;
+        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &copy)), "the supersampled render does not draw the fractional copy");
+        assert!(pixels == fresh.pixels, "the supersampled render after trimming matches a fresh renderer");
+    });
 }
 
 /// A view-cropped blur filters fresh pixels from its child's whole-object Torn Edges raster after
@@ -3405,10 +3451,10 @@ fn anti_aliasing_mode_filters_the_whole_object_text_raster_again_after_a_pan() {
     });
 }
 
-/// Type is drawn on the output's pixels, so a pan by part of a pixel filters the whole-object
-/// raster of a group with type again, as a fresh renderer draws it.
+/// A pan by part of a pixel draws the kept whole-object raster of a group with type resampled,
+/// between the frames of the whole-pixel pans on either side.
 #[test]
-fn a_pan_by_part_of_a_pixel_filters_the_whole_object_text_raster_again() {
+fn a_pan_by_part_of_a_pixel_draws_the_whole_object_text_raster_resampled() {
     use vectorcraft_doc::NodeKind;
     use vectorcraft_doc::text::{CharStyle, TextObject};
 
@@ -3426,16 +3472,18 @@ fn a_pan_by_part_of_a_pixel_filters_the_whole_object_text_raster_again() {
     let l = d.layers[0].id;
     d.insert(Some(l), 0, group).unwrap();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), anti_alias: crate::AntiAlias::Type, image_mips: true, ..Default::default() };
-    let view = |dx: f64| Affine::translate((640.0 + dx, 400.0)) * Affine::scale(64.0) * Affine::translate((-280.0, -175.0));
+    let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-280.0, -175.0));
     with_fonts_unchanged(|| {
         let mut r = Renderer::new();
-        let _ = r.render(&d, 1280, 800, view(0.0), &opts);
+        let _ = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
         let kept = r.pixel_fx.values().next().unwrap();
         assert!(kept.k < 1.0 && kept.pan.is_some(), "a raster of the whole object at a lower resolution");
         let image = kept.image.clone();
-        let pixels = r.render(&d, 1280, 800, view(0.5), &opts).pixels;
-        assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "a pan by part of a pixel filters the text again");
-        assert!(pixels == Renderer::new().render(&d, 1280, 800, view(0.5), &opts).pixels, "after a pan by part of a pixel");
+        let pixels = r.render(&d, 1280, 800, view(0.5, 0.0), &opts).pixels;
+        assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "a pan by part of a pixel draws the kept raster");
+        let whole = whole_pans_around(&mut r, &d, (1280, 800), view, (0.5, 0.0), &opts);
+        let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
+        assert_eq!(over, 0, "channel values outside the range the whole-pixel pans around draw, up to {most}");
     });
 }
 
@@ -3567,61 +3615,11 @@ fn trimming_keeps_a_fractional_view_copy_for_screen_frames_and_filters_export_fr
     }
 }
 
-/// Visible root effects classify raster grids without decoding textures or parsing filters.
-/// Descendant effects also classify hard boundaries. An invalid SVG filter is conservative.
+/// Symbols mapped onto shaded 3D faces count as read symbol art, with the pattern and image art
+/// it can hold, on objects, visible appearance items, drawn descendants and opacity-mask art,
+/// while the 3D effect is visible.
 #[test]
-fn effect_ids_and_raster_values_agree_on_grid_dependence() {
-    use super::raster::{grid_dependent, grid_dependent_id, hard_after_pan_effect, vector_grid_dependent_id};
-    use crate::effects;
-
-    for info in effects::effect_catalog() {
-        let effect = Effect { id: info.id.into(), params: info.defaults, visible: true };
-        let chain = effects::raster_effects(std::slice::from_ref(&effect));
-        let by_id = grid_dependent_id(info.id);
-        let grid = by_id || vector_grid_dependent_id(info.id) || effects::renders_image(&effect);
-        let descendant_grid = grid || hard_after_pan_effect(&effect);
-        if info.id == effects::SVG_FILTER && chain.is_empty() {
-            assert!(by_id, "an SVG filter without valid XML is conservative");
-        } else {
-            assert_eq!(chain.iter().any(|fx| grid_dependent(&fx)), by_id, "{}", info.id);
-        }
-        let mut d = doc_with(Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK, vec![(info.id, effect.params)]);
-        let id = d.layers[0].children().unwrap()[0].id;
-        assert_eq!(super::Reads::of(d.node(id).unwrap()).grid, grid, "{}", info.id);
-        assert_eq!(super::Reads::of(&d.layers[0]).grid, descendant_grid, "descendant {}", info.id);
-        d.node_mut(id).unwrap().appearance.effects[0].visible = false;
-        assert!(!super::Reads::of(d.node(id).unwrap()).grid, "{} is hidden", info.id);
-        assert!(!super::Reads::of(&d.layers[0]).grid, "descendant {} is hidden", info.id);
-    }
-    assert!(grid_dependent_id("unknown.effect"), "unknown ids are conservative");
-}
-
-/// Visible effects that render 3D images prevent fractional-pan reuse on objects and appearance
-/// items.
-#[test]
-fn rendered_3d_effects_require_the_grid_only_when_visible() {
-    let effect = crate::effects::new_effect("threeD.extrude", &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
-    assert!(crate::effects::renders_image(&effect));
-    for item in [false, true] {
-        let mut d = doc_with(Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK, vec![]);
-        let id = d.layers[0].children().unwrap()[0].id;
-        let n = d.node_mut(id).unwrap();
-        let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
-        fx.push(effect.clone());
-        let reads = super::Reads::of(d.node(id).unwrap());
-        assert!(reads.grid, "a visible rendered effect requires the grid, appearance item: {item}");
-        assert!(!reads.any(), "a rendered effect reads nothing outside its own nodes");
-        let n = d.node_mut(id).unwrap();
-        let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
-        fx[0].visible = false;
-        assert!(!super::Reads::of(d.node(id).unwrap()).grid, "a hidden rendered effect does not require the grid, appearance item: {item}");
-    }
-}
-
-/// Symbols mapped onto shaded 3D faces count as external art, including pattern and image
-/// dependencies, on objects, appearance items, descendants and opacity-mask art.
-#[test]
-fn mapped_3d_symbols_block_fractional_reuse_only_when_visible() {
+fn mapped_3d_symbols_count_as_read_symbol_art_while_the_effect_is_visible() {
     use crate::effects::{CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, REVOLVE, ROTATE};
 
     for id in [EXTRUDE, REVOLVE, ROTATE, INFLATE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
@@ -3642,13 +3640,21 @@ fn mapped_3d_symbols_block_fractional_reuse_only_when_visible() {
             let n = d.node_mut(node).unwrap();
             let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
             fx.push(crate::effects::new_effect(id, &json!({})).unwrap());
-            assert!(!super::Reads::of(d.node(node).unwrap()).images, "{id}, item {item}: unmapped faces permit fractional reuse");
+            assert!(!super::Reads::of(d.node(node).unwrap()).images, "{id}, item {item}: unmapped faces read no symbol art");
             let n = d.node_mut(node).unwrap();
             let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
             fx[0].params = params;
             let reads = super::Reads::of(d.node(node).unwrap());
-            assert!(reads.symbols && reads.images, "{id}, item {item}: mapped symbol art blocks fractional reuse");
+            assert!(reads.symbols && reads.images, "{id}, item {item}: mapped faces read the symbol art");
             assert!(super::Reads::of(&d.layers[0]).images, "{id}, item {item}: descendants read mapped art");
+            let mut hidden = d.node(node).unwrap().clone();
+            hidden.visible = false;
+            let group = Node::group(d.alloc_id(), vec![Arc::new(hidden)]);
+            assert!(!super::Reads::of(&group).symbols, "{id}, item {item}: a hidden child reads no mapped art");
+            let mut hidden_group = Node::group(d.alloc_id(), vec![Arc::new(d.node(node).unwrap().clone())]);
+            hidden_group.visible = false;
+            let group = Node::group(d.alloc_id(), vec![Arc::new(hidden_group)]);
+            assert!(!super::Reads::of(&group).symbols, "{id}, item {item}: a hidden ancestor hides mapped art");
             let mut masked = Node::group(d.alloc_id(), vec![]);
             masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(d.node(node).unwrap().clone(), true)));
             assert!(super::Reads::of(&masked).images, "{id}, item {item}: opacity masks read mapped art");
@@ -3657,6 +3663,17 @@ fn mapped_3d_symbols_block_fractional_reuse_only_when_visible() {
                 Arc::make_mut(&mut extras.mask.as_deref_mut().unwrap().art).visible = false;
             }
             assert!(super::Reads::of(&masked).images, "{id}, item {item}: hidden mask roots read mapped art");
+            masked.visible = false;
+            let group = Node::group(d.alloc_id(), vec![Arc::new(masked)]);
+            assert!(super::Reads::of(&group).symbols, "{id}, item {item}: a hidden child's opacity mask reads mapped art");
+            if item {
+                let mut hidden_item = d.node(node).unwrap().clone();
+                match &mut hidden_item.appearance.items[0] {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.visible = false,
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.visible = false,
+                }
+                assert!(!super::Reads::of(&hidden_item).symbols, "{id}: a hidden appearance item reads no mapped art");
+            }
             let n = d.node_mut(node).unwrap();
             let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
             fx[0].visible = false;
@@ -3666,95 +3683,88 @@ fn mapped_3d_symbols_block_fractional_reuse_only_when_visible() {
     }
 }
 
-/// Hard palette boundaries, binary masks and thresholded ink prevent fractional-pan reuse on
-/// raster chains, descendants, appearance items and opacity-mask art. Parameters use merged
-/// defaults and numeric strings.
-/// Glowing Edges counts as hard at every pixel size.
-/// Content scans exclude the root's outer hard effects and include effects carried by Transform
-/// copies. Every visible Outer Glow and Glowing Edges on descendants and appearance items counts
-/// as hard at an unknown scale.
+/// A visible blend's steps show mapped art inherited from a hidden key. Editing that art
+/// filters a raster on the blend or its enclosing group again.
 #[test]
-fn hard_effects_require_exact_content_only_when_visible() {
-    use super::raster::hard_after_pan;
+fn editing_mapped_symbol_art_on_a_hidden_blend_key_filters_the_raster_again() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind, Symbol};
 
-    let mut copied = doc_with(
-        Rect::new(0.0, 0.0, 10.0, 10.0),
-        Color::BLACK,
-        vec![("artistic.cutout", json!({})), ("distort.transform", json!({"moveH": 5, "copies": 1})), ("sketch.tornEdges", json!({}))],
-    );
-    let node = copied.layers[0].children().unwrap()[0].id;
-    assert!(super::Reads::of(copied.node(node).unwrap()).grid, "Cutout carried by root Transform copies requires exact content");
-    copied.node_mut(node).unwrap().appearance.effects.remove(0);
-    assert!(!super::Reads::of(copied.node(node).unwrap()).grid, "Transform copies and default Torn Edges allow fractional-pan reuse");
+    let _fonts = fonts_steady();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    for enclosing_group in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::rgb(0.9, 0.1, 0.1)), Paint::None, 0.0),
+        );
+        d.symbols.push(Symbol { dynamic: false, name: "Mapped".into(), art: Arc::new(art) });
+        let mut key = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(20.0, 30.0, 40.0, 50.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        key.appearance.effects.push(
+            crate::effects::new_effect(
+                "threeD.extrude",
+                &json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "shade": false, "depth": 10, "graphics": [{"symbol": "Mapped"}]}),
+            )
+            .unwrap(),
+        );
+        key.visible = false;
+        let other = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(140.0, 30.0, 160.0, 50.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+        let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(other)], spec });
+        assert!(super::Reads::of(&blend).symbols, "visible blend steps read the hidden key's mapped art");
+        blend.visible = false;
+        assert!(!super::Reads::of(&blend).symbols, "a hidden blend does not draw its keys' mapped art");
+        blend.visible = true;
+        let mut hidden_group = Node::group(d.alloc_id(), vec![Arc::new(key)]);
+        hidden_group.visible = false;
+        let mut nested = blend.clone();
+        nested.children_mut().unwrap()[0] = Arc::new(hidden_group);
+        assert!(super::Reads::of(&nested).symbols, "blend steps also read mapped art in hidden descendants of hidden keys");
+        let mut single = blend.clone();
+        single.children_mut().unwrap().truncate(1);
+        assert!(!super::Reads::of(&single).symbols, "a blend with only one hidden key generates no visible steps");
 
-    for (id, params, hard, coarse_hard) in [
-        ("stylize.outerGlow", json!({"blur": 0}), true, true),
-        ("stylize.outerGlow", json!({"blur": 1}), false, true),
-        ("artistic.cutout", json!({}), true, true),
-        ("artistic.posterEdges", json!({}), true, true),
-        ("artistic.watercolor", json!({}), true, true),
-        ("stylize.glowingEdges", json!({}), true, true),
-        ("stylize.glowingEdges", json!({"edgeWidth": 5, "smoothness": 1.6}), true, true),
-        ("blur.smart", json!({"blurMode": "edgeOnly"}), true, true),
-        ("blur.smart", json!({"blurMode": "overlayEdge"}), true, true),
-        ("blur.smart", json!({"blurMode": "normal"}), true, true),
-        ("blur.smart", json!({}), true, true),
-        ("sharpen.unsharpMask", json!({"threshold": 1}), true, true),
-        ("sharpen.unsharpMask", json!({"threshold": "1"}), true, true),
-        ("sharpen.unsharpMask", json!({"threshold": 0}), false, false),
-        ("sharpen.unsharpMask", json!({}), false, false),
-        ("sketch.photocopy", json!({}), true, true),
-        ("sketch.stamp", json!({}), true, true),
-        ("sketch.tornEdges", json!({}), false, false),
-        ("sketch.tornEdges", json!({"contrast": 17}), false, false),
-        ("sketch.tornEdges", json!({"contrast": 18}), true, true),
-        ("sketch.tornEdges", json!({"contrast": 30}), true, true),
-        ("sketch.tornEdges", json!({"contrast": "18"}), true, true),
-        ("sketch.tornEdges", json!({"contrast": "18 pt"}), true, true),
-        ("sketch.tornEdges", json!({"contrast": "invalid"}), false, false),
-        ("sketch.tornEdges", json!({"contrast": "1e999"}), false, false),
-    ] {
-        let effect = Effect { id: id.into(), params, visible: true };
-        let chain = crate::effects::raster_effects(std::slice::from_ref(&effect));
-        assert_eq!(hard_after_pan(&chain.iter().collect::<Vec<_>>(), 1.0), hard, "{effect:?}");
-        let content_hard = hard || matches!(id, "stylize.outerGlow" | "stylize.glowingEdges");
-        assert_eq!(hard_after_pan(&chain.iter().collect::<Vec<_>>(), 8.0), coarse_hard, "coarser raster: {effect:?}");
-        for item in [false, true] {
-            let mut d = doc_with(Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK, vec![]);
-            let node = d.layers[0].children().unwrap()[0].id;
-            let n = d.node_mut(node).unwrap();
-            let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
-            fx.push(effect.clone());
-            assert_eq!(super::Reads::of(d.node(node).unwrap()).grid, item && content_hard, "{effect:?}, appearance item: {item}");
-            assert_eq!(super::Reads::of(&d.layers[0]).grid, content_hard, "descendant {effect:?}, appearance item: {item}");
-            let mut masked = Node::group(d.alloc_id(), vec![]);
-            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(d.node(node).unwrap().clone(), true)));
-            assert_eq!(super::Reads::of(&masked).grid, content_hard, "mask art {effect:?}, appearance item: {item}");
-            {
-                let mut extras = masked.extras_mut();
-                Arc::make_mut(&mut extras.mask.as_deref_mut().unwrap().art).visible = false;
-            }
-            assert_eq!(super::Reads::of(&masked).grid, content_hard, "hidden mask root {effect:?}, appearance item: {item}");
-            {
-                let mut extras = masked.extras_mut();
-                let art = Arc::make_mut(&mut extras.mask.as_deref_mut().unwrap().art);
-                let fx = if item { art.appearance.items[0].effects_mut() } else { &mut art.appearance.effects };
-                fx[0].visible = false;
-            }
-            assert!(!super::Reads::of(&masked).grid, "hidden mask effect {effect:?}, appearance item: {item}");
-            let n = d.node_mut(node).unwrap();
-            let fx = if item { n.appearance.items[0].effects_mut() } else { &mut n.appearance.effects };
-            fx[0].visible = false;
-            assert!(!super::Reads::of(d.node(node).unwrap()).grid, "hidden {effect:?}, appearance item: {item}");
-            assert!(!super::Reads::of(&d.layers[0]).grid, "hidden descendant {effect:?}, appearance item: {item}");
-        }
+        let mut root = if enclosing_group { Node::group(d.alloc_id(), vec![Arc::new(blend)]) } else { blend };
+        root.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true });
+        let root_id = root.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, root).unwrap();
+        let opts = RenderOptions { precise: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+        let (reused, filtered) = with_fonts_unchanged(|| {
+            let mut d = d.clone();
+            let mut r = Renderer::new();
+            let _ = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+            let kept = r.pixel_fx.values().find(|e| e.node.id() == root_id).unwrap();
+            assert!(kept.inputs.reads.symbols, "the kept raster reads the hidden key's mapped art");
+            let image = kept.image.clone();
+            let _ = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+            let reused = r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image));
+            let before = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
+            Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::solid(Color::rgb(0.1, 0.4, 0.9)), Paint::None, 0.0).into();
+            let after = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
+            assert!(before.pixels != after.pixels, "the hidden key's mapped art reaches the blend steps");
+            let _ = r.render(&d, 200, 100, Affine::IDENTITY, &opts);
+            let filtered = !r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image));
+            (reused, filtered)
+        });
+        assert!(reused, "unchanged mapped art keeps the raster");
+        assert!(filtered, "editing only mapped symbol art filters the raster again");
     }
 }
 
-/// A plug-in's painted pieces can carry grid-dependent effects that the original objects do not
-/// hold. A fractional pan filters a parent whole-object raster again.
+/// A plug-in's painted pieces can carry effects that the original objects do not hold, here
+/// De-Interlace. A fractional pan draws the parent's kept whole-object raster resampled, between
+/// the frames of the whole-pixel pans around it.
 #[test]
-fn fractional_pans_filter_whole_rasters_containing_plugin_output_again() {
+fn fractional_pans_draw_whole_rasters_containing_plugin_output_resampled() {
     use vectorcraft_plugins::wat as tpl;
 
     let _fonts = fonts_steady();
@@ -3770,6 +3780,7 @@ fn fractional_pans_filter_whole_rasters_containing_plugin_output_again() {
     manifest["appearanceOutput"] = json!(true);
     let module = wat::parse_str(tpl::returning(&manifest.to_string(), &output)).unwrap();
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let plugins = vectorcraft_plugins::steady::steady_plugins();
 
     let mut d = Document::new(100.0, 100.0);
     let mut child = Node::path(d.alloc_id(), path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
@@ -3778,17 +3789,19 @@ fn fractional_pans_filter_whole_rasters_containing_plugin_output_again() {
     group.appearance.effects = vec![Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true }];
     d.insert(Some(d.layers[0].id), 0, group).unwrap();
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
-    let first = r.render(&d, 1280, 800, view, &opts);
+    let first = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
     assert!(lum(first.pixel(640, 400)) < 3 * 64, "the plug-in's black fill is drawn instead of the white source");
     let kept = r.pixel_fx.values().find(|e| e.pan.is_some() && e.k < 1.0).unwrap();
-    assert!(kept.inputs.reads.plugins && !kept.inputs.reads.grid, "the original content has only a plug-in grid dependency");
+    assert!(kept.inputs.reads.plugins, "the content reads the installed plug-ins");
     let image = kept.image.clone();
-    let panned = Affine::translate((0.5, 0.5)) * view;
-    let pixels = r.render(&d, 1280, 800, panned, &opts).pixels;
-    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "the fractional pan filters the plug-in output again");
-    assert!(pixels == Renderer::new().render(&d, 1280, 800, panned, &opts).pixels, "the panned output matches a fresh renderer");
+    let pixels = r.render(&d, 1280, 800, view(0.5, 0.5), &opts).pixels;
+    assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "the fractional pan draws the kept raster");
+    let whole = whole_pans_around(&mut r, &d, (1280, 800), view, (0.5, 0.5), &opts);
+    let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
+    assert_eq!(over, 0, "channel values outside the range the whole-pixel pans around draw, up to {most}");
+    drop(plugins);
     assert!(vectorcraft_plugins::registry::remove(ID), "the test plug-in was installed");
 }
 
@@ -4462,4 +4475,69 @@ fn rendered_art_follows_document_raster_resolution() {
     assert!(image_width(&before) > 0);
     assert!(image_width(&after) > image_width(&before));
     assert!(Arc::ptr_eq(&measured, &after));
+}
+
+/// Pattern editing draws Cutout art at each tile placement's own pixel phase after a camera pan
+/// by part of a pixel and after an unchanged redraw, also when the pan brings a copy into view.
+#[test]
+fn pattern_editing_keeps_each_cutout_placement_at_its_own_phase() {
+    use vectorcraft_doc::pattern::{PatternDef, PatternEdit};
+
+    // The long, thin art reaches the raster side limit without needing a large pixel buffer.
+    let mut d = doc_with(Rect::new(100.0, 100.0, 2100.0, 101.0), Color::rgb(0.9, 0.4, 0.1), vec![("artistic.cutout", json!({}))]);
+    let layer = d.layers[0].id;
+    let art = d.layers[0].children().unwrap()[0].clone();
+    let mut def = PatternDef::new("Tile", vec![art]);
+    // At this zoom the copies are 512.5 pixels apart horizontally and 64.5 vertically.
+    def.tile = Rect::new(100.0, 100.0, 108.0078125, 101.0078125);
+    def.copies = 3;
+    def.dim_copies = 50.0;
+    def.show_tile_edge = false;
+    def.show_swatch_bounds = false;
+    d.patterns.push(def);
+    d.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original: None });
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((640.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-100.0, -100.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 400, Affine::translate((-0.25, 0.25)) * view, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.pan.is_some() && kept.view.is_none(), "the art keeps a lower-resolution whole-object raster");
+
+    let fresh = Renderer::new().render(&d, 1280, 400, view, &opts).pixels;
+    // No guides, templates or editing aids are shown, so this also supplies the same art with
+    // fractional raster reuse disabled, catching a copy's phase leaking into the main tile.
+    let exact = RenderOptions { skip_templates: true, ..opts.clone() };
+    let expected = Renderer::new().render(&d, 1280, 400, view, &exact).pixels;
+    assert!(fresh == expected, "a fresh frame renders every placement at its own phase");
+    let pixels = r.render(&d, 1280, 400, view, &opts).pixels;
+    assert!(pixels == fresh, "the frame after a fractional camera pan matches a fresh renderer");
+    let pixels = r.render(&d, 1280, 400, view, &opts).pixels;
+    assert!(pixels == fresh, "the unchanged redraw matches a fresh renderer");
+
+    // Separate the copies so only the center tile is initially visible, including the two-pixel culling pad.
+    let def = &mut d.patterns[0];
+    def.tile = Rect::new(100.0, 100.0, 2200.0, 101.595703125);
+    let (before, after) = def.preview_offsets_dimmed_sides();
+    let entering = *after.iter().find(|o| o.x == 0.0 && o.y < 0.0).unwrap();
+    let center_y = -64.0 * entering.y - 64.0 - 2.125;
+    let view = Affine::translate((0.0, center_y)) * Affine::scale(64.0) * Affine::translate((-100.0, -100.0));
+    let bounds = Rect::new(100.0, 100.0, 2100.0, 101.0);
+    for offset in before.iter().chain(&after) {
+        let b = view.transform_rect_bbox(bounds + *offset).inflate(2.0, 2.0);
+        assert!(b.x1 <= 0.0 || b.x0 >= 1280.0 || b.y1 <= 0.0 || b.y0 >= 100.0, "every copy starts outside the view and culling pad");
+    }
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 100, view, &opts);
+    let kept = r.pixel_fx.values().next().unwrap();
+    assert!(kept.k < 1.0 && kept.pan.is_some() && kept.view.is_none(), "the center tile keeps a lower-resolution whole-object raster");
+
+    // The fractional pan brings the upper copy past the culling pad and into the view after the center tile paints.
+    let panned = Affine::translate((0.0, 2.25)) * view;
+    let b = panned.transform_rect_bbox(bounds + entering);
+    assert!(b.x0 < 1280.0 && b.x1 > 0.0 && b.y0 < 100.0 && b.y1 > 0.0, "a later-painted copy enters the view");
+    let fresh = Renderer::new().render(&d, 1280, 100, panned, &opts).pixels;
+    let pixels = r.render(&d, 1280, 100, panned, &opts).pixels;
+    assert!(pixels == fresh, "the frame with a newly visible copy matches a fresh renderer");
+    let pixels = r.render(&d, 1280, 100, panned, &opts).pixels;
+    assert!(pixels == fresh, "the unchanged redraw with the newly visible copy matches a fresh renderer");
 }

@@ -4,7 +4,7 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 use super::raster::RASTERIZED;
 use super::raster::{
     DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, filter_region,
-    filter_region_within, grid_dependent, hard_after_pan, hard_edged, image_size, linear_key, looks_around, pan_margin,
+    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
@@ -72,12 +72,9 @@ impl Renderer {
     /// resolution. A raster of the whole content is cached while the object, the zoom and what the
     /// content reads ([`Inputs`]) stay the same (panning only moves it; at a lower resolution, with
     /// the same output linear coefficients, onto whole pixels after a pan by whole view and output
-    /// pixels with the same raster origin, scale and size as a fresh render, and in screen views,
-    /// for top-level content drawn with smooth edges that reads no type, images or placed
-    /// documents and has no plug-in effects, effects dependent on a document or image grid or
-    /// effects with hard boundaries on its objects, descendants, appearance items or opacity-mask
-    /// art, resampled at the pan's offset after a
-    /// pan by part of a pixel, [`PixelEntry::pan`]), and at full resolution while interacting
+    /// pixels with the same raster origin, scale and size as a fresh render, and in top-level
+    /// screen views resampled at the pan's offset after a pan by part of a pixel,
+    /// [`PixelEntry::pan`]), and at full resolution while interacting
     /// after the content only moved ([`Self::move_pixel_content`]). One at a
     /// lower resolution draws through its copy resampled
     /// to the view's pixels ([`Self::draw_kept`]). A cropped raster is cached while the object, the
@@ -213,10 +210,8 @@ impl Renderer {
             self.raster_inputs(f, content.node, reads).with((std::mem::discriminant(&channels), interlaced.then_some(ppi.to_bits())))
         });
         let interacting = f.opts.interacting;
-        let smooth = f.opts.anti_alias != crate::AntiAlias::None && !hard_after_pan(&chain, f.px / k);
-        let grid = chain.iter().any(grid_dependent);
         let in_place = |e: &PixelEntry| match e.view {
-            None => e.pan.map_or(whole, |_| entire && e.draws_after_pan(f, k, (w, h), (x0, y0), smooth, grid)),
+            None => e.pan.map_or(whole, |_| entire && e.draws_after_pan(f, k, (w, h), (x0, y0))),
             // Trimming can replace the source with a view copy sampled at a fractional offset.
             Some(v) => !whole && (!f.exact_pans || v.allows_exact_pans()) && (e.valid.is_some() || v.serves(f.view, screen)),
         };
@@ -412,6 +407,7 @@ impl Renderer {
                 view: (!whole && !low).then(|| ViewCrop::of(f.view, room)),
                 valid,
                 pan: low.then(|| (f.view.translation(), f.output.translation(), linear_key(f.output))),
+                exact_pans: f.exact_pans,
                 shown: None,
                 made,
                 inputs,

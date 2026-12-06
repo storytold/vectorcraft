@@ -241,14 +241,6 @@ pub(crate) struct Reads {
     /// Type and placed documents, whose art can hold type: the fonts, whether overprinting shows
     /// ([`crate::proof::overprints`]) and the substitution highlights.
     pub(super) text: bool,
-    /// Visible gradient meshes, dithered gradient fills, diamond gradient paints, or visible
-    /// effects that depend on a document or image grid or render an image. Effects on descendants,
-    /// appearance items and opacity-mask art also count when they can produce hard boundaries
-    /// that resampling can soften, including root effects carried by Transform copies. The root's
-    /// outer effects are checked for hard boundaries by the raster chain at its pixel size instead.
-    /// Checks use ids and merged parameters without building textures. Unknown ids count. This
-    /// reads nothing outside the content's own nodes; [`Self::plugins`] covers plug-in output.
-    pub(super) grid: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
     /// with the brush library ([`crate::brush_fx::BrushCache`]).
@@ -267,7 +259,7 @@ impl Reads {
     /// strokes. Pattern tiles draw with progressive previews off.
     pub(crate) fn of_all<'a>(nodes: impl Iterator<Item = &'a Node>) -> Self {
         let mut reads = Self::default();
-        nodes.for_each(|n| reads.add(n, true, false));
+        nodes.for_each(|n| reads.add(n, n.visible, false));
         reads.placed_documents |= reads.symbols || reads.brushes;
         if reads.symbols || reads.patterns || reads.brushes {
             return Self {
@@ -278,16 +270,15 @@ impl Reads {
                 holds_placed_documents: reads.holds_placed_documents,
                 brushes: true,
                 text: true,
-                grid: reads.grid,
                 plugins: reads.plugins,
             };
         }
         reads
     }
 
-    /// Does the content read anything outside its own nodes? [`Self::grid`] is not a read.
+    /// Does the content read anything outside its own nodes?
     pub(crate) fn any(self) -> bool {
-        Self { grid: false, ..self } != Self::default()
+        self != Self::default()
     }
 
     /// Can installing or removing a plug-in change what the content draws? It can when an object in
@@ -309,93 +300,54 @@ impl Reads {
         Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
     }
 
-    /// Scans `n` and everything under it. The grid checks and mapped 3D symbols count only nodes
-    /// that can draw ([`collect_drawn`]). With `mask` set, `n` counts whether or not it is
-    /// visible, since an opacity mask's art draws either way. With `root` set, only `n`'s outer
-    /// hard effects are left to the raster chain, which checks them at its pixel size; carried
-    /// effects are checked here.
-    fn add(&mut self, n: &Node, root: bool, mask: bool) {
-        use vectorcraft_color::{GradientKind, Paint};
-
+    /// Adds what `n` and its descendants read. `drawn` is whether `n` draws: a hidden child does
+    /// not. Opacity-mask art counts as drawn whatever its owner's visibility, since a forced draw
+    /// of a hidden object applies its mask. A drawn blend with at least two keys can show hidden
+    /// keys and their descendants in its steps, and `blend_step` keeps those descendants drawn
+    /// whatever their visibility. Symbols mapped by 3D effects count only on drawn nodes and
+    /// visible appearance items.
+    fn add(&mut self, n: &Node, drawn: bool, blend_step: bool) {
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
-        // These paints can sample their raster grid without bilinear smoothing, regardless of
-        // whether the current scale makes their cells coarse enough to smooth.
-        let grid = |p: &Paint, fill: bool| {
-            matches!(p, Paint::Gradient(g) if !g.gradient.stops.is_empty()
-                && g.gradient.kind != GradientKind::Freeform
-                && (g.gradient.kind == GradientKind::Diamond || (fill && g.gradient.dither)))
-        };
-        let mut drawn_nodes = std::collections::HashSet::new();
-        collect_drawn(n, mask, &mut drawn_nodes);
-        n.walk(&mut |c| {
-            let top = std::ptr::eq(c, n);
-            let drawn = drawn_nodes.contains(&std::ptr::from_ref(c));
-            let hard_count = c.appearance.effects.len() - if root && top { effects::outer_effects(c).len() } else { 0 };
-            self.plugins |= effects::has_plugin_effect(c);
-            self.symbols |= drawn
-                && std::iter::once(&c.appearance.effects).chain(c.appearance.items.iter().map(AppearanceItem::effects)).flatten().any(|e| {
+        self.plugins |= effects::has_plugin_effect(n);
+        self.symbols |= drawn
+            && std::iter::once(&n.appearance.effects)
+                .chain(n.appearance.items.iter().filter(|i| i.visible()).map(AppearanceItem::effects))
+                .flatten()
+                .any(|e| {
                     e.visible
                         && !effects::renders_wireframe(e)
                         && ((effects::takes_graphics(&e.id) && !effects::mapped_graphics(&e.params).is_empty())
                             || (effects::takes_map_art(&e.id) && !effects::surface_maps(&e.params).is_empty()))
                 });
-            self.grid |= drawn
-                && std::iter::once((&c.appearance.effects, hard_count))
-                    .chain(c.appearance.items.iter().map(|item| (item.effects(), item.effects().len())))
-                    .any(|(fx, hard_count)| {
-                        fx.iter().enumerate().any(|(i, e)| {
-                            e.visible
-                                && (super::raster::grid_dependent_id(&e.id)
-                                    || super::raster::vector_grid_dependent_id(&e.id)
-                                    || effects::renders_image(e)
-                                    || (i < hard_count && super::raster::hard_after_pan_effect(e)))
-                        })
-                    });
-            for item in &c.appearance.items {
-                self.patterns |= pattern(item.paint());
-                self.grid |= drawn && item.visible() && grid(item.paint(), item.is_fill());
-                self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        for item in &n.appearance.items {
+            self.patterns |= pattern(item.paint());
+            self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => self.symbols = true,
+            NodeKind::Image(_) => self.images = true,
+            // A placed document's art can hold type, drawn with the frame's type options.
+            NodeKind::PlacedDocument(_) => {
+                self.holds_placed_documents = true;
+                self.text = true;
+                self.images = true;
+                self.placed_documents = true;
             }
-            match &c.kind {
-                NodeKind::Mesh(_) => self.grid |= drawn,
-                NodeKind::SymbolInstance { .. } => self.symbols = true,
-                NodeKind::Image(_) => self.images = true,
-                // A placed document's art can hold type, drawn with the frame's type options.
-                NodeKind::PlacedDocument(_) => {
-                    self.holds_placed_documents = true;
-                    self.text = true;
-                    self.images = true;
-                    self.placed_documents = true;
-                }
-                NodeKind::Text(t) => {
-                    self.text = true;
-                    self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
-                    self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
-                    self.grid |= drawn && t.runs.iter().any(|r| grid(&r.style.fill, true) || grid(&r.style.stroke, false));
-                }
-                _ => {}
+            NodeKind::Text(t) => {
+                self.text = true;
+                self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
+                self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
             }
-            if let Some(m) = c.extras().mask.as_deref() {
-                self.add(&m.art, false, true);
+            _ => {}
+        }
+        if let Some(m) = n.extras().mask.as_deref() {
+            self.add(&m.art, true, blend_step);
+        }
+        if let Some(children) = n.children() {
+            let blend_step = blend_step || matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1);
+            for child in children {
+                self.add(child, drawn && (blend_step || child.visible), blend_step);
             }
-        });
-    }
-}
-
-/// Records the nodes under `n` that can draw: visible nodes under visible parents, and `n` itself
-/// when `force` is set. Everything under a visible blend with two or more keys counts, since
-/// its generated steps can show hidden keys and their hidden children.
-fn collect_drawn(n: &Node, force: bool, drawn: &mut std::collections::HashSet<*const Node>) {
-    if !(n.visible || force) || !drawn.insert(std::ptr::from_ref(n)) {
-        return;
-    }
-    if matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1) {
-        n.walk(&mut |c| {
-            drawn.insert(std::ptr::from_ref(c));
-        });
-    } else if let Some(children) = n.children() {
-        for child in children {
-            collect_drawn(child, false, drawn);
         }
     }
 }

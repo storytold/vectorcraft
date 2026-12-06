@@ -105,7 +105,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
 const PLACED_PLUGIN: &str = "test.render.placed-art";
 
 /// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50).
-fn doc_with(key: &str, bytes: &[u8]) -> Document {
+pub(crate) fn doc_with(key: &str, bytes: &[u8]) -> Document {
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
     d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
