@@ -83,6 +83,8 @@ impl FontDb {
             instances: Mutex::new(Instances::default()),
             composites: RwLock::new(HashMap::new()),
             custom_classes: Mutex::new(HashMap::new()),
+            host: Default::default(),
+            host_families_given: Default::default(),
         }
     }
 
@@ -144,7 +146,8 @@ impl FontDb {
     }
 
     /// A number that changes whenever the available fonts do (fonts added, system fonts
-    /// rescanned, here or by the catalog's own watch): lists built from [`FontDb::family_list`] are
+    /// rescanned, here or by the catalog's own watch), and when a host gives its font indexes, so
+    /// type set in their families is laid out again ([`FontDb::set_host_indexes`]): lists built from [`FontDb::family_list`] are
     /// current while it doesn't. While a guard of this thread lends composite fonts other than the
     /// ones the database holds ([`FontDb::lend_composite_fonts`]), it is a number of its own for
     /// those definitions.

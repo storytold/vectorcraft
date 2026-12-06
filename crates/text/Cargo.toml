@@ -19,6 +19,11 @@ kurbo = { workspace = true }
 skrifa = { workspace = true }
 harfrust = { workspace = true }
 log = { workspace = true }
+# Font indexes a host gives (RFC-0034: craft-font-index format) and the check of a face fetched
+# from one; the index and the check build on every target. Natively it brings its store and HTTP
+# client too, already in every app through vectorcraft-engine.
+craft-font-store = { workspace = true }
+thiserror = { workspace = true }
 # Font subsets for embedding (SVG @font-face); MIT OR Apache-2.0, already used by the PDF writer
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).
 subsetter = { version = "0.2", default-features = false, features = ["variable-fonts"] }
