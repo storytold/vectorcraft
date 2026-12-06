@@ -205,3 +205,73 @@ fn an_action_records_a_message_and_shows_it_again_when_played() {
     assert_eq!(app.session.take_toasts(), vec![Toast::new("Step done", Level::Success)]);
     assert_eq!(undo_steps(&app), undo, "a message adds no undo step");
 }
+
+/// An Export As PNG given while an action records is a step of the action that writes the PNG
+/// again when the action plays.
+#[test]
+fn an_export_as_png_while_recording_is_a_recorded_step() {
+    let mut app = app_with_sets();
+    with_files(&mut app, "");
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let png = std::env::temp_dir().join("vectorcraft-9020-export.png");
+    app.run("file.export.png", json!({"path": png.to_string_lossy()})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let _ = std::fs::remove_file(&png);
+    let steps = set_actions(&app, 0).last().unwrap().steps.clone();
+    assert_eq!(steps, [ActionStep::new("document.export", json!({"path": png.to_string_lossy(), "format": "png"}))]);
+}
+
+/// A save and an export given while an action records are steps of the action, as other commands
+/// are, so that playing the action writes the files again.
+#[test]
+fn saves_and_exports_while_recording_are_recorded_steps() {
+    let mut app = app_with_sets();
+    with_files(&mut app, "");
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let svg = std::env::temp_dir().join("vectorcraft-9020-export.svg");
+    app.run("file.saveAs", json!({"path": "/docs/Poster.vectorcraft"})).unwrap();
+    app.run("document.export", json!({"path": svg.to_string_lossy(), "format": "svg"})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let _ = std::fs::remove_file(&svg);
+    let steps: Vec<String> = set_actions(&app, 0).last().unwrap().steps.iter().map(|s| s.command.clone()).collect();
+    assert_eq!(steps, ["file.saveAs", "document.export"]);
+}
+
+/// A save whose panel is canceled while an action records is not a step of the action.
+#[test]
+fn a_save_whose_panel_is_canceled_is_not_recorded() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(set_actions(&app, 0).last().is_none_or(|a| a.steps.is_empty()), "a canceled save must not be a step");
+}
+
+/// A save whose panel is answered while an action records is a step of the action with the path
+/// the panel picked.
+#[test]
+fn a_save_whose_panel_is_answered_is_recorded_with_the_picked_path() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.answer_saved("/docs/Picked.vectorcraft", None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    let options = crate::tests::picks::open_dialogs(&app).into_iter().rfind(|d| d.key.as_deref() == Some("saveOptions")).expect("the save options follow");
+    crate::tests::picks::answer_dialog(&mut app, options.id, &[], true);
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = set_actions(&app, 0).last().unwrap().steps.clone();
+    assert_eq!(steps, [ActionStep::new("file.saveAs", json!({"path": "/docs/Picked.vectorcraft"}))]);
+}

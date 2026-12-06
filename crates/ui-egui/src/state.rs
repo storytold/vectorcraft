@@ -865,6 +865,11 @@ pub struct UiState {
     /// ([`vectorcraft_engine::Journal::rewrites`]).
     #[serde(skip)]
     pub recording_tail: Option<(u64, usize, usize, usize)>,
+    /// A save or an export recorded while its panel is open: the document, the engine command and
+    /// the step without the path. Its write journals the step with the path the panel picked; a
+    /// canceled panel drops it.
+    #[serde(skip)]
+    pub recorded_pending_save: Option<(u64, &'static str, serde_json::Value)>,
     /// The journal as the recording in progress last checked it against the limits of an action
     /// set file: (its rewrites, its length) ([`crate::panels::actions::after_journaled_edit`]).
     #[serde(skip)]
@@ -1603,6 +1608,7 @@ impl Default for UiState {
             recording_at: None,
             recording_base: None,
             recording_tail: None,
+            recorded_pending_save: None,
             recording_checked: None,
             action_playback: Default::default(),
             action_playing: None,
