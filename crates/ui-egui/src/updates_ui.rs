@@ -168,7 +168,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 && app.updates_rt.counted_frame != Some(frame)
             {
                 app.updates_rt.counted_frame = Some(frame);
-                if left == 0 {
+                if left <= 1 {
                     app.updates_rt.startup_wait = None;
                     if let Some(updater) = app.updates_rt.updater() {
                         updater.check_at_start();
@@ -398,7 +398,7 @@ mod tests {
         assert!(warmed, "empty passes kept asking for more");
         // Each pass ticks, as the window's logic does, and then lays out the frame. A tick counts
         // the frame laid out before it; a second tick in the same pass does not count it again.
-        for pass in 0..=STARTUP_CHECK_PASSES {
+        for pass in 0..STARTUP_CHECK_PASSES {
             assert!(
                 wants_next_pass(&mut |ctx| {
                     tick(&mut app, ctx);
