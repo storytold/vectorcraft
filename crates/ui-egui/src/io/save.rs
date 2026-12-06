@@ -109,6 +109,15 @@ pub(crate) struct Saves {
     /// another document: [`after_ui`] asks for a frame once it no longer has to.
     #[cfg(not(target_arch = "wasm32"))]
     held: bool,
+    /// Tests: when set, the next save in place whose comparison's thread answered before the flow's
+    /// start returned waits in `ready` for the next pass, as one whose thread answers after the
+    /// start returned, so the test sees the save pending whichever comes first. Each save in place
+    /// clears it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) hold_answers: bool,
+    /// Tests: the saves whose comparison [`hold_answers`](Self::hold_answers) kept.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    answered_at_start: std::collections::HashSet<u64>,
     /// The files written beside each document's file, which its next save replaces.
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
@@ -131,6 +140,10 @@ impl Saves {
             ready: HashMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             held: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            hold_answers: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            answered_at_start: std::collections::HashSet::new(),
             watch: FileWatch::new(Wake::new(move || watched.wake())),
             waker,
             written_beside: HashMap::new(),
@@ -245,16 +258,18 @@ fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
 }
 
 /// A save's end: the flow is free again (and the watcher knows the new version of a file the
-/// document took), and the caller that waits for it is told, unless a question or a fallback
-/// picker goes on with it.
+/// document took, when the save's file-access `scope` may read it), and the caller that waits for
+/// it is told, unless a question or a fallback picker goes on with it.
 #[cfg(not(target_arch = "wasm32"))]
-fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, out: &Result<Value, String>) {
+fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, scope: ScopeHandle, out: &Result<Value, String>) {
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     let flow = app.saves.flows.entry(uid).or_default();
     match written.and_then(|v| v["path"].as_str()) {
-        Some(path) if flow.is_busy() || retargets => {
+        Some(path) if (flow.is_busy() || retargets) && may_read(scope, Path::new(path)) => {
             flow.written(&mut app.saves.watch, uid, Path::new(path));
         }
+        // The watcher's digest would read the file outside the save's scope: the flow is freed
+        // without one, and the next save in place asks whether to replace the file.
         _ => flow.failed(&uid),
     }
     if !matches!(out, Ok(v) if v.get("pending").is_some()) {
@@ -262,6 +277,8 @@ fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, out: &Result<Valu
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
         // with no save left to apply the answer.
         app.saves.ready.remove(&uid);
+        #[cfg(test)]
+        app.saves.answered_at_start.remove(&uid);
         if app.saves.checks.remove(&uid).is_some()
             && let Some(flow) = app.saves.flows.get_mut(&uid)
         {
@@ -353,6 +370,11 @@ pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
     let checking: Vec<(u64, u64)> = app.saves.checks.iter().map(|(uid, c)| (*uid, c.wakes)).collect();
     for (uid, wakes) in checking {
         if app.saves.ready.contains_key(&uid) {
+            // A comparison kept by `hold_answers` answered on its thread, which wakes the window
+            // after it sends its answer.
+            if app.saves.answered_at_start.remove(&uid) {
+                app.saves.waker.wait_past(wakes);
+            }
             continue;
         }
         if let Some(step) = app.saves.flows.get_mut(&uid).and_then(SaveFlow::wait_check) {
@@ -530,12 +552,17 @@ struct Start<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Whether file-access `scope` may read the file at `path`.
+fn may_read(scope: ScopeHandle, path: &Path) -> bool {
+    scope.run(|| vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).is_ok())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// When the save's file-access scope may not read the document's file at `path`, bytes whose length
 /// differs from the file's: the flow's changed-on-disk check then asks about a changed file without
 /// reading it. `None` when the scope may read it.
 fn unreadable_baseline(path: &Path) -> Option<Arc<Vec<u8>>> {
-    let scope = ScopeHandle::capture();
-    if scope.run(|| vectorcraft_engine::file_access::check_read(&path.to_string_lossy()).is_ok()) {
+    if may_read(ScopeHandle::capture(), path) {
         return None;
     }
     let has_bytes = craft::platform::watch::FileStamp::at(path).is_none_or(|stamp| !stamp.is_empty());
@@ -573,6 +600,11 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     }
     if matches!(step, SaveStep::Busy) {
         return Err(SAVE_IN_PROGRESS.english.into());
+    }
+    #[cfg(test)]
+    if compares && std::mem::take(&mut app.saves.hold_answers) && !matches!(step, SaveStep::Picking) {
+        app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
+        app.saves.answered_at_start.insert(uid);
     }
     let then = app.saves.done.remove(&uid).and_then(|d| d.then);
     let done = SaveDone {
@@ -1392,6 +1424,9 @@ fn write_plan(
     let by_control = app.automation_asked();
     // The question whether the save may replace files is asked under the request's scope.
     let asked_scope = ScopeHandle::capture();
+    // The watcher records the written file only when this scope may read it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let finish_scope = asked_scope.clone();
     let location_refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let refused_by_work = location_refused.clone();
     let own_path = target.clone();
@@ -1503,7 +1538,7 @@ fn write_plan(
         // The desktop's flow ends with the write, unless the read-only fallback's picker took the save over.
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
-            finish(app, uid, retargets, &out);
+            finish(app, uid, retargets, finish_scope.clone(), &out);
         }
         out
     };
