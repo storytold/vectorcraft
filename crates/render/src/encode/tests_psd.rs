@@ -590,7 +590,9 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
         Node::new(doc.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", Default::default()))));
     doc.insert(Some(doc.layers[0].id), usize::MAX, empty).unwrap();
     let file = export(&doc, &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
-    assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()));
+    let records = parse(&file).records;
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r.type_tool.is_none()));
 }
 
 #[test]

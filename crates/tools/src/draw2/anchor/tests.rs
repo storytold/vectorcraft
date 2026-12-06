@@ -1299,6 +1299,7 @@ fn review_8655_scissors_selection_change_cannot_reuse_the_wrong_marker() {
     assert!(new_cut.distance(Point::new(150.0, 102.0)) < 1e-6, "CONTROL: fresh selection changes the actual split owner");
     assert!(old_cut.distance(new_cut) > 1.0);
     let stale = review_8655_markers(&tool, &after);
+    // test-lint: allow all-unguarded the selection switch may drop the marker, and no marker passes
     assert!(stale.iter().all(|p| p.distance(new_cut) < 1e-6), "no unchanged-key selection switch may show the old cut point: {stale:?}");
     tool.pointer(&after, &PointerEvent::new(PointerKind::Move, at.x, at.y));
     let new_markers = review_8655_markers(&tool, &after);

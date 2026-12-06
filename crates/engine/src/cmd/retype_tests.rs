@@ -907,7 +907,9 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
     assert_eq!(r["texts"], json!(["Ti", "a"]), "{r}");
     let sizes: Vec<f64> = r["fonts"].as_array().unwrap().iter().map(|f| f["size"].as_f64().unwrap()).collect();
     assert!(near(sizes[0], 40.0, 0.01) && near(sizes[1], 41.6, 0.01), "{sizes:?}");
-    assert!(r["fonts"].as_array().unwrap().iter().all(|f| f["score"] == json!(1.0)), "{r}");
+    let fonts = r["fonts"].as_array().unwrap();
+    assert_eq!(fonts.len(), 2, "{r}");
+    assert!(fonts.iter().all(|f| f["score"] == json!(1.0)), "{r}");
 }
 
 #[test]

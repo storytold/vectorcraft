@@ -433,7 +433,9 @@ fn svg_darkness_preserves_source_model_and_gradient_appearance() {
         let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
         for x in 80..115 {
             let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-            assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "{kind} at {x}: {a:?} vs {b:?}");
+            let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+            assert_eq!(diffs.len(), 4, "{kind} at {x}: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d <= 8), "{kind} at {x}: {a:?} vs {b:?}");
         }
     }
 }
@@ -471,7 +473,9 @@ fn svg_darkness_uses_rendered_shadow_in_non_srgb_working_space() {
     let actual = vectorcraft_render::Renderer::new().render_region(&back, region, 1.0, true);
     for x in 80..115 {
         let (a, b) = (actual.pixel(x, 30), expected.pixel(x, 30));
-        assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "at {x}: {a:?} vs {b:?}");
+        let diffs: Vec<u8> = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).collect();
+        assert_eq!(diffs.len(), 4, "at {x}: {a:?} vs {b:?}");
+        assert!(diffs.iter().all(|&d| d <= 8), "at {x}: {a:?} vs {b:?}");
     }
 }
 

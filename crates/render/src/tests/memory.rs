@@ -2883,7 +2883,9 @@ fn a_reduced_image_on_the_ink_planes_shows_its_average() {
         let (bx, by) = (i % 16 * 4, i / 16 * 4);
         let block = |c: usize| (0..16).map(|j| u32::from(full[((by + j / 4) * 64 + bx + j % 4) * 4 + c])).sum::<u32>().div_ceil(16) as u8;
         let want = [block(0), block(1), block(2)];
-        assert!(px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "pixel {i}: {px:?}, the full frame averages {want:?}");
+        let diffs: Vec<u8> = px.iter().zip(want).map(|(a, b)| a.abs_diff(b)).collect();
+        assert_eq!(diffs.len(), 3, "pixel {i}: {px:?}, the full frame averages {want:?}");
+        assert!(diffs.iter().all(|&g| g <= 2), "pixel {i}: {px:?}, the full frame averages {want:?}");
     }
 }
 

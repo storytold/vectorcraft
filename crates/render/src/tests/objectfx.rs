@@ -244,8 +244,10 @@ fn continuous_revolve_caps_keep_one_colour_along_the_curved_rim_at_high_zoom() {
                 let theta = std::f64::consts::PI * step as f64 / 80.0;
                 let p = xf * Point::new(50.0 + 19.85 * theta.cos(), center_y + 19.85 * rotation.to_radians().abs().sin() * theta.sin());
                 let pixel = live.pixel(p.x.round() as u32, p.y.round() as u32);
+                let diffs: Vec<u8> = pixel.iter().zip(color).map(|(a, b)| a.abs_diff(b)).collect();
+                assert_eq!(diffs.len(), 4, "{pixel:?} vs {color:?}");
                 assert!(
-                    pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1),
+                    diffs.iter().all(|&g| g <= 1),
                     "cap rim is continuous: rotation {rotation}, shade {shade}, theta {theta}, {pixel:?} vs {color:?}"
                 );
             }

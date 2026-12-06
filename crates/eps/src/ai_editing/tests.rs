@@ -553,7 +553,9 @@ fn averages_lab_spot_stops_and_lab_type_strokes_read_back_as_the_same_color_in_a
     let shows_as = |got: Color, want: [f32; 3], what: &str| {
         assert!(matches!(got, Color::Rgb { .. }), "{what} reads back as RGB: {got:?}");
         let g = got.to_rgb();
-        assert!(g.iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3), "{what} {got:?} shows as {g:?}, not {want:?}");
+        let diffs: Vec<f32> = g.iter().zip(want).map(|(a, b)| (a - b).abs()).collect();
+        assert_eq!(diffs.len(), 3, "{what} {got:?} shows as {g:?}, not {want:?}");
+        assert!(diffs.iter().all(|&d| d < 2e-3), "{what} {got:?} shows as {g:?}, not {want:?}");
     };
     let (a, b) = (Color::rgb(0.9, 0.2, 0.1), Color::lab(50.0, -40.0, -20.0));
     let average = {

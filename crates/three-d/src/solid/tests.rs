@@ -862,6 +862,8 @@ fn the_inflate_membrane_matches_known_solutions() {
     // not a crease. A crease would be one bend far larger than its neighbours.)
     let bends: Vec<f64> = along.windows(3).map(|w| w[0] - 2.0 * w[1] + w[2]).collect();
     let largest = bends.iter().fold(0.0f64, |m, b| m.max(b.abs()));
+    // 17 heights from 10 to 90 in steps of 5 give 15 bends.
+    assert_eq!(bends.len(), 15, "{bends:?}");
     assert!(bends.windows(2).all(|w| (w[1] - w[0]).abs() < 0.4 * largest), "no kink: {bends:?}");
     // Zero (or just below, extrapolated) on the outline.
     assert!(sq.at(Point::new(0.0, 50.0)).abs() < 1.0 && sq.at(Point::new(50.0, 0.0)).abs() < 1.0);

@@ -3917,6 +3917,7 @@ fn reshape_of_an_end_stretches_an_open_path_to_its_other_end() {
         let share = reshape_share(i as f64 / 5.0);
         assert!((m.x - 20.0 * share).abs() < 1e-9 && (m.y - 50.0 * share).abs() < 1e-9, "anchor {i} takes {share} of the drag: {moved:?}");
     }
+    assert_eq!(moved.len(), 6, "{moved:?}");
     assert!(moved.windows(2).all(|w| w[0].y < w[1].y), "each anchor moves less than the one after it: {moved:?}");
     // The path has no handles, and gets none.
     assert!(after.iter().all(|a| a.h_in == a.p && a.h_out == a.p), "{after:?}");

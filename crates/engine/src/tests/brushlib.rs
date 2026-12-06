@@ -856,8 +856,8 @@ fn ink_and_wash_brushes_draw_along_straight_curved_short_and_tight_paths() {
     for b in &inks.brushes {
         for line in &paths {
             let pieces = vectorcraft_brush::stroke_pieces(&inks.doc, b, line, &black_stroke());
-            assert!(!pieces.is_empty(), "{} draws nothing", b.name);
             let bounds: Vec<_> = pieces.iter().map(|p| p.geometric_bounds()).collect();
+            assert!(!bounds.is_empty(), "{} draws nothing", b.name);
             assert!(bounds.iter().all(|r| r.is_some_and(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()))), "{}", b.name);
         }
     }

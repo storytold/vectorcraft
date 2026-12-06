@@ -844,7 +844,9 @@ fn place_with_replace_keeps_a_distorted_images_corners() {
     assert_eq!((im.width, im.height), (60, 20));
     assert_eq!(im.link.as_ref().map(|l| l.path.as_str()), Some(other.as_str()));
     let want = old_xf * craft_geom::Affine::scale_non_uniform(20.0 / 60.0, 10.0 / 20.0);
-    assert!(im.xf.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-9), "{:?} against {want:?}", im.xf);
+    let diffs: Vec<f64> = im.xf.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+    assert_eq!(diffs.len(), 6, "{:?} against {want:?}", im.xf);
+    assert!(diffs.iter().all(|&d| d < 1e-9), "{:?} against {want:?}", im.xf);
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 
     s.execute("edit.undo", &json!({})).unwrap();

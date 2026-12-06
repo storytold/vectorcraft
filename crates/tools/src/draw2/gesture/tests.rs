@@ -540,6 +540,7 @@ fn blob_brush_preview_is_the_outline_of_the_area_with_round_tips() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 300.0));
     let outlines: Vec<_> =
         t.overlays(&cx).into_iter().filter_map(|o| if let Overlay::Path { path, width, .. } = o { Some((path, width)) } else { None }).collect();
+    assert!(outlines.len() >= 2, "the stroke's outline and the tip's: {outlines:?}");
     assert!(outlines.iter().all(|(_, width)| f64::from(*width) < t.size / 2.0), "no line as wide as the brush: {outlines:?}");
     // The stroke's outline is the widest one (the tip at the pointer is another).
     let Some((path, _)) = outlines.iter().max_by(|a, b| a.0.bounding_box().width().total_cmp(&b.0.bounding_box().width())) else {
@@ -4028,6 +4029,8 @@ fn smooth_shows_not_allowed_without_a_selected_path_to_smooth() {
     // A drag with Not Allowed showing sends nothing.
     let mut t = GestureTool::new("smooth");
     let acts = drag(&mut t, &cx(&d, &none, &p), &[(50.0, 150.0), (150.0, 150.0), (250.0, 150.0)], Mods::default());
+    // The press, two moves and the release.
+    assert_eq!(acts.len(), 4, "{acts:?}");
     assert!(acts.iter().all(|a| a.is_empty()), "{acts:?}");
 }
 

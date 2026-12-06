@@ -347,6 +347,7 @@ fn thumbnails_of_transparent_and_black_and_white_previews_are_opaque_color() {
         assert_eq!(thumb.dimensions(), (128, 64), "{preview}");
         assert_eq!(thumb.get_pixel(10, 32).0, red, "{preview}");
         assert_eq!(thumb.get_pixel(120, 32).0, [255, 255, 255, 255], "{preview}");
+        assert_eq!(thumb.pixels().len(), 128 * 64, "{preview}");
         assert!(thumb.pixels().all(|p| p[3] == 255), "{preview}");
     }
 }

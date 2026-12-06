@@ -653,6 +653,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
             })
             .collect();
         fields.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+        assert_eq!(fields.len(), 5, "{fields:?}");
         assert!(fields.windows(2).all(|w| w[0].bounds.right() <= w[1].bounds.left()), "a readout overlaps the next: {fields:?}");
         let lefts = ["Saved recovery data", "render", "ui ", fps_text.as_str(), "X:", "Y:"].map(|p| status_text(&texts, p).at.x);
         if let Some(first) = baseline {

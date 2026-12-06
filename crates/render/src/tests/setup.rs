@@ -183,12 +183,16 @@ fn outline_mode_crosses_a_turned_or_distorted_linked_image_through_its_corners()
     let xf = Affine::translate((30.0, 30.0)) * Affine::rotate(0.5) * Affine::translate((-20.0, -20.0));
     let on = [xf * craft_geom::Point::new(30.0, 30.0), xf * craft_geom::Point::new(10.0, 30.0)];
     let at: Vec<(u32, u32)> = on.iter().map(|p| (p.x.floor() as u32, p.y.floor() as u32)).collect();
-    assert!(outline_alphas(&doc_with_image(true, xf, None), &at).iter().all(|a| *a > 0), "{at:?} on the turned diagonals");
+    let alphas = outline_alphas(&doc_with_image(true, xf, None), &at);
+    assert_eq!(alphas.len(), 2, "{at:?}");
+    assert!(alphas.iter().all(|a| *a > 0), "{at:?} on the turned diagonals");
     assert_eq!(outline_alphas(&doc_with_image(false, xf, None), &at), vec![0, 0], "an embedded image is not crossed");
     // Distorted to (10, 5), (50, 5), (55, 55), (5, 50): (43.75, 42.5) is on one diagonal, (38.75, 16.25)
     // on the other.
     let q = Some([(10.0, 5.0), (50.0, 5.0), (55.0, 55.0), (5.0, 50.0)]);
     let at = [(43, 42), (38, 16)];
-    assert!(outline_alphas(&doc_with_image(true, Affine::IDENTITY, q), &at).iter().all(|a| *a > 0), "on the distorted diagonals");
+    let alphas = outline_alphas(&doc_with_image(true, Affine::IDENTITY, q), &at);
+    assert_eq!(alphas.len(), 2, "{at:?}");
+    assert!(alphas.iter().all(|a| *a > 0), "on the distorted diagonals");
     assert_eq!(outline_alphas(&doc_with_image(false, Affine::IDENTITY, q), &at), vec![0, 0], "a distorted embedded image is not crossed");
 }

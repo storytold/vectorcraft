@@ -94,7 +94,9 @@ fn a_zoomed_or_rotated_dithered_gradient_keeps_its_colours() {
         let dithered = render(&doc(shallow(GradientKind::Linear, true), Paint::None), xf);
         for (x, y) in [(50, 10), (150, 20), (250, 30)] {
             let (a, b) = (plain.pixel(x, y), dithered.pixel(x, y));
-            assert!(a.iter().zip(b).all(|(p, q)| (i32::from(*p) - i32::from(q)).abs() <= 2), "{xf:?} ({x}, {y}): {a:?} vs {b:?}");
+            let diffs: Vec<u8> = a.iter().zip(b).map(|(p, q)| p.abs_diff(q)).collect();
+            assert_eq!(diffs.len(), 4, "{xf:?} ({x}, {y}): {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&g| g <= 2), "{xf:?} ({x}, {y}): {a:?} vs {b:?}");
         }
     }
 }

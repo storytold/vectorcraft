@@ -144,7 +144,7 @@ fn moving_type_whose_projection_would_overflow_is_refused() {
     let before = (node(&s, id), undo_len(&s));
     assert!(s.execute("perspective.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 2, 0, 0]})).is_err());
     assert_eq!((node(&s, id), undo_len(&s)), before, "the document is unchanged");
-    let stored = node(&s, id).extras().perspective.as_deref().and_then(|p| p.projection).unwrap();
+    let stored: [f64; 9] = node(&s, id).extras().perspective.as_deref().and_then(|p| p.projection).unwrap();
     assert!(stored.iter().all(|v| v.is_finite()));
 }
 

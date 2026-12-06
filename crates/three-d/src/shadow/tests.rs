@@ -347,6 +347,7 @@ fn inflated_solids_and_their_shadows_match_the_two_built_apart() {
                 let facets: Vec<_> = crate::inflate_each(shapes, bounds, o, view).collect();
                 let mut caster = ShadowCaster::new();
                 let added = caster.inflate(shapes, &vec![true; shapes.len()], bounds, o, view);
+                assert_eq!(added.len(), shapes.len());
                 assert!(added.iter().all(Result::is_ok));
                 assert_eq!(built.len(), shapes.len());
                 let mut one = ShadowCaster::new();
