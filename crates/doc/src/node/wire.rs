@@ -18,6 +18,7 @@ impl Serialize for Node {
         use crate::skip::{is_default, is_one, is_true};
         use serde::ser::SerializeStruct;
         let e = self.extras();
+        let generated = crate::generated::written(e.generated.as_deref());
         // As the derive did: the fields written, then each field written or skipped in order.
         let skips = [
             false,
@@ -35,6 +36,7 @@ impl Serialize for Node {
             e.wrap.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_design_art),
             is_default(&e.type_outlines),
             is_default(&e.pixelated),
             e.shaper.is_none(),
@@ -51,6 +53,7 @@ impl Serialize for Node {
             e.live_paint_gaps.is_none(),
             e.objects_on_path.is_none(),
             e.colorize.is_none(),
+            is_default(&e.colorize_overprint),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
@@ -60,6 +63,7 @@ impl Serialize for Node {
             is_default(&e.warp_piece),
             is_default(&e.clip_pieces),
             e.image_quad.is_none(),
+            generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
         let mut skip = skips.into_iter();
@@ -83,9 +87,12 @@ impl Serialize for Node {
         field!("wrap", &e.wrap);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_design_art", &e.graph_design_art);
         field!("type_outlines", &e.type_outlines);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
+        // A generated art object's art, written while this lives, holds plain art only.
+        let _inside = generated.map(|_| crate::generated::Inside::enter());
         field!("kind", &self.kind);
         field!("graphic_style", &e.graphic_style);
         field!("attrs", &e.attrs);
@@ -99,6 +106,7 @@ impl Serialize for Node {
         field!("live_paint_gaps", &e.live_paint_gaps);
         field!("objects_on_path", &e.objects_on_path);
         field!("colorize", &e.colorize);
+        field!("colorize_overprint", &e.colorize_overprint);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
@@ -108,6 +116,7 @@ impl Serialize for Node {
         field!("warp_piece", &e.warp_piece);
         field!("clip_pieces", &e.clip_pieces);
         field!("image_quad", &e.image_quad);
+        field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
 }
@@ -213,6 +222,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
+    graph_design_art: bool,
+    #[serde(default)]
     type_outlines: bool,
     #[serde(default)]
     pixelated: bool,
@@ -244,6 +255,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     colorize: Option<Box<vectorcraft_color::Paint>>,
     #[serde(default)]
+    colorize_overprint: bool,
+    #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
     shape_mode: crate::ShapeMode,
@@ -261,6 +274,14 @@ pub(super) struct NodeWire {
     clip_pieces: bool,
     #[serde(default, deserialize_with = "image_corners")]
     image_quad: Option<Box<[vectorcraft_geom::Point; 4]>>,
+    /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
+    #[serde(default, deserialize_with = "present_value")]
+    generated: Option<serde_json::Value>,
+}
+
+/// A field's value as a file holds it, a null included: only an absent field is none.
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// A distorted image's corners as a file holds them: a list of exactly four points, else none (the
@@ -451,7 +472,7 @@ fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<[v
 }
 
 impl From<NodeWire> for Node {
-    fn from(w: NodeWire) -> Self {
+    fn from(mut w: NodeWire) -> Self {
         // Corners an image cannot take are dropped, so a later transform cannot make them its own.
         let image_quad = match &w.kind {
             NodeKind::Image(im) => w.image_quad.filter(|q| crate::image_quad::check_for(im, q).is_ok()),
@@ -463,6 +484,7 @@ impl From<NodeWire> for Node {
             wrap: w.wrap,
             graph: w.graph,
             series_index: w.series_index,
+            graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
             pixelated: w.pixelated,
             shaper: w.shaper,
@@ -477,6 +499,7 @@ impl From<NodeWire> for Node {
             live_paint_gaps: w.live_paint_gaps,
             objects_on_path: w.objects_on_path,
             colorize: w.colorize,
+            colorize_overprint: w.colorize_overprint,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
@@ -486,6 +509,7 @@ impl From<NodeWire> for Node {
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
             image_quad,
+            generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
         };
         Node {
             id: w.id,

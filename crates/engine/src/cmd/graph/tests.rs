@@ -333,6 +333,66 @@ fn an_item_opacity_on_a_series_mark_survives_regeneration() {
     assert_eq!((kept.fill_opacity, kept.stroke_opacity), (Some(0.4), None));
 }
 
+/// `paint.setFill {opacity}` and `paint.setStroke {opacity}` on one series mark are kept by the graph as the transparency
+/// commands' item opacity is: every path of that series has them after the graph is drawn again.
+#[test]
+fn a_paint_opacity_on_a_series_mark_survives_regeneration() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let id = graph(&mut s, "column");
+    let bar = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    s.execute("paint.setFill", &json!({"ids": [bar.0], "opacity": 40})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [bar.0], "color": "#ff0000", "opacity": 60})).unwrap();
+    let kept = spec(&s, id).series_paints[0].clone();
+    assert_eq!((kept.fill_opacity, kept.stroke_opacity), (Some(0.4), Some(0.6)));
+    s.execute("graph.setData", &json!({"rows": [[1, 2], [3, 4]]})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let marks = series(&n, 0).children().unwrap().to_vec();
+    let opacities: Vec<(f32, f32)> = marks.iter().map(|m| (m.appearance.fill().unwrap().opacity, m.appearance.stroke().unwrap().opacity)).collect();
+    assert!(opacities.iter().all(|o| *o == (0.4, 0.6)), "{opacities:?}");
+}
+
+/// `paint.setFill {opacity}` and `paint.setStroke {opacity}` with the opacity a mark already shows replace the opacity
+/// another mark of the series left on the graph, as an explicit 100% does.
+#[test]
+fn a_paint_opacity_a_series_mark_already_shows_replaces_the_kept_opacity() {
+    let (mut s, id, _, marks) = column_marks();
+    s.execute("paint.setFill", &json!({"ids": [marks[0].0], "opacity": 40})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [marks[0].0], "opacity": 60})).unwrap();
+    let kept = spec(&s, id).series_paints[0].clone();
+    assert_eq!((kept.fill_opacity, kept.stroke_opacity), (Some(0.4), Some(0.6)));
+    // The second mark is opaque already: its row comes out as it was.
+    s.execute("paint.setFill", &json!({"ids": [marks[1].0], "color": "#ff0000", "opacity": 100})).unwrap();
+    let kept = spec(&s, id).series_paints[0].clone();
+    assert_eq!((kept.fill_opacity, kept.stroke_opacity), (None, Some(0.6)));
+    s.execute("paint.setStroke", &json!({"ids": [marks[1].0], "opacity": 100})).unwrap();
+    let kept = spec(&s, id).series_paints[0].clone();
+    assert_eq!((kept.fill_opacity, kept.stroke_opacity), (None, None));
+    s.execute("graph.setData", &json!({"rows": [[1, 2], [3, 4]]})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let opacities: Vec<(f32, f32)> =
+        series(&n, 0).children().unwrap().iter().map(|m| (m.appearance.fill().unwrap().opacity, m.appearance.stroke().unwrap().opacity)).collect();
+    assert!(opacities.iter().all(|o| *o == (1.0, 1.0)), "{opacities:?}");
+}
+
+/// The same for a graph's axis lines: a stroke opacity set on an opaque line replaces the one its kind keeps from another
+/// line.
+#[test]
+fn a_stroke_opacity_an_axis_line_already_shows_replaces_the_kept_opacity() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let lines = line_nodes(&s, id);
+    s.execute("paint.setStroke", &json!({"ids": [lines[0].id.0], "opacity": 40})).unwrap();
+    let kept = |s: &Session| spec(s, id).label_styles.axis_rows.and_then(|r| r.paint.stroke_opacity);
+    assert_eq!(kept(&s), Some(0.4));
+    s.execute("paint.setStroke", &json!({"ids": [lines[1].id.0], "opacity": 100})).unwrap();
+    assert_eq!(kept(&s), None);
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    let opacities: Vec<f32> = line_nodes(&s, id).iter().map(|n| n.appearance.stroke().map_or(1.0, |st| st.opacity)).collect();
+    assert!(opacities.iter().all(|o| *o == 1.0), "{opacities:?}");
+}
+
 /// Clear Appearance and Reduce to Basic Appearance on a series mark take its fill and stroke opacity away, and the
 /// graph keeps none, so the series stays opaque when it is drawn again.
 #[test]
@@ -1424,6 +1484,27 @@ fn paint_targets_leave_a_graph_designs_copy_out() {
     assert_eq!(super::paint_targets(d, &[copy, art, mark]), [mark]);
 }
 
+/// The fill opacity the proxies show leaves out the art of a column or marker design in a series, which
+/// `paint.setFill {opacity}` leaves out too: with only that art selected there is none, also with a row of the art
+/// active, and with a mark selected after it the mark's.
+#[test]
+fn proxy_opacity_leaves_a_graph_designs_art_out() {
+    let (mut s, _, _, art, mark) = design_art();
+    let (mut m, _, marker_art) = marker_design_art();
+    for (s, art) in [(&mut s, art), (&mut m, marker_art)] {
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        assert_eq!(s.proxy_opacity(false), None);
+        assert!(s.execute("paint.setFill", &json!({"opacity": 50})).is_err());
+        let fill = top_row(s, art, true);
+        s.execute("appearance.setActiveItem", &json!({"index": fill})).unwrap();
+        assert_eq!(s.proxy_opacity(false), None, "with the art's fill row active");
+        assert!(s.execute("paint.setFill", &json!({"opacity": 50})).is_err());
+    }
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "opacity": 40})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0, mark.0]})).unwrap();
+    assert!((s.proxy_opacity(false).unwrap() - 0.4).abs() < 1e-6, "the mark's fill opacity");
+}
+
 /// The art of a marker design in series 1 of a line graph: the design's copy and a path inside it.
 fn marker_design_art() -> (Session, NodeId, NodeId) {
     let mut s = Session::new();
@@ -2507,6 +2588,7 @@ fn a_line_series_draws_its_kept_stroke_on_the_line_and_its_kept_fill_on_the_mark
     s.execute("graph.setData", &json!({"rows": [[1, 2], [3, 4]]})).unwrap();
     let (drawn, others) = line_parts(&s, id);
     assert_eq!((drawn.appearance.fill_paint(), drawn.appearance.stroke_paint()), (Paint::None, red));
+    assert!(!others.is_empty(), "the markers and the legend swatch are drawn");
     assert!(others.iter().all(|m| m.appearance.fill_paint() == blue), "{others:?}");
 }
 
@@ -4786,7 +4868,7 @@ fn blanks_read_back_as_null_and_year_header_rows_still_read_as_headers() {
 #[test]
 fn a_huge_ragged_grid_is_capped() {
     let g = GraphSpec { rows: vec![vec![0.0; vectorcraft_doc::MAX_GRAPH_SERIES + 10]; 3], ..GraphSpec::default() };
-    assert!(g.cells().iter().all(|r| r.len() == vectorcraft_doc::MAX_GRAPH_SERIES));
+    assert_eq!(g.cells().iter().map(Vec::len).collect::<Vec<_>>(), [vectorcraft_doc::MAX_GRAPH_SERIES; 3]);
 }
 
 #[test]
@@ -5932,6 +6014,58 @@ fn a_symbol_pasted_with_a_graph_inside_draws_it_with_the_documents_design_of_tha
     assert_eq!(columns, [2, 2, 2, 2], "drawn with the document's design");
 }
 
+/// A symbol a loaded look or text style brings, through the pattern it paints with, draws its
+/// graph with the document's design of that name, as a pasted one does.
+#[test]
+fn a_symbol_a_loaded_look_or_text_style_brings_draws_its_graph_with_the_documents_design() {
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut src);
+    let id = graph(&mut src, "column");
+    src.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    src.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    src.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let instance = src.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].clone();
+    src.execute("object.pattern.make", &json!({"name": "Charts", "edit": false, "ids": [instance]})).unwrap();
+    let r = src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    src.execute("paint.setFill", &json!({"swatch": "Charts", "ids": [r]})).unwrap();
+    let t = src.execute("text.create", &json!({"x": 10, "y": 80, "text": "Charts"})).unwrap()["id"].clone();
+    src.execute("paint.setFill", &json!({"swatch": "Charts", "ids": [t]})).unwrap();
+    src.execute("charStyle.new", &json!({"name": "Charted", "id": t})).unwrap();
+    let source = (*src.doc().unwrap().doc).clone();
+    let look = source.node(NodeId(r)).unwrap().appearance.clone();
+    assert!(source.pattern("Charts").is_some());
+
+    let paths = |n: &vectorcraft_doc::Node| {
+        let mut count = 0;
+        n.walk(&mut |m| count += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+        count
+    };
+    let columns = |d: &vectorcraft_doc::Document| -> Vec<usize> {
+        let art = &d.symbols.iter().find(|x| x.name == "Chart").expect("the symbol came in").art;
+        let mut graphs = vec![];
+        art.walk(&mut |m| {
+            if m.extras().graph.is_some() {
+                graphs.push(m.clone());
+            }
+        });
+        series(&graphs[0], 0).children().unwrap().iter().map(|n| paths(n)).collect()
+    };
+    for styles in [false, true] {
+        // A document whose "Coin" is a rectangle and an ellipse.
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Coin");
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if styles {
+            crate::cmd::clipboard::resources::import_text_styles(&source, d, true, false).unwrap();
+        } else {
+            crate::cmd::clipboard::resources::import_looks(&source, d, &look, &serde_json::Map::new()).unwrap();
+        }
+        assert_eq!(columns(d), [2, 2, 2, 2], "styles {styles}: drawn with the document's design");
+    }
+}
+
 #[test]
 fn a_design_brought_in_from_a_library_redraws_the_graphs_in_symbols_that_name_it() {
     let mut s = Session::new();
@@ -6587,7 +6721,17 @@ fn designs_and_markers_survive_save_and_open() {
     d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Dot".into(), art: std::sync::Arc::new(dot) });
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 1, "a default square at the one data point");
+}
+
+/// Whether `n` is a square path `side` points across, drawn as the four corners of its bounds (a default point marker
+/// is 5, a default legend swatch 8).
+fn sized(n: &vectorcraft_doc::Node, side: f64) -> bool {
+    let Some(b) = n.geometric_bounds() else { return false };
+    let square = matches!(&n.kind, NodeKind::Path { path, .. } if *path == vectorcraft_geom::shapes::rectangle(b));
+    square && (b.width() - side).abs() < 1e-6 && (b.height() - side).abs() < 1e-6
 }
 
 #[test]
@@ -6640,7 +6784,11 @@ fn designs_too_big_for_a_graph_are_refused_and_drawn_as_squares() {
     let mut d = (*s.doc().unwrap().doc).clone();
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 5.0)).count(), 200, "a default square at each of the 200 points");
+    let line = marks.iter().filter(|n| n.geometric_bounds().is_some_and(|b| b.width() > 100.0)).count();
+    assert_eq!(line, 1, "the series line is drawn as well");
     // Too many objects for one design.
     let ids: Vec<u64> = (0..2001)
         .map(|i| s.execute("shape.rectangle", &json!({"x": i % 40, "y": i / 40, "width": 1, "height": 1})).unwrap()["id"].as_u64().unwrap())
@@ -6743,6 +6891,11 @@ fn new_design_rename_delete_and_select_unused() {
     assert_eq!(spec(&s, id).series_markers, [Some("Dot".to_string()), Some("Dot".to_string())]);
     assert!(s.execute("graph.design", &json!({"rename": "Dot", "to": "New Design 2"})).is_err(), "taken");
     assert!(s.execute("graph.design", &json!({"rename": "Nope", "to": "X"})).is_err());
+    // Renaming a design to its own name succeeds and records no undo step.
+    let (steps, designs) = (s.doc().unwrap().history.undo.len(), s.execute("graph.design", &json!({})).unwrap()["designs"].clone());
+    assert_eq!(s.execute("graph.design", &json!({"rename": "Dot", "to": "Dot"})).unwrap()["name"], "Dot");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], designs);
     // Delete several at once.
     s.execute("graph.design", &json!({"delete": ["Dot", "New Design 2"]})).unwrap();
     assert_eq!(s.execute("graph.design", &json!({})).unwrap()["designs"], json!([]));
@@ -7024,7 +7177,16 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     let mut d = (*s.doc().unwrap().doc).clone();
     let art = super::generate(&mut d, &g);
     let s0 = art.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    assert!(s0.children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    let marks = s0.children().unwrap();
+    assert!(marks.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert_eq!(marks.iter().filter(|n| sized(n, 8.0)).count(), 1, "a default square as the legend swatch");
+    let columns: Vec<_> = marks.iter().filter(|n| !sized(n, 8.0)).collect();
+    assert_eq!(columns.len(), 1, "one plain column for the one value");
+    let bounds = columns[0].geometric_bounds();
+    let height = bounds.map(|b| b.height());
+    assert!(height.is_some_and(|h| (h - 140.0).abs() < 1e-6), "the column has the value's height: {height:?}");
+    let rectangle = bounds.map(vectorcraft_geom::shapes::rectangle);
+    assert!(matches!(&columns[0].kind, NodeKind::Path { path, .. } if Some(path) == rectangle.as_ref()), "the plain column is a rectangle");
     // Columns of 0 on a value axis from 10,000 to 10,001 run 2,000,000 points from the clamped zero line: a copy each
     // 0.1 is past the budget too.
     let far = one_series(&mut s, "column", &[0.0, 0.0]);
@@ -7707,7 +7869,9 @@ fn the_legend_across_top_keeps_above_labels_over_the_plot() {
     let n = s.doc().unwrap().doc.node(col).unwrap().clone();
     let texts: Vec<_> = group(&n, "Legend").children().unwrap().iter().filter_map(|c| c.geometric_bounds()).collect();
     let last_row = texts.iter().map(|b| b.y0).fold(f64::MIN, f64::max);
-    assert!(texts.iter().filter(|b| b.y0 < last_row - 1e-6).all(|b| b.x1 <= 400.0 + 1e-6), "{texts:?}");
+    let above: Vec<_> = texts.iter().filter(|b| b.y0 < last_row - 1e-6).collect();
+    assert!(!above.is_empty(), "the legend takes more than one row: {texts:?}");
+    assert!(above.iter().all(|b| b.x1 <= 400.0 + 1e-6), "{texts:?}");
 }
 
 #[test]
@@ -7891,6 +8055,7 @@ fn formatting_the_whole_graphs_text_survives_it_being_drawn_again() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("text.setStyle", &json!({"size": 12})).unwrap();
     let looks = label_looks(&mut s, id);
+    assert!(!looks.is_empty());
     assert!(looks.iter().all(|(_, size, _)| (*size - 12.0).abs() < 1e-6), "{looks:?}");
     let g = spec(&s, id);
     assert!(g.label_styles.values.is_some() && g.label_styles.categories.is_some() && g.label_styles.legend.is_some());
@@ -9012,10 +9177,13 @@ fn line_look(n: &vectorcraft_doc::Node) -> (String, f64, f32) {
     (stroke, n.appearance.stroke_width(), n.opacity)
 }
 
-/// The looks of graph `id`'s lines after it is drawn again.
+/// The looks of graph `id`'s lines after it is drawn again: more than three (a radar graph's
+/// three spokes come first, then its rings).
 fn redrawn_line_looks(s: &mut Session, id: NodeId) -> Vec<(String, f64, f32)> {
     s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
-    line_nodes(s, id).iter().map(line_look).collect()
+    let looks: Vec<_> = line_nodes(s, id).iter().map(line_look).collect();
+    assert!(looks.len() > 3, "the graph is drawn with its lines: {looks:?}");
+    looks
 }
 
 /// A stroke, a weight, no stroke or an opacity given to one axis line is kept for every axis line and tick mark when the
@@ -10120,6 +10288,60 @@ fn a_color_mode_change_keeps_the_default_legend_fill_of_other_graphs() {
         assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(black), "{kind}: {after:?}");
         assert!(!after.legend_fill_set && !after.legend_fill_is_own(), "{kind}: still the default: {after:?}");
     }
+}
+
+/// Past the limit on wedge measurements, a legend label of a pie with Legends in Wedges takes the contrast most of the
+/// wedges of its series show: dark when 2 of its 3 wedges are dark, light when 1 of its 3 is.
+#[test]
+fn past_the_wedge_limit_a_legend_label_takes_the_contrast_most_of_its_wedges_show() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2\nP2,1,2\nP3,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    // The first two wedges of series a are dark and the third light; only the first wedge of series b is dark.
+    let wedge_ids = |s: &Session, index: u32| -> Vec<NodeId> {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let mut ids = vec![];
+        series(&n, index).walk(&mut |m| {
+            if matches!(m.kind, NodeKind::Path { .. }) {
+                ids.push(m.id);
+            }
+        });
+        ids
+    };
+    let (a, b) = (wedge_ids(&s, 0), wedge_ids(&s, 1));
+    assert_eq!((a.len(), b.len()), (3, 3), "one wedge of each series in each of the 3 pies");
+    s.edit("shade", |d, _| {
+        for (ids, darks) in [(&a, 2), (&b, 1)] {
+            for (i, w) in ids.iter().enumerate() {
+                let color = if i < darks { vectorcraft_color::Color::BLACK } else { vectorcraft_color::Color::WHITE };
+                d.node_mut(*w).unwrap().appearance.set_fill(Paint::solid(color));
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let g = spec(&s, id);
+    let label = |text: &str| -> Vec<NodeId> {
+        group(&n, "Legend")
+            .children()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(&c.kind, NodeKind::Text(t) if t.plain_text() == text))
+            .map(|c| c.id)
+            .collect()
+    };
+    let (label_a, label_b) = (label("a"), label("b"));
+    assert!(!label_a.is_empty() && !label_b.is_empty(), "the legend labels a and b");
+    let measured = super::legend_on_dark(&n, &g);
+    super::WEDGE_BUDGET.with(|b| b.set(0));
+    let past = super::legend_on_dark(&n, &g);
+    super::WEDGE_BUDGET.with(|b| b.set(1 << 20));
+    let on_dark = |map: &std::collections::HashMap<NodeId, bool>, ids: &[NodeId]| -> Vec<bool> { ids.iter().map(|i| map[i]).collect() };
+    assert!(on_dark(&measured, &label_a).contains(&false), "measured: a label of a sits on its light wedge: {measured:?}");
+    assert!(on_dark(&past, &label_a).iter().all(|d| *d), "past the limit: 2 of 3 dark gives dark: {past:?}");
+    assert!(on_dark(&past, &label_b).iter().all(|d| !*d), "past the limit: 1 of 3 dark gives light: {past:?}");
 }
 
 #[test]

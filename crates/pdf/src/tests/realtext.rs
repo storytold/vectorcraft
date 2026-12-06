@@ -202,8 +202,7 @@ fn line_break_hyphens_of_right_to_left_lines_are_written_as_text_where_the_canva
 
 /// The kashidas of justified Arabic type (Insert Kashidas), which stand for no character either,
 /// are drawn as paths: reopened, the type holds its letters and no hyphen or tatweel. Skipped
-/// without an OpenType font that covers Arabic and the tatweel, when the layout adds no kashida,
-/// or when PDF text import returns no strings on this platform.
+/// without an OpenType font that covers Arabic and the tatweel.
 #[test]
 fn kashidas_are_not_written_as_hyphens() {
     let db = FontDb::global();
@@ -221,20 +220,17 @@ fn kashidas_are_not_written_as_hyphens() {
     t.para.justify = vectorcraft_doc::Justify::JustifyAll;
     t.para.kashida = vectorcraft_doc::text::Kashida::Medium;
     let tatweel = face.glyph_for('\u{0640}');
-    if !vectorcraft_text::layout(db, &t).glyphs.iter().any(|g| g.len == 0 && g.gid == tatweel) {
-        return;
-    }
+    assert!(
+        vectorcraft_text::layout(db, &t).glyphs.iter().any(|g| g.len == 0 && g.gid == tatweel),
+        "{}: justified layout inserts a kashida",
+        face.family
+    );
     let back = texts(&import_as(&pdf(&doc(vec![t]), false).bytes, TextAs::Text));
-    if back.is_empty() {
-        return;
-    }
+    assert!(!back.is_empty(), "{}: the PDF's type comes back", face.family);
     assert!(!back.concat().contains(['-', '\u{2010}', '\u{0640}']), "{back:?}");
     // Every letter comes back, at least as often as the text holds it (the justified words may
     // come back as type objects of their own).
     let all = back.concat();
-    if all.is_empty() {
-        return;
-    }
     let count = |s: &str, c: char| s.chars().filter(|&x| x == c).count();
     for c in text.chars().filter(|c| c.is_alphabetic()) {
         assert!(count(&all, c) >= count(text, c), "{c}: {back:?}");
@@ -801,7 +797,7 @@ fn digits_unnamed(text: &str) -> Vec<u8> {
     out
 }
 
-/// #708, #811: a glyph whose ToUnicode value is U+FFFD isn't type showing "�". This subset font
+/// #708, #811: a glyph whose ToUnicode value is U+FFFD isn't type showing `\u{FFFD}`. This subset font
 /// has no character map of its own, but the font is installed: each digit is found by its outline
 /// there, so the whole text stays one type object, with no outlines left behind.
 #[test]
@@ -1012,7 +1008,7 @@ fn mark_text(text: &str) -> Option<TextObject> {
 /// CIDs otherwise resolve through the active font's ToUnicode. A shared mark glyph can only
 /// carry one ToUnicode value; its other clusters must still occur exactly once via ActualText.
 fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
-    use craft_pdf::syntax::{
+    use craft::pdf::syntax::{
         Pdf,
         content::UntypedIter,
         object::{Dict, Object, Stream},
@@ -1054,7 +1050,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
             b"BMC" | b"BDC" => {
                 let replacement = op.operands().find_map(|operand| {
                     if let Object::Dict(d) = operand {
-                        d.get::<craft_pdf::syntax::object::String<'_>>(b"ActualText").map(|s| crate::import_scan::text_string(s.as_bytes()))
+                        d.get::<craft::pdf::syntax::object::String<'_>>(b"ActualText").map(|s| crate::import_scan::text_string(s.as_bytes()))
                     } else {
                         None
                     }
@@ -1074,7 +1070,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
                     .operands()
                     .flat_map(|o| match o {
                         Object::String(s) => vec![s.clone()],
-                        Object::Array(a) => a.iter::<craft_pdf::syntax::object::String<'_>>().collect(),
+                        Object::Array(a) => a.iter::<craft::pdf::syntax::object::String<'_>>().collect(),
                         _ => vec![],
                     })
                     .collect();
