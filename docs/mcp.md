@@ -13681,7 +13681,9 @@ Horizontal Scale.
 `document.open` and `file.place` read QuickDraw pictures, versions 1 and 2 (`.pct`, `.pic`, and `.pict`, which is
 VectorCraft's own name for them), into one artboard, the picture's frame in points, and one layer. A file holds 512 bytes
 of application data before the picture; a picture without them reads too. A version 2 picture also opens by its content
-under any name except one ending in `.txt`, which goes to the text importer. Opcodes and their data lengths follow Apple's
+under any name except one ending in `.txt`, which goes to the text importer. When the application data starts with
+another format's signature, such as a PDF header, that format's reader reads the file instead of the picture reader, and
+`file.place` still sends a name ending in `.txt` to the text importer. Opcodes and their data lengths follow Apple's
 [Opcodes in Pictures](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-461.html) and
 [Version and Header Opcodes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-459.html):
 
