@@ -162,3 +162,27 @@ fn the_preferences_dialog_shows_the_documents_units() {
     assert_eq!(app.session.active().unwrap().doc.units, Unit::Inches);
     assert_eq!(app.session.prefs.units_general, "inches");
 }
+
+/// Properties › Transform in a document in millimeters: a width of 2 typed for a 1.06 mm (3 pt)
+/// rectangle with a 1 pt stroke gives 2 mm, and on a rectangle aligned to the pixel grid, which
+/// takes whole points, the whole size nearest it (6 pt, 2.12 mm) rather than 5 pt (1.76 mm).
+#[test]
+fn a_typed_millimeter_width_gives_the_nearest_size_a_pixel_aligned_rectangle_takes() {
+    for (aligned, pt) in [(false, 72.0 / 25.4 * 2.0), (true, 6.0)] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({"width": 200, "height": 200, "units": "Millimeters"}));
+        general_mm(&mut app);
+        let id = run(&mut app, "shape.rectangle", json!({"x": 10.3, "y": 10.2, "width": 3.0047, "height": 20}))["id"].clone();
+        run(&mut app, "select.set", json!({ "ids": [id] }));
+        run(&mut app, "stroke.set", json!({"weight": 1}));
+        if aligned {
+            run(&mut app, "object.setPixelAligned", json!({"on": true}));
+        }
+        let mut p = Panel::new(app, crate::panels::properties::show);
+        assert!(reads(p.value("Width"), Unit::Millimeters, 3.0), "aligned {aligned}: {:?}", p.value("Width"));
+        p.type_into("Width", "2");
+        let width = p.app().selection_box().unwrap().rect.width();
+        assert!((width - pt).abs() < 1e-9, "aligned {aligned}: {width} pt");
+        assert!(reads(p.value("Width"), Unit::Millimeters, pt), "aligned {aligned}: {:?}", p.value("Width"));
+    }
+}

@@ -112,6 +112,41 @@ fn it_stays_aligned_through_transforms() {
     assert!(close(points(&s, other)[0], (before[0].0 + 0.25, before[0].1)));
 }
 
+/// A width or height given to `object.setBounds` (the Transform fields) that is not a whole number
+/// of points gives a pixel-aligned path the whole size nearest it, with and without Use Preview
+/// Bounds, about the reference point. Snapping each edge on its own gave 2 mm (5.67 pt) as 5 pt.
+/// An aligned ellipse, which has no straight segments to snap, takes the size as given.
+#[test]
+fn set_bounds_gives_a_pixel_aligned_path_the_nearest_whole_size() {
+    let width = |s: &Session, id: u64| s.transform_box(&[NodeId(id)]).unwrap().rect.width();
+    for (preview, asked, got) in [(false, 5.669_291, 6.0), (false, 6.4, 6.0), (true, 5.669_291, 6.0), (true, 7.2, 7.0)] {
+        let mut s = new_doc();
+        let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+        s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        s.execute("object.setBounds", &json!({"width": asked, "reference": 4})).unwrap();
+        assert!((width(&s, id) - got).abs() < 1e-9, "preview {preview}, {asked}: {}", width(&s, id));
+        let pts = points(&s, id);
+        assert!(pts.iter().all(|(x, y)| (x - x.floor() - 0.5).abs() < 1e-9 && (y - y.floor() - 0.5).abs() < 1e-9), "{pts:?}");
+        // About the center: it stays within half a point of where it was.
+        let centre = (pts[0].0 + pts[1].0) / 2.0;
+        assert!((centre - 12.0).abs() <= 0.5 + 1e-9, "preview {preview}, {asked}: centre {centre}");
+    }
+    // With `proportional`, the height follows the whole width: 3 × 20 pt scaled to 6 pt wide is 40 pt tall.
+    let mut s = new_doc();
+    let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.669_291, "proportional": true})).unwrap();
+    let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9 && (r.height() - 40.0).abs() < 1e-9, "{r:?}");
+    let mut s = new_doc();
+    let id = s.execute("shape.ellipse", &json!({"x": 10.2, "y": 20.3, "width": 3.1, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 5.669_291})).unwrap();
+    assert!((width(&s, id) - 5.669_291).abs() < 1e-9, "{}", width(&s, id));
+}
+
 /// Art moved with its artboard stays on the pixel grid.
 #[test]
 fn it_stays_aligned_when_its_artboard_moves() {

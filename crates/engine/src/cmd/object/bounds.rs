@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+
 use super::spans::Spans;
-use super::transform::{TRANSFORM_SWITCHES, about, apply_transform, scaling_options, transforms_objects};
+use super::transform::{TRANSFORM_SWITCHES, about, apply_transform, scaling_options, transform_node, transforms_objects};
 use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bool_or, check_numbers, check_switches,
-    effects, f64_or, json, selected_roots_to_transform,
+    effects, f64_or, json, selected_roots_to_transform, snaps_after_edit,
 };
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
@@ -60,7 +62,63 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 /// How `object.setBounds` with params `p` changes the objects `ids`. A scale that would leave the
 /// art with a width or height below `least` of the one it has keeps `least` of it. With `anchors`,
 /// direct-selected anchors are what changes ([`Bounds::Anchors`]).
+///
+/// Objects aligned to the pixel grid snap to it after the transform, each horizontal and vertical
+/// edge to its nearest grid line, so a size that is not a whole number of points can come out up
+/// to a point short or long. When the snapped size along a side is more than half a point from the
+/// size asked for, the objects are sized again for the whole size nearest it, and that transform is
+/// kept when its snapped size is nearer.
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
+    let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
+    let Bounds::Objects(ids, xf) = &first else { return Ok(first) };
+    let d = &s.doc()?.doc;
+    let no_symbols = HashMap::new();
+    if !transforms_objects(p) || !ids.iter().filter_map(|id| d.node(*id)).any(|n| snaps_after_edit(n, &no_symbols)) {
+        return Ok(first);
+    }
+    let Some(frame) = effects::preview::oriented_bounds_with(d, ids, s.bounds_measure()) else { return Ok(first) };
+    let (w, h) = wanted_size(p, frame.rect);
+    let snapped = |xf: Affine| snapped_box(s, p, d, ids, xf, &frame);
+    let Some(b) = snapped(*xf) else { return Ok(first) };
+    // A side that the snap leaves within half a point of the size asked for is as near as whole sizes go.
+    let whole = |size: f64, got: f64| if size > 0.0 && (got - size).abs() > 0.5 + 1e-9 { size.round().max(1.0) } else { size };
+    let mut size = [whole(w, b.width()), whole(h, b.height())];
+    // With `proportional`, the side given leads ([`wanted_size`]): the other keeps its proportion to it,
+    // and only the side given counts toward how near a size is.
+    let mut counts = [1.0, 1.0];
+    if bool_or(p, "proportional", false) {
+        if p.get("width").is_some() && w > 0.0 {
+            (size[1], counts) = (h * size[0] / w, [1.0, 0.0]);
+        } else if p.get("height").is_some() && h > 0.0 {
+            (size[0], counts) = (w * size[1] / h, [0.0, 1.0]);
+        }
+    }
+    if size == [w, h] {
+        return Ok(first);
+    }
+    let second = bounds_transform_sized(s, p, ids.clone(), least, anchors, Some(size))?;
+    let miss = |b: Rect| counts[0] * (b.width() - w).abs() + counts[1] * (b.height() - h).abs();
+    match &second {
+        Bounds::Objects(_, again) if snapped(*again).is_some_and(|nearer| miss(nearer) < miss(b)) => Ok(second),
+        _ => Ok(first),
+    }
+}
+
+/// The box of objects `ids` as `object.setBounds` measures it, square to `frame`, after `xf` and
+/// the snap to the pixel grid that follows it ([`transform_node`]).
+fn snapped_box(s: &Session, p: &Value, d: &Document, ids: &[NodeId], xf: Affine, frame: &OrientedBox) -> Option<Rect> {
+    let symbols = d.symbol_boxes();
+    let to_local = frame.to_doc().inverse();
+    let sc = if Scaling::factor(xf).is_some() { scaling_options(s, p) } else { Scaling::default() };
+    ids.iter().filter_map(|id| d.node(*id)).fold(None, |acc, n| {
+        let mut n = n.clone();
+        transform_node(&mut n, xf, sc, true);
+        vectorcraft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, s.bounds_measure()))
+    })
+}
+
+/// [`bounds_transform`] for the width and height `size` in place of those `p` asks for.
+fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool, size: Option<[f64; 2]>) -> Result<Bounds> {
     check_numbers(p, &["x", "y", "width", "height", "reference"], "object.setBounds")?;
     let refi = reference_index(p)?;
     let st = s.doc()?;
@@ -98,7 +156,7 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     let (m, all) = (margins(vs), margins(v));
     let fixed = [all[0] - m[0], all[1] - m[1], all[2] - m[2], all[3] - m[3]];
     let rp = vectorcraft_geom::reference_point(v, refi);
-    let (w, h) = wanted_size(p, v);
+    let (w, h) = size.map_or_else(|| wanted_size(p, v), |[w, h]| (w, h));
     // The geometric scale that gives the visual size: margins grow by the strokes' scale `f`. It is
     // exact for proportional scales of one path; [`Spans::refit`] checks it, and solves for the
     // scales where it misses.

@@ -10580,6 +10580,9 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   hiding and showing an odd stroke returns the path to where it was. A placed gradient and the art of a linked opacity
   mask move with the snapped anchors, and so do pattern tiles when the move transforms patterns. A pixel-aligned member
   of an Objects on Path group snaps again after the group places it on its path.
+- A width or height from `object.setBounds` (the Transform fields) that the snap would leave more than half a point
+  off, such as 2 mm (5.67 pt) on a rectangle whose sides both snap, gives the whole size nearest it (6 pt). A side
+  without a horizontal or vertical segment at its edge keeps the size given.
 - A live rectangle, polygon, line or pie is moved and scaled as a whole to the snapped bounds, and stays live. A full
   ellipse has only curves and is left as it is. A path with Live Corners snaps the outline its corners are cut from and keeps
   its Live Corners. A compound path snaps each of its paths with the compound path's stroke.
