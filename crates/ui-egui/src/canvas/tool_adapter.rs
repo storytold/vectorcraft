@@ -859,7 +859,7 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     if ev.kind == PointerKind::Down && !app.session.press_lends_tool(ev, view) {
         crate::shortcuts::note_tool_use(app);
     }
-    let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| d.selection.objects.clone())).flatten();
+    let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| (d.uid, d.selection.objects.clone()))).flatten();
     let r = app.session.pointer(ev, view);
     sync_artboard(app);
     match ev.kind {
@@ -875,15 +875,26 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
 
 /// The release of a selection tool's gesture that changed the selection, a marquee from off the artboards included,
 /// makes the artboard the selected art lies on the active one, as a press on the art does: Copy then measures Paste
-/// in Place from the art's artboard, not the one active before (#10842). A selection cleared or off every artboard
-/// leaves the active artboard.
+/// in Place from the art's artboard, not the one active before (#10842). A selection cleared, in another document, or
+/// whose art lies wholly on the pasteboard leaves the active artboard.
 fn released_with(app: &mut VectorcraftApp) {
-    let Some(before) = app.canvas.press_selection.take() else { return };
+    let Some((uid, before)) = app.canvas.press_selection.take() else { return };
     let Some(d) = app.session.active() else { return };
-    if d.selection.objects.is_empty() || d.selection.objects == before {
+    if d.uid != uid || d.selection.objects.is_empty() || d.selection.objects == before {
         return;
     }
-    let Some(board) = d.doc.bounds_of(&d.selection.objects, false).and_then(|b| d.doc.artboard_at(b.center())) else { return };
+    let symbols = d.doc.symbol_boxes();
+    let mut combined = None;
+    let mut any_on_board = false;
+    for id in &d.selection.objects {
+        let Some(b) = d.doc.node(*id).and_then(|n| n.geometric_bounds_with(&symbols)) else { continue };
+        combined = vectorcraft_geom::union_opt(combined, Some(b));
+        any_on_board |= d.doc.artboard_for_bounds(b).is_some();
+    }
+    if !any_on_board {
+        return;
+    }
+    let Some(board) = combined.and_then(|b| d.doc.artboard_at(b.center())) else { return };
     if let Some(v) = app.view_mut() {
         v.artboard = board;
     }

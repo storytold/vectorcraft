@@ -471,6 +471,46 @@ fn a_marquee_activates_the_artboard_of_the_art_it_selects() {
     assert_eq!((b.x0, b.y0), (boards[1].x0 + 10.0, boards[1].y0 + 15.0), "pasted in place on the artboard clicked");
 }
 
+/// Selecting pasteboard-only art whose combined center happens to fall on an empty artboard, or
+/// releasing a selection press after switching to another document, leaves the active artboard
+/// unchanged (#10842).
+#[test]
+fn marquee_preserves_artboard_for_pasteboard_art_and_document_switch() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    // Two pasteboard rectangles straddling board 0 vertically: combined center lies inside board 0.
+    app.session.execute("shape.rectangle", &json!({"x": boards[0].x0 + 20.0, "y": boards[0].y0 - 40.0, "width": 20, "height": 20})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": boards[0].x0 + 20.0, "y": boards[0].y1 + 20.0, "width": 20, "height": 20})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.select_tool("selection");
+    let view = app.view_info();
+    let event = |kind, pos| PointerEvent { kind, pos, mods: Default::default(), backquote: false, pressure: 1.0, pen: None };
+    app.views[0].artboard = 1;
+    let (from, to) = (Point::new(boards[0].x0 + 10.0, boards[0].y0 - 50.0), Point::new(boards[0].x0 + 50.0, boards[0].y1 + 50.0));
+    dispatch(&mut app, &event(PointerKind::Down, from), view);
+    dispatch(&mut app, &event(PointerKind::Drag, to), view);
+    dispatch(&mut app, &event(PointerKind::Up, to), view);
+    assert_eq!(app.session.active().unwrap().selection.objects.len(), 2);
+    assert_eq!(app.view().unwrap().artboard, 1, "pasteboard-only selection must not activate an empty board");
+
+    // Second document has selected art on board 0 while board 1 is active.
+    app.session.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 10.0, "y": 15.0, "width": 20, "height": 20})).unwrap();
+    frame(&mut app, &ctx, vec![]);
+    app.views[1].artboard = 1;
+    // Press on doc 0 with empty selection, switch to doc 1, then release: doc 1's active board stays 1.
+    assert!(app.session.set_active(0));
+    app.session.execute("select.none", &json!({})).unwrap();
+    let empty_pasteboard = Point::new(boards[0].x0 - 200.0, boards[0].y0 - 50.0);
+    dispatch(&mut app, &event(PointerKind::Down, empty_pasteboard), view);
+    assert!(app.session.set_active(1));
+    dispatch(&mut app, &event(PointerKind::Up, empty_pasteboard), view);
+    assert_eq!(app.view().unwrap().artboard, 1, "press snapshot from another document must be ignored");
+}
+
 /// Copy uses the active board as its origin even when selected art lies on a different board.
 #[test]
 fn copy_and_paste_use_the_active_source_and_destination_artboards() {
