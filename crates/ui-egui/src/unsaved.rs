@@ -200,13 +200,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The save of document `uid` that a Save answer started and that waited on a later frame: once the
-/// document is saved it closes and the operation goes on; while its dialog or write is still running
-/// it waits; given up (its Save As cancelled) the document stays open and the operation stops.
+/// document is saved it closes and the operation goes on; while its dialog, the comparison of its
+/// file or its write is still running it waits; given up (its Save As cancelled) the document stays
+/// open and the operation stops.
 fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
     let saved = doc.is_none_or(|d| !d.is_dirty());
     let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
-    if !saved && (app.file_dialog_open() || asking || app.background.busy_with(uid)) {
+    if !saved && (app.file_dialog_open() || asking || app.background.busy_with(uid) || io::save::checking(app, uid)) {
         return;
     }
     let title = doc.map(|d| d.title()).unwrap_or_default();
@@ -289,6 +290,15 @@ pub(crate) fn ready_for_test(app: &mut VectorcraftApp) -> egui::Context {
     let ctx = crate::testing::ui_context();
     crate::testing::app_frame(app, &ctx, egui::RawInput::default());
     ctx
+}
+
+/// Close of document `uid` answered with Save, and the save already started on its own (as the OK
+/// of the import-loss question starts it): the operation waits for that save.
+#[cfg(test)]
+pub(crate) fn saving_for_test(app: &mut VectorcraftApp, uid: u64) {
+    let mut guard = CloseGuard::new(Then::Close.scope(), vec![uid]);
+    let _ = guard.answer(CloseAnswer::Save);
+    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid) });
 }
 
 #[cfg(test)]

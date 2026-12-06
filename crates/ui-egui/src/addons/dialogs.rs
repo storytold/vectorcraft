@@ -149,7 +149,15 @@ pub(crate) fn open_with(
     previewing: bool,
 ) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let dialog = HostedParamDialog::new(&ctx, spec.command, fields, build);
+    // Each add-on dialog previews on the canvas, so the scrim leaves the canvas undimmed (#10706).
+    let canvas = crate::dialogs::host::preview_canvas(app);
+    let dialog = HostedParamDialog::new(&ctx, spec.command, fields, move |fields| {
+        let dialog = build(fields);
+        match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
+    });
     let dialog = if previewing { dialog } else { dialog.preview_off() };
     let host = app.dialogs().ok_or("no window")?;
     close_open(app);
@@ -177,6 +185,7 @@ pub(crate) fn open_from_menu(app: &mut VectorcraftApp, id: &str) -> Option<Resul
         typetools::numbers::COMMAND => typetools::numbers::open,
         color::legend::COMMAND => color::legend::open,
         color::nearest::COMMAND => color::nearest::open,
+        color::screen_marks::COMMAND => color::screen_marks::open,
         color::random_fill::COMMAND => color::random_fill::open,
         select::COMMAND => select::open,
         select::points_only::COMMAND => select::points_only::open,

@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -255,6 +255,7 @@ fn insert_look_turned(
         }
         n.name = name;
         n.bbox_angle = bbox_angle;
+        let pre = wrap_snapshot(d, &n, &look);
         let mut into = None;
         match (mode, inside) {
             (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => {
@@ -274,6 +275,7 @@ fn insert_look_turned(
                 d.insert(parent, usize::MAX, n)?;
             }
         }
+        place_after_wrap(d, pre, id, &look);
         if select {
             sel.set([id]);
         }
@@ -285,29 +287,27 @@ fn insert_look_turned(
     Ok(json!({ "id": id.0 }))
 }
 
-/// Draw Inside's clip group for `target`, the object new art goes inside: the clip group
-/// [mask copy, target, …] `target` already is the clipped object of, else one made where `target`
-/// was, holding an unpainted clipping copy of it and then `target`. New art and pastes go on top
-/// of its children.
+/// Draw Inside's clip group for `target`, the object new art goes inside: the clip group `target`
+/// already is the clipping path of, else one made where `target` was, with `target` as its
+/// clipping path. `target` keeps its appearance, so its fills paint behind the art drawn inside it
+/// and its strokes over that art, unclipped ([`Node::clip_paint`], #8753). New art and pastes go
+/// on top of the group's children.
 pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeId) -> Result<NodeId> {
     if let Some(p) = d.parent_of(target)
-        && d.node(p).is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.get(1).is_some_and(|c| c.id == target)))
+        && d.node(p)
+            .is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.first().is_some_and(|c| c.id == target)))
     {
         return Ok(p);
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
-    // The mask is a copy with ids of its own, its subpaths' too (a compound path's).
-    let original = d.node(target).cloned().ok_or(crate::EngineError::NoNode(target))?;
-    let mut mask = d.reid(&original);
-    mask.appearance = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0).into();
-    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+    let gid = d.alloc_id();
+    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+    d.move_node(target, Some(gid), 0)?;
+    // A compound path or type is the clipping path by being the group's first child; a path is
+    // marked as well, as Make Clipping Mask marks it.
+    if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
         *clipping = true;
     }
-    let gid = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![std::sync::Arc::new(mask)], clip: true }))?;
-    d.move_node(target, Some(gid), usize::MAX)?;
-    // Copied type whose layout caches `reid` dropped has them again.
-    super::typecmd::refresh_bounds_of(d, &[gid]);
     Ok(gid)
 }
 
@@ -988,18 +988,40 @@ fn text_parent(s: &Session, p: &Value) -> Result<Option<NodeId>> {
 }
 
 /// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
-fn insert_text_into(s: &mut Session, parent: NodeId, kind: NodeKind, bbox_angle: f64) -> Result<Value> {
+fn insert_text_into(s: &mut Session, parent: NodeId, kind: NodeKind, look: NewArt, bbox_angle: f64) -> Result<Value> {
     let id = s.edit("Type", |d, sel| {
         let id = d.alloc_id();
         let mut n = Node::new(id, kind);
-        NewArt::plain(Appearance::default()).apply(d, &mut n);
+        look.apply(d, &mut n);
         super::object::align_new_object(d, &mut n);
         n.bbox_angle = bbox_angle;
+        let pre = wrap_snapshot(d, &n, &look);
         d.insert(Some(parent), usize::MAX, n)?;
+        place_after_wrap(d, pre, id, &look);
         sel.set([id]);
         Ok(id)
     })?;
     Ok(json!({ "id": id.0 }))
+}
+
+/// The document before new type `n` goes in, when `look` places gradients on it: text wrap can
+/// reflow the type once it is in ([`place_after_wrap`]).
+fn wrap_snapshot(d: &vectorcraft_doc::Document, n: &Node, look: &NewArt) -> Option<vectorcraft_doc::Document> {
+    (matches!(n.kind, NodeKind::Text(_)) && look.places_gradients()).then(|| d.clone())
+}
+
+/// New type `id` just inserted into `d` (`pre`: `d` before, from [`wrap_snapshot`]): text wrap
+/// reflows it now, and when that changes its bounds (an Auto Size frame below a wrap object grows),
+/// `look`'s gradients are placed on the bounds it ends with.
+fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_doc::Document>, id: NodeId, look: &NewArt) {
+    let Some(pre) = pre else { return };
+    let placed_on = d.node(id).and_then(Node::geometric_bounds);
+    super::textwrap::refresh(&pre, d);
+    if let Some(n) = d.node_mut(id)
+        && n.geometric_bounds() != placed_on
+    {
+        look.place(n);
+    }
 }
 
 fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1040,11 +1062,16 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
         // Lays the text out (and sizes an Auto Size frame).
         super::typecmd::refresh_bounds(&mut t);
     }
+    // New art's fills, strokes and effects (New Art Has Basic Appearance off, or a graphic style
+    // picked with nothing selected), with the characters' paint under Override Character Color as
+    // graphicStyle.apply gives type; a `color` given keeps the characters' fill.
+    let look = s.new_type_look();
+    if s.prefs.override_char_color {
+        super::style::override_text_chars(&mut t, &look.appearance, p.get("color").and_then(color_value).is_none());
+    }
     let made = match parent {
-        Some(parent) => insert_text_into(s, parent, NodeKind::Text(Box::new(t)), bbox_turn(rotation))?,
-        None => {
-            insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), NewArt::plain(Appearance::default()), None, true, bbox_turn(rotation), true)?
-        }
+        Some(parent) => insert_text_into(s, parent, NodeKind::Text(Box::new(t)), look, bbox_turn(rotation))?,
+        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), true)?,
     };
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);

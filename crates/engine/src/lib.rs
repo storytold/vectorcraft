@@ -8,6 +8,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
+pub mod concept_vector;
 pub mod file_access;
 pub mod guard;
 pub mod inspect;
@@ -35,7 +36,7 @@ pub use cmd::create::constrain_click;
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, StopOwner};
-pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject};
+pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
@@ -359,6 +360,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
+    /// saved.
+    pub(crate) concept: cmd::conceptvector::ConceptState,
     /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
     /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,

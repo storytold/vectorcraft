@@ -16,6 +16,7 @@ pub mod color;
 pub mod color_guide;
 pub mod color_themes;
 pub mod color_wheel;
+pub mod concept_vector;
 pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
@@ -45,6 +46,7 @@ pub mod script_console;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
+pub mod swatch_strip;
 pub mod swatches;
 pub mod symbols;
 pub mod tabs;
@@ -127,8 +129,8 @@ pub(crate) fn corner_length(c: &LiveCorners, k: usize) -> f64 {
 }
 
 /// What a corner field edits, as its edit target: the active document's uid, how many times
-/// File › Revert and Undo or Redo replaced its content (after which a node id can name another
-/// object), the selected objects in id order, and `corners`, the corners the field sets (a picked
+/// File › Revert, Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content
+/// (after which a node id can name another object), the selected objects in id order, and `corners`, the corners the field sets (a picked
 /// corner as its [`CornerPlace`]). A field drops a value typed and not yet committed when this
 /// changes, even where the new corners have the same radius, and keeps it when the same objects
 /// are selected in another order. Rounding a corner replaces its anchors without changing the
@@ -141,7 +143,7 @@ pub(crate) fn corner_target(app: &VectorcraftApp, corners: impl Hash) -> u64 {
         .map(|st| {
             let mut objects = st.selection.objects.to_vec();
             objects.sort_unstable();
-            (st.uid, st.reverts, st.history_restores, objects)
+            (st.uid, st.reverts, st.history_restores, st.rollbacks, objects)
         })
         .hash(&mut hasher);
     corners.hash(&mut hasher);
@@ -567,6 +569,7 @@ pub(crate) fn set_part_hidden(app: &mut VectorcraftApp, key: &'static str, on: b
 pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match id {
         "swatches" => swatches::show(app, ui),
+        swatch_strip::ID => swatch_strip::show(app, ui),
         "color" => color::show(app, ui),
         "colorGuide" => color_guide::show(app, ui),
         "stroke" => stroke::show(app, ui),
@@ -603,6 +606,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         variables::ID => variables::show(app, ui),
         "colorThemes" => color_themes::show(app, ui),
         color_wheel::ID => color_wheel::show(app, ui),
+        concept_vector::ID => concept_vector::show(app, ui),
         links::ID => links::show(app, ui),
         preflight::ID => preflight::show(app, ui),
         asset_export::ID => asset_export::show(app, ui),
@@ -897,11 +901,12 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
     Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
-/// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert and
-/// Undo or Redo replaced its content (after which a node id can name another object), the selected objects (or the
-/// object targeted in the Layers panel) in id order, and the selected symbol part. A field with an unfinished value
-/// drops it when these change, and keeps it when the same objects are selected in another order.
-pub(crate) type SelectionTarget = (Option<(u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
+/// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,
+/// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node id can name
+/// another object), the selected objects (or the object targeted in the Layers panel) in id order, and the selected
+/// symbol part. A field with an unfinished value drops it when these change, and keeps it when the same objects are
+/// selected in another order.
+pub(crate) type SelectionTarget = (Option<(u64, u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
 
 /// The [`SelectionTarget`] of the active document.
 pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
@@ -909,7 +914,7 @@ pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
     let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
     let mut subjects = st.selection.subjects().to_vec();
     subjects.sort_unstable();
-    (Some((st.uid, st.reverts, st.history_restores)), subjects, part)
+    (Some((st.uid, st.reverts, st.history_restores, st.rollbacks)), subjects, part)
 }
 
 /// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the

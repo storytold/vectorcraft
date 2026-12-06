@@ -1571,3 +1571,55 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
 }
+
+/// The Layers panel beside the Swatches panel, for comparing their footer icons.
+fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    show(app, ui);
+    crate::panels::swatches::show(app, ui);
+}
+
+/// The texture of the icon drawn inside `rect`.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> egui::TextureId {
+    shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
+                Some(mesh.texture_id)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no icon drawn in {rect:?}"))
+}
+
+/// Create New Layer shows the icon the other panels' new-item buttons show (here New Swatch), and Create New
+/// Sublayer shows a different one, so the generic new-item glyph adds a layer rather than a sublayer. A click on
+/// each makes a layer directly above the current one and a sublayer inside it.
+#[test]
+fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
+    use crate::tests::panel_harness::Panel;
+
+    let (app, layer, _) = two_rects();
+    let mut panel = Panel::new(app, layers_and_swatches);
+    let (shapes, _) = panel.paint_at(2.0);
+    let new_item = icon_texture(&shapes, panel.rect("New Swatch"));
+    let new_layer = icon_texture(&shapes, panel.rect("Create New Layer"));
+    let new_sublayer = icon_texture(&shapes, panel.rect("Create New Sublayer"));
+    assert_eq!(new_layer, new_item, "Create New Layer shows the new-item icon");
+    assert_ne!(new_sublayer, new_item, "Create New Sublayer does not show the new-item icon");
+
+    panel.click("Create New Layer");
+    let added = {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let ids: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 2, "a top-level layer is added");
+        assert_eq!(ids[0], layer, "directly above the current layer");
+        assert!(doc.node(layer).unwrap().children().into_iter().flatten().all(|c| !c.is_layer()), "and not inside it");
+        ids[1]
+    };
+    panel.click("Create New Sublayer");
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
+    assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
+}

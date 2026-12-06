@@ -189,7 +189,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre), else offset by dx/dy (default: the Paste Offset preference). Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles and brushes the objects use; one of the same name that differs comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (the pasted swatch comes in renamed) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice}]). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted). Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}]}",
+            "{center?: [x, y], artboardsAt?: [x, y], dx?, dy?, swatchConflict?, profileMismatch?: \"preserveNumbers\"|\"convert\"|{rgb?, cmyk?}} paste centred on `center` (the app passes the view centre), else offset by dx/dy (default: the Paste Offset preference). Pasting brings the image blobs, symbols, patterns, global and spot swatches (with the tint swatches of the tints used), gradient swatches, graphic styles, character and paragraph styles and brushes the objects use; one of the same name that differs comes in renamed. swatchConflict, for a swatch whose name the document gives another colour (clipboard.conflicts): \"merge\" (default: the objects take the document's swatch; legend labels in a pie's wedges that it turns dark or light take a redraw's contrast, unless their fill is their own, also for a pie in the art of a symbol, pattern, brush or graph design the paste brings) | \"add\" (the pasted swatch comes in renamed) | {name: \"merge\"|\"add\"}. profileMismatch, for colors copied from a document whose RGB or CMYK profile is not this document's (clipboard.profileMismatch): \"preserveNumbers\" keeps their numbers, \"convert\" converts them into this document's profile with the working intent, and {rgb?, cmyk?} gives one of those for each model (default, also for a model left out and for null: as the model's policy of edit.colorSettings says; any other value is an error; colors whose source or destination profile is not available keep their numbers, also with \"convert\" (clipboard.profileMismatch's convertible: false); every paste command takes it, and the reply's profileMismatch lists [{model, clipboard, document, choice}]). With Paste Remembers Layers on (layer.pasteRemembersLayers), objects go back into the layers and sublayers they came from (by the names of the layer and the layers around it in another document; a missing sublayer is made inside its layer; a hidden or locked one is an error and nothing is pasted, except the Screen Print Marks layer for the marks copied with their artboard). Artboards copied with artboard.copy come with their art, together right of the last artboard as they lay, or centered on `artboardsAt` (the Artboard tool's canvas menu passes the right-click point; a value that is not [x, y] is an error) (the other paste commands but Paste on All Artboards: where they were), their art back in the layers it came from, and the Artboard tool, when chosen, selects them. In Draw Inside (view.drawMode) the objects go inside the object drawn into, as new art does, and Paste Remembers Layers doesn't apply; edit.pasteInPlace and edit.pasteOnAllArtboards do the same, and in Draw Behind they go behind the selection as edit.pasteInBack puts them; edit.pasteInFront and edit.pasteInBack ignore the drawing mode → {ids, artboard: the first new artboard's index or null, artboards: the new artboards' indices, added: resources added, merged: conflicts merged, renamed: [{kind, from, to}]}",
             has_clipboard,
             |s, p| paste(s, p, PasteMode::Offset)
         ),
@@ -1363,17 +1363,15 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Clear", |d, sel| {
         let clipped = clipped_ancestors(d, ids.iter().copied());
-        let parents: Vec<_> = if keep_empty {
-            Vec::new()
-        } else {
-            ids.iter().filter_map(|id| d.parent_of(*id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })))).collect()
-        };
+        let emptied = if keep_empty { Vec::new() } else { emptied_compounds(d, &ids) };
+        // A compound path inside another emptied one leaves with it.
+        let outer: Vec<NodeId> = emptied
+            .iter()
+            .copied()
+            .filter(|p| !d.ancestry(*p).unwrap_or_default().iter().rev().skip(1).any(|a| emptied.binary_search(a).is_ok()))
+            .collect();
         d.remove_many(&ids)?;
-        for p in parents {
-            if d.node(p).is_some_and(|n| n.children().is_some_and(|c| c.is_empty())) {
-                d.remove(p)?;
-            }
-        }
+        d.remove_many(&outer)?;
         if with_guides {
             let gone = sel.guides.clone();
             d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
@@ -1388,6 +1386,27 @@ fn clear(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// The compound paths that deleting the objects `ids` together leaves with no members, sorted by
+/// id: a compound path counts when each of its members is deleted or is such a compound path, so
+/// a compound path holding only an emptied inner one is emptied too.
+fn emptied_compounds(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut gone: BTreeSet<NodeId> = ids.iter().copied().collect();
+    let mut emptied = BTreeSet::new();
+    loop {
+        let parents: BTreeSet<NodeId> = gone.iter().filter_map(|i| d.parent_of(*i)).filter(|p| !gone.contains(p)).collect();
+        let found: BTreeSet<NodeId> = parents
+            .into_iter()
+            .filter(|p| d.node(*p).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })))
+            .filter(|p| d.children(Some(*p)).is_some_and(|k| k.iter().all(|n| gone.contains(&n.id))))
+            .collect();
+        if found.is_empty() {
+            return emptied.into_iter().collect();
+        }
+        gone.extend(found.iter().copied());
+        emptied.extend(found);
+    }
 }
 
 /// Does Clear remove direct-selected anchors without opening their paths (`keepJoined` param, else
@@ -1638,9 +1657,16 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         && inside.is_none()
         && (st.doc.paste_remembers_layers || boards.is_some())
         && parent.is_some_and(|p| st.doc.node(p).is_some_and(Node::is_layer));
+    // Screen print marks copied with an artboard that is pasted once go back into the marks layer,
+    // locked or hidden as it is.
+    let pasted_once: Vec<u32> = match boards {
+        Some((all, _)) => all.iter().map(|a| a.id).filter(|id| all.iter().filter(|a| a.id == *id).count() == 1).collect(),
+        None => vec![],
+    };
+    let marks: Vec<bool> = clip.nodes.iter().map(|n| super::addons::screen_marks_of(n, &pasted_once)).collect();
     // Each object's remembered layer, found before anything is pasted: a hidden or locked one
     // refuses the whole paste.
-    let remembered = if remember { remembered_layers(&st.doc, &clip.source_layers, same_doc)? } else { vec![] };
+    let remembered = if remember { remembered_layers(&st.doc, &clip.source_layers, &marks, same_doc)? } else { vec![] };
     // Front/back: relative to the selection (top-most / bottom-most selected object); with
     // nothing selected, the top / bottom of the current layer. Art other than paths goes beside
     // the compound path that holds the selected object, not into it.
@@ -1681,13 +1707,22 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         let mut imported = clip.import_into(d, choices, same_doc)?;
         // Draw Inside: the clip group of the object drawn into, made on the first paste.
         let into = inside.map(|t| super::create::draw_inside_group(d, t)).transpose()?;
-        let artboards: Vec<usize> = boards
+        let made_boards: Vec<(u32, usize)> = boards
             .into_iter()
             .flat_map(|(all, dv)| all.iter().map(move |a| (a, dv)))
-            .map(|(a, dv)| super::panelcmds::push_artboard_copy(d, a, a.rect + dv))
+            .map(|(a, dv)| (a.id, super::panelcmds::push_artboard_copy(d, a, a.rect + dv)))
+            .collect();
+        let artboards: Vec<usize> = made_boards.iter().map(|(_, i)| *i).collect();
+        // Screen print marks copied with an artboard pasted once belong to the pasted artboard.
+        let board_ids: Vec<(u32, u32)> = made_boards
+            .iter()
+            .filter(|(src, _)| made_boards.iter().filter(|(s, _)| s == src).count() == 1)
+            .filter_map(|(src, i)| d.artboards.get(*i).map(|a| (*src, a.id)))
             .collect();
         // The layers made for remembered layers the document lacks, by parent and name.
         let mut made = HashMap::new();
+        // The marks layer made for screen print marks, kept apart from ordinary layers of its name.
+        let mut made_marks: HashMap<(Option<NodeId>, String), NodeId> = HashMap::new();
         // Objects pasted into each parent so far (keeps their order in front and back pastes).
         let mut placed: BTreeMap<Option<NodeId>, usize> = BTreeMap::new();
         let mut new_ids = vec![];
@@ -1702,6 +1737,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 // A pasted symbol set packs from the density recorded for it at Copy.
                 d.carry_set_densities(n, &c, &clip.set_densities);
                 imported.apply(&mut c, d);
+                let marks = board_ids.iter().any(|(from, to)| super::addons::retag_screen_marks(&mut c, *from, *to));
                 let sc = vectorcraft_doc::Scaling { patterns: mode == PasteMode::Drag, ..Default::default() };
                 if xf != Affine::IDENTITY {
                     // A cross-document drag carries the graphic's appearance with it,
@@ -1710,7 +1746,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
                 }
                 let layer = match remembered.get(k) {
                     Some(Some(Remembered::Layer(l))) => Some(*l),
-                    Some(Some(Remembered::Make { parent, names })) => make_layers(d, &mut made, *parent, names)?,
+                    Some(Some(Remembered::Make { parent, names })) => make_remembered(d, &mut made, &mut made_marks, marks, *parent, names)?,
                     _ => None,
                 };
                 // In a clip group or a clipping layer the bottom child is the clipping path: art pasted
@@ -1850,18 +1886,27 @@ enum Remembered {
     Make { parent: Option<NodeId>, names: Vec<String> },
 }
 
-/// [`remembered_layer`] for each object's source layer, worked out once for each layer.
-fn remembered_layers(d: &Document, sources: &[Option<SourceLayer>], same_doc: bool) -> Result<Vec<Option<Remembered>>> {
-    let mut found: HashMap<&SourceLayer, Remembered> = HashMap::new();
+/// [`remembered_layer`] for each object's source layer, worked out once for each layer. The objects
+/// `marks` marks are screen print marks groups, which may go back into the marks layer while it
+/// is locked or hidden.
+fn remembered_layers(d: &Document, sources: &[Option<SourceLayer>], marks: &[bool], same_doc: bool) -> Result<Vec<Option<Remembered>>> {
+    let mut found: HashMap<(&SourceLayer, bool), Remembered> = HashMap::new();
     sources
         .iter()
-        .map(|src| {
+        .enumerate()
+        .map(|(k, src)| {
+            // A marks group goes into the marks layer even when the layer it was copied from has
+            // no name.
+            if marks.get(k).copied().unwrap_or(false) && src.is_none() {
+                return Ok(Some(marks_layer_target(d)));
+            }
             let Some(src) = src else { return Ok(None) };
-            if let Some(r) = found.get(src) {
+            let key = (src, marks.get(k).copied().unwrap_or(false));
+            if let Some(r) = found.get(&key) {
                 return Ok(Some(r.clone()));
             }
-            let r = remembered_layer(d, src, same_doc)?;
-            found.insert(src, r.clone());
+            let r = remembered_layer(d, src, key.1, same_doc)?;
+            found.insert(key, r.clone());
             Ok(Some(r))
         })
         .collect()
@@ -1872,8 +1917,15 @@ fn remembered_layers(d: &Document, sources: &[Option<SourceLayer>], same_doc: bo
 /// it still where they were (by id) are kept. Below them, and in another document from the top,
 /// each name is matched among the layers inside the one above (the topmost of the same name whose
 /// layers match the most names, a shown and unlocked one first). The names left unmatched are
-/// made. A matched layer that is hidden or locked, or inside one that is, is an error.
-fn remembered_layer(d: &Document, src: &SourceLayer, same_doc: bool) -> Result<Remembered> {
+/// made. A matched layer that is hidden or locked, or inside one that is, is an error. A screen
+/// print marks group (`marks`) goes into the document's marks layer, locked or hidden as it is,
+/// or into a new top-level marks layer when the document has none.
+fn remembered_layer(d: &Document, src: &SourceLayer, marks: bool, same_doc: bool) -> Result<Remembered> {
+    // A marks group goes into the document's marks layer, never into an ordinary layer of the
+    // same name.
+    if marks {
+        return Ok(marks_layer_target(d));
+    }
     let held = |id: &NodeId| d.node(*id).is_some_and(|n| n.is_layer() && n.name.as_ref() == src.names.last());
     let kept = if same_doc && src.ids.last().is_some_and(held) {
         src.ids.len()
@@ -1898,6 +1950,15 @@ fn remembered_layer(d: &Document, src: &SourceLayer, same_doc: bool) -> Result<R
     })
 }
 
+/// Where a screen print marks group goes: the document's marks layer, locked or hidden as it is,
+/// or a new top-level marks layer when the document has none.
+fn marks_layer_target(d: &Document) -> Remembered {
+    match super::addons::screen_marks_layer(d) {
+        Some(l) => Remembered::Layer(l),
+        None => Remembered::Make { parent: None, names: vec![super::addons::SCREEN_MARKS_LAYER.to_string()] },
+    }
+}
+
 /// The deepest chain of layers inside `parent` (none: the top level) named `names` one inside the
 /// other: its last layer (`parent` when none matches), how many names it matched and whether all
 /// its layers are shown and unlocked. Of chains as deep, the topmost shown and unlocked one wins.
@@ -1908,7 +1969,9 @@ fn named_chain(d: &Document, parent: Option<NodeId>, names: &[String]) -> (Optio
         None => Some(&d.layers),
         Some(p) => d.node(p).and_then(Node::children),
     };
-    for l in siblings.into_iter().flatten().rev().filter(|l| l.is_layer() && l.name.as_deref() == Some(name.as_str())) {
+    // Ordinary art never goes into the screen print marks layer by its name.
+    let marks_layer = parent.is_none().then(|| super::addons::screen_marks_layer(d)).flatten();
+    for l in siblings.into_iter().flatten().rev().filter(|l| l.is_layer() && l.name.as_deref() == Some(name.as_str()) && Some(l.id) != marks_layer) {
         let (end, n, open) = named_chain(d, Some(l.id), rest);
         let chain = (end, n + 1, open && l.visible && !l.locked);
         if (chain.1, chain.2) > (best.1, best.2) {
@@ -1916,6 +1979,25 @@ fn named_chain(d: &Document, parent: Option<NodeId>, names: &[String]) -> (Optio
         }
     }
     best
+}
+
+/// Makes the layers of a `Remembered::Make` for one pasted object. The marks layer for a screen
+/// print marks group (`marks`) is made apart from ordinary layers of its name (`made_marks`) and
+/// becomes the marks layer, so Create Screen Print Marks finds the copy there.
+fn make_remembered(
+    d: &mut Document,
+    made: &mut HashMap<(Option<NodeId>, String), NodeId>,
+    made_marks: &mut HashMap<(Option<NodeId>, String), NodeId>,
+    marks: bool,
+    parent: Option<NodeId>,
+    names: &[String],
+) -> Result<Option<NodeId>> {
+    let is_marks = marks && parent.is_none() && matches!(names, [n] if n == super::addons::SCREEN_MARKS_LAYER);
+    let last = make_layers(d, if is_marks { made_marks } else { made }, parent, names)?;
+    if let (true, Some(l)) = (is_marks, last) {
+        super::addons::adopt_screen_marks_layer(d, l);
+    }
+    Ok(last)
 }
 
 /// Layers `names`, each inside the one before, the first under `parent` (none: on top); `made`

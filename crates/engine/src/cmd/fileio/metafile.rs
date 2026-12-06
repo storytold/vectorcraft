@@ -2,7 +2,8 @@
 //! `document.export {format: emf|wmf}` and Export As (one picture of an artboard, or one per
 //! artboard with Use Artboards; raster effects as images, rendered at the document's raster
 //! effects resolution), `document.open` and File → Place (one artboard, the picture's frame).
-//! QuickDraw pictures (PICT) open and place the same way; they are never written.
+//! QuickDraw pictures (PICT) and binary Computer Graphics Metafiles (CGM) open and place the same
+//! way; they are never written.
 
 use serde_json::Value;
 use vectorcraft_doc::Document;
@@ -76,5 +77,11 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 /// A QuickDraw picture's document and the import's warnings.
 pub(super) fn import_pict(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
     let p = vectorcraft_metafile::import_pict(bytes).map_err(super::err)?;
+    Ok((p.document, p.warnings))
+}
+
+/// A binary CGM's first picture as a document, and the import's warnings.
+pub(super) fn import_cgm(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
+    let p = vectorcraft_metafile::import_cgm(bytes).map_err(super::err)?;
     Ok((p.document, p.warnings))
 }

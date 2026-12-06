@@ -74,6 +74,8 @@ impl Builder {
                         self.learn_spot(c);
                     }
                 }
+                // Bitmaps are not placed, so their colors add no swatch.
+                cd::Object::Image(_) => {}
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     for c in container.fill.iter().chain(container.outline.iter().map(|o| &o.color)) {
@@ -123,6 +125,8 @@ impl Builder {
         for o in objects.iter().rev() {
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
+                // Bitmaps are left out, and the warnings name them with the other objects not read.
+                cd::Object::Image(_) => self.note(Warning::UnsupportedObjects),
                 cd::Object::Group { objects: kids, flags } => {
                     let children = self.objects_at(kids, to_doc, depth + 1);
                     if !children.is_empty() {

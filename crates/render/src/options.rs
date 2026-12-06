@@ -243,11 +243,11 @@ pub fn supersample_factor(w: u32, h: u32) -> Option<u32> {
     })
 }
 
-/// Average each `k`×`k` block of `src` (`w`×`h` pixels of 4 premultiplied bytes) into one pixel.
-pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
-    let (ow, oh) = (w / k.max(1), h / k.max(1));
+/// Average each `k`×`k` block of `src` (pixels of 4 premultiplied bytes in rows `w` wide) into one
+/// pixel of `out`, whose rows are `w` / `k` pixels wide.
+pub(crate) fn downsample(src: &[u8], w: usize, k: usize, out: &mut [u8]) {
+    let ow = w / k.max(1);
     let n = (k * k).max(1) as u32;
-    let mut out = vec![0u8; ow * oh * 4];
     for (o, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (ox, oy) = (o % ow.max(1), o / ow.max(1));
         let mut acc = [0u32; 4];
@@ -263,7 +263,6 @@ pub(crate) fn downsample(src: &[u8], w: usize, h: usize, k: usize) -> Vec<u8> {
             *d = ((a + n / 2) / n).min(255) as u8;
         }
     }
-    out
 }
 
 /// For each of `to` pixels spread over `from` (both above 0), the `from` pixels under it and the
