@@ -229,6 +229,11 @@ pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decod
 
 use writer::Writer;
 
+/// Header comment marking editing streams whose pattern raster matrices use the canvas origin.
+/// Read from the header alongside the exact VectorCraft creator. The writer adds the first
+/// comment delimiter, which the reader's lexer removes.
+pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
+
 /// The version comment's value: the creator version of the newest files users sent.
 pub const CREATOR_VERSION: &str = "30.7.0";
 /// The `PieceInfo` numbers that go with Zstandard-compressed data: container 12, creator 30,
@@ -636,6 +641,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     s.push('\n');
     let _ = writeln!(s, "%%Creator: {CREATOR_TEXT}");
     let _ = writeln!(s, "%%AI8_CreatorVersion: {CREATOR_VERSION}");
+    if !doc.patterns.is_empty() {
+        let _ = writeln!(s, "%{PATTERN_RASTER_CANVAS}");
+    }
     // The user and the organization (§2.1.1).
     let _ = writeln!(s, "%%For: {} ()", ps::bytes(doc.metadata.author.as_bytes()));
     let _ = writeln!(s, "%%Title: {}", ps::bytes(o.title.as_bytes()));

@@ -555,7 +555,7 @@ pub fn symbols(data: &[u8], names: &mut obj::Names) -> Option<Symbols> {
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    Some(Symbols { symbols, images, swatches, canvas_scale: r.canvas_scale, own_size: r.own_editing_data })
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
@@ -1013,9 +1013,22 @@ impl<'a> Reader<'a> {
     /// origin there, as an instance's matrix in it is; `None` there without a template box.
     pub(super) fn image_space(&mut self) -> Option<Affine> {
         if self.pattern.is_none() && self.symbol.is_some() {
-            return self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]));
+            return self.canvas_image_space();
         }
         Some(self.space())
+    }
+
+    /// Pattern rasters use the canvas origin when known. Earlier VectorCraft editing streams
+    /// wrote these rasters directly in tile space.
+    pub(super) fn raster_space(&mut self) -> Option<Affine> {
+        if self.pattern_rasters_use_canvas_origin && self.pattern.is_some() {
+            return Some(self.canvas_image_space().unwrap_or(FLIP));
+        }
+        self.image_space()
+    }
+
+    fn canvas_image_space(&self) -> Option<Affine> {
+        self.canvas_origin().map(|o| Affine::new([1.0, 0.0, 0.0, -1.0, o.x, o.y]))
     }
 
     /// The canvas point of art space's origin, from the template box's center (the canvas's): what
@@ -1281,7 +1294,7 @@ impl<'a> Reader<'a> {
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
-        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size) {
+        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.own_editing_data) {
             crate::import::scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -1489,7 +1502,7 @@ impl<'a> Reader<'a> {
             text_paints,
             page_widths: Default::default(),
             canvas_scale: self.canvas_scale,
-            symbols_own_size: self.symbols_own_size,
+            symbols_own_size: self.own_editing_data,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
             bindings,
