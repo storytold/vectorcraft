@@ -65,6 +65,14 @@ fn paths_inside_groups_and_compound_paths_are_collected_and_other_kinds_are_name
     assert_eq!(design.paths.len(), 2);
     assert!(design.warnings.iter().any(|w| w.starts_with("clipping masks")), "{:?}", design.warnings);
 
+    // A compound shape is cut as its own paths, with a warning; a plain group has none.
+    let mut shape = Node::group(NodeId(18), vec![Arc::new(square(19, 0.0, 0.0, 10.0)), Arc::new(square(20, 5.0, 5.0, 10.0))]);
+    assert!(collect(&[&shape], 0.1).unwrap().warnings.is_empty());
+    shape.extras_mut().compound_shape = true;
+    let design = collect(&[&shape], 0.1).unwrap();
+    assert_eq!(design.paths.len(), 2);
+    assert!(design.warnings.iter().any(|w| w.starts_with("compound shapes")), "{:?}", design.warnings);
+
     // A path with a live effect is cut along its own line, with a warning; a hidden effect counts for nothing.
     let mut roughened = square(14, 0.0, 0.0, 10.0);
     let effect = |visible| vectorcraft_doc::Effect { id: "distort.roughen".into(), params: serde_json::Value::Null, visible };
@@ -113,6 +121,44 @@ fn flattening_refuses_a_curve_too_fine_for_the_budget_before_flattening_it() {
 }
 
 #[test]
+fn a_straight_curve_is_not_charged_for_moves_the_flattener_does_not_make() {
+    // A cubic along a line, its parameter running unevenly: flattened, it is its two ends. At
+    // 0.005 mm on the media and a scale of 100, its second derivative alone suggests some 1,600
+    // moves, far past what two points left allow.
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((0.0, 0.0), (512.0, 0.0), (1536.0, 0.0));
+    let tolerance = 0.005 / (MM_PER_PT * 100.0);
+    assert_eq!(collect::flatten(&cubic, tolerance, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(1536.0, 0.0)]]));
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((1500.0, 0.0), (1536.0, 0.0));
+    assert_eq!(collect::flatten(&quad, tolerance, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(1536.0, 0.0)]]));
+}
+
+#[test]
+fn a_straight_curve_that_turns_back_is_traced_to_where_it_turns() {
+    // Along the x axis out past 76 and back to 10, and out to 50 and back to the start.
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((100.0, 0.0), (100.0, 0.0), (10.0, 0.0));
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((100.0, 0.0), (0.0, 0.0));
+    for bez in [cubic, quad] {
+        let seg = bez.segments().next().unwrap();
+        let farthest = (0..=10_000).map(|i| kurbo::ParamCurve::eval(&seg, f64::from(i) / 10_000.0).x).fold(f64::MIN, f64::max);
+        assert!(farthest > 50.0 - 1e-9, "{farthest}");
+        let lines = collect::flatten(&bez, 0.01, usize::MAX).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let reach = lines[0].iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!((reach - farthest).abs() < 0.01, "{reach} {farthest} {lines:?}");
+        assert!(lines[0].iter().all(|p| p.y == 0.0), "{lines:?}");
+        assert_eq!(lines[0].last(), Some(&kurbo::ParamCurve::end(&seg)));
+    }
+}
+
+#[test]
 fn a_single_point_left_out_does_not_count_against_the_budget() {
     let mut open = BezPath::new();
     open.move_to((0.0, 0.0));
@@ -152,7 +198,8 @@ fn inner_paths_are_cut_first_and_then_the_nearest_path_next() {
         assert!(near(*got, want), "{starts:?}");
     }
     assert_eq!(plan.path_count, 4);
-    assert!(near(plan.travel[0][0], (0.0, 0.0)) && near(plan.travel[0][1], mm(40.0, 40.0)));
+    let [from, to] = plan.opening_move(Language::Gpgl).unwrap();
+    assert!(near(from, (0.0, 0.0)) && near(to, mm(40.0, 40.0)));
     assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
 }
 
@@ -265,27 +312,59 @@ fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
     // 25.4 mm right, then 25.4 mm down, placed 5 mm from the left edge and 8 mm from the top.
     let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
     let options = Options { layout: Layout { position_mm: (5.0, 8.0), ..Layout::default() }, ..Options::default() };
-    let plan = plan(&[&corner], &options).unwrap();
+    let mut plan = plan(&[&corner], &options).unwrap();
+    // Offsets and an end feed the program writes into the park, so the reading must take them off.
+    (plan.job.origin_right_mm, plan.job.origin_down_mm, plan.job.end_feed_mm) = (2.0, 3.0, 4.0);
     let end = *plan.toolpaths.last().unwrap().last().unwrap();
     // HP-GL lifts the head where the cut ends.
     assert_eq!(plan.closing_move(Language::Hpgl), None);
-    assert_eq!(plan.travel_in(Language::Hpgl), plan.travel);
-    // GP-GL's last command moves the head to `M<down>,<right>`, in 0.1 mm steps.
+    let hpgl = plan.travel_in(Language::Hpgl);
+    assert_eq!(hpgl[1..], plan.travel[..]);
+    // GP-GL's last command moves the head to `M<down>,<right>`, in 0.1 mm steps from the offsets.
     let program = encode(&plan, Language::Gpgl).unwrap().0;
     let last = program.split(|&b| b == 0x03).rfind(|c| !c.is_empty()).unwrap();
     let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
     let (down, right) = last.split_once(',').unwrap();
-    let parked = (right.parse::<f64>().unwrap() / 10.0, down.parse::<f64>().unwrap() / 10.0);
+    let parked = (right.parse::<f64>().unwrap() / 10.0 - 2.0, down.parse::<f64>().unwrap() / 10.0 - 3.0);
     let [from, to] = plan.closing_move(Language::Gpgl).unwrap();
     assert!(near(from, end), "{from:?} {end:?}");
     assert!(near(to, parked), "{to:?} {parked:?}");
     let travel = plan.travel_in(Language::Gpgl);
-    assert_eq!(travel[..plan.travel.len()], plan.travel[..]);
-    assert_eq!(travel.len(), plan.travel.len() + 1);
+    assert_eq!(travel[1..=plan.travel.len()], plan.travel[..]);
+    assert_eq!(travel.len(), plan.travel.len() + 2);
     let closing = dist(from, to);
     assert!(closing > 0.0);
-    assert!((plan.travel_length_in(Language::Gpgl) - plan.travel_length_mm - closing).abs() < 1e-9);
-    assert!((plan.estimated_seconds(10.0, Language::Gpgl) - plan.estimated_seconds(10.0, Language::Hpgl) - closing / 10.0).abs() < 1e-9);
+    let opening = |l: Language| plan.opening_move(l).map_or(0.0, |[a, b]| dist(a, b));
+    assert!((plan.travel_length_in(Language::Gpgl) - opening(Language::Gpgl) - plan.travel_length_mm - closing).abs() < 1e-9);
+    let more = opening(Language::Gpgl) + closing - opening(Language::Hpgl);
+    assert!((plan.estimated_seconds(10.0, Language::Gpgl) - plan.estimated_seconds(10.0, Language::Hpgl) - more / 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn travel_starts_where_each_program_starts_the_head() {
+    // A square at the media's top-left corner, on media 1,000 mm long: HP-GL's origin is 1,000 mm
+    // below it.
+    let square = square(1, 0.0, 0.0, 72.0);
+    let options = Options { limits: Limits { media_length_mm: Some(1000.0), ..Limits::default() }, ..Options::default() };
+    let mut plan = plan(&[&square], &options).unwrap();
+    (plan.job.origin_right_mm, plan.job.origin_down_mm) = (2.0, 3.0);
+    let first = plan.toolpaths[0][0];
+    // The first command after the set-up moves the head up from the program's origin, in the
+    // language's units, which the first travel move must match.
+    let first_move = |language: Language, units_per_mm: f64| {
+        let program = String::from_utf8(encode(&plan, language).unwrap().0).unwrap();
+        let coords = program.split(['\n', '\x03']).find_map(|c| c.strip_prefix("PU").or_else(|| c.strip_prefix('M'))).unwrap();
+        let (a, b) = coords.trim_end_matches(';').split_once(',').unwrap();
+        a.parse::<f64>().unwrap().hypot(b.parse::<f64>().unwrap()) / units_per_mm
+    };
+    for (language, units_per_mm) in [(Language::Hpgl, 40.0), (Language::Gpgl, 10.0)] {
+        let [from, to] = plan.opening_move(language).unwrap();
+        assert!(near(to, first), "{language:?} {to:?} {first:?}");
+        assert_eq!(plan.travel_in(language)[0], [from, to]);
+        let program = first_move(language, units_per_mm);
+        assert!((dist(from, to) - program).abs() < 1e-9, "{language:?} {from:?} {program}");
+    }
+    assert!((dist(plan.opening_move(Language::Hpgl).unwrap()[0], first) - 1000.0).abs() < 1e-9);
 }
 
 #[test]

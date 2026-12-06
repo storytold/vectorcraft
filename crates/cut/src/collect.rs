@@ -1,6 +1,7 @@
 //! The paths a cut traces: every visible path's line among the objects, flattened.
 
-use kurbo::{CubicBez, PathEl, Point};
+use kurbo::common::solve_quadratic;
+use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_geom::BezPath;
 
@@ -12,6 +13,8 @@ const CLIPPED: &str = "clipping masks are not applied: the art they clip is cut 
 const MASKS: &str = "opacity masks are not applied: the art they mask is cut whole";
 const EFFECTS: &str = "effects are not applied: each path is cut along its own line; expand the appearance to cut what the effects draw";
 const LIVE: &str = "symbols, blends, envelopes, repeats, gradient meshes and placed documents are left out: expand them to cut them";
+const COMPOUND_SHAPES: &str =
+    "compound shapes are not combined: each of their paths is cut along its own line; expand them to cut the combined outline";
 
 /// The paths of a design, document points, in paint order. A closed path ends at its first point.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -21,13 +24,15 @@ pub struct Design {
     pub warnings: Vec<String>,
 }
 
-/// Warnings for clipping, opacity masks and visible live effects that cutting ignores on `n`.
+/// Warnings for clipping, opacity masks, visible live effects and compound shapes that cutting
+/// ignores on `n`.
 pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
     let a = &n.appearance;
     [
         n.extras().mask.as_ref().is_some_and(|m| !m.disabled).then_some(MASKS),
         a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible).then_some(EFFECTS),
         matches!(&n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. }).then_some(CLIPPED),
+        n.is_compound_shape().then_some(COMPOUND_SHAPES),
     ]
     .into_iter()
     .flatten()
@@ -124,21 +129,30 @@ pub(crate) fn flatten(bez: &BezPath, tolerance: f64, budget: usize) -> Result<Ve
             PathEl::LineTo(p) => add(&mut line, p),
             PathEl::QuadTo(..) | PathEl::CurveTo(..) => {
                 let from = line.last().copied().unwrap_or_default();
-                // kurbo's flatten runs to the end of the curve once started, so a curve whose
-                // flattening would far exceed the points left is refused before it starts.
-                let left = budget.saturating_sub(held).saturating_sub(line.len());
-                if flattening_work(from, *el, tolerance) > WORK_PER_POINT * (left as f64 + WORK_FLOOR) {
-                    return Err(Error::TooManyPoints);
-                }
-                // Points past the budget are not kept: the check after this element refuses them.
-                let room = budget.saturating_sub(held).saturating_add(1);
-                kurbo::flatten([PathEl::MoveTo(from), *el], tolerance, |e| {
-                    if let PathEl::LineTo(p) = e
-                        && line.len() <= room
-                    {
+                // kurbo's flatten gives a curve along one line only its end, so such a curve is
+                // traced through the points where it turns back.
+                if let Some(turns) = straight_curve(from, *el, tolerance) {
+                    for p in turns {
                         add(&mut line, p);
                     }
-                });
+                } else {
+                    // kurbo's flatten runs to the end of the curve once started, so a curve whose
+                    // flattening would far exceed the points left is refused before it starts.
+                    let left = budget.saturating_sub(held).saturating_sub(line.len());
+                    let limit = WORK_PER_POINT * (left as f64 + WORK_FLOOR);
+                    if flattening_work(from, *el, tolerance, limit) > limit {
+                        return Err(Error::TooManyPoints);
+                    }
+                    // Points past the budget are not kept: the check after this element refuses them.
+                    let room = budget.saturating_sub(held).saturating_add(1);
+                    kurbo::flatten([PathEl::MoveTo(from), *el], tolerance, |e| {
+                        if let PathEl::LineTo(p) = e
+                            && line.len() <= room
+                        {
+                            add(&mut line, p);
+                        }
+                    });
+                }
             }
             PathEl::ClosePath => {
                 if let Some(&first) = line.first() {
@@ -168,22 +182,113 @@ fn kept(line: &[Point]) -> usize {
     if line.len() >= 2 { line.len() } else { 0 }
 }
 
-/// An estimate of the steps kurbo's flatten takes on the curve `el` from `from` within
-/// `tolerance`: the straight moves that flatten it by equal steps of its parameter, plus, for a
-/// cubic, the quadratics it is first split into. 0 for a move or a line.
-fn flattening_work(from: Point, el: PathEl, tolerance: f64) -> f64 {
-    let (bend, quads) = match el {
-        PathEl::QuadTo(p1, p2) => (2.0 * (from.to_vec2() - 2.0 * p1.to_vec2() + p2.to_vec2()).hypot(), 0.0),
-        PathEl::CurveTo(p1, p2, p3) => {
-            let d1 = (from.to_vec2() - 2.0 * p1.to_vec2() + p2.to_vec2()).hypot();
-            let d2 = (p1.to_vec2() - 2.0 * p2.to_vec2() + p3.to_vec2()).hypot();
-            // kurbo splits a cubic into quadratics within a tenth of the tolerance.
-            let quads = CubicBez::new(from, p1, p2, p3).to_quads(tolerance * 0.1).size_hint().0;
-            (6.0 * d1.max(d2), quads as f64)
-        }
-        PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => return 0.0,
+/// For a curve `el` from `from` whose control points lie within half of `tolerance` of one line,
+/// the points to trace it by: where it turns back along the line, in order, then its end. `None`
+/// for any other curve, and for a move or a line.
+fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>> {
+    let (points, end) = match el {
+        PathEl::QuadTo(p1, p2) => (vec![from, p1, p2], p2),
+        PathEl::CurveTo(p1, p2, p3) => (vec![from, p1, p2, p3], p3),
+        PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => return None,
     };
-    // n equal chords stray at most bend / (8 n²) from a curve whose second derivative stays
-    // within `bend`.
-    (bend / (8.0 * tolerance)).sqrt() + quads
+    let curve = |t: f64| match el {
+        PathEl::CurveTo(p1, p2, p3) => CubicBez::new(from, p1, p2, p3).eval(t),
+        PathEl::QuadTo(p1, p2) => QuadBez::new(from, p1, p2).eval(t),
+        PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => end,
+    };
+    // The line through `from` and the control point farthest from it.
+    let far = points.iter().fold(from, |far, &p| if p.distance(from) > far.distance(from) { p } else { far });
+    let length = far.distance(from);
+    if length.is_nan() || length <= 0.0 {
+        return Some(vec![end]);
+    }
+    let along = (far - from) / length;
+    let off_line = |p: Point| {
+        let off = (p - from).cross(along).abs();
+        off.is_nan() || off > tolerance / 2.0
+    };
+    if points.iter().any(|&p| off_line(p)) {
+        return None;
+    }
+    // The curve's speed along the line is a + 2(b - a)t + (a - 2b + c)t² for a cubic, from the
+    // steps a, b and c between its control points, and a + (b - a)t for a quadratic.
+    let s: Vec<f64> = points.iter().map(|&p| (p - from).dot(along)).collect();
+    let mut turns: Vec<f64> = match s[..] {
+        [s0, s1, s2] => {
+            let (a, b) = (s1 - s0, s2 - s1);
+            vec![a / (a - b)]
+        }
+        [s0, s1, s2, s3] => {
+            let (a, b, c) = (s1 - s0, s2 - s1, s3 - s2);
+            solve_quadratic(a, 2.0 * (b - a), a - 2.0 * b + c).to_vec()
+        }
+        _ => vec![],
+    };
+    turns.retain(|t| *t > 0.0 && *t < 1.0);
+    turns.sort_by(f64::total_cmp);
+    Some(turns.into_iter().map(curve).chain([end]).collect())
+}
+
+/// The share of the tolerance kurbo's flatten spends splitting a cubic into quadratics.
+const TO_QUAD_TOL: f64 = 0.1;
+
+/// The steps kurbo's flatten (0.13) takes on the curve `el` from `from` within `tolerance`: the
+/// straight moves it emits, counted as it counts them, plus, for a cubic, the quadratics it first
+/// splits the cubic into. A cubic split into more than `limit` quadratics gives that count without
+/// looking at them. 0 for a move or a line.
+fn flattening_work(from: Point, el: PathEl, tolerance: f64, limit: f64) -> f64 {
+    let sqrt_tol = tolerance.sqrt();
+    match el {
+        PathEl::QuadTo(p1, p2) => steps(subdivisions(QuadBez::new(from, p1, p2), sqrt_tol), sqrt_tol),
+        PathEl::CurveTo(p1, p2, p3) => {
+            let cubic = CubicBez::new(from, p1, p2, p3);
+            let quads = cubic.to_quads(tolerance * TO_QUAD_TOL);
+            let count = quads.size_hint().0 as f64;
+            if count > limit {
+                return count;
+            }
+            let sqrt_tol = sqrt_tol * (1.0 - TO_QUAD_TOL).sqrt();
+            count + steps(quads.map(|(_, _, q)| subdivisions(q, sqrt_tol)).sum(), sqrt_tol)
+        }
+        PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => 0.0,
+    }
+}
+
+/// The straight moves kurbo emits for curves whose [`subdivisions`] add up to `val`: at least one.
+fn steps(val: f64, sqrt_tol: f64) -> f64 {
+    let n = (0.5 * val / sqrt_tol).ceil();
+    // Not a number when the curve is a straight line through repeated points: kurbo then emits
+    // only the end.
+    if n >= 1.0 { n } else { 1.0 }
+}
+
+/// kurbo's measure of how many moves a quadratic needs, from its map onto the parabola `y = x²`:
+/// 0 for a quadratic whose points lie on one line, however unevenly its parameter runs along it.
+fn subdivisions(q: QuadBez, sqrt_tol: f64) -> f64 {
+    let d01 = q.p1 - q.p0;
+    let d12 = q.p2 - q.p1;
+    let dd = d01 - d12;
+    let cross = (q.p2 - q.p0).cross(dd);
+    let x0 = d01.dot(dd) * cross.recip();
+    let x2 = d12.dot(dd) * cross.recip();
+    let scale = (cross / (dd.hypot() * (x2 - x0))).abs();
+    if !scale.is_finite() {
+        return 0.0;
+    }
+    let (a0, a2) = (parabola_integral(x0), parabola_integral(x2));
+    let da = (a2 - a0).abs();
+    let sqrt_scale = scale.sqrt();
+    if x0.signum() == x2.signum() {
+        da * sqrt_scale
+    } else {
+        // The quadratic passes its sharpest bend.
+        let xmin = sqrt_tol / sqrt_scale;
+        sqrt_tol * da / parabola_integral(xmin)
+    }
+}
+
+/// kurbo's approximation of the integral of `(1 + 4x²)^-¼`.
+fn parabola_integral(x: f64) -> f64 {
+    const D: f64 = 0.67;
+    x / (1.0 - D + (D.powi(4) + 0.25 * x * x).sqrt().sqrt())
 }

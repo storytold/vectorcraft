@@ -13918,8 +13918,9 @@ become the active one since the dialog opened, OK closes it and writes nothing.
 `cut.preview` and `cut.export` plan how a vinyl cutter or pen plotter cuts the selected objects, or the objects
 `ids` names. They walk groups, compound paths and layers down to their paths and cut each visible path once along
 its line: a filled shape is its closed outline and a stroked path is its center line. Guides and hidden objects are
-left out. Clipping masks, opacity masks and live effects are not applied: a clip group's art and its clipping path
-are cut whole, masked art is cut whole, and a path with effects is cut along its own line, each with a warning. Type,
+left out. Clipping masks, opacity masks, live effects and compound shapes are not applied: a clip group's art and
+its clipping path are cut whole, masked art is cut whole, a path with effects is cut along its own line, and each
+path of a compound shape is cut along its own line, each with a warning. Type,
 placed images, symbols, blends, envelopes, repeats, gradient meshes and placed documents are left out too, each kind
 with a warning; create outlines or expand them to cut them. Curves become straight moves no further
 than `tolerance` mm from the curve on the media (default 0.05, from 0.005 to 1), measured after `scale`. Neither
@@ -13948,10 +13949,11 @@ is refused, and so is one with more passes or a larger overcut than the machine 
 checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
-moves from the media's origin to the first path and from the end of each path to the start of the next, both in
-document points (the first copy lies over the art and the others beside it). With `language` `"gpgl"` the travel also
-holds the closing move below the cut that `cut.export` writes; with `"hpgl"` (the default) the head lifts where the
-last path ends. It also returns `pathCount` (the paths cut, each copy counted and the passes not), `cutLength` and
+moves from the program's origin to the first path and from the end of each path to the start of the next, both in
+document points (the first copy lies over the art and the others beside it). The origin is the one `cut.export`
+writes in `language`: for `"hpgl"` (the default) the bottom-left corner its `y` is measured up from, and for `"gpgl"`
+the media's top-left corner. With `"gpgl"` the travel also holds the closing move below the cut that `cut.export`
+writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths cut, each copy counted and the passes not), `cutLength` and
 `travelLength` in mm, `seconds` at `speed` mm per second (default 100, from 1 to 10,000) for both cutting and travel,
 `bounds` (`[x0, y0, x1, y1]` on the media, mm) and `warnings`. The `seconds` of `cut.export` count its language's travel
 the same way.
