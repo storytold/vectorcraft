@@ -18,7 +18,7 @@ use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 use super::ImportOptions;
 use super::entity::{Alpha, Col, Converter, Geom, ImageItem, InsertItem, Item, Lw, Props, Shade, Span, TextItem};
 use super::hatch::{Grad, Second};
-use super::reader::{Drawing, LayoutDef};
+use super::reader::{Drawing, LayoutDef, block_name};
 use crate::{CAP_HEIGHT, MAX_NEST};
 
 /// Points per millimetre.
@@ -58,7 +58,6 @@ pub(crate) const MAX_EXTENT: f64 = 4.0e6;
 const MAX_SYMBOL_EXTENT: f64 = MAX_EXTENT * 1e12;
 
 const NESTED: &str = "blocks nested more than 8 deep, or inside themselves, are left out";
-const XREFS: &str = "blocks referencing other drawings (external references) are left out";
 const TOO_MANY: &str = "the drawing has more than 2,000,000 objects: the rest are left out";
 const TOO_MANY_POINTS: &str = "the drawing has more than 4,000,000 path points: the rest are left out";
 const TOO_MUCH_BLOCK_WORK: &str = "the drawing's blocks take too much work to place: the rest are left out";
@@ -493,23 +492,51 @@ impl<'d, 'a> Build<'d, 'a> {
             return Some(b.clone());
         }
         let def = self.d.blocks.get(name)?;
+        // An external reference that wasn't read (the import says why) has no art here.
         if def.xref {
-            self.warn(XREFS);
             return None;
         }
-        let items = Rc::new(self.conv.items(&def.records));
+        let mut items = self.conv.block_items(&def.records, def.regions.clone());
+        if let Some(prefix) = &def.prefix {
+            rename(&mut items, prefix);
+        }
+        if let Some(lw) = def.lwdefault {
+            resolve_default_lineweight(&mut items, lw);
+        }
+        if let Some(images) = &def.images {
+            resolve_images(&mut items, images);
+        }
+        let items = Rc::new(items);
         self.blocks.insert(name.to_string(), items.clone());
         Some(items)
     }
 
-    /// Enter block `name` `depth` deep; false (with a warning) when too deep or inside itself.
+    /// From block `name`'s coordinates to its insert's, less its base point.
+    fn frame(&self, name: &str) -> Affine {
+        self.d.blocks.get(name).map_or(Affine::IDENTITY, |b| b.frame())
+    }
+
+    /// Enter block `name` `depth` deep; false (with a warning) when too deep or inside itself. An
+    /// external reference read in isn't counted: it holds another drawing, whose blocks nest from 0
+    /// again ([`Self::inner`]), and the import reads references at most [`MAX_NEST`] deep.
     fn enter(&mut self, name: &str, depth: u32) -> bool {
-        if depth >= MAX_NEST || self.stack.iter().any(|s| s == name) {
+        if (depth >= MAX_NEST && !self.is_attached(name)) || self.stack.iter().any(|s| s == name) {
             self.warn(NESTED);
             return false;
         }
         self.stack.push(name.to_string());
         true
+    }
+
+    /// Whether block `name` is an external reference whose drawing was read in.
+    fn is_attached(&self, name: &str) -> bool {
+        self.d.blocks.get(name).is_some_and(|b| b.attached)
+    }
+
+    /// How deep the items of block `name`, entered `depth` deep, are: those of an external
+    /// reference read in start from 0, as its drawing's own model space does.
+    fn inner(&self, name: &str, depth: u32) -> u32 {
+        if self.is_attached(name) { 0 } else { depth + 1 }
     }
 
     /// The blocks block `name` places directly, once each (inserts on a hidden layer other than
@@ -700,10 +727,11 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.enter(name, depth) {
             return None;
         }
-        let b = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, depth + 1)));
+        let inner = self.inner(name, depth);
+        let b = items.iter().fold(None, |acc, it| vectorcraft_geom::union_opt(acc, self.item_bounds(it, inner)));
         self.stack.pop();
-        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let b = b.map(|r| r - base.to_vec2());
+        let frame = self.frame(name);
+        let b = b.map(|r| frame.transform_rect_bbox(r));
         self.bounds.insert(name.to_string(), b);
         b
     }
@@ -755,6 +783,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.enter(name, depth) {
             return false;
         }
+        let inner = self.inner(name, depth);
         let mut s = false;
         for it in items.iter() {
             let p = &it.props;
@@ -771,7 +800,7 @@ impl<'d, 'a> Build<'d, 'a> {
                 s |= inherited(g.first) || matches!(g.second, Second::Col(c) if inherited(c));
             }
             if let Geom::Insert(ins) = &it.geom {
-                s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, depth + 1);
+                s |= !ins.attribs.is_empty() || self.is_sensitive(&ins.block, inner);
             }
             if s {
                 break;
@@ -1121,12 +1150,22 @@ impl<'d, 'a> Build<'d, 'a> {
 
     /// The non-empty, trimmed file path that image `im`'s IMAGEDEF names.
     fn image_file(&self, im: &ImageItem) -> Option<String> {
-        im.def.and_then(|h| self.d.images.get(&h)).map(|f| f.path.trim().to_string()).filter(|p| !p.is_empty())
+        // A referenced drawing's path was trimmed before it was resolved, and stays as resolved.
+        let path = match &im.file {
+            Some(f) => f.path.clone(),
+            None => self.image_def(im)?.path.trim().to_string(),
+        };
+        Some(path).filter(|p| !p.is_empty())
+    }
+
+    /// Image `im`'s IMAGEDEF: from the referenced drawing it belongs to, else this drawing's.
+    fn image_def<'s>(&'s self, im: &'s ImageItem) -> Option<&'s super::reader::ImageFile> {
+        im.file.as_deref().or_else(|| im.def.and_then(|h| self.d.images.get(&h)))
     }
 
     /// The size in pixels of image `im`: its own, else its file's as its IMAGEDEF gives it.
     fn image_size(&self, im: &ImageItem) -> Option<(f64, f64)> {
-        let def = im.def.and_then(|h| self.d.images.get(&h)).map_or([0.0; 2], |f| f.size);
+        let def = self.image_def(im).map_or([0.0; 2], |f| f.size);
         let size = if im.size.iter().all(|v| *v >= 1.0) { im.size } else { def };
         let [w, h] = size.map(f64::round);
         [w, h].iter().all(|v| (1.0..=MAX_IMAGE_SIDE).contains(v)).then_some((w, h))
@@ -1209,9 +1248,8 @@ impl<'d, 'a> Build<'d, 'a> {
     /// with its attributes.
     fn insert(&mut self, ins: &InsertItem, p: &Props, map: Affine, inh: &Inherit, depth: u32) -> Option<Node> {
         let child = self.inherit(p, inh);
-        let base = self.d.blocks.get(&ins.block).map_or(Point::ZERO, |b| b.base);
-        let unbase = Affine::translate(-base.to_vec2());
-        let anonymous = ins.block.starts_with('*');
+        let unbase = self.frame(&ins.block);
+        let anonymous = block_name(&ins.block).starts_with('*');
         // The art of each symbol this insert took out, by symbol (cells at other scales place
         // other symbols).
         let mut taken: HashMap<String, Arc<Node>> = HashMap::new();
@@ -1333,13 +1371,14 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.enter(name, depth) {
             return None;
         }
+        let inner = self.inner(name, depth);
         let mut nodes = vec![];
         for it in items.iter() {
             // Art on a hidden layer stays hidden inside blocks.
             if self.d.layer(self.layer_name(&it.props, inh)).is_some_and(|l| l.hidden) && it.props.layer != "0" {
                 continue;
             }
-            nodes.extend(self.item(it, map, inh, depth + 1));
+            nodes.extend(self.item(it, map, inh, inner));
         }
         self.stack.pop();
         match nodes.len() {
@@ -1368,7 +1407,8 @@ impl<'d, 'a> Build<'d, 'a> {
         let items = self.block(name);
         // A placement past the nesting limit draws none of the block, so its items are not
         // looked at or charged for, and no answer made at a shallower depth applies.
-        if items.is_some() && depth >= MAX_NEST {
+        // An external reference read in is drawn at any depth (see `enter`).
+        if items.is_some() && depth >= MAX_NEST && !self.is_attached(name) {
             self.warn(NESTED);
             return (false, (depth, u32::MAX), true, Rc::default());
         }
@@ -1426,8 +1466,14 @@ impl<'d, 'a> Build<'d, 'a> {
         let mut cut = false;
         // The blocks gone into to reach the art that made `s`.
         let mut via = Rc::default();
+        // The items of an external reference read in are as deep wherever it is placed
+        // ([`Self::inner`]), so its answer holds at every depth that its items' answers hold for.
+        let attached = self.is_attached(name);
+        let inner = self.inner(name, depth);
+        // Set when an item's answer does not hold at `inner`: this answer then holds nowhere else.
+        let mut nowhere = false;
         // The deepest placement at which the art that made `s` is still drawn.
-        let mut until = MAX_NEST - 1;
+        let mut until = if attached { u32::MAX } else { MAX_NEST - 1 };
         for it in items.iter() {
             #[cfg(test)]
             SCALED_LOOK_ITEMS.with(|n| n.set(n.get().saturating_add(1)));
@@ -1447,23 +1493,27 @@ impl<'d, 'a> Build<'d, 'a> {
                     let child = self.inherit(&it.props, inh);
                     // An anonymous block is drawn with all it inherits (see `insert`); a named one
                     // is looked up as its symbol is.
-                    let keep = ins.block.starts_with('*') || self.is_sensitive(&ins.block, depth + 1);
+                    let keep = block_name(&ins.block).starts_with('*') || self.is_sensitive(&ins.block, inner);
                     let child = if keep { child } else { Inherit::default() };
                     let mark = self.scan_trail.len();
-                    let (scaled, (child_lo, child_hi), child_cut, child_via) = self.scaled_look(&ins.block, &child, depth + 1, true);
+                    let (scaled, (child_lo, child_hi), child_cut, child_via) = self.scaled_look(&ins.block, &child, inner, true);
                     if !self.keep_new_steps(mark, &mut seen) {
                         stopped = true;
                         break;
                     }
                     cut |= child_cut;
-                    if scaled {
+                    if attached {
+                        nowhere |= !(child_lo..=child_hi).contains(&inner);
+                    } else if scaled {
                         until = child_hi.saturating_sub(1);
+                    } else {
+                        from = from.max(child_lo.saturating_sub(1));
+                    }
+                    if scaled {
                         let mut v = Vec::with_capacity(child_via.len() + 1);
                         v.push(ins.block.clone());
                         v.extend(child_via.iter().cloned());
                         via = Rc::new(v);
-                    } else {
-                        from = from.max(child_lo.saturating_sub(1));
                     }
                     scaled
                 }
@@ -1476,7 +1526,13 @@ impl<'d, 'a> Build<'d, 'a> {
         if stopped {
             return (false, (u32::MAX, 0), false, Rc::default());
         }
-        let holds = if s { (0, until) } else { (from, u32::MAX) };
+        let holds = if nowhere {
+            (u32::MAX, 0)
+        } else if s {
+            (0, until)
+        } else {
+            (from, u32::MAX)
+        };
         if (holds.0..=holds.1).contains(&depth) {
             let answers = self.scaled_looks.entry((key.0, key.1, s)).or_default();
             // A "no" replaces the one before; a "yes" is kept beside others, the oldest going first.
@@ -1647,8 +1703,7 @@ impl<'d, 'a> Build<'d, 'a> {
     /// box of its image clips, and what it took from the limits itself (not the symbols made while
     /// drawing it, which other instances may use).
     fn symbol_art(&mut self, name: &str, inh: &Inherit, scale: f64, depth: u32) -> (Option<Node>, Option<Rect>, Cost) {
-        let base = self.d.blocks.get(name).map_or(Point::ZERO, |b| b.base);
-        let map = self.symbol_map * Affine::scale(scale) * Affine::translate(-base.to_vec2());
+        let map = self.symbol_map * Affine::scale(scale) * self.frame(name);
         let outer = self.clip_reach.take();
         let before = self.cost();
         let outer_nested = std::mem::take(&mut self.nested);
@@ -1738,6 +1793,62 @@ fn fill_span(obj: &mut TextObject, span: Span, s: f64) {
         match span {
             Span::Fit(_) => r.style.h_scale *= k,
             Span::Aligned(_) => r.style.size *= k,
+        }
+    }
+}
+
+/// Name what `items` (art of a referenced drawing) use as this drawing knows it: `prefix|name` for
+/// layers (but layer 0), linetypes, text styles and blocks ([`super::reader::Drawing::attach`]).
+fn rename(items: &mut [Item], prefix: &str) {
+    let upper = prefix.to_uppercase();
+    for it in items {
+        if it.props.layer != "0" {
+            it.props.layer = format!("{prefix}|{}", it.props.layer);
+        }
+        if !super::reader::is_keyword_linetype(&it.props.linetype) {
+            it.props.linetype = format!("{upper}|{}", it.props.linetype);
+        }
+        match &mut it.geom {
+            Geom::Text(t) => t.style = format!("{upper}|{}", t.style),
+            Geom::Insert(ins) => {
+                ins.block = format!("{upper}|{}", ins.block);
+                rename(&mut ins.attribs, prefix);
+            }
+            Geom::Path { .. } | Geom::Shaded { .. } | Geom::Image(_) => {}
+        }
+    }
+}
+
+/// Give the images of `items` (art of a referenced drawing) that drawing's IMAGEDEFs, `images`: one
+/// it has no IMAGEDEF for names no file, whatever the imported drawing's handles hold.
+/// Each IMAGEDEF used is resolved once, its path from the referenced drawing's file.
+fn resolve_images(items: &mut [Item], images: &super::reader::RefImages) {
+    let mut resolved: HashMap<u64, Rc<super::reader::ImageFile>> = HashMap::new();
+    for it in items {
+        if let Geom::Image(im) = &mut it.geom
+            && im.file.is_none()
+        {
+            im.file = im.def.and_then(|h| {
+                let f = images.files.get(&h)?;
+                let path = || super::reader::from_folder_of(images.drawing.as_deref(), f.path.trim());
+                Some(resolved.entry(h).or_insert_with(|| Rc::new(super::reader::ImageFile { path: path(), size: f.size })).clone())
+            });
+            if im.file.is_none() {
+                im.def = None;
+            }
+        }
+    }
+}
+
+/// Give `items` (art of a referenced drawing) that drawing's default lineweight `lw` where they
+/// draw at the default; explicit and "by block" lineweights stay.
+fn resolve_default_lineweight(items: &mut [Item], lw: i32) {
+    for it in items {
+        if it.props.lineweight == Lw::Default {
+            it.props.lineweight = Lw::Hundredths(lw);
+        }
+        if let Geom::Insert(ins) = &mut it.geom {
+            resolve_default_lineweight(&mut ins.attribs, lw);
         }
     }
 }

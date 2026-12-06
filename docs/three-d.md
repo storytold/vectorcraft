@@ -58,7 +58,9 @@ pages describe it.
   [Render 3D vector artwork](https://helpx.adobe.com/illustrator/desktop/special-effects-styles/create-3d-graphics/render-3d-vector-artwork.html)
   page describes Render Settings customizing rendering quality. Choosing a quality also turns Rendered on, and each
   choice is one undo step for every selected Extrude & Bevel, Revolve, Inflate and Rotate (`effect.setParams` with
-  `render`). The image is drawn with a depth buffer, so solids that pass through each other show where they meet;
+  `render`). One image is drawn with a depth buffer, so solids in it that pass through each other show where they meet;
+  separate images of see-through or blended solids do not share it, and where those solids meet, a later image draws
+  over an earlier one;
   every light lights it with its color and intensity, with the Roughness and Metallic of the material. With
   [Shadows](#shadows) on, every light with an Intensity above 0 casts shadows, on the solid itself and on the plane
   the effect's Position, Distance and Shadow Bounds place, where they show in black at 50% (VectorCraft's own value);
@@ -72,7 +74,10 @@ pages describe it.
   `grayscale` or `bitmap`). Both apply after the background. Grayscale gives each pixel the Rec. 709 luma of its
   color and keeps its transparency. Bitmap makes an image with two pixel values: with a White background each pixel
   is black or white, and with a Transparent background each pixel is black or transparent, where a dark pixel at
-  least half covered is black and every other pixel is transparent. RGB is shown in every document because the image
+  least half covered is black and every other pixel is transparent. When the object draws several images over a White
+  background, each image takes the Transparent rule over the one white rectangle behind them, so a shadow pixel at
+  least half covered is black in its image where one image on white could make it white, and that image's opacity
+  and blending mode then apply to it. RGB is shown in every document because the image
   is made in RGB: in a CMYK document, PDF
   export converts it as it converts raster effect images, keeping RGB or converting to CMYK by the export's color
   conversion, and Expand Appearance embeds it in RGB. Grayscale and Bitmap images are stored as 8-bit gray PNGs,
@@ -92,12 +97,29 @@ pages describe it.
   made only when the object is drawn, then reused until an input to it changes. A quality whose samples would pass
   16,777,216 pixels takes fewer; past that limit at one sample a pixel, or when the solid can't be placed in one
   image, the effect draws its shaded faces. The image keeps transparency where no surface is, or is white with
-  `background: white`. The image shows opaque solid colors only: a solid painted with a gradient or a pattern, one
-  with graphics, a paint with an opacity below 100% or in a blending mode other than Normal, a painted group member
-  whose own opacity or the opacity of a nested group holding it is below 100%, and a group member whose opacity mask or blending mode
-  applies to its solid draw the shaded faces, as does a later geometry effect that reshapes paths but leaves images
-  unchanged. Revolve on a group draws every member's surface in one image, and Revolve on a fill or stroke draws an
-  image of that fill's or stroke's surface under the effects after it. The mode
+  `background: white`. The image shows solid colors only: a solid painted with a gradient or a pattern, one with
+  graphics, and a group member whose opacity mask or blending mode applies to its solid draw the shaded faces, as does
+  a later geometry effect that reshapes paths but leaves images unchanged. A solid painted below 100% opacity or in a
+  blending mode other than Normal, a group member's own opacity and that of a nested group holding it included, draws
+  its image in that opacity and blending mode, as the shaded faces draw its surface. An object or group whose solids
+  are all opaque in Normal blending draws one image with its shadows. When any solid is see-through or blended, each
+  solid draws an image of its own, in the order of the fills and strokes, lit and shadowed as in the one image, and
+  with Shadows and Shading on, a light above 0% intensity, and the bounds of the solids' shadows (widened by the shadow's blur plus 5% of the solids' largest size, VectorCraft's own value) falling on the plane,
+  the shadow plane draws first, in an image for each run of solids in the same opacity and blending mode, as the shaded
+  faces draw the shadow. With Shading off, every light at 0% intensity, or those bounds missing the plane, no shadow
+  plane is drawn. An effect on one fill or stroke under the same conditions draws the shadow plane in images of its own,
+  behind every fill and stroke of the object unless the background is white. A plane image counts toward the image
+  limit below even when no shadow shows in it. A solid at 0% opacity draws nothing, casts
+  no shadow, and is left out of the image's mesh budget and choice between one image and several. In Extrude & Bevel and Inflate its faces still count toward the object's face limit. Its mesh points do not
+  set the image's extent, but its shape still counts in the shared bounds the effect's projection uses, so it can
+  change the image's size. The images of one
+  effect share the 16,777,216-pixel limit, and past 16 images (VectorCraft's own value) that effect draws its shaded
+  faces. An effect on each fill or stroke counts its own images and limits. With
+  `background: white` and more than one image, one white rectangle goes behind them all. On one fill or stroke,
+  the rectangle stays at that paint's position, followed by the plane images and solids' images. Revolve on a group draws
+  every visible member's surface in one image, and draws the shaded faces when a visible member's surface is below 100% opacity or in
+  a blending mode other than Normal. Revolve on a fill or stroke draws an image of that fill's or stroke's surface
+  under the effects after it. The mode
   is saved with the effect. The status bar and the command result's `warning` field report when the shaded faces
   are drawn instead. The lighting follows the same lights as the shaded faces but in linear light, so lit
   areas differ from the shaded faces' colors. Ambient Light keeps its full range from 0 to 200%;

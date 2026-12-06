@@ -14,14 +14,27 @@ fn translated() -> Vec<Lang> {
 
 /// The embedded catalogs unpacked, as `I18n::from_owned` takes them; every one must unpack.
 fn unpacked() -> Vec<(String, String, String)> {
-    let (texts, problems) = catalogs();
-    assert!(problems.is_empty(), "{problems:?}");
-    texts
+    CATALOGS
+        .iter()
+        .map(|&(code, bytes, len, _)| (code.to_string(), String::new(), unpack(bytes, len).unwrap_or_else(|e| panic!("{code}: {e}"))))
+        .collect()
 }
 
 /// The embedded entry of `code`: (code, compressed text, text length).
 fn packed(code: &str) -> (&'static str, &'static [u8], usize) {
-    CATALOGS.iter().copied().find(|c| c.0 == code).unwrap_or_else(|| panic!("{code} embedded"))
+    CATALOGS.iter().find(|c| c.0 == code).map(|&(code, bytes, len, _)| (code, bytes, len)).unwrap_or_else(|| panic!("{code} embedded"))
+}
+
+/// Each embedded name is the `@id language.name` row of its catalog, so the language list and the
+/// Preferences dropdown need no catalog unpacked.
+#[test]
+fn embedded_names_are_each_catalogs_language_name_row() {
+    let (i18n, _) = I18n::from_owned(unpacked(), &CATALOGS.iter().map(|c| c.0).collect::<Vec<_>>());
+    for &(code, _, _, name) in CATALOGS {
+        let lang = i18n.from_code(code).unwrap_or_else(|| panic!("{code} offered"));
+        assert!(!name.is_empty(), "{code}: no name embedded");
+        assert_eq!(name, i18n.name(lang), "{code}");
+    }
 }
 
 /// A catalog is embedded compressed and unpacks to its source file byte for byte.
@@ -56,18 +69,32 @@ fn unpacking_rejects_a_catalog_that_does_not_match_its_record() {
     assert!(unpack(&not_utf8, 3).is_err(), "not UTF-8");
 }
 
-/// A catalog that does not unpack is left out and reported, so its language is not offered; the
-/// others keep their order and load.
+/// Building the catalog set unpacks nothing: a catalog that does not unpack is found only when its
+/// language is first looked up in. It then shows English and is reported; the others load.
 #[test]
-fn a_catalog_that_does_not_unpack_is_left_out_and_reported() {
-    let (texts, problems) = unpack_catalogs(&[packed("de"), ("fr", b"not a catalog", 13), packed("ja")]);
-    assert_eq!(texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["de", "ja"]);
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(problems[0].starts_with("fr: "), "{problems:?}");
-    let (i18n, _) = I18n::from_owned(texts, &["de", "fr", "ja"]);
-    assert_eq!(i18n.from_code("fr"), None);
+fn a_catalog_is_unpacked_only_when_its_language_is_looked_up_in() {
+    static LIST: std::sync::LazyLock<Vec<CatalogEntry>> = std::sync::LazyLock::new(|| {
+        let (de, ja) = (packed("de"), packed("ja"));
+        vec![(de.0, de.1, de.2, "Deutsch"), ("fr", b"not a catalog", 13, "Français"), (ja.0, ja.1, ja.2, "日本語")]
+    });
+    static UNPACKS: AtomicUsize = AtomicUsize::new(0);
+    fn counted(packed: &[u8], len: usize) -> Result<String, String> {
+        UNPACKS.fetch_add(1, Ordering::SeqCst);
+        unpack(packed, len)
+    }
+    let (i18n, problems) = I18n::from_sources(sources(LIST.as_slice(), counted), &["de", "fr", "ja"]);
+    assert!(problems.is_empty(), "nothing unpacked yet: {problems:?}");
+    let fr = i18n.from_code("fr").unwrap();
+    assert_eq!(i18n.name(fr), "Français");
+    assert_eq!(i18n.languages().len(), 4);
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 0, "building, codes and names unpack nothing");
+    assert_eq!(i18n.t(fr, "Layers"), "Layers");
     let de = i18n.from_code("de").unwrap();
     assert_ne!(i18n.t(de, "Layers"), "Layers");
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 2, "only the two languages looked up in");
+    let found = i18n.check_all();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("fr/app: "), "{found:?}");
 }
 
 /// (language, context, English source, the term the language's glossary gives it). One row per
