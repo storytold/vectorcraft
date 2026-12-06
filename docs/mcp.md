@@ -13991,7 +13991,9 @@ dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silh
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
 it). An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
-with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. Without
+with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. A
+`path` naming the file the document was opened from, when opening it left things out, is refused unless
+`acknowledgeLoss` is true. Without
 `path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
 ranges, layout and order rules above are VectorCraft's own.
 
@@ -14001,10 +14003,14 @@ ranges, layout and order rules above are VectorCraft's own.
 {"name":"run_command","arguments":{"command":"cut.dryRun","params":{"machine":"silhouette-cameo-4","tool":"autoblade","toolForce":12,"toolSpeed":5}}}
 ```
 
-File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are the keys above, with the
-position as `positionX` and `positionY`, the scale in percent and `columns` unset for one row; the tool settings a
-machine's language does not set are hidden. The dialog draws the toolpaths on the media, shading from the first path
-cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, and the warnings or the
+File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
+`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
+row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
+dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
+`tolerance`, `speed`, `maxPasses` and `maxOvercut` are set only through the commands. The dialog draws the toolpaths on the media, shading from the first path
+cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, the start point of each
+of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
 to save and runs `cut.export`; a refused setting keeps the dialog open. Dry Run (`ui.cutDryRun`) shows the program as

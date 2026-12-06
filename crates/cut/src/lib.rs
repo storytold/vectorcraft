@@ -209,10 +209,15 @@ impl Language {
 
     /// The length of one step of the program's coordinates, mm.
     pub fn step_mm(self) -> f64 {
+        1.0 / self.units_per_mm()
+    }
+
+    /// The program's coordinate steps to the millimeter.
+    fn units_per_mm(self) -> f64 {
         match self {
-            Self::Hpgl => 1.0 / craft_plotter::hpgl::UNITS_PER_MM,
-            Self::Gpgl => 1.0 / craft_plotter::gpgl::UNITS_PER_MM,
-            Self::Silhouette(_) => 1.0 / silhouette::SU_PER_MM,
+            Self::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
+            Self::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
+            Self::Silhouette(_) => silhouette::SU_PER_MM,
         }
     }
 
@@ -394,10 +399,11 @@ pub fn encode(plan: &Plan) -> Result<(Vec<u8>, Vec<String>), Error> {
 }
 
 /// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
-/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses.
+/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. Each
+/// coordinate is multiplied by the units to the millimeter and rounded, as the writers do.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
-    let step = plan.language.step_mm();
-    let q = |mm: f64| (mm / step).round() * step;
+    let per_mm = plan.language.units_per_mm();
+    let q = |mm: f64| (mm * per_mm).round() / per_mm;
     let [x0, y0, x1, y1] = plan.bounds_mm;
     let (top, bottom) = match plan.language {
         // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only

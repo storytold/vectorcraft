@@ -109,6 +109,27 @@ fn export_writes_the_program_to_a_file_or_returns_it() {
 }
 
 #[test]
+fn export_over_the_file_a_lossy_import_came_from_needs_acknowledge_loss() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0)]);
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-lossy");
+    let source = dir.join("art.eps");
+    std::fs::write(&source, b"%!PS").unwrap();
+    s.doc_mut().unwrap().imported_from = Some(source.to_string_lossy().into_owned());
+    s.doc_mut().unwrap().import_losses = vec!["hidden text".into()];
+    let e = s.execute("cut.export", &json!({"ids": [l], "path": source.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"%!PS");
+    // Another file, and no file at all, are written as before.
+    let other = dir.join("cut.plt");
+    s.execute("cut.export", &json!({"ids": [l], "path": other.to_string_lossy()})).unwrap();
+    assert!(other.exists());
+    s.execute("cut.export", &json!({"ids": [l]})).unwrap();
+    s.execute("cut.export", &json!({"ids": [l], "path": source.to_string_lossy(), "acknowledgeLoss": true})).unwrap();
+    assert!(std::fs::read(&source).unwrap().starts_with(b"IN;"));
+}
+
+#[test]
 fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     let mut s = session();
     // 25.4 mm right, then 25.4 mm down: GP-GL then moves 25.4 mm left to park below the cut.

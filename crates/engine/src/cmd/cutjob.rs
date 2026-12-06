@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), …the keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program in its language, refusing a job whose coordinates, rounded to the language's units, fall outside the media's width or length; changes nothing in the document → {path?, dataBase64?, language, bytes, pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: bool (with path: write over the file the document was read from although reading it left things out), …the keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program in its language, refusing a job whose coordinates, rounded to the language's units, fall outside the media's width or length; changes nothing in the document → {path?, dataBase64?, language, bytes, pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
@@ -166,6 +166,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let path = text_param(p, "path", C)?;
     if path.is_some_and(str::is_empty) {
         return Err(bad(C, "`path` is empty"));
+    }
+    if let Some(path) = path {
+        super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
     let (mut plan, speed) = planned(s, p, C)?;
     let (bytes, warnings) = vectorcraft_cut::encode(&plan).map_err(|e| bad(C, e.to_string()))?;

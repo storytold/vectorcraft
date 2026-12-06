@@ -61,6 +61,9 @@ const TOOL_KEYS: [&str; 9] = ["language", "tool", "toolSpeed", "toolForce", "bla
 /// The program lines the dialog shows of a Dry Run.
 const SHOWN_LINES: usize = 500;
 
+/// The toolpaths whose start points the cut order lists.
+const ORDER_SHOWN: usize = 12;
+
 /// The machine used when none was used before: the first of `cut.machines`.
 const FIRST_USE: &str = "generic-hpgl";
 
@@ -468,10 +471,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     open.machine = machine;
     let fields = fields_of(app).unwrap_or(fields);
     app.cut_dialog = Some(open);
+    // A Dry Run refusal stays shown when the preview below is made again in the same frame.
+    let mut refused = false;
     if action.as_deref() == Some(DRY_RUN)
         && let Err(e) = dry_run(app)
     {
         set_field(app, ERROR, Some(FieldValue::Text(e)));
+        refused = true;
     }
     let p = params(&catalog, &fields);
     let Some(key) = preview_key(app, &p) else { return };
@@ -488,7 +494,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     match app.session.execute("cut.preview", &p) {
         Ok(reply) => {
             set_field(app, PREVIEW, Some(FieldValue::Json(reply)));
-            set_field(app, ERROR, None);
+            if !refused {
+                set_field(app, ERROR, None);
+            }
         }
         Err(e) => {
             set_field(app, PREVIEW, None);
@@ -507,7 +515,25 @@ fn shown(v: &Value, decimals: usize) -> String {
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
 }
 
-/// The preview row: the toolpaths on the media, the job's numbers, its warnings or the reason it is refused, the
+/// The cut order of `cut.preview`'s reply `p` as text: where each of the first [`ORDER_SHOWN`] toolpaths starts on the
+/// media, numbered in cut order, and how many more follow. `None` without toolpaths.
+fn cut_order(p: &Value) -> Option<String> {
+    let paths = p["mediaPaths"].as_array().filter(|a| !a.is_empty())?;
+    let starts: Vec<String> = paths
+        .iter()
+        .take(ORDER_SHOWN)
+        .enumerate()
+        .map(|(i, path)| format!("{} ({}, {})", i + 1, shown(&path[0][0], 1), shown(&path[0][1], 1)))
+        .collect();
+    let mut order = crate::i18n::fmt(tl!("Cut order, by start point in mm: {starts}."), &[("starts", &starts.join("; "))]);
+    if paths.len() > ORDER_SHOWN {
+        order.push(' ');
+        order.push_str(&crate::i18n::fmt(tl!("{n} more paths follow."), &[("n", &(paths.len() - ORDER_SHOWN).to_string())]));
+    }
+    Some(order)
+}
+
+/// The preview row: the toolpaths on the media, their cut order as text, the job's numbers, its warnings or the reason it is refused, the
 /// machine's notes, and the last Dry Run's program.
 fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -> egui::Response {
     let preview = match fields.get(PREVIEW) {
@@ -539,6 +565,9 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
                     ],
                 );
                 Text::new(summary).show(ui);
+                if let Some(order) = cut_order(p) {
+                    Text::new(order).show(ui);
+                }
                 let media = match (p["mediaWidth"].as_f64(), p["mediaLength"].as_f64()) {
                     (Some(w), Some(l)) => {
                         crate::i18n::fmt(tl!("Media: {width} × {length} mm."), &[("width", &shown(&json!(w), 1)), ("length", &shown(&json!(l), 1))])

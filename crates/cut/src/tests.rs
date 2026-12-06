@@ -472,6 +472,10 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
     assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
     assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
+    // The writer multiplies 1.5875 mm by 40 and rounds it up to 64 units (1.6 mm); dividing by the
+    // 0.025 mm step would round it down to 63.
+    assert!(matches!(export(&across(1.5875), width(1.5875), Language::Hpgl), Err(Error::PastLimits(_))));
+    assert!(matches!(export(&along(1.5875), length(1.5875), Language::Hpgl), Err(Error::PastLimits(_))));
     // The Silhouette dialect rounds 1.08 mm to 1.1 mm and 1.06 mm to 1.05 mm.
     let silhouette = Language::Silhouette(Generation::Cameo4);
     assert!(matches!(export(&along(1.08), length(1.08), silhouette), Err(Error::PastLimits(_))));
