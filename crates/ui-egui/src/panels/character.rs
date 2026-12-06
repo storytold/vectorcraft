@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -338,15 +339,15 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
     Ok(format_target(app, editing))
 }
 
-/// What a character field edits, as its edit target: the document, how many times File › Revert
-/// and Undo or Redo replaced its content (after which a node id can name another object), and the
-/// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
+/// What a character field edits, as its edit target: the document, how many times File › Revert,
+/// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node
+/// id can name another object), and the text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
 /// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
 /// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
 /// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
 /// where the new text has the same value.
-fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, FormatTarget)> {
+fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
     // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
     // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
@@ -355,9 +356,7 @@ fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64,
     let o = app.session.tool_options();
     let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
     let editing = text_editing(app).map(|(id, a, b)| {
-        let unapplied_typing = o.get("typing").and_then(Value::as_bool) == Some(true)
-            && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && std::sync::Arc::ptr_eq(&it.doc, &st.doc));
-        let (a, b, len) = if unapplied_typing {
+        let (a, b, len) = if unapplied_typing(app, st) {
             let (a, b) = (offset("start"), offset("end"));
             pending_text_len(st, id).map_or((a, b, None), |len| (a.min(len), b.min(len), Some(len)))
         } else {
@@ -369,7 +368,7 @@ fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64,
         };
         if caret || (b > a && !(a == 0 && len.is_some_and(|len| b >= len))) { (id, a, b) } else { (id, 0, 0) }
     });
-    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, format_target(app, editing)))
 }
 
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a
@@ -1359,28 +1358,191 @@ fn snap_to_glyph(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// The byte length text `id` will have once the typing that Real-time Drawing off leaves unapplied
-/// is applied: the stored text with the `text.editRange` preview's range replaced by its runs.
-/// `None` for a frame of a threaded story, whose text can reflow from other frames, when the
-/// preview is not an edit of `id`, or when its range does not fit the stored text.
+/// The byte length of unthreaded text `id` with unapplied typing included ([`pending_parts`]).
 fn pending_text_len(st: &DocState, id: NodeId) -> Option<usize> {
+    pending_parts(st, id).map(|parts| parts.iter().map(|part| part.len()).sum())
+}
+
+/// The bytes of unthreaded text `id` with its `text.editRange` preview included ([`preview_parts`]).
+/// Returns `None` for a frame of a threaded story, whose text can reflow from other frames, or when
+/// the preview cannot be read.
+fn pending_parts(st: &DocState, id: NodeId) -> Option<Vec<&[u8]>> {
     if st.doc.story_of(id).len() > 1 {
         return None;
     }
+    preview_parts(st, id)
+}
+
+/// The bytes of frame `id` with its `text.editRange` preview included, in order and without
+/// copying: the stored runs before the preview's range, the preview's runs, then the stored runs
+/// after the range. Returns `None` when the preview is not an edit of `id`, its range does not fit
+/// the stored text, or its parameters cannot be read. This does not account for threaded reflow.
+fn preview_parts(st: &DocState, id: NodeId) -> Option<Vec<&[u8]>> {
     let (cmd, params) = st.interaction.as_ref()?.preview.as_ref()?;
     if cmd != "text.editRange" || params.get("id")?.as_u64()? != id.0 {
         return None;
     }
     let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
-    let stored_len = vectorcraft_text::edit::runs_len(&text.runs);
     let start = usize::try_from(params.get("start")?.as_u64()?).ok()?;
     let end = usize::try_from(params.get("end")?.as_u64()?).ok()?;
-    if end > stored_len {
+    if end > vectorcraft_text::edit::runs_len(&text.runs) || start > end {
         return None;
     }
-    let removed_len = end.checked_sub(start)?;
-    let inserted_len = params.get("runs")?.as_array()?.iter().try_fold(0usize, |len, run| len.checked_add(run.get("text")?.as_str()?.len()))?;
-    stored_len.checked_sub(removed_len)?.checked_add(inserted_len)
+    // The bytes of the stored runs from byte `from` to byte `to` of the stored text.
+    let stored = |from: usize, to: usize| {
+        let mut at = 0;
+        text.runs.iter().filter_map(move |run| {
+            let bytes = run.text.as_bytes();
+            let (a, b) = (at, at + bytes.len());
+            at = b;
+            bytes.get(from.clamp(a, b) - a..to.clamp(a, b) - a).filter(|part| !part.is_empty())
+        })
+    };
+    let mut parts: Vec<&[u8]> = stored(0, start).collect();
+    for run in params.get("runs")?.as_array()? {
+        parts.push(run.get("text")?.as_str()?.as_bytes());
+    }
+    parts.extend(stored(end, usize::MAX));
+    Some(parts)
+}
+
+/// The paragraph byte `at` of `parts`, read one after another, is in: how many `\n` come before it.
+fn paragraph_index(parts: &[&[u8]], at: usize) -> usize {
+    let mut left = at;
+    parts
+        .iter()
+        .map(|part| {
+            let taken = left.min(part.len());
+            left -= taken;
+            part.iter().take(taken).filter(|&&c| c == b'\n').count()
+        })
+        .sum()
+}
+
+/// Whether the Type tool's typing is not applied yet: Real-time Drawing off previews it, so the
+/// tool's offsets can reach past the stored text.
+fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
+    app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
+        && st.interaction.as_ref().is_some_and(|it| it.label == "Typing" && it.preview.is_some() && Arc::ptr_eq(&it.doc, &st.doc))
+}
+
+/// The document's uid, revert, history restore and rollback counts, the Type tool's offsets during
+/// unapplied typing in threaded text or when its preview cannot be read, the count of `\n` in
+/// preceding frames, the text hash, and the paragraphs a change goes to ([`paragraph_target`]).
+/// The hash covers bytes from the edited frame's start, or from the start of the frame's first
+/// paragraph in an earlier frame when that paragraph is targeted, through the last targeted paragraph's
+/// terminating `\n` or the end of the story, including continuations in following frames.
+/// The preceding count and hash are 0 when the change goes to the whole story; the hash is also
+/// 0 when no frame is edited.
+pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, usize, u64, FormatTarget);
+
+/// What the Paragraph panel's number fields edit, as their edit target: the document, counts of
+/// File › Revert, Undo or Redo and other rollbacks (`DocState::rollbacks`) that replace its
+/// content (after which a node id can name another object), and the paragraphs the changes go to
+/// ([`format_target`]): the first and last paragraph the Type tool's selection or caret touches,
+/// counted from the start of the frame, the story after Select All, else the selected stories.
+/// The count of `\n` in frames before the edited frame is a separate part of the target, 0 for
+/// unthreaded text or when the change goes to the whole story. Reflow that brings an earlier
+/// paragraph with the same text to the caret changes it. While Real-time Drawing off leaves
+/// typing unapplied, the paragraphs are read in the frame's text with that typing ([`preview_parts`]).
+/// A hash of the text bytes from the edited frame's start through the last targeted paragraph's
+/// terminating `\n` or the end of the story is a separate part of the target. It includes the
+/// last targeted paragraph's continuation in following frames and, when the frame's first
+/// paragraph is targeted and begins in an earlier frame, that paragraph's part there, so reflow
+/// that only moves a targeted paragraph's text between frames leaves it unchanged. It is 0 when no frame is edited or when the
+/// change goes to the whole story. Text after the last targeted paragraph does not change the
+/// hash. It stays the same when unthreaded typing is applied.
+/// During unapplied typing in a frame of threaded text, whose text can reflow to other frames when
+/// the typing is applied, the Type tool's offsets are part of the target as well. When the preview
+/// cannot be read, the stored text is read, and the offsets are also part of the target.
+/// A field drops a value typed and not yet committed when this changes, even where the new
+/// paragraphs have the same value.
+pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> {
+    let st = app.session.active()?;
+    let o = app.session.tool_options();
+    let offset = |k: &str| o.get(k).and_then(Value::as_u64).map_or(0, |v| v as usize);
+    let mut unread = None;
+    let mut preceding = 0;
+    let mut text_hash = 0;
+    let editing = text_editing(app).and_then(|(id, a, b)| {
+        let NodeKind::Text(text) = &st.doc.node(id)?.kind else { return None };
+        let typing = unapplied_typing(app, st);
+        if typing && st.doc.story_of(id).len() > 1 {
+            unread = Some((offset("start"), offset("end")));
+        }
+        let (parts, a, b) = match typing.then(|| preview_parts(st, id)).flatten() {
+            Some(parts) => (parts, offset("start"), offset("end")),
+            None => {
+                if typing {
+                    unread = Some((offset("start"), offset("end")));
+                }
+                (text.runs.iter().map(|run| run.text.as_bytes()).collect(), a, b)
+            }
+        };
+        let first = paragraph_index(&parts, a.min(b));
+        let last = paragraph_index(&parts, a.max(b));
+        let story = st.doc.story_of(id);
+        let earlier: Vec<&[u8]> = story
+            .iter()
+            .take_while(|&&frame| frame != id)
+            .filter_map(|&frame| match &st.doc.node(frame)?.kind {
+                NodeKind::Text(text) => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| &text.runs)
+            .map(|run| run.text.as_bytes())
+            .collect();
+        let mut lead = Vec::new();
+        if first == 0 {
+            for part in earlier.iter().rev() {
+                match part.iter().rposition(|&byte| byte == b'\n') {
+                    Some(i) => {
+                        lead.push(&part[i + 1..]);
+                        break;
+                    }
+                    None => lead.push(*part),
+                }
+            }
+        }
+        let mut left = last + 1;
+        let mut hasher = DefaultHasher::new();
+        for part in lead.iter().rev() {
+            hasher.write(part);
+        }
+        let following = story
+            .iter()
+            .skip_while(|&&frame| frame != id)
+            .skip(1)
+            .filter_map(|&frame| match &st.doc.node(frame)?.kind {
+                NodeKind::Text(text) => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| &text.runs)
+            .map(|run| run.text.as_bytes());
+        for part in parts.iter().copied().chain(following) {
+            let mut end = part.len();
+            for (i, &byte) in part.iter().enumerate() {
+                if byte == b'\n' {
+                    left -= 1;
+                    if left == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+            }
+            hasher.write(&part[..end]);
+            if left == 0 {
+                break;
+            }
+        }
+        text_hash = hasher.finish();
+        preceding = earlier.iter().flat_map(|part| part.iter()).filter(|&&byte| byte == b'\n').count();
+        Some((id, first, last))
+    });
+    let target = format_target(app, editing);
+    let preceding = if matches!(target, FormatTarget::Story(_)) { 0 } else { preceding };
+    let text_hash = if matches!(target, FormatTarget::Story(_)) { 0 } else { text_hash };
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, unread, preceding, text_hash, target))
 }
 
 /// The Font Size field of the bars, named `name`: typed, stepped, scrubbed or picked from the
