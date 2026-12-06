@@ -1217,9 +1217,6 @@ pub(crate) fn dry_media() -> BrushLibrary {
     built("Dry Media", Document::new(100.0, 100.0), brushes)
 }
 
-// ---------- commands ----------
-
-
 /// Impact Bursts: art brushes for hit sparks, shocks and crack strokes (original game VFX art).
 fn impact_bursts() -> BrushLibrary {
     let star = group(vec![
@@ -1283,6 +1280,8 @@ fn impact_bursts() -> BrushLibrary {
     ];
     built("Impact Bursts", Document::new(100.0, 100.0), brushes)
 }
+
+// ---------- commands ----------
 
 fn builtin_info(b: &BuiltinBrushLibrary) -> LibraryInfo {
     LibraryInfo { id: b.id.into(), name: b.name.into(), category: "builtIn" }
