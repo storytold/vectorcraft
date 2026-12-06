@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use kurbo::{Affine, Point, Rect};
+use kurbo::{Affine, BezPath, Point, Rect};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_geom::{Anchor, FillRule, PathData, SubPath, shapes};
 
@@ -98,6 +98,31 @@ fn flattening_stops_once_the_points_pass_the_budget() {
     assert!(all > 100, "{all}");
     assert_eq!(collect::flatten(&circle, 0.01, all).map(|l| l[0].len()), Ok(all));
     assert_eq!(collect::flatten(&circle, 0.01, 50), Err(Error::TooManyPoints));
+}
+
+#[test]
+fn flattening_refuses_a_curve_too_fine_for_the_budget_before_flattening_it() {
+    // Flattening either curve within this tolerance would take more than 10^150 steps.
+    let circle = shapes::ellipse(Rect::new(0.0, 0.0, 1000.0, 1000.0)).to_bezpath();
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((500.0, 1000.0), (1000.0, 0.0));
+    for curve in [circle, quad] {
+        assert_eq!(collect::flatten(&curve, f64::MIN_POSITIVE, craft_plotter::MAX_POINTS), Err(Error::TooManyPoints));
+    }
+}
+
+#[test]
+fn a_single_point_left_out_does_not_count_against_the_budget() {
+    let mut open = BezPath::new();
+    open.move_to((0.0, 0.0));
+    open.line_to((10.0, 0.0));
+    open.move_to((20.0, 0.0));
+    let mut closed = open.clone();
+    closed.close_path();
+    for bez in [open, closed] {
+        assert_eq!(collect::flatten(&bez, 0.1, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)]]));
+    }
 }
 
 #[test]
