@@ -1914,6 +1914,121 @@ fn live_objects_follow_the_plugins_installed() {
     plugin_change_draws_as_new(with_art(d, vec![blend]), ID, small, big);
 }
 
+/// A placed document of `d` under file key `key`, placed by `xf`: a 40 × 20 artboard holding a
+/// black 20 × 20 square at its top left with live-effect plug-in `id` as its effect. The file's
+/// read is kept ([`vectorcraft_doc::placed_document::prime`]), so it is drawn without a loader.
+fn placed_with_plugin(d: &mut Document, key: &str, id: &str, xf: Affine) -> Node {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+    use vectorcraft_geom::shapes::rectangle;
+    let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+    let p = PlacedDocument {
+        link: LinkInfo::new("/art/card.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 20.0,
+        xf,
+        placement: Default::default(),
+    };
+    let mut inner = Document::new(40.0, 20.0);
+    inner.layers.clear();
+    let mut square = Node::path(
+        NodeId(1),
+        rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+        vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    square.appearance.effects.push(effect(&format!("plugin.{id}"), serde_json::json!({})));
+    let art = Node::group(NodeId(0), vec![Arc::new(square)]);
+    vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), (inner, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    d.images.insert(key.into(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+}
+
+/// The shapes the plug-in of the placed-document tests draws first and after it is installed
+/// again. The plug-in draws the same shape wherever its input is: the big triangle reaches over
+/// the whole view, for art evaluated in the view's coordinates as well as for art drawn in the
+/// placed document's.
+fn placed_plugin_shapes() -> (Option<vectorcraft_geom::PathData>, Option<vectorcraft_geom::PathData>) {
+    (Some(triangle(0.0, 0.0, 10.0)), Some(triangle(0.0, 0.0, 300.0)))
+}
+
+/// The 40 × 20 placed document's place in the view of the placed-document tests, from (60, 30) to
+/// (140, 70).
+fn placed_card() -> Affine {
+    Affine::translate((60.0, 30.0)) * Affine::scale(2.0)
+}
+
+/// An envelope that distorts the appearance of a placed document whose art has a plug-in effect is
+/// drawn in the next frame as the plug-in installed again with another shape draws it, and as it
+/// is without the plug-in after the plug-in is removed.
+#[test]
+fn an_envelope_around_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.live-placed-envelope";
+    let (small, big) = placed_plugin_shapes();
+    let enveloped = |key: &str| {
+        let mut d = Document::new(200.0, 100.0);
+        let placed = placed_with_plugin(&mut d, key, ID, placed_card());
+        let envelope = arc_envelope(&mut d, vec![placed], true);
+        with_art(d, vec![envelope])
+    };
+    plugin_change_draws_as_new(enveloped("live-placed-envelope"), ID, small.clone(), big);
+    plugin_change_draws_as_new(enveloped("live-placed-envelope-removed"), ID, small, None);
+}
+
+/// An envelope that distorts the appearance of an instance of a symbol whose art is a placed
+/// document with a plug-in effect is drawn in the next frame as the plug-in installed again with
+/// another shape draws it.
+#[test]
+fn an_envelope_around_a_symbol_of_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.live-placed-symbol";
+    let (small, big) = placed_plugin_shapes();
+    // Symbol `Card` is the placed document around the origin.
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed_with_plugin(&mut d, "live-placed-symbol", ID, Affine::translate((-40.0, -20.0)) * Affine::scale(2.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::translate((100.0, 50.0)) });
+    let envelope = arc_envelope(&mut d, vec![instance], true);
+    plugin_change_draws_as_new(with_art(d, vec![envelope]), ID, small, big);
+}
+
+/// An envelope that bends the tiles of a pattern whose art is a placed document with a plug-in
+/// effect is drawn in the next frame as the plug-in installed again with another shape draws it.
+#[test]
+fn an_envelope_around_a_pattern_of_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_geom::shapes::rectangle;
+    const ID: &str = "test.render.live-placed-pattern";
+    let (small, big) = placed_plugin_shapes();
+    // Pattern `Cards` tiles the placed document 40 × 20 in a 50 × 30 tile; a band is filled with it.
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed_with_plugin(&mut d, "live-placed-pattern", ID, Affine::IDENTITY);
+    let mut def = PatternDef::new("Cards", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 50.0, 30.0);
+    d.patterns.push(def);
+    let band = filled(&mut d, rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), pattern_paint("Cards"), vec![]);
+    let envelope = arc_envelope(&mut d, vec![band], true);
+    plugin_change_draws_as_new(with_art(d, vec![envelope]), ID, small, big);
+}
+
+/// The art drawn for a group with a Transform effect around a placed document whose art has a
+/// plug-in effect is drawn in the next frame as the plug-in installed again with another shape
+/// draws it.
+#[test]
+fn effect_art_around_a_placed_document_follows_the_plugins_installed() {
+    let _fonts = fonts_steady();
+    const ID: &str = "test.render.live-placed-moved";
+    let (small, big) = placed_plugin_shapes();
+    let mut d = Document::new(200.0, 100.0);
+    let placed = placed_with_plugin(&mut d, "live-placed-moved", ID, placed_card());
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(placed)]);
+    moved.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 10.0})));
+    plugin_change_draws_as_new(with_art(d, vec![moved]), ID, small, big);
+}
+
 /// Pattern tiles and the rasters of raster effects follow the plug-ins installed when the art of a
 /// pattern or of a symbol has a plug-in effect: in the next frame, a band filled with such a
 /// pattern, the band with a drop shadow, and a group with a drop shadow around an instance of such
