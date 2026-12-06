@@ -4,7 +4,7 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_geom::Shape as _;
 
-use super::super::outline::OVERLAY_MAX_ANCHORS;
+use super::super::outline::{OVERLAY_MAX_ANCHOR_MARKS, OVERLAY_MAX_ANCHORS};
 use super::*;
 
 fn id_of(made: &serde_json::Value) -> NodeId {
@@ -241,6 +241,21 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+}
+
+#[test]
+fn a_dense_selection_keeps_its_outline_without_anchor_or_handle_marks() {
+    let mut app = blank();
+    let n = OVERLAY_MAX_ANCHOR_MARKS + 10;
+    assert!(n < OVERLAY_MAX_ANCHORS, "anchor-mark cap must sit below the outline cap");
+    let points = (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
+    app.run("path.create", json!({"d": format!("M20 20 {points} Z")})).unwrap();
+    let st = app.session.active().unwrap();
+    assert!(outlines(&app, st)[0].paths[0].elements().len() > n, "a dense path below the outline cap is still outlined whole");
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        assert!(shown_paths(&marks(&app)).is_empty(), "{tool}: dense path above the anchor-mark cap must omit anchor/handle marks");
+    }
 }
 
 #[test]
