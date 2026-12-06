@@ -260,33 +260,38 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
 /// Takes into `values` the values of the fields of `panel` (an answer, or a row or group in it,
 /// folded or not): the value the answer gives a field, else the one it had in `before`, else the
 /// value the field shows without one ([`shown_default`]). A value the field can't show ([`shows`]:
-/// another type, a choice it doesn't offer) is passed over. A field the answer no longer has keeps
-/// no value.
+/// another type, a choice it doesn't offer, any value for an `int` whose bounds hold no whole
+/// number) is passed over. A field the answer no longer has keeps no value. Only the fields the
+/// panel draws have values: those of the five field types, in rows and groups (folded or not), and
+/// none inside an item of a type it doesn't draw.
 fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize) {
     let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
     for item in items.iter().take(MAX_ITEMS) {
         let shown = |v: &&Value| shows(item, v);
-        if let Some(id) = item.get("id").and_then(Value::as_str)
+        let field = matches!(item.get("type").and_then(Value::as_str), Some("bool" | "string" | "number" | "int" | "choice"));
+        if field
+            && let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
             && let Some(v) = item.get("value").filter(shown).or_else(|| before.get(id).filter(shown)).cloned().or_else(|| shown_default(item))
         {
             values.insert(id.to_string(), v);
         }
-        if depth < MAX_DEPTH {
+        if depth < MAX_DEPTH && matches!(item.get("type").and_then(Value::as_str), Some("row" | "group")) {
             given_values(item, before, values, depth + 1);
         }
     }
 }
 
 /// Whether field `item` can show value `v`: a boolean for a `bool`, text for a `string`, a number
-/// for a `number` or `int`, and one of its options for a `choice`. Any value for an item of another
-/// type.
+/// for a `number`, one for an `int` whose bounds hold a whole number, and one of its options for a
+/// `choice`. No value for an item of another type.
 fn shows(item: &Value, v: &Value) -> bool {
     match item.get("type").and_then(Value::as_str) {
         Some("bool") => v.is_boolean(),
         Some("string") => v.is_string(),
-        Some("number" | "int") => v.as_f64().is_some_and(f64::is_finite),
+        Some("number") => v.as_f64().is_some_and(f64::is_finite),
+        Some("int") => number_bounds(item).fits && v.as_f64().is_some_and(f64::is_finite),
         Some("choice") => item.get("options").and_then(Value::as_array).is_some_and(|o| v.is_string() && o.contains(v)),
-        _ => true,
+        _ => false,
     }
 }
 

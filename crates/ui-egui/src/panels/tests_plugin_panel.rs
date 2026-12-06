@@ -547,10 +547,16 @@ fn a_value_a_field_cannot_show_is_not_sent() {
         {"type": "bool", "id": "flag", "label": "Flag"},
         {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square"]},
         {"type": "int", "id": "count", "label": "Count"},
+        {"type": "future-group", "items": [{"type": "string", "id": "hidden", "label": "Hidden", "value": "Leaf"}]},
     ]);
     install(&mut app, RETYPED, &json!({"panel": {"items": retyped}}));
     plugin_panel::send_all(&mut app, RETYPED, vec![json!({"type": "click", "target": "go"})]);
-    assert_eq!(values(&app), json!({"flag": false, "count": 0}));
+    assert_eq!(values(&app), json!({"flag": false, "count": 0}), "nothing from an item the panel doesn't draw");
+    // An `int` whose bounds hold no whole number keeps no value.
+    let empty = json!([{"type": "int", "id": "count", "label": "Count", "min": 1.2, "max": 1.8}]);
+    install(&mut app, RETYPED, &json!({"panel": {"items": empty}}));
+    plugin_panel::send_all(&mut app, RETYPED, vec![json!({"type": "click", "target": "go"})]);
+    assert_eq!(values(&app), json!({}));
 }
 
 const SHOWN: &str = "test.ui.shown";

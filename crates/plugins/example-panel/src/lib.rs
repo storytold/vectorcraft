@@ -34,6 +34,12 @@ const MAX_COLUMNS: usize = 32;
 /// select, a click runs at most 225 of the 256 commands an answer may hold.
 const MAX_ROWS: usize = 128;
 
+/// Most bytes of JSON the host keeps as a panel's state.
+const MAX_STATE: usize = 4 << 20;
+
+/// Longest variable or data set name the host takes, in characters.
+const MAX_NAME: usize = 255;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn vc_abi_version() -> u32 {
     1
@@ -81,7 +87,7 @@ fn answer(input: &Value) -> Result<Value, String> {
             let data = event["dataBase64"].as_str().unwrap_or_default();
             let bytes = base64_decode(data).ok_or("the file's bytes didn't decode")?;
             let (columns, rows) = table(&csv_text(&bytes)?)?;
-            state = json!({"file": event["name"], "columns": columns, "rows": rows});
+            state = kept(json!({"file": event["name"], "columns": columns, "rows": rows}))?;
         }
         (Some("click"), Some("place")) => {
             let columns = columns_of(&state);
@@ -104,6 +110,16 @@ fn answer(input: &Value) -> Result<Value, String> {
         _ => {}
     }
     Ok(json!({"panel": panel(&state), "state": state, "commands": commands}))
+}
+
+/// `state` when the host keeps it: at most [`MAX_STATE`] bytes of JSON, which quotes and
+/// backslashes in the cells take two of each. A larger one is refused when the file loads.
+fn kept(state: Value) -> Result<Value, String> {
+    let size = serde_json::to_vec(&state).map_or(usize::MAX, |b| b.len());
+    if size > MAX_STATE {
+        return Err(format!("the file's rows take {size} bytes kept; this panel keeps at most {MAX_STATE}"));
+    }
+    Ok(state)
 }
 
 /// The panel's items for what it keeps.
@@ -177,8 +193,8 @@ fn csv_text(bytes: &[u8]) -> Result<String, String> {
 /// `#`, `@` or `%` (visibility, image and graph variables). Each row is `{name, values}`: its first
 /// cell when the header's is `name`, else `Row <n>` (`Row <n> (2)` and so on when another row has
 /// that name), and its cell under each column. More than [`MAX_COLUMNS`] columns or [`MAX_ROWS`]
-/// rows, two rows the file gives the same name, two text columns with the same name, or a quoted
-/// cell that isn't closed, is an error.
+/// rows, two rows the file gives the same name, two text columns with the same name, a column or
+/// row name longer than [`MAX_NAME`] characters, or a quoted cell that isn't closed, is an error.
 fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = records(text, separator(text))?.into_iter();
@@ -199,6 +215,10 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     if let Some((_, c)) = columns.iter().find(|(_, c)| !headers.insert(c.as_str())) {
         return Err(format!("the file has more than one column \"{c}\""));
     }
+    let long = |name: &str| name.chars().count() > MAX_NAME;
+    if columns.iter().any(|(_, c)| long(c)) {
+        return Err(format!("the file has a column name longer than {MAX_NAME} characters"));
+    }
     let lines: Vec<Vec<String>> = lines.collect();
     if lines.len() > MAX_ROWS {
         return Err(format!("the file has {} rows; this panel places at most {MAX_ROWS}", lines.len()));
@@ -208,6 +228,9 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     let given = |cells: &Vec<String>| cells.first().filter(|first| named && !first.is_empty()).cloned();
     let mut taken = std::collections::BTreeSet::new();
     for name in lines.iter().filter_map(&given) {
+        if long(&name) {
+            return Err(format!("the file names a row with more than {MAX_NAME} characters"));
+        }
         if !taken.insert(name.clone()) {
             return Err(format!("the file names more than one row \"{name}\""));
         }
@@ -393,6 +416,26 @@ mod tests {
         assert!(table("Title,Title\nA,B\n").unwrap_err().contains("more than one column \"Title\""));
         let (columns, _) = table("name,Title,#Title\nA,B,true\n").unwrap();
         assert_eq!(columns, ["Title"], "a visibility column is not a text column");
+    }
+
+    #[test]
+    fn names_the_host_takes_load_and_longer_ones_do_not() {
+        let fits = "n".repeat(MAX_NAME);
+        let (columns, rows) = table(&format!("name,{fits}\n{fits},A\n")).unwrap();
+        assert_eq!((columns[0].as_str(), &rows[0]["name"]), (fits.as_str(), &json!(fits)));
+        let long = "n".repeat(MAX_NAME + 1);
+        assert!(table(&format!("{long}\nA\n")).unwrap_err().contains("column name longer than 255"));
+        assert!(table(&format!("name,Title\n{long},A\n")).unwrap_err().contains("more than 255 characters"));
+    }
+
+    #[test]
+    fn state_larger_than_the_host_keeps_is_refused() {
+        // A cell of quotes takes two bytes of JSON for each.
+        let quotes = "\"".repeat(MAX_STATE / 2 + 1);
+        let state = json!({"file": "big.csv", "columns": ["Title"], "rows": [{"name": "Row 1", "values": {"Title": quotes}}]});
+        assert!(kept(state).unwrap_err().contains("this panel keeps at most"));
+        let small = json!({"file": "small.csv", "columns": ["Title"], "rows": [{"name": "Row 1", "values": {"Title": "\"A\""}}]});
+        assert_eq!(kept(small.clone()), Ok(small));
     }
 
     #[test]

@@ -356,7 +356,7 @@ own.
   value has the value it shows: `false` for a `bool`, `""` for a `string`, and 0 within its bounds for a `number` or
   `int`; a `choice` with none picked, and an `int` whose bounds hold no whole number, have none. A value the field
   can't show (another type, or a choice it doesn't offer) counts as no value, whether the answer gave it or an earlier
-  one did. A number field sends its
+  one did. Fields inside an item of a type the panel doesn't draw are not sent. A number field sends its
   value once a scrub or a run of wheel steps ends, not at each step.
 - **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",
   "name": "data.csv", "dataBase64": "…"}`, the file's name without its folder and its bytes, at most 4 MiB. Cancelling
@@ -1689,7 +1689,8 @@ the file's columns and a data set for each of its rows (`variable.define`, `text
 asks for `ui.panel` and `commands` and lists them. It reads nothing of the document, so Place Text always makes new
 variables and data sets: in a document that already has one with the same name, the click runs nothing and the panel
 says why. A row the file leaves unnamed is named `Row <n>`, or `Row <n> (2)` and so on when another row has that
-name. A file with more than 32 text columns or 128 rows, with two rows it gives the same name, with two text columns of the same name, or with a quoted cell that isn't closed, is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
+name. A file with more than 32 text columns or 128 rows, with two rows it gives the same name, with two text columns of the same name, with a column or row name longer than 255 characters, with rows that
+take more than the 4 MiB the panel may keep, or with a quoted cell that isn't closed, is refused when it loads. `crates/plugins/example-panel/build.sh` builds it, File › Open of the
 `.wasm` installs it, and **Window › Plug-ins › CSV Rows** shows its panel. It is not a workspace member either.
 
 ## JavaScript filters
