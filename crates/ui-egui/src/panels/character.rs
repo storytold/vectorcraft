@@ -338,15 +338,16 @@ pub(crate) fn format_target_kept(app: &mut VectorcraftApp) -> Result<FormatTarge
     Ok(format_target(app, editing))
 }
 
-/// What a character field edits, as its edit target: the document, how many times File › Revert
-/// and Undo or Redo replaced its content (after which a node id can name another object), and the
+/// What a character field edits, as its edit target: the document, how many times File › Revert,
+/// Undo or Redo and other rollbacks replaced its content (after which a node id can name another
+/// object), as [`crate::panels::SelectionTarget`] counts them, and the
 /// text the changes go to ([`format_target`]): the range or story the Type tool has selected, else
 /// the selected stories. With `caret` set, a caret keeps its offset, since the Character panel's
 /// Kerning field sets the pair at the caret ([`set_kerning`]). Without it, a caret and a range over
 /// the whole text both key as all of the text, which is what `text.setStyle` changes at a caret
 /// ([`range_style`]). A field drops a value typed and not yet committed when this changes, even
 /// where the new text has the same value.
-fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, FormatTarget)> {
+fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64, u64, FormatTarget)> {
     let st = app.session.active()?;
     // The range [`text_editing`] clamps to the stored text, or, while Real-time Drawing off leaves
     // typing unapplied, the Type tool's own offsets, which can reach into that typing, clamped to
@@ -369,7 +370,7 @@ fn character_target(app: &VectorcraftApp, caret: bool) -> Option<(u64, u64, u64,
         };
         if caret || (b > a && !(a == 0 && len.is_some_and(|len| b >= len))) { (id, a, b) } else { (id, 0, 0) }
     });
-    Some((st.uid, st.reverts, st.history_restores, format_target(app, editing)))
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, format_target(app, editing)))
 }
 
 /// Apply a settings dialog to its opening text only. Compare before keeping typing so a

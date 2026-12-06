@@ -757,6 +757,101 @@ fn variable_fonts_get_a_slider_per_axis() {
     assert_eq!(shared(&app, |s| s.font_axes.get("wght").copied()), Some(None), "only the selected range changed");
 }
 
+/// The number fields of the Variable Font popover keep a value typed and not yet committed while the
+/// text it was typed for stays selected, and drop it when other text with the same settings is
+/// selected.
+#[test]
+fn an_unfinished_axis_value_does_not_reach_other_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    // (field, axis tag, typed before the selection changes, typed after it, the value of both typed together,
+    // a value typed whole afterward)
+    for (name, tag, first, rest, joined, whole) in [("Weight", "wght", "5", "50", 550.0, 600.0), ("Width", "wdth", "8", "0", 80.0, 90.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.create", json!({"x": 20, "y": 140, "text": "Cd", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        let axis = |app: &VectorcraftApp, id: u64| story_frame(app, id).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        let type_first = |p: &mut Panel| {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(egui::Key::A, egui::Modifiers::COMMAND);
+            p.type_text(first);
+        };
+        let finish = |p: &mut Panel| {
+            p.frame();
+            p.type_text(rest);
+            p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        };
+        type_first(&mut p);
+        finish(&mut p);
+        assert_eq!(axis(&p.app(), a), [Some(joined)], "{name}: an unchanged selection keeps {first}");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(axis(&p.app(), a), [None], "{name}: undone");
+
+        type_first(&mut p);
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        finish(&mut p);
+        {
+            let app = p.app();
+            assert_eq!(axis(&app, a), [None], "{name}: a is untouched");
+            assert!(axis(&app, b) != [Some(joined)], "{name}: b took {first}{rest}, the value begun for a: {:?}", axis(&app, b));
+        }
+        // The popover stays open and the field keeps the focus: a value typed now goes to b.
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(&whole.to_string());
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(axis(&p.app(), b), [Some(whole)], "{name}: the field still takes typing for b");
+
+        // Enter alone after the selection changes commits nothing to the newly selected text.
+        let c = p.app().run("text.create", json!({"x": 20, "y": 240, "text": "Ef", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        p.app().run("select.set", json!({"ids": [a]})).unwrap();
+        p.frame();
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(&whole.to_string());
+        p.app().run("select.set", json!({"ids": [c]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let app = p.app();
+        assert_eq!((axis(&app, a), axis(&app, c)), (vec![None], vec![None]), "{name}: Enter after the change commits nothing");
+    }
+}
+
+/// Discard Empty Type drops a value typed and not yet committed in the Variable Font popover when it
+/// takes back the step that made the empty text, though the text made and selected after it has the
+/// same id and the same settings.
+#[test]
+fn an_unfinished_axis_value_is_dropped_by_discard_empty_type() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    for (name, tag, typed) in [("Weight", "wght", "600"), ("Width", "wdth", "90")] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(typed);
+        p.app().run("text.discardEmpty", json!({"id": a})).unwrap();
+        let b = p.app().run("text.create", json!({"x": 20, "y": 140, "text": "Gh", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(b, a, "{name}: the new text has the discarded text's id");
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let axis = story_frame(&p.app(), b).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        assert_eq!(axis, [None], "{name}: Discard Empty Type drops the unfinished {typed}");
+    }
+}
+
 /// Bold and Italic pick the family's own faces by name, and toggle back (#724).
 #[test]
 fn bold_and_italic_pick_the_familys_own_faces() {
