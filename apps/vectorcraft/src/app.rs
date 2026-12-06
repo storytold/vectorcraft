@@ -44,7 +44,7 @@ impl eframe::App for App {
         // winit gives the window its caption back when it changes the window's flags (maximize,
         // restore, …): take it off again before the frame is laid out (#1758).
         if let Some(window_frame) = self.window_frame.as_mut() {
-            window_frame();
+            window_frame(super::window_frame::main_window_fullscreen(raw));
         }
         // The keypad digits of Alt + keypad codes leave the frame (#5108).
         #[cfg(windows)]
