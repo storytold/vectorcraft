@@ -822,6 +822,36 @@ fn an_unfinished_axis_value_does_not_reach_other_selected_text() {
     }
 }
 
+/// Discard Empty Type drops a value typed and not yet committed in the Variable Font popover when it
+/// takes back the step that made the empty text, though the text made and selected after it has the
+/// same id and the same settings.
+#[test]
+fn an_unfinished_axis_value_is_dropped_by_discard_empty_type() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_text::test_fonts::{TWO_AXIS_FAMILY, two_axis_font};
+    vectorcraft_text::FontDb::global().add_font(two_axis_font().unwrap());
+    for (name, tag, typed) in [("Weight", "wght", "600"), ("Width", "wdth", "90")] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let a = app.run("text.create", json!({"x": 20, "y": 40, "text": "", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let mut p = Panel::new(app, show);
+        p.click("Variable Font");
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(egui::Key::A, egui::Modifiers::COMMAND);
+        p.type_text(typed);
+        p.app().run("text.discardEmpty", json!({"id": a})).unwrap();
+        let b = p.app().run("text.create", json!({"x": 20, "y": 140, "text": "Gh", "font": TWO_AXIS_FAMILY})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(b, a, "{name}: the new text has the discarded text's id");
+        p.app().run("select.set", json!({"ids": [b]})).unwrap();
+        p.frame();
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let axis = story_frame(&p.app(), b).runs.iter().map(|r| r.style.font_axes.get(tag).copied()).collect::<Vec<_>>();
+        assert_eq!(axis, [None], "{name}: Discard Empty Type drops the unfinished {typed}");
+    }
+}
+
 /// Bold and Italic pick the family's own faces by name, and toggle back (#724).
 #[test]
 fn bold_and_italic_pick_the_familys_own_faces() {
