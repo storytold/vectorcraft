@@ -355,7 +355,7 @@ own.
 - **Events.** Closed or hidden, a panel forgets what it showed, and so does an open panel whose plug-in is installed
   again. Drawn for the first time since it opened or since then, it sends its plug-in an `open` event; a button clicked, a checkbox or dropdown changed, a text or number field committed and a
   file picked with a file field are events too, sent with the values of all its fields. A field the answer gives no
-  value has the value it shows: `false` for a `bool`, `""` for a `string`, and 0 within its bounds for a `number` or
+  value keeps the one it had. A field with no value from the answer or from before has the value it shows: `false` for a `bool`, `""` for a `string`, and 0 within its bounds for a `number` or
   `int`; a `choice` with none picked, and an `int` whose bounds hold no whole number, have none. A value the field
   can't show (another type, or a choice it doesn't offer) counts as no value, whether the answer gave it or an earlier
   one did. A `number` or `int` value, given by the answer or kept from an earlier one, is brought within the field's
@@ -389,8 +389,10 @@ the panel, with the app's own controls:
 | `group` | its `items` under a heading that folds | `label`, `items`, `open`? (default true) |
 
 A control without a `label` is named by its `id`. A field takes the `value` the answer gives it, else keeps the one it
-had. An item of another type is left out. At most 500 items are drawn, rows and groups nested at most 6 deep. A failed
-event leaves the panel as it was and says why under it. A panel's text is the plug-in's, never translated. A panel
+had. The `id` that a `click`, `change` or `file` event names is 1 to 64 bytes of UTF-8: a control with a longer one is
+drawn, but its events are refused. An item of another type is left out. At most 500 items are drawn, rows and groups
+nested at most 6 deep. A failed event keeps the plug-in's last answer and says why under the panel. A field the user
+edited keeps the edited value, so the panel can look different from before the event. A panel's text is the plug-in's, never translated. A panel
 whose plug-in is removed closes.
 
 The plug-in capability model proposed for PhotoCraft
