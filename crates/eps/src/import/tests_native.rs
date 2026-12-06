@@ -3511,6 +3511,44 @@ fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
     assert_eq!(heading.attrs, heading_para.style_attrs(), "the linked paragraph has no overrides");
 }
 
+/// The type a live envelope holds counts for the scale of the paragraph style it links, as the text
+/// object it takes the place of: two envelopes of Heading type at scale 1 outnumber one Heading text
+/// object at scale 2, so Heading is defined at scale 1.
+#[test]
+fn paragraph_styles_count_the_type_of_live_envelopes_at_its_scale() {
+    let Some(family) = installed_family() else { return };
+    let scales = [1.0, 1.0, 2.0];
+    let stories: Vec<Story<'_>> = (0..3).map(|i| ("FLUX\r", 0, (8170.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})")).replacen(
+        "/0 << /1 ",
+        r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+        1,
+    );
+    for (i, s) in scales.iter().enumerate() {
+        doc = doc
+            .replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {s:?} 0 0 {s:?} "), 1)
+            .replacen("/1 << /0 [ << /0 0 >> ] /2 [", &format!("/1 << /0 [ << /0 {i} >> ]  /2 ["), 1)
+            .replacen("/5 << /0 0 >> /6 0", "/5 << /0 0 >> /6 1", 1);
+    }
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let (mut envelopes, mut pages) = (String::new(), String::new());
+    for story in 0..2 {
+        let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, story), 30.0));
+        envelopes += &type_envelope_of(story, &arc_keys(0.3), &drawn, "");
+        pages += &format!("\n{page}");
+    }
+    let art = native_with_text(&(layer("Art", true, &format!("{}\n{envelopes}", square(10, 10))) + &layer("Spare", false, &text_object(2))), &doc);
+    let r = import(&eps(&format!("{}{pages}", page_square(10, 10)), &art)).unwrap();
+    let (live, loose) = envelopes_and_type(&r.document);
+    assert_eq!(live.len(), 2, "{:?}", r.warnings);
+    assert_eq!(loose, [("FLUX".to_string(), true)], "{:?}", r.warnings);
+    let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+    assert_eq!(heading.attrs["left_indent"], serde_json::json!(8.0));
+}
+
 /// A run that sets no colour of its own takes its character style's (here `[Normal Character
 /// Style]`, black), not the text document's base attributes (here white, which hid the type).
 /// A style takes what it doesn't set from the style it is based on, and a run's own setting wins.
