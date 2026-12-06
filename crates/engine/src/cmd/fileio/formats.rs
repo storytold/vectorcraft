@@ -588,8 +588,7 @@ pub const FORMATS: &[Format] = &[
         options: metafile::OPTIONS,
     },
     // Binary Computer Graphics Metafiles, read by `vectorcraft_metafile::import_cgm` into paths,
-    // type and images. Behind the `cgm` feature until craft-libs#5410 merges.
-    #[cfg(feature = "cgm")]
+    // type and images.
     reader("cgm", "CGM", &["cgm"], "image/cgm", false),
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
@@ -664,7 +663,6 @@ pub const OPEN_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
-    #[cfg(feature = "cgm")]
     "cgm",
     "plt",
     "hpgl",
@@ -691,12 +689,11 @@ pub const OPEN_EXTS: &[&str] = &[
 /// names of PNG, BMP and JPEG files (File › Open and Place still read them all). On Linux the desktop
 /// entry's EPS and JPEG types (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers
 /// offer VectorCraft for them.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, layered raster `.pcraft`
-/// documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either. CGM files are added here
-/// when the `cgm` feature is turned on (craft-libs#5410).
+/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
+/// `.pcraft` documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c",
-    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "pcraft", "dwg", "dws", "dwt",
+    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft", "dwg", "dws", "dwt",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -783,7 +780,6 @@ pub const PLACE_EXTS: &[&str] = &[
     "pct",
     "pic",
     "pict",
-    #[cfg(feature = "cgm")]
     "cgm",
     "plt",
     "hpgl",
