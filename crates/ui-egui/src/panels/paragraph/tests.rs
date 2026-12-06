@@ -1588,6 +1588,79 @@ fn a_paragraph_target_survives_space_after_reflow_in_threaded_text() {
     assert_eq!(super::super::character::paragraph_target(&app), target, "space after keeps the same paragraph target");
 }
 
+/// An indent change that reflows a paragraph into the next frame keeps the edited paragraph's target.
+#[test]
+fn a_paragraph_target_survives_indent_reflow_in_threaded_text() {
+    fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("not text"),
+        }
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    let before = frame(&app, a).plain_text();
+    assert!(!before.is_empty() && !before.contains('\n'), "the first frame ends inside the paragraph");
+    assert!(!frame(&app, b).plain_text().is_empty(), "the paragraph continues into the second frame");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    let target = super::super::character::paragraph_target(&app);
+    assert!(target.is_some());
+    app.run("text.setFormat", json!({"id": a, "start": 0, "end": 0, "leftIndent": 60})).unwrap();
+    let after = frame(&app, a).plain_text();
+    assert_ne!(after, before, "the indent change reflows the first frame's text");
+    assert!(after.len() < before.len(), "less of the paragraph fits in the first frame");
+    assert_eq!(
+        super::super::character::paragraph_target(&app),
+        target,
+        "an indent change that reflows the paragraph keeps the same paragraph target"
+    );
+}
+
+/// Changing a paragraph only in its second frame drops the unfinished value while the first
+/// frame's text and caret stay the same.
+#[test]
+fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_changed_in_the_next_frame() {
+    use crate::tests::panel_harness::Panel;
+    fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("not text"),
+        }
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "spaceBefore": 0})).unwrap();
+    let before = frame(&app, a).plain_text();
+    assert!(!before.is_empty() && !before.contains('\n'), "the first frame ends inside the original paragraph");
+    let continuation = frame(&app, b).plain_text();
+    let start = continuation.rfind("lazy dog").unwrap();
+    assert!(start > 0, "the changed words lie inside the second frame");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": 0}));
+    let target = super::super::character::paragraph_target(&app);
+    assert!(target.is_some());
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Add space before paragraph");
+    p.app().run("text.editRange", json!({"id": b, "start": start, "end": start + "lazy dog".len(), "insert": "calm cat"})).unwrap();
+    assert_eq!(frame(&p.app(), a).plain_text(), before, "the first frame's text stays byte-identical");
+    assert_ne!(frame(&p.app(), b).plain_text(), continuation, "the paragraph changes in the second frame");
+    assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(a), 0, 0)), "the caret stays at byte 0");
+    assert_ne!(super::super::character::paragraph_target(&p.app()), target, "a paragraph that changes in the next frame is another target");
+    finish_typing(&mut p);
+    assert_eq!(frame(&p.app(), a).para_at(0).space_before, 1.0, "the changed paragraph takes 1, not 3+1");
+}
+
 /// Replacing unapplied typing with a newline in threaded text drops a paragraph field's unfinished
 /// value when the caret enters another paragraph at the same byte offset.
 #[test]
