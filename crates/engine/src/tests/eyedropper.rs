@@ -601,7 +601,7 @@ fn clicking_an_image_samples_its_pixel() {
         d.images.insert("px".into(), ImageBlob::png(png));
         let l = d.layers[0].id;
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((300.0, 0.0)) * vectorcraft_geom::Affine::scale(100.0);
+        let xf = craft_geom::Affine::translate((300.0, 0.0)) * craft_geom::Affine::scale(100.0);
         let im = ImageObject { key: "px".into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
         d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).map_err(|e| crate::EngineError::Other(e.to_string()))
     })
@@ -629,7 +629,7 @@ fn picked_mesh_points_take_the_eyedropper_sample() {
         d.images.insert("px".into(), ImageBlob::png(png.to_vec()));
         let l = d.layers[0].id;
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((300.0, 0.0)) * vectorcraft_geom::Affine::scale(100.0);
+        let xf = craft_geom::Affine::translate((300.0, 0.0)) * craft_geom::Affine::scale(100.0);
         let im = ImageObject { key: "px".into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
         d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).map_err(|e| crate::EngineError::Other(e.to_string()))
     })
@@ -712,7 +712,7 @@ fn mesh_points_picked_through_the_lent_tool_take_the_eyedropper_sample() {
         d.images.insert("px".into(), ImageBlob::png(png.to_vec()));
         let l = d.layers[0].id;
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((300.0, 0.0)) * vectorcraft_geom::Affine::scale(100.0);
+        let xf = craft_geom::Affine::translate((300.0, 0.0)) * craft_geom::Affine::scale(100.0);
         let im = ImageObject { key: "px".into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
         d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).map_err(|e| crate::EngineError::Other(e.to_string()))
     })
@@ -796,7 +796,7 @@ fn cmyk_doc_with_image(px: &[[u8; 4]]) -> Session {
         d.images.insert("px".into(), ImageBlob::png(png));
         let l = d.layers[0].id;
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((300.0, 0.0)) * vectorcraft_geom::Affine::scale(100.0);
+        let xf = craft_geom::Affine::translate((300.0, 0.0)) * craft_geom::Affine::scale(100.0);
         let im = ImageObject { key: "px".into(), width: w, height: 1, xf, link: None, placement: Default::default(), pixels: None };
         d.insert(Some(l), 0, Node::new(id, NodeKind::Image(Box::new(im)))).map_err(|e| crate::EngineError::Other(e.to_string()))
     })

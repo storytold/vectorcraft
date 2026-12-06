@@ -30,9 +30,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::{ImageBlob, Node, PlacedDocument};
-use vectorcraft_geom::{Affine, Rect};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
 use crate::ink::Ink;

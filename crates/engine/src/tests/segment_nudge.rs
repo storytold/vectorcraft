@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Anchor, ParamCurve, PathData, Point, SubPath, Vec2};
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::{Anchor, ParamCurve, PathData, Point, SubPath, Vec2};
 
 use crate::*;
 
@@ -134,7 +134,7 @@ fn a_handle_bent_through_a_smooth_anchor_leaves_the_next_segment_as_it_is() {
         Anchor::with_handles(p1, Point::new(300.0, 300.0), p1),
         Anchor::corner(p2),
     ]);
-    assert_eq!(smooth.kind, vectorcraft_geom::AnchorKind::Smooth);
+    assert_eq!(smooth.kind, craft_geom::AnchorKind::Smooth);
     let mut s = select(s, id, &[1]);
     let h_in = segment(&s, id).anchors[1].h_in;
     // ↓ shrinks the upward handle through its anchor.
@@ -149,7 +149,7 @@ fn a_retracted_handle_the_arrow_leaves_keeps_its_smooth_anchor_smooth() {
     // A smooth anchor whose outgoing handle is retracted, so it points toward the other handle's
     // end, level with it and across ↓; only the other handle, pointing up, changes.
     let (p0, p1) = (Point::new(100.0, 300.0), Point::new(200.0, 400.0));
-    let smooth = Anchor { p: p0, h_in: Point::new(0.0, 300.0), h_out: p0, kind: vectorcraft_geom::AnchorKind::Smooth };
+    let smooth = Anchor { p: p0, h_in: Point::new(0.0, 300.0), h_out: p0, kind: craft_geom::AnchorKind::Smooth };
     let (s, id) = session_with(vec![Anchor::corner(Point::new(-200.0, 300.0)), smooth, Anchor::with_handles(p1, Point::new(200.0, 300.0), p1)]);
     let mut s = select(s, id, &[1]);
     let before = segment(&s, id);

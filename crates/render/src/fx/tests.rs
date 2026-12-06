@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
@@ -87,9 +87,9 @@ fn reads_follow_images_in_brush_and_symbol_art() {
 /// plug-in on it paints its piece with that pattern, which the object's own paints do not name.
 #[test]
 fn editing_a_symbol_in_pattern_art_filters_a_painted_plugins_raster_again_after_a_pan() {
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::pattern::PatternDef;
     use vectorcraft_doc::{NodeKind, Symbol};
-    use vectorcraft_geom::{PathData, SubPath};
 
     let _fonts = fonts_steady();
     const ID: &str = "test.render.fx.painted-pattern";
@@ -292,7 +292,7 @@ fn doc_with(r: Rect, fill: Color, effects: Vec<(&str, serde_json::Value)>) -> Do
 /// (`line` false: the lone anchor alone), its stroke 4 pt wide with `cap`, round joins and the
 /// object-level `object` and stroke-level `stroke` effects.
 fn lone_anchor_doc(line: bool, closed: bool, cap: vectorcraft_doc::LineCap, object: &[Effect], stroke: &[Effect]) -> Document {
-    use vectorcraft_geom::{PathData, SubPath};
+    use craft_geom::{PathData, SubPath};
     let mut d = Document::new(100.0, 100.0);
     let lone = SubPath::polyline(&[Point::new(90.0, 90.0)], closed);
     let subpaths = if line { vec![SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(60.0, 50.0)], false), lone] } else { vec![lone] };
@@ -960,14 +960,14 @@ fn revolved_type_is_measured_by_the_glyphs_it_draws() {
     let _fonts = fonts_steady();
     let mut d = Document::new(100.0, 100.0);
     let style = CharStyle { size: 30.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), "KW", style))));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(20.0, 60.0), "KW", style))));
     n.appearance.effects = vec![Effect { id: "threeD.revolve".into(), params: json!({}), visible: true }];
     let l = d.layers[0].id;
     let id = d.insert(Some(l), 0, n).unwrap();
     let (img, b) = with_fonts_unchanged(|| (render(&d), super::cull_bounds(&d.symbol_boxes(), d.node(id).unwrap()).unwrap()));
     let inked: Vec<(u32, u32)> = (0..100).flat_map(|y| (0..100).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y)[0] < 250).collect();
     assert!(!inked.is_empty());
-    assert!(inked.iter().all(|&(x, y)| b.inflate(1.0, 1.0).contains(vectorcraft_geom::Point::new(f64::from(x), f64::from(y)))), "{b:?}");
+    assert!(inked.iter().all(|&(x, y)| b.inflate(1.0, 1.0).contains(craft_geom::Point::new(f64::from(x), f64::from(y)))), "{b:?}");
 }
 
 /// An export crops to the solid a 3D effect draws on type, not to the letters, and so does
@@ -979,7 +979,7 @@ fn an_export_and_rasterize_hold_the_solid_of_3d_type() {
     let _fonts = fonts_steady();
     let mut d = Document::new(100.0, 100.0);
     let style = CharStyle { size: 30.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), "K", style))));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(20.0, 60.0), "K", style))));
     let letters = with_fonts_unchanged(|| crate::encode::art_bounds(&doc_of(&mut d.clone(), n.clone())).unwrap());
     n.appearance.effects = vec![Effect { id: "threeD.extrude".into(), params: json!({"depth": 60.0, "position": "isometricTop"}), visible: true }];
     let solid_doc = doc_of(&mut d, n.clone());
@@ -1919,7 +1919,7 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     let shadowed = doc_with(Rect::new(20.0, 20.0, 50.0, 46.0), Color::rgb(0.9, 0.4, 0.1), vec![("stylize.dropShadow", json!({"blur": 2}))]);
     let mut scaled = shadowed.clone();
     let id = scaled.layers[0].children().unwrap()[0].id;
-    scaled.node_mut(id).unwrap().transform(Affine::scale_about(1.05, vectorcraft_geom::Point::new(35.0, 33.0)), false);
+    scaled.node_mut(id).unwrap().transform(Affine::scale_about(1.05, craft_geom::Point::new(35.0, 33.0)), false);
     let view = Affine::translate((800.0, 500.0)) * Affine::scale(40.0) * Affine::translate((-35.0, -33.0));
     let mut r = threaded();
     let _ = r.render(&shadowed, 1600, 1000, view, &still);
@@ -2347,8 +2347,8 @@ fn editing_a_symbol_in_brush_art_filters_a_brushed_strokes_raster_again_after_a_
 /// Removing a plug-in used only in brush art filters a stroke again after a whole-pixel pan.
 #[test]
 fn removing_a_plugin_in_brush_art_filters_a_brushed_strokes_raster_again_after_a_pan() {
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
-    use vectorcraft_geom::{PathData, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _fonts = fonts_steady();
@@ -2880,7 +2880,7 @@ fn moved_rasters_need_the_same_content_and_effects() {
     assert_eq!(drag(&base, &moved(&base, false, &recolor)), (0, true), "recolored");
     let spacing = |n: &mut Node| n.appearance.effects[0].params = json!({"crackSpacing": 9});
     assert_eq!(drag(&base, &moved(&base, false, &spacing)), (0, true), "other effect settings");
-    let resize = |n: &mut Node| n.transform(Affine::scale_about(1.5, vectorcraft_geom::Point::new(25.0, 23.0)), false);
+    let resize = |n: &mut Node| n.transform(Affine::scale_about(1.5, craft_geom::Point::new(25.0, 23.0)), false);
     assert_eq!(drag(&base, &moved(&base, false, &resize)), (0, true), "resized");
     // A square added beyond the old raster leaves the content inside it as it was.
     let beyond = |n: &mut Node| {
@@ -2913,14 +2913,14 @@ fn moved_rasters_need_the_same_content_and_effects() {
     feathered.node_mut(id).unwrap().appearance.effects = vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 3}), visible: true }];
     assert_eq!(drag(&feathered, &moved(&feathered, true, &|_| {})), (1, true), "feathered");
     let notch = |n: &mut Node| {
-        let mut bp = vectorcraft_geom::BezPath::new();
+        let mut bp = craft_geom::BezPath::new();
         bp.move_to((25.0, 23.0));
         for p in [(30.0, 23.0), (30.5, 23.6), (31.5, 23.6), (32.0, 23.0), (55.0, 23.0), (55.0, 49.0), (25.0, 49.0)] {
             bp.line_to(p);
         }
         bp.close_path();
         if let vectorcraft_doc::NodeKind::Path { path, .. } = &mut n.kind {
-            *path = vectorcraft_geom::PathData::from_bezpath(&bp);
+            *path = craft_geom::PathData::from_bezpath(&bp);
         }
     };
     assert_eq!(drag(&feathered, &moved(&feathered, true, &notch)), (0, true), "a notch in the feathered outline");
@@ -3102,7 +3102,7 @@ fn photoshop_filters_on_content_larger_than_the_budget() {
 /// zoom keeps, which reaches the stripes.
 #[test]
 fn glowing_edges_zoomed_in_glow_as_bright_as_in_the_whole_object() {
-    use vectorcraft_geom::{PathData, SubPath};
+    use craft_geom::{PathData, SubPath};
     let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
         SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true)
     };
@@ -3263,7 +3263,7 @@ fn a_3d_effect_that_builds_nothing_draws_the_item_as_without_it() {
 /// anchor, and a path of one anchor stays where it is.
 #[test]
 fn geometry_effects_work_from_bounds_that_hold_lone_anchors() {
-    use vectorcraft_geom::{PathData, PathEl, SubPath};
+    use craft_geom::{PathData, PathEl, SubPath};
     let scale = Effect { id: "distort.transform".into(), params: json!({"scaleH": 200, "scaleV": 200}), visible: true };
     let line = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false);
     let lone = SubPath::polyline(&[Point::new(100.0, 50.0)], false);

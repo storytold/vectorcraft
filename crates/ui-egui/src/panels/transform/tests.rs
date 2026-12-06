@@ -164,9 +164,9 @@ fn a_rectangle_shows_linked_and_unlinked_corner_types() {
 /// kind, on the corners `changed` marks, as one undo step.
 fn check_corner_kind_menu(draw: fn(&mut VectorcraftApp, &mut Ui), single: bool, menu: &str, changed: [bool; 4]) {
     use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
     use egui::{Key, Modifiers};
     use vectorcraft_doc::{LiveCorners, NodeId};
-    use vectorcraft_geom::shapes::CornerKind;
     let mut app = new_app();
     let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap()["id"].as_u64().unwrap();
     set_pref(&mut app, "singleCornerRadius", single);
@@ -270,9 +270,9 @@ fn star_corner_app() -> VectorcraftApp {
 #[test]
 fn corner_selects_are_as_wide_as_the_corner_radius_field() {
     use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
     use egui::{Key, Modifiers};
     use vectorcraft_doc::LiveCorners;
-    use vectorcraft_geom::shapes::CornerKind;
     type Draw = fn(&mut VectorcraftApp, &mut Ui);
     /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
     type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
@@ -310,7 +310,7 @@ fn corner_selects_are_as_wide_as_the_corner_radius_field() {
 /// its undo history as they are.
 #[test]
 fn a_rectangle_corner_kind_without_a_selected_rectangle_changes_nothing() {
-    use vectorcraft_geom::shapes::CornerKind::Chamfer;
+    use craft_geom::shapes::CornerKind::Chamfer;
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
     app.run("shape.polygon", json!({"cx": 150, "cy": 150, "radius": 40, "sides": 6})).unwrap();
@@ -327,7 +327,7 @@ fn a_rectangle_corner_kind_without_a_selected_rectangle_changes_nothing() {
 /// merge first, and sets the kind on the live rectangles selected after it.
 #[test]
 fn a_rectangle_corner_kind_applies_a_merge_on_another_thread_first() {
-    use vectorcraft_geom::shapes::CornerKind::Chamfer;
+    use craft_geom::shapes::CornerKind::Chamfer;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
@@ -337,14 +337,7 @@ fn a_rectangle_corner_kind_applies_a_merge_on_another_thread_first() {
     app.run("select.all", json!({})).unwrap();
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     let view = app.view_info();
-    let at = |kind| PointerEvent {
-        kind,
-        pos: vectorcraft_geom::Point::new(15.0, 10.0),
-        mods: Mods::default(),
-        pressure: 1.0,
-        backquote: false,
-        pen: None,
-    };
+    let at = |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
     app.session.tool_poll(view, true).unwrap();
     crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -724,10 +717,10 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
     ];
     // The registration point (the art's top-left) where the instance's transform puts it.
     let registration = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        NodeKind::SymbolInstance { xf, .. } => *xf * vectorcraft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
+        NodeKind::SymbolInstance { xf, .. } => *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
         k => panic!("not an instance: {k:?}"),
     };
-    let near = |a: vectorcraft_geom::Point, b: vectorcraft_geom::Point| (a - b).hypot() < 1e-6;
+    let near = |a: craft_geom::Point, b: craft_geom::Point| (a - b).hypot() < 1e-6;
     for (cmd, params) in &shapes {
         let case = format!("{cmd} {params}");
         let mut app = new_app();
@@ -741,7 +734,7 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
         assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(q.x)), Some(pt(q.y))), "{case}: X/Y at {q:?}");
         // A new X moves the registration point there.
         p.type_into("X position", &format!("{}", q.x - 40.0));
-        let q = vectorcraft_geom::Point::new(q.x - 40.0, q.y);
+        let q = craft_geom::Point::new(q.x - 40.0, q.y);
         assert!(near(registration(&p.app(), id), q), "{case}: moved to {q:?}, now {:?}", registration(&p.app(), id));
         // The rotation field turns it about the registration point.
         let angle = p.app().selection_box().unwrap().angle;
@@ -1232,7 +1225,7 @@ fn polygon_sides_slider_drag_is_one_undo_step() {
 }
 
 /// The selected live polygon's corner kind and fill.
-fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<vectorcraft_geom::shapes::CornerKind>, String) {
+fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<craft_geom::shapes::CornerKind>, String) {
     let n = first_selected(app).unwrap();
     (crate::panels::corner_style(app, &n).1, format!("{:?}", n.appearance.fill()))
 }

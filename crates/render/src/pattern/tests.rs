@@ -1,8 +1,8 @@
 use super::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternEdit, RepeatSpec, pattern_paint};
 use vectorcraft_doc::{Appearance, NodeId, NodeKind};
-use vectorcraft_geom::shapes;
 
 /// A 20×20 tile with a red 10×10 square in its top-left corner.
 fn doc_with_pattern(tt: TileType) -> Document {

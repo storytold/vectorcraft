@@ -25,10 +25,10 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
+use craft_geom::{Point, Rect, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use super::first_selected;
 use crate::VectorcraftApp;
@@ -120,7 +120,7 @@ fn tool_artboard(app: &VectorcraftApp) -> Option<(usize, Rect)> {
 /// Where an artboard goes when the panel sets its X, Y, W or H: the reference point `refi` moves to
 /// the new X/Y or stays put while the size changes (both sides together when `link` is on).
 pub fn artboard_rect(r: Rect, refi: usize, x: Option<f64>, y: Option<f64>, w: Option<f64>, h: Option<f64>, link: bool) -> Rect {
-    let rp = vectorcraft_geom::reference_point(r, refi);
+    let rp = craft_geom::reference_point(r, refi);
     let (w0, h0) = (r.width(), r.height());
     let (nw, nh) = if link { constrained(w0, h0, w, h) } else { (w.unwrap_or(w0), h.unwrap_or(h0)) };
     // Where the reference point sits across the box (0, ½ or 1 of each side).
@@ -199,9 +199,9 @@ fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let NodeKind::SymbolInstance { symbol, xf } = &st.doc.node(*id)?.kind else { return None };
-    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
     let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
-    Some(*xf * vectorcraft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
+    Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
 }
 
 /// The Transform panel menu's choices for what the panel transforms: the value of the
@@ -486,7 +486,7 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, bar: bool) -> TransformFieldsOutput {
     let refi = app.ui.transform_panel.reference_point;
     let mut state = BoxState::from_rect(r);
-    state.pivot = vectorcraft_geom::reference_point(r, refi);
+    state.pivot = craft_geom::reference_point(r, refi);
     let out = fields(app, Some(state), r, panel_groups(), bar).show(ui);
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);

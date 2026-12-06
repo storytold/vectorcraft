@@ -44,7 +44,7 @@ fn movable(chain: &[&RasterFx]) -> bool {
 /// position `at` of the content's anchor. Each side where `screen` cuts the content includes one
 /// device pixel for placement rounding and, for raster scale `k` below 1, `ceil(1 / k)` more for
 /// bilinear sampling, up to the content's edges. Uncut sides stay at the content's edges.
-fn shown(full: Rect, screen: Rect, at: vectorcraft_geom::Point, k: f64) -> Rect {
+fn shown(full: Rect, screen: Rect, at: craft_geom::Point, k: f64) -> Rect {
     let s = full.intersect(screen);
     let margin = if k < 1.0 { 1.0 + (1.0 / k).ceil() } else { 1.0 };
     let cut = |c: bool| if c { margin } else { 0.0 };

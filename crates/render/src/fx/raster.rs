@@ -86,7 +86,7 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
 pub(crate) struct PixelEntry {
     pub(super) node: Drawn,
     pub(super) linear: [u64; 4],
-    pub(super) anchor: vectorcraft_geom::Point,
+    pub(super) anchor: craft_geom::Point,
     pub(super) rel: (f64, f64),
     pub(super) k: f64,
     pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,

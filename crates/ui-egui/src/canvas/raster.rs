@@ -6,8 +6,8 @@ use craft::ui::contract::Show as _;
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::frame;
+use craft_geom::{Affine, Point, Rect};
 use egui::{Color32, Ui, pos2, vec2};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::artboards::{artboard_paper, paper_color, shows_artboards, shows_transparency_grid};
 use super::cursor::{STILL_SECS, still_wait};

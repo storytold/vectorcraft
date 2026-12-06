@@ -246,7 +246,7 @@ fn stored_paint(paint: Paint, p: &Value) -> Paint {
         // A gradient given an `aspect` but no vector is placed on a box so that the swatch keeps
         // the aspect, as `paint.setFill` places it on each object.
         Paint::Gradient(ref g) if g.geom.is_none() && g.freeform.is_none() => {
-            match super::gradient::place_paint(&paint, p, Some(vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0))) {
+            match super::gradient::place_paint(&paint, p, Some(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0))) {
                 Paint::Gradient(g) => Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { swatch: None, ..*g })),
                 other => other,
             }

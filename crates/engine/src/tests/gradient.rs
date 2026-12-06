@@ -1,9 +1,9 @@
 //! Gradients through commands: lossless, validated params (M3.14), transforms (M3.15), the active
 //! proxy and type (M3.16) and the interactive annotator (M3.17).
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -247,8 +247,8 @@ fn free_distort_maps_gradients_once() {
     // An affine distort (a sheared parallelogram) maps the gradient exactly like object.transform.
     s.execute("object.distort", &json!({"corners": [[20, 0], [120, 0], [100, 100], [0, 100]]})).unwrap();
     let g = fill_geom(&s, id);
-    let mut want = GradientGeom::fit(GradientKind::Linear, vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
-    want.transform(vectorcraft_geom::Affine::new([1.0, 0.0, -0.2, 1.0, 20.0, 0.0]), GradientKind::Linear);
+    let mut want = GradientGeom::fit(GradientKind::Linear, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+    want.transform(craft_geom::Affine::new([1.0, 0.0, -0.2, 1.0, 20.0, 0.0]), GradientKind::Linear);
     assert!(g.start.distance(want.start) < 1e-6 && g.end.distance(want.end) < 1e-6, "{g:?} vs {want:?}");
 }
 
@@ -685,7 +685,7 @@ fn a_conic_gradient_is_set_edited_transformed_and_saved() {
     let g = fill_geom(&s, id);
     let before = g.param_at(GradientKind::Conic, p);
     s.execute("object.rotate", &json!({"angle": 30, "origin": [200, 150]})).unwrap();
-    let r = vectorcraft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
+    let r = craft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
     let after = fill_geom(&s, id).param_at(GradientKind::Conic, r * p);
     assert!((after - before).abs() < 1e-9, "{before} vs {after}");
     // The params give it back, and the native format keeps it.
@@ -866,7 +866,7 @@ fn a_diamond_gradient_is_set_edited_transformed_and_saved() {
     // A rotation carries it along.
     let before = m.param_at(GradientKind::Diamond, p);
     s.execute("object.rotate", &json!({"angle": 30, "origin": [200, 150]})).unwrap();
-    let r = vectorcraft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
+    let r = craft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
     let after = fill_geom(&s, id).param_at(GradientKind::Diamond, r * p);
     assert!((after - before).abs() < 1e-9, "{before} vs {after}");
     // The params give it back, and the native format keeps it.

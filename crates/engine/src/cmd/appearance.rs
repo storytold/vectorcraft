@@ -24,11 +24,11 @@ use std::{
     sync::Arc,
 };
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, roots_of, selected_roots};

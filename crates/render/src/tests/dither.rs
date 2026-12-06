@@ -2,9 +2,9 @@
 //! pixels on every render, and nothing changed without dither or on strokes.
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
 
 const W: u32 = 400;
 const H: u32 = 40;
@@ -89,7 +89,7 @@ fn dither_leaves_strokes_and_undithered_fills_as_they_were() {
 
 #[test]
 fn a_zoomed_or_rotated_dithered_gradient_keeps_its_colours() {
-    for xf in [Affine::scale(3.0), Affine::rotate_about(0.3, vectorcraft_geom::Point::new(200.0, 20.0)), Affine::scale(40.0)] {
+    for xf in [Affine::scale(3.0), Affine::rotate_about(0.3, craft_geom::Point::new(200.0, 20.0)), Affine::scale(40.0)] {
         let plain = render(&doc(shallow(GradientKind::Linear, false), Paint::None), xf);
         let dithered = render(&doc(shallow(GradientKind::Linear, true), Paint::None), xf);
         for (x, y) in [(50, 10), (150, 20), (250, 30)] {

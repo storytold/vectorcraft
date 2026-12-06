@@ -1084,7 +1084,7 @@ fn above_text_puts_the_panel_at_the_top_when_below_the_text_does_not_fit() {
         app.session.execute("text.create", &json!({"x": 40, "y": 20, "text": "a\tb", "area": {"width": 300, "height": text_height}})).unwrap();
         show_canvas(&mut app, 40.0, 1.0);
         if let Some(v) = app.view_mut() {
-            v.center = vectorcraft_geom::Point::new(300.0, center_y);
+            v.center = craft_geom::Point::new(300.0, center_y);
         }
         let (node, _, span) = current(&app).unwrap();
         above_text(&mut app, &node, span).unwrap();

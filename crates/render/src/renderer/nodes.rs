@@ -71,7 +71,7 @@ impl Renderer {
                 for c in children {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let _mode = enter_layer(c);
-                        acc = vectorcraft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                        acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
                         if patch.is_some_and(Frame::patch_rejected) {
                             return None;
                         }

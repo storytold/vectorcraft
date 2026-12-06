@@ -13,10 +13,10 @@ use craft::ui::contract::{
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::runtime::focus::KeyUse;
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
+use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Pos2, Response, Ui, Vec2};
 use serde_json::{Map, Value};
 use vectorcraft_effects::{GRAPHICS, GraphicFrame, MappedGraphic};
-use vectorcraft_geom::{Point, Vec2 as DocVec};
 
 use super::{Target, find, send, set_selected_graphic};
 use crate::VectorcraftApp;

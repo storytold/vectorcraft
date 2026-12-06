@@ -17,12 +17,12 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::text::TextField;
+use craft_geom::FillRule;
 use egui::Ui;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageMap, NodeId, NodeKind};
 use vectorcraft_engine::cmd::{AttributesInfo, RECENT_URLS};
-use vectorcraft_geom::FillRule;
 
 use super::{part_hidden, selection_len, selection_target, set_part_hidden};
 use crate::VectorcraftApp;

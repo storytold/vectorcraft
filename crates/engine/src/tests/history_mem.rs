@@ -1,9 +1,9 @@
 //! The undo history's memory (#1244): steps keep no lookup tables, unchanged selections are
 //! shared between steps, and past a memory budget the oldest steps go (never the last few).
 
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Node, NodeId};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 

@@ -9,8 +9,8 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Affine, Rect};
 
 use super::data::Stream;
 use super::graphics::{GState, Out};

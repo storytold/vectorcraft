@@ -8,9 +8,9 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, LayerColor, Node, NodeId};
 use vectorcraft_effects::addons::halftone::{Halftone, Samples, art_outline, dot_nodes, split};
-use vectorcraft_geom::Rect;
 
 use crate::live::Found;
 use crate::{RenderOptions, Renderer, region_pixels};

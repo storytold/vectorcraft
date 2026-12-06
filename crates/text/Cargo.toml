@@ -13,7 +13,7 @@ workspace = true
 # with the platform's font service (CoreText, DirectWrite, fontconfig) listing the system's fonts.
 # PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.
 craft = { workspace = true, features = ["font-catalog-system"] }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }

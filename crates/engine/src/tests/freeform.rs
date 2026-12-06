@@ -1,9 +1,9 @@
 //! Freeform gradients through commands: the first application (M3.81), transforms and warps, and
 //! the point and line commands (M3.82).
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Freeform, GradientKind, GradientPaint, Paint};
-use vectorcraft_geom::Point;
 
 use crate::*;
 
@@ -143,7 +143,7 @@ fn transforms_and_warps_move_the_points() {
     let before = points(&s, id);
     run(&mut s, "object.move", json!({"dx": 10, "dy": 5}));
     let moved = points(&s, id);
-    assert!(before.points.iter().zip(&moved.points).all(|(a, b)| close(b.at, a.at + vectorcraft_geom::Vec2::new(10.0, 5.0))));
+    assert!(before.points.iter().zip(&moved.points).all(|(a, b)| close(b.at, a.at + craft_geom::Vec2::new(10.0, 5.0))));
     run(&mut s, "object.rotate", json!({"angle": 90, "origin": [160, 155]}));
     let turned = points(&s, id);
     // The y-down document turns (x, y) about the origin to (x', y') = (160 + (y − 155), 155 − (x − 160)).

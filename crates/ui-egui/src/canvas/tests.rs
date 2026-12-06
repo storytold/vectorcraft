@@ -1,10 +1,10 @@
 use craft::pages::ui::marks::{HiddenMark, MarkAnchor, PlacedMark};
 use craft::ui::dialog::StackDialog;
+use craft_geom::Shape as _;
+use craft_geom::{Affine, Point};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Shape as _;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind};
 
 use super::artboards::names_an_artboard;
@@ -58,8 +58,8 @@ fn a_symbol_instance_is_outlined_around_its_art() {
 }
 
 /// The points of `bp`'s move and line elements, in order.
-fn outline_points(bp: &vectorcraft_geom::BezPath) -> Vec<Point> {
-    use vectorcraft_geom::kurbo::PathEl;
+fn outline_points(bp: &craft_geom::BezPath) -> Vec<Point> {
+    use craft_geom::kurbo::PathEl;
     bp.elements()
         .iter()
         .filter_map(|el| match el {
@@ -81,7 +81,7 @@ fn same_points(got: &[Point], want: &[Point]) -> bool {
 }
 
 /// Puts `n` in perspective, drawn through `h`.
-fn in_perspective(n: &mut Node, h: vectorcraft_geom::Homography) {
+fn in_perspective(n: &mut Node, h: craft_geom::Homography) {
     let at = vectorcraft_doc::PerspectiveAttachment { projection: Some(h.to_array()), ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0) };
     n.extras_mut().perspective = Some(Box::new(at));
 }
@@ -119,7 +119,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
         assert!(same_points(&got, &frame), "{case}: {got:?} is not the frame {frame:?}");
     }
     // In perspective, the frame's corners go through the projection.
-    let h = vectorcraft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.004, 0.0, 1.0]]);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.004, 0.0, 1.0]]);
     let mut n = inst.clone();
     in_perspective(&mut n, h);
     let (_, flat) = placed(Affine::IDENTITY);
@@ -138,7 +138,7 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let mut n = st.doc.node(id).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("type") };
     let b = t.bounds().unwrap();
-    let h = vectorcraft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
     in_perspective(&mut n, h);
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
     let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
@@ -3536,7 +3536,7 @@ fn hidden_corner_widgets_do_not_answer_the_pointer() {
         c.style(&c.all()).0
     };
     let drag = |app: &mut VectorcraftApp, from: Point| {
-        let (view, to) = (app.view_info(), from + vectorcraft_geom::Vec2::new(10.0, 10.0));
+        let (view, to) = (app.view_info(), from + craft_geom::Vec2::new(10.0, 10.0));
         for (kind, at) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
             app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
         }
@@ -3590,7 +3590,7 @@ fn a_hidden_bounding_box_and_type_widget_do_not_answer_the_pointer() {
     let scale = |app: &mut VectorcraftApp| {
         let b = bx(app);
         let corner = b.to_doc() * Point::new(b.rect.x1, b.rect.y1);
-        let (view, to) = (app.view_info(), corner + vectorcraft_geom::Vec2::new(30.0, 0.0));
+        let (view, to) = (app.view_info(), corner + craft_geom::Vec2::new(30.0, 0.0));
         for (kind, at) in [(PointerKind::Down, corner), (PointerKind::Drag, to), (PointerKind::Up, to)] {
             app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
         }
@@ -3698,7 +3698,7 @@ fn line_ends(marks: &[PlacedMark]) -> Vec<PlacedMark> {
 fn hidden_characters_mark_tabs_nonbreaking_spaces_and_discretionary_hyphens() {
     use HiddenMark::*;
     let text = "a b\tc\u{00A0}d\u{202F}e\u{2003}f\u{2009}g\u{200A}h\u{00AD}i";
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 50.0), text, vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 50.0), text, vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     assert_eq!(char_marks(&marks), [Tab, NoBreakSpace, NarrowNoBreakSpace, FixedSpace, FixedSpace, FixedSpace, DiscretionaryHyphen]);
     assert_eq!(marks_of_kind(&marks, Space).len(), 1, "only the plain space has a dot");
@@ -3713,17 +3713,17 @@ fn hidden_characters_mark_tabs_nonbreaking_spaces_and_discretionary_hyphens() {
 #[test]
 fn hidden_characters_mark_forced_line_breaks() {
     use HiddenMark::*;
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "ab\u{2028}cd\nef", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "ab\u{2028}cd\nef", vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert_eq!(lay.lines.len(), 3);
     let [brk] = marks_of_kind(&marks, LineBreak)[..] else { panic!("one line break mark: {marks:?}") };
     let first = &lay.lines[0];
-    assert_eq!(brk.at, t.xf * vectorcraft_geom::Point::new(first.x1 + 1.0, first.baseline));
+    assert_eq!(brk.at, t.xf * craft_geom::Point::new(first.x1 + 1.0, first.baseline));
     let ends: Vec<_> = line_ends(&marks).iter().map(|e| (e.mark, e.at.y)).collect();
     assert_eq!(ends, [(ParagraphEnd, lay.lines[1].baseline), (StoryEnd, lay.lines[2].baseline)]);
     // A story that ends with a forced line break: its mark, and # on the empty line after it.
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "ab\u{2028}", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "ab\u{2028}", vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     let ends: Vec<_> = line_ends(&marks).iter().map(|e| e.mark).collect();
     assert_eq!((marks_of_kind(&marks, LineBreak).len(), ends), (1, vec![StoryEnd]));
@@ -3735,11 +3735,11 @@ fn hidden_characters_mark_forced_line_breaks() {
 fn hidden_characters_mark_a_discretionary_hyphen_at_a_break_once() {
     let style = vectorcraft_doc::CharStyle::default();
     let db = vectorcraft_text::FontDb::global();
-    let word = vectorcraft_text::layout(db, &vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "coco-", style.clone()));
+    let word = vectorcraft_text::layout(db, &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "coco-", style.clone()));
     let width = word.lines[0].x1 - word.lines[0].x0 + 2.0;
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "coco\u{00AD}co", style);
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "coco\u{00AD}co", style);
     t.kind = vectorcraft_doc::text::TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Rect::new(0.0, 0.0, width, 400.0).to_path(0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Rect::new(0.0, 0.0, width, 400.0).to_path(0.1)),
     };
     let lay = vectorcraft_text::layout(db, &t);
     assert_eq!(lay.lines.len(), 2, "the line breaks at the discretionary hyphen");
@@ -3751,13 +3751,13 @@ fn hidden_characters_mark_a_discretionary_hyphen_at_a_break_once() {
 /// hangs below the column's last character.
 #[test]
 fn hidden_characters_follow_vertical_type() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "a b\nc", vectorcraft_doc::CharStyle::default());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "a b\nc", vectorcraft_doc::CharStyle::default());
     t.vertical = true;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let space = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
     let marks = HiddenMarks::of(&t);
     let [dot] = marks_of_kind(&marks, HiddenMark::Space)[..] else { panic!("one dot: {marks:?}") };
-    let middle = t.xf * vectorcraft_geom::Point::new(space.origin.x, space.origin.y + space.advance / 2.0);
+    let middle = t.xf * craft_geom::Point::new(space.origin.x, space.origin.y + space.advance / 2.0);
     assert!((dot.at.y - middle.y).abs() < 1e-9, "{dot:?} {space:?}");
     let end = line_ends(&marks)[0];
     assert_eq!((end.mark, end.anchor), (HiddenMark::ParagraphEnd, MarkAnchor::Top));
@@ -3768,20 +3768,20 @@ fn hidden_characters_follow_vertical_type() {
 /// In a right-to-left paragraph ¶ goes at the line's left end, where the paragraph ends.
 #[test]
 fn hidden_characters_end_a_right_to_left_line_at_its_left() {
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "אב גד\nהו", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "אב גד\nהו", vectorcraft_doc::CharStyle::default());
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.lines[0].rtl);
     let end = line_ends(&HiddenMarks::of(&t))[0];
     assert_eq!((end.mark, end.anchor), (HiddenMark::ParagraphEnd, MarkAnchor::End));
-    assert_eq!(end.at.x, (t.xf * vectorcraft_geom::Point::new(lay.lines[0].x0 - 1.0, lay.lines[0].baseline)).x);
+    assert_eq!(end.at.x, (t.xf * craft_geom::Point::new(lay.lines[0].x0 - 1.0, lay.lines[0].baseline)).x);
 }
 
 /// Type on a path has the marks over its characters and # after its last one.
 #[test]
 fn hidden_characters_mark_type_on_a_path() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "a b\tc", vectorcraft_doc::CharStyle::default());
-    let path = vectorcraft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).to_path(0.1);
-    t.kind = vectorcraft_doc::text::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "a b\tc", vectorcraft_doc::CharStyle::default());
+    let path = craft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).to_path(0.1);
+    t.kind = vectorcraft_doc::text::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     let marks = HiddenMarks::of(&t);
     assert_eq!(marks_of_kind(&marks, HiddenMark::Space).len(), 1);
     assert_eq!(char_marks(&marks), [HiddenMark::Tab]);
@@ -3792,7 +3792,7 @@ fn hidden_characters_mark_type_on_a_path() {
 /// bullet, which stands for no character.
 #[test]
 fn hidden_characters_mark_no_space_at_a_bullet() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, " Item two", vectorcraft_doc::CharStyle::default());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, " Item two", vectorcraft_doc::CharStyle::default());
     let dots = |t: &vectorcraft_doc::TextObject| marks_of_kind(&HiddenMarks::of(t), HiddenMark::Space).len();
     let plain = dots(&t);
     t.para.list = Some(vectorcraft_doc::text::ParaList::bulleted(vectorcraft_doc::text::Bullet::Dot));
@@ -3881,7 +3881,7 @@ fn fit_artboard_fits_the_artboard_turned_with_the_view() {
     frame(&mut app, &ctx, vec![]);
     let view = app.canvas_view().unwrap();
     let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
-    let on_canvas = |r: vectorcraft_geom::Rect| view.quad(r).iter().all(|c| view.rect.contains(*c));
+    let on_canvas = |r: craft_geom::Rect| view.quad(r).iter().all(|c| view.rect.contains(*c));
     assert!(on_canvas(boards[1]), "the turned active artboard is on the canvas: {:?} in {:?}", view.quad(boards[1]), view.rect);
     assert!(!on_canvas(boards[0].union(boards[1])), "fitted to the active artboard, not to both");
 }
@@ -5601,7 +5601,7 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
         })),
     );
     source.visible = false;
-    let art = Node::path(NodeId(3), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
+    let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(source), Arc::new(art)]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
     let symbols = doc.symbol_boxes();
@@ -5610,29 +5610,20 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
         let mut visited = vec![];
         walk_drawn(&group, ViewHides::default(), &mut |n| visited.push(n.id));
         assert_eq!(visited.contains(&NodeId(2)), view.shows_source());
-        let want = if view.shows_source() {
-            vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)
-        } else {
-            vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)
-        };
+        let want = if view.shows_source() { craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0) } else { craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0) };
         assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), want);
     }
     // Without a trace the image is an ordinary hidden member, which the canvas does not draw.
     group.extras_mut().trace = None;
-    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
+    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
     // A hidden path sent to the back of a trace is not its source image, in any view.
-    let mut path =
-        Node::path(NodeId(4), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
+    let mut path = Node::path(NodeId(4), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
     path.visible = false;
-    let art = Node::path(NodeId(3), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
+    let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(path), Arc::new(art)]);
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
-        assert_eq!(
-            node_outline(&group, &symbols, ViewHides::default()).bounding_box(),
-            vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0),
-            "{view:?}"
-        );
+        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
     }
 }
 
@@ -5642,17 +5633,16 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
 /// hidden, and a hidden object on its own keeps its outline.
 #[test]
 fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
+    use craft_geom::{FillRule, PathEl};
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, LayerColor, NodeId};
-    use vectorcraft_geom::{FillRule, PathEl};
-    let rect = |id: u64, r: vectorcraft_geom::Rect, visible: bool| {
-        let mut n = Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(r), Appearance::default());
+    let rect = |id: u64, r: craft_geom::Rect, visible: bool| {
+        let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
         n.visible = visible;
         Arc::new(n)
     };
-    let children = || {
-        vec![rect(2, vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)]
-    };
+    let children =
+        || vec![rect(2, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)];
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
     let symbols = doc.symbol_boxes();
     let contours = |n: &Node| node_outline(n, &symbols, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
@@ -5664,7 +5654,7 @@ fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
     // A clip group shows its clipping path, hidden or not, and none of the art it clips.
     let clip = |visible: bool| {
         let mut members = children();
-        members.insert(0, rect(6, vectorcraft_geom::Rect::new(10.0, 10.0, 90.0, 90.0), visible));
+        members.insert(0, rect(6, craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0), visible));
         let mut n = Node::group(NodeId(1), members);
         if let NodeKind::Group { clip, .. } = &mut n.kind {
             *clip = true;
@@ -5673,12 +5663,12 @@ fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
     };
     assert_eq!((clip(true), clip(false)), (1, 1), "a clip group");
     // A hidden object that is itself selected keeps its outline.
-    assert_eq!(contours(&rect(7, vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), false)), 1, "a hidden object");
+    assert_eq!(contours(&rect(7, craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), false)), 1, "a hidden object");
     let mut layer = Node::layer(NodeId(1), "Layer", LayerColor::Preset(0));
     let mut sublayer = Node::layer(NodeId(4), "Sublayer", LayerColor::Preset(1));
     sublayer.visible = false;
     if let Some(c) = sublayer.children_mut() {
-        c.push(rect(5, vectorcraft_geom::Rect::new(150.0, 150.0, 200.0, 200.0), true));
+        c.push(rect(5, craft_geom::Rect::new(150.0, 150.0, 200.0, 200.0), true));
     }
     if let Some(c) = layer.children_mut() {
         c.extend(children());
@@ -6381,7 +6371,7 @@ fn pans_by_part_of_a_pixel_move_by_whole_device_pixels_and_add_up() {
             let (shown, left) = super::pan_step(view, next, owed, ppp).expect("a pan");
             let ppp = f64::from(ppp);
             let (a, b) = (origin(&view), origin(&shown));
-            let wanted = origin(&start) + vectorcraft_geom::Vec2::new(f64::from(step.x), f64::from(step.y)) * f64::from(n);
+            let wanted = origin(&start) + craft_geom::Vec2::new(f64::from(step.x), f64::from(step.y)) * f64::from(n);
             for (from, to, want) in [(a.x, b.x, wanted.x), (a.y, b.y, wanted.y)] {
                 let moved = (to - from) * ppp;
                 assert!((moved - moved.round()).abs() < 1e-6, "{zoom} {rotation}° step {n}: moved {moved} device pixels");
@@ -6499,7 +6489,7 @@ fn a_hand_drag_by_parts_of_a_pixel_ends_where_the_pointer_lets_go() {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
     }
     let origin = |v: &CanvasView| v.affine() * Point::ZERO;
-    let wanted = origin(&start) + vectorcraft_geom::Vec2::new(f64::from(end.x - at.x), f64::from(end.y - at.y));
+    let wanted = origin(&start) + craft_geom::Vec2::new(f64::from(end.x - at.x), f64::from(end.y - at.y));
     let near = |app: &VectorcraftApp, when: &str| {
         let got = origin(&app.canvas_view().unwrap());
         assert!((got.x - wanted.x).abs() <= 0.5 + 1e-6 && (got.y - wanted.y).abs() <= 0.5 + 1e-6, "{when}: {got:?}, the drag puts it at {wanted:?}");
@@ -6884,9 +6874,9 @@ fn a_pan_over_art() {
         app.session.active().unwrap().doc.clone()
     };
     let group_glow = {
+        use craft_geom::{Rect, shapes::rectangle};
         use vectorcraft_doc::Appearance;
         use vectorcraft_doc::color::{BlendMode, Color, Paint};
-        use vectorcraft_geom::{Rect, shapes::rectangle};
         let mut d = vectorcraft_doc::Document::new(1600.0, 1200.0);
         let basic = |c: Color| Appearance::basic(Paint::solid(c), Paint::None, 0.0);
         let wide = Node::path(d.alloc_id(), rectangle(Rect::new(100.0, 100.0, 1590.0, 900.0)), basic(Color::rgb(0.9, 0.8, 0.3)));

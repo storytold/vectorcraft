@@ -488,7 +488,7 @@ fn art_dragged_from_the_canvas_onto_a_native_panel_window_drops_there() {
     let art = |h: &Harness| format!("{:?}", h.app.session.active().unwrap().doc.node(id).map(|n| &n.kind));
     let before = art(&h);
     let view = h.app.canvas_view().expect("the canvas was drawn");
-    let from = view.to_screen(vectorcraft_geom::Point::new(35.0, 30.0));
+    let from = view.to_screen(craft_geom::Point::new(35.0, 30.0));
     // The first style's tile, found by its name: the panel takes art dropped onto a style or between styles.
     let first = h.app.session.active().unwrap().doc.graphic_styles[0].name.clone();
     let to = {
@@ -699,7 +699,7 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
         let before = corner(&h);
         let undo = h.app.session.active().unwrap().history.undo.len();
         let view = h.app.canvas_view().expect("the canvas was drawn");
-        let from = view.to_screen(vectorcraft_geom::Point::new(310.0, 205.0));
+        let from = view.to_screen(craft_geom::Point::new(310.0, 205.0));
         let to = from + vec2(-40.0, 30.0);
         let window = h.host.borrow().windows[&viewport].rect.translate(-ORIGIN.to_vec2());
         assert!(view.rect.contains(from) && view.rect.contains(to), "{panel}: the move stays on the canvas");

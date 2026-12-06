@@ -1,9 +1,9 @@
 //! Placed documents on screen: drawn from bitmaps made in the background (a placeholder until
 //! then), the same as drawn exactly; exports draw them exactly at once.
 
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
@@ -72,7 +72,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"missing-type") {
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let style = CharStyle { size: 12.0, font_family: "No Such Family".into(), ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 14.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 14.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(6), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"plugin") {
@@ -804,7 +804,7 @@ fn installing_a_plugin_used_in_a_placed_document_in_pattern_art_filters_its_rast
 /// with the same renderer. Checks that the plug-in changes the pixels and that the renderer draws
 /// what a new renderer draws.
 fn installing_the_placed_plugin_filters_again(d: &Document, what: &str) {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
@@ -1057,7 +1057,7 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let only_a = files(&["area-a"]);
     let Changed::Area(a) = placed_area(&d, &only_a) else { panic!("an area") };
     for (x, y) in [(6.0, 6.0), (24.0, 14.0), (31.0, 41.0), (53.0, 53.0), (6.0, 81.0), (24.0, 89.0)] {
-        assert!(a.contains(vectorcraft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
+        assert!(a.contains(craft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
     }
     assert!(a.x1 < 75.0, "not B: {a:?}");
     // Drawn again only there, it is what the whole frame drawn again shows.

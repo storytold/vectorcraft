@@ -12,9 +12,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use craft_geom::hit::fill_contains;
+use craft_geom::{FillRule, PathData, PathEl};
 use kurbo::{ParamCurveNearest, Point, Rect, Shape};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{FillRule, PathData, PathEl};
 
 use crate::boolean::{Tidy, fill_bezpath, normalize_bez};
 
@@ -66,7 +66,7 @@ pub enum InscribedError {
 /// is [`INSCRIBED_PRECISION`], or a thousandth of the narrower side of the filled area's box when
 /// that is less than 10 pt. A curve whose control polygon is longer than 4096² times the
 /// flattening tolerance (83,886 pt at 0.005 pt) is flattened more coarsely
-/// ([`vectorcraft_geom::flatten`]), and the circle can be smaller by as much; so can a curved hole
+/// ([`craft_geom::flatten`]), and the circle can be smaller by as much; so can a curved hole
 /// narrower than the flattening tolerance. The bounds hold for the fill as the path operations
 /// resolve it: holes and gaps narrower than 1e-6 pt close up, and edges can move by as much. Open
 /// subpaths are closed as the other path operations close them, handles included. The searches
@@ -180,7 +180,7 @@ fn edges(curves: &kurbo::BezPath, tolerance: f64) -> Result<Vec<(Point, Point)>,
     };
     // Once past the limit, no further curve is flattened.
     let over = std::cell::Cell::new(false);
-    vectorcraft_geom::flatten(curves.iter().take_while(|_| !over.get()), tolerance, |el| {
+    craft_geom::flatten(curves.iter().take_while(|_| !over.get()), tolerance, |el| {
         if over.get() {
             return;
         }

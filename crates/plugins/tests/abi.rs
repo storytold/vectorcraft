@@ -82,9 +82,9 @@ fn example_desaturate_moves_every_colour_model_to_grey() {
 /// exactly and stays live.
 #[test]
 fn example_desaturate_keeps_the_geometry_exactly() {
+    use craft_geom::{Affine, PathData, Point, SubPath};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, LiveShape, Node, NodeKind};
-    use vectorcraft_geom::{Affine, PathData, Point, SubPath};
     use vectorcraft_plugins::objects;
     let p = Plugin::load(DESATURATE, Limits::default()).unwrap();
     let mut d = Document::new(2000.0, 2000.0);

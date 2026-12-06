@@ -10,9 +10,9 @@
 
 pub mod plan;
 
+use craft_geom::{BezPath, PathData, Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{BezPath, PathData, Point, Rect};
 use vectorcraft_pathops::addons::pathtools as pt;
 
 use self::plan::{Limits, Pick, Stretches};
@@ -266,9 +266,9 @@ impl Tool for TrimTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::kurbo::{ParamCurve, PathSeg};
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Document, Node, Selection};
-    use vectorcraft_geom::kurbo::{ParamCurve, PathSeg};
-    use vectorcraft_geom::shapes;
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
         PointerEvent::new(kind, x, y)

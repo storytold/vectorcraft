@@ -783,9 +783,9 @@ mod tests {
 
     #[test]
     fn cmyk_images_show_through_the_profile_and_paint_their_own_inks() {
+        use craft_geom::{Affine, Rect, shapes};
         use vectorcraft_color::Paint;
         use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
-        use vectorcraft_geom::{Affine, Rect, shapes};
 
         use crate::Renderer;
 

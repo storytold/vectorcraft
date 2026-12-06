@@ -3,9 +3,9 @@ use craft::ui::canvas::{ArtboardEdge, PageBorder, PageFrame, Pasteboard, Pastebo
 use craft::ui::contract::{Rename, Show as _};
 use craft::ui::primitives::Checker;
 use craft::ui::style::DataColor;
+use craft_geom::{BezPath, Point};
 use egui::Color32;
 use serde_json::json;
-use vectorcraft_geom::{BezPath, Point};
 
 use super::{BodyKind, CanvasSpace, VectorcraftApp};
 use crate::View;
@@ -14,7 +14,7 @@ use crate::doc_windows::Win;
 /// The length on screen, in points, of each arm of an artboard's center mark (a cross), at any zoom.
 const CENTER_MARK_ARM: f32 = 6.0;
 
-fn closed(r: vectorcraft_geom::Rect) -> BezPath {
+fn closed(r: craft_geom::Rect) -> BezPath {
     let mut path = BezPath::new();
     path.move_to(Point::new(r.x0, r.y0));
     for (x, y) in [(r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)] {

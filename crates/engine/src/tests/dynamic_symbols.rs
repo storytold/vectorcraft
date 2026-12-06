@@ -3,10 +3,10 @@
 //! Selection picks one path, compound path or type object of an instance's art, and Fill, Stroke,
 //! opacity and blend change it for that instance.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tooling::{UiRequest, ViewInfo};
@@ -163,7 +163,7 @@ fn objects_that_draw_no_fill_or_stroke_of_their_own_refuse_one() {
     let mut doc = vectorcraft_doc::Document::new(40.0, 40.0);
     let layer = doc.layers[0].id;
     let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
-    let rect = vectorcraft_doc::Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    let rect = vectorcraft_doc::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
     doc.insert(Some(layer), 0, rect).unwrap();
     crate::tests_links::write(&source, &vectorcraft_format::save_file(&doc));
     type Make = Box<dyn Fn(&mut Session)>;
@@ -599,12 +599,12 @@ fn row_effect(s: &mut Session, inst: NodeId, fill: bool, effect: &str, params: V
 /// The object of `inst`'s art that Direct Selection picks at (`x`, `y`) with `opt`.
 fn part_at(s: &Session, inst: NodeId, (x, y): (f64, f64), opt: vectorcraft_doc::hit::HitOptions) -> Option<Vec<u32>> {
     let doc = &s.doc().unwrap().doc;
-    vectorcraft_doc::hit::symbol_part_at(doc, doc.node(inst).unwrap(), vectorcraft_geom::Point::new(x, y), opt)
+    vectorcraft_doc::hit::symbol_part_at(doc, doc.node(inst).unwrap(), craft_geom::Point::new(x, y), opt)
 }
 
 /// The box of the outline of the object at `path` in `inst`'s art, as Direct Selection draws it.
 fn part_outline_box(s: &Session, inst: NodeId, path: &[u32]) -> Rect {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     let doc = &s.doc().unwrap().doc;
     let outline = vectorcraft_doc::hit::symbol_part_outline_in_view(doc, doc.node(inst).unwrap(), path, Default::default()).unwrap();
     outline.bounding_box()
@@ -1021,7 +1021,7 @@ fn image_symbol(s: &mut Session) -> (NodeId, Value) {
                 key: "gray".into(),
                 width: 40,
                 height: 40,
-                xf: vectorcraft_geom::Affine::translate((10.0, 10.0)),
+                xf: craft_geom::Affine::translate((10.0, 10.0)),
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -1449,7 +1449,7 @@ fn direct_selection_picks_and_outlines_the_object_where_a_9_slice_instance_draws
     let part_box = |s: &Session, path: &[u32]| {
         let d = &s.doc().unwrap().doc;
         let o = vectorcraft_doc::hit::symbol_part_outline(d, d.node(inst).unwrap(), path).unwrap();
-        vectorcraft_geom::kurbo::Shape::bounding_box(&o)
+        craft_geom::kurbo::Shape::bounding_box(&o)
     };
     let close = |a: Rect, b: Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(x, y)| (x - y).abs() < 1e-6);
     // The center cell (75..125 of the art) is drawn at 75..325, so the center square at 175..225;
@@ -1477,7 +1477,7 @@ fn the_outline_of_an_object_drawn_in_each_9_slice_cell_matches_what_is_drawn() {
     s.execute("object.setBounds", &json!({"x": 50, "y": 50, "width": 300, "height": 100, "reference": 0})).unwrap();
     let d = &s.doc().unwrap().doc;
     let o = vectorcraft_doc::hit::symbol_part_outline(d, d.node(inst).unwrap(), &[1]).unwrap();
-    let b = vectorcraft_geom::kurbo::Shape::bounding_box(&o);
+    let b = craft_geom::kurbo::Shape::bounding_box(&o);
     // The left copy is drawn at 60..75, the center one (placed whole it reaches 0..400) at 75..325
     // and the right one at 325..340.
     let want = Rect::new(60.0, 95.0, 340.0, 105.0);

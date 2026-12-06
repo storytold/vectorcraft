@@ -308,7 +308,7 @@ fn review_8687_menu_row(bar: &Shown, name: &str) -> Target {
 #[test]
 fn review_8687_status_snapping_fits_full_menu_and_omitted_real_frames() {
     let mut bar = status_readout_app();
-    bar.app().hover_doc = Some(vectorcraft_geom::Point::new(7.0, 5.0));
+    bar.app().hover_doc = Some(craft_geom::Point::new(7.0, 5.0));
     let mut stages = Vec::new();
     let (mut message_origin, mut info_origin) = (None, None);
     for width in (400..=2200).rev().step_by(10).map(|w| w as f32) {
@@ -632,7 +632,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
         let (x_value, y_value) = {
             let mut app = bar.app();
             app.perf = crate::Perf { render_ms: render, frame_ms: frame, fps, ..Default::default() };
-            app.hover_doc = Some(vectorcraft_geom::Point::new(x, y));
+            app.hover_doc = Some(craft_geom::Point::new(x, y));
             (app.session.general_unit().readout(x), app.session.general_unit().readout(y))
         };
         let texts = status_readout_frame(&mut bar);
@@ -672,7 +672,7 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
 fn status_messages_keep_their_origin_when_the_pointer_enters_and_leaves() {
     let mut bar = status_readout_app();
     let mut first = None;
-    for hover in [None, Some(vectorcraft_geom::Point::new(7.0, 5.0)), None] {
+    for hover in [None, Some(craft_geom::Point::new(7.0, 5.0)), None] {
         bar.app().hover_doc = hover;
         let texts = status_readout_frame(&mut bar);
         let left = status_text(&texts, "Saved recovery data").at.x;
@@ -1089,7 +1089,7 @@ fn background_activity_keeps_the_status_message_origin() {
 /// Artboard navigation updates the active artboard and fitted view together.
 #[test]
 fn the_artboard_navigator_goes_to_artboards_and_fitting_shows_the_current_one() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     // Three 200 × 100 artboards in a row, centred at x = 100, 320 and 540.
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
@@ -1179,7 +1179,7 @@ fn assert_status_coordinates(bar: &mut Shown, expected: Option<&str>) {
 
 #[test]
 fn status_coordinates_follow_global_ruler_origins_and_general_units() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("view.globalRulers", json!({"global": true})).unwrap();
@@ -1204,7 +1204,7 @@ fn status_coordinates_follow_global_ruler_origins_and_general_units() {
 
 #[test]
 fn status_coordinates_follow_the_active_artboard_and_ruler_mode() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("artboard.new", json!({"x": 700, "y": -250, "width": 200, "height": 150})).unwrap();
@@ -1233,7 +1233,7 @@ fn status_coordinates_follow_the_active_artboard_and_ruler_mode() {
 fn status_coordinates_handle_missing_pointer_or_document() {
     let mut bar = status_shown(crate::VectorcraftApp::new(Session::new(), Default::default()));
     assert_status_coordinates(&mut bar, None);
-    bar.app().hover_doc = Some(vectorcraft_geom::Point::new(42.0, -21.0));
+    bar.app().hover_doc = Some(craft_geom::Point::new(42.0, -21.0));
     assert_status_coordinates(&mut bar, Some("X: 42.00 pt  Y: -21.00 pt"));
     {
         let mut app = bar.app();
@@ -1251,7 +1251,7 @@ fn status_coordinates_keep_the_inspected_point_relative_after_an_origin_change()
         let mut app = bar.app();
         app.run("view.globalRulers", json!({"global": true})).unwrap();
         app.run("document.setRulerOrigin", json!({"x": 36, "y": 72})).unwrap();
-        app.hover_doc = Some(vectorcraft_geom::Point::new(72.0, 144.0));
+        app.hover_doc = Some(craft_geom::Point::new(72.0, 144.0));
     }
     // PLAN: the readouts keep no hovered value once the pointer leaves the canvas (the retention memory is gone, :777's verdict), so the point stays inspected through `hover_doc`.
     let inspecting = status_readout_frame(&mut bar);
@@ -1262,7 +1262,7 @@ fn status_coordinates_keep_the_inspected_point_relative_after_an_origin_change()
     let inspecting = status_readout_frame(&mut bar);
     assert_eq!(status_text(&inspecting, "X:").text, "X: 144.00 pt");
     assert_eq!(status_text(&inspecting, "Y:").text, "Y: -72.00 pt");
-    assert_eq!(bar.app().hover_doc, Some(vectorcraft_geom::Point::new(72.0, 144.0)), "the readouts never change the absolute canvas hover state");
+    assert_eq!(bar.app().hover_doc, Some(craft_geom::Point::new(72.0, 144.0)), "the readouts never change the absolute canvas hover state");
     assert_eq!(bar.app().session.active().unwrap().doc, before, "painting is read-only");
     bar.app().hover_doc = None;
     let gone = status_readout_frame(&mut bar);
@@ -3139,7 +3139,7 @@ fn the_anchor_points_group_holds_convert_and_anchors() {
 /// pop-up; a kind picked there sets those three corners and leaves the fourth, in one undo step.
 #[test]
 fn the_control_bar_corners_link_opens_the_pop_up_for_the_picked_corners() {
-    use vectorcraft_geom::shapes::CornerKind;
+    use craft_geom::shapes::CornerKind;
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();

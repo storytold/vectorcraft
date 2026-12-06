@@ -1,6 +1,6 @@
+use craft_geom::{BezPath, Point};
 use egui::Color32;
 use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
-use vectorcraft_geom::{BezPath, Point};
 
 use super::VectorcraftApp;
 

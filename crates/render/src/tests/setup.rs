@@ -74,7 +74,7 @@ fn doc_with_image(linked: bool, xf: Affine, corners: Option<[(f64, f64); 4]>) ->
     let im = ImageObject { key: "red".into(), width: 40, height: 40, xf, link, placement: Default::default(), pixels: None };
     let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
     if let Some(q) = corners {
-        n.set_image_corners(q.map(vectorcraft_geom::Point::from)).unwrap();
+        n.set_image_corners(q.map(craft_geom::Point::from)).unwrap();
     }
     d.insert(Some(d.layers[0].id), 0, n).unwrap();
     d
@@ -161,7 +161,7 @@ fn outline_mode_crosses_a_linked_image_moved_into_a_warp_piece() {
     let id = d.layers[0].children().unwrap()[0].id;
     let mine = d.remove(id).unwrap();
     let copy = Arc::new(Node::new(d.alloc_id(), mine.kind.clone()));
-    let mut clip = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Default::default());
+    let mut clip = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Default::default());
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
         *clipping = true;
     }
@@ -181,7 +181,7 @@ fn outline_mode_crosses_a_linked_image_moved_into_a_warp_piece() {
 fn outline_mode_crosses_a_turned_or_distorted_linked_image_through_its_corners() {
     // Turned 0.5 radians about (30, 30): the points three quarters of the way along each diagonal.
     let xf = Affine::translate((30.0, 30.0)) * Affine::rotate(0.5) * Affine::translate((-20.0, -20.0));
-    let on = [xf * vectorcraft_geom::Point::new(30.0, 30.0), xf * vectorcraft_geom::Point::new(10.0, 30.0)];
+    let on = [xf * craft_geom::Point::new(30.0, 30.0), xf * craft_geom::Point::new(10.0, 30.0)];
     let at: Vec<(u32, u32)> = on.iter().map(|p| (p.x.floor() as u32, p.y.floor() as u32)).collect();
     assert!(outline_alphas(&doc_with_image(true, xf, None), &at).iter().all(|a| *a > 0), "{at:?} on the turned diagonals");
     assert_eq!(outline_alphas(&doc_with_image(false, xf, None), &at), vec![0, 0], "an embedded image is not crossed");
