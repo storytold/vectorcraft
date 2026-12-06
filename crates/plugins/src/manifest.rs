@@ -244,6 +244,18 @@ pub enum Kind {
     /// them so the art can be drawn again with changed ones (Object › Plug-ins, `plugin.generate`;
     /// see [`crate::generate`]).
     Generator,
+    /// A panel: a panel of its own whose contents it declares, answering the events of its fields
+    /// with new contents and commands to run (`plugin.panelEvent`; see [`crate::panel`]).
+    Panel,
+}
+
+/// An event a panel asks for in its manifest (`panelEvents`), besides those of its own fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PanelEvent {
+    /// The selection changed: another document came to the front, or other objects were selected
+    /// ([`crate::panel::Event::Selection`]).
+    Selection,
 }
 
 impl Kind {
@@ -254,6 +266,7 @@ impl Kind {
             Kind::Exporter => "exporter",
             Kind::Importer => "importer",
             Kind::Generator => "generator",
+            Kind::Panel => "panel",
         }
     }
 }
@@ -699,6 +712,10 @@ pub struct Manifest {
     /// the one an exporter's files get. Only exporters and importers declare them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
+    /// The events a panel asks for besides those of its own fields (`panelEvents`). Only panels
+    /// declare them.
+    #[serde(default, rename = "panelEvents", skip_serializing_if = "Vec::is_empty")]
+    pub panel_events: Vec<PanelEvent>,
     /// An importer whose files File › Place also reads (`file.place`), into the open document as one
     /// group ([`crate::import::Mode::Place`]): `true` when the manifest has `"place": true`. Only an
     /// importer sets it.
@@ -720,8 +737,8 @@ pub struct Manifest {
     #[serde(default, deserialize_with = "ordered_commands", skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<Command>,
     /// The VectorCraft commands a run may call with `vc_call` (exact command ids, such as
-    /// `object.transform`): only a filter with the usual budget whose `permissions` list `commands`
-    /// lists any ([`Manifest::validate`]).
+    /// `object.transform`), or a panel's answer may run: only a filter with the usual budget or a
+    /// panel whose `permissions` list `commands` lists any ([`Manifest::validate`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command_allowlist: Vec<String>,
     /// The events it reacts to, by [`Event::name`]: only a module at `api` 2 or later whose
@@ -783,6 +800,7 @@ impl Manifest {
             context: Vec::new(),
             params: Vec::new(),
             extensions: Vec::new(),
+            panel_events: Vec::new(),
             place: false,
             budget: Budget::Light,
             paint_output: false,
@@ -883,6 +901,11 @@ impl Manifest {
             return Err(Error::Manifest("`appearanceOutput` is only for a live effect that declares `paintOutput`, at `api` 3".into()));
         }
         self.validate_extensions()?;
+        self.validate_panel_events()?;
+        // Installing a panel always asks the user: its manifest lists what it may do.
+        if self.kind == Kind::Panel && self.permissions.is_none() {
+            return Err(Error::Manifest("a panel lists its `permissions`, `ui.panel` among them".into()));
+        }
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
@@ -899,6 +922,9 @@ impl Manifest {
             }
             (Budget::Heavy, Kind::Generator) => {
                 return Err(Error::Manifest("a generator always gets the usual budget: leave `budget` out".into()));
+            }
+            (Budget::Heavy, Kind::Panel) => {
+                return Err(Error::Manifest("a panel answers its events while the user waits, so it can't be `heavy`".into()));
             }
         }
         self.validate_params()?;
@@ -966,9 +992,9 @@ impl Manifest {
     }
 
     /// `commandAllowlist` lists at most [`MAX_ALLOWED_COMMANDS`] distinct command ids
-    /// ([`valid_allowed_id`]), and only a filter with the usual budget lists any: a heavy one runs in
-    /// the background, away from the document its commands would change. A list needs the
-    /// permission `commands`, and `commands` needs a list.
+    /// ([`valid_allowed_id`]), and only a filter with the usual budget or a panel lists any: a heavy
+    /// filter runs in the background, away from the document its commands would change. A list needs
+    /// the permission `commands`, and `commands` needs a list.
     fn validate_allowlist(&self) -> Result<()> {
         let listed = self.permissions.as_ref().is_some_and(|p| p.iter().any(|n| n == Permission::Commands.name()));
         if self.command_allowlist.is_empty() == listed {
@@ -977,8 +1003,8 @@ impl Manifest {
         if self.command_allowlist.is_empty() {
             return Ok(());
         }
-        if self.kind != Kind::Filter || self.budget == Budget::Heavy {
-            return Err(Error::Manifest("only a filter with the usual budget declares `commandAllowlist`".into()));
+        if !matches!(self.kind, Kind::Filter | Kind::Panel) || self.budget == Budget::Heavy {
+            return Err(Error::Manifest("only a filter with the usual budget or a panel declares `commandAllowlist`".into()));
         }
         if self.command_allowlist.len() > MAX_ALLOWED_COMMANDS {
             return Err(Error::Manifest(format!("at most {MAX_ALLOWED_COMMANDS} commands in `commandAllowlist`")));
@@ -1008,6 +1034,22 @@ impl Manifest {
         }
         if self.params.iter().filter(|(_, p)| p.ui.group.is_none()).count() > MAX_UNGROUPED {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
+        }
+        Ok(())
+    }
+
+    /// A panel lists the events it asks for (`panelEvents`) once each; other kinds list none.
+    fn validate_panel_events(&self) -> Result<()> {
+        if self.panel_events.is_empty() {
+            return Ok(());
+        }
+        if self.kind != Kind::Panel {
+            return Err(Error::Manifest("only a panel declares `panelEvents`".into()));
+        }
+        for (i, e) in self.panel_events.iter().enumerate() {
+            if self.panel_events.get(..i).is_some_and(|before| before.contains(e)) {
+                return Err(Error::Manifest(format!("event {e:?} is listed twice in `panelEvents`")));
+            }
         }
         Ok(())
     }
@@ -1134,7 +1176,7 @@ impl Manifest {
         if self.commands.is_empty() {
             return Ok(());
         }
-        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator) {
+        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel) {
             return Err(Error::Manifest("only a filter or a live effect declares `commands`".into()));
         }
         if self.budget == Budget::Heavy {
@@ -1683,6 +1725,59 @@ mod tests {
             r#"{"id":"a","name":"x","kind":"exporter","extensions":["a","b","c","d","e","f","g","h","i"]}"#,
             r#"{"id":"a","name":"x","kind":"filter","extensions":["plt"]}"#,
             r#"{"id":"a","name":"x","kind":"effect","extensions":["plt"]}"#,
+            r#"{"id":"a","name":"x","kind":"panel","extensions":["plt"]}"#,
+        ] {
+            assert!(Manifest::parse(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_panel_is_a_kind_of_its_own() {
+        let m = Manifest::parse(br#"{"id":"org.example.shapes","name":"Shapes","kind":"panel","permissions":["ui.panel"]}"#).unwrap();
+        assert_eq!(m.kind, Kind::Panel);
+        assert_eq!(serde_json::to_value(&m).unwrap()["kind"], json!("panel"));
+        assert!(m.asks_permissions(), "installing a panel asks the user");
+    }
+
+    /// A panel lists its permissions, `ui.panel` among them, so installing it always asks; it may
+    /// name the commands its answers run, which needs `commands` at API level 2.
+    #[test]
+    fn a_panel_lists_its_permissions_and_the_commands_it_runs() {
+        let m = Manifest::parse(
+            br#"{"id":"a","name":"x","kind":"panel","api":2,"permissions":["ui.panel","doc.read","commands"],"commandAllowlist":["shape.rectangle"]}"#,
+        )
+        .unwrap();
+        assert!(m.allows_call("shape.rectangle") && !m.allows_call("shape.ellipse"));
+        for (bad, says) in [
+            (r#"{"id":"a","name":"x","kind":"panel"}"#, "lists its `permissions`"),
+            (r#"{"id":"a","name":"x","kind":"panel","permissions":[]}"#, "needs the permission `ui.panel`"),
+            (r#"{"id":"a","name":"x","kind":"panel","permissions":["doc.read"]}"#, "needs the permission `ui.panel`"),
+            (
+                r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"commandAllowlist":["shape.rectangle"]}"#,
+                "needs the permission `commands`",
+            ),
+            (r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel","commands"],"commandAllowlist":["shape.rectangle"]}"#, "API level 2"),
+            (r#"{"id":"a","name":"x","kind":"panel","api":2,"permissions":["ui.panel","commands"]}"#, "needs a `commandAllowlist`"),
+        ] {
+            let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A panel may ask for selection events; other kinds ask for none, and no event is listed
+    /// twice or unknown. None asked for isn't written back.
+    #[test]
+    fn a_panel_asks_for_the_events_it_wants() {
+        let m = Manifest::parse(br#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":["selection"]}"#).unwrap();
+        assert_eq!(m.panel_events, [PanelEvent::Selection]);
+        assert_eq!(serde_json::to_value(&m).unwrap()["panelEvents"], json!(["selection"]));
+        let quiet = Manifest::parse(br#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"]}"#).unwrap();
+        assert!(quiet.panel_events.is_empty() && serde_json::to_value(&quiet).unwrap().get("panelEvents").is_none());
+        for bad in [
+            r#"{"id":"a","name":"x","kind":"filter","panelEvents":["selection"]}"#,
+            r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":["selection","selection"]}"#,
+            r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":["tick"]}"#,
+            r#"{"id":"a","name":"x","kind":"panel","permissions":["ui.panel"],"panelEvents":"selection"}"#,
         ] {
             assert!(Manifest::parse(bad.as_bytes()).is_err(), "{bad}");
         }
@@ -1778,6 +1873,7 @@ mod tests {
         for bad in [
             r#"{"id":"a","name":"x","kind":"effect","budget":"heavy"}"#,
             r#"{"id":"a","name":"x","kind":"exporter","extensions":["plt"],"budget":"heavy"}"#,
+            r#"{"id":"a","name":"x","kind":"panel","budget":"heavy"}"#,
             r#"{"id":"a","name":"x","kind":"filter","budget":"huge"}"#,
             r#"{"id":"a","name":"x","kind":"filter","budget":true}"#,
         ] {
@@ -1825,7 +1921,8 @@ mod tests {
         assert!(!plain2.permissions().iter().any(|p| permissions::HOST.contains(p)), "never implied");
         for (bad, says) in [
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["doc.read","net.fetch"]}"#, "unknown permission `net.fetch`"),
-            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"effect","permissions":["doc.read"]}"#, "effect.render"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":"doc.read"}"#, "manifest"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
@@ -2467,7 +2564,7 @@ mod tests {
             r#"{"id":"","name":"x","kind":"filter"}"#,
             r#"{"id":"a b","name":"x","kind":"filter"}"#,
             r#"{"id":"a","name":"","kind":"filter"}"#,
-            r#"{"id":"a","name":"x","kind":"panel"}"#,
+            r#"{"id":"a","name":"x","kind":"brush"}"#,
             r#"{"id":"a","name":"x"}"#,
             r#"{"id":"a","name":"x","kind":"filter","params":{"r":{"type":"number","min":5,"max":1,"default":1}}}"#,
             r#"{"id":"a","name":"x","kind":"filter","params":{"c":{"type":"choice","options":[]}}}"#,

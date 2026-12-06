@@ -2605,6 +2605,9 @@ file-filter	Templates	Шаблоны
 	No document open	Документ не открыт
 	No document open.	Документ не открыт.
 	No filter plug-ins installed	Фильтрующие модули не установлены
+	No panel plug-ins installed	Модули панелей не установлены
+	This plug-in is no longer installed.	Этот модуль больше не установлен.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Файл больше 4 MiB — это максимум, который получает панель модуля.
 	No fonts are available.	Шрифты недоступны.
 	No gradient swatches	Нет градиентных образцов
 	No graphic styles	Нет графических стилей
@@ -2929,6 +2932,8 @@ diagnostics	ui	интерфейс
 	Append adds the default set after the current sets instead.	Кнопка «Добавить» вместо этого добавляет набор по умолчанию после текущих наборов.
 	Append	Добавить
 	Plug-in Info	Сведения о модуле
+	Plug-in Panel	Панель модуля
+	Plug-in Panel Event	Событие панели модуля
 	Plug-ins	Модули
 	Plug-in…	Модуль…
 	Point Sample	Точечный образец

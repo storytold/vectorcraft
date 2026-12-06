@@ -131,13 +131,14 @@ impl VectorcraftApp {
     /// back (#693), Select › All on Active Artboard (#1006), and Align, Distribute Objects and
     /// Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols panel act on the
     /// active artboard, the view's, which the app adds to command `id`'s `params` as `artboard`. A
-    /// batch passes it on to those steps. While the Artboard tool has several artboards
+    /// batch passes it on to those steps, and so does a panel plug-in's event to the batch its
+    /// answer runs. While the Artboard tool has several artboards
     /// selected, the paste commands get those as `artboards` instead, and paste a copy on each; in a
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
         let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
-        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
+        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || matches!(id, "command.batch" | "plugin.panelEvent"))
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
@@ -324,8 +325,14 @@ impl VectorcraftApp {
                     self.update_replace_font_status(&params, v);
                 }
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
-                // status bar, as a tool preview's does.
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
+                // status bar, as a tool preview's does. Batches and panel events return their
+                // commands' warnings in the step results; show the first when the reply has none.
+                let warning = if matches!(id, "command.batch" | "plugin.panelEvent") {
+                    panels::command_warning(v)
+                } else {
+                    v.get("warning").and_then(Value::as_str)
+                };
+                if let Some(w) = warning {
                     self.set_command_warning(id, w);
                 }
             }
