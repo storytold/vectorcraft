@@ -68,6 +68,7 @@ mod single_instance;
 mod system_fonts;
 mod tablet;
 mod window_frame;
+mod window_system;
 mod windows_alt_codes;
 #[cfg(windows)]
 mod windows_cores;
@@ -91,7 +92,6 @@ use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::{TitleBarPref, decide_for};
 use craft::window::restore::Store;
-use craft::window::system::SystemWindows;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::file_access::{self, AutomationRoots};
@@ -117,20 +117,9 @@ const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 /// framework maximizes the window when its default size would not fit the current screen.
 fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
     use craft::behavior::placement::{Defaults, Placement, place};
-    use craft::behavior::{Monitor, MonitorKey};
     use winit::dpi::{LogicalSize, PhysicalPosition};
 
-    let handles: Vec<_> = window.available_monitors().collect();
-    let monitors: Vec<_> = handles
-        .iter()
-        .map(|monitor| {
-            let size = monitor.size();
-            let size = [size.width, size.height];
-            let position = monitor.position();
-            Monitor::new(MonitorKey::new(monitor.name().unwrap_or_default(), size), [position.x, position.y], size, monitor.scale_factor() as f32)
-        })
-        .collect();
-    let home = window.current_monitor().or_else(|| window.primary_monitor()).and_then(|monitor| handles.iter().position(|m| *m == monitor));
+    let (monitors, home) = window_system::monitor_layout(window).unwrap_or_default();
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
@@ -896,9 +885,11 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = main_window_spec(shell_info, Arc::new(SystemWindows), host_services::open_link)
-                    .placement(Arc::new(Mutex::new(placement)))
-                    .frame(decision);
+                // A pen or a finger in contact counts as the primary button (`windows_stylus`).
+                let spec =
+                    main_window_spec(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())), host_services::open_link)
+                        .placement(Arc::new(Mutex::new(placement)))
+                        .frame(decision);
                 let spec = match start_pen(&winit_window) {
                     Some(pen) => spec.pen(pen),
                     None => spec,

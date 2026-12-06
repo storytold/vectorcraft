@@ -90,16 +90,32 @@ pub(crate) struct PixelEntry {
     pub(super) rel: (f64, f64),
     pub(super) k: f64,
     pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,
-    /// For a raster of the content's whole reach at full size, `None`: it draws after a pan too.
-    /// For one cropped to the view, or made at a lower resolution, the view and the rect it was
-    /// made for: it draws only there, so dragging other art over the object keeps it (a wide blur,
-    /// or any blur zoomed in, reaches past the pixel budget).
+    /// For a raster of the content's whole reach at full size, or at a lower resolution with its
+    /// pans kept in [`Self::pan`], `None`: it draws after a pan too. For one cropped to the view,
+    /// or another raster made at a lower resolution (of an image kept for one placement, or kept
+    /// by a drag), the view and the rect it was made for: it draws only there, so dragging other
+    /// art over the object keeps it (a wide blur, or any blur zoomed in, reaches past the pixel
+    /// budget).
     pub(super) view: Option<ViewCrop>,
     /// For a raster a drag's frame kept of content cropped to the view, the device pixels (against
     /// the anchor's view position) whose pixels the effects decided with all they look at: the
     /// drag's later frames move the raster with its object while what they show of it lies within
     /// ([`Renderer::move_pixel_content`]). `None` for other rasters.
     pub(super) valid: Option<Rect>,
+    /// For a raster of the content's whole reach made at a lower resolution than the view's, the
+    /// pans of the view and output it was made through, and the output's linear coefficients: it
+    /// draws when both grids pan by whole pixels ([`panned_exactly_whole`]), the output's linear
+    /// coefficients stay the same, its rounded origin matches a fresh render's floored origin,
+    /// its scale is bit-identical to a fresh render's, and its size matches a fresh render's.
+    /// `None` for other rasters.
+    pub(super) pan: Option<(Vec2, Vec2, [u64; 4])>,
+    /// For such a raster, its pixels resampled to the device pixels of the last frame that drew it,
+    /// the view and rect they were made for, and their top-left against the anchor's view position:
+    /// a frame they serve copies them ([`Renderer::draw_kept`]). Copies that alone exceed the cache
+    /// budget are not made. When the cache exceeds its budget, [`Renderer::trim_fx_rasters`]
+    /// goes through the frames least recently drawn first, and replaces a frame's whole rasters
+    /// with their view copies before it evicts that frame's entries.
+    pub(super) shown: Option<(ViewCrop, std::sync::Arc<vello_cpu::Pixmap>, (f64, f64))>,
     pub(super) made: Made,
     /// What the content read when the raster was made, with the channels the effects ran on and,
     /// under De-Interlace, the raster resolution.
@@ -121,8 +137,26 @@ pub(crate) struct PixelEntry {
 impl PixelEntry {
     /// The bytes it holds, for [`FX_RASTER_BUDGET`].
     pub(crate) fn bytes(&self) -> usize {
-        raster_bytes(&self.image) + self.made.bytes()
+        raster_bytes(&self.image) + self.shown.as_ref().map_or(0, |(_, copy, _)| raster_bytes(copy)) + self.made.bytes()
     }
+}
+
+/// Is `view` panned by whole device pixels from a view whose pan was `pan`?
+pub(super) fn panned_whole(pan: Vec2, view: Affine) -> bool {
+    let d = view.translation() - pan;
+    (d - Vec2::new(d.x.round(), d.y.round())).hypot() < 1e-6
+}
+
+/// Is `view` panned by whole device pixels from `pan`, allowing floating-point rounding
+/// with a tolerance between 1e-9 and 1e-6 device pixels per axis and a combined error
+/// below 1e-6 device pixels, as required by [`panned_whole`]?
+pub(super) fn panned_exactly_whole(pan: Vec2, view: Affine) -> bool {
+    let at = view.translation();
+    let whole = |a: f64, b: f64| {
+        let d = b - a;
+        (d - d.round()).abs() <= (f64::EPSILON * 64.0 * (a.abs() + b.abs())).clamp(1e-9, 1e-6)
+    };
+    panned_whole(pan, view) && whole(pan.x, at.x) && whole(pan.y, at.y)
 }
 
 /// The four linear coefficients of `view` (zoom and rotation, not the pan), as cache keys.
@@ -153,7 +187,7 @@ impl ViewCrop {
         let d = view.translation() - self.pan;
         let whole = Vec2::new(d.x.round(), d.y.round());
         let s = screen - whole;
-        (d - whole).hypot() < 1e-6 && s.x0 >= self.screen.x0 && s.y0 >= self.screen.y0 && s.x1 <= self.screen.x1 && s.y1 <= self.screen.y1
+        panned_whole(self.pan, view) && s.x0 >= self.screen.x0 && s.y0 >= self.screen.y0 && s.x1 <= self.screen.x1 && s.y1 <= self.screen.y1
     }
 
     /// The rect the raster was made for, in the device pixels of a frame through `view` that it
