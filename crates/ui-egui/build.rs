@@ -31,8 +31,7 @@ fn main() {
 /// Compress each `src/i18n/<code>.tsv` to `OUT_DIR/i18n/<code>.tsv.br` and list them, by code, in
 /// `OUT_DIR/i18n_catalogs.rs` as `CATALOGS: &[(code, compressed text, text length in bytes, name)]`.
 /// The name is the language's name in itself from the catalog's `@id language.name` row, so the
-/// Preferences dropdown needs no catalog unpacked; it is `""` when the row is missing or holds an
-/// escape.
+/// Preferences dropdown needs no catalog unpacked; it is `""` when `language_name` cannot embed it.
 fn pack_catalogs() -> Result<(), String> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/i18n");
     println!("cargo::rerun-if-changed={}", src.display());
@@ -76,16 +75,18 @@ fn pack_catalogs() -> Result<(), String> {
     std::fs::write(&file, table).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// The translation of a catalog's first `@id language.name` row, or `""` when there is none, it is
-/// not UTF-8, or it holds a `\` escape or another column (left for `craft-i18n` to read from the
-/// catalog).
+/// The translation of a catalog's first `@id language.name` row, or `""` when there is none, the
+/// catalog is not UTF-8, or the translation is empty or holds a tab, a `\` escape, a control
+/// character or U+FEFF (left for `craft-i18n` to read from the catalog).
 fn language_name(text: &[u8]) -> String {
     let text = std::str::from_utf8(text).unwrap_or("");
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     text.split('\n')
-        .find_map(|line| line.strip_suffix('\r').unwrap_or(line).strip_prefix("@id\tlanguage.name\t"))
-        .filter(|name| !name.is_empty() && !name.contains(['\t', '\\']))
-        .map_or_else(String::new, str::to_string)
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .find_map(|line| line.strip_prefix("@id\tlanguage.name\t"))
+        .filter(|name| !name.is_empty() && !name.chars().any(|c| c == '\t' || c == '\\' || c.is_control() || c == '\u{feff}'))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn credits() {
