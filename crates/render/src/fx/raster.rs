@@ -176,8 +176,9 @@ pub(super) fn hard_after_pan(chain: &[&RasterFx], px: f64) -> bool {
 /// 0.2 raster pixel cutoff of [`effects::pixel::blur_plane`]. With no pixel size, every Outer Glow
 /// counts as hard because its raster scale is unknown. Glowing Edges draws a thin outline whose
 /// position depends on the sampling phase, so it counts as hard.
-/// The content scan calls this without a pixel size for descendants, appearance items and
-/// opacity-mask art. The root object's own effects use the raster chain's pixel size.
+/// The content scan calls this without a pixel size for descendants, appearance items,
+/// opacity-mask art and root effects carried by Transform copies. The root's outer effects use
+/// the raster chain's pixel size.
 fn hard_output(fx: &RasterFx, px: Option<f64>) -> bool {
     match fx {
         RasterFx::OuterGlow { blur, .. } => px.is_none_or(|px| blur / 2.0 / px < 0.2),

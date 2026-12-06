@@ -244,8 +244,8 @@ pub(crate) struct Reads {
     /// Visible gradient meshes, dithered gradient fills, diamond gradient paints, or visible
     /// effects that depend on a document or image grid or render an image. Effects on descendants,
     /// appearance items and opacity-mask art also count when they can produce hard boundaries
-    /// that resampling can soften. The root object's own effects are checked for hard boundaries
-    /// by the raster chain at its pixel size instead.
+    /// that resampling can soften, including root effects carried by Transform copies. The root's
+    /// outer effects are checked for hard boundaries by the raster chain at its pixel size instead.
     /// Checks use ids and merged parameters without building textures. Unknown ids count. This
     /// reads nothing outside the content's own nodes; [`Self::plugins`] covers plug-in output.
     pub(super) grid: bool,
@@ -311,8 +311,8 @@ impl Reads {
 
     /// Scans `n` and everything under it. The grid checks and mapped 3D symbols count only nodes
     /// that are visible, or `n` itself when `mask` is set, since an opacity mask's art draws
-    /// whether or not its root is visible. With `root` set, `n`'s own hard effects are left to the
-    /// raster chain, which checks them at its pixel size.
+    /// whether or not its root is visible. With `root` set, only `n`'s outer hard effects are left
+    /// to the raster chain, which checks them at its pixel size. Carried effects are checked here.
     fn add(&mut self, n: &Node, root: bool, mask: bool) {
         use vectorcraft_color::{GradientKind, Paint};
 
@@ -327,6 +327,7 @@ impl Reads {
         n.walk(&mut |c| {
             let top = std::ptr::eq(c, n);
             let drawn = c.visible || (mask && top);
+            let hard_count = c.appearance.effects.len() - if root && top { effects::outer_effects(c).len() } else { 0 };
             self.plugins |= effects::has_plugin_effect(c);
             self.symbols |= drawn
                 && std::iter::once(&c.appearance.effects).chain(c.appearance.items.iter().map(AppearanceItem::effects)).flatten().any(|e| {
@@ -336,17 +337,17 @@ impl Reads {
                             || (effects::takes_map_art(&e.id) && !effects::surface_maps(&e.params).is_empty()))
                 });
             self.grid |= drawn
-                && std::iter::once((&c.appearance.effects, !(root && top))).chain(c.appearance.items.iter().map(|item| (item.effects(), true))).any(
-                    |(fx, check_hard)| {
-                        fx.iter().any(|e| {
+                && std::iter::once((&c.appearance.effects, hard_count))
+                    .chain(c.appearance.items.iter().map(|item| (item.effects(), item.effects().len())))
+                    .any(|(fx, hard_count)| {
+                        fx.iter().enumerate().any(|(i, e)| {
                             e.visible
                                 && (super::raster::grid_dependent_id(&e.id)
                                     || super::raster::vector_grid_dependent_id(&e.id)
                                     || effects::renders_image(e)
-                                    || (check_hard && super::raster::hard_after_pan_effect(e)))
+                                    || (i < hard_count && super::raster::hard_after_pan_effect(e)))
                         })
-                    },
-                );
+                    });
             for item in &c.appearance.items {
                 self.patterns |= pattern(item.paint());
                 self.grid |= drawn && item.visible() && grid(item.paint(), item.is_fill());

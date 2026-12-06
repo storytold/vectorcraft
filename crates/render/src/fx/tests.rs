@@ -2519,6 +2519,11 @@ fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_raste
     let thresholded =
         doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({"contrast": 18.0}))]);
     let cutout = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("artistic.cutout", json!({}))]);
+    let copied_cutout = doc_with(
+        Rect::new(100.0, 100.0, 300.0, 250.0),
+        Color::rgb(0.9, 0.4, 0.1),
+        vec![("artistic.cutout", json!({})), ("distort.transform", json!({"moveH": 5, "copies": 1})), torn()],
+    );
     // Torn Edges reads the whole object, keeping these local filters in a whole-object raster.
     let smart_edges = doc_with(
         Rect::new(100.0, 100.0, 300.0, 250.0),
@@ -2660,6 +2665,7 @@ fn a_pan_by_part_of_a_pixel_filters_grid_dependent_and_export_whole_object_raste
         ("hard edges", &plain, &hard),
         ("Torn Edges at its hard threshold", &thresholded, &smooth),
         ("Cutout", &cutout, &smooth),
+        ("Cutout carried by Transform copies before Torn Edges", &copied_cutout, &smooth),
         ("Smart Blur Edge Only after Torn Edges", &smart_edges, &smooth),
         ("Poster Edges after Torn Edges", &poster_edges, &smooth),
         ("a smooth group holding Torn Edges at contrast 18", &hard_child, &smooth),
@@ -3626,11 +3632,22 @@ fn mapped_3d_symbols_block_fractional_reuse_only_when_visible() {
 /// raster chains, descendants, appearance items and opacity-mask art. Parameters use merged
 /// defaults and numeric strings.
 /// Glowing Edges counts as hard at every pixel size.
-/// Content scans exclude the root's own hard effects and count every visible Outer Glow and
-/// Glowing Edges on descendants and appearance items as hard at an unknown scale.
+/// Content scans exclude the root's outer hard effects and include effects carried by Transform
+/// copies. Every visible Outer Glow and Glowing Edges on descendants and appearance items counts
+/// as hard at an unknown scale.
 #[test]
 fn hard_effects_require_exact_content_only_when_visible() {
     use super::raster::hard_after_pan;
+
+    let mut copied = doc_with(
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+        Color::BLACK,
+        vec![("artistic.cutout", json!({})), ("distort.transform", json!({"moveH": 5, "copies": 1})), ("sketch.tornEdges", json!({}))],
+    );
+    let node = copied.layers[0].children().unwrap()[0].id;
+    assert!(super::Reads::of(copied.node(node).unwrap()).grid, "Cutout carried by root Transform copies requires exact content");
+    copied.node_mut(node).unwrap().appearance.effects.remove(0);
+    assert!(!super::Reads::of(copied.node(node).unwrap()).grid, "Transform copies and default Torn Edges allow fractional-pan reuse");
 
     for (id, params, hard, coarse_hard) in [
         ("stylize.outerGlow", json!({"blur": 0}), true, true),
