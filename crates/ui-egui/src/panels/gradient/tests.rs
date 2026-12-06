@@ -2597,3 +2597,224 @@ fn the_presets_menu_applies_to_the_active_row_of_the_kind_in_front() {
         assert_preset_goes_to(app, lower, fill, lower);
     }
 }
+
+/// The selected stop as the Color panel and the Gradient tool show it: the Color panel's stop index and color, and the
+/// colors of the stop handles the tool marks as selected.
+fn stop_shown_elsewhere(app: &mut VectorcraftApp) -> (Option<(usize, String)>, Vec<String>) {
+    let panel = match crate::panels::color::target_now(app) {
+        crate::panels::color::Target::Stop { index, color, .. } => Some((index, color.to_hex())),
+        _ => None,
+    };
+    let view = app.view_info();
+    let handles = app
+        .session
+        .overlays(view)
+        .into_iter()
+        .filter_map(|o| match o {
+            vectorcraft_tools::Overlay::Swatch { color, selected: true, .. } => Some(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])),
+            _ => None,
+        })
+        .collect();
+    (panel, handles)
+}
+
+/// The moved gray stop, shown at index 2 by the Color panel and marked by the Gradient tool.
+fn moved_gray() -> (Option<(usize, String)>, Vec<String>) {
+    (Some((2, "#808080".to_owned())), vec!["#808080".to_owned()])
+}
+
+/// While a Location scrub moves the selected stop past its neighbor, the Color panel and the Gradient tool's handles
+/// show the moved stop, not the neighbor now at its old index, and they keep showing it after the release.
+#[test]
+fn the_color_panel_and_the_gradient_tool_follow_a_location_scrub_past_a_neighbor() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    rig.app().run("tool.select", json!({"tool": "gradient"})).unwrap();
+    let at = rig.at("Location");
+    rig.fixture.drag_hold_at(at, vec2(40.0, 0.0));
+    assert_eq!(hexes(&rig.app())[2], "#808080", "the preview has the stop past its neighbor");
+    assert_eq!(stop_shown_elsewhere(&mut rig.app()), moved_gray(), "during the scrub");
+    rig.fixture.release_at(at + vec2(40.0, 0.0));
+    rig.fixture.settle();
+    assert_eq!(stop_shown_elsewhere(&mut rig.app()), moved_gray(), "after the release");
+    assert_eq!(rig.app().session.selected_stop(), Some(2), "the moved stop is selected after the release");
+}
+
+/// A Location gesture canceled after its preview moved the stop past its neighbor leaves the Color panel and the
+/// Gradient tool on the stop at its original index again.
+#[test]
+fn a_canceled_location_gesture_puts_the_color_panel_and_the_gradient_tool_back_on_the_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.run("tool.select", json!({"tool": "gradient"})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert_eq!(stop_shown_elsewhere(&mut app), moved_gray(), "during the gesture");
+    let mut cancel = EditEvents::new();
+    cancel.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+    apply_location(&mut app, &cancel, true);
+    let back = (Some((1, "#808080".to_owned())), vec!["#808080".to_owned()]);
+    assert_eq!(stop_shown_elsewhere(&mut app), back, "after the cancel");
+}
+
+/// A swatch applied to the selected stop while a Location gesture's preview has moved it past its neighbor recolors
+/// the moved stop, not the neighbor now at its old index.
+#[test]
+fn a_swatch_applied_during_a_location_gesture_recolors_the_moved_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(recolor_selected(&mut app, Color::from_hex("#ff0000").unwrap(), &json!({})));
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "the moved stop takes the color");
+}
+
+/// Selecting the neighbor at a joined Location scrub's starting index ends its tracking and keeps all panels and the
+/// Gradient tool on the selected neighbor. The old gesture's remaining events leave the preview and selection alone.
+#[test]
+fn selecting_a_neighbor_ends_the_location_gesture_and_shows_the_selected_stop_everywhere() {
+    for settle in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("tool.select", json!({"tool": "gradient"})).unwrap();
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        assert_eq!(stop_shown_elsewhere(&mut app), moved_gray(), "during the gesture");
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let stops = fill(&app).gradient.stops;
+        assert_eq!(shown_stop(&app, &stops), Some(1), "the Gradient panel immediately shows the selected neighbor");
+        let selected = (Some((1, "#404040".to_owned())), vec!["#404040".to_owned()]);
+        assert_eq!(stop_shown_elsewhere(&mut app), selected, "the Color panel and Gradient tool show the neighbor");
+        if settle {
+            assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop");
+        }
+        let mut events = EditEvents::new();
+        events.push(EditEvent::update(GestureId::default(), Some(90.0)));
+        events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+        apply_location(&mut app, &events, true);
+        assert_eq!(fill(&app).gradient.stops, stops, "the old gesture's events leave the stops alone");
+        assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+        assert_eq!(shown_stop(&app, &stops), Some(1));
+        assert_eq!(stop_shown_elsewhere(&mut app), selected);
+        assert!(app.session.in_interaction(), "the joined preview stays open for its owner");
+        assert!(app.ui.gradient_panel.location_scrub.is_none(), "the old gesture's Commit drops its tracking");
+    }
+}
+
+/// Selecting a neighbor retires a Location gesture, whose own preview ends on its Commit or Cancel.
+#[test]
+fn selecting_a_neighbor_ends_the_location_gestures_own_preview_on_commit_or_cancel() {
+    for cancel in [false, true] {
+        for settle in [false, true] {
+            let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            app.run("tool.select", json!({"tool": "gradient"})).unwrap();
+            let before = fill(&app).gradient.stops;
+            let undo = app.session.doc().unwrap().history.undo.len();
+            apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+            assert_eq!(stop_shown_elsewhere(&mut app), moved_gray());
+            app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+            let moved = fill(&app).gradient.stops;
+            let selected = (Some((1, "#404040".to_owned())), vec!["#404040".to_owned()]);
+            assert_eq!(stop_shown_elsewhere(&mut app), selected);
+            if settle {
+                assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop");
+            }
+            let mut events = EditEvents::new();
+            events.push(EditEvent::update(GestureId::default(), Some(90.0)));
+            if cancel {
+                events.push(EditEvent::cancel(GestureId::default(), CancelReason::Escape, None));
+            } else {
+                events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+            }
+            apply_location(&mut app, &events, true);
+            assert!(!app.session.in_interaction(), "the gesture closes its own preview");
+            assert!(app.ui.gradient_panel.location_scrub.is_none());
+            assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+            if cancel {
+                assert_eq!(fill(&app).gradient.stops, before, "cancel restores the original stops");
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "cancel adds no undo step");
+            } else {
+                assert_eq!(fill(&app).gradient.stops, moved, "retired updates and the final value do not move the stop");
+                assert_eq!(stop_shown_elsewhere(&mut app), selected);
+                assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the move is one undo step");
+                app.run("edit.undo", json!({})).unwrap();
+                assert_eq!(fill(&app).gradient.stops, before, "one undo restores the original stops");
+            }
+        }
+    }
+}
+
+/// While a preview shows no stop, the Color panel edits the first stop, as it does with no stop selected, not the
+/// stop selected before the preview.
+#[test]
+fn a_preview_showing_no_stop_puts_the_color_panel_on_the_first_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Stop { index: 2, .. }));
+    app.begin_interaction("Gradient").unwrap();
+    assert!(app.session.preview_stop(None));
+    assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Stop { index: 0, .. }));
+}
+
+/// Removing a Location field after selecting a neighbor commits the gesture's own preview and keeps the explicit selection.
+#[test]
+fn selecting_a_neighbor_ends_the_location_gestures_own_preview_on_removal() {
+    for settle in [false, true] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let undo = app.session.doc().unwrap().history.undo.len();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        let moved = fill(&app).gradient.stops;
+        assert_ne!(moved, before, "the scrub moves the stop");
+        assert!(app.session.in_interaction(), "the gesture's preview is open");
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        if settle {
+            assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop");
+        }
+        end_removed_location_scrub(&mut app, &[GestureId::default()]);
+        assert!(!app.session.in_interaction(), "removal closes the gesture's own preview");
+        assert!(app.ui.gradient_panel.location_scrub.is_none(), "removal drops the gesture's tracking");
+        assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+        assert_eq!(fill(&app).gradient.stops, moved, "removal keeps the moved stops");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the move is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fill(&app).gradient.stops, before, "one undo restores the original stops");
+    }
+}
+
+/// Covers an earlier gesture's preview that shows the selected stop moved past its neighbor.
+#[test]
+fn a_location_set_during_a_preview_showing_a_moved_stop_moves_that_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Gradient").unwrap();
+    let mut moved = four_stops();
+    moved[1]["offset"] = json!(0.7);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(app.session.preview_stop(Some(2)));
+    assert_eq!(app.session.selected_stop(), Some(1));
+    let mut events = EditEvents::new();
+    events.push(EditEvent::set(Mixed::Same(Some(70.0)), Some(80.0), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the gray stop shown in Location moves and its neighbor stays put");
+}
+
+/// Covers an earlier gesture's preview that shows the selected stop moved past its neighbor.
+#[test]
+fn a_location_scrub_during_a_preview_showing_a_moved_stop_tracks_that_stop() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Gradient").unwrap();
+    let mut moved = four_stops();
+    moved[1]["offset"] = json!(0.7);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(app.session.preview_stop(Some(2)));
+    apply_location(&mut app, &location_gesture(70.0, &[80.0, 90.0]), true);
+    let scrub = scrub_of(&app).expect("the scrub tracks the selected stop while moving the shown stop");
+    assert_eq!((scrub.from, scrub.start, scrub.at), (1, 2, 2));
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (90.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert_eq!(stops_and_selection(&app), (expected, Some(1)), "successive scrub updates move the shown gray stop");
+    assert_eq!(app.session.shown_stop(), Some(2));
+    assert!(app.session.in_interaction(), "the joined preview stays open");
+}

@@ -351,7 +351,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
             Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
         }
         Paint::Gradient(g) => {
-            let i = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
+            let i = app.session.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
             let (color, tint) = g.gradient.stops.get(i).map_or((Color::BLACK, None), |s| (s.color, Tint::of(app, s.swatch.as_deref(), s.tint)));
             Target::Stop { paint: p.clone(), index: i, color, tint }
         }
