@@ -82,6 +82,11 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev
+      # `.rs` files that no workspace module reaches on purpose: fixture trees (the gate's default)
+      # and the example panel plug-in, a Cargo project of its own that builds for wasm32 only.
+      unreached-rs-allow: |
+        **/fixtures/**
+        crates/plugins/example-panel/**
 
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the

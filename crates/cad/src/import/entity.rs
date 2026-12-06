@@ -8,9 +8,10 @@ use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
 use vectorcraft_doc::Justify;
 use vectorcraft_geom::{Affine, Point, Vec2};
 
+use craft_dxf::acis;
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 
-use super::acis;
+use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
 use super::reader::{aci_paper, point};
@@ -490,26 +491,12 @@ impl Converter {
     /// A region as a filled path: its solid-modeler data as text in groups 1 (a line each) and 3
     /// (the rest of a long line), or, from DXF 2013 on, binary data kept by handle.
     fn region(&mut self, e: &EntityRecord<'_>) -> Option<Geom> {
-        let g = e.groups();
-        let own = g.subclass("AcDbModelerGeometry");
-        let tags = if own.0.is_empty() { g.0 } else { own.0 };
-        let mut text = String::new();
-        for t in tags {
-            match t.code {
-                1 => {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(t.str_ref().unwrap_or_default());
-                }
-                3 => text.push_str(t.str_ref().unwrap_or_default()),
-                _ => {}
-            }
-            if text.len() > acis::MAX_BYTES {
-                return None;
-            }
-        }
-        let outline = if text.trim().is_empty() { acis::from_binary(self.regions.get(&e.record().handle()?)?) } else { acis::from_text(&text) }?;
+        let text = acis::text_data(e)?;
+        let outline = if text.trim().is_empty() {
+            acis::from_binary(self.regions.get(&e.record().handle()?)?, MAX_ELEMENTS)
+        } else {
+            acis::from_text(&text, MAX_ELEMENTS)
+        }?;
         if outline.approximated {
             self.warn(REGION_CURVES);
         }

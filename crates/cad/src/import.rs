@@ -20,11 +20,11 @@
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
-//! - `acis`: a region's solid-modeler data as its outline.
 //! - `build`: items to the document.
 //! - `xref`: the drawings external references name.
+//!
+//! A region's solid-modeler data becomes its outline in `craft_dxf::acis`.
 
-mod acis;
 mod build;
 mod curve;
 mod entity;

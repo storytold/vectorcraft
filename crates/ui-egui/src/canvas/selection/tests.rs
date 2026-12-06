@@ -1014,7 +1014,48 @@ fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -
     let out = canvas_frame(app, ctx, vec![]);
     OVERLAY_MARKS.with(|on| on.set(false));
     RAW_MARKS.with(|on| on.set(false));
-    crate::tests::labels::flat_painted_shapes(&out.shapes)
+    // A placeholder that was never filled paints nothing.
+    crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !matches!(shape, egui::Shape::Noop)).collect()
+}
+
+/// `marks` with each run of shapes that `overlay` paints as one kept mesh replaced by that run tessellated into one
+/// mesh, as `Draw::kept_mesh` tessellates it: the context's options, no font atlas discs and no clip. A run ends where
+/// its mesh reaches the vertex count of the overlay's mesh at the same place; anything else is left as it was. Also
+/// returns how many runs of more than one shape became a mesh.
+fn kept_like(overlay: &[egui::Shape], marks: Vec<egui::Shape>, ctx: &egui::Context) -> (Vec<egui::Shape>, usize) {
+    let options = ctx.tessellation_options(|options| *options);
+    let mut marks = marks.into_iter().peekable();
+    let mut out = Vec::new();
+    let mut runs = 0;
+    for shape in overlay {
+        // A mesh both frames paint is compared as it is.
+        let both = matches!(marks.peek(), Some(egui::Shape::Mesh(_)));
+        let egui::Shape::Mesh(kept) = shape else {
+            out.extend(marks.next());
+            continue;
+        };
+        if both {
+            out.extend(marks.next());
+            continue;
+        }
+        let mut tessellator = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        let mut run = Vec::new();
+        while mesh.vertices.len() < kept.vertices.len()
+            && let Some(next) = marks.next()
+        {
+            run.push(next.clone());
+            tessellator.tessellate_shape(next, &mut mesh);
+        }
+        if mesh.vertices.len() == kept.vertices.len() {
+            runs += usize::from(run.len() > 1);
+            out.push(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+        } else {
+            out.extend(run);
+        }
+    }
+    out.extend(marks);
+    (out, runs)
 }
 
 /// A canvas app with one curve, the task bar off and every frame drawn on this thread.
@@ -1039,8 +1080,9 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
             change(&mut marks.anchors);
         }
         let overlay = canvas_shapes(app, &ctx, true);
-        let marks = canvas_shapes(app, &ctx, false);
-        assert!(overlay.len() > 20, "{case}: the overlay painted the marks ({} shapes)", overlay.len());
+        // The overlay paints its anchors and handles as one kept mesh, the marks paint them one shape at a time.
+        let (marks, runs) = kept_like(&overlay, canvas_shapes(app, &ctx, false), &ctx);
+        assert!(runs > 0, "{case}: the overlay painted the marks as a kept mesh ({} shapes)", overlay.len());
         let differs = overlay.iter().zip(&marks).position(|(a, b)| a != b);
         assert!(
             overlay == marks,
@@ -1090,6 +1132,16 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         }
     });
     app.session.active_mut().unwrap().selection.segments.clear();
+    // Another path's selected anchors far off the canvas: their handles, ends and lines both off it, are left out.
+    let far = id_of(&app.run("path.create", json!({"d": "M-3000 -3000 C-2900 -3100 -2800 -3100 -2700 -3000"})).unwrap());
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    app.run("select.anchors", json!({"id": far.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
+    compare(&mut app, "handles of another path off the canvas", &|anchors| {
+        assert!(
+            anchors.selection.others.iter().any(|(key, knots)| !knots.is_empty() && anchors.paths.iter().any(|p| p.key == *key)),
+            "another path's anchors are selected"
+        );
+    });
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("curvature");
     compare(&mut app, "the Curvature tool", &same);
@@ -1397,6 +1449,7 @@ fn kept_at_one_pixel_per_point() -> KeptMesh {
             pixels_per_point: 1.0,
             options: egui::epaint::TessellationOptions::default(),
             look,
+            joins: Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0),
         },
         mesh: Arc::new(egui::Mesh::default()),
         moved: [0.0; 2],

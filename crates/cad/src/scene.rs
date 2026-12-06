@@ -15,9 +15,7 @@ use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 
 use crate::aci::nearest_aci;
 use crate::{CAP_HEIGHT, ColorDepth, DxfImage, DxfOptions, DxfOutput, MAX_NEST, Preserve, RasterFormat};
-// Block and the INSERT writer come from craft-libs#5381 once it merges; see `blocks_compat`.
-use crate::blocks_compat::Block;
-use craft_dxf::drawing::{Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
+use craft_dxf::drawing::{Block, Codes, Drawing, EntityStyle, Handle, ImageDef, Layer, LineType, STANDARD_STYLE, fixed};
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
 /// (hatch boundaries, R12 polylines).
@@ -597,6 +595,7 @@ impl<'a> Scene<'a> {
             linetypes: self.linetypes,
             styles: self.styles,
             images: self.images,
+            blocks: self.blocks,
             entities: self.e.into_string(),
             extents: self.extents.unwrap_or(limits),
             limits,
@@ -604,12 +603,7 @@ impl<'a> Scene<'a> {
             metric: matches!(self.o.unit, Unit::Millimeters | Unit::Centimeters | Unit::Meters),
             next: self.next,
         };
-        DxfOutput {
-            bytes: crate::blocks_compat::write(drawing, &self.blocks).into_bytes(),
-            images: self.files,
-            warnings: self.warnings,
-            setting_notes: self.setting_notes,
-        }
+        DxfOutput { bytes: drawing.write().into_bytes(), images: self.files, warnings: self.warnings, setting_notes: self.setting_notes }
     }
 
     /// Note `w`, once, about something of the document that the drawing leaves out or that reaches
@@ -788,7 +782,7 @@ impl<'a> Scene<'a> {
         let base = symbol_name(n.name.as_deref().unwrap_or_default(), long);
         let base = if base.is_empty() { symbol_name("Group", long) } else { base };
         let name = self.block_names.unique(&base, if long { 255 } else { 31 });
-        crate::blocks_compat::insert(&mut self.e, insert, self.owner, &self.layer, &name);
+        self.e.insert(insert, self.owner, &self.layer, &name);
         self.blocks.push(Block { name, record, begin, end, entities });
     }
 

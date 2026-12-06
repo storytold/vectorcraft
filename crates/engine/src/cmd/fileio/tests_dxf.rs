@@ -322,9 +322,9 @@ fn formats_list_dxf_and_what_can_not_be_written() {
 #[test]
 fn pict_and_pagemaker_say_what_to_use_instead() {
     let mut s = two_boards();
-    // PICT opens; it isn't written.
-    let e = s.execute("document.export", &json!({"format": "pict"})).unwrap_err().to_string();
-    assert!(e.contains("PICT files can be opened but not written"), "{e}");
+    // PCX opens; it isn't written.
+    let e = s.execute("document.export", &json!({"format": "pcx"})).unwrap_err().to_string();
+    assert!(e.contains("PCX files can be opened but not written"), "{e}");
     let e = s
         .execute("document.open", &json!({"name": "old.pct", "dataBase64": vectorcraft_format::base64_encode(&[0u8; 600])}))
         .unwrap_err()
