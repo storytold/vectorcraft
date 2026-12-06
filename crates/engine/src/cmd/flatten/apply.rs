@@ -1206,7 +1206,7 @@ mod tests {
         let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
         s.execute("transparency.set", &json!({"ids": [r], "opacity": 50})).unwrap();
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None });
+        let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None, span: None });
         let g = d.insert(Some(sub), usize::MAX, g).unwrap();
         let flat = flatten_document(&s.doc().unwrap().doc, &FlattenOptions::default()).unwrap().unwrap();
         assert!(flat.node(sub).is_none(), "the sublayer became flat art");
@@ -1235,7 +1235,7 @@ mod tests {
         let (a, b, c) = (rect(&mut s, sub), rect(&mut s, deep), rect(&mut s, empty));
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let mut guide = |on: NodeId, pos: f64| {
-            let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos, artboard: None });
+            let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos, artboard: None, span: None });
             d.insert(Some(on), usize::MAX, g).unwrap()
         };
         let (g1, g2, g3) = (guide(sub, 1.0), guide(deep, 2.0), guide(sub, 3.0));

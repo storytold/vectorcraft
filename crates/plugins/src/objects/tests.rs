@@ -292,7 +292,7 @@ fn compound_guides_are_not_filter_targets() {
 #[test]
 fn new_objects_go_below_a_layers_ruler_guides() {
     let (mut d, _, layer) = doc();
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None, span: None });
     let gid = d.insert(Some(layer), usize::MAX, guide).unwrap();
     assert!(!filter_targets(&d, &[layer]).contains(&gid));
     let out = json!({"objects": [{"name": "N", "type": "path", "path": square(0.0)}]});

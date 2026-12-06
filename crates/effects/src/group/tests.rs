@@ -1971,7 +1971,7 @@ fn nested_compound_shapes_take_part_as_their_area() {
 #[test]
 fn a_layers_ruler_guides_stay_last_through_its_effects() {
     use vectorcraft_doc::LayerColor;
-    let guide = |id, pos| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos, artboard: None }));
+    let guide = |id, pos| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos, artboard: None, span: None }));
     let layer = |effect: &str, params: serde_json::Value| {
         let mut l = Node::layer(NodeId(10), "Layer 1", LayerColor::Preset(0));
         if let Some(ch) = l.children_mut() {
@@ -2019,7 +2019,7 @@ fn a_sublayers_ruler_guides_survive_its_layers_effects() {
         if let Some(ch) = sub.children_mut() {
             *ch = vec![
                 sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)),
-                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None })),
+                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None, span: None })),
             ];
         }
         let mut l = Node::layer(NodeId(10), "Layer 1", LayerColor::Preset(0));
@@ -2059,7 +2059,7 @@ fn a_sublayers_ruler_guide_in_a_hidden_or_locked_group_stays_hidden_or_locked() 
         if let Some(ch) = sub.children_mut() {
             *ch = vec![
                 sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0)),
-                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None })),
+                Arc::new(Node::new(NodeId(20), NodeKind::RulerGuide { vertical: true, pos: 3.0, artboard: None, span: None })),
             ];
         }
         let mut group = Node::group(NodeId(12), vec![Arc::new(sub)]);
@@ -2083,7 +2083,7 @@ fn gathering_sublayer_ruler_guides_looks_at_each_member_once() {
     use std::cell::Cell;
     use vectorcraft_doc::LayerColor;
     const CHAIN: u64 = 6;
-    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: id as f64, artboard: None }));
+    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: true, pos: id as f64, artboard: None, span: None }));
     let layer = |id, children: Vec<Arc<Node>>| {
         let mut l = Node::layer(NodeId(id), "Sub", LayerColor::Preset(1));
         if let Some(ch) = l.children_mut() {
@@ -2190,7 +2190,7 @@ fn a_ruler_guide_below_a_guide_free_sublayer_and_a_group_survives_its_layers_eff
         (g.visible, g.locked) = (!hidden, locked);
         Arc::new(g)
     };
-    let kind = NodeKind::RulerGuide { vertical: false, pos: 7.0, artboard: None };
+    let kind = NodeKind::RulerGuide { vertical: false, pos: 7.0, artboard: None, span: None };
     let states = [(false, false), (true, false), (false, true)];
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         for depth in 1..=3_u64 {
@@ -2231,7 +2231,7 @@ fn a_ruler_guide_below_a_guide_free_sublayer_and_a_group_survives_its_layers_eff
 #[test]
 fn a_ruler_guide_in_a_group_survives_its_containers_effects() {
     use vectorcraft_doc::LayerColor;
-    let kind = NodeKind::RulerGuide { vertical: true, pos: 4.0, artboard: None };
+    let kind = NodeKind::RulerGuide { vertical: true, pos: 4.0, artboard: None, span: None };
     let guide = || Arc::new(Node::new(NodeId(20), kind.clone()));
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         for (hidden, locked) in [(false, false), (true, false), (false, true)] {
@@ -2271,7 +2271,7 @@ fn a_ruler_guide_in_a_group_survives_its_containers_effects() {
 #[test]
 fn a_containers_ruler_guides_keep_their_order_through_its_effects() {
     use vectorcraft_doc::LayerColor;
-    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None }));
+    let guide = |id| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None, span: None }));
     for (effect, params) in [("pathfinder.add", serde_json::json!({})), ("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}))] {
         let members = || vec![sq(1, 0.0, Color::BLACK), guide(20), sq(2, 5.0, Color::BLACK), guide(21)];
         let fx = Effect { id: effect.into(), params: params.clone(), visible: true };

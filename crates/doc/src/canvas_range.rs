@@ -59,6 +59,10 @@ fn in_range(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_COORD
 }
 
+fn span_in_range(span: Option<(f64, f64)>) -> bool {
+    span.is_none_or(|(a, b)| in_range(a) && in_range(b))
+}
+
 /// Does `n` reach beyond the canvas? An object without geometry doesn't.
 fn beyond(n: &Node) -> bool {
     n.geometric_bounds().is_some_and(|b| !rect_in_range(b))
@@ -239,10 +243,10 @@ impl Document {
         let removed: BTreeSet<u32> = removed.into_iter().collect();
         // The saved list, when the guides are not nodes yet ([`Document::guides_into_nodes`]).
         let guides = self.saved_guides.len();
-        self.saved_guides.retain(|g| in_range(g.pos) && not_in(g.artboard, &removed) && not_in(g.layer, &layers));
+        self.saved_guides.retain(|g| in_range(g.pos) && span_in_range(g.span) && not_in(g.artboard, &removed) && not_in(g.layer, &layers));
         gone.guides += guides - self.saved_guides.len();
         let out = |n: &Node| match n.kind {
-            NodeKind::RulerGuide { pos, artboard, .. } => !in_range(pos) || !not_in(artboard, &removed),
+            NodeKind::RulerGuide { pos, artboard, span, .. } => !in_range(pos) || !span_in_range(span) || !not_in(artboard, &removed),
             _ => false,
         };
         for layer in &mut self.layers {
@@ -561,7 +565,7 @@ mod tests {
 
     #[test]
     fn each_object_is_looked_at_once_when_guides_go_from_nested_layers() {
-        let guide = |id: u64, pos: f64| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos, artboard: None }));
+        let guide = |id: u64, pos: f64| Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos, artboard: None, span: None }));
         let probe = Document::new(1.0, 1.0);
         // 32 sublayers, each inside the one before, each holding a guide within the canvas and one
         // beyond it. Beside them, a sublayer with nothing to remove.
@@ -584,5 +588,41 @@ mod tests {
         let left = d.ruler_guides();
         assert_eq!(left.len(), 33);
         assert!(left.iter().all(|g| g.pos == 5.0));
+    }
+
+    #[test]
+    fn guides_with_spans_beyond_the_canvas_or_non_finite_are_removed() {
+        let mut d = doc(vec![]);
+        let mk = |pos: f64, span: Option<(f64, f64)>| Guide { span, ..Guide::new(true, pos) };
+        d.saved_guides = vec![
+            mk(10.0, Some((-100.0, 200.0))),
+            mk(20.0, None),
+            mk(30.0, Some((0.0, MAX_COORD + 1.0))),
+            mk(40.0, Some((-MAX_COORD - 1.0, 10.0))),
+            mk(50.0, Some((f64::NAN, 10.0))),
+            mk(60.0, Some((0.0, f64::INFINITY))),
+            mk(70.0, Some((1e9, 1e9))),
+        ];
+        // The same guides as direct RulerGuide nodes (without going through guides_into_nodes'
+        // span cleanup, matching a hand-crafted file holding RulerGuide nodes directly).
+        let mut nodes = doc(vec![
+            Arc::new(Node::new(NodeId(101), NodeKind::RulerGuide { vertical: true, pos: 10.0, artboard: None, span: Some((-100.0, 200.0)) })),
+            Arc::new(Node::new(NodeId(102), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None, span: None })),
+            Arc::new(Node::new(NodeId(103), NodeKind::RulerGuide { vertical: true, pos: 30.0, artboard: None, span: Some((0.0, MAX_COORD + 1.0)) })),
+            Arc::new(Node::new(
+                NodeId(104),
+                NodeKind::RulerGuide { vertical: true, pos: 40.0, artboard: None, span: Some((-MAX_COORD - 1.0, 10.0)) },
+            )),
+            Arc::new(Node::new(NodeId(105), NodeKind::RulerGuide { vertical: true, pos: 50.0, artboard: None, span: Some((f64::NAN, 10.0)) })),
+            Arc::new(Node::new(NodeId(106), NodeKind::RulerGuide { vertical: true, pos: 60.0, artboard: None, span: Some((0.0, f64::INFINITY)) })),
+            Arc::new(Node::new(NodeId(107), NodeKind::RulerGuide { vertical: true, pos: 70.0, artboard: None, span: Some((1e9, 1e9)) })),
+        ]);
+
+        let gone_saved = d.drop_beyond_canvas();
+        let gone_nodes = nodes.drop_beyond_canvas();
+        assert_eq!(gone_saved, BeyondCanvas { guides: 5, ..Default::default() });
+        assert_eq!(gone_nodes, gone_saved);
+        assert_eq!(d.saved_guides.iter().map(|g| (g.pos, g.span)).collect::<Vec<_>>(), [(10.0, Some((-100.0, 200.0))), (20.0, None)]);
+        assert_eq!(nodes.ruler_guides().iter().map(|g| (g.pos, g.span)).collect::<Vec<_>>(), [(10.0, Some((-100.0, 200.0))), (20.0, None)]);
     }
 }
