@@ -71,6 +71,10 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
     let Bounds::Objects(ids, xf) = &first else { return Ok(first) };
+    // Only a width or height given is rounded, so a move needs no second measure.
+    if !given(p, "width") && !given(p, "height") {
+        return Ok(first);
+    }
     let d = &s.doc()?.doc;
     let no_symbols = HashMap::new();
     if !transforms_objects(p) || !ids.iter().filter_map(|id| d.node(*id)).any(|n| snaps_after_edit(n, &no_symbols)) {
@@ -87,14 +91,29 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     };
     let mut size = [whole("width", w, b.width()), whole("height", h, b.height())];
     // With `proportional`, the side given leads ([`wanted_size`]): the other keeps its proportion to it,
-    // and only the side given counts toward how near a size is.
-    let mut counts = [1.0, 1.0];
-    if bool_or(p, "proportional", false) {
+    // and only the side given counts toward how near a size is. A width and height given in the
+    // proportion the objects have (Replace with Top Object's proportional fit, Sort Objects by area)
+    // keep that proportion too, led by the side the snap leaves further off.
+    let (fw, fh) = (frame.rect.width(), frame.rect.height());
+    let in_proportion = given(p, "width") && given(p, "height") && (w * fh - h * fw).abs() <= 1e-6 * (w * fh).abs().max((h * fw).abs());
+    let lead = if bool_or(p, "proportional", false) {
         if given(p, "width") && w > 0.0 {
-            (size[1], counts) = (h * size[0] / w, [1.0, 0.0]);
+            Some(0)
         } else if given(p, "height") && h > 0.0 {
-            (size[0], counts) = (w * size[1] / h, [0.0, 1.0]);
+            Some(1)
+        } else {
+            None
         }
+    } else if in_proportion {
+        Some(if (b.width() - w).abs() >= (b.height() - h).abs() { 0 } else { 1 })
+    } else {
+        None
+    };
+    let mut counts = [1.0, 1.0];
+    match lead {
+        Some(0) if w > 0.0 => (size[1], counts) = (h * size[0] / w, [1.0, 0.0]),
+        Some(1) if h > 0.0 => (size[0], counts) = (w * size[1] / h, [0.0, 1.0]),
+        _ => {}
     }
     if size == [w, h] {
         return Ok(first);

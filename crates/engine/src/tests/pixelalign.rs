@@ -171,6 +171,21 @@ fn set_bounds_rounds_only_the_sides_given() {
     assert!((r.height() - 6.0).abs() < 1e-9 && (r.width() - 40.0).abs() < 1e-9, "{r:?}");
 }
 
+/// A width and height given to `object.setBounds` in the proportion of a pixel-aligned path (as
+/// Replace with Top Object's proportional fit gives them) keep that proportion when the width is
+/// rounded: 3 × 20 pt asked for 5.67 × 37.8 pt becomes 6 × 40 pt, not 6 × 38 pt.
+#[test]
+fn set_bounds_keeps_a_size_given_in_proportion_in_proportion() {
+    let mut s = new_doc();
+    let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let w = 5.669_291;
+    s.execute("object.setBounds", &json!({"width": w, "height": 20.0 * w / 3.0, "strokes": false})).unwrap();
+    let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
+    assert!((r.width() - 6.0).abs() < 1e-9 && (r.height() - 40.0).abs() < 1e-9, "{r:?}");
+}
+
 /// With `typeAreas`, `object.setBounds` of a pixel-aligned path and area type reshapes the type
 /// area, keeping the type's size, and the selection comes within half a point of the width asked
 /// for, with and without Use Preview Bounds.
