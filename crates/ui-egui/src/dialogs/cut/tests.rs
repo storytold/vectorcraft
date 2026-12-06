@@ -26,9 +26,14 @@ fn fields(app: &VectorcraftApp) -> DialogFields {
 }
 
 fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
+    put(app, key, value);
+    frame(app);
+}
+
+/// Sets `key` without a frame, so the pump has not seen it.
+fn put(app: &mut VectorcraftApp, key: &str, value: Value) {
     let ctx = app.ui_ctx.clone().unwrap();
     with(app, |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
-    frame(app);
 }
 
 fn confirm(app: &mut VectorcraftApp) {
@@ -161,6 +166,63 @@ fn choosing_a_machine_loads_its_tool_settings() {
     app.run("select.none", json!({})).unwrap();
     frame(&mut app);
     assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "toolForce", json!(12));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    set(&mut app, "machine", json!("silhouette-cameo-4-plus"));
+    set(&mut app, "toolForce", json!(3));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    assert_eq!(fields(&app).int("toolForce"), Some(12));
+    // Another machine chosen and Dry Run before the next frame: the program and the remembered force are that machine's.
+    put(&mut app, "machine", json!("silhouette-cameo-4-plus"));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "FX3,1"), "{dry}");
+    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4-plus"]["toolForce"], 3);
+    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4"]["toolForce"], 12);
+}
+
+#[test]
+fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
+    let mut app = opened();
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
+    // Dry Run for two copies, then one copy again before the next frame: the preview shown is still
+    // the current one, and the two-copy program goes.
+    put(&mut app, "copies", json!(2));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+    put(&mut app, "copies", json!(1));
+    frame(&mut app);
+    assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn ok_does_not_write_over_the_file_a_lossy_open_read() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_string_lossy().to_string();
+    // As if reading the file had left out text it can't read yet.
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    set(&mut app, PATH, json!(path));
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    // Another file is written.
+    let other = dir.join("copy.plt");
+    set(&mut app, PATH, json!(other.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(other.exists());
 }
 
 #[test]

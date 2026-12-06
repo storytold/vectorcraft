@@ -37,6 +37,7 @@ use craft::ui::text::SelectableText;
 use egui::{Color32, Rect, Stroke, pos2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
+use vectorcraft_engine::cmd::fileio;
 
 use super::dxf_options::{check_param, choice_param};
 use super::form;
@@ -515,6 +516,14 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
     let mut p = params(catalog, fields);
     if let Some(path) = fields.text(PATH).filter(|p| !p.is_empty()) {
+        // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
+        // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
+        if let Some(losses) = app.session.active().and_then(|st| fileio::overwrite_losses(st, path, &p)) {
+            let what = fileio::losses_summary(losses);
+            return Err(format!(
+                "{path} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
+            ));
+        }
         p["path"] = json!(path);
     }
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
@@ -554,6 +563,8 @@ fn set_field(app: &VectorcraftApp, key: &str, value: Option<FieldValue>) {
 pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     let fields = fields_of(app).ok_or("Cut is not open")?;
+    // A machine chosen since the last frame: its tool settings are loaded before they are remembered under it.
+    let fields = sync_machine(app, fields);
     let p = params(&catalog, &fields);
     let reply = app.session.execute("cut.dryRun", &p).map_err(|e| e.to_string())?;
     remember(app, &catalog, &fields);
@@ -674,10 +685,26 @@ fn load_machine(app: &VectorcraftApp, catalog: &Arc<Catalog>, machine: &str) {
     }
 }
 
+/// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
+/// → the dialog's fields after that.
+fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields {
+    let Some(open) = app.cut_dialog.as_ref() else { return fields };
+    let catalog = Arc::clone(&open.catalog);
+    let machine = catalog.machine(&fields).map(|m| m.id.clone());
+    let chosen = open.machine.is_some() && machine != open.machine;
+    if chosen && let Some(id) = &machine {
+        load_machine(app, &catalog, id);
+    }
+    if let Some(open) = app.cut_dialog.as_mut() {
+        open.machine = machine;
+    }
+    if chosen { fields_of(app).unwrap_or(fields) } else { fields }
+}
+
 /// Once per frame while Cut is open: answers Dry Run, loads a newly chosen machine's tool settings, and
 /// runs `cut.preview` again when the fields, the selection or the document have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(mut open) = app.cut_dialog.take() else { return };
+    let Some(open) = app.cut_dialog.take() else { return };
     let Some(dialogs) = app.dialogs() else { return };
     let Some(action) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())) else {
         // The dialog closed.
@@ -685,16 +712,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     };
     let catalog = Arc::clone(&open.catalog);
     let Some(fields) = fields_of(app) else { return };
-    let machine = catalog.machine(&fields).map(|m| m.id.clone());
-    if open.machine.is_some()
-        && machine != open.machine
-        && let Some(id) = &machine
-    {
-        load_machine(app, &catalog, id);
-    }
-    open.machine = machine;
-    let fields = fields_of(app).unwrap_or(fields);
     app.cut_dialog = Some(open);
+    let fields = sync_machine(app, fields);
     // A Dry Run refusal stays shown when the preview below is made again in the same frame.
     let mut refused = false;
     if action.as_deref() == Some(DRY_RUN)
@@ -713,13 +732,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let p = params(&catalog, &fields);
     let Some(key) = preview_key(app, &p) else { return };
     let Some(open) = app.cut_dialog.as_mut() else { return };
-    if open.shown.as_ref() == Some(&key) {
-        return;
-    }
-    // A program shown from other settings, art or selection is no longer the one OK would write.
+    // A program shown from other settings, art or selection is no longer the one OK would write, even
+    // when the preview shown is still the current one.
     let stale = open.transcript.as_ref().is_some_and(|made| *made != key);
     if stale {
         open.transcript = None;
+    }
+    if open.shown.as_ref() == Some(&key) {
+        if stale {
+            set_field(app, TRANSCRIPT, None);
+        }
+        return;
     }
     open.shown = Some(key);
     match app.session.execute("cut.preview", &p) {

@@ -469,6 +469,8 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     assert!(export(&across(1.04), width(1.04), Language::Gpgl).is_ok());
     assert!(matches!(export(&along(1.06), length(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
     assert!(export(&along(1.04), length(1.04), Language::Gpgl).is_ok());
+    // The writer multiplies 1.15 mm by 10 and rounds it up to 12 units (1.2 mm).
+    assert!(matches!(export(&across(1.15), width(1.15), Language::Gpgl), Err(Error::PastLimits(_))));
     // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
     assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
     assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
@@ -480,6 +482,29 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     let silhouette = Language::Silhouette(Generation::Cameo4);
     assert!(matches!(export(&along(1.08), length(1.08), silhouette), Err(Error::PastLimits(_))));
     assert!(export(&along(1.06), length(1.06), silhouette).is_ok());
+    // The writer multiplies 1.025 mm by 20 and rounds it up to 21 units (1.05 mm).
+    assert!(matches!(export(&along(1.025), length(1.025), silhouette), Err(Error::PastLimits(_))));
     // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
     assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
+}
+
+#[test]
+fn an_export_checks_the_media_with_the_job_origin_offsets() {
+    // A 25.4 mm line across and one along 30 mm of media, then moved 10 mm by the job's origin.
+    let across = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let along = poly(1, &[(0.0, 0.0), (0.0, 72.0)], false);
+    let media = Limits { media_width_mm: Some(30.0), media_length_mm: Some(30.0), ..Limits::default() };
+    let export = |line: &Node, language: Language, right: f64, down: f64| {
+        let mut plan = plan(&[line], &Options { limits: media, language, ..Options::default() }).unwrap();
+        plan.job.origin_right_mm = right;
+        plan.job.origin_down_mm = down;
+        encode(&plan).map(|_| ())
+    };
+    for language in [Language::Gpgl, Language::Silhouette(Generation::Cameo4)] {
+        assert!(export(&across, language, 0.0, 0.0).is_ok());
+        assert!(matches!(export(&across, language, 10.0, 0.0), Err(Error::PastLimits(_))), "{language:?}");
+        assert!(matches!(export(&along, language, 0.0, 10.0), Err(Error::PastLimits(_))), "{language:?}");
+    }
+    // HP-GL does not write the offsets.
+    assert!(export(&across, Language::Hpgl, 10.0, 10.0).is_ok());
 }
