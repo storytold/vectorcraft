@@ -378,6 +378,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
     ("directory", Location::Folder),

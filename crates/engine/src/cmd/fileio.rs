@@ -254,6 +254,8 @@ mod tests_dwgimport;
 #[cfg(test)]
 mod tests_dxfimport;
 #[cfg(test)]
+mod tests_dxfxref;
+#[cfg(test)]
 mod tests_hpgl;
 #[cfg(test)]
 mod tests_metafile;

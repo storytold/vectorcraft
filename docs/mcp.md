@@ -880,7 +880,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
-| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension), binary CGM (`.cgm`, and a binary CGM of any extension), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
+| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
 | `save_file` | `{path?, compress?, version?, preview?, precision?, options?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 5) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), `preview: true` embeds a PNG of the first artboard, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out, live effects are kept, and exporting `vectorcraft` never changes the document's path. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
 | `add_text` | `{text, x?, y?, width?, height?, fit?, fitMinPercent?, path?, mode?, pathEffect?, size?, font?, color?, justify?, vertical?}` | Point type at (x, y) (`justify`: `left`, `center` or `right` starts, centres or ends each line on x); area type with `width`/`height` (`fit`: `none`, `autoHeight`, `shrinkText`, as `text.areaOptions`); or `path` + `mode` (`area`/`onPath`) to flow text in or along a path, with `pathEffect` for type on a path (`rainbow`, `skew`, `3dRibbon`, `stairStep`, `gravity`; SVG export writes type on a path with any effect other than `rainbow` as outlines, with a warning). An invalid effect is rejected before editing. `justify` (also `auto`, `justifyAll`) aligns the paragraphs of every kind, as `text.setStyle` does later. `vertical: true` uses the existing vertical writing mode for every kind (default `false`, horizontal). Returns `{id}`, with `overflow: true` when the text doesn't fit its frame or path. |
@@ -7637,16 +7637,38 @@ it is for a solid past its limits. In rendered mode the effect draws its solid a
 by every light. With `shadow` and `shade` both on, every light with an intensity above 0 casts shadows on the solid and on the
 effect's shadow plane, drawn in the image; with either off, none does. `render` then also takes
 `quality` (`"low"`, `"medium"` or `"high"`: 1, 2 × 2 or 3 × 3 samples a pixel, default `"medium"`, VectorCraft's own
-values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi) and
-`background` (`"transparent"`, the default, or `"white"`). A quality whose samples would pass 16,777,216 pixels
+values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi),
+`background` (`"transparent"`, the default, or `"white"`) and `colorModel` (`"document"`, the default, for RGB
+pixels in every document; `"grayscale"` for the Rec. 709 luma of each pixel; or `"bitmap"` for an image with two
+pixel values). The color model applies after the background. Grayscale leaves each pixel's transparency as it is.
+Bitmap makes each pixel black or white with `"white"`, and black or transparent with `"transparent"`, where a dark
+pixel at least half covered is black and every other pixel is transparent. In a CMYK document the `"document"` image
+is made in RGB and is converted as raster effect images are when a PDF export converts colors; Grayscale and Bitmap
+images are stored as 8-bit gray PNGs, with an 8-bit alpha channel unless every pixel is opaque. A quality whose
+samples would pass 16,777,216 pixels
 takes fewer, and an image past that limit at one sample a pixel draws the shaded faces. The shaded faces are also
 drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
-the eye, for solids painted with a gradient, a pattern, graphics, an
-opacity below 100% or a blending mode other than Normal, and for a later geometry effect that reshapes paths but
-leaves images unchanged. Extrude & Bevel and Inflate check the top fill and the strokes they build solids from; Rotate
+the eye, for solids painted with a gradient, a pattern or graphics, for a group member whose opacity mask or blending
+mode applies to its solid, and for a later geometry effect that reshapes paths but leaves images unchanged. A solid
+painted below 100% opacity or in a blending mode other than Normal draws its own image in that opacity and blending
+mode. An object or group whose solids are all opaque in Normal blending draws one image with its shadows. When any
+solid is see-through or blended, each solid draws an image of its own, in the order of the fills and strokes, lit and
+shadowed as in the one image, and with `shadow` and `shade` on, a light above 0% intensity, and the bounds of the
+solids' shadows (widened by the shadow's blur plus 5% of the solids' largest size, VectorCraft's own value) falling on the plane, the shadow plane draws first, in an image for each run of solids in the same
+opacity and blending mode. With `shade` off, every light at 0% intensity, or those bounds missing the plane, no shadow
+plane is drawn. A plane image counts toward the 16-image limit even when no shadow shows in it. An effect on one
+fill or stroke under the same conditions draws the shadow plane in images of its own, behind every fill and stroke of
+the object unless the background is white. A solid at 0% opacity draws nothing, casts no shadow, and is left out of
+the image's mesh budget and choice between one image and several. Its mesh points do not set the image's extent, but
+its shape still counts in the shared bounds the effect's projection uses, so it can change the image's size. The images share the
+16,777,216-pixel limit and the renderer's work limit, past 16 images (VectorCraft's own value) the shaded faces are
+drawn, and with `background: "white"` one white rectangle goes behind them all. On one fill or stroke, the rectangle
+stays at that paint's position, followed by the plane images and solids' images. Extrude & Bevel and Inflate check the
+top fill and the strokes they build solids from; Rotate
 checks every fill and stroke, since it draws a plane for each. Revolve on a group draws every member's surface in one
-image and checks each member's surface fill or stroke; Revolve on a fill or stroke draws that fill's or stroke's
-surface as an image under the effects after it. The status bar and
+image and checks each member's surface fill or stroke; a visible member's surface below 100% opacity, its own opacity
+included, or in a blending mode other than Normal draws the shaded faces. Revolve on a fill or stroke draws that
+fill's or stroke's surface as an image under the effects after it. The status bar and
 the command result's `warning` field report when the shaded faces are drawn instead. A `render` that is not an
 object, another key, another value, and `render` on Extrude & Bevel (Classic), Revolve (Classic) or Rotate (Classic)
 are refused before the document changes. In wireframe mode the graphics' art is not checked against the graphics
@@ -7656,9 +7678,10 @@ limits, so art too complex for the shaded surface does not refuse the wireframe.
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"wireframe"}}}}}
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"rendered","quality":"high","background":"white"}}}}}
+{"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"item":null,"params":{"render":{"mode":"rendered","colorModel":"grayscale"}}}}}
 ```
 
-The 3D and Materials panel's Render Settings › Raster Settings dialog sets resolution and background on the objects
+The 3D and Materials panel's Render Settings › Raster Settings dialog sets resolution, color model and background on the objects
 selected when the dialog opened. OK applies the changes in one undo step and records nothing when nothing changes.
 When there are changes to apply, OK keeps the dialog open with the reason while its document is not active, after it was reverted or had an Undo,
 a Redo or a canceled edit that put back an earlier state, if one of those objects was changed, deleted, locked or hidden, or while another edit is in progress.
@@ -9158,16 +9181,20 @@ The Profile list holds the built-in variable-width profiles (`uniform`, `lens`, 
 (no undo step). `stroke.widthProfile.list` returns every row (`id`, `label`, `builtIn`, `points` as `[t, left,
 right]`) and `current`, the selected stroke's profile (`"custom"` when it isn't listed).
 `stroke.widthProfile.add {name?}` saves the selected stroke's variable width (default name "Width Profile N"),
-`stroke.widthProfile.delete {name?}` removes a saved one (default: the selected stroke's; built-ins can't be deleted)
-and `stroke.widthProfile.reset` removes every saved one and puts the built-ins back in their first order.
+`stroke.widthProfile.delete {name?}` removes a saved one (default: the selected stroke's; built-ins can't be deleted),
+`stroke.widthProfile.rename {name, to}` renames a saved one in its place in the list (built-ins can't be renamed; an
+empty, taken or unchanged name is refused, and a change of case alone is allowed) and `stroke.widthProfile.reset`
+removes every saved one and puts the built-ins back in their first order. Strokes keep their widths when a profile is
+renamed or deleted.
 `stroke.widthProfile.move {name, to}` moves a built-in or saved profile, named by its id or label, to place `to` among
 the rows after Uniform (0 is right after Uniform); Uniform stays first, and a `to` past the last row is refused. The
-order is kept with the preferences, and a profile saved later goes to the end of the list. `stroke.set {profile}`
-takes a built-in id or a saved name.
+order is kept with the preferences, a renamed profile keeps its place, and a profile saved later goes to the end of
+the list. `stroke.set {profile}` takes a built-in id or a saved name.
 In the app, the footer of the Profile drop-down (in the Stroke panel, the Control bar and the Properties panel) runs
-the same three commands: Add to Profiles asks for a name first, Delete Profile removes the selected stroke's saved
-profile, and Reset Profiles asks for confirmation. Right-clicking a saved profile's row offers Delete Profile for it,
-and dragging any row but Uniform's moves it.
+the add, delete and reset commands: Add to Profiles asks for a name first, Delete Profile removes the selected
+stroke's saved profile, and Reset Profiles asks for confirmation. Right-clicking a saved profile's row offers
+Rename… and Delete Profile for it; Rename… opens a field over the row, and Enter renames the profile. Dragging any row
+but Uniform's moves it.
 
 ```json
 {"name":"run_command","arguments":{"command":"stroke.widthProfile.add","params":{"name":"Ribbon"}}}
@@ -13057,7 +13084,7 @@ place (see CGM import) but can't be written.
 ## DXF import
 
 `document.open` reads ASCII DXF drawings of any version (by content or the `.dxf` extension), and `file.place`
-places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers}`
+places one as a group. Both take `dxf: {layout, unit, scale, fit, fitTo, scaleLineweights, center, mergeLayers, xrefPaths}`
 (all optional). `document.dxfInfo` reads a drawing without opening it: its `version`, drawing `units`, `layouts`
 (`Model` first, then the paper layouts), `layers`, and the default ratio (`unit`, `scale`: the drawing at 1:1 in its
 own unit; unitless metric drawings read millimetres, imperial ones inches). A ratio is 1 `unit` of the art = `scale`
@@ -13083,6 +13110,40 @@ lines of its visible edges (closed when every edge is visible), and a polygon me
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
 vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
+
+External references draw the DXF or DWG drawings they name, where they are inserted. A reference's file is looked
+for at its stored path (a relative one from the folder of the drawing that names it), with `\` read as a folder
+separator, then by its file name in that folder. Its model space comes in at its `$INSBASE`, scaled from its drawing
+unit to the host's, as a symbol named after the reference; its layers, linetypes, text styles and blocks are named
+`<reference>|<name>` (its linetypes, text styles and blocks replace copies the host saved), and its dashes keep its own `$LTSCALE`. Its layer `0` is not
+renamed: art on it takes the layer of the insert that places the reference. References nest up to
+8 deep, and the blocks of each referenced drawing nest up to 8 deep within it, as the imported drawing's do; a reference back to a drawing that holds it (by any path to that file), and an overlay inside a referenced
+drawing, are not followed. One import reads at most 64 referenced drawings and 256 MB, and looks for at most 256 references at their stored paths, found or not
+(VectorCraft's own limits; a path `xrefPaths` gives is read past the 256 lookups, within the others). A reference that isn't found, is too large or can't be read is left out with a warning naming
+it, and the DXF Import Options dialog lists it with Locate…. A drawing placed by the user shows its warnings in the status bar ("Placed with 2 notes: …", each warning in the
+message's hover), and a drawing with no art left to place names the warnings in its error. `dxf.xrefPaths: {name: path}` reads a reference (by its name, `Plan|Doors` for one nested in `Plan`) from another
+file, a relative path from the working folder. `document.dxfInfo` lists `xrefs: [{name, path, found, checked}]`, `found`
+being the file found at the stored path, or `null`: it does not read the file or apply `xrefPaths`, so the import can
+still leave out a file it lists (one past the 256 MB allowance, or one that can't be read). It looks for at most 256
+references with a stored path, as the import does; the rest are listed with `checked: false` and `found: null`, which
+means the file was not looked for, not that it is missing. A referenced drawing's raster images link to the files its
+own image definitions name, a relative path found from that drawing's folder. A layer the host saved for a nested
+reference (`Plan|Rooms|Walls`) at the default lineweight draws at the `$LWDEFAULT` of the drawing that defines it
+(`rooms.dxf`). The DXF Import Options
+dialog lists the drawing's own references and the nested ones its preview did not find; a nested reference that was
+found has no row. Locate… picks the drawing for a listed reference. A reference shows as found once the preview has read
+its drawing; a file that isn't there, isn't a drawing or is past the allowance shows as not found. Until the preview
+finishes, a reference's status comes only from looking for a file at its stored path, so a file that is there shows as
+found even when the preview later finds that it isn't a drawing it can read. A reference nested more than 8 deep, or
+one whose full name (`Plan|Rooms`) is longer than 512 bytes, is left out with a warning before its path is read, and
+neither Locate… nor `xrefPaths` brings it in, even when the dialog lists it. OK waits while a
+Locate… picker is open, and takes the drawing it gave. The dialog reads located files in the file access scope it was
+opened in, so a request confined to fewer files than that scope gets an error when it sets the dialog's `xrefPaths`.
+Where files are read off the UI thread, the preview reads the references on a background job and Cancel closes the
+dialog at once. A change to the layout or a located file starts its preview at once; a preview of earlier choices still
+running is left to end, and while one is, a further change waits for it. Elsewhere (the web, `VECTORCRAFT_SYNC_OPEN`)
+the preview reads the references on the UI thread, and Cancel and Escape wait
+for that read.
 
 DWG drawings (by content or the `.dwg` extension) open, place and answer `document.dxfInfo` the same way, with the
 same `dxf` options, in builds with a DWG decoder (not web builds or FreeBSD on 64-bit ARM): craft-dwg converts the drawing to DXF (acadrust 0.6.6, MPL-2.0) and the DXF reader reads that.
@@ -13673,7 +13734,9 @@ Horizontal Scale.
 `document.open` and `file.place` read QuickDraw pictures, versions 1 and 2 (`.pct`, `.pic`, and `.pict`, which is
 VectorCraft's own name for them), into one artboard, the picture's frame in points, and one layer. A file holds 512 bytes
 of application data before the picture; a picture without them reads too. A version 2 picture also opens by its content
-under any name. Opcodes and their data lengths follow Apple's
+under any name except one ending in `.txt`, which goes to the text importer. When the application data starts with
+another format's signature, such as a PDF header, that format's reader reads the file instead of the picture reader, and
+`file.place` still sends a name ending in `.txt` to the text importer. Opcodes and their data lengths follow Apple's
 [Opcodes in Pictures](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-461.html) and
 [Version and Header Opcodes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-459.html):
 
@@ -13736,7 +13799,7 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
 
 `document.open` and `file.place` read the first picture of a binary Computer Graphics Metafile (ISO/IEC 8632-3,
 `.cgm`) into one artboard, the picture's VDC extent, and one layer. A binary CGM also opens by its content under any
-name. A picture with a metric scale keeps its size; one without it is scaled so that its longer side is 576 pt
+name except one ending in `.txt`, which goes to the text importer. A picture with a metric scale keeps its size; one without it is scaled so that its longer side is 576 pt
 (8 inches). The extent's first corner is the picture's bottom left, so an extent that starts at the top left turns the
 picture over.
 

@@ -307,6 +307,11 @@ fn acds(bytes: &[u8]) -> Vec<(i32, String)> {
     a
 }
 
+/// Binary data for a synthetic square REGION with handle 2A.
+pub(super) fn square_acds(lo: f64, hi: f64) -> Vec<(i32, String)> {
+    acds(&sab(&sat(&[square(lo, hi)], None)))
+}
+
 #[test]
 fn binary_data_in_the_acdsdata_section_reads_alike() {
     let bytes = sab(&sat(&square_with_hole(), None));

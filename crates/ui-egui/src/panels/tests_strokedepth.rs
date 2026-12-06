@@ -443,6 +443,98 @@ fn dropdown_row_menu_deletes_saved_profiles_only() {
     assert!(panel.app().session.profile_entries().any(|e| e.id == "wave"), "the built-ins stay");
 }
 
+/// A saved row's menu offers Rename…, which opens a field over the row; Enter renames the profile in the library. A
+/// built-in row offers no Rename…, and a name the library refuses leaves the profile as it was.
+#[test]
+fn dropdown_row_menu_renames_saved_profiles_only() {
+    use craft::ui::contract::Role;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Other"})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 2.0, "right": 9.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Mine"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+    let saved = |panel: &crate::tests::panel_harness::Panel| -> Vec<String> {
+        panel.app().session.prefs.width_profiles.iter().map(|p| p.name.clone()).collect()
+    };
+    panel.click_role("Profile", Role::COMBO_BOX);
+
+    panel.secondary_click("Wave");
+    assert!(!panel.shows_role("Rename…", Role::MENU_ITEM), "a built-in can't be renamed");
+    panel.key(Key::Escape, Modifiers::NONE);
+
+    // A taken name is refused, and the profile keeps its name.
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Mine");
+    panel.click_menu_item("Rename…");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Other");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Other", "Mine"], "a taken name is refused");
+    let status = panel.app().ui.status.clone();
+    assert!(status.contains("already called Other"), "the status bar says why: {status}");
+    // The arrow keys preview the row with that name as before.
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Other"), "a refused rename leaves the keys alone");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Mine"));
+
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Mine");
+    assert!(panel.shows_role("Rename…", Role::MENU_ITEM), "a saved profile offers Rename…");
+    panel.click_menu_item("Rename…");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Ribbon");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Other", "Ribbon"], "Enter renames the saved profile");
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "the stroke's profile shows its new name");
+
+    // Renaming a profile the stroke doesn't use leaves the stroke and the document alone.
+    let undo_depth = panel.app().session.doc().unwrap().history.undo.len();
+    if !panel.shows("Other") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Other");
+    panel.click_menu_item("Rename…");
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "opening the field previews nothing");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Lace");
+    panel.key(Key::Space, Modifiers::NONE);
+    panel.type_text(" Edge");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Lace Edge", "Ribbon"]);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "the Enter that renames applies nothing");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "leaving the list applies nothing");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo_depth, "renaming records no undo step");
+
+    // Enter on an unchanged name ends the rename and applies nothing; the arrow keys then step the list again.
+    if !panel.shows("Lace Edge") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Lace Edge");
+    panel.click_menu_item("Rename…");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Lace Edge", "Ribbon"]);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "an unchanged name applies nothing");
+    assert!(panel.shows("Lace Edge"), "the list stays open");
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Wave"), "the arrow keys preview rows again");
+}
+
 #[test]
 fn dropdown_rows_drag_to_a_new_place_below_uniform() {
     use craft::ui::contract::Role;
