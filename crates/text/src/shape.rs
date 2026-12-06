@@ -758,7 +758,8 @@ pub(crate) fn shape_runs(
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
-        one_fallback_face(db, &primary, pmap.as_ref(), text.get(a..b).unwrap_or_default(), st.digits, &mut cache);
+        let upper = st.all_caps || st.small_caps.is_some();
+        one_fallback_face(db, &primary, pmap.as_ref(), text.get(a..b).unwrap_or_default(), st.digits, upper, &mut cache);
         let mut boundary = craft::font_catalog::SegmentBoundary::new(primary.id(), level_at(a));
         // A grapheme cluster (a letter and its marks, an emoji sequence) is set in one face.
         for (i, cluster) in text[a..b].grapheme_indices(true) {
@@ -1151,12 +1152,15 @@ const MAX_SPAN_FALLBACKS: usize = 8;
 /// BIZ UDMincho while the kana and kanji round it stayed in Shippori Mincho. The faces tried are the
 /// ones the clusters fall back to, in the span's order (so a span its first fallback covers keeps
 /// it). Clusters no font covers in full don't count; with no face covering the others, each keeps its own.
+/// Under All Caps or Small Caps (`upper`) the face taken must also have the capitals the shaper
+/// draws for the clusters' letters.
 fn one_fallback_face<'t>(
     db: &FontDb,
     primary: &Arc<FontFace>,
     pmap: Option<&Charmap<'_>>,
     text: &'t str,
     digits: Digits,
+    upper: bool,
     cache: &mut std::collections::HashMap<&'t str, Arc<FontFace>>,
 ) {
     if pmap.is_none() {
@@ -1194,7 +1198,8 @@ fn one_fallback_face<'t>(
             return;
         }
         tried.push(f.id());
-        if falling.iter().all(|c| drawn_chars(c, digits).all(|ch| f.covers(ch))) {
+        let covers = |ch: char| f.covers(ch) && (!upper || ch.to_uppercase().all(|u| f.covers(u)));
+        if falling.iter().all(|c| drawn_chars(c, digits).all(covers)) {
             for c in &falling {
                 cache.insert(c, f.clone());
             }

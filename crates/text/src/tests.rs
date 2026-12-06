@@ -1091,6 +1091,35 @@ fn a_partly_covered_cluster_does_not_keep_a_run_in_several_fallbacks() {
     assert_eq!(ids.get(2), Some(&first.id()), "the letter of the partly covered cluster keeps its face: {:?}", names());
 }
 
+/// Under All Caps a run's fallback characters don't move to a face that lacks the capital the
+/// shaper draws: here the first font has Deseret long i and its capital, the second has the
+/// lowercase letter and U+F0002 but not the capital, so the letter stays in the first font.
+#[test]
+fn all_caps_keeps_a_fallback_face_that_has_the_capital() {
+    use crate::test_fonts::repeat_font;
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(repeat_font("Onecapstest First", &[('\u{10428}', 'a'), ('\u{10400}', 'A')]).unwrap());
+    db.add_font(repeat_font("Onecapstest Second", &[('\u{10428}', 'a'), ('\u{F0002}', 'B')]).unwrap());
+    let first = db.face("Onecapstest First", "Regular").unwrap();
+    let second = db.face("Onecapstest Second", "Regular").unwrap();
+    let primary = db.face("Source Sans 3", "Regular").unwrap();
+    let fallback = |c| db.fallback_for(c, primary.id()).map(|f| f.id());
+    if fallback('\u{10428}') != Some(first.id()) || fallback('\u{F0002}') != Some(second.id()) {
+        eprintln!("skipped: another loaded font has Deseret or U+F0002");
+        return;
+    }
+    let faces = |all_caps: bool| -> Vec<u32> {
+        let st = CharStyle { all_caps, ..style(20.0) };
+        layout(&db, &point("\u{10428}\u{F0002}", st)).glyphs.iter().map(|g| g.font_id).collect()
+    };
+    let names = |ids: &[u32]| ids.iter().map(|id| db.face_by_id(*id).map(|f| f.family.clone())).collect::<Vec<_>>();
+    let ids = faces(true);
+    assert_eq!(ids, vec![first.id(), second.id()], "{:?}", names(&ids));
+    // Without All Caps the second font has both characters, and both come from it.
+    let ids = faces(false);
+    assert_eq!(ids, vec![second.id(), second.id()], "{:?}", names(&ids));
+}
+
 #[test]
 fn multiple_runs_and_styles() {
     let mut t = point("", style(10.0));
