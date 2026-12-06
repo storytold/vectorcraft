@@ -1,10 +1,10 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
-use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline};
+use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 #[cfg(test)]
 use super::raster::RASTERIZED;
 use super::raster::{
     DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, filter_region,
-    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin,
+    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, panned_exactly_whole,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
@@ -69,14 +69,18 @@ impl Renderer {
     /// raster holds at most [`PIXEL_BUDGET`] pixels and [`crate::MAX_RASTER_SIDE`] a side: content
     /// over the budget is cropped to the view (content with a [`Kept`] image to its window) when
     /// every effect only looks nearby, and content still over either limit is rendered at a lower
-    /// resolution. A whole raster at full resolution is cached while the object, the
-    /// zoom and what the content reads ([`Inputs`]) stay the same (panning only moves it), and
-    /// while interacting after the content only moved ([`Self::move_pixel_content`]). A cropped or
-    /// lower-resolution raster is cached while the object, the zoom and what the content reads stay
-    /// the same and a pan keeps the view inside the rect it was made for ([`PixelEntry::view`]): the
-    /// view, and for a raster cropped to it that is made again at the same zoom and rotation, outside
-    /// a drag and for content without a [`Kept`] image, the view with [`pan_margin`] around it. A
-    /// lower-resolution one is kept resampled to the view's pixels ([`Self::resampled`]).
+    /// resolution. A raster of the whole content is cached while the object, the zoom and what the
+    /// content reads ([`Inputs`]) stay the same (panning only moves it, and at a lower resolution
+    /// only by whole view and output pixels with the same output linear coefficients and the same
+    /// raster origin, scale and size as a fresh render, [`PixelEntry::pan`]), and at full resolution
+    /// while interacting after the content only moved ([`Self::move_pixel_content`]). One at a
+    /// lower resolution draws through its copy resampled
+    /// to the view's pixels ([`Self::draw_kept`]). A cropped raster is cached while the object, the
+    /// zoom and what the content reads stay the same and a pan keeps the view inside the rect it
+    /// was made for ([`PixelEntry::view`]): the view, and for a raster cropped to it that is made
+    /// again at the same zoom and rotation, outside a drag and for content without a [`Kept`] image,
+    /// the view with [`pan_margin`] around it. A cropped one at a lower resolution is kept
+    /// resampled to the view's pixels ([`Self::resampled`]).
     /// While dragging, content without such a raster to draw renders within [`DRAG_PIXEL_BUDGET`]
     /// pixels and is not cached, except content cropped to the view whose raster can move: its
     /// raster covers the view with [`pan_margin`] around it, and the drag's later frames move it with
@@ -156,8 +160,14 @@ impl Renderer {
             Some(m) if !fits => full.intersect(room.inflate(m, m)),
             _ => full,
         };
-        let (x0, y0) = (region.x0.floor(), region.y0.floor());
-        let (rw, rh) = ((region.x1 - x0).max(1.0), (region.y1 - y0).max(1.0));
+        // The origin and the sizes, rounded to 2^-20 device pixels, keep the raster's place, dimensions
+        // and filter scale stable across whole-pixel pans that leave rounding error in the view. Origin
+        // ties round to even steps, so whole-pixel shifts round alike across zero. Origins of 2^32 pixels
+        // or more in magnitude are kept as they are. Size fractions round ties away from zero.
+        let snap_origin = |v: f64| if v.abs() < 4_294_967_296.0 { (v * 1_048_576.0).round_ties_even() / 1_048_576.0 } else { v };
+        let round_size = |v: f64| v.trunc() + (v.fract() * 1_048_576.0).round() / 1_048_576.0;
+        let (x0, y0) = (snap_origin(region.x0).floor(), snap_origin(region.y0).floor());
+        let (rw, rh) = (round_size((region.x1 - x0).max(1.0)), round_size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
         let k = (PIXEL_BUDGET / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
@@ -173,11 +183,13 @@ impl Renderer {
             let (aw, ah) = (around.width().ceil() + 1.0, around.height().ceil() + 1.0);
             (DRAG_PIXEL_BUDGET / (aw * ah)).sqrt().min(side / aw).min(side / ah).min(1.0)
         });
-        // The cached raster: of the whole content at full size at this zoom, else of this view (and
-        // the margin around it).
+        // The cached raster: of the whole content at this zoom (at full size, or at a lower
+        // resolution when an effect looks anywhere in the object), else of this view (and the margin
+        // around it).
+        let entire = fits || margin.is_none();
         let whole = fits && k >= 1.0;
         self.stats.view_sized += usize::from(!whole);
-        let in_view = (!whole).then(|| ViewCrop::of(f.view, room));
+        let in_view = (!entire).then(|| ViewCrop::of(f.view, room));
         let stamp = self.stamp;
         let channels = match f.ink.base() {
             Ink::Cmy => effects::pixel::Channels::CmyPlane,
@@ -197,7 +209,18 @@ impl Renderer {
         });
         let interacting = f.opts.interacting;
         let in_place = |e: &PixelEntry| match e.view {
-            None => whole,
+            None => e.pan.map_or(whole, |(pan, output_pan, output_linear)| {
+                let p = f.view * e.anchor;
+                entire
+                    && panned_exactly_whole(pan, f.view)
+                    && output_linear == linear_key(f.output)
+                    && panned_exactly_whole(output_pan, f.output)
+                    && e.k.to_bits() == k.to_bits()
+                    && f64::from(e.image.width()) == w
+                    && f64::from(e.image.height()) == h
+                    && (p.x + e.rel.0).round() == x0
+                    && (p.y + e.rel.1).round() == y0
+            }),
             Some(v) => !whole && (e.valid.is_some() || v.serves(f.view, screen)),
         };
         // A raster a drag kept draws during a drag, while what the frame shows of the content lies
@@ -229,7 +252,7 @@ impl Renderer {
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
-            draw_scaled(ctx, image, at, k);
+            self.draw_kept(ctx, f, key, screen, (image, at, k));
             return;
         }
         // During a drag, content without a raster to draw renders within the drag's budget (#2558).
@@ -368,6 +391,10 @@ impl Renderer {
             Some((image, x, y)) => (image, x, y, 1.0),
             None => (image, x0, y0, k),
         };
+        // A raster of the whole content at a lower resolution is kept whole for pans, and drawn
+        // through its copy resampled to the view's pixels ([`Self::draw_kept`]).
+        let low = key.is_some() && in_view.is_none() && k < 1.0 && content.kept.is_none_or(|k| k.shared) && !drag_keep;
+        let mut kept_low = None;
         // A cancelled export drew part of the content: that raster isn't kept for later frames.
         if !vectorcraft_doc::cancel::is_cancelled()
             && let Some(((key, made), inputs)) = key.zip(made).zip(inputs)
@@ -386,8 +413,10 @@ impl Renderer {
                 rel,
                 k,
                 image: image.clone(),
-                view: in_view,
+                view: (!whole && !low).then(|| ViewCrop::of(f.view, room)),
                 valid,
+                pan: low.then(|| (f.view.translation(), f.output.translation(), linear_key(f.output))),
+                shown: None,
                 made,
                 inputs,
                 moved,
@@ -395,8 +424,8 @@ impl Renderer {
                 image_left_out,
                 stamp,
             };
-            self.pixel_fx.insert(key, entry);
-            self.trim_fx_rasters(FX_RASTER_BUDGET);
+            self.keep_pixel_content(key, entry);
+            kept_low = low.then_some(key);
         }
         // An image over the limits was drawn at a frame's resolution: its raster is kept. The
         // placements of a copied image each draw their own (`Kept::shared`).
@@ -406,7 +435,66 @@ impl Renderer {
                 *kept.image.borrow_mut() = Some(KeptImage::Raster(image.clone(), place, failed, image_left_out));
                 if f.view == call { draw_scaled(ctx, image, (x0, y0), k) } else { draw_placed(ctx, image, call * place) }
             }
-            None => draw_scaled(ctx, image, (x0, y0), k),
+            None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
+        }
+    }
+
+    /// Keep `entry` for `key` and trim the cache, deferring trimming for a whole raster at a lower
+    /// resolution until [`Self::draw_kept`] draws it.
+    fn keep_pixel_content(&mut self, key: (usize, usize, Ink), entry: PixelEntry) {
+        let low = entry.pan.is_some();
+        self.pixel_fx.insert(key, entry);
+        if !low {
+            self.trim_fx_rasters(FX_RASTER_BUDGET);
+        }
+    }
+
+    /// Draw `(image, at, k)` as [`draw_scaled`] draws `image` at `at`, `1 / k` device pixels a
+    /// pixel. When it is the raster kept for `key` of the whole content at a lower resolution
+    /// ([`PixelEntry::pan`]), in the frame `f` onto `screen`, its copy resampled to the device
+    /// pixels of a frame through the same view ([`PixelEntry::shown`]) is drawn instead, made again
+    /// for a frame it does not serve. A copy that alone exceeds [`FX_RASTER_BUDGET`] is not made;
+    /// the raster draws scaled. When the cache exceeds its budget, [`Self::trim_fx_rasters`]
+    /// replaces a frame's whole rasters with their view copies before it evicts that frame's
+    /// entries, least recently drawn frames first.
+    /// A raster that covers none of `screen`'s pixels draws scaled.
+    fn draw_kept(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        key: Option<(usize, usize, Ink)>,
+        screen: Rect,
+        (image, at, k): (std::sync::Arc<vello_cpu::Pixmap>, (f64, f64), f64),
+    ) {
+        let Some((key, e)) = key.and_then(|key| self.pixel_fx.get(&key).filter(|e| e.pan.is_some()).map(|e| (key, e))) else {
+            return draw_scaled(ctx, image, at, k);
+        };
+        let p = f.view * e.anchor;
+        if let Some((_, copy, rel)) = e.shown.as_ref().filter(|(v, ..)| v.serves(f.view, screen)) {
+            draw_scaled(ctx, copy.clone(), ((p.x + rel.0).round(), (p.y + rel.1).round()), 1.0);
+            return;
+        }
+        let covered = Rect::new(at.0, at.1, at.0 + f64::from(image.width()) / k, at.1 + f64::from(image.height()) / k).intersect(screen);
+        let (w, h) = (covered.x1.ceil() - covered.x0.floor(), covered.y1.ceil() - covered.y0.floor());
+        if w * h * 4.0 > FX_RASTER_BUDGET as f64 {
+            if let Some(e) = self.pixel_fx.get_mut(&key) {
+                e.shown = None;
+            }
+            self.trim_fx_rasters(FX_RASTER_BUDGET);
+            return draw_scaled(ctx, image, at, k);
+        }
+        match self.resampled(f, image.clone(), at, k, screen) {
+            Some((copy, x, y)) => {
+                if let Some(e) = self.pixel_fx.get_mut(&key) {
+                    e.shown = Some((ViewCrop::of(f.view, screen), copy.clone(), (x - p.x, y - p.y)));
+                }
+                self.trim_fx_rasters(FX_RASTER_BUDGET);
+                draw_scaled(ctx, copy, (x, y), 1.0);
+            }
+            None => {
+                self.trim_fx_rasters(FX_RASTER_BUDGET);
+                draw_scaled(ctx, image, at, k);
+            }
         }
     }
 
@@ -512,26 +600,38 @@ impl Renderer {
     }
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
-    /// color settings, the edge smoothing, whether dashed strokes draw as solid lines, the document's raster effects resolution (which a
-    /// Rasterize or De-Interlace anywhere in the content follows), the knockout `n` inherits and,
-    /// while `n` holds the isolated group, isolation mode; the pattern definitions, symbols and
-    /// brush library it reads; for images and placed documents their pixels and files, the
-    /// layer's Dim Images and the options they are drawn with (with
+    /// color settings, the render mode ([`crate::RenderOptions::precise`]), the edge smoothing mode,
+    /// the hidden objects and the instance left out during symbol editing, whether guides and
+    /// template layers are left out, the guide color and style, whether Layer Options show on
+    /// screen, whether dashed strokes draw as solid lines,
+    /// the document's raster effects resolution (which a Rasterize or De-Interlace anywhere in the
+    /// content follows), the knockout `n` inherits and, while `n` holds the isolated group,
+    /// isolation mode; the pattern definitions, symbols and brush library it reads; for images and
+    /// placed documents their pixels and files, the layer's Dim Images, whether images show in
+    /// Outline mode ([`Self::shows_outline_images`]) and the options they are drawn with (with
     /// [`crate::RenderOptions::kept_images_only`], also which pixels and undecodable notes the
-    /// image store holds); for type the fonts and the hyphenation exceptions, whether overprinting shows
-    /// ([`crate::proof::overprints`]) and Document Setup's substitution highlights; and the
-    /// plug-ins installed, with the names of the document's swatches and patterns and its pattern
-    /// definitions (a plug-in's painted pieces can name them), when an object in it has a plug-in
-    /// effect, and when it shows symbol or pattern art and an object in the document's symbol or
-    /// pattern art has one.
+    /// image store holds); for content that holds placed documents, shows symbol art or uses
+    /// brushed strokes, whether placed documents draw from background bitmaps
+    /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
+    /// how many bitmaps are ready ([`crate::placed_document::generation`]); for type the fonts and the
+    /// hyphenation exceptions, whether overprinting shows ([`crate::proof::overprints`]) and
+    /// Document Setup's substitution highlights; and the plug-ins installed, with the names of the
+    /// document's swatches and patterns and its pattern definitions (a plug-in's painted pieces
+    /// can name them), when an object in the content has a plug-in effect, when it uses brushed
+    /// strokes and an object in the document's brush art has one, and when it shows symbol or
+    /// pattern art and an object in the document's symbol or pattern art has one.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         let mut h = DefaultHasher::new();
-        (doc.cms, f.opts.anti_alias.threshold(), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
-        // Cached effects on containers can include paths made into guides.
-        f.opts.hide_guides.hash(&mut h);
+        (doc.cms, f.opts.precise, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits()).hash(&mut h);
+        // Cached effects on containers can include paths made into guides, drawn in the guide
+        // color and style, template layers, and sublayers drawn as their Layer Options show them.
+        let o = f.opts;
+        (o.hide_guides, o.guide, o.hide_templates, o.skip_templates, o.dim_templates).hash(&mut h);
         // Cached effects can include dashed strokes drawn as solid lines.
         f.opts.solid_dashes.hash(&mut h);
+        f.hidden_inputs.hash(&mut h);
+        f.opts.isolated.and_then(|_| f.doc.symbol_edit.as_ref()?.instance).hash(&mut h);
         if let Some((isolated, path)) = self.isolation_path(f)
             && n.id != isolated
             && path.contains(&n.id)
@@ -547,11 +647,19 @@ impl Renderer {
         if reads.images {
             let o = f.opts;
             (doc.images, self.dim_images.map(f32::to_bits), o.smooth_images, o.image_mips, o.trace_views, o.progressive_placed).hash(&mut h);
+            self.shows_outline_images(f).hash(&mut h);
             o.trace_source.as_deref().hash(&mut h);
             o.mark_undecoded_images.hash(&mut h);
             // With only kept pixels drawn, a raster is made again once the store holds more pixels
             // or notes an image as undecodable.
             o.kept_images_only.then(|| crate::images::store().added()).hash(&mut h);
+        }
+        if reads.placed_documents {
+            let progressive = crate::placed_document::progressive_bitmaps(f);
+            progressive.hash(&mut h);
+            if f.opts.progressive_placed {
+                crate::placed_document::generation().hash(&mut h);
+            }
         }
         if reads.brushes {
             self.brushes.library_key(f.doc, self.stamp).hash(&mut h);
@@ -566,7 +674,7 @@ impl Renderer {
             // Color bitmap glyphs are sampled as images are (`draw_glyph_image`).
             (vectorcraft_text::layout_inputs(), crate::proof::overprints(f.opts), highlights, o.smooth_images).hash(&mut h);
         }
-        if reads.plugins || (doc.plugins && (reads.symbols || reads.patterns)) {
+        if reads.plugins || (reads.brushes && self.brushes.has_plugins()) || (doc.plugins && (reads.symbols || reads.patterns)) {
             (effects::plugin_revision(), doc.names, doc.patterns).hash(&mut h);
         }
         Inputs { reads, key: h.finish(), _doc: doc }
@@ -621,27 +729,46 @@ impl Renderer {
         d
     }
 
-    /// Drop the least recently drawn shadow and filtered-content rasters beyond `budget` bytes
-    /// ([`FX_RASTER_BUDGET`]).
+    /// Trim the shadow and filtered-content entries to `budget` bytes ([`FX_RASTER_BUDGET`]), one
+    /// frame stamp at a time from the least recently drawn: replace that stamp's whole rasters that
+    /// have view copies with those copies, then, while the entries still exceed the budget, evict
+    /// that stamp's entries, reduced ones included.
     pub(super) fn trim_fx_rasters(&mut self, budget: usize) {
-        let shadows = self.shadows.iter().map(|(k, e)| (e.stamp, false, *k, e.bytes()));
-        let pixels = self.pixel_fx.iter().map(|(k, e)| (e.stamp, true, *k, e.bytes()));
-        let mut all: Vec<_> = shadows.chain(pixels).collect();
-        let mut total: usize = all.iter().map(|e| e.3).sum();
+        let mut total: usize = self.shadows.values().map(|e| e.bytes()).sum::<usize>() + self.pixel_fx.values().map(|e| e.bytes()).sum::<usize>();
         if total <= budget {
             return;
         }
+        let shadows = self.shadows.iter().map(|(k, e)| (e.stamp, false, *k));
+        let pixels = self.pixel_fx.iter().map(|(k, e)| (e.stamp, true, *k));
+        let mut all: Vec<_> = shadows.chain(pixels).collect();
         all.sort_unstable_by_key(|e| e.0);
-        for (_, pixel, key, bytes) in all {
-            if total <= budget {
-                break;
+        for group in all.chunk_by(|a, b| a.0 == b.0) {
+            for &(_, pixel, key) in group {
+                if total <= budget {
+                    return;
+                }
+                if pixel
+                    && let Some(e) = self.pixel_fx.get_mut(&key).filter(|e| e.pan.is_some())
+                    && let Some((view, copy, rel)) = e.shown.take()
+                {
+                    total -= raster_bytes(&e.image);
+                    e.image = copy;
+                    e.k = 1.0;
+                    e.rel = rel;
+                    e.view = Some(view);
+                    e.pan = None;
+                }
             }
-            if pixel {
-                self.pixel_fx.remove(&key);
-            } else {
-                self.shadows.remove(&key);
+            for &(_, pixel, key) in group {
+                if total <= budget {
+                    return;
+                }
+                if pixel {
+                    total -= self.pixel_fx.remove(&key).map_or(0, |e| e.bytes());
+                } else {
+                    total -= self.shadows.remove(&key).map_or(0, |e| e.bytes());
+                }
             }
-            total -= bytes;
         }
     }
 

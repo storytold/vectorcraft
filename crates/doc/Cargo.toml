@@ -34,6 +34,8 @@ serde_json = { workspace = true }
 sha2 = { version = "0.10", default-features = false }
 thiserror = { workspace = true }
 chrono = { workspace = true }
+# Field text in Devanagari, Gujarati and other Unicode digits (`units`).
+craft-i18n = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }

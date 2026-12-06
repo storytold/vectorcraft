@@ -49,7 +49,7 @@ commands:
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -57,7 +57,11 @@ commands:
                   $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for k from 1 to $GATE_SHARDS; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file
   ci doctests     the doctests of each shard's crates, one cargo command per shard
-  ci checks       the ci steps other than the tests, the doctests and the i18n report
+  ci after-archive
+                  ci doctests, then the tests built without the bundled fonts
+                  (no-bundled-fonts-tests), for the gate's build job
+  ci checks       the ci steps other than the tests, the doctests, the i18n report and
+                  no-bundled-fonts-tests
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
                   or builds with other features in its shard than in the whole workspace
   corpus [--download | --affinity | --scripts]
@@ -100,6 +104,7 @@ fn main() -> ExitCode {
         Some("ci") if rest.first() == Some(&"shard") => cmd_ci_shard(),
         Some("ci") if rest.first() == Some(&"archive") => cmd_ci_archive(),
         Some("ci") if rest.first() == Some(&"doctests") => cmd_ci_doctests(),
+        Some("ci") if rest.first() == Some(&"after-archive") => cmd_ci_after_archive(),
         Some("ci") if rest.first() == Some(&"checks") => cmd_ci_checks(),
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
@@ -465,8 +470,9 @@ fn cmd_ci_shard() -> Result<(), String> {
 ///
 /// In a leg that saves the cache, the library and binary tests' builds record their units in
 /// `CRAFT_CACHE_UNITS` (xtask/src/cache_units.rs), xtask's own build included, and the
-/// integration tests' builds do not, so the saved entry holds every dependency and
-/// dev-dependency the tests build with and none of the integration tests' executables.
+/// integration tests' builds do not. The trim keeps an unrecorded unit built during the job, so
+/// once the archives are written this deletes the integration tests' executables, and the saved
+/// entry holds every dependency and dev-dependency the tests build with and none of them.
 fn cmd_ci_archive() -> Result<(), String> {
     let var = |key: &str| {
         std::env::var(key).ok().filter(|v| !v.is_empty()).ok_or_else(|| format!("ci archive: {key} is not set (the gate workflow sets it)"))
@@ -479,9 +485,10 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
+    let mut integration = Vec::new();
     for (units, r) in archive_builds(&checked) {
         let (c, what) = test_build(&r, units);
-        if units { cache_units::run(c, &what)? } else { run(c, &what)? }
+        if units { cache_units::run(c, &what)? } else { integration.extend(cache_units::run_unrecorded(c, &what)?) }
     }
     for (i, (shard, r)) in checked.iter().zip(archived).enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
@@ -500,6 +507,7 @@ fn cmd_ci_archive() -> Result<(), String> {
         let what = format!("cargo nextest archive {} ({}) --archive-file {}", r.targets.shown(), shards::names(&r.crates), file.display());
         run(c, &what)?;
     }
+    cache_units::drop_units(&integration);
     Ok(())
 }
 
@@ -541,8 +549,8 @@ fn test_build(r: &shards::Run, units: bool) -> (Command, String) {
 }
 
 /// `cargo xtask ci doctests`: the doctests of each shard's crates, one cargo command per shard
-/// with the crates `ci shard` runs them for, after `ci archive` (the shared gate's
-/// `after-archive-command`). Every command runs before the first error is returned.
+/// with the crates `ci shard` runs them for, after `ci archive`. Every command runs before the
+/// first error is returned.
 fn cmd_ci_doctests() -> Result<(), String> {
     let mut result = Ok(());
     for s in shards::assigned()?.iter().filter(|s| s.part.is_none_or(|p| p.is_first())) {
@@ -551,10 +559,32 @@ fn cmd_ci_doctests() -> Result<(), String> {
     result
 }
 
-/// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`], for the shared gate's
-/// `lint` leg.
+/// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
+/// the workspace crates they build without the bundled fonts; `ci checks` leaves them out.
+const BUILD_JOB_STEPS: [&str; 1] = ["no-bundled-fonts-tests"];
+
+/// `cargo xtask ci after-archive`: the shared gate's `after-archive-command`. It runs `ci
+/// doctests`, then the [`BUILD_JOB_STEPS`].
+fn cmd_ci_after_archive() -> Result<(), String> {
+    run_steps(&after_archive_steps())
+}
+
+/// The steps of [`cmd_ci_after_archive`].
+fn after_archive_steps() -> Vec<Step> {
+    let mut steps: Vec<Step> = vec![("doctests", Box::new(cmd_ci_doctests))];
+    steps.extend(ci_steps().into_iter().filter(|(name, _)| BUILD_JOB_STEPS.contains(name)));
+    steps
+}
+
+/// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`] and [`BUILD_JOB_STEPS`], for
+/// the shared gate's `lint` leg.
 fn cmd_ci_checks() -> Result<(), String> {
-    run_steps(&ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name)).collect::<Vec<_>>())
+    run_steps(&checks_steps())
+}
+
+/// The steps of [`cmd_ci_checks`].
+fn checks_steps() -> Vec<Step> {
+    ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name) && !BUILD_JOB_STEPS.contains(name)).collect()
 }
 
 /// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
@@ -604,21 +634,28 @@ fn ci_steps() -> Vec<Step> {
         (
             "no-bundled-fonts",
             Box::new(|| {
-                // vectorcraft-text as embedders that bring their own fonts build it.
-                let mut c = cargo();
-                c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts"]);
-                run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")?;
-                // The egui panels and the MCP server as such an embedder builds them: nothing turns
-                // the fonts back on.
+                // The egui panels and the MCP server as an embedder that brings its own fonts
+                // builds them: nothing turns the fonts back on.
                 libraries_without_bundled_fonts()?;
-                // The panels without their interface faces lint clean and still bind every family
-                // they draw in.
+                // The panels without their interface faces lint clean.
                 let mut c = cargo();
                 c.args(["clippy", "-p", "vectorcraft-ui-egui", "--no-default-features", "--all-targets", "--", "-D", "warnings"]);
-                run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings")?;
+                run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings")
+            }),
+        ),
+        (
+            "no-bundled-fonts-tests",
+            Box::new(|| {
+                // vectorcraft-text as such an embedder builds it, and the panels without their
+                // interface faces still bind every family they draw in. In a leg that saves the
+                // cache the builds record their units (xtask/src/cache_units.rs), so the entry
+                // keeps the workspace crates built without the fonts.
+                let mut c = cargo();
+                c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts"]);
+                cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")?;
                 let mut c = cargo();
                 c.args(["test", "-p", "vectorcraft-ui-egui", "--no-default-features", "--test", "install_fonts"]);
-                run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts")
+                cache_units::run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts")
             }),
         ),
         ("pdf-deps", Box::new(|| pdf_deps::run(&root()))),
@@ -757,5 +794,17 @@ mod tests {
         let archived = archived_runs(&real).unwrap();
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
+    }
+
+    #[test]
+    fn the_build_job_runs_the_tests_without_bundled_fonts_and_the_lint_leg_the_rest() {
+        let names = |steps: Vec<Step>| steps.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(after_archive_steps()), ["doctests", "no-bundled-fonts-tests"]);
+        let checks = names(checks_steps());
+        assert!(checks.contains(&"no-bundled-fonts"), "{checks:?}");
+        assert!(!checks.contains(&"no-bundled-fonts-tests"), "{checks:?}");
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        assert!(workflow.contains("after-archive-command: cargo xtask ci after-archive\n"), "ci.yml's after-archive-command");
+        assert!(workflow.contains("lint-command: cargo xtask ci checks\n"), "ci.yml's lint-command");
     }
 }

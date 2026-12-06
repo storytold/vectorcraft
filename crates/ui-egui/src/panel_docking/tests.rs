@@ -1351,7 +1351,8 @@ fn a_tab_menus_stock_items_start_at_the_panel_items_check_column() {
 }
 
 /// With Auto-Collapse Iconic Panels on, the popover the Gradient panel's stop chip opens from the panel's flyout leaves
-/// the flyout open while it shows; once it closes, a click away from the flyout still closes it.
+/// the flyout open while it shows; once it closes, a click away from the flyout still closes it, and a press away from
+/// both closes the popover and the flyout together.
 #[test]
 fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     let mut h = Harness::new();
@@ -1385,4 +1386,17 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     assert_eq!(h.app.ui.open_panel, flyout, "closing the popover leaves the flyout open");
     h.click(h.canvas().center());
     assert_eq!(h.app.ui.open_panel, None, "a click away from the flyout still closes it");
+
+    // With the popover open again, one press away from both closes the popover and the flyout.
+    h.app.run("window.panel", json!({"panel": "gradient"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout opens again");
+    h.click(chip.center());
+    h.frames(3);
+    assert!(popover_open(&h), "the chip opens the stop popover again");
+    assert_eq!(h.app.ui.open_panel, flyout, "the flyout stays open while the popover shows");
+    h.click(h.canvas().center());
+    h.frames(2);
+    assert!(!popover_open(&h), "a press away closes the popover");
+    assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
 }
