@@ -637,7 +637,8 @@ pub(super) fn extent(parts: &[Arc<Node>]) -> Option<Rect> {
 /// which can be wider than the type is. The node keeps no layout: the document's type is measured
 /// when it opens. Any other object's box is its visual box.
 ///
-/// `made_only` matches made type with the page's type by this box; `plan` doesn't match by it yet.
+/// `made_only` matches made type with the page's type by this box ([`matched_box`] lays type on a
+/// path out too); `plan` doesn't match by it yet.
 /// The page comparison's type areas use it for every file's layers, those `plan` fills included.
 pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
     if let NodeKind::Text(t) = &node.kind
@@ -651,6 +652,25 @@ pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
         return laid.visual_bounds();
     }
     node.visual_bounds()
+}
+
+/// The box made type is matched with the page's type by in `made_only`: [`drawn_box`], but for type
+/// on a path, its visual box (its path's) joined with the box of its glyphs laid out in the fonts
+/// the import has (grown by their strokes). The glyphs stand off the path by their size: outside
+/// the path's box round the outside of a circle, under it where they hang from a path, above a
+/// shallow arc. The path's box stays in, so where the layout spaces the glyphs tighter than the page
+/// does, the page's type the path's box held is still held. The node keeps no layout. The page
+/// comparison's type areas keep [`drawn_box`].
+pub(super) fn matched_box(node: &Node) -> Option<Rect> {
+    if let NodeKind::Text(t) = &node.kind
+        && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+    {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyphs = Some(laid.bounds).filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite());
+        let o = node.appearance.outset().max(t.char_stroke_outset());
+        return vectorcraft_geom::union_opt(node.visual_bounds(), glyphs.map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)));
+    }
+    drawn_box(node)
 }
 
 #[cfg(test)]
