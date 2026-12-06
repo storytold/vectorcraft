@@ -139,7 +139,10 @@ Every size is checked before it is allocated (`Limits`): 64 MiB of input, 256 Mi
 2_000_000 cubic segments of built path geometry, strings of at most 1_048_576 bytes. The
 inflated stream is capped before it grows. A child list spends its length from the object
 budget before it is walked, including a zero id and an entry the cycle or depth check then
-skips. Graphic style attribute lists also spend their length before traversal. A compound path's children spend the same object budget and the same geometry budget
+skips. Each inherited or nested style visit spends one unit, and attribute lists spend
+their length before traversal. Local text frames, font properties and graphic style pairs
+are decoded once per source record. Each instance keeps its transform and overrides.
+A compound path's children spend the same object budget and the same geometry budget
 as any other path, before their points are allocated. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
 run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
 already read.

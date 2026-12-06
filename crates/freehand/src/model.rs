@@ -168,6 +168,11 @@ struct Builder<'a> {
     /// Cubic segments still allowed. Starts at `Limits::max_geometry`.
     geometry: usize,
     notes: BTreeMap<String, usize>,
+    // Cache only local data by source record. Parent transforms and style overrides
+    // are applied separately on each visit. Record sizes are charged by the parser.
+    frames: HashMap<u32, [f64; 4]>,
+    fonts: HashMap<u32, (&'a str, Option<f64>)>,
+    style_parts: HashMap<u32, StylePick>,
     styles: HashMap<u32, (u32, u32, u32)>,
     text_styles: HashMap<u32, (&'a str, f64, Rgba)>,
     stack: Vec<u32>,
@@ -190,6 +195,9 @@ impl<'a> Builder<'a> {
             // record is charged again each time its geometry is built.
             geometry: limits.max_geometry,
             notes: BTreeMap::new(),
+            frames: HashMap::new(),
+            fonts: HashMap::new(),
+            style_parts: HashMap::new(),
             styles: HashMap::new(),
             text_styles: HashMap::new(),
             stack: Vec::new(),
@@ -287,7 +295,7 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         let mut rectangles = HashMap::new();
         for (name, value) in pairs {
-            if self.raw.text(*name) != "pages" {
+            if self.raw.property_name(*name) != "pages" {
                 continue;
             }
             let ids = self.list(*value);
@@ -382,7 +390,7 @@ impl<'a> Builder<'a> {
                 }
                 Ok(out)
             }
-            Step::Text(text) => Ok(self.text_item(text, matrix).into_iter().collect()),
+            Step::Text(text) => Ok(self.text_item(id, text, matrix).into_iter().collect()),
             Step::Image => {
                 self.note("placed images were left out");
                 Ok(Vec::new())
@@ -568,12 +576,16 @@ impl<'a> Builder<'a> {
         self.one(group, mul(matrix, local))
     }
 
-    fn text_item(&mut self, text: &crate::records::TextRec, matrix: Matrix) -> Option<Item> {
+    fn text_item(&mut self, id: u32, text: &crate::records::TextRec, matrix: Matrix) -> Option<Item> {
         let m = mul(matrix, self.xform(text.xform));
-        let left = prop_num(&text.props, 0x134C).unwrap_or(0.0);
-        let top = prop_num(&text.props, 0x13DC).unwrap_or(0.0);
-        let width = prop_num(&text.props, 0x140C).unwrap_or(0.0).abs();
-        let height = prop_num(&text.props, 0x131C).unwrap_or(0.0).abs();
+        let [left, top, width, height] = *self.frames.entry(id).or_insert_with(|| {
+            [
+                prop_num(&text.props, 0x134C).unwrap_or(0.0),
+                prop_num(&text.props, 0x13DC).unwrap_or(0.0),
+                prop_num(&text.props, 0x140C).unwrap_or(0.0).abs(),
+                prop_num(&text.props, 0x131C).unwrap_or(0.0).abs(),
+            ]
+        });
         let origin = apply(m, [left, top]);
         let runs = self.runs(text.text, text.attrs);
         if runs.iter().all(|r| r.text.is_empty()) {
@@ -664,15 +676,15 @@ impl<'a> Builder<'a> {
         if let Some(font_id) = prop_ref(props, 0x16C1)
             && let Some(Rec::Props(font_props)) = self.raw.get(font_id)
         {
+            let (family, point_size) = *self.fonts.entry(font_id).or_insert_with(|| {
+                let name = prop_text(self.raw, font_props, 0x0E11);
+                let family = if name.is_empty() { prop_text(self.raw, font_props, 0x0E39) } else { name };
+                (family, prop_num(font_props, 0x0E24))
+            });
             if font.is_empty() {
-                font = prop_text(self.raw, font_props, 0x0E11);
+                font = family;
             }
-            if font.is_empty() {
-                font = prop_text(self.raw, font_props, 0x0E39);
-            }
-            if size.is_none() {
-                size = prop_num(font_props, 0x0E24);
-            }
+            size = size.or(point_size);
         }
         let resolved = (
             if font.is_empty() { "Times" } else { font },
@@ -751,6 +763,8 @@ impl<'a> Builder<'a> {
         if !seen.insert(id) {
             return Ok(());
         }
+        // Nested and inherited styles can also be shared by many distinct roots.
+        self.spend_work(1)?;
         let picked = self.peek_style(id);
         if let Some(attrs) = picked.attrs {
             self.attributes(attrs, fill, stroke, contents, depth, seen)?;
@@ -775,7 +789,10 @@ impl<'a> Builder<'a> {
 
     /// Fill, stroke and content-fill ids on one style record. Read while the record is borrowed,
     /// then applied after the borrow ends.
-    fn peek_style(&self, id: u32) -> StylePick {
+    fn peek_style(&mut self, id: u32) -> StylePick {
+        if let Some(&picked) = self.style_parts.get(&id) {
+            return picked;
+        }
         let mut picked = StylePick::default();
         match self.raw.get(id) {
             Some(Rec::Pairs { pairs, .. }) => self.scan_pairs(pairs, &mut picked),
@@ -786,15 +803,13 @@ impl<'a> Builder<'a> {
             Some(Rec::FilterStyle { style }) => picked.filter = Some(*style),
             _ => {}
         }
+        self.style_parts.insert(id, picked);
         picked
     }
 
     fn scan_pairs(&self, pairs: &[(u32, u32)], picked: &mut StylePick) {
         for (name, value) in pairs {
-            if self.raw.name(*name) != "MName" {
-                continue;
-            }
-            match self.raw.text(*name) {
+            match self.raw.property_name(*name) {
                 "fill" => picked.fill = Some(*value),
                 "stroke" => picked.stroke = Some(*value),
                 "contents" if *value != 0 => picked.contents = Some(*value),
@@ -1308,7 +1323,7 @@ fn ord(a: f64, b: f64) -> (f64, f64) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct StylePick {
     fill: Option<u32>,
     stroke: Option<u32>,
@@ -1332,6 +1347,10 @@ enum Step<'a> {
 }
 
 impl RawFile {
+    fn property_name(&self, id: u32) -> &str {
+        if self.name(id) == "MName" { self.text(id) } else { "" }
+    }
+
     fn text(&self, id: u32) -> &str {
         match self.get(id) {
             Some(Rec::Str(s)) => s,
@@ -1391,9 +1410,13 @@ mod tests {
         };
         let matrix = [0.0, -2.0, 30.0, -1.0, 0.5, 40.0];
         let mut builder = Builder::new(&file, &Limits::default());
-        let Some(Item::Text(t)) = builder.text_item(&column, matrix) else { panic!("text") };
+        let Some(Item::Text(t)) = builder.text_item(4, &column, matrix) else { panic!("text") };
         let corner = [t.x + t.axes[0] * t.width + t.axes[2] * t.height, t.y + t.axes[1] * t.width + t.axes[3] * t.height];
         assert_eq!(corner, apply(matrix, [90.0, -60.0]));
+        let Some(Item::Text(other)) = builder.text_item(4, &column, IDENTITY) else { panic!("second instance") };
+        assert_eq!((other.width, other.height), (t.width, t.height));
+        assert_ne!(other.axes, t.axes);
+        assert_eq!(builder.frames.len(), 1);
     }
     #[test]
     fn shared_attributes_cost_work_once_per_uncached_style() {
@@ -1406,7 +1429,7 @@ mod tests {
             fallback: None,
             recs: vec![Rec::List { ids: vec![0, 0] }, style(), style()],
         };
-        let mut builder = Builder::new(&file, &Limits { max_items: 3, ..Limits::default() });
+        let mut builder = Builder::new(&file, &Limits { max_items: 4, ..Limits::default() });
         builder.styles(2).expect("first lookup fits");
         builder.styles(2).expect("cached lookup fits");
         assert!(builder.styles(3).is_err());
@@ -1468,5 +1491,52 @@ mod tests {
             assert!(custom.width.is_finite() && custom.width >= 0.0);
             assert_eq!(custom, builder.stroke_of(3).unwrap());
         }
+    }
+    #[test]
+    fn shared_font_keeps_each_character_styles_overrides() {
+        let reference = |id, num| Prop { kind: 2, id, num };
+        let size = |id, points| Prop { kind: 0, id, num: points << 16 };
+        let file = RawFile {
+            version: 11,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                Rec::Str("Shared".into()),
+                Rec::Props(vec![reference(0x0E39, 1), size(0x0E24, 12u32)]),
+                Rec::Props(vec![reference(0x16C1, 2), size(0x1734, 18u32)]),
+                Rec::Props(vec![reference(0x16C1, 2)]),
+            ],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let first = builder.text_style(3);
+        let second = builder.text_style(4);
+        assert_eq!(first.0, "Shared");
+        assert_eq!(second.0, first.0);
+        assert!(first.1 > second.1);
+        assert_eq!(builder.fonts.len(), 1);
+    }
+
+    #[test]
+    fn shared_parent_paint_is_resolved_once_with_independent_child_overrides() {
+        let file = RawFile {
+            version: 11,
+            names: ["MName", "MName", "PropLst", "PropLst", "PropLst"].map(Into::into).to_vec(),
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                Rec::Str("fill".into()),
+                Rec::Str("stroke".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(1, 6), (2, 7)] },
+                Rec::Pairs { parent: 3, pairs: vec![(1, 8)] },
+                Rec::Pairs { parent: 3, pairs: vec![(2, 9)] },
+            ],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        assert_eq!(builder.styles(4).unwrap(), (8, 7, 0));
+        assert_eq!(builder.styles(5).unwrap(), (6, 9, 0));
+        assert_eq!(builder.style_parts.len(), 3);
     }
 }
