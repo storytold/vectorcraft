@@ -78,6 +78,9 @@ pub struct PluginPanel {
     pub selection_at: Option<f64>,
     /// The installation of the plug-in that answered ([`Plugin::serial`]).
     pub serial: u64,
+    /// Whether its `open` event failed while a plug-in run held the documents: it is sent again
+    /// once the run ends ([`show`]).
+    pub retry_open: bool,
 }
 
 /// The id of plug-in `plugin`'s panel (`plugin:org.example.shapes`).
@@ -248,6 +251,8 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
         v.selection_at = Some(now);
     }
     send(app, id, json!({ "type": "selection" }));
+    // The panel was drawn before the answer came: drawn again, it shows it.
+    ctx.request_repaint();
 }
 
 /// Takes into `values` the values of the fields of `panel` (an answer, or a row or group in it,
@@ -319,8 +324,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
         Text::new(tl!("This plug-in is no longer installed.")).shade(Shade::Muted).show(ui);
         return;
     };
-    if !app.ui.plugin_panels.contains_key(&id) {
+    // Asked what it shows when drawn for the first time since it opened, and again once a run that
+    // held the documents when it was asked has ended.
+    let busy = app.session.plugin_calls_open();
+    let ask = app.ui.plugin_panels.get(&id).is_none_or(|v| v.retry_open && !busy);
+    if ask {
         send(app, &id, json!({ "type": "open" }));
+        if let Some(v) = app.ui.plugin_panels.get_mut(&id) {
+            v.retry_open = busy && v.error.is_some();
+        }
     }
     let Some(view) = app.ui.plugin_panels.get(&id).cloned() else { return };
     let (mut values, mut groups) = (view.values, view.groups);
@@ -349,6 +361,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, panel: &str) {
     });
     if let Some(v) = app.ui.plugin_panels.get_mut(&id) {
         (v.values, v.groups) = (values, groups);
+    }
+    // The answers came after the panel was drawn: drawn again, it shows them.
+    if !events.is_empty() {
+        ui.ctx().request_repaint();
     }
     send_all(app, &id, events);
     if let Some((target, extensions)) = pick {

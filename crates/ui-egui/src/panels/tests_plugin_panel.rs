@@ -370,38 +370,48 @@ fn a_number_field_sends_its_value_once_the_edit_commits() {
     assert_eq!(panel.app().run_count - before, 1, "sent once the gesture ends");
 }
 
+// Each test that installs a plug-in of its own gives it an id of its own: tests in one process
+// share the plug-in registry, and installing replaces a plug-in with the same id.
+const BOUNDS: &str = "test.ui.bounds";
+
+fn draw_bounds(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(BOUNDS));
+}
+
 /// An `int` field with fractional bounds sends only whole numbers within them.
 #[test]
 fn an_int_field_stays_within_fractional_bounds() {
     let mut app = app_with_rect();
     // The answer gives no value, so the field keeps what was sent.
     let count = json!({"type": "int", "id": "count", "label": "Count", "min": 1.2, "max": 9.8});
-    install(&mut app, NUMBER, &json!({"panel": {"items": [count]}}));
-    app.run("window.pluginPanel", json!({"id": NUMBER})).unwrap();
-    let mut panel = Panel::new(app, draw_number);
+    install(&mut app, BOUNDS, &json!({"panel": {"items": [count]}}));
+    app.run("window.pluginPanel", json!({"id": BOUNDS})).unwrap();
+    let mut panel = Panel::new(app, draw_bounds);
     for (typed, sent) in [("0", 2), ("100", 9)] {
         panel.type_into("Count", typed);
-        assert_eq!(panel.app().ui.plugin_panels[NUMBER].values["count"], json!(sent), "{typed}");
+        assert_eq!(panel.app().ui.plugin_panels[BOUNDS].values["count"], json!(sent), "{typed}");
     }
 }
+
+const ORDER: &str = "test.ui.order";
 
 /// The events of one pass, a field's change and then a button's click, are both sent, in that
 /// order; one that fails stops the rest.
 #[test]
 fn the_events_of_one_pass_are_all_sent_in_order() {
     let mut app = app_with_rect();
-    let manifest = tpl::panel(NUMBER, ALLOWLIST, "[]");
+    let manifest = tpl::panel(ORDER, ALLOWLIST, "[]");
     let clicked = r#"{"panel":{"items":[{"type":"text","text":"Clicked"}]}}"#;
     put(&mut app, tpl::when_given_else(&manifest, tpl::Given::Input, r#""event":{"target":"go","type":"click"}"#, clicked, r#"{"panel":{}}"#));
     let events = vec![json!({"type": "change", "target": "name", "value": "Stem"}), json!({"type": "click", "target": "go"})];
     let before = app.run_count;
-    plugin_panel::send_all(&mut app, NUMBER, events.clone());
+    plugin_panel::send_all(&mut app, ORDER, events.clone());
     assert_eq!(app.run_count - before, 2, "the change and the click");
-    assert_eq!(app.ui.plugin_panels[NUMBER].panel["items"][0]["text"], json!("Clicked"), "the click went last");
+    assert_eq!(app.ui.plugin_panels[ORDER].panel["items"][0]["text"], json!("Clicked"), "the click went last");
 
-    install(&mut app, NUMBER, &json!({"error": "No."}));
+    install(&mut app, ORDER, &json!({"error": "No."}));
     let before = app.run_count;
-    plugin_panel::send_all(&mut app, NUMBER, events);
+    plugin_panel::send_all(&mut app, ORDER, events);
     assert_eq!(app.run_count - before, 1, "the failed change stops the click");
 }
 
@@ -450,6 +460,8 @@ fn a_panel_that_asks_is_sent_a_selection_event_when_the_selection_changes() {
     panel.advance(1.0);
     panel.app().run("select.none", json!({})).unwrap();
     assert_eq!(events(&mut panel), 1);
+    // The answer came after the panel was drawn: another frame is asked for, to draw it.
+    assert!(panel.ctx().has_requested_repaint(), "no frame asked for to draw the answer");
     panel.app().run("select.all", json!({})).unwrap();
     assert_eq!(events(&mut panel), 0, "too soon");
     panel.advance(0.3);
@@ -481,6 +493,12 @@ fn a_panel_that_asks_is_sent_a_selection_event_when_the_selection_changes() {
     assert_eq!(events(&mut quiet), 0);
 }
 
+const SHOWN: &str = "test.ui.shown";
+
+fn draw_shown(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(SHOWN));
+}
+
 /// Fields the answer gives no value have the value they show: an unchecked checkbox, an empty text
 /// field, 0 within a number field's bounds. A dropdown with none picked has none, and so does an
 /// `int` whose bounds hold no whole number.
@@ -495,11 +513,17 @@ fn fields_without_a_value_have_the_value_they_show() {
         {"type": "int", "id": "none", "label": "None", "min": 1.2, "max": 1.8},
         {"type": "choice", "id": "shape", "label": "Shape", "options": ["Square", "Circle"]},
     ]);
-    install(&mut app, FIELDS, &json!({"panel": {"items": items}}));
-    app.run("window.pluginPanel", json!({"id": FIELDS})).unwrap();
-    let panel = Panel::new(app, draw_fields);
-    let values = Value::Object(panel.app().ui.plugin_panels[FIELDS].values.clone());
+    install(&mut app, SHOWN, &json!({"panel": {"items": items}}));
+    app.run("window.pluginPanel", json!({"id": SHOWN})).unwrap();
+    let panel = Panel::new(app, draw_shown);
+    let values = Value::Object(panel.app().ui.plugin_panels[SHOWN].values.clone());
     assert_eq!(values, json!({"outline": false, "title": "", "size": 4.5, "count": 0}));
+}
+
+const HUGE: &str = "test.ui.huge";
+
+fn draw_huge(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(HUGE));
 }
 
 /// An `int` field whose bounds lie beyond the whole numbers an `i64` holds sends nothing: no value
@@ -508,11 +532,44 @@ fn fields_without_a_value_have_the_value_they_show() {
 fn an_int_field_with_bounds_beyond_i64_sends_nothing() {
     let mut app = app_with_rect();
     let count = json!({"type": "int", "id": "count", "label": "Count", "min": 1e20, "max": 2e20});
-    install(&mut app, NUMBER, &json!({"panel": {"items": [count]}}));
-    app.run("window.pluginPanel", json!({"id": NUMBER})).unwrap();
-    let mut panel = Panel::new(app, draw_number);
+    install(&mut app, HUGE, &json!({"panel": {"items": [count]}}));
+    app.run("window.pluginPanel", json!({"id": HUGE})).unwrap();
+    let mut panel = Panel::new(app, draw_huge);
     panel.type_into("Count", "5");
-    assert_eq!(panel.app().ui.plugin_panels[NUMBER].values.get("count"), None);
+    assert_eq!(panel.app().ui.plugin_panels[HUGE].values.get("count"), None);
+}
+
+const HELD: &str = "test.ui.held";
+
+fn draw_held(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::tidy(app);
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(HELD));
+}
+
+/// A panel first drawn while a plug-in run holds the documents asks its plug-in again once the run
+/// ends.
+#[test]
+fn a_panel_opened_while_a_run_holds_the_documents_asks_once_it_ends() {
+    let mut app = app_with_rect();
+    let filter = "test.ui.held.filter";
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest = format!(r#"{{"id":"{filter}","name":"Test {filter}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
+    let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    install(&mut app, HELD, &json!({"panel": {"items": [{"type": "text", "text": "Ready"}]}}));
+    app.run("window.pluginPanel", json!({"id": HELD})).unwrap();
+    vectorcraft_engine::cmd::plugin::FilterRun::begin_calls(&mut app.session, "plugin.run", &json!({"id": filter})).unwrap();
+    let mut panel = Panel::new(app, draw_held);
+    assert!(panel.app().ui.plugin_panels[HELD].error.is_some(), "refused while the run holds the documents");
+    assert!(!panel.shows("Ready"));
+    panel.frame();
+    assert!(!panel.shows("Ready"), "not asked again while the run holds them");
+    panel.app().session.end_plugin_calls();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Ready"), "asked again once the run ended");
+    assert_eq!(panel.app().ui.plugin_panels[HELD].error, None);
+    vectorcraft_plugins::registry::remove(filter);
 }
 
 const DRAFT: &str = "test.ui.draft";

@@ -656,6 +656,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     if s.batch_stash.is_some() {
         return Err(bad(C, "a panel event runs on its own, not as a step of a batch or an action"));
     }
+    // What it kept ends when it was removed since, in this session or another one. The stamp is read
+    // before the plug-in is looked up, so a removal between the two leaves what it keeps stale.
+    let removed = str_param(p, "id").map_or(0, registry::removed_at);
     let plugin = plugin_by_id(C, p)?;
     let m = plugin.manifest();
     if m.kind != Kind::Panel {
@@ -695,8 +698,6 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     if event != panel::Event::Selection && !s.plugin_calls_open() {
         s.settle_for_plugin_run()?;
     }
-    // What it kept ends when it was removed since, in this session or another one.
-    let removed = registry::removed_at(&m.id);
     let state = s.panel_states.get(&m.id).filter(|(at, _)| *at == removed).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
     let may = m.permissions();
     let (targets, document_data) = match s.active() {

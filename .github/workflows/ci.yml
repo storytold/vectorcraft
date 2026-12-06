@@ -29,12 +29,6 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      # The example plug-ins under crates/plugins are crates of their own, built for
-      # wasm32-unknown-unknown and not workspace members, so unreached-rs has no module tree for them.
-      unreached-rs-allow: |
-        **/fixtures/**
-        crates/plugins/example/**
-        crates/plugins/example-panel/**
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       # A cold build of every shard's tests (the nightly run, or any run after a toolchain or

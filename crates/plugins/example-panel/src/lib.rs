@@ -177,7 +177,8 @@ fn csv_text(bytes: &[u8]) -> Result<String, String> {
 /// `#`, `@` or `%` (visibility, image and graph variables). Each row is `{name, values}`: its first
 /// cell when the header's is `name`, else `Row <n>` (`Row <n> (2)` and so on when another row has
 /// that name), and its cell under each column. More than [`MAX_COLUMNS`] columns or [`MAX_ROWS`]
-/// rows, two rows the file gives the same name, or a quoted cell that isn't closed, is an error.
+/// rows, two rows the file gives the same name, two text columns with the same name, or a quoted
+/// cell that isn't closed, is an error.
 fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = records(text, separator(text))?.into_iter();
@@ -192,6 +193,11 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
         .collect();
     if columns.len() > MAX_COLUMNS {
         return Err(format!("the file has {} text columns; this panel places at most {MAX_COLUMNS}", columns.len()));
+    }
+    // Each column becomes a text variable, and variable names must differ.
+    let mut headers = std::collections::BTreeSet::new();
+    if let Some((_, c)) = columns.iter().find(|(_, c)| !headers.insert(c.as_str())) {
+        return Err(format!("the file has more than one column \"{c}\""));
     }
     let lines: Vec<Vec<String>> = lines.collect();
     if lines.len() > MAX_ROWS {
@@ -231,8 +237,14 @@ fn table(text: &str) -> Result<(Vec<String>, Vec<Value>), String> {
 /// quotes, else a comma. A record of white space and commas alone is blank.
 fn separator(text: &str) -> char {
     let (mut quoted, mut tab, mut seen) = (false, false, false);
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
+            // A doubled quote in a quoted cell is a quote the cell holds.
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                seen = true;
+            }
             '"' => quoted = !quoted,
             '\t' if !quoted => tab = true,
             '\n' | '\r' if !quoted => {
@@ -364,5 +376,21 @@ mod tests {
         assert!(table("Title\n\"Alice\nBob").is_err());
         let (_, rows) = table("Title\n\"Alice\nBob\"\n").unwrap();
         assert_eq!(rows[0]["values"], json!({"Title": "Alice\nBob"}), "a closed multi-line cell");
+    }
+
+    #[test]
+    fn two_text_columns_may_not_have_one_name() {
+        assert!(table("Title,Title\nA,B\n").unwrap_err().contains("more than one column \"Title\""));
+        let (columns, _) = table("name,Title,#Title\nA,B,true\n").unwrap();
+        assert_eq!(columns, ["Title"], "a visibility column is not a text column");
+    }
+
+    #[test]
+    fn a_doubled_quote_is_content_of_its_record() {
+        let (columns, rows) = table("\"\"\"\"\nA\tB\n").unwrap();
+        assert_eq!(columns, ["\""]);
+        assert_eq!(rows[0]["values"], json!({"\"": "A\tB"}));
+        let (columns, _) = table("\"\"\nA\tB\n1\t2\n").unwrap();
+        assert_eq!(columns, ["A", "B"], "an empty quoted cell leaves its record blank");
     }
 }
