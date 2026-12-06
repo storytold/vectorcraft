@@ -1400,3 +1400,52 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
     assert!(!popover_open(&h), "a press away closes the popover");
     assert_eq!(h.app.ui.open_panel, None, "and the flyout with it");
 }
+
+/// Drawing a line and clicking the Contextual Task Bar's Stroke chip opens Swatches and keeps it
+/// open across subsequent frames, and clicking the Stroke link in the Control Bar or Properties
+/// opens the Stroke Options popover and keeps it open until clicked again.
+#[test]
+fn stroke_controls_open_and_stay_open_for_a_selected_line() {
+    for auto_collapse in [false, true] {
+        let mut h = Harness::new();
+        h.app.session.prefs.auto_collapse_icon_panels = auto_collapse;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let canvas = h.canvas();
+        let chip = h
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::ColorWell && n.label() == Some("Stroke"))
+            .filter_map(|(_, n)| n.bounds())
+            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
+            .find(|r| canvas.contains_rect(*r))
+            .expect("the Contextual Task Bar shows the Stroke chip");
+        h.click(chip.center());
+        h.frames(6);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("swatches"), "auto_collapse={auto_collapse}: Swatches stays open");
+        assert!(showing(&h.app.ui, "swatches"), "auto_collapse={auto_collapse}: Swatches is showing");
+    }
+
+    for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
+        let mut h = Harness::new();
+        h.app.ui.control_bar = control_bar;
+        h.app.run("shape.line", json!({"x1": 50, "y1": 50, "x2": 200, "y2": 120})).unwrap();
+        h.app.select_tool("selection");
+        h.frames(3);
+        let link = h
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == egui::accesskit::Role::Link && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("{label} link is shown"));
+        let pos = pos2(((link.x0 + link.x1) / 2.0) as f32, ((link.y0 + link.y1) / 2.0) as f32);
+        let has_stroke_options = |h: &Harness| h.nodes.iter().any(|(_, n)| n.label() == Some("Stroke Options"));
+        h.click(pos);
+        h.frames(6);
+        assert!(has_stroke_options(&h), "{label}: Stroke Options popover stays open");
+        h.click(pos);
+        h.frames(6);
+        assert!(!has_stroke_options(&h), "{label}: clicking the link again closes Stroke Options");
+    }
+}
