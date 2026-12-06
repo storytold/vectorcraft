@@ -103,7 +103,15 @@ pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards
             .collect();
         pages.push(cd::Page { size: Some((r.width().abs(), r.height().abs())), layers });
     }
-    let drawing = cd::Drawing { version: 0, page_size: None, pages, master: Vec::new(), guides: Vec::new(), warnings: Vec::new() };
+    let drawing = cd::Drawing {
+        version: 0,
+        page_size: None,
+        pages,
+        master: Vec::new(),
+        guides: Vec::new(),
+        warnings: Vec::new(),
+        left_out: Default::default(),
+    };
     // The limits `document.open` reads `.cmx` files with, so the file opens whole again.
     let written = craft_cdr::write_cmx(&drawing, Limits::default()).map_err(|e| bad(C, e.to_string()))?;
     for (set, w) in [

@@ -708,6 +708,42 @@ mod tests {
     }
 
     #[test]
+    fn drop_shadow_opacity_is_a_bounded_percentage() {
+        use crate::dialogs::tests::{frame, settle};
+
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        app.run("effect.dialog", json!({"effect": DROP_SHADOW})).unwrap();
+        settle(&mut app);
+        let output = frame(&mut app, vec![]);
+        let update = output.platform_output.accesskit_update.unwrap();
+        let (_, opacity) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|label| label.starts_with("Opacity")) && node.numeric_value() == Some(75.0))
+            .expect("the opacity number field");
+        assert!(opacity.value().is_some_and(|value| value.ends_with('%')));
+        assert_eq!((opacity.min_numeric_value(), opacity.max_numeric_value()), (Some(0.0), Some(100.0)));
+
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+        let original_offsets = (number(&mut app, "x"), number(&mut app, "blur"));
+        for (bound, outside) in [(0.0, -5.0), (100.0, 125.0)] {
+            set(&mut app, "opacity", json!(bound));
+            let result = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "opacity", json!(outside)));
+            assert!(result.is_err(), "out-of-range opacity {outside}");
+            assert_eq!(number(&mut app, "opacity"), Some(bound));
+        }
+        set(&mut app, "opacity", json!(40.5));
+        ok(&mut app);
+        let stored = params(&app, node);
+        assert_eq!(stored["opacity"].as_f64(), Some(40.5));
+        assert_eq!((stored["x"].as_f64(), stored["blur"].as_f64()), original_offsets);
+        app.run("effect.dialog", json!({"effect": DROP_SHADOW, "index": 0})).unwrap();
+        assert_eq!(number(&mut app, "opacity"), Some(40.5));
+    }
+
+    #[test]
     fn halftone_dialog_normalizes_stored_style_case() {
         let mut app = app();
         let node = rect(&mut app, 10);
