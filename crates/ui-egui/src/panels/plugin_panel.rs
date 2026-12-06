@@ -262,10 +262,12 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
 /// folded or not): the value the answer gives a field, else the one it had in `before`, else the
 /// value the field shows without one ([`shown_default`]). A value the field can't show ([`shows`]:
 /// another type, a choice it doesn't offer, any value for an `int` whose bounds hold no whole
-/// number) is passed over. A field the answer no longer has keeps no value. Only the fields the
-/// panel draws have values: those of the five field types, in rows and groups (folded or not), and
-/// none inside an item of a type it doesn't draw, nor past the [`MAX_ITEMS`] the panel takes
-/// (`budget`, counted as [`Fields::items`] counts them).
+/// number) is passed over. A `number` or `int` value, given or kept, is brought within the field's
+/// current bounds ([`number_bounds`]), and an `int`'s is rounded to a whole number first and kept as
+/// one. A field the answer no longer has keeps no value. Only the fields the panel draws have
+/// values: those of the five field types, in rows and groups (folded or not), and none inside an
+/// item of a type it doesn't draw, nor past the [`MAX_ITEMS`] the panel takes (`budget`, counted as
+/// [`Fields::items`] counts them).
 fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize, budget: &mut usize) {
     let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
     for item in items {
@@ -279,6 +281,21 @@ fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<Str
             && let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
             && let Some(v) = item.get("value").filter(shown).or_else(|| before.get(id).filter(shown)).cloned().or_else(|| shown_default(item))
         {
+            let v = match (item.get("type").and_then(Value::as_str), v.as_f64()) {
+                (Some(kind @ ("number" | "int")), Some(n)) => {
+                    let NumberBounds { min, max, .. } = number_bounds(item);
+                    let int = kind == "int";
+                    let fitted = (if int { n.round() } else { n }).clamp(min, max);
+                    if fitted == n && (!int || v.is_i64()) {
+                        v
+                    } else if int {
+                        json!(fitted as i64)
+                    } else {
+                        json!(fitted)
+                    }
+                }
+                _ => v,
+            };
             values.insert(id.to_string(), v);
         }
         if depth < MAX_DEPTH && matches!(item.get("type").and_then(Value::as_str), Some("row" | "group")) {
@@ -305,9 +322,10 @@ fn skip_items(items: &[Value], depth: usize, budget: &mut usize) {
     }
 }
 
-/// Whether field `item` can show value `v`: a boolean for a `bool`, text for a `string`, a number
-/// for a `number`, one for an `int` whose bounds hold a whole number, and one of its options for a
-/// `choice`. No value for an item of another type.
+/// Whether field `item` can show value `v`: a boolean for a `bool`, text for a `string`, a finite
+/// number for a `number` or an `int` whose bounds hold a whole number, and one of its options for a
+/// `choice`. Numeric values are accepted before rounding and clamping by [`given_values`]. No value
+/// for an item of another type.
 fn shows(item: &Value, v: &Value) -> bool {
     match item.get("type").and_then(Value::as_str) {
         Some("bool") => v.is_boolean(),

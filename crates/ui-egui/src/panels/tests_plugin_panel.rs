@@ -601,6 +601,74 @@ fn a_value_a_field_cannot_show_is_not_sent() {
     assert_eq!(values(&app), json!({}));
 }
 
+/// A field changed from `number` to `int` keeps and sends a rounded integer within its new bounds.
+#[test]
+fn a_number_changed_to_int_keeps_and_sends_a_whole_number() {
+    let mut app = app_with_rect();
+    let id = "test.ui.rounded";
+    let first = json!({"panel": {"items": [{"type": "number", "id": "count", "label": "Count", "value": 1.5}]}});
+    install(&mut app, id, &first);
+    plugin_panel::send_all(&mut app, id, vec![json!({"type": "open"})]);
+    assert_eq!(app.ui.plugin_panels[id].values["count"], json!(1.5));
+
+    let count = json!({"type": "int", "id": "count", "label": "Count", "min": 1.2, "max": 2.8});
+    install(&mut app, id, &json!({"panel": {"items": [count]}}));
+    plugin_panel::send_all(&mut app, id, vec![json!({"type": "click", "target": "go"})]);
+    assert_eq!(app.ui.plugin_panels[id].values["count"].as_i64(), Some(2));
+
+    let received = json!({"panel": {"items": [count, {"type": "bool", "id": "received", "label": "Received", "value": true}]}});
+    let missed = json!({"panel": {"items": [{"type": "bool", "id": "received", "label": "Received", "value": false}]}});
+    put(
+        &mut app,
+        tpl::when_given_else(
+            &tpl::panel(id, ALLOWLIST, "[]"),
+            tpl::Given::Input,
+            r#""values":{"count":2}"#,
+            &received.to_string(),
+            &missed.to_string(),
+        ),
+    );
+    plugin_panel::send_all(&mut app, id, vec![json!({"type": "click", "target": "go"})]);
+    assert_eq!(app.ui.plugin_panels[id].values["received"], json!(true));
+    assert_eq!(app.ui.plugin_panels[id].values["count"].as_i64(), Some(2));
+}
+
+/// Kept numeric values are brought within newly narrowed bounds before another event.
+#[test]
+fn kept_numeric_values_follow_new_bounds() {
+    let mut app = app_with_rect();
+    let id = "test.ui.narrowed";
+    let first = json!({"panel": {"items": [
+        {"type": "number", "id": "size", "label": "Size", "value": 12.5},
+        {"type": "int", "id": "count", "label": "Count", "value": -3},
+    ]}});
+    install(&mut app, id, &first);
+    plugin_panel::send_all(&mut app, id, vec![json!({"type": "open"})]);
+    let narrowed = json!({"panel": {"items": [
+        {"type": "number", "id": "size", "label": "Size", "min": 1.5, "max": 4.5},
+        {"type": "int", "id": "count", "label": "Count", "min": 1.2, "max": 4.8},
+    ]}});
+    install(&mut app, id, &narrowed);
+    plugin_panel::send_all(&mut app, id, vec![json!({"type": "click", "target": "go"})]);
+    assert_eq!(app.ui.plugin_panels[id].values["size"], json!(4.5));
+    assert_eq!(app.ui.plugin_panels[id].values["count"].as_i64(), Some(2));
+}
+
+/// Numeric values supplied by an answer are rounded for integers and brought within their bounds.
+#[test]
+fn supplied_numeric_values_follow_the_fields_bounds() {
+    let mut app = app_with_rect();
+    let id = "test.ui.clamped";
+    let answer = json!({"panel": {"items": [
+        {"type": "number", "id": "size", "label": "Size", "value": -3.5, "min": 1.5, "max": 4.5},
+        {"type": "int", "id": "count", "label": "Count", "value": 12.5, "min": 1.2, "max": 4.8},
+    ]}});
+    install(&mut app, id, &answer);
+    plugin_panel::send_all(&mut app, id, vec![json!({"type": "open"})]);
+    assert_eq!(app.ui.plugin_panels[id].values["size"], json!(1.5));
+    assert_eq!(app.ui.plugin_panels[id].values["count"].as_i64(), Some(4));
+}
+
 const CROWDED: &str = "test.ui.crowded";
 
 fn draw_crowded(app: &mut VectorcraftApp, ui: &mut egui::Ui) {

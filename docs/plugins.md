@@ -358,7 +358,8 @@ own.
   value has the value it shows: `false` for a `bool`, `""` for a `string`, and 0 within its bounds for a `number` or
   `int`; a `choice` with none picked, and an `int` whose bounds hold no whole number, have none. A value the field
   can't show (another type, or a choice it doesn't offer) counts as no value, whether the answer gave it or an earlier
-  one did. Fields inside an item of a type the panel doesn't draw are not sent. A number field sends its
+  one did. A `number` or `int` value, given by the answer or kept from an earlier one, is brought within the field's
+  current `min` and `max`, and an `int`'s is rounded to a whole number first. Fields inside an item of a type the panel doesn't draw are not sent. A number field sends its
   value once a scrub or a run of wheel steps ends, not at each step.
 - **Files.** A file field hands the plug-in the file picked, never where it is: `{"type": "file", "target": "pick",
   "name": "data.csv", "dataBase64": "…"}`, the file's name without its folder and its bytes, at most 4 MiB. Cancelling
@@ -1558,7 +1559,8 @@ reads and cannot change. It returns `{"panel": {…},
 "state"?: …, "commands"?: [{"command": "shape.rectangle", "params"?: {…}}]}`: `panel` is what the panel shows
 (`{"items": [...]}`), `state` what it keeps until its next event (left out: what it kept; `null`: nothing), and at most
 256 commands, in order, each one its `commandAllowlist` names. A decline or an invalid output runs nothing and keeps the
-state as it was.
+state as it was. When a command warns (`dataset.select` when no object is bound to a variable the data set has a value for), the
+status bar shows the first such warning, as it does for a `command.batch` step.
 
 #### Importer output kinds
 
