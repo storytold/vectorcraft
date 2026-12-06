@@ -41,7 +41,15 @@ pub use vectorcraft_three_d::SurfaceKind;
 pub(crate) mod shadow;
 
 pub(crate) mod wireframe;
-pub use wireframe::{RENDER, RENDER_MODES, renders_wireframe, three_d_wireframe_in};
+pub use wireframe::{
+    RENDER, RENDER_BACKGROUNDS, RENDER_COLOR_MODELS, RENDER_MODES, RENDER_QUALITIES, RenderSettings, render_settings, renders_image,
+    renders_wireframe, three_d_wireframe_in,
+};
+
+pub mod rendered;
+
+pub(crate) mod material;
+pub use material::MATERIAL;
 
 pub const EXTRUDE: &str = "threeD.extrude";
 pub const INFLATE: &str = "threeD.inflate";
@@ -176,6 +184,7 @@ pub fn view_options(p: &Value) -> View {
         light_softness: num(p, "lightSoftness", 0.0) / 100.0,
         ambient: num(p, "ambient", 25.0) / 100.0,
         shade: flag(p, "shade", true),
+        material: material::read(p),
     }
 }
 
@@ -414,6 +423,7 @@ fn validate_solid_params(id: &str, p: &Value) -> Result<(), String> {
     shadow::validate(p)?;
     graphics::validate(id, p)?;
     wireframe::validate_render(id, p)?;
+    material::validate(id, p)?;
     if let Some(v) = p.get("bevel")
         && !v.as_str().is_some_and(|s| s == "none" || s == "custom" || BevelShape::parse(s).is_some())
     {
@@ -600,9 +610,9 @@ fn check_solids(id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
     }
     let (parts, bounds) = solid_parts(shapes, b);
     if !cast {
-        return built_solids(id, p, &parts, bounds, MAX_OBJECT_FACES).try_for_each(|r| r.map(|_| ()));
+        return built_solids(id, p, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()));
     }
-    let built = built_solids_cast(id, p, &parts, bounds, MAX_OBJECT_FACES, true, false, None)
+    let built = built_solids_cast(id, p, &parts, bounds, object_face_limit(), true, false, None)
         .map(|r| r.map(|solid| solid.and_then(|(_, faces)| faces)))
         .collect::<Result<Vec<_>, String>>()?;
     cast_built(id, p, shapes, built).map(|_| ())
@@ -679,7 +689,12 @@ fn masked(id: NodeId, surfaces: Vec<(&[Scope], Arc<Node>)>) -> Vec<Arc<Node>> {
 
 /// Does any of `shapes` sit in a scope with an opacity mask or a blending mode other than Normal?
 pub(crate) fn has_masks(shapes: &[Profile]) -> bool {
-    shapes.iter().any(|s| s.scopes.iter().any(composites))
+    profiles_have_masks(shapes.iter())
+}
+
+/// Does any profile sit in a scope with an opacity mask or a blending mode other than Normal?
+pub(crate) fn profiles_have_masks<'a>(mut shapes: impl Iterator<Item = &'a Profile>) -> bool {
+    shapes.any(|s| s.scopes.iter().any(composites))
 }
 
 /// One shape a solid is built from: its outline and fill rule, the fills and strokes that paint
@@ -711,7 +726,7 @@ const MAX_MEMBERS: usize = 4096;
 
 /// The most triangles the meshes of one 3D effect hold together (about 290 MB of corners and
 /// normals): past it the object is too complex to export.
-const MAX_MESH_TRIANGLES: usize = 2_000_000;
+pub(crate) const MAX_MESH_TRIANGLES: usize = 2_000_000;
 
 /// The most facets of solid colors under colored lights that one 3D effect draws as faces of their
 /// own, to go in one order with other solids' faces. Each such face is about 16 nodes, a composite
@@ -832,6 +847,25 @@ pub fn validate_three_d_params(id: &str, p: &Value) -> Result<(), String> {
 /// opaque under one mask of its transparency, placed once on all the facets when it has no
 /// placement of its own ([`crate::lighting::opaque_surface_paint`]).
 fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: BlendMode, colored: bool, faces: bool) -> Node {
+    surface_with_parts(n, facets, paint, (opacity, blend), colored, faces, vec![])
+}
+
+/// [`surface`] with each face followed by the parts of the graphics that `parts` holds for its
+/// facet (on Extrude & Bevel's side [`graphics::surface_parts`], on Inflate's front and back
+/// [`membrane_parts`]): a face with parts becomes a group of the face and its parts, so nearer
+/// faces drawn after it cover them too, and a material's highlight lies over both. A surface
+/// painted with a pattern takes no material highlight: a white coverage paint does not keep the
+/// transparency of the pattern's tiles. `parts` is left out unless it holds one list for each facet.
+fn surface_with_parts(
+    n: &Node,
+    facets: Vec<Facet>,
+    paint: &Paint,
+    (opacity, blend): (f32, BlendMode),
+    colored: bool,
+    faces: bool,
+    parts: Vec<Vec<Arc<Node>>>,
+) -> Node {
+    let mut parts = if parts.len() == facets.len() { parts } else { vec![] }.into_iter();
     if !faces && composites_facets(&facets, paint, colored) {
         let mut group = crate::lighting::solid_surface(n.id, &facets, paint);
         group.opacity = opacity;
@@ -847,10 +881,19 @@ fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: Ble
             // Adjacent facets, antialiased on their own, would leave hairline seams: a narrow
             // stroke of the same paint closes them ([`seam_width`]).
             let seam = seam_width(&face);
+            let path = face.path();
+            let extra = parts.next().unwrap_or_default();
+            let lit = |art: Node| {
+                let art = if extra.is_empty() { art } else { Node::group(n.id, std::iter::once(Arc::new(art)).chain(extra).collect()) };
+                if matches!(paint, Paint::Pattern { .. }) {
+                    return Arc::new(art);
+                }
+                Arc::new(crate::lighting::highlighted(n.id, art, &path, seam, face.highlight))
+            };
             if let Some(g) = face.rgb_gradient
                 && (paint.color().is_some() || matches!(paint, Paint::Gradient(_)))
             {
-                return Arc::new(crate::lighting::facet_art(n.id, &face.path(), paint, g, seam));
+                return lit(crate::lighting::facet_art(n.id, &path, paint, g, seam));
             }
             let items = crate::lighting::fills(paint, face.illumination, face.brightness, colored);
             let items = items
@@ -862,7 +905,7 @@ fn surface(n: &Node, facets: Vec<Facet>, paint: &Paint, opacity: f32, blend: Ble
                     vec![item, AppearanceItem::Stroke(edge)]
                 })
                 .collect();
-            Arc::new(Node::path(n.id, face.path(), Appearance { items, ..Default::default() }))
+            lit(Node::path(n.id, path.clone(), Appearance { items, ..Default::default() }))
         })
         .collect();
     let mut group = Node::group(n.id, children);
@@ -901,31 +944,6 @@ fn membrane_parts(
     Some(out)
 }
 
-/// `surface`, a plain group of one face for each facet ([`surface`]), with each face followed by
-/// the parts of the graphics that `parts` holds for its facet (on Extrude & Bevel's side
-/// [`graphics::surface_parts`], on Inflate's front and back [`membrane_parts`]): a face with parts
-/// becomes a group of the face and its parts, so nearer faces drawn after it cover them too.
-/// `surface` is returned as it is when no facet has a part or it is not such a group.
-fn with_surface_parts(id: NodeId, mut surface: Node, parts: Vec<Vec<Arc<Node>>>) -> Node {
-    if parts.iter().all(Vec::is_empty) {
-        return surface;
-    }
-    let NodeKind::Group { children, clip: false } = &mut surface.kind else { return surface };
-    if children.len() != parts.len() {
-        return surface;
-    }
-    for (child, extra) in children.iter_mut().zip(parts) {
-        if extra.is_empty() {
-            continue;
-        }
-        let mut list = Vec::with_capacity(extra.len() + 1);
-        list.push(child.clone());
-        list.extend(extra);
-        *child = Arc::new(Node::group(id, list));
-    }
-    surface
-}
-
 /// The bounds of every facet of `facets` together (`Rect::ZERO` when none has any).
 pub(crate) fn facets_bounds(facets: &[Facet]) -> Rect {
     facets.iter().filter_map(|f| f.path().bounds()).reduce(|a, c| a.union(c)).unwrap_or(Rect::ZERO)
@@ -939,9 +957,9 @@ pub(crate) fn seam_width(face: &Facet) -> f64 {
 }
 
 /// Is a surface of `facets` in `paint` one composite of all its facets when [`surface`] draws it
-/// whole: a solid color under colored lights with smooth shading?
+/// whole: a solid color under colored lights with smooth shading, and no material highlight?
 fn composites_facets(facets: &[Facet], paint: &Paint, colored: bool) -> bool {
-    colored && paint.color().is_some() && facets.iter().any(|face| face.rgb_gradient.is_some())
+    colored && paint.color().is_some() && facets.iter().any(|face| face.rgb_gradient.is_some()) && facets.iter().all(|f| f.highlight.is_none())
 }
 
 /// `item`'s paint, its opacity times `member` (the opacity of the objects it is in) and its blend.
@@ -995,6 +1013,17 @@ fn region(path: &PathData, rule: FillRule, item: &AppearanceItem) -> (PathData, 
 /// fill rule, its shape's scopes and the index of its shape.
 type Part<'a> = (&'a AppearanceItem, f32, PathData, FillRule, &'a [Scope], usize);
 
+fn solid_items(shape: &Profile) -> impl Iterator<Item = &AppearanceItem> {
+    let top_fill = shape.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+    shape.items.iter().enumerate().filter(move |(k, i)| Some(*k) == top_fill || matches!(i, AppearanceItem::Stroke(_))).map(|(_, i)| i)
+}
+
+/// The fills and strokes 3D effect `id` draws for `shapes`: every one for Rotate, which draws a
+/// plane for each ([`meshes_for`]), and [`solid_items`] for the other effects.
+fn drawn_items<'a>(id: &str, shapes: &'a [Profile]) -> Box<dyn Iterator<Item = &'a AppearanceItem> + 'a> {
+    if is_plane(id) { Box::new(shapes.iter().flat_map(|s| s.items.iter())) } else { Box::new(shapes.iter().flat_map(solid_items)) }
+}
+
 /// The parts Extrude & Bevel and Inflate build solids from: each shape's top fill and its strokes,
 /// a group's members from the back up, each with its shape's opacity, the region it paints and its
 /// shape's scopes. The solids share the bounds of all their parts (`fallback` when none has any):
@@ -1004,8 +1033,7 @@ fn solid_parts(shapes: &[Profile], fallback: Rect) -> (Vec<Part<'_>>, Rect) {
         .iter()
         .enumerate()
         .flat_map(|(member, s)| {
-            let top_fill = s.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
-            s.items.iter().enumerate().filter(move |(k, i)| Some(*k) == top_fill || matches!(i, AppearanceItem::Stroke(_))).map(move |(_, i)| {
+            solid_items(s).map(move |i| {
                 let (area, rule) = region(&s.path, s.rule, i);
                 (i, s.opacity, area, rule, s.scopes.as_slice(), member)
             })
@@ -1025,13 +1053,30 @@ thread_local! {
     /// [`built_solids`] have built on this thread, for the tests. The solids built to cast a shadow
     /// ([`cast_shadow`]) count too.
     static SOLID_GEOMETRY_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The limit [`object_face_limit`] gives on this thread: [`MAX_OBJECT_FACES`] unless a test sets
+    /// a lower one, so that a test of the limit builds small solids.
+    pub(crate) static OBJECT_FACE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_OBJECT_FACES) };
+}
+
+/// Most faces the Extrude & Bevel or Inflate solids of one effect on one object keep together:
+/// [`MAX_OBJECT_FACES`].
+#[cfg(not(test))]
+fn object_face_limit() -> usize {
+    MAX_OBJECT_FACES
+}
+
+/// Most faces the Extrude & Bevel or Inflate solids of one effect on one object keep together:
+/// [`MAX_OBJECT_FACES`], or the lower limit a test set in [`OBJECT_FACE_LIMIT`].
+#[cfg(test)]
+fn object_face_limit() -> usize {
+    OBJECT_FACE_LIMIT.with(std::cell::Cell::get)
 }
 
 /// The solids Extrude & Bevel (Classic included) or Inflate `id` with parameters `p` builds from
 /// `parts` ([`solid_parts`]) about `bounds`, one result for each part in order, each built only as
 /// the iterator reaches it. A stroke's solid past its own limits is `None` (left out of the art, its
 /// faces not counted); a fill's is an error. The faces of the solids kept count together: once they
-/// pass `limit` ([`MAX_OBJECT_FACES`] for the art) the result is an error, and
+/// pass `limit` ([`object_face_limit`] for the art) the result is an error, and
 /// no later part is built. An error ends the iterator.
 fn built_solids<'a>(
     id: &'a str,
@@ -1180,8 +1225,11 @@ impl Placed {
     }
 }
 
-/// The most pairs of faces [`local_order`] compares, and the most [`cut_stroke_faces`] compares;
-/// the pairs they have not reached by then keep the order of their depths.
+/// The most pairs of faces [`local_order`] compares, together with the steps it takes to break
+/// rings of them ([`drawn_in_pairs_order`]), and the most pairs [`cut_stroke_faces`] compares. A
+/// pair not compared by then adds no constraint on the order (the pairs that were compared can
+/// still move its faces), and once the steps run out the first face left by depth goes next only
+/// when no face can.
 const MAX_LOCAL_CHECKS: usize = 4_000_000;
 
 /// The polygon of `f` and the sign of its turns, when `f` is a face turned toward the viewer other
@@ -1208,7 +1256,7 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
 
 /// How many faces [`cut_stroke_faces`] may add to solids painted by `items` that hold `faces` faces
 /// and whose paint copies take `paint_bytes` so far: as many as keep the faces within
-/// [`MAX_OBJECT_FACES`] and the copies within the allowance, each added face counted as
+/// [`object_face_limit`] and the copies within the allowance, each added face counted as
 /// [`MAX_FACET_COPIES`] copies of the costliest stroke's paint.
 fn cut_room<'a>(items: impl Iterator<Item = &'a AppearanceItem>, faces: usize, paint_bytes: usize) -> usize {
     let per_face = items
@@ -1222,7 +1270,7 @@ fn cut_room<'a>(items: impl Iterator<Item = &'a AppearanceItem>, faces: usize, p
         .unwrap_or(0)
         .max(1);
     let affordable = crate::revolve::MAX_PAINT_COPIES.saturating_sub(paint_bytes) / per_face;
-    MAX_OBJECT_FACES.saturating_sub(faces).min(affordable)
+    object_face_limit().saturating_sub(faces).min(affordable)
 }
 
 /// In `solids`, each solid's part ([`Paints`]), its shape's index and its faces, cut each face of a
@@ -1412,11 +1460,11 @@ fn half(p: &[Point], values: &[f64], sign: f64) -> Vec<Point> {
 /// their depths where they overlap: the face nearer the viewer there goes after the other. A fill
 /// wall and a face of the same shape's covering stroke ([`Paints::Stroke`]) keep their order. Each
 /// face otherwise keeps its place in `order`, so a fill wall in the gap between two dashes stays
-/// where its depth puts it. A cycle of such pairs is broken at the face that comes first in `order`.
+/// where its depth puts it. A cycle of such pairs is broken at one of its own faces
+/// ([`drawn_in_pairs_order`]).
 /// A face drawn last (a planar end turned toward the viewer, at depth `f64::MAX`) keeps its place:
 /// no face moves across it. Otherwise `order` as it is.
 fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
-    use std::cmp::Reverse;
     // The faces of each shape that take part, from left to right for a sweep along x.
     let mut shapes: Vec<Vec<usize>> = vec![];
     for (k, f) in faces.iter().enumerate() {
@@ -1428,7 +1476,7 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
         }
         shapes[f.member].push(k);
     }
-    if !shapes.iter().any(|list| list.iter().any(|&k| faces[k].paints != Paints::Fill)) {
+    if !shapes.iter().any(|list| list.iter().any(|&k| faces[k].paints != Paints::Fill)) || u32::try_from(faces.len()).is_err() {
         return order;
     }
     for list in &mut shapes {
@@ -1471,9 +1519,9 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
     // faces with a polygon and a plane that overlap goes in the order of their depths there.
     let mut sweep: Vec<usize> = (0..faces.len()).filter(|&k| faces[k].outline.len() >= 3 && faces[k].plane.is_some()).collect();
     sweep.sort_by(|&a, &b| faces[a].bounds.x0.total_cmp(&faces[b].bounds.x0));
-    // For each face, the faces drawn after it, and for each, how many go before it.
-    let mut after: Vec<Vec<usize>> = vec![vec![]; faces.len()];
-    let mut waits = vec![0usize; faces.len()];
+    // Each pair in its order: a face, and a face drawn after it (as `u32`: there are fewer faces
+    // than that, which is checked above).
+    let mut pairs: Vec<(u32, u32)> = vec![];
     'pairs: for (i, &k) in sweep.iter().enumerate() {
         let a = &faces[k];
         for &j in sweep.iter().skip(i + 1).take_while(|&&j| faces[j].bounds.x0 < a.bounds.x1) {
@@ -1491,38 +1539,117 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
                 let Some(a_nearer) = nearer_where_overlapping(a, b) else { continue };
                 a_nearer
             };
-            let (back, front) = if a_later { (j, k) } else { (k, j) };
-            after[back].push(front);
-            waits[front] += 1;
+            pairs.push(if a_later { (j as u32, k as u32) } else { (k as u32, j as u32) });
         }
     }
-    // Each step draws the face that comes first in `order` of those whose faces before are drawn.
+    // Breaking rings has what is left of the limit.
+    let last: Vec<bool> = faces.iter().map(|f| f.depth >= f64::MAX).collect();
+    let mut room = MAX_LOCAL_CHECKS.saturating_sub(checks);
+    drawn_in_pairs_order(order, &position, &last, pairs, &mut room)
+}
+
+/// `order` with each face after the faces that go before it: each of `pairs` is a face and a face
+/// drawn after it, `position` is each face's place in `order`, and `last` says of each face
+/// whether it is drawn last. Each step draws the face that comes first in `order` of those whose
+/// faces before are drawn. A face drawn last goes only after every face before it in `order`, so
+/// a face before it never waits for it or for a face after it: those pairs, with the face drawn
+/// last itself or with a face that follows it, are drawn the wrong way round.
+///
+/// When no face can go next, some of the faces left go before each other in a ring, or wait for a
+/// face drawn last or one that follows it. The faces that go before the first face left in `order`
+/// are followed back, among the faces that come before the next face drawn last, to the first
+/// group found that waits for no other of them ([`RingFinder::behind`]): a ring, or one face. That
+/// group gives up its face that comes first in `order`. So when the first face left is in the
+/// group, it goes next, as it would with no ring looked for; when it only waits for the group, a
+/// face of the group goes instead, and the only other pairs drawn the wrong way round are pairs of
+/// a ring.
+///
+/// Every face and pair looked at takes one from `room`. The search is kept from one stop to the
+/// next and goes on from where it stopped, and a face that is drawn is dropped from a list the
+/// next time the list is looked at, so rings of a few faces take a few steps a face whether they
+/// stand apart, all lie behind one face or lie one behind the other. Two costs are not in
+/// proportion to the faces. A ring that is still a ring after it gives up a face is walked again
+/// from the face the search reached it by, so a large ring can cost about its pairs for each face
+/// it gives up: the square of its faces, even when each waits for few others (3,200 faces with
+/// four pairs each at random take about 3,000,000 steps). And a face at or
+/// after the next face drawn last is passed over again each time a face that waits for it is
+/// looked at. Once `room` runs out the first face left in `order` goes next, ring or not.
+/// A first face left that waits only for the next face drawn last or faces after it goes next
+/// with no search, at no cost.
+///
+/// An `order` and `position` that do not agree, or a pair of a face that is not in them, give
+/// `order` back.
+///
+/// The pairs come at 8 bytes each and are dropped once the lists of the faces after each face
+/// are made, 4 bytes a pair; the lists of the faces before each face, as many again, are made
+/// when a ring is first looked for, a step a pair not taken from `room`, and only when the room
+/// left is at least a quarter of the pairs: with less, no ring is looked for and the first face
+/// left goes next. So a solid whose comparing of pairs leaves less than a quarter of its pairs
+/// of the limit breaks its rings as before rings were looked for.
+fn drawn_in_pairs_order(order: Vec<usize>, position: &[usize], last: &[bool], pairs: Vec<(u32, u32)>, room: &mut usize) -> Vec<usize> {
+    use std::cmp::Reverse;
+    let n = order.len();
+    // `order` holds each face once when each face's place in it is the place `position` gives.
+    let agree = position.len() == n && last.len() == n && order.iter().enumerate().all(|(at, &k)| position.get(k) == Some(&at));
+    if !agree || u32::try_from(pairs.len()).is_err() || pairs.iter().any(|&(back, front)| back as usize >= n || front as usize >= n) {
+        return order;
+    }
+    // For each face, how many faces not drawn yet go before it, and the faces drawn after it.
+    let mut waits = vec![0usize; n];
+    for &(_, front) in &pairs {
+        waits[front as usize] += 1;
+    }
+    let after = Lists::from_pairs(n, pairs.iter().map(|&(back, front)| (back as usize, front as usize)));
+    drop(pairs);
     let mut ready: std::collections::BinaryHeap<Reverse<(usize, usize)>> =
-        (0..faces.len()).filter(|&k| waits[k] == 0).map(|k| Reverse((position[k], k))).collect();
+        (0..n).filter(|&k| waits[k] == 0).map(|k| Reverse((position[k], k))).collect();
     // The faces drawn last, in `order`: each goes only after every face before it in `order`.
-    let last: Vec<usize> = order.iter().copied().filter(|&k| faces[k].depth >= f64::MAX).collect();
+    let lasts: Vec<usize> = order.iter().copied().filter(|&k| last[k]).collect();
     let mut next_last = 0usize;
-    let mut drawn = vec![false; faces.len()];
-    let mut out = Vec::with_capacity(order.len());
+    let mut drawn = vec![false; n];
+    let mut out = Vec::with_capacity(n);
     let mut first = 0usize;
-    while out.len() < order.len() {
-        while last.get(next_last).is_some_and(|&k| drawn[k]) {
+    let mut rings: Option<RingFinder> = None;
+    // For each face, how many faces not drawn yet go before it among the first `counted` of
+    // `order`, which keeps up with the next face drawn last.
+    let mut early = vec![0u32; n];
+    let mut counted = 0usize;
+    while out.len() < n {
+        while lasts.get(next_last).is_some_and(|&k| drawn[k]) {
             next_last += 1;
         }
-        let limit = last.get(next_last).map_or(usize::MAX, |&k| position[k]);
+        let limit = lasts.get(next_last).map_or(usize::MAX, |&k| position[k]);
+        while counted < limit.min(n) {
+            if let Some(&back) = order.get(counted).filter(|&&back| !drawn[back]) {
+                for &j in after.list(back) {
+                    early[j as usize] += 1;
+                }
+            }
+            counted += 1;
+        }
         let k = match ready.peek() {
             Some(&Reverse((at, k))) if at < limit => {
                 ready.pop();
                 k
             }
             _ => {
-                // A cycle, or the faces left to draw before a face drawn last wait for faces after
-                // it: the first face in `order` not drawn yet goes next.
                 while order.get(first).is_some_and(|&k| drawn[k]) {
                     first += 1;
                 }
-                let Some(&k) = order.get(first) else { break };
-                k
+                let Some(&next) = order.get(first) else { break };
+                // The face drawn last goes in its turn, and so does a face that waits only for it or
+                // faces after it: no face it waits for can go first. Any other face waits for a
+                // face before the face drawn last: the group behind it gives up a face, while there
+                // is room to look for one. The lists of the faces before each face take a step a
+                // pair to make, which is not taken from `room`: they are made only when the room
+                // left is at least a quarter of the pairs, so making them costs no more than four
+                // times the room left.
+                let mut released = None;
+                let room_for_lists = rings.is_some() || room.saturating_mul(4) >= after.faces.len();
+                if *room > 0 && position[next] < limit && early[next] > 0 && room_for_lists {
+                    released = rings.get_or_insert_with(|| RingFinder::new(&after)).behind(next, &drawn, position, limit, room);
+                }
+                released.unwrap_or(next)
             }
         };
         if drawn[k] {
@@ -1530,14 +1657,230 @@ fn local_order(faces: &[Placed], order: Vec<usize>) -> Vec<usize> {
         }
         drawn[k] = true;
         out.push(k);
-        for &j in &after[k] {
+        let was_counted = position[k] < counted;
+        for &j in after.list(k) {
+            let j = j as usize;
             waits[j] = waits[j].saturating_sub(1);
+            if was_counted {
+                early[j] = early[j].saturating_sub(1);
+            }
             if waits[j] == 0 && !drawn[j] {
                 ready.push(Reverse((position[j], j)));
             }
         }
     }
     out
+}
+
+/// A list of faces for each of some faces, all in one array: the faces after each face, or the
+/// faces before it.
+struct Lists {
+    /// The list of face `k` is `faces[starts[k]..starts[k + 1]]`.
+    starts: Vec<u32>,
+    faces: Vec<u32>,
+}
+
+impl Lists {
+    /// For each of `n` faces, the second faces of the `pairs` it is first in, in the order of
+    /// `pairs`. There are fewer than 2^32 faces and pairs ([`drawn_in_pairs_order`] checks this);
+    /// a pair with a face that is not one of the `n` is left out.
+    fn from_pairs(n: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> Self {
+        let pairs = pairs.filter(move |&(first, second)| first < n && second < n);
+        let mut starts = vec![0u32; n + 1];
+        for (first, _) in pairs.clone() {
+            if let Some(count) = starts.get_mut(first + 1) {
+                *count += 1;
+            }
+        }
+        for k in 1..starts.len() {
+            starts[k] += starts[k - 1];
+        }
+        let mut filled = starts.clone();
+        let mut faces = vec![0u32; starts.last().map_or(0, |&end| end as usize)];
+        for (first, second) in pairs {
+            if let Some(at) = filled.get_mut(first) {
+                if let Some(slot) = faces.get_mut(*at as usize) {
+                    *slot = second as u32;
+                }
+                *at += 1;
+            }
+        }
+        Lists { starts, faces }
+    }
+
+    /// The list of face `k`; none for a face that is not one of them.
+    fn list(&self, k: usize) -> &[u32] {
+        let (Some(&start), Some(&end)) = (self.starts.get(k), self.starts.get(k + 1)) else { return &[] };
+        self.faces.get(start as usize..end as usize).unwrap_or_default()
+    }
+
+    /// Each list's faces and the face it is the list of, as pairs.
+    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + Clone + '_ {
+        (0..self.starts.len().saturating_sub(1)).flat_map(move |k| self.list(k).iter().map(move |&j| (k, j as usize)))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The entries of the lists of faces before each face that [`RingFinder`] has read, counted
+    /// where they are read, for tests to hold the reading to the room.
+    pub(super) static LIST_ENTRIES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// No place among the faces reached, in [`RingFinder`].
+const NONE: usize = usize::MAX;
+
+/// Finds the ring behind a face for [`drawn_in_pairs_order`], and keeps its search from one stop to
+/// the next.
+///
+/// Every index it holds is in range: the faces of its lists are faces of the pairs
+/// [`drawn_in_pairs_order`] checked against the number of faces, which is the length of the
+/// `drawn` and `position` it is given, and the places it keeps are places in its own lists.
+struct RingFinder {
+    /// For each face, the faces that go before it, lowest first.
+    before: Lists,
+    /// For each face, where its list in `before` now ends: the faces found drawn are dropped
+    /// from it, and those left moved up.
+    ends: Vec<u32>,
+    /// For each face, its place in `reached`; [`NONE`] for a face not reached.
+    marks: Vec<usize>,
+    /// The faces reached, in the order reached. Every one is in a group not completed yet.
+    reached: Vec<usize>,
+    /// For each face reached, the earliest place in `reached` it leads back to.
+    low: Vec<usize>,
+    /// The path from the first face reached to the one being looked at.
+    path: Vec<Step>,
+    /// The `limit` the faces reached were reached under; `None` with none reached yet.
+    limit: Option<usize>,
+}
+
+/// A face on the path of [`RingFinder`]: its place in `reached`, and the entry of its list being
+/// looked at.
+struct Step {
+    place: usize,
+    entry: usize,
+}
+
+impl RingFinder {
+    /// A finder for the faces of `after`, the faces drawn after each face.
+    fn new(after: &Lists) -> Self {
+        let n = after.starts.len() - 1;
+        let before = Lists::from_pairs(n, after.pairs().map(|(back, front)| (front, back)));
+        let ends = before.starts.get(1..).unwrap_or_default().to_vec();
+        RingFinder { before, ends, marks: vec![NONE; n], reached: vec![], low: vec![], path: vec![], limit: None }
+    }
+
+    /// The face to draw next when `start`, the first face not `drawn`, whose `position` is before
+    /// `limit`, waits for a face. Of the faces that are not drawn and come before `limit`, those
+    /// that go before `start` are followed back to the first group found whose faces wait for no
+    /// other such face: a ring of faces that go before each other, or one face. The answer is the
+    /// face of that group with the lowest `position`. Every face and every pair looked at takes
+    /// one from `room`; `None` when it runs out.
+    ///
+    /// The faces are followed depth first, each face's faces before it lowest first, and the first
+    /// strongly connected component completed is the group (Tarjan's algorithm, stopped there):
+    /// it leads to no other component. The search is kept, less that group, and the next call
+    /// goes on with it: the faces drawn since are the group's own and faces that waited for
+    /// nothing else, and none of those is in a group with a face still on the path, so what the
+    /// search knows of the faces left still holds. It starts afresh when `limit` moves, which
+    /// brings in faces it passed over.
+    fn behind(&mut self, start: usize, drawn: &[bool], position: &[usize], limit: usize, room: &mut usize) -> Option<usize> {
+        if self.limit != Some(limit) {
+            self.forget(0);
+            self.limit = Some(limit);
+        }
+        // The end of the path may be drawn: faces that only waited for the last group.
+        while let Some(place) = self.path.last().map(|step| step.place).filter(|&place| drawn[self.reached[place]]) {
+            self.forget(place);
+        }
+        if self.reached.first() != Some(&start) {
+            self.forget(0);
+            if !self.reach(start, drawn, room) {
+                return None;
+            }
+        }
+        while let Some(step) = self.path.last_mut() {
+            if *room == 0 {
+                return None;
+            }
+            *room -= 1;
+            let place = step.place;
+            let face = self.reached[place];
+            if step.entry < self.ends[face] as usize {
+                let earlier = self.before.faces[step.entry] as usize;
+                if drawn[earlier] || position[earlier] >= limit {
+                    step.entry += 1;
+                } else if self.marks[earlier] != NONE {
+                    self.low[place] = self.low[place].min(self.marks[earlier]);
+                    step.entry += 1;
+                } else {
+                    // The entry is passed once the faces behind it are looked at.
+                    if !self.reach(earlier, drawn, room) {
+                        return None;
+                    }
+                }
+                continue;
+            }
+            // Every face before this one is looked at: it ends a group when it leads no further
+            // back than itself.
+            let leads = self.low[place];
+            if leads == place {
+                let found = self.reached[place..].iter().copied().min_by_key(|&face| position[face]);
+                // The face before it on the path keeps its entry for this one, to look at what is
+                // left of the group next time.
+                self.forget(place);
+                return found;
+            }
+            self.path.pop();
+            if let Some(parent) = self.path.last_mut() {
+                self.low[parent.place] = self.low[parent.place].min(leads);
+                parent.entry += 1;
+            }
+        }
+        None
+    }
+
+    /// Adds `face` to the faces reached and to the end of the path, at the start of its list, with
+    /// the faces now `drawn` dropped from the list: a step from `room` for each face the list held,
+    /// taken before the list is read. `false`, with `room` emptied and nothing read, when the list
+    /// is longer than the room left.
+    fn reach(&mut self, face: usize, drawn: &[bool], room: &mut usize) -> bool {
+        let (start, end) = (self.before.starts[face] as usize, self.ends[face] as usize);
+        let Some(left) = room.checked_sub(end - start) else {
+            *room = 0;
+            return false;
+        };
+        *room = left;
+        let mut kept = start;
+        for entry in start..end {
+            let earlier = self.before.faces[entry];
+            #[cfg(test)]
+            LIST_ENTRIES_READ.with(|read| read.set(read.get() + 1));
+            if !drawn[earlier as usize] {
+                self.before.faces[kept] = earlier;
+                kept += 1;
+            }
+        }
+        // `kept` is no more than the end it replaces.
+        self.ends[face] = kept as u32;
+        let place = self.reached.len();
+        self.marks[face] = place;
+        self.path.push(Step { place, entry: start });
+        self.low.push(place);
+        self.reached.push(face);
+        true
+    }
+
+    /// Takes out the faces reached from `place` on, and their part of the path.
+    fn forget(&mut self, place: usize) {
+        for face in self.reached.drain(place.min(self.reached.len())..) {
+            self.marks[face] = NONE;
+        }
+        self.low.truncate(place);
+        while self.path.last().is_some_and(|step| step.place >= place) {
+            self.path.pop();
+        }
+    }
 }
 
 /// Whether face `a` is nearer the viewer than face `b` where their polygons overlap on the drawing,
@@ -1673,7 +2016,8 @@ fn draw_order(faces: &[Placed], sealed: bool) -> Vec<usize> {
 /// of overlapping faces with a convex polygon and a plane goes in the order of its depths there,
 /// the face nearer the viewer after the other ([`local_order`]), and each step draws the face that
 /// comes first in the given order of those whose faces before are drawn, so a face without a plane
-/// or a convex polygon can also move. Otherwise the order given.
+/// or a convex polygon can also move. Faces that lie in front of one another in a ring give up one
+/// of the ring's own faces ([`drawn_in_pairs_order`]). Otherwise the order given.
 pub(crate) fn surface_order<'a>(faces: impl IntoIterator<Item = (&'a [Point], Option<DepthPlane>, f64)>) -> Vec<usize> {
     let placed: Vec<Placed> = faces
         .into_iter()
@@ -1728,13 +2072,61 @@ type ShadowAndSurfaces = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 /// blending mode, and those of a group it is in, apply to the surfaces of the members it holds
 /// ([`masked`]). The art comes in two parts: the effect's shadow ([`cast_shadow`], none with it
 /// off), cast from the faces the solids drawn kept ([`cast_built`]), to be drawn behind every
-/// surface of the object, and the surfaces.
-fn art_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile]) -> Option<ShadowAndSurfaces> {
+/// surface of the object, and the surfaces. Rendered opaque Normal solids keep their shadows in
+/// one image unless `apart` separates an item effect's plane, with the same plan in every build.
+fn art_for(
+    doc: Option<&Document>,
+    n: &Node,
+    effects: &[Effect],
+    shapes: &[Profile],
+    build: Build,
+    apart: bool,
+    warning: &mut Option<String>,
+) -> Option<ShadowAndSurfaces> {
+    let (fx, later) = effects.split_first()?;
+    if build == Build::Check && !crate::renders_image(fx) {
+        return Some((vec![], vec![]));
+    }
     // In wireframe mode the effect draws the edges of the faces it builds, with no shadow.
     if wireframe::renders_wireframe(fx) {
         return Some((vec![], wireframe::wire_surfaces(n.id, fx, shapes)?));
     }
     let p = crate::merged_params(&fx.id, &fx.params);
+    // Rendered, the solids' image, with the shadows of every light on the solids and on the shadow
+    // plane; the shaded faces when it can't be made, and for vector measurements.
+    if build != Build::Vector
+        && let Some(settings) = wireframe::render_settings(&fx.id, &p)
+    {
+        let image = if rendered::reshapes_paths_only(later) {
+            Err(rendered::PATHS_ONLY.into())
+        } else if mapped_graphics(&p).is_empty() && rendered::takes(drawn_items(&fx.id, shapes), has_masks(shapes)) {
+            meshes_for(fx, shapes, &mut 0, MAX_MESH_TRIANGLES, true).and_then(|meshes| {
+                let lighting = rendered::lighting(&fx.id, &p);
+                let lighting = match cast_shadow_with(&fx.id, &p, shapes, rendered::plane_settings(&p, &lighting))? {
+                    Some((caster, shadow, cast)) => {
+                        let faces: Vec<std::ops::Range<usize>> = cast.iter().map(|c| c.2.clone()).collect();
+                        rendered::with_receiver(lighting, &caster, shadow, &faces)
+                    }
+                    None => lighting,
+                };
+                match build {
+                    Build::Bounds => rendered::bounds_art(doc, n.id, &lighting, &meshes, settings, apart).map(|art| art.map(|art| (vec![], art))),
+                    Build::Draw => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
+                    _ => rendered::art(doc, n.id, &lighting, &meshes, settings, apart, true).map(|art| art.map(|art| (vec![], art))),
+                }
+            })
+        } else {
+            Err(rendered::OPAQUE_ONLY.into())
+        };
+        let image = rendered::reported(image, warning);
+        if build == Build::Check {
+            return Some((vec![], vec![]));
+        }
+        // The shadow plane's images go behind every surface, as the shaded faces' shadow does.
+        if let Some((plane, image)) = image {
+            return Some((plane, vec![image]));
+        }
+    }
     let cast = casts_shadow(&fx.id, &p);
     let (art, built) = surfaces_for(doc, n, fx, shapes, cast)?;
     // A shadow past the limits draws the source path, as a solid past them does; commands report
@@ -1767,10 +2159,20 @@ pub(crate) fn shadow_for(id: NodeId, fx: &Effect, shapes: &[Profile]) -> Result<
 /// When a member's opacity mask or blending mode applies to its solids ([`masked`]), it applies to
 /// the part of the shadow they cast too ([`shadow::scoped_art`]).
 fn cast_shadow<'a>(id: &str, p: &Value, shapes: &'a [Profile]) -> Result<Option<Cast<'a>>, String> {
+    cast_shadow_with(id, p, shapes, shadow::options(p))
+}
+
+/// [`cast_shadow`] with the shadow settings `settings` in place of those of `p`.
+fn cast_shadow_with<'a>(
+    id: &str,
+    p: &Value,
+    shapes: &'a [Profile],
+    settings: Option<vectorcraft_three_d::Shadow>,
+) -> Result<Option<Cast<'a>>, String> {
     if id == CLASSIC_EXTRUDE || id == CLASSIC_ROTATE {
         return Ok(None);
     }
-    let (Some(settings), Some(b)) = (shadow::options(p), union_bounds(shapes)) else { return Ok(None) };
+    let (Some(settings), Some(b)) = (settings, union_bounds(shapes)) else { return Ok(None) };
     let view = view_options(p);
     let mut caster = vectorcraft_three_d::ShadowCaster::new();
     // The faces each solid of visible art added, with its member's scopes and its ink (opacity
@@ -1957,8 +2359,8 @@ fn placed_graphics(doc: Option<&Document>, id: NodeId, effect: (&str, &Value), b
         // Solids whose fills or strokes differ in opacity or blending mode get graphics of their
         // own, each drawn as its fill or stroke is. One member's solids share their graphics
         // whether or not their surfaces carry an opacity mask, and each graphic takes the mask of
-        // the surface it is drawn after ([`with_graphics`]). Solids of different members share
-        // them only when neither surface carries a mask. A solid joins only the group of the solid
+        // the surface it is drawn after ([`with_graphics`]). Solids of different members share them
+        // only when neither surface carries a mask. A solid joins only the group of the solid
         // before it, so a graphic is never drawn past a solid painted between.
         let joins = |g: &&Filled| {
             let member = g.member == f.member;
@@ -1984,6 +2386,14 @@ fn placed_graphics(doc: Option<&Document>, id: NodeId, effect: (&str, &Value), b
         }
     }
     out
+}
+
+/// The ends of `facets` that the viewer sees, as the graphics on them are drawn: a surface painted
+/// with `paint`, a pattern, takes no material highlight ([`surface_with_parts`]), so neither do
+/// its caps' graphics.
+fn graphic_caps(facets: &[Facet], paint: &Paint) -> Vec<Facet> {
+    let pattern = matches!(paint, Paint::Pattern { .. });
+    seen_ends(facets).cloned().map(|cap| if pattern { Facet { highlight: None, ..cap } } else { cap }).collect()
 }
 
 /// One solid's surface as [`surfaces_for`] builds it: its faces' depths, its art, its member's
@@ -2052,7 +2462,7 @@ fn surfaces_with(
     let b = union_bounds(shapes)?;
     let p = crate::merged_params(&fx.id, &fx.params);
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
-    let colored = !classic && view_options(&p).has_colored_lights();
+    let colored = !classic && (view_options(&p).has_colored_lights() || view_options(&p).shades_material());
     let masks = has_masks(shapes);
     // The paint copies of every solid together: past the allowance the source path is drawn.
     let mut paint_bytes = 0usize;
@@ -2076,7 +2486,7 @@ fn surfaces_with(
                     return None;
                 }
                 if graphics_on {
-                    let caps: Vec<Facet> = seen_ends(&f).cloned().collect();
+                    let caps = graphic_caps(&f, &paint);
                     if !caps.is_empty() {
                         filled.push(Filled { at: out.len(), member, caps, opacity, blend, masked: masks_surface(&paint, colored) });
                     }
@@ -2104,7 +2514,7 @@ fn surfaces_with(
     let map_art = MapArt::of(doc, &fx.id, &p).filter(|_| fx.id == CLASSIC_EXTRUDE);
     let mut layouts: Vec<SolidLayout> = vec![];
     let mut surfaces_before = 0usize;
-    let made = built_solids_cast(&fx.id, &p, &parts, bounds, MAX_OBJECT_FACES, cast, membrane, carrier);
+    let made = built_solids_cast(&fx.id, &p, &parts, bounds, object_face_limit(), cast, membrane, carrier);
     for (k, ((item, opacity, area, rule, scopes, member), f)) in parts.iter().zip(made).enumerate() {
         let item: &AppearanceItem = item;
         let layout = map_art.as_ref().map(|_| {
@@ -2172,7 +2582,7 @@ fn surfaces_with(
     if solids.iter().any(|s| ordered(s.4)) {
         // A stroke face that passes through a fill wall or another stroke's face is cut where it
         // does. The pieces count against the limits as the faces did: cutting stops before the
-        // faces pass MAX_OBJECT_FACES or their paint copies pass the allowance, so an effect that
+        // faces pass object_face_limit() or their paint copies pass the allowance, so an effect that
         // draws uncut still draws.
         let counts: Vec<usize> = solids.iter().map(|(.., f, _)| f.len()).collect();
         let room = cut_room(solids.iter().map(|(item, ..)| *item), counts.iter().sum(), paint_bytes);
@@ -2196,8 +2606,8 @@ fn surfaces_with(
             .iter()
             .enumerate()
             .filter_map(|(at, (item, member, _, f, shape))| {
-                let caps: Vec<Facet> = seen_ends(f).cloned().collect();
                 let (paint, opacity, blend) = paint_of(item, *member);
+                let caps = graphic_caps(f, &paint);
                 let masked = masks_surface(&paint, colored);
                 (!caps.is_empty()).then_some(Filled { at, member: *shape, caps, opacity, blend, masked })
             })
@@ -2275,7 +2685,7 @@ fn surfaces_with(
                 classic_arts.next().unwrap_or_else(|| Node::group(n.id, vec![]))
             } else {
                 let faces = drawn || (split && shared.get(shape).copied().unwrap_or(false));
-                with_surface_parts(n.id, surface(n, f, &paint, opacity, blend, colored, faces), parts)
+                surface_with_parts(n, f, &paint, (opacity, blend), colored, faces, parts)
             };
             (depths, art, scopes, ends)
         })
@@ -2491,21 +2901,58 @@ pub fn solid_art(n: &Node) -> Option<Node> {
 /// or in a group, build from the art they show ([`resolve`]). `None` too when that art can't be
 /// resolved.
 pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    solid_art_reporting(doc, n, Build::Vector, &mut None)
+}
+
+/// The art [`solid_art_in`] builds, as it is drawn and exported: in Render Settings › Rendered, the
+/// image of the lit solids where it can be made ([`rendered`]), in place of the shaded faces that
+/// [`solid_art_in`] keeps for bounds, hit testing and snapping.
+pub fn solid_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    solid_art_reporting(doc, n, Build::Draw, &mut None)
+}
+
+/// What a 3D effect's art is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// The vector art: the shaded faces and the vector shadow, in every mode but wireframe. No
+    /// rendered image is made.
+    Vector,
+    /// Painted measurement art, with rendered images represented by their rectangles and no pixels.
+    Bounds,
+    /// Only whether the rendered image can be made, with the reason in the warning when it can't:
+    /// no art and no pixels.
+    Check,
+    /// The art drawn and exported: the rendered image where it can be made.
+    Draw,
+}
+
+/// Build the object's 3D art or report its rendered fallback. Object and group effects combine
+/// opaque Normal solids with their shadows; item effects keep the plane behind every fill and stroke.
+/// Check, Bounds and Draw use the same layer plan.
+pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
     if !has_solid(n) {
         return None;
     }
     let n = &*resolve(doc, n, "").ok()?;
     if is_container(n) {
-        return group_solid_art(doc, n);
+        return group_solid_art(doc, n, build, warning);
     }
     let (path, rule) = profile(n)?;
     let ctx = GeomContext::of(n);
     let (sources, paints) = solid_paint_sources(n);
     let mut children = vec![];
     let remaining: Vec<Effect>;
-    if let Some((index, fx)) = solid(&n.appearance.effects) {
+    if let Some((index, _)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index)?, &ctx);
-        let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }])?;
+        let (shadow, surfaces) = art_for(
+            doc,
+            n,
+            &n.appearance.effects[index..],
+            &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }],
+            build,
+            false,
+            warning,
+        )?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
         remaining = past_effect(&n.appearance.effects, index);
@@ -2519,9 +2966,17 @@ pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
         // Every item's shadow goes behind every item's art.
         let mut shadows = vec![];
         for (source, item) in sources.into_iter().zip(&paints) {
-            if let Some((index, fx)) = solid(item.effects()) {
+            if let Some((index, _)) = solid(item.effects()) {
                 let p = geometry(&path, item.effects().get(..index)?, &ctx.item(source.unwrap_or(item)));
-                let (shadow, surfaces) = art_for(doc, n, fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }])?;
+                let (shadow, surfaces) = art_for(
+                    doc,
+                    n,
+                    &item.effects()[index..],
+                    &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }],
+                    build,
+                    true,
+                    warning,
+                )?;
                 let later: Vec<Effect> = item.effects().iter().skip(index + 1).filter(|e| !is_three_d(&e.id)).cloned().collect();
                 let with_later = |mut art: Arc<Node>| {
                     Arc::make_mut(&mut art).appearance.effects = later.clone();
@@ -2549,12 +3004,13 @@ pub fn solid_art_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// [`solid_art`] of group or layer `n`: its object-level 3D effect on its members together. The
 /// geometry effects before it reshape the members, those after it bend the result as a whole; the
 /// group's own fills and strokes are not drawn. `None` when the effect is only on one of the
-/// group's own fills or strokes, or when its members can't become solids.
-fn group_solid_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let (index, fx) = solid(&n.appearance.effects)?;
+/// group's own fills or strokes, or when its members can't become solids. Rendered opaque Normal
+/// members share one image with their shadows in every build.
+fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut Option<String>) -> Option<Node> {
+    let (index, _) = solid(&n.appearance.effects)?;
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
-    let (shadow, surfaces) = art_for(doc, n, fx, &shapes)?;
+    let (shadow, surfaces) = art_for(doc, n, &n.appearance.effects[index..], &shapes, build, false, warning)?;
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
@@ -2641,7 +3097,7 @@ fn frame_of(doc: Option<&Document>, n: &Node, item: Option<usize>, pick: &Pick<'
         // their handles. A stroke left out places none of its own. When a fill's solid can't be
         // built, or the solids together pass the limit, the art draws its source and no piece
         // places a handle.
-        let built: Vec<Facet> = built_solids_cast(INFLATE, &p, &parts, bounds, MAX_OBJECT_FACES, false, true, None)
+        let built: Vec<Facet> = built_solids_cast(INFLATE, &p, &parts, bounds, object_face_limit(), false, true, None)
             .collect::<Result<Vec<_>, String>>()
             .map(|solids| solids.into_iter().flatten().flat_map(|(f, _)| f).collect())
             .unwrap_or_default();
@@ -2766,7 +3222,7 @@ pub fn map_surfaces_at(doc: Option<&Document>, n: &Node, item: Option<usize>, in
         let surfaces = vectorcraft_three_d::extrude_surfaces(area, *rule, bounds, options).unwrap_or_default();
         let facets = vectorcraft_three_d::extrude(area, *rule, bounds, options, view).unwrap_or_default();
         kept = kept.saturating_add(facets.len());
-        if kept > MAX_OBJECT_FACES {
+        if kept > object_face_limit() {
             return None;
         }
         listed(&surfaces, &facets, &mut out);
@@ -2860,12 +3316,21 @@ pub struct SolidMesh {
     /// The graphics mapped onto the mesh when it is the part of a solid's planar face that carries
     /// some ([`split_graphics`]); `None` otherwise.
     pub graphics: Option<MeshGraphics>,
+    /// The surface's Roughness and Metallic ([`MATERIAL`]); [`vectorcraft_three_d::Material::DEFAULT`]
+    /// for the 3D (Classic) effects.
+    pub material: vectorcraft_three_d::Material,
+    /// The projection that takes the mesh's points to where the effect draws them on the page;
+    /// `None` when it is not known.
+    pub projection: Option<vectorcraft_three_d::MeshProjection>,
+    /// The blending mode of the fill or stroke the solid is painted with.
+    pub blend: BlendMode,
 }
 
 impl SolidMesh {
-    /// A mesh painted `color`, with no graphics.
+    /// A mesh painted `color` in Normal blending, with no graphics, in the default material, with no
+    /// projection.
     pub fn plain(mesh: Mesh, color: [f32; 4]) -> Self {
-        Self { mesh, color, graphics: None }
+        Self { mesh, color, graphics: None, material: vectorcraft_three_d::Material::DEFAULT, projection: None, blend: BlendMode::Normal }
     }
 }
 
@@ -2920,7 +3385,7 @@ fn split_graphics(id: &str, p: &Value, bounds: Rect, mesh: Mesh, (color, opacity
         if !taken.is_empty() {
             let graphics = list.iter().filter(|g| g.face == face).cloned().collect();
             let graphics = MeshGraphics { face, graphics, center: bounds.center(), art, opacity, object: 1.0 };
-            out.push(SolidMesh { mesh: taken, color, graphics: Some(graphics) });
+            out.push(SolidMesh { graphics: Some(graphics), ..SolidMesh::plain(taken, color) });
         }
     }
     if !rest.is_empty() {
@@ -2961,25 +3426,30 @@ pub(crate) fn keep_mesh(out: &mut Vec<SolidMesh>, total: &mut usize, mesh: Solid
 /// The solids effect `fx` builds from `shapes`, as [`art_for`] draws them, as meshes: Rotate turns
 /// every fill and stroke; Extrude & Bevel and Inflate build one from each shape's top fill and one
 /// from the outline of each stroke. A stroke whose solid is past the limits is left out. Each mesh
-/// is counted against `limit` ([`keep_mesh`]) before the next is built.
-fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) -> Result<Vec<SolidMesh>, String> {
+/// is counted against `limit` ([`keep_mesh`]) before the next is built. With `rendered`,
+/// zero-opacity solids add no meshes or triangles to the budget; the shared bounds stay the same.
+fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize, rendered: bool) -> Result<Vec<SolidMesh>, String> {
     let label = crate::effect_info(&fx.id).map_or("This effect", |e| e.label.trim_end_matches('…'));
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
     let p = crate::merged_params(&fx.id, &fx.params);
     let view = view_options(&p);
+    let material = material::of(&fx.id, &p);
     let mut out = vec![];
     // A solid's parts with and without graphics count together against the limit.
-    let mut keep = |out: &mut Vec<SolidMesh>, mesh: Mesh, (paint, opacity): (&Paint, f32), bounds: Rect| {
+    let mut keep = |out: &mut Vec<SolidMesh>, (mesh, projection): (Mesh, _), (paint, opacity, blend): (&Paint, f32, BlendMode), bounds: Rect| {
+        if rendered && !shadow::casts(opacity) {
+            return Ok(());
+        }
         split_graphics(&fx.id, &p, bounds, mesh, (mesh_color(paint, opacity), opacity))
             .into_iter()
-            .try_for_each(|part| keep_mesh(out, total, part, limit))
+            .try_for_each(|part| keep_mesh(out, total, SolidMesh { material, projection, blend, ..part }, limit))
     };
     if is_plane(&fx.id) {
         for s in shapes {
             for item in &s.items {
-                let (paint, opacity, _) = paint_of(item, s.opacity);
+                let (paint, opacity, blend) = paint_of(item, s.opacity);
                 let (area, rule) = region(&s.path, s.rule, item);
-                keep(&mut out, vectorcraft_three_d::plane_mesh(&area, rule, b, view)?, (&paint, opacity), b)?;
+                keep(&mut out, vectorcraft_three_d::plane_meshed(&area, rule, b, view)?, (&paint, opacity, blend), b)?;
             }
         }
         return Ok(out);
@@ -3010,13 +3480,13 @@ fn meshes_for(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) 
             Err(e) => return Err(e),
         };
         kept = kept.saturating_add(solid.facets.len());
-        if kept > MAX_OBJECT_FACES {
+        if kept > object_face_limit() {
             return Err(vectorcraft_three_d::TOO_COMPLEX_SOLID.to_string());
         }
         match solid.mesh() {
             Ok(mesh) => {
-                let (paint, opacity, _) = paint_of(item, *member);
-                keep(&mut out, mesh, (&paint, opacity), bounds)?;
+                let (paint, opacity, blend) = paint_of(item, *member);
+                keep(&mut out, (mesh, solid.projection()), (&paint, opacity, blend), bounds)?;
             }
             Err(_) if matches!(item, AppearanceItem::Stroke(_)) => {}
             Err(e) => return Err(e),
@@ -3079,21 +3549,27 @@ fn meshes_within(doc: Option<&Document>, n: &Node, total: &mut usize, limit: usi
         let label = crate::effect_info(&fx.id).map_or("This effect", |e| e.label.trim_end_matches('…'));
         let mut shapes = members(n, label)?;
         reshape_members(n, n.appearance.effects.get(..index).unwrap_or_default(), &mut shapes);
-        meshes_for(fx, &shapes, total, limit)?
+        meshes_for(fx, &shapes, total, limit, false)?
     } else {
         let (path, rule) = object_profile(n, label)?;
         let ctx = GeomContext::of(n);
         let (sources, paints) = solid_paint_sources(n);
         if let Some((index, fx)) = solid(&n.appearance.effects) {
             let path = geometry(&path, n.appearance.effects.get(..index).unwrap_or_default(), &ctx);
-            meshes_for(fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], total, limit)?
+            meshes_for(fx, &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }], total, limit, false)?
         } else {
             let path = geometry(&path, &n.appearance.effects, &ctx);
             let mut out = vec![];
             for (source, item) in sources.into_iter().zip(&paints) {
                 if let Some((index, fx)) = solid(item.effects()) {
                     let p = geometry(&path, item.effects().get(..index).unwrap_or_default(), &ctx.item(source.unwrap_or(item)));
-                    out.extend(meshes_for(fx, &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }], total, limit)?);
+                    out.extend(meshes_for(
+                        fx,
+                        &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }],
+                        total,
+                        limit,
+                        false,
+                    )?);
                 }
             }
             out
@@ -3130,3 +3606,6 @@ mod tests_shadow;
 
 #[cfg(test)]
 mod tests_revolve_order;
+
+#[cfg(test)]
+mod tests_material;

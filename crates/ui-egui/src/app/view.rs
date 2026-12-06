@@ -11,7 +11,8 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     let mut options = NavigationOptions::default();
     options.wheel = if p.zoom_with_mouse_wheel { WheelScheme::Zoom } else { WheelScheme::Scroll };
     options.animated_zoom = crate::canvas::animated_zoom(p);
-    options.scrubby_zoom = crate::canvas::animated_zoom(p);
+    options.eased_wheel_zoom = p.zoom_with_mouse_wheel && options.animated_zoom;
+    options.scrubby_zoom = options.animated_zoom;
     options.trackpad_rotate = p.trackpad_rotate_view;
     options.touch_gestures = p.touch_gestures;
     options.overscroll = true;
@@ -482,16 +483,32 @@ impl VectorcraftApp {
     /// The art and the artboards together, the span of the canvas's scroll bars: measured once
     /// per revision, as the canvas reads it every frame.
     pub fn content_bounds(&mut self) -> Option<vectorcraft_geom::Rect> {
-        let st = self.session.active()?;
+        let index = self.session.active_index()?;
+        self.content_bounds_of(index)
+    }
+
+    /// The art and the artboards together of the document at `index`, the size each of its windows' canvases fits
+    /// and scrolls in: measured once per revision of each open document, as every canvas pass reads it.
+    pub(crate) fn content_bounds_of(&mut self, index: usize) -> Option<vectorcraft_geom::Rect> {
+        let docs = self.session.documents();
+        let st = docs.get(index)?;
         let key = (st.uid, st.revision);
-        if let Some((k, b)) = self.canvas.content_bounds
-            && k == key
-        {
-            return b;
+        if let Some((_, b)) = self.canvas.content_bounds.iter().find(|(k, _)| *k == key) {
+            return *b;
         }
+        #[cfg(test)]
+        CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
         let b = vectorcraft_geom::union_opt(st.doc.art_bounds(), boards);
-        self.canvas.content_bounds = Some((key, b));
+        // An older revision of this document and the documents that have closed leave the cache.
+        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != key.0 && docs.iter().any(|d| d.uid == *uid));
+        self.canvas.content_bounds.push((key, b));
         b
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread measured a document's content bounds ([`VectorcraftApp::content_bounds_of`]).
+    pub(crate) static CONTENT_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

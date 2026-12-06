@@ -672,6 +672,62 @@ fn anchor_tools_leave_out_shaper_sources_and_art_outside_isolation() {
     assert_eq!(picked(Some(rect), "deleteAnchor", 100.0, 100.0), Some(rect));
 }
 
+/// #10862: selected type on a path's path takes the Anchor Point, Add and Delete Anchor Point tools
+/// as a path does; Scissors leaves it alone, and type that is not selected is not picked.
+#[test]
+fn anchor_tools_edit_selected_type_on_a_path() {
+    let (d, text) = doc_with_path_type();
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(text);
+    let names = |a: &[Action]| -> Vec<(String, u64)> {
+        a.iter()
+            .filter_map(|x| match x {
+                Action::Preview(c, v) | Action::Exec(c, v) => Some((c.clone(), v["id"].as_u64()?)),
+                _ => None,
+            })
+            .collect()
+    };
+    let gesture = |sel: &Selection, tool: &str, from: (f64, f64), to: (f64, f64)| {
+        let cx = cx(&d, sel, &p);
+        let mut t = AnchorTool::new(tool);
+        let mut out = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, from.0, from.1));
+        if from != to {
+            out.extend(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1)));
+        }
+        out.extend(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, to.0, to.1)));
+        names(&out)
+    };
+    let convert = gesture(&s, "anchorPoint", (400.0, 300.0), (420.0, 260.0));
+    assert!(convert.contains(&("path.convertAnchor".into(), text.0)), "{convert:?}");
+    assert_eq!(gesture(&s, "addAnchor", (250.0, 300.0), (250.0, 300.0)), vec![("path.insertAnchor".to_string(), text.0)]);
+    assert_eq!(gesture(&s, "deleteAnchor", (400.0, 300.0), (400.0, 300.0)), vec![("path.removeAnchor".to_string(), text.0)]);
+    assert!(gesture(&s, "scissors", (250.0, 300.0), (250.0, 300.0)).is_empty(), "Scissors does not cut type");
+    let none = Selection::default();
+    assert!(gesture(&none, "anchorPoint", (400.0, 300.0), (420.0, 260.0)).is_empty(), "type that is not selected");
+}
+
+/// #10862: the anchors of selected type on a path's path show with the tools that edit them (the
+/// canvas draws only a path's own), not with Scissors, and not when the type is not selected.
+#[test]
+fn anchor_tools_show_the_anchors_of_selected_type_on_a_path() {
+    let (d, text) = doc_with_path_type();
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(text);
+    let anchors =
+        |o: Vec<Overlay>| -> Vec<Point> { o.into_iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(p) } else { None }).collect() };
+    let ends = [Point::new(100.0, 300.0), Point::new(400.0, 300.0)];
+    let selected = cx(&d, &s, &p);
+    for tool in ["anchorPoint", "addAnchor", "deleteAnchor"] {
+        assert_eq!(anchors(AnchorTool::new(tool).overlays(&selected)), ends, "{tool}");
+    }
+    assert_eq!(anchors(crate::pen::PenTool::default().overlays(&selected)), ends, "pen");
+    assert!(anchors(AnchorTool::new("scissors").overlays(&selected)).is_empty());
+    let none = Selection::default();
+    assert!(anchors(AnchorTool::new("anchorPoint").overlays(&cx(&d, &none, &p))).is_empty());
+}
+
 #[test]
 fn anchor_point_drag_pulls_handles_click_converts() {
     let (d, id) = doc_with_rect();
@@ -819,6 +875,75 @@ fn anchor_point_shift_drag_moves_the_anchor() {
     // A Shift-click that doesn't move does nothing (no conversion to a corner).
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 300.0).with_mods(shift));
     assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 200.0, 300.0).with_mods(shift)).is_empty());
+}
+
+/// Shift pressed once a drag from an anchor is under way keeps the handles it pulls out at 45°
+/// steps round the anchor, on a path and on a selected blend's spine; released, it frees them.
+#[test]
+fn anchor_point_shift_mid_drag_constrains_pulled_out_handles() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    // The handle point a drag's preview gives `cmd`.
+    let target = |a: &[Action], cmd: &str| match a.last() {
+        Some(Action::Preview(c, v)) if c == cmd => v["x"].as_f64().zip(v["y"].as_f64()).map(|(x, y)| Point::new(x, y)),
+        _ => None,
+    };
+    // The rectangle's corner at (100, 100).
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = AnchorTool::new("anchorPoint");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 140.0, 92.0));
+    assert_eq!(target(&a, "path.convertAnchor"), Some(Point::new(140.0, 92.0)), "free without Shift: {a:?}");
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 140.0, 92.0).with_mods(shift));
+    let q = target(&a, "path.convertAnchor").unwrap_or_default();
+    assert!((q.y - 100.0).abs() < 1e-9 && q.x > 100.0, "level with the anchor: {a:?}");
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 106.0, 140.0).with_mods(shift));
+    let q = target(&a, "path.convertAnchor").unwrap_or_default();
+    assert!((q.x - 100.0).abs() < 1e-9 && q.y > 100.0, "straight below the anchor: {a:?}");
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 106.0, 140.0));
+    assert_eq!(target(&a, "path.convertAnchor"), Some(Point::new(106.0, 140.0)), "free again once Shift is up: {a:?}");
+    assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 106.0, 140.0)), vec![Action::Commit]);
+    // A selected blend's spine corner at (160, 310).
+    let (d, _, sel) = blend_spine_doc(false);
+    let c = cx(&d, &sel, &p);
+    let mut t = AnchorTool::new("anchorPoint");
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 160.0, 310.0));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 160.0, 340.0));
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 200.0, 318.0).with_mods(shift));
+    let q = target(&a, "object.blend.spine.convertAnchor").unwrap_or_default();
+    assert!((q.y - 310.0).abs() < 1e-9 && q.x > 160.0, "level with the spine point: {a:?}");
+}
+
+/// Shift on handles pulled out of an anchor constrains them round the anchor in the document a
+/// preview edits (the document as the interaction began), not round where the last preview
+/// showed it, so the handles the command makes stay on the 45° steps.
+#[test]
+fn anchor_point_shift_pulls_out_round_the_anchor_the_preview_edits() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    // The rectangle's corner at (100, 100) as the interaction began.
+    let (began, id) = doc_with_rect();
+    // The document shown: every anchor moved by (10, 20), as a previewed edit left them.
+    let mut shown = began.clone();
+    if let Some(pd) = shown.node_mut(id).and_then(|n| n.path_data_mut()) {
+        for sp in &mut pd.subpaths {
+            for a in &mut sp.anchors {
+                a.p = Point::new(a.p.x + 10.0, a.p.y + 20.0);
+            }
+        }
+    }
+    let (s, p) = (Selection::default(), paint());
+    let mut t = AnchorTool::new("anchorPoint");
+    t.pointer(&cx(&began, &s, &p), &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+    let c = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &s, &p) };
+    let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 140.0, 92.0).with_mods(shift));
+    match a.last() {
+        Some(Action::Preview(cmd, v)) if cmd == "path.convertAnchor" => {
+            let y = v["y"].as_f64().unwrap_or(f64::NAN);
+            assert!((y - 100.0).abs() < 1e-9, "level with the anchor as the interaction began: {a:?}");
+        }
+        other => panic!("expected a path.convertAnchor preview, got {other:?}"),
+    }
 }
 
 /// #3694: Space held mid-drag on a convert moves the anchor, handles and all.

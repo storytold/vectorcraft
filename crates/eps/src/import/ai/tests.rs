@@ -291,6 +291,7 @@ fn object_tags_without_an_object_before_them_tag_nothing() {
         let doc = read7(&layer7("L", &body)).doc;
         let mut all = art(&doc);
         all.extend(all.iter().flat_map(|n| n.children().cloned().unwrap_or_default()).collect::<Vec<_>>());
+        assert!(!all.is_empty(), "{body}: no art");
         assert!(all.iter().all(|n| n.extras().attrs.is_none()), "{body}");
     }
     for bad in ["(x) (y) XT\n", "/id 3 XT\n", "XT\n"] {
@@ -2798,6 +2799,43 @@ fn ai_variable_library_without_the_layers() {
     assert_eq!(variables(stream(&square).as_bytes()), read::VariableRead::default());
 }
 
+/// A library whose `variableSets` node writes its children and attributes before its name is
+/// still found on its own when reading stops before it.
+#[test]
+fn a_variable_library_named_after_its_children_is_read_when_reading_stops_early() {
+    use vectorcraft_doc::DataValue;
+    use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_text};
+    let square = layer(&format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0)));
+    let value = xml_element("Team", &[], &[xml_element("p", &[], &[xml_text(XmlValue::Unicode("Home Team"))])]);
+    let set = xml_element(
+        "variableSet",
+        &[("locked", "none"), ("varSetName", "binding1")],
+        &[
+            xml_element("variables", &[], &[xml_element("variable", &[("trait", "textcontent"), ("varName", "Team")], &[])]),
+            xml_element(
+                "v:sampleDataSets",
+                &[("xmlns", "&ns_custom;"), ("xmlns:v", "&ns_vars;")],
+                &[xml_element("v:sampleDataSet", &[("dataSetName", "Home")], &[value])],
+            ),
+        ],
+    );
+    let named_first = xml_element("variableSets", &[("xmlns", "&ns_vars;")], &[set]);
+    // Move the name line from the top of the node to just before the line that closes it.
+    let name = "%_(variableSets) /String (xmlnode-nodename) ,\n";
+    let body = named_first.strip_prefix(&format!("%_/XMLNode :\n{name}")).and_then(|b| b.strip_suffix("%_;\n")).unwrap_or_default();
+    assert!(!body.is_empty(), "{named_first}");
+    let named_last = format!("%_/XMLNode :\n{body}{name}%_;\n");
+    let early = stream(&format!("LB\n{}{square}", variable_library_data(&named_last)));
+    assert!(read(early.as_bytes()).is_err());
+    let found = variables(early.as_bytes(), &mut Names::default());
+    assert!(found.present);
+    let names: Vec<&str> = found.variables.variables.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(names, ["Team"]);
+    assert_eq!(found.variables.datasets.len(), 1);
+    assert_eq!(found.variables.datasets[0].name, "Home");
+    assert_eq!(found.variables.datasets[0].values.get("Team"), Some(&DataValue::Text("Home Team".into())));
+}
+
 #[test]
 fn a_drawn_look_stands_for_its_object() {
     // The look (a group, with a part on `%_` lines for newer readers), then the object on `%_`
@@ -3151,6 +3189,35 @@ fn a_reduced_separation_image_keeps_its_ink_and_its_alpha_as_a_mask() {
     assert!(a[0].extras().mask.is_some(), "the alpha channel as an opacity mask");
     let NodeKind::Image(im) = &a[0].kind else { panic!("{:?}", a[0].kind) };
     assert!(r.doc.images[&im.key].gray_source().is_some_and(|g| !g.alpha), "no alpha in the pixels");
+}
+
+/// Images come in as PNGs written with fast compression, which keeps a file with large images
+/// quick to open: an RGB image with an alpha channel, and a Separation image with its opacity
+/// mask, at full size and reduced to fit the limits.
+#[test]
+fn images_and_their_masks_are_stored_with_fast_compression() {
+    let pngs = |doc: &Document| {
+        let fast = |n: &Node| {
+            let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+            let blob = &doc.images[&im.key];
+            assert_eq!(blob.mime, "image/png");
+            crate::import::tests::fastest_png(&blob.bytes)
+        };
+        let a = art(doc);
+        let mut out = vec![fast(&a[0])];
+        out.extend(a[0].extras().mask.as_ref().map(|m| fast(&m.art)));
+        out
+    };
+    let rgb = image("[ 10 0 0 10 50 90 ]", (2, 1), ("DeviceRGB", 3, 1), &[255, 0, 0, 0, 255, 0, 255, 128], 10);
+    assert_eq!(pngs(&read(&rgb).unwrap().doc), [true], "the RGB image");
+    let black = "1 [0 0 0 1 /DeviceCMYK (Black Ink) /Separation]";
+    let ink = ink_image(black, 8, 1, 2, &[0, 255, 255, 64]);
+    assert_eq!(pngs(&read(&ink).unwrap().doc), [true, true], "the Separation image and its mask");
+    let samples = [255u8; 16].iter().chain([0u8; 16].iter()).copied().collect::<Vec<_>>();
+    let ink = ink_image(black, 8, 1, 16, &samples);
+    let r = super::with_image_limits(4, 1 << 31, 512 << 20, || read(&ink).unwrap());
+    assert!(r.warnings.iter().any(|w| w.contains("was reduced")), "{:?}", r.warnings);
+    assert_eq!(pngs(&r.doc), [true, true], "the reduced Separation image and its mask");
 }
 
 #[test]
@@ -6616,6 +6683,72 @@ fn a_zstandard_frame_ending_in_a_zero_byte_is_read_whole() {
         let raw = [&b"%AI24_ZStandard_Data"[..], &frame, &frame, &vec![0; padding]].concat();
         assert_eq!(decode_private(&raw).unwrap(), b"ab\0ab\0");
     }
+}
+
+/// A reader that gives at most `.1` bytes of `.0` at a time, as private data streams read one after
+/// the other give them.
+struct Trickle<'a>(&'a [u8], usize);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.1).min(self.0.len());
+        let (now, rest) = self.0.split_at(n);
+        buf[..n].copy_from_slice(now);
+        self.0 = rest;
+        Ok(n)
+    }
+}
+
+/// The editing data decoded as it is read gives what decoding it whole gives, whatever the size of
+/// the reads: the compression's marker, its header and its frames may be split between them.
+#[test]
+fn editing_data_decoded_as_it_is_read_is_the_data_decoded_whole() {
+    let body = stream(&layer(""));
+    let body = body.as_bytes();
+    let header = b"%%BoundingBox: 0 0 1 1\r\n";
+    let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 3, 0x19, 0, 0, b'a', b'b', 0];
+    for raw in [
+        [&b"%AI24_ZStandard_Data"[..], &zstd(body)].concat(),
+        [&header[..], b"%AI12_CompressedData", &crate::ps::deflate(body)].concat(),
+        [&b"%AI24_ZStandard_Data"[..], &frame, &frame, &[0; 64]].concat(),
+        body.to_vec(),
+    ] {
+        let whole = decode_private(&raw).unwrap();
+        for step in [1, 3, 7, 19, 64 << 10] {
+            assert_eq!(decode_private_from(Trickle(&raw, step)).unwrap(), whole, "{step} bytes at a time");
+        }
+    }
+    let zeros_between = [&b"%AI24_ZStandard_Data"[..], &frame, &[0; 4], &frame].concat();
+    for damaged in [&b"%AI12_CompressedDataxx"[..], &zeros_between] {
+        assert!(decode_private(damaged).is_err());
+        for step in 1..=damaged.len() {
+            assert!(decode_private_from(Trickle(damaged, step)).is_err(), "{step} bytes at a time");
+        }
+    }
+}
+
+/// The first marker read is the one the compressed data follows: the other marker's bytes after it
+/// are not a marker.
+#[test]
+fn editing_data_is_decoded_after_the_first_marker() {
+    let body = stream(&layer(""));
+    let mut raw = [&b"%AI12_CompressedData"[..], &crate::ps::deflate(body.as_bytes())].concat();
+    let data = decode_private(&raw).unwrap();
+    // Bytes after the end of the zlib data aren't read.
+    raw.extend_from_slice(b"%AI24_ZStandard_Data");
+    assert_eq!(decode_private(&raw).unwrap(), data);
+}
+
+/// Of the editing data's streams, no more is read than the limit: data that goes on past it is
+/// refused as too large, even where all it holds past the limit is zero padding.
+#[test]
+fn no_more_of_the_private_data_streams_is_read_than_the_limit() {
+    let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 3, 0x19, 0, 0, b'a', b'b', 0];
+    let raw = [&b"%AI24_ZStandard_Data"[..], &frame, &[0; 100]].concat();
+    let most = raw.len() as u64;
+    assert_eq!(decode_private_within(raw.as_slice(), most).unwrap(), b"ab\0");
+    assert_eq!(decode_private_within(raw.as_slice(), most - 1), Err(too_large()));
+    assert_eq!(max_encoded(), max_data() + max_data() / 16);
 }
 
 /// A `]` without its `[` looks at a few operand stack slots, not at every slot below it: hundreds
@@ -12343,6 +12476,35 @@ fn type_with_an_art_brush_keeps_its_drawn_look() {
     let mut brushed = 0;
     r.doc.walk(|n| brushed += usize::from(n.appearance.stroke().is_some_and(|s| s.brush.is_some())));
     assert_eq!(brushed, 0, "{:?}", r.warnings);
+}
+
+/// A hidden styled text wrapper group inherits hidden state while its inner text and look retain
+/// intrinsic visibility, so showing the group makes the inner artwork visible.
+#[test]
+fn hidden_styled_text_look_wrapper_group_showing_reveals_inner_text() {
+    let own: String = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n7 /StoryIndex ,\n;\n".lines().map(|l| format!("%_{l}\n")).collect();
+    let object = format!(
+        "0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{RED}{}f\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n1 Xw\n1 A\n{own}1 (Inked) XW\n0 Xw\n0 A\n",
+        rect_path(20.0, 18.0, 100.0, 62.0)
+    );
+    let def = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{def}{}{}", art_style("Ribbon", 1.0, &STRETCHED, ""), layer(&object)));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "wrapper group created: {a:#?}");
+    let group = &a[0];
+    assert!(!group.visible, "wrapper group must inherit hidden state");
+    assert!(group.locked, "wrapper group must inherit locked state");
+    let children = group.children().expect("must be a group of look and text");
+    assert_eq!(children.len(), 2);
+    for child in children {
+        assert!(child.visible, "inner child must retain intrinsic visibility");
+        assert!(!child.locked, "inner child must not be locked");
+    }
+    let mut shown = (**group).clone();
+    shown.visible = true;
+    for child in shown.children().unwrap() {
+        assert!(child.visible, "inner child remains visible when parent group is shown");
+    }
 }
 
 /// Each copy a Scatter brush places is its section's art turned over before the copy's rotation:

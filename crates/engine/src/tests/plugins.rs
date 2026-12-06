@@ -1545,10 +1545,10 @@ fn kept_art_follows_the_swatches_once_a_replaced_plugin_paints() {
     assert_eq!(draw(&s), (WHITE, RED), "without the swatch, the object as it is");
 }
 
-/// Whether `px` is within 40 levels of `want` on every channel. A blur leaves the middle of a
-/// shape close to its color.
+/// Whether `px` is within 2 levels of `want` on every channel. The samples sit well inside their
+/// shapes, so a blur changes them only by rounding.
 fn near(px: [u8; 4], want: [u8; 4]) -> bool {
-    px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 40)
+    px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2)
 }
 
 /// A kept raster of a blur over a painted effect is made again when a swatch its piece names
@@ -1916,19 +1916,6 @@ fn refresh_takes_objects_in_definition_art() {
     assert_eq!(listed(&mut s), [kept.0]);
 }
 
-/// `CRAFT_PLUGIN_PAINTS_WASM=<folder>` saves a test live effect to try in the app
-/// (`stroke-width-test-effect.wasm`): it draws a triangle over the area 100,80–300,230 while its
-/// object's stroke is 5 pt wide, and hands the geometry back otherwise.
-#[test]
-fn stroke_width_test_effect() {
-    let Some(dir) = std::env::var_os("CRAFT_PLUGIN_PAINTS_WASM") else { return };
-    let triangle = PathData::single(SubPath::polyline(&[Point::new(100.0, 230.0), Point::new(300.0, 230.0), Point::new(200.0, 80.0)], true));
-    let manifest = r#"{"id":"org.example.strokewidth","name":"Stroke Width (test plug-in)","version":"1","kind":"effect",
-        "description":"Draws a triangle while the object's stroke is 5 pt wide.","params":{}}"#;
-    let src = tpl::when_given(manifest, tpl::Given::Input, r#""width":5.0"#, &json!({"objects": [{"path": triangle}]}).to_string());
-    std::fs::write(std::path::Path::new(&dir).join("stroke-width-test-effect.wasm"), wat::parse_str(src).unwrap()).unwrap();
-}
-
 /// A filter is given its objects' effect records and their strokes' join, cap and miter limit, and
 /// may return them. The records are admitted as effect.apply would admit them; one that isn't
 /// refuses the whole output, and nothing changes.
@@ -1976,26 +1963,6 @@ fn filters_set_effects_and_stroke_styles() {
         assert!(e.contains("objects[0].effects") && e.contains(why), "{name}: {e}");
         assert_eq!(s.doc().unwrap().doc, before, "{name}");
     }
-}
-
-/// `CRAFT_PLUGIN_FRAME_WASM=<folder>` saves a test filter to try in the app
-/// (`rough-frame-test-filter.wasm`): it adds a frame around 60,40–340,260 with a 6 pt stroke with
-/// round joins and caps, roughened by the Roughen effect.
-#[test]
-fn rough_frame_test_filter() {
-    let Some(dir) = std::env::var_os("CRAFT_PLUGIN_FRAME_WASM") else { return };
-    let frame = PathData::single(SubPath::polyline(
-        &[Point::new(60.0, 40.0), Point::new(340.0, 40.0), Point::new(340.0, 260.0), Point::new(60.0, 260.0)],
-        true,
-    ));
-    let ink = json!({"type": "solid", "color": {"model": "rgb", "r": 0.15, "g": 0.2, "b": 0.45}});
-    let out = json!({"objects": [{"name": "Frame", "path": frame, "fills": [],
-        "strokes": [{"paint": ink, "width": 6, "join": "round", "cap": "round"}],
-        "effects": [{"id": "distort.roughen", "params": {"size": 2, "detail": 8, "points": "smooth"}}]}]});
-    let manifest = r#"{"id":"org.example.frame","name":"Rough Frame (test plug-in)","version":"1","kind":"filter",
-        "description":"Adds a frame whose stroke is roughened by the Roughen effect.","params":{}}"#;
-    let src = tpl::returning(manifest, &out.to_string());
-    std::fs::write(std::path::Path::new(&dir).join("rough-frame-test-filter.wasm"), wat::parse_str(src).unwrap()).unwrap();
 }
 
 /// A filter keeps data with the document: it writes it with `documentData` in the same undo step as
@@ -2177,11 +2144,13 @@ fn plugins_folder_set_again_after_clearing_installs_its_plugins() {
     let mut s = session();
     let folder = json!({"key": "pluginsFolder", "value": dir.0.display().to_string()});
     run(&mut s, "prefs.set", folder.clone());
-    assert!(vectorcraft_plugins::registry::get(id).is_some(), "installed from the folder");
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed from the folder");
     run(&mut s, "plugin.remove", json!({"id": id}));
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
     run(&mut s, "prefs.set", json!({"key": "pluginsFolder", "value": ""}));
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!(null), "a cleared folder loads nothing");
     run(&mut s, "prefs.set", folder);
-    assert!(vectorcraft_plugins::registry::get(id).is_some(), "installed again when the folder is set again");
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed again when the folder is set again");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
@@ -2256,6 +2225,7 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
         read: ScriptScope::of_folder(&inside),
         write: ScriptScope::default(),
         documents: vec![],
+        held: vec![],
         linked: Default::default(),
         also: None,
     };
@@ -2347,29 +2317,35 @@ static STORED_HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct HeldLoad {
     _lock: std::sync::MutexGuard<'static, ()>,
     entered: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    go: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    go: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     gave_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HeldLoad {
-    /// Holds the load of the file at `path`. A load the test never lets go gives up after a
-    /// million yields (so a test of code that waits for it ends) and says so in `gave_up`.
+    /// Holds the load of the file at `path` until [`HeldLoad::release`] or the drop. A load that
+    /// runs on the thread that made this one is not held, since nothing could let it go: it goes
+    /// ahead at once and says so in `gave_up`.
     fn new(path: std::path::PathBuf) -> HeldLoad {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
         let lock = STORED_HOOK.lock().unwrap_or_else(|e| e.into_inner());
-        let (entered, go, gave_up) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (entered, gave_up) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let go = Arc::new((Mutex::new(false), Condvar::new()));
         let (e, g, q) = (entered.clone(), go.clone(), gave_up.clone());
+        let test_thread = std::thread::current().id();
         *crate::store::BEFORE_STORED_LOAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |p: &std::path::Path| {
             if p != path {
                 return;
             }
             e.store(true, Ordering::SeqCst);
-            if !(0..1_000_000).any(|_| {
-                std::thread::yield_now();
-                g.load(Ordering::SeqCst)
-            }) {
+            if std::thread::current().id() == test_thread {
                 q.store(true, Ordering::SeqCst);
+                return;
+            }
+            let (open, opened) = &*g;
+            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = opened.wait(open).unwrap_or_else(|e| e.into_inner());
             }
         }));
         HeldLoad { _lock: lock, entered, go, gave_up }
@@ -2380,7 +2356,9 @@ impl HeldLoad {
     }
 
     fn release(&self) {
-        self.go.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (open, opened) = &*self.go;
+        *open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        opened.notify_all();
     }
 
     fn gave_up(&self) -> bool {
@@ -2761,6 +2739,78 @@ fn stored_files_whose_reads_fail_leave_the_store_budget_to_the_others() {
     assert!(vectorcraft_plugins::registry::remove(id));
 }
 
+/// Sets the bytes the stored plug-ins of this thread's stores may read together, and puts the
+/// usual budget back when dropped, a failed assertion included.
+struct StoreBudget;
+
+impl StoreBudget {
+    fn set(bytes: u64) -> Self {
+        crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(bytes));
+        StoreBudget
+    }
+}
+
+impl Drop for StoreBudget {
+    fn drop(&mut self) {
+        crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(crate::store::MAX_PLUGIN_STORE));
+    }
+}
+
+/// The failure listed for each stored file of `folder`, as (file name, reason), sorted.
+fn stored_failures_in(folder: &std::path::Path) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = crate::store::failed_stored_plugins(folder)
+        .into_iter()
+        .map(|(p, why)| (p.file_name().unwrap().to_string_lossy().into_owned(), why))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Once the stored plug-ins have used up the bytes a store may read, the stored files after them
+/// are listed as failed and are not installed.
+#[test]
+fn stored_plugins_past_the_store_budget_are_listed_as_failed() {
+    let (folder, first) = store_with("plugin-budget-used-up", "test.engine.budgetused.a");
+    for id in ["test.engine.budgetused.b", "test.engine.budgetused.c"] {
+        let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+        std::fs::write(folder.0.join(format!("{id}.wasm")), module).unwrap();
+    }
+    let len = std::fs::metadata(&first).unwrap().len();
+    let mut s = session();
+    {
+        let _budget = StoreBudget::set(len);
+        s.attach_plugin_store(folder.0.clone());
+    }
+    let installed: Vec<bool> =
+        ["a", "b", "c"].iter().map(|n| vectorcraft_plugins::registry::get(&format!("test.engine.budgetused.{n}")).is_some()).collect();
+    let failed = stored_failures_in(&folder.0);
+    for n in ["a", "b", "c"] {
+        vectorcraft_plugins::registry::remove(&format!("test.engine.budgetused.{n}"));
+    }
+    assert_eq!(installed, [true, false, false], "only the first file fits the budget");
+    let why = format!("the stored plug-ins hold more than {} bytes together", crate::store::MAX_PLUGIN_STORE);
+    let expected: Vec<(String, String)> = ["b", "c"].iter().map(|n| (format!("test.engine.budgetused.{n}.wasm"), why.clone())).collect();
+    assert_eq!(failed, expected);
+}
+
+/// A stored file longer than the bytes the store may still read is skipped and listed as failed.
+#[test]
+fn a_stored_plugin_larger_than_the_store_budget_is_skipped() {
+    let id = "test.engine.budgetsmall";
+    let (folder, module) = store_with("plugin-budget-small", id);
+    let len = std::fs::metadata(&module).unwrap().len();
+    let mut s = session();
+    {
+        let _budget = StoreBudget::set(len - 1);
+        s.attach_plugin_store(folder.0.clone());
+    }
+    let installed = vectorcraft_plugins::registry::remove(id);
+    assert!(!installed, "a file over the budget is not read");
+    let failed = stored_failures_in(&folder.0);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].1.contains(&format!("larger than {} bytes", len - 1)), "{failed:?}");
+}
+
 /// A stored file replaced after its module loaded, by one of the same length with the same modified
 /// time, is skipped: its content no longer holds the module. That holds for a file modified moments
 /// ago and for one modified an hour ago.
@@ -2904,6 +2954,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
 #[test]
 fn a_query_runs_while_the_plugins_load() {
     let id = "test.engine.background.query";
+    assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
     let (folder, path) = store_with("plugin-background-query", id);
     let held = HeldLoad::new(path);
     let mut s = session();
@@ -2917,7 +2968,6 @@ fn a_query_runs_while_the_plugins_load() {
     let waited = held.gave_up() || !s.plugins_loading();
     held.release();
     assert!(!waited, "document.info waited for the plug-ins to load");
-    assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
     s.finish_plugin_loads();
     assert!(vectorcraft_plugins::registry::remove(id));
 }
@@ -2935,18 +2985,14 @@ fn stored_plugins_load_without_holding_the_plugin_changes_lock() {
     while !held.entered() && !held.gave_up() {
         std::thread::yield_now();
     }
-    // Other tests take the lock for a moment; the load holding it would hold it throughout (a
-    // tenth of the yields the held load waits before it gives up).
-    let free = (0..100_000).any(|_| {
+    // A load run on this thread isn't held, so a free lock then shows nothing.
+    assert!(!held.gave_up(), "the module loaded on the test's thread");
+    // Other tests take the lock for a moment; the held load holding it would hold it until it is let go.
+    while !crate::cmd::plugin::plugin_changes_free() {
         std::thread::yield_now();
-        crate::cmd::plugin::plugin_changes_free()
-    });
-    // A load that gave up waiting no longer holds anything, so a free lock then shows nothing.
-    let gave_up = held.gave_up();
+    }
     held.release();
     s.finish_plugin_loads();
-    assert!(!gave_up, "the held load gave up before the lock was looked at");
-    assert!(free, "the lock was held while the module loaded");
     assert!(vectorcraft_plugins::registry::remove(id));
 }
 
@@ -2974,6 +3020,10 @@ fn canceled_loads_forget_the_grants_of_what_they_installed() {
         std::thread::yield_now();
     }
     assert!(vectorcraft_plugins::registry::get(first).is_some(), "the first module installed while the second loads");
+    assert!(s.plugins_loading(), "the second module is still loading");
+    // Canceling waits for a running load until its deadline; the second module, let go, loads
+    // while the cancel runs or before it, and doesn't install either way.
+    held.release();
     s.cancel_plugin_loads();
     // The file goes once it holds no grant.
     let listed: Vec<Value> = std::fs::read(&grants).map(|b| serde_json::from_slice(&b).unwrap()).unwrap_or_default();
@@ -3193,6 +3243,19 @@ fn a_heavy_filter_installs_once_the_user_agrees() {
     assert!(listed["plugins"].as_array().unwrap().iter().any(|p| p["id"] == id && p["budget"] == "heavy"));
     // A light plug-in's entry says nothing of budgets.
     assert!(install(&mut s, DESATURATE).get("budget").is_none());
+}
+
+/// The refusal of a heavy filter names it as prompts show text: a right-to-left override in its
+/// name is escaped, so it can't reorder the message around it.
+#[test]
+fn a_heavy_filter_refusal_escapes_its_name() {
+    let mut s = session();
+    // The override as a JSON escape in the manifest.
+    let rlo = format!("\\u{:04X}", 0x202E);
+    let manifest = format!(r#"{{"id":"test.engine.heavy.name","name":"Route{rlo}txt.exe","version":"1","kind":"filter","budget":"heavy"}}"#);
+    let module = wat::parse_str(tpl::spinning(&manifest, 1, r#"{"objects":[]}"#)).unwrap();
+    let e = s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap_err().to_string();
+    assert!(e.contains("“Route\\u{202E}txt.exe” asks for a heavy budget"), "{e}");
 }
 
 /// A module that carries its manifest in a `vc_manifest` custom section is inspected and installed
@@ -4088,6 +4151,7 @@ fn a_removal_deletes_only_folders_it_marked() {
 /// Windows keeps a file another program holds open without delete sharing, so the last grant can't
 /// be removed by deleting `grants.json`.
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_grants_file_that_cannot_be_deleted_keeps_the_stored_module() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -7269,6 +7333,27 @@ fn placed_plugin_commands_are_listed_in_their_menu() {
     assert!(listed(&s, &low(bee)).is_none());
 }
 
+/// `plugin.info`'s `manifest` gives each command's context menus in its `menu`, for a command
+/// placed in another menu and for one listed only in context menus.
+#[test]
+fn plugin_info_gives_a_command_s_context_menus() {
+    let mut s = session();
+    let id = "test.engine.place.context";
+    let commands = json!([
+        {"id": "low", "label": "Low", "menu": {"path": ["Select"], "context": [{"menu": "canvas", "when": "selection"}]}},
+        {"id": "tidy", "label": "Tidy", "menu": {"context": [{"menu": "layers", "when": "layerRow"}]}},
+        {"id": "keep", "label": "Keep"}
+    ]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Ctx","api":2,"version":"1","kind":"filter","commands":{commands}}}"#);
+    install_wat(&mut s, &tpl::returning(&manifest, r#"{"objects":[]}"#));
+    let info = run(&mut s, "plugin.info", json!({"id": id}));
+    let shown = &info["manifest"]["commands"];
+    assert_eq!(shown[0]["menu"], json!({"path": ["Select"], "context": [{"menu": "canvas", "when": "selection"}]}), "{info}");
+    assert_eq!(shown[1]["menu"], json!({"context": [{"menu": "layers", "when": "layerRow"}]}), "{info}");
+    assert!(shown[2].get("menu").is_none(), "{info}");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
 /// A command run is journaled like any other, so an action records it with its parameters and
 /// plays it back.
 #[test]
@@ -8046,6 +8131,19 @@ fn install_select_all_then_remove(s: &mut Session, id: &str) {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
 }
 
+/// Installs a filter `id` that calls `shape.rectangle` and then returns no objects.
+fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["shape.rectangle"]}}"#);
+    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "shape.rectangle")
+  (data (i32.const 0x2100) "{\22x\22:0,\22y\22:0,\22width\22:5,\22height\22:5}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 15) (i32.const 0x2100) (i32.const 34)))";
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
+    run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+}
+
 /// Runs the job of a run that [`FilterRun::begin_calls`] started as the web build's plug-in worker
 /// does, making each command call in `s` → its output.
 fn run_job_away(s: &mut Session, job: &cmd::plugin::FilterJob) -> Vec<u8> {
@@ -8113,6 +8211,40 @@ fn a_calling_run_made_away_from_the_session_that_ends_changes_nothing() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
     assert!(s.plugin_call("select.all", &json!({})).is_err(), "no run waits for a call");
     run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run made away from the session that ends after its calls changed the document advances `rollbacks`.
+/// A run whose calls only changed the selection or that ends before any call keeps the rollback count.
+#[test]
+fn an_ended_calling_run_advances_rollbacks_only_when_its_calls_changed_the_document() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.callsawayrollback";
+    let draw_id = "test.engine.callsawayrollbackdraw";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    install_draw_rectangle_then_remove(&mut s, draw_id);
+    let (a, _) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    for (plugin_id, called, changed_document) in [(draw_id, true, true), (id, true, false), (id, false, false)] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        let rollbacks = s.doc().unwrap().rollbacks;
+        let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": plugin_id})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        if called {
+            run_job_away(&mut s, &job);
+            assert_eq!(!std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc), changed_document, "the calls change only the intended state");
+            assert_ne!(s.doc().unwrap().selection.objects, vec![a], "the calls change the selection");
+        }
+        s.end_plugin_calls();
+        if changed_document {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "an ended run whose calls changed the document advances the rollback count");
+        } else if called {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "an ended run whose calls only changed the selection keeps the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "an ended run with no calls keeps the rollback count");
+        }
+    }
+    run(&mut s, "plugin.remove", json!({"id": draw_id}));
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 

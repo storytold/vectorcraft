@@ -49,7 +49,7 @@ mod css;
 mod curvature_circle;
 mod cut;
 mod dashalign;
-mod dcs;
+pub(super) mod dcs;
 mod delete_keeps_joined;
 mod distort;
 mod docsetup;
@@ -118,6 +118,8 @@ mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
+mod missing_links;
+mod moved;
 mod nativefile;
 mod newart;
 mod newdoc;
@@ -128,6 +130,8 @@ mod outlineobject;
 pub(super) mod outlinestroke;
 mod overprint;
 mod package;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
 mod paintopacity;
 mod paintproxy;
 mod panelcmds;
@@ -151,6 +155,7 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+mod plugin_events;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -175,16 +180,35 @@ mod repeat_edit;
 mod save;
 mod saveoptions;
 mod scalestrokes;
+mod script_actions;
 mod script_console;
 mod script_dialogs;
 mod script_dollar;
 mod script_dom;
+mod script_dom_defaults;
+mod script_dom_images;
+mod script_dom_paths;
+mod script_dom_perspective;
+mod script_dom_prefs;
+mod script_dom_resources;
+mod script_dom_tracing;
+mod script_dom_transform;
 mod script_engines;
 mod script_folder;
 mod script_include;
 mod script_io;
+mod script_modules;
+mod script_palettes;
+mod script_print;
+mod script_raster_capture;
 mod script_run;
+mod script_save_open;
+mod script_screens;
+mod script_scriptui;
+mod script_styles;
 mod script_tags;
+mod script_text;
+mod script_threads;
 mod script_variables;
 mod script_xmp;
 mod scripts;
@@ -1505,6 +1529,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.move", json!({"dx": 5, "copy": "true"}), "copy"),
         ("object.move", json!({"dx": 5, "objects": 0}), "objects"),
         ("object.nudge", json!({"dx": 1, "big": "true"}), "big"),
+        ("object.nudge", json!({"dx": 1, "fine": "true"}), "fine"),
         ("object.rotate", json!({"angle": 45, "absolute": "true"}), "absolute"),
         ("object.scale", json!({"sx": 200, "strokes": "false"}), "strokes"),
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
@@ -4484,11 +4509,14 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let c = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     assert_eq!(c, layer, "precondition: id reused");
+    // Undo gives back the layer that was current before New Layer; a remembered id left over
+    // from elsewhere still names the compound path now.
+    s.doc_mut().unwrap().active_layer = Some(c);
     let d = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
     s.execute("select.set", &json!({"ids": [d.0]})).unwrap();
     s.execute("object.arrange.sendToCurrentLayer", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    assert!(doc.node(c).unwrap().children().unwrap().iter().all(|n| n.path_data().is_some()));
+    assert_eq!(doc.node(c).unwrap().children().unwrap().len(), 2, "the compound path holds only the two rectangles it was made from");
     assert!(doc.parent_of(d).is_some_and(|p| doc.node(p).unwrap().is_layer()));
     // layer.delete without an id must not delete the compound path.
     s.execute("layer.delete", &json!({})).ok();
@@ -4517,6 +4545,69 @@ fn object_mosaic_tiles_follow_the_image_colours() {
     // 4 pt spacing: each 50 pt tile shrinks to 46 pt; the image is gone.
     assert!((tiles[0].geometric_bounds().unwrap().width() - 46.0).abs() < 1e-6);
     assert!(!st.doc.layers[0].children().unwrap().iter().any(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+}
+
+/// On an image changed by Perspective Distort, each tile is its cell placed between the image's corners: its four
+/// anchors are the cell's corners mapped as the image's pixels are, in one undo step. A new size resizes the warped
+/// tiles as it resizes the image's bounds, and spacing is measured at the mean length of the image's sides.
+#[test]
+fn object_mosaic_tiles_of_a_distorted_image_follow_its_corners() {
+    use vectorcraft_geom::Point;
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [a.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [a.0]})).unwrap();
+    let b = rect(&mut s, 50.0, 0.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [b.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [b.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[20, 0], [80, 0], [100, 50], [0, 50]]})).unwrap();
+    let image = s.doc().unwrap().selection.objects.clone();
+    let node = s.doc().unwrap().doc.node(image[0]).unwrap().clone();
+    assert!(node.is_distorted_image());
+    let vectorcraft_doc::NodeKind::Image(im) = &node.kind else { panic!("not an image") };
+    let (w, h) = (f64::from(im.width), f64::from(im.height));
+    let map = node.image_map().unwrap();
+    let at = |x: f64, y: f64| map.apply(Point::new(x, y)).unwrap();
+    let anchors = |n: &vectorcraft_doc::Node| n.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>();
+    let near = |got: &[Point], want: &[Point]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.distance(*w) < 1e-6);
+    let tiles_of = |s: &Session, r: &serde_json::Value| {
+        s.doc().unwrap().doc.node(NodeId(r["id"].as_u64().unwrap())).unwrap().children().unwrap().iter().map(|t| (**t).clone()).collect::<Vec<_>>()
+    };
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 2})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let tiles = tiles_of(&s, &r);
+    assert_eq!(tiles.len(), 4);
+    for (i, t) in tiles.iter().enumerate() {
+        let (x0, y0) = ((i % 2) as f64 * w / 2.0, (i / 2) as f64 * h / 2.0);
+        let want = [at(x0, y0), at(x0 + w / 2.0, y0), at(x0 + w / 2.0, y0 + h / 2.0), at(x0, y0 + h / 2.0)];
+        assert!(near(&anchors(t), &want), "tile {i}: {:?} against {want:?}", anchors(t));
+    }
+    // The first tile starts at the image's top left corner and its right side halves the top edge; the row line is
+    // nearer the narrow top, as the perspective puts the image's middle row there.
+    assert!(anchors(&tiles[0])[0].distance(Point::new(20.0, 0.0)) < 1e-6, "{:?}", anchors(&tiles[0]));
+    assert!((anchors(&tiles[0])[1].x - 50.0).abs() < 1e-6, "{:?}", anchors(&tiles[0]));
+    assert!(anchors(&tiles[0])[2].y < 24.0, "{:?}", anchors(&tiles[0]));
+    let fill = |n: &vectorcraft_doc::Node| n.appearance.fill_paint();
+    assert_eq!(fill(&tiles[0]), vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+    assert_eq!(fill(&tiles[1]), vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)));
+    // Twice the width: the warped tiles stretch from the left of the image's bounds.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 2, "width": 200, "percentages": true})).unwrap();
+    let tiles = tiles_of(&s, &r);
+    let stretched = |p: Point| Point::new(p.x * 2.0, p.y);
+    assert!(near(&anchors(&tiles[3]), &[at(w / 2.0, h / 2.0), at(w, h / 2.0), at(w, h), at(w / 2.0, h)].map(stretched)), "{:?}", anchors(&tiles[3]));
+    // 8 pt between columns: the image's top and bottom sides are 60 and 100 pt long, so a pixel is 80 / w pt across
+    // and the gap is w / 10 pixels, half of it on each side of a tile.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({ "ids": image })).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "spacingX": 8})).unwrap();
+    let tiles = tiles_of(&s, &r);
+    let g = w / 20.0;
+    assert!(near(&anchors(&tiles[0]), &[at(g, 0.0), at(w / 2.0 - g, 0.0), at(w / 2.0 - g, h), at(g, h)]), "{:?}", anchors(&tiles[0]));
 }
 
 /// Columns and rows that are not whole numbers (a fraction, a negative number, a string or another value) are an
@@ -5101,6 +5192,69 @@ fn malformed_anchor_selection_never_replaces_or_partially_changes_selection() {
     s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0]]}]})).unwrap();
     assert!(s.doc().unwrap().selection.contains(a));
     assert!(!s.doc().unwrap().selection.contains(b));
+}
+
+/// The selection commands and Curvature edits refuse a mode or op they do not know, and leave the
+/// selection, the document and the undo history as they were.
+#[test]
+fn an_unknown_selection_mode_or_curvature_op_is_refused_without_changes() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 30.0, 20.0);
+    let b = rect(&mut s, 50.0, 10.0, 30.0, 20.0);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let anchors = s.doc().unwrap().selection.anchors.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut wrong = vec![];
+    for (cmd, p, says) in [
+        ("select.segments", json!({"id": a.0, "segments": [[0, 0]], "mode": "bogus"}), "unknown mode"),
+        ("select.anchorsMany", json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "bogus"}), "unknown mode"),
+        ("select.magicWand", json!({"id": a.0, "mode": "bogus"}), "unknown mode"),
+        ("path.curvatureEdit", json!({"id": a.0, "op": "bogus", "anchor": 0, "x": 0, "y": 0}), "unknown op"),
+    ] {
+        match s.execute(cmd, &p) {
+            Err(e) if e.to_string().contains(says) => {}
+            other => wrong.push(format!("{cmd}: {other:?}")),
+        }
+        let st = s.doc().unwrap();
+        let changed = st.selection.objects != objects || st.selection.anchors != anchors || st.doc != doc || st.history.undo.len() != undo;
+        if changed {
+            wrong.push(format!("{cmd} changed the selection, the document or the undo history"));
+            s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// #1232: through the session, Direct Selection's corner widgets pick corners across paths. With
+/// a corner of `a` picked and `b` selected whole, a Shift-click on a widget of `b` deselects that
+/// corner and keeps `b`'s other corners and `a`'s pick; one on a widget of `a` that is not picked
+/// adds its corner. A Ctrl/Cmd-click (the Selection tool, lent) leaves the picks as they are.
+#[test]
+fn corner_widgets_pick_corners_across_paths_through_the_session() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let all = json!([[0, 0], [0, 1], [0, 2], [0, 3]]);
+    let start = json!({"items": [{"id": a.0, "anchors": [[0, 0]]}, {"id": b.0, "anchors": all}]});
+    s.select_tool("directSelection", v).unwrap();
+    let click = |s: &mut Session, x: f64, y: f64, mods: vectorcraft_tools::Mods| {
+        s.execute("select.anchorsMany", &start).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, x, y).with_mods(mods), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, x, y).with_mods(mods), v).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert!(sel.contains(a) && sel.contains(b), "both stay selected");
+        (sel.partial(a).cloned(), sel.partial(b).cloned())
+    };
+    let shift = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+    // The top-right widget of b.
+    assert_eq!(click(&mut s, 390.0, 110.0, shift), (Some([(0, 0)].into()), Some([(0, 0), (0, 2), (0, 3)].into())));
+    // The top-right widget of a, not picked.
+    assert_eq!(click(&mut s, 190.0, 110.0, shift), (Some([(0, 0), (0, 1)].into()), None));
+    let cmd = vectorcraft_tools::Mods { cmd: true, ..Default::default() };
+    assert_eq!(click(&mut s, 190.0, 110.0, cmd), (Some([(0, 0)].into()), None), "a Ctrl/Cmd-click leaves the picks");
 }
 
 #[test]

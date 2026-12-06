@@ -18,7 +18,8 @@
 
 use craft::ui::contract::{Props as _, ShowContainer as _};
 use craft::ui::runtime::windows::WindowHost;
-use craft::ui::shell::DocumentWindow;
+use craft::ui::shell::{DocumentWindow, Frame, TitleBar};
+use craft::ui::style::SurfaceKind;
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
@@ -26,7 +27,8 @@ use crate::canvas::{BodyKind, show_document};
 
 mod views;
 pub(crate) use views::{
-    Views, Win, close_current, close_window, current, label, new_window, retain as retain_views, show_window, unfit_all, view, view_mut, windows,
+    Views, Win, close_current, close_window, current, label, new_window, retain as retain_views, show_window, unfit_all, view, view_by_id_mut,
+    view_mut, windows,
 };
 use views::{find, key, window_param};
 
@@ -129,10 +131,6 @@ pub struct Windows {
     known: Vec<u64>,
     /// The documents' views beyond the one each shows ([`views`]).
     pub(crate) views: Views,
-    /// The panes drawn outside Tile in this frame so far (the floating windows', the main window's while the current
-    /// window floats), back to front, with the art area each takes drops in; and those of the last frame.
-    pub(crate) noted: Vec<(Win, egui::Rect)>,
-    pub(crate) last_noted: Vec<(Win, egui::Rect)>,
     /// The main window's density and the floating windows' ([`floating_ppi`]) when the views were
     /// last settled each frame ([`VectorcraftApp::settle_screen_ppi_if_changed`]).
     pub(crate) settled: Option<(crate::ScreenPpi, Vec<FloatingPpi>)>,
@@ -371,12 +369,10 @@ pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's
-/// pane, which waited for the current window's body. Call once per frame from the main window. Art released over a
-/// pane in the frame the pointer reached it drops there then.
+/// pane, which waited for the current window's body. Call once per frame from the main window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     show_windows(app, ui);
     crate::canvas::panes::catch_waiting(app, ui);
-    crate::canvas::panes::drop_released(app);
 }
 
 /// [`show`]'s windows.
@@ -445,6 +441,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         let is_current = views::current(app) == Some(win);
         let live = is_current && !crate::menus::home_showing(app);
         let mut pressed = false;
+        let mut tab_close = false;
         let mut found = (None, None, false);
         let window = DocumentWindow::new(title).id_salt((w.uid, w.number, w.generation)).first_placed(w.place.translate(origin));
         let window = if raise == Some((w.uid, w.view)) { window.raise() } else { window };
@@ -455,7 +452,16 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             // A press anywhere on the window, its title bar and tab included, makes its document current.
             pressed = pressed_on_layer(ui);
-            crate::chrome::window_tab(app, ui, win);
+            // Where the app draws the OS window's frame, the tab sits in a title bar: its free area moves the
+            // window and its captions act on it. The fallback layer has a title row of its own.
+            let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
+                let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| tab_close |= crate::chrome::window_tab(app, ui, win);
+                let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
+                tab_close |= bar.close_requested;
+            } else {
+                tab_close = crate::chrome::window_tab(app, ui, win);
+            }
             let areas = [(win, ui.available_rect_before_wrap())];
             let unfitted = crate::canvas::panes::refit_resized(app, &areas);
             // The display that shows the window, the size of its body and whether its view fits it in this frame.
@@ -478,7 +484,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 x.place = placed.translate(-origin);
             }
         }
-        if out.close_requested.is_some() {
+        if out.close_requested.is_some() || tab_close {
             close = Some(win);
         } else if (out.focus_gained || pressed) && !is_current && !app.any_dialog_open() {
             activate = Some(win);

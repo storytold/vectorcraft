@@ -10,6 +10,10 @@
 //! - The web host then starts again with new graphics and a new egui context, handing it the same
 //!   app. The app notices the new context and makes everything it uploaded to the old one again:
 //!   its fonts and theme, the canvas, and every texture cache ([`TexCache`]).
+//! - The desktop host can't give the window a new device. When the window closes after a loss
+//!   ([`GraphicsLoss::happened`]), the process ends once the app has saved what it keeps on
+//!   quitting, before the window's graphics are torn down: releasing a swapchain that still holds
+//!   a frame the lost device couldn't present panics in the graphics driver layer (#6374).
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +24,16 @@ use crate::VectorcraftApp;
 /// Raised by the host when the window's graphics device is lost (from any thread), read on the UI
 /// thread. Cheap to clone; the clones share the report.
 #[derive(Clone, Default)]
-pub struct GraphicsLoss(Arc<Mutex<Option<String>>>);
+pub struct GraphicsLoss(Arc<Mutex<Loss>>);
+
+/// What a [`GraphicsLoss`] holds.
+#[derive(Default)]
+struct Loss {
+    /// The loss not handled yet, for [`GraphicsLoss::take`].
+    why: Option<String>,
+    /// A loss was reported at some point, handled or not.
+    happened: bool,
+}
 
 impl GraphicsLoss {
     /// The graphics device was lost (`why`, for the log): the next frame of `ctx` handles it. A
@@ -28,13 +41,23 @@ impl GraphicsLoss {
     pub fn report(&self, ctx: &egui::Context, why: impl Into<String>) {
         let why = why.into();
         log::error!("vectorcraft: the graphics device was lost: {why}");
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(why);
+        {
+            let mut loss = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            loss.why.get_or_insert(why);
+            loss.happened = true;
+        }
         ctx.request_repaint();
     }
 
     /// The loss reported since the last call, if any.
     pub fn take(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).why.take()
+    }
+
+    /// Whether the device was lost at any point, a loss [`Self::take`] already handled included.
+    /// A window can't be given a new device, so once true this stays true.
+    pub fn happened(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).happened
     }
 }
 
@@ -135,16 +158,16 @@ thread_local! {
 pub(crate) fn doc_image(size_px: [usize; 2], build: impl FnOnce(f64, f64) -> Option<vectorcraft_doc::Document>) -> Option<egui::ColorImage> {
     let (w, h) = (size_px[0] as f64, size_px[1] as f64);
     let doc = build(w, h)?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
-    Some(crate::canvas::color_image(&img))
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), 1.0, false));
+    Some(crate::canvas::color_image_owned(img))
 }
 
 /// `region` of `doc` rendered on white, its longest side `px` pixels (artboard and page
 /// thumbnails).
 pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: vectorcraft_geom::Rect, px: u32) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(doc, region, scale, true));
-    crate::canvas::color_image(&img)
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(doc, region, scale, true));
+    crate::canvas::color_image_owned(img)
 }
 
 #[cfg(test)]
@@ -188,6 +211,16 @@ mod tests {
         .unwrap();
         assert_eq!(loss.take().as_deref(), Some("Unknown: driver reset"), "the first report wins");
         assert_eq!(loss.take(), None, "handled once");
+    }
+
+    #[test]
+    fn a_handled_loss_is_still_known_when_the_window_closes() {
+        let (loss, ctx) = (GraphicsLoss::default(), crate::testing::ui_context());
+        assert!(!loss.happened(), "nothing lost yet");
+        let (l, c) = (loss.clone(), ctx.clone());
+        std::thread::spawn(move || l.report(&c, "Unknown: Device is lost")).join().unwrap();
+        assert!(loss.take().is_some(), "the next frame handles it");
+        assert!(loss.happened(), "the device stays lost after the frame handled the report");
     }
 
     #[test]

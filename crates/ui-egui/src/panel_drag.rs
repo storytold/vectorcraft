@@ -20,8 +20,9 @@ pub enum PanelDrag {
     Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)> },
     /// The Appearance panel's thumbnail: art it is dropped on takes object `0`'s appearance
     /// (`appearance.copyFrom`); the Graphic Styles panel makes a style of it, or with Alt held
-    /// replaces the style it is dropped on with it (`graphicStyle.redefine`).
-    Appearance { document: u64, source: vectorcraft_doc::NodeId },
+    /// replaces the style it is dropped on with it (`graphicStyle.redefine`). `document` is the uid of the
+    /// document it came from and `reverts` identifies the contents it came from.
+    Appearance { document: u64, reverts: u64, source: vectorcraft_doc::NodeId },
     /// The selected art, dragged off the canvas with the Selection tool (`document`: the uid of the
     /// document it came from): the Graphic Styles panel makes a style of the first object
     /// (`graphicStyle.new`), or with Alt held replaces the style it is dropped on with that
@@ -45,12 +46,17 @@ pub enum PanelDrag {
 pub struct SwatchRows {
     /// The document whose rows the drag started on.
     pub document: u64,
+    /// The document's revert count: rows held across File › Revert name swatches of contents that are gone.
+    pub reverts: u64,
     pub grabbed: String,
     pub names: Vec<String>,
     /// The names are colour groups.
     pub groups: bool,
     /// Whether the grabbed swatch's paint can travel as an unlinked process color.
     pub unlinked_process_color: bool,
+    /// The rows as the document held them when the drag started, which New Swatch and Delete
+    /// Swatch check before acting on them.
+    pub(crate) held: std::sync::Arc<crate::panels::swatches::HeldRows>,
 }
 
 impl PanelDrag {
@@ -58,6 +64,14 @@ impl PanelDrag {
     pub(crate) fn artwork_for(&self, uid: u64, reload_count: u64) -> Option<&[vectorcraft_doc::NodeId]> {
         match self {
             Self::Art { document, reverts, ids } if (*document, *reverts) == (uid, reload_count) => Some(ids),
+            _ => None,
+        }
+    }
+
+    /// The object whose appearance is dragged while the destination still shows the contents the drag came from.
+    pub(crate) fn appearance_for(&self, uid: u64, reload_count: u64) -> Option<vectorcraft_doc::NodeId> {
+        match self {
+            Self::Appearance { document, reverts, source } if (*document, *reverts) == (uid, reload_count) => Some(*source),
             _ => None,
         }
     }
@@ -81,13 +95,24 @@ impl PanelDrag {
         }
     }
 
+    /// Whether the drag carries swatch rows of `current` (`(uid, reverts)` of the active document) from before
+    /// File › Revert: their names may now stand for other swatches, so a drop of them applies nothing.
+    pub(crate) fn stale_rows(&self, current: Option<(u64, u64)>) -> bool {
+        matches!(self, Self::Paint { rows: Some(r), .. } if current.is_some_and(|(uid, reverts)| uid == r.document && reverts != r.reverts))
+    }
+
     /// A named process swatch follows the source drawing's swatch. In another drawing its
-    /// captured process color applies without using a same-name swatch there.
-    pub(crate) fn paint_drop_params(&self, destination: Option<u64>) -> Option<Value> {
+    /// captured process color applies without using a same-name swatch there. Swatch rows of the destination's
+    /// contents from before File › Revert apply nothing.
+    pub(crate) fn paint_drop_params(&self, destination: Option<(u64, u64)>) -> Option<Value> {
+        if self.stale_rows(destination) {
+            return None;
+        }
         let Self::Paint { paint, params, rows, .. } = self else { return None };
         if params.is_null() {
             return None;
         }
+        let destination = destination.map(|d| d.0);
         if let Some(rows) = rows.as_ref().filter(|rows| rows.unlinked_process_color)
             && destination.is_some_and(|uid| uid != rows.document)
             && let Some(color) = paint.color()

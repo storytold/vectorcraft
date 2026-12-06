@@ -4,8 +4,8 @@ use super::compare::{
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT,
-    collect_slots, extent, few, fill_slots, letters, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
+    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -178,17 +178,25 @@ impl ReadText {
         self.frames.get_or_insert_with(|| ai::text_frames(data))
     }
 
-    /// The text document of `data` ([`Texts::read`]), if it has one that can be read.
-    fn texts(&mut self, data: &[u8]) -> Option<&Texts> {
+    /// The text document of `data` ([`Texts::read`]), if it has one that can be read, with the widths
+    /// `page_widths` the file's page gives its fonts ([`Texts::with_page_widths`]). They are given
+    /// when it is first read, before any of its fonts is found: each is found once, with the widths
+    /// it has then. Every check and build of one open passes the same widths.
+    fn texts(&mut self, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths) -> Option<&Texts> {
         self.forget_in_tests();
-        self.texts.get_or_insert_with(|| Texts::read(data)).as_ref()
+        self.texts.get_or_insert_with(|| Texts::read(data).map(|t| t.with_page_widths(page_widths))).as_ref()
     }
 
     /// [`Self::texts`] with its characters painted by `paints` ([`Texts::with_paints`]).
-    fn texts_with(&mut self, data: &[u8], paints: std::collections::HashMap<String, vectorcraft_color::Paint>) -> Option<&Texts> {
+    fn texts_with(
+        &mut self,
+        data: &[u8],
+        paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        page_widths: &vectorcraft_pdf::PageWidths,
+    ) -> Option<&Texts> {
         self.forget_in_tests();
-        let texts = self.texts.take().unwrap_or_else(|| Texts::read(data)).map(|t| t.with_paints(paints));
-        self.texts.insert(texts).as_ref()
+        let read = self.texts.take().unwrap_or_else(|| Texts::read(data).map(|t| t.with_page_widths(page_widths)));
+        self.texts.insert(read.map(|t| t.with_paints(paints))).as_ref()
     }
 }
 
@@ -217,7 +225,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     for info in &mut infos {
         info.art_path = info.story.and_then(|s| frames.get(&(s, info.frame))).map(|p| PathData::from_bezpath(&(structure.to_doc * p.clone())));
     }
-    let Some(texts) = text.texts(data) else { return false };
+    let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
         .iter()
@@ -338,9 +346,11 @@ pub(super) fn build_weighing(
         envelopes_drawn,
         styles_read,
         text_paints,
+        page_widths,
         canvas_scale,
         symbols_own_size,
         xml_ids,
+        text_looks,
         bindings,
         bindings_skipped,
         warped_type,
@@ -498,7 +508,7 @@ pub(super) fn build_weighing(
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), infos.iter().all(|i| !i.shown), &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
-    let texts = text.texts_with(data, text_paints);
+    let texts = text.texts_with(data, text_paints, &page_widths);
     // Each story is read once, however many text objects name it.
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
@@ -644,12 +654,15 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &mut notes);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &text_looks, &mut notes);
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
+    }
+    if let Some(texts) = texts {
+        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc)).into();
     }
     Ok((doc, notes))
 }
@@ -722,7 +735,9 @@ fn to_placed_documents(
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). An object is bound when it is of the variable's kind:
+/// variable the one text object among them). A visibility variable binds a styled text object's
+/// group with its look (`text_looks`, by slot) in place of the type: the group is what is hidden or
+/// shown. An object is bound when it is of the variable's kind:
 /// type for a text variable, a linked image for an image variable, any object for a visibility
 /// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
 /// on locked artboards keep their bindings. Graph variables and
@@ -734,6 +749,7 @@ fn bind_variables(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
+    text_looks: &std::collections::HashMap<NodeId, NodeId>,
     notes: &mut Vec<String>,
 ) {
     let mut skipped = skipped;
@@ -744,7 +760,12 @@ fn bind_variables(
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
-        let targets = match (b.target.as_ref().and_then(|t| ids.get(t).copied().flatten()), kind) {
+        let target = b.target.as_ref().and_then(|t| ids.get(t).copied().flatten());
+        let target = match kind {
+            Some(VariableKind::Visibility) => target.map(|id| text_looks.get(&id).copied().unwrap_or(id)),
+            _ => target,
+        };
+        let targets = match (target, kind) {
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
@@ -1505,9 +1526,11 @@ fn slot_content(
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
-    // them, see `build_from`).
+    // them, see `build_from`). A file whose text document makes all but a few text objects is
+    // matched only with those few (#9176).
     let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && m.is_none()).count();
-    if open > MAX_SLOTS || infos.len().saturating_mul(pages[0].len()) > MAX_PAIRS {
+    let shown = pages[0].len();
+    if open > MAX_SLOTS || open.saturating_mul(shown) > MAX_PAIRS || infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS {
         return Err("it has too many text objects".into());
     }
     let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
@@ -2808,7 +2831,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v

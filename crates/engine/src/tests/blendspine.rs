@@ -456,6 +456,7 @@ fn a_linked_spine_handle_makes_the_point_smooth() {
     for bad in [
         json!({"anchor": 1, "handle": "out", "x": 75, "y": 25, "link": "yes"}),
         json!({"anchor": 1, "handle": "out", "x": 75, "y": 25, "link": true, "independent": true}),
+        json!({"anchor": 1, "handle": "out", "x": 60, "y": 40, "link": true, "symmetric": true}),
         json!({"anchor": 1, "x": 75, "y": 25, "link": true}),
     ] {
         assert!(s.execute("object.blend.spine.moveAnchor", &bad).is_err(), "{bad}");

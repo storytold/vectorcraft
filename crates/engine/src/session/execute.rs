@@ -24,7 +24,23 @@ fn with_settled_warnings(mut r: Value, settled: &[String]) -> Value {
     r
 }
 
+/// What [`Session::execute`] compares to tell that a command changed the selection: the counts of
+/// what is selected and the first and last object, guide and slice, read in constant time.
+type SelectionSummary = ([usize; 5], [Option<NodeId>; 6], bool);
+
+fn selection_summary(s: &Selection) -> SelectionSummary {
+    let counts = [s.objects.len(), s.anchors.len(), s.segments.len(), s.guides.len(), s.slices.len()];
+    let ends = [s.objects.first(), s.objects.last(), s.guides.first(), s.guides.last(), s.slices.first(), s.slices.last()].map(|id| id.copied());
+    (counts, ends, s.symbol_part.is_some())
+}
+
 impl Session {
+    /// Run a command callback and keep warnings from every preview it settles or restores.
+    pub(crate) fn command_with_settled_warnings(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let (r, settled) = self.collect_settled_warnings(f);
+        r.map(|v| with_settled_warnings(v, &settled))
+    }
+
     /// `spec`'s `enabled` with `ids` selected instead of the selection, which is then put back.
     fn enabled_with_selection(&mut self, spec: &CommandSpec, ids: Vec<NodeId>) -> std::result::Result<(), String> {
         let Some(d) = self.active_mut() else { return (spec.enabled)(self) };
@@ -66,7 +82,19 @@ impl Session {
         if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
             self.finish_plugin_loads();
         }
-        self.revealing(|s| s.execute_unwatched(id, params))
+        // A command, a step of a batch included, that leaves the active document with another
+        // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
+        // it wrote the selection. The selections are compared by a summary that takes constant time.
+        let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        if let Some((uid, selections, summary)) = before
+            && let Some(st) = self.document_mut(uid)
+            && st.selections == selections
+            && selection_summary(&st.selection) != summary
+        {
+            st.selections = st.selections.wrapping_add(1);
+        }
+        r
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
@@ -104,7 +132,7 @@ impl Session {
             return Err(EngineError::PluginBusy);
         }
         // A step of a batch a script runs is held to the same rule as the script's own commands.
-        if self.script_in_run && crate::script::refused_to_scripts(id) {
+        if self.script_in_run && crate::script::refused_to_scripts(id) && self.script_unfenced != Some(id) {
             return Err(EngineError::Other(crate::script::refused_text(id)));
         }
         // An edit the active tool is computing on another thread (a Shape Builder merge) is
@@ -121,14 +149,19 @@ impl Session {
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let r = if self.depth == 0 {
-            let (r, settled) = self.collect_settled_warnings(|s| {
+            self.command_with_settled_warnings(|s| {
                 if outside { s.outside_interaction(id, params, |s| s.execute_spec(spec, id, params)) } else { s.execute_spec(spec, id, params) }
-            });
-            r.map(|v| with_settled_warnings(v, &settled))
+            })
         } else {
             self.execute_spec(spec, id, params)
         };
         self.reading = outer;
+        if self.script_in_run && self.depth > 0 && r.is_ok() {
+            crate::script::note_style_lists(self);
+        }
+        if self.depth == 0 {
+            self.plugin_events_after_command();
+        }
         r
     }
 
@@ -219,7 +252,7 @@ impl Session {
                 params.get("ids").filter(|v| !v.is_null()).cloned().or_else(|| given.map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer));
+        let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
         // Only a selection command that changes the selection loads its paints for new art: other
         // commands, and clicking what is already selected, keep a sampled paint in the proxies.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
@@ -229,11 +262,12 @@ impl Session {
             }
             let r = cmd::run_spec(s, spec, run_params);
             if r.is_err()
-                && let Some((uid, selection, layer)) = selected_before
+                && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)
             {
                 st.selection = selection;
                 st.active_layer = layer;
+                st.selections = selections;
                 st.revision += 1;
             }
             r
@@ -247,6 +281,10 @@ impl Session {
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
         // back, and a batch step, before the next step converts through them.
         self.sync_front_profiles();
+        if self.depth != 0 {
+            // The next batch step can measure/outline definitions this step adopted.
+            cmd::compositefonts::sync(self);
+        }
         if r.is_err() && self.depth == 0 {
             self.batch_paint_docs.clear();
             // A failed or panicked command's documents are put back: type is drawn in their
@@ -458,6 +496,9 @@ impl Session {
                 for (uid, doc, selection, interaction, history) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
+                    if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
+                        st.rollbacks += 1;
+                    }
                     st.doc = doc;
                     st.selection = selection;
                     st.interaction = interaction;

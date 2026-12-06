@@ -120,6 +120,11 @@ pub(crate) struct CanvasDrops<'a> {
     kind: BodyKind,
     /// The uid of the document the canvas shows.
     document: u64,
+    /// The revert count of the document the canvas shows: an appearance, graphic style or brush dragged from contents
+    /// File › Revert replaced is refused.
+    reverts: u64,
+    /// `(uid, reverts)` of every open document: a symbol dragged from contents File › Revert replaced is refused.
+    contents: Vec<(u64, u64)>,
     /// `(uid, revision)` of every open document: carried art whose source is not listed unchanged is refused.
     sources: Vec<(u64, u64)>,
     /// Whether the art being carried is taken though its source's revision moved: its move was given up and the source
@@ -172,13 +177,18 @@ impl Component for CanvasDrops<'_> {
             // The art of this canvas's own document is not accepted as a panel payload: its move resumes.
             let panel = Target::new(rect, view, covered, |p: &PanelDrag| match p {
                 PanelDrag::Art { .. } => None,
-                PanelDrag::Appearance { document, .. } if *document != self.document => None,
+                PanelDrag::Appearance { .. } if p.appearance_for(self.document, self.reverts).is_none() => None,
+                _ if p.stale_rows(Some((self.document, self.reverts))) => None,
                 _ => Some(Payload::Panel(p.clone())),
             });
-            let style = Target::new(rect, view, covered, |d: &StyleDrag| (d.document == self.document).then(|| Payload::Style(d.clone())));
-            let symbol = Target::new(rect, view, covered, |d: &ListDrag<SymbolKey>| Some(Payload::Symbol(d.grabbed.clone())));
+            let here = (self.document, self.reverts);
+            let style = Target::new(rect, view, covered, |d: &StyleDrag| ((d.document, d.reverts) == here).then(|| Payload::Style(d.clone())));
+            // A symbol of any open document's current contents.
+            let symbol = Target::new(rect, view, covered, |d: &ListDrag<SymbolKey>| {
+                self.contents.contains(&(d.grabbed.doc, d.grabbed.reverts)).then(|| Payload::Symbol(d.grabbed.clone()))
+            });
             let brush = Target::new(rect, view, covered, |d: &ListDrag<BrushKey>| {
-                (d.grabbed.doc == self.document).then(|| Payload::Brush(d.grabbed.clone()))
+                ((d.grabbed.doc, d.grabbed.reverts) == here).then(|| Payload::Brush(d.grabbed.clone()))
             });
             let library = Target::new(rect, view, covered, |d: &ListDrag<LibraryKey>| Some(Payload::Library(d.grabbed.clone())));
             let panel = cx.drop_target::<PanelDrag, _>(&panel);
@@ -203,23 +213,19 @@ impl Component for CanvasDrops<'_> {
 /// the carry it catches: the pane's area is noted instead.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) {
     let rect = ui.max_rect();
-    if kind == BodyKind::Pane {
-        if let Some(later) = &mut app.canvas.panes.drops {
-            later.push((win, rect, ui.layer_id()));
-            return;
-        }
-        // A pane outside Tile (a floating window's, the main window's while the current window floats), as shown: a
-        // measuring run's area is not where it draws.
-        if !craft::ui::runtime::measure::active(ui.ctx()) {
-            app.canvas.windows.noted.push((win, rect));
-        }
+    if kind == BodyKind::Pane
+        && let Some(later) = &mut app.canvas.panes.drops
+    {
+        later.push((win, rect, ui.layer_id()));
+        return;
     }
     let view = match kind {
         BodyKind::Live => app.canvas_view(),
         BodyKind::Pane => pane_view(app, win, rect),
     };
-    let (Some(view), Some(document)) = (view, app.session.documents().get(win.0).map(|d| d.uid)) else { return };
-    let sources = app.session.documents().iter().map(|d| (d.uid, d.revision)).chain(app.canvas.panes.released_from).collect();
+    let (Some(view), Some((document, reverts))) = (view, app.session.documents().get(win.0).map(|d| (d.uid, d.reverts))) else { return };
+    let contents = app.session.documents().iter().map(|d| (d.uid, d.reverts)).collect();
+    let sources = app.session.documents().iter().map(|d| (d.uid, d.revision)).collect();
     // A tab rest leaves the art to the document it showed while that is the current one: any canvas or pane takes it
     // then, and nothing once that document was closed or left by other means.
     let current = app.session.active().map(|d| d.uid);
@@ -231,7 +237,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKi
     let ctx = ui.ctx().clone();
     let covered = |at: Pos2| crate::panel_docking::os_window_at(app, &ctx, at);
     let files = (CanvasFiles::new(app, rect, &view), &files_out);
-    let drops = CanvasDrops { common: Common::new(), view, kind, document, sources, given_up, covered: &covered, out: &out, files };
+    let drops =
+        CanvasDrops { common: Common::new(), view, kind, document, reverts, contents, sources, given_up, covered: &covered, out: &out, files };
     drops.id_salt(("canvas-drops", win)).show_at(ui, rect);
     if let Some(files) = files_out.take() {
         crate::place::canvas_drop(app, ui.ctx(), files);
@@ -266,17 +273,6 @@ pub(crate) fn drop_on_pane(app: &mut VectorcraftApp, win: Win, drop: &Dropped) {
     if let Err(e) = result {
         app.status(e);
     }
-}
-
-/// Art carried off the canvas and released at `at` (screen) over a pane this pass noted, or a pane outside Tile the
-/// last frame drew (the front one first), in the frame the pointer reached it, before the pane could take it as a drop:
-/// the pane's window and the drop there.
-pub(crate) fn released_on_pane(app: &VectorcraftApp, art: CarriedArt, at: Pos2, op: DropOperation) -> Option<(Win, Dropped)> {
-    let outside = app.canvas.windows.last_noted.iter().rev();
-    let waiting = app.canvas.panes.drops.iter().flatten().rev().map(|(win, rect, _)| (*win, *rect));
-    let (win, rect) = outside.copied().chain(waiting).find(|(_, rect)| rect.contains(at))?;
-    let view = pane_view(app, win, rect)?;
-    Some((win, Dropped { payload: Payload::Art(art), at: view.to_doc(at), zoom: view.zoom, op }))
 }
 
 /// Starts carrying the art of a Selection, Direct Selection or Group Selection move that left the canvas, handing it
@@ -327,6 +323,8 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
                 )
             }
         }
+        // A symbol of contents File › Revert replaced places nothing.
+        Payload::Symbol(key) if !app.session.documents().iter().any(|d| (d.uid, d.reverts) == (key.doc, key.reverts)) => Ok(()),
         Payload::Symbol(key) => run(app, "symbol.placeFromDocument", json!({"sourceDocument": key.doc, "name": key.name, "x": at.x, "y": at.y})),
         Payload::Library(key) if key.folder => Ok(()),
         Payload::Library(key) => match library_panel::parse(&key.panel) {
@@ -343,7 +341,7 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         Payload::Panel(PanelDrag::LibraryGraphic { library, item }) => {
             run(app, "library.use", json!({"library": library, "kind": "graphic", "item": item, "center": [at.x, at.y]}))
         }
-        Payload::Brush(key) if app.session.active().is_some_and(|st| st.uid == key.doc) => match hit() {
+        Payload::Brush(key) if app.session.active().is_some_and(|st| (st.uid, st.reverts) == (key.doc, key.reverts)) => match hit() {
             None if brush_has_art(app, key) && no_art_at(app, at, zoom) => {
                 run(app, "brush.placeArt", json!({"name": key.name, "x": at.x, "y": at.y}))
             }
@@ -354,12 +352,14 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             }
         },
         Payload::Brush(_) => Ok(()),
-        Payload::Style(style) if app.session.active().is_some_and(|st| st.uid == style.document) => {
+        Payload::Style(style) if app.session.active().is_some_and(|st| (st.uid, st.reverts) == (style.document, style.reverts)) => {
             let Some(hit) = hit() else { return Ok(()) };
             let top = top_object(app, &hit)?;
             run(app, "graphicStyle.apply", json!({"name": style.name, "ids": [top], "add": drop.op == DropOperation::Copy}))
         }
         Payload::Style(_) => Ok(()),
+        // Swatch rows of contents File › Revert replaced apply and place nothing.
+        Payload::Panel(drag @ PanelDrag::Paint { .. }) if drag.stale_rows(app.session.active().map(|st| (st.uid, st.reverts))) => Ok(()),
         // A pattern swatch from the Swatches panel dropped where there is no art: a copy of its tile art with its tile.
         Payload::Panel(PanelDrag::Paint { paint: vectorcraft_color::Paint::Pattern { pattern, .. }, rows: Some(_), .. })
             if hit().is_none() && no_art_at(app, at, zoom) =>
@@ -382,7 +382,7 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             {
                 return Err(tl!("A linked color swatch can only be applied in its own document.").into());
             }
-            let Some(mut params) = drag.paint_drop_params(destination) else { return Ok(()) };
+            let Some(mut params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) else { return Ok(()) };
             params["ids"] = json!([owner(app, &hit)?]);
             params["focus"] = json!(false);
             let cmd = crate::panels::proxy_cmd(app, false);
@@ -394,7 +394,8 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
             }
             run(app, cmd, params)
         }
-        Payload::Panel(PanelDrag::Appearance { document, source }) if app.session.active().is_some_and(|st| st.uid == *document) => {
+        Payload::Panel(drag @ PanelDrag::Appearance { .. }) => {
+            let Some(source) = app.session.active().and_then(|st| drag.appearance_for(st.uid, st.reverts)) else { return Ok(()) };
             let Some(hit) = hit() else { return Ok(()) };
             let target = top_object(app, &hit)?;
             if target == source.0 {

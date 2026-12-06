@@ -4,12 +4,15 @@
 //! must load as an error or as a document that then renders and exports, without a panic; nor may
 //! bitmaps, PDF and text pasted from other apps, nor EMF and WMF pictures (damaged files, records
 //! of every kind with random contents) opened, placed or pasted, nor PICT pictures (damaged files,
-//! opcodes with random contents) opened or placed, nor EPS and PostScript files
+//! opcodes with random contents) opened or placed, nor binary CGM files (damaged files, elements
+//! with random contents) opened or placed, nor EPS and PostScript files
 //! (damaged ones, hostile programs) read by the PostScript interpreter, nor the editing data of
-//! Illustrator EPS and `.ai` files (the layers they carry, damaged or hostile), nor Affinity documents
+//! Illustrator EPS and `.ai` files (the layers they carry, damaged or hostile), nor the widths a
+//! `.ai`'s PDF part gives its fonts' characters (hostile font dictionaries), nor Affinity documents
 //! (mutated object streams, archives and indexed PNG previews, hostile image dimensions), nor
 //! `.cdr` drawings (mutated and cut short, plain, compressed and packaged, opened and placed),
 //! nor `.cmx` files (mutated, cut short and garbage after the header, opened and placed),
+//! nor layered raster `.pcraft` documents (mutated and cut short archives and manifests, opened and placed),
 //! nor the font files a folder search reads (damaged fonts, collections whose headers give any count of
 //! faces), nor scripts written for the reference app checked without running them (garbage,
 //! generated script text and mutated scripts).
@@ -373,6 +376,42 @@ proptest! {
     }
 
     #[test]
+    fn cdr_mutated_bitmaps_open_and_place_without_panicking(
+        model in 0usize..6,
+        alpha: bool,
+        cut in 64usize..4096,
+        edits in prop::collection::vec((0usize..4096, any::<u8>()), 0..24),
+    ) {
+        use craft_cdr::synth::{self, Bitmap, V, chunk};
+        // Gray, RGB, CMYK, 1-bit, indexed and Lab bitmaps, shown twice, once inside a container.
+        let (m, bpp, bytes_per_row) = [(5u32, 8u32, 3usize), (1, 24, 9), (3, 32, 12), (6, 1, 1), (10, 8, 3), (11, 24, 9)][model];
+        let palette = if m == 10 { vec![[10, 20, 30], [40, 50, 60]] } else { vec![] };
+        let rows = vec![(0..bytes_per_row as u8).collect(), (0..bytes_per_row as u8).rev().collect()];
+        let color = Bitmap { model: m, bpp, width: 3, height: 2, palette, rows };
+        let mask = Bitmap { model: 99, bpp: 8, width: 3, height: 2, palette: vec![], rows: vec![vec![0, 128, 255], vec![255, 128, 0]] };
+        let v = V(1300);
+        let shown = || synth::bitmap_object(v, 1, (0.0, 20.0), (30.0, 0.0), None);
+        let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+        let body = vec![
+            chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()),
+            synth::list(b"bmpt", vec![synth::bmp(v, 1, &color, alpha.then_some(&mask)), synth::clpt(vec![(0x77, vec![shown()])])]),
+            synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![shown(), container])]),
+        ];
+        let mut bytes = synth::riff(1300, &body);
+        let n = bytes.len();
+        for (at, b) in edits { bytes[at % n] = b; }
+        bytes.truncate(cut);
+        survive("CDR drawing with bitmaps", || vectorcraft_engine::cmd::fileio::load("x.cdr", &bytes).ok().map(|l| l.doc))?;
+        let r = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+            let p = json!({"name":"x.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("file.place", &p));
+        });
+        prop_assert!(r.is_ok(), "placing a CDR drawing with bitmaps panicked: {:?}", r.err());
+    }
+
+    #[test]
     fn cdr_garbage_opens_and_places_without_panicking(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
         let mut bytes = b"RIFF".to_vec();
         bytes.extend(((4 + tail.len()) as u32).to_le_bytes());
@@ -477,6 +516,93 @@ proptest! {
             let _ = no_panic(s.execute("file.place", &p));
         });
         prop_assert!(r.is_ok(), "CMX placement panicked: {:?}", r.err());
+    }
+}
+
+// ---------- layered raster .pcraft documents ----------
+
+/// A `.pcraft` manifest of a 40 × 30 canvas with two visible raster layers, one under a layer mask,
+/// that can be combined, and a hidden one.
+fn pcraft_manifest() -> String {
+    let surface = |mode: &str, pixel: &str| {
+        let alpha = mode == "Rgb";
+        format!(r#"{{"format":{{"mode":"{mode}","sample":"U8","alpha":{alpha}}},"default":"{pixel}","tiles":[]}}"#)
+    };
+    let layer = |visible: bool, pixel: &str, mask: &str| {
+        format!(
+            r#"{{"id":1,"name":"L","visible":{visible},"locks":{{}},"blend":"Normal","opacity":0.5,"fill_opacity":1.0,"clipped":false,"mask":{mask},
+                "effects":{{"enabled":false,"items":[],"psd_raw":null}},"label":"None","content":{{"kind":"raster","surface":{}}},
+                "psd_blocks":[],"psd_id":null,"fill_cache":null}}"#,
+            surface("Rgb", pixel)
+        )
+    };
+    let mask = format!(r#"{{"surface":{},"enabled":true,"linked":true,"density":0.75,"feather":0.0}}"#, surface("Grayscale", "40"));
+    format!(
+        r#"{{"format_version":1,"generator":"test 0.1.0","document":{{"id":1,"name":"U","size":{{"width":40,"height":30}},"resolution_dpi":72.0,
+            "mode":"Rgb","depth":"U8","icc_profile":null,"layers":[{},{},{}],"channels":[],"guides":{{}},"selection":null,"metadata":{{}},
+            "global_light":{{}}}},"thumbnail":null,"composite":"composite/preview.png"}}"#,
+        layer(true, "ff000080", "null"),
+        layer(true, "0000ffff", &mask),
+        layer(false, "00ff00ff", "null"),
+    )
+}
+
+/// A `.pcraft` bundle of `manifest` with a 4 × 3 preview.
+fn pcraft_bundle(manifest: &[u8]) -> Vec<u8> {
+    let mut preview = vec![];
+    image::RgbaImage::new(4, 3).write_to(&mut std::io::Cursor::new(&mut preview), image::ImageFormat::Png).unwrap();
+    vectorcraft_engine::cmd::fileio::zip::store(&[("manifest.json", manifest), ("composite/preview.png", &preview)]).unwrap()
+}
+
+/// Open and place `.pcraft` file `bytes`: neither may panic.
+fn pcraft_survives(what: &str, bytes: &[u8]) -> Result<(), TestCaseError> {
+    survive(what, || vectorcraft_engine::cmd::fileio::load("x.pcraft", bytes).ok().map(|l| l.doc))?;
+    let r = catch_quiet(|| {
+        let mut s = vectorcraft_engine::Session::new();
+        s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+        let p = json!({"name":"x.pcraft", "dataBase64":vectorcraft_format::base64_encode(bytes)});
+        let _ = no_panic(s.execute("file.place", &p));
+    });
+    prop_assert!(r.is_ok(), "{what}: placement panicked: {:?}", r.err());
+    Ok(())
+}
+
+#[test]
+fn the_pcraft_sample_combines_its_layers() {
+    let l = vectorcraft_engine::cmd::fileio::load("x.pcraft", &pcraft_bundle(pcraft_manifest().as_bytes())).unwrap();
+    assert!(l.warnings.is_empty(), "{:?}", l.warnings);
+    assert_eq!(l.doc.artboards[0].rect.width(), 40.0, "the canvas, not the preview");
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn pcraft_mutated_bundles_open_and_place(
+        cut in prop::option::of(4usize..4096),
+        edits in prop::collection::vec((0usize..8192, any::<u8>()), 0..24),
+    ) {
+        let mut bytes = pcraft_bundle(pcraft_manifest().as_bytes());
+        let n = bytes.len();
+        for (at, b) in edits { bytes[at % n] = b; }
+        if let Some(cut) = cut {
+            bytes.truncate(cut);
+        }
+        pcraft_survives(".pcraft bundle", &bytes)?;
+    }
+
+    #[test]
+    fn pcraft_mutated_manifests_open_and_place(
+        cut in prop::option::of(1usize..2048),
+        edits in prop::collection::vec((0usize..4096, any::<u8>()), 1..16),
+    ) {
+        let mut manifest = pcraft_manifest().into_bytes();
+        let n = manifest.len();
+        for (at, b) in edits { manifest[at % n] = b; }
+        if let Some(cut) = cut {
+            manifest.truncate(cut);
+        }
+        pcraft_survives(".pcraft manifest", &pcraft_bundle(&manifest))?;
     }
 }
 
@@ -840,7 +966,20 @@ fn mutate_text(src: &str, cut: usize, edits: &[(usize, char)]) -> String {
 fn svg_type_shifted_two_billion_points_exports_to_pdf() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><text baseline-shift="-2147483649">f</text></svg>"#;
     let d = vectorcraft_svg::import(svg).unwrap();
-    assert!(vectorcraft_engine::export_pdf(&d, &vectorcraft_pdf::PdfOptions::default()).is_ok());
+    // The type opens with its shift, so the export below meets a glyph that far out.
+    let mut shifts = Vec::new();
+    d.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            shifts.extend(t.runs.iter().map(|r| r.style.baseline_shift));
+        }
+    });
+    assert!(shifts.iter().any(|&s| s.abs() > 2e9), "baseline shifts read: {shifts:?}");
+    let pdf = vectorcraft_engine::export_pdf(&d, &vectorcraft_pdf::PdfOptions::default()).unwrap();
+    // The PDF leaves the type out: reading it back finds no type.
+    let back = vectorcraft_pdf::import(&pdf).unwrap();
+    let mut text = 0;
+    back.walk(|n| text += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Text(_))));
+    assert_eq!(text, 0, "type left out of the page");
 }
 
 proptest! {
@@ -1080,6 +1219,58 @@ proptest! {
         }
         b.truncate(cut.min(b.len()).max(9));
         survive("mutated pdf", || vectorcraft_pdf::import(&b).ok())?;
+    }
+}
+
+/// A font dictionary whose widths are hostile, for [`vectorcraft_pdf::Opened::page_widths`]: any
+/// subtype, encoding and first code, widths that are huge, negative or not numbers, a composite
+/// font's `W` of any shape, and the `ToUnicode` map of object 5.
+fn arb_width_font() -> impl Strategy<Value = String> {
+    (
+        prop::sample::select(vec!["/TrueType", "/Type1", "/Type0", "/Type3", "/MMType1", "7"]),
+        prop::sample::select(vec!["/WinAnsiEncoding", "/Identity-H", "/Identity-V", "/MacRomanEncoding", "<< /Differences [65 /A] >>", "null"]),
+        prop::sample::select(vec!["0", "65", "-5", "255", "256", "4294967295", "1e30", "/X"]),
+        prop::collection::vec(prop::sample::select(vec!["500", "0", "-1", "1e40", "NaN", "null", "[1 2]", "/W"]), 0..12),
+        prop::collection::vec(prop::sample::select(vec!["1", "[500 600]", "65", "4294967295", "300", "-1", "[]", "1e9", "0 65535 7"]), 0..10),
+        prop::sample::select(vec!["/ABCDEF+Fuzz", "/Fuzz", "/ABCDEF+", "/+", "()", "/Fuzz-Identity-H"]),
+        any::<bool>(),
+    )
+        .prop_map(|(subtype, encoding, first, widths, w, name, mapped)| {
+            let map = if mapped { "/ToUnicode 5 0 R" } else { "" };
+            format!(
+                "<< /Type /Font /Subtype {subtype} /BaseFont {name} /Encoding {encoding} /FirstChar {first} /Widths [{}] {map} \
+                 /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont {name} /W [{}] >>] >>",
+                widths.join(" "),
+                w.join(" ")
+            )
+        })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// The widths a page's fonts give their characters (read for a `.ai`'s text document) are read
+    /// without a panic from hostile font dictionaries, `ToUnicode` maps of any text, and forms that
+    /// draw themselves.
+    #[test]
+    fn pdf_font_widths_never_panic(
+        fonts in prop::collection::vec(arb_width_font(), 1..4),
+        cmap in prop::collection::vec(prop::sample::select(vec![
+            "begincmap", "1 begincodespacerange", "<0000> <FFFF>", "<00> <FF>", "endcodespacerange", "2 beginbfchar", "<0001> <0041>",
+            "<0002> <D800>", "<41> <FFFD>", "1 beginbfrange", "<0000> <FFFF> <0000>", "<FFFF> <0000> <0041>", "<0001> <0003> [<0041> <0042>]",
+            "endbfrange", "endbfchar", "endcmap", "/Identity-H usecmap", "99999999999 beginbfchar",
+        ]), 0..12),
+    ) {
+        let list: Vec<String> = fonts.iter().enumerate().map(|(i, f)| format!("/F{i} {f}")).collect();
+        let map = cmap.join("\n");
+        let form = format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /Font << /F0 {} >> /XObject << /X0 6 0 R >> >> /Length 0 >>\nstream\n\nendstream",
+            fonts[0]
+        );
+        let more = [format!("<< /Length {} >>\nstream\n{map}\nendstream", map.len() + 1).into_bytes(), form.into_bytes()];
+        let pdf = handmade_pdf_with("", &format!("<< /Font << {} >> /XObject << /X0 6 0 R >> >>", list.join(" ")), "[0 0 100 100]", &more);
+        let read = catch_quiet(|| vectorcraft_pdf::open_pdf(&pdf, None).ok().map(|o| o.page_widths()));
+        prop_assert!(read.is_ok(), "{fonts:?} {cmap:?}: {read:?}");
     }
 }
 
@@ -2970,6 +3161,95 @@ proptest! {
     }
 }
 
+// ---------- generated art objects' saved fields ----------
+
+/// A native document holding one generated art object (a square drawn by plug-in
+/// `org.example.gen`), as pretty JSON text.
+fn generated_sample() -> Value {
+    use std::sync::Arc;
+    use vectorcraft_doc::generated::GeneratedArt;
+    use vectorcraft_doc::{Node, NodeId};
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers.first().map(|l| l.id);
+    let square =
+        Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 10.0, 60.0, 60.0)), Default::default());
+    let mut g = Node::group(NodeId(0), vec![Arc::new(square)]);
+    g.id = d.alloc_id();
+    let mut params = serde_json::Map::new();
+    params.insert("size".into(), json!(50));
+    g.extras_mut().generated = Some(Box::new(GeneratedArt::new("org.example.gen", "Squares", params)));
+    d.insert(layer, usize::MAX, g).unwrap();
+    serde_json::from_slice(&vectorcraft_format::save(&d, true)).unwrap()
+}
+
+/// The object of `v` (a native file's JSON) that holds a `generated` field.
+fn generated_node(v: &mut Value) -> Option<&mut Value> {
+    match v {
+        Value::Object(o) if o.contains_key("generated") => Some(v),
+        Value::Object(o) => o.values_mut().find_map(generated_node),
+        Value::Array(a) => a.iter_mut().find_map(generated_node),
+        _ => None,
+    }
+}
+
+/// Any JSON a damaged or hand-made file may hold in a saved field: strings (empty, long, with NUL,
+/// control, bidi and path characters), numbers, booleans, null, lists and objects.
+fn arb_saved_value() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        any::<f64>().prop_map(|f| serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)),
+        ".{0,80}".prop_map(Value::from),
+        prop::sample::select(vec!["org.example.gen", "org.example.gen ", "../x", "a\u{0}b", "\u{202e}gen", "", "x.y-z_1"]).prop_map(Value::from),
+        (0usize..200_000).prop_map(|n| Value::from("p".repeat(n))),
+    ];
+    leaf.prop_recursive(3, 24, 6, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..6).prop_map(Value::from),
+            prop::collection::btree_map("[a-z_]{0,8}", inner, 0..6).prop_map(|m| Value::Object(m.into_iter().collect())),
+        ]
+    })
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A generated art object's saved plug-in id, name, parameters, transforms, scales and hash
+    /// replaced by anything, and the whole field too: the file opens without running a plug-in and
+    /// keeps the art, or is refused; an id is kept only when it is a plug-in id. It then renders,
+    /// exports and saves.
+    #[test]
+    fn generated_art_saved_fields_never_panic_and_keep_the_art(field in 0usize..9, value in arb_saved_value()) {
+        let mut v = generated_sample();
+        let node = generated_node(&mut v).unwrap();
+        let art = node["kind"].clone();
+        let id = vectorcraft_doc::NodeId(node["id"].as_u64().unwrap());
+        match ["plugin", "name", "params", "transform", "strokeScale", "effectScale", "patternTransform", "hash"].get(field) {
+            Some(key) => node["generated"][*key] = value,
+            None => node["generated"] = value,
+        }
+        let bytes = serde_json::to_vec(&v).unwrap();
+        let loaded = vectorcraft_engine::cmd::fileio::load("x.vectorcraft", &bytes);
+        if let Ok(l) = &loaded {
+            // The group keeps its art whatever was read of its generated art fields.
+            let group = l.doc.node(id);
+            prop_assert!(group.is_some(), "the group is gone");
+            prop_assert_eq!(group.map(|n| serde_json::to_value(&n.kind).unwrap()), Some(art));
+            let mut plugins = vec![];
+            l.doc.walk(|n| {
+                if let Some(g) = n.extras().generated.as_deref() {
+                    plugins.push(g.plugin.clone());
+                }
+            });
+            for plugin in &plugins {
+                prop_assert!(plugin.is_empty() || vectorcraft_doc::generated::valid_id(plugin), "{plugin:?}");
+            }
+        }
+        survive("generated art fields", || loaded.ok().map(|l| l.doc))?;
+    }
+}
+
 /// A native file whose area type has 2^60 rows, 2^60 columns, or 2^32 of each (their product
 /// overflows) opens with 100 in place of each count over 100, and renders and exports.
 #[test]
@@ -3468,12 +3748,20 @@ fn arb_dxf_entity() -> impl Strategy<Value = Vec<(i32, String)>> {
         "ATTRIB",
         "DIMENSION",
         "VIEWPORT",
+        "REGION",
     ]);
     let code = prop::sample::select(vec![
-        2, 6, 7, 8, 10, 11, 12, 13, 20, 21, 22, 23, 40, 41, 42, 43, 44, 45, 48, 50, 51, 60, 62, 66, 67, 70, 71, 72, 73, 74, 75, 76, 90, 91, 92, 93,
-        94, 95, 96, 97, 210, 220, 230, 370, 420, 440, 450,
+        1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 20, 21, 22, 23, 40, 41, 42, 43, 44, 45, 48, 50, 51, 60, 62, 66, 67, 70, 71, 72, 73, 74, 75, 76, 90, 91, 92,
+        93, 94, 95, 96, 97, 210, 220, 230, 370, 420, 440, 450,
     ]);
-    let value = prop_oneof![arb_num(), Just("B".to_string()), Just("*U1".to_string()), Just(r"{\fA;x}\P%%c^".to_string())];
+    let value = prop_oneof![
+        arb_num(),
+        Just("B".to_string()),
+        Just("*U1".to_string()),
+        Just(r"{\fA;x}\P%%c^".to_string()),
+        Just("700 0 1 0".to_string()),
+        Just("body $-1 -1 $-1 $0 $-1 $-1 #".to_string()),
+    ];
     (kind, prop::collection::vec((code, value), 0..24)).prop_map(|(k, g)| std::iter::once((0, k.to_string())).chain(g).collect())
 }
 
@@ -3485,6 +3773,107 @@ fn hostile_dxf(block: &[Vec<(i32, String)>], body: &[Vec<(i32, String)>]) -> Vec
     let tail = vec![(0, "ENDSEC".to_string()), (0, "EOF".to_string())];
     let all: Vec<(i32, String)> = head.into_iter().chain(block.concat()).chain(mid).chain(body.concat()).chain(tail).collect();
     dxf_text(&all).into_bytes()
+}
+
+/// A region's solid-modeler text data: one face whose loop is two lines and a quarter circle,
+/// (0, 0) to (100, 0), round to (0, 100) and back.
+const REGION_SAT: &str = "700 0 1 0
+4 Fuzz 3 ASM 4 none
+1 9.9999999999999995e-07 1e-10
+body $-1 -1 $-1 $1 $-1 $-1 #
+lump $-1 -1 $-1 $-1 $2 $0 #
+shell $-1 -1 $-1 $-1 $-1 $3 $-1 $1 #
+face $-1 -1 $-1 $-1 $4 $2 $-1 $-1 forward single #
+loop $-1 -1 $-1 $-1 $5 $3 #
+coedge $-1 -1 $-1 $6 $7 $-1 $8 forward $4 $-1 #
+coedge $-1 -1 $-1 $7 $5 $-1 $9 forward $4 $-1 #
+coedge $-1 -1 $-1 $5 $6 $-1 $10 forward $4 $-1 #
+edge $-1 -1 $-1 $11 0 $12 1 $5 $-1 forward @7 unknown #
+edge $-1 -1 $-1 $12 0 $13 1 $6 $17 forward @7 unknown #
+edge $-1 -1 $-1 $13 0 $11 1 $7 $-1 forward @7 unknown #
+vertex $-1 -1 $-1 $8 $14 #
+vertex $-1 -1 $-1 $9 $15 #
+vertex $-1 -1 $-1 $10 $16 #
+point $-1 -1 $-1 0 0 0 #
+point $-1 -1 $-1 100 0 0 #
+point $-1 -1 $-1 0 100 0 #
+ellipse-curve $-1 -1 $-1 0 0 0 0 0 1 100 0 0 1 I I #
+End-of-ACIS-data
+";
+
+/// [`REGION_SAT`]'s records as binary data: tagged values, type names in parts.
+fn region_sab() -> Vec<u8> {
+    let mut b = b"ACIS BinaryFile".to_vec();
+    for v in [700u32, 0, 1, 0] {
+        b.extend(v.to_le_bytes());
+    }
+    let string = |b: &mut Vec<u8>, tag: u8, s: &str| {
+        b.push(tag);
+        b.push(u8::try_from(s.len()).unwrap_or(0));
+        b.extend(s.as_bytes());
+    };
+    for line in REGION_SAT.lines().skip(3).take_while(|l| !l.starts_with("End-of")) {
+        let mut words = line.split_whitespace();
+        let parts: Vec<&str> = words.next().unwrap_or_default().split('-').collect();
+        for (i, p) in parts.iter().enumerate() {
+            string(&mut b, if i + 1 == parts.len() { 0x0D } else { 0x0E }, p);
+        }
+        while let Some(w) = words.next() {
+            match w {
+                "#" => {}
+                "forward" => b.push(0x0B),
+                "reversed" => b.push(0x0A),
+                w if w.starts_with('$') => {
+                    b.push(0x0C);
+                    b.extend(w[1..].parse::<i32>().unwrap_or(-1).to_le_bytes());
+                }
+                w if w.starts_with('@') => string(&mut b, 0x07, words.next().unwrap_or_default()),
+                w => match w.parse::<f64>() {
+                    Ok(v) => {
+                        b.push(0x06);
+                        b.extend(v.to_le_bytes());
+                    }
+                    Err(_) => string(&mut b, 0x07, w),
+                },
+            }
+        }
+        b.push(0x11);
+    }
+    b
+}
+
+/// A drawing with one REGION: `text` as its data in groups 1 (DXF 2000), or `binary` in the
+/// ACDSDATA section (DXF 2013).
+fn region_dxf(text: &str, binary: Option<&[u8]>) -> Vec<u8> {
+    let version = if binary.is_some() { "AC1027" } else { "AC1015" };
+    let mut p: Vec<(i32, String)> =
+        [(0, "SECTION"), (2, "HEADER"), (9, "$ACADVER"), (1, version), (0, "ENDSEC"), (0, "SECTION"), (2, "ENTITIES"), (0, "REGION"), (5, "2A")]
+            .iter()
+            .map(|(c, v)| (*c, v.to_string()))
+            .collect();
+    p.extend([(8, "0".to_string()), (100, "AcDbEntity".into()), (100, "AcDbModelerGeometry".into()), (70, "1".into())]);
+    p.extend(text.lines().map(|l| (1, l.to_string())));
+    p.push((0, "ENDSEC".into()));
+    if let Some(bytes) = binary {
+        p.extend([(0, "SECTION"), (2, "ACDSDATA"), (0, "ACDSRECORD"), (320, "2A"), (2, "ASM_Data")].iter().map(|(c, v)| (*c, v.to_string())));
+        p.push((94, bytes.len().to_string()));
+        p.extend(bytes.chunks(127).map(|c| (310, c.iter().map(|b| format!("{b:02X}")).collect())));
+        p.push((0, "ENDSEC".into()));
+    }
+    p.push((0, "EOF".into()));
+    dxf_text(&p).into_bytes()
+}
+
+#[test]
+fn region_seeds_open_as_a_filled_path() {
+    let o = vectorcraft_cad::ImportOptions::default();
+    for bytes in [region_dxf(REGION_SAT, None), region_dxf("", Some(&region_sab()))] {
+        let r = vectorcraft_cad::import(&bytes, &o).expect("opens");
+        assert!(!r.warnings.iter().any(|w| w.contains("REGION")), "{:?}", r.warnings);
+        let mut paths = 0;
+        r.document.walk(|n: &vectorcraft_doc::Node| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
+        assert_eq!(paths, 1);
+    }
 }
 
 /// Import with every option at once, and place it; whatever comes back must render and export.
@@ -3539,6 +3928,23 @@ proptest! {
         }
         bytes.truncate(cut.max(8));
         survive_dxf("mutated dxf", &bytes, cut % 2 == 0)?;
+    }
+
+    #[test]
+    fn dxf_mutated_regions_never_panic(
+        binary in any::<bool>(),
+        cut in 0usize..2_000,
+        edits in prop::collection::vec((0usize..2_000, prop::sample::select(vec![b'0', b'1', b'9', b'-', b'.', b'e', b'$', b'#', b' ', b'@', 0xFF, 0x0C])), 0..12),
+    ) {
+        let mut data = if binary { region_sab() } else { REGION_SAT.as_bytes().to_vec() };
+        for &(at, b) in &edits {
+            let n = data.len();
+            // Text stays ASCII, as group values are.
+            data[at % n] = if binary || (b' '..0x80).contains(&b) { b } else { b' ' };
+        }
+        data.truncate(cut.max(8));
+        let bytes = if binary { region_dxf("", Some(&data)) } else { region_dxf(&String::from_utf8_lossy(&data), None) };
+        survive_dxf("mutated region", &bytes, cut % 2 == 0)?;
     }
 }
 
@@ -3677,6 +4083,16 @@ proptest! {
     fn pasted_metafiles_never_panic(which in 0usize..2, cut in 0usize..200_000, edits in prop::collection::vec((0usize..200_000, any::<u8>()), 0..12)) {
         paste_from_elsewhere("clipboard.importEmf", json!({"dataBase64": mutated_b64(metafile_samples()[which].clone(), cut, &edits)}))?;
     }
+
+    #[test]
+    fn pasted_cad_files_never_panic(r12 in any::<bool>(), cut in 0usize..60_000, edits in prop::collection::vec((0usize..60_000, any::<u8>()), 0..12)) {
+        static SAMPLES: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+        let samples = SAMPLES.get_or_init(|| [rich_dxf("2018"), rich_dxf("R12")]);
+        let dxf = mutated_b64(samples[usize::from(r12)].clone(), cut, &edits);
+        paste_from_elsewhere("clipboard.importCad", json!({"dataBase64": dxf, "format": "dxf"}))?;
+        let plot = mutated_b64(b"IN;SP1;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;LBText\x03;".to_vec(), cut % 64, &edits);
+        paste_from_elsewhere("clipboard.importCad", json!({"dataBase64": plot, "format": "hpgl"}))?;
+    }
 }
 
 // ---------- PICT pictures: opened and placed ----------
@@ -3776,6 +4192,117 @@ proptest! {
     #[test]
     fn random_pict_opcodes_never_panic(ops in prop::collection::vec((prop::sample::select(PICT_OPS.to_vec()), arb_body()), 0..32)) {
         survive_metafile("PICT opcodes", "x.pct", &pict_of(&ops))?;
+    }
+}
+
+// ---------- Binary CGM files: opened and placed ----------
+
+/// One CGM element, in the long form past 30 bytes, padded to an even length.
+fn cgm_el(class: u16, id: u16, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    if data.len() < 31 {
+        b.extend(((class << 12) | (id << 5) | data.len() as u16).to_be_bytes());
+    } else {
+        b.extend(((class << 12) | (id << 5) | 31).to_be_bytes());
+        b.extend((data.len() as u16).to_be_bytes());
+    }
+    b.extend(data);
+    if data.len() % 2 == 1 {
+        b.push(0);
+    }
+    b
+}
+
+/// A metafile of one picture holding `body`.
+fn cgm_of(body: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut b = cgm_el(0, 1, b"\x01x");
+    b.extend(cgm_el(1, 1, &be16(&[3])));
+    b.extend(cgm_el(1, 13, b"\x09Helvetica"));
+    b.extend(cgm_el(0, 3, b"\x01p"));
+    b.extend(cgm_el(2, 6, &be16(&[0, 0, 1000, 500])));
+    b.extend(cgm_el(0, 4, &[]));
+    for (class, id, data) in body {
+        b.extend(cgm_el(*class, *id, data));
+    }
+    b.extend(cgm_el(0, 5, &[]));
+    b.extend(cgm_el(0, 2, &[]));
+    b
+}
+
+/// A picture with lines, shapes, arcs, a figure, markers, text, a cell array and a clip.
+fn cgm_sample() -> Vec<u8> {
+    cgm_of(&[
+        (5, 34, vec![8, 10, 20, 30, 40, 50, 60]),
+        (5, 3, be16(&[3])),
+        (5, 2, be16(&[2])),
+        (4, 1, be16(&[0, 0, 100, 100, 200, 0])),
+        (4, 2, be16(&[0, 10, 50, 10, 60, 10, 90, 10])),
+        (5, 22, be16(&[1])),
+        (5, 30, be16(&[1])),
+        (4, 7, be16(&[300, 0, 400, 0, 350, 80])),
+        (4, 8, be16(&[0, 200, 1, 100, 200, 1, 100, 300, 3])),
+        (4, 11, be16(&[500, 0, 600, 100])),
+        (4, 12, be16(&[700, 100, 50])),
+        (4, 14, be16(&[800, 0, 850, 50, 900, 0, 0])),
+        (4, 16, be16(&[100, 400, 1, 0, 0, 1, 50, 1])),
+        (4, 19, be16(&[300, 400, 350, 400, 300, 420, 1, 0, 0, 1, 0])),
+        (4, 26, be16(&[2, 0, 0, 10, 20, 30, 20, 40, 0])),
+        (0, 8, vec![]),
+        (4, 1, be16(&[500, 300, 600, 300])),
+        (4, 15, be16(&[600, 350, 0, -1, 0, 1, 50])),
+        (3, 10, vec![]),
+        (0, 9, vec![]),
+        (5, 6, be16(&[3])),
+        (4, 3, be16(&[900, 400, 950, 450])),
+        (3, 5, be16(&[0, 0, 500, 250])),
+        (5, 15, be16(&[40])),
+        (4, 4, [be16(&[100, 100, 0]), b"\x03abc".to_vec()].concat()),
+        (4, 6, [be16(&[1]), b"\x02de".to_vec()].concat()),
+        (4, 9, [be16(&[0, 0, 200, 100, 200, 0, 2, 2, 4, 1]), vec![0x12, 0, 0x34, 0]].concat()),
+    ])
+}
+
+/// The sample the mutations start from opens with art, type and an image.
+#[test]
+fn the_cgm_sample_opens() {
+    let l = vectorcraft_engine::cmd::fileio::load("x.cgm", &cgm_sample()).unwrap();
+    assert_eq!(l.format.id, "cgm");
+    let (mut paths, mut images, mut texts) = (0, 0, 0);
+    l.doc.walk(|n| match n.kind {
+        vectorcraft_doc::NodeKind::Path { .. } => paths += 1,
+        vectorcraft_doc::NodeKind::Image(_) => images += 1,
+        vectorcraft_doc::NodeKind::Text(_) => texts += 1,
+        _ => {}
+    });
+    assert!(paths > 10 && images == 1 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
+}
+
+/// CGM elements VectorCraft reads, and some it skips: the class in the high byte, the id in the
+/// low one.
+const CGM_ELEMENTS: [u16; 44] = [
+    0x0008, 0x0009, 0x0103, 0x0104, 0x0105, 0x0107, 0x010A, 0x010C, 0x010D, 0x0113, 0x0201, 0x0202, 0x0203, 0x0207, 0x0301, 0x0302, 0x0305, 0x0306,
+    0x030A, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407, 0x0408, 0x0409, 0x040B, 0x040C, 0x040D, 0x040F, 0x0411, 0x0412, 0x0414, 0x0418,
+    0x041A, 0x0503, 0x0504, 0x050F, 0x0510, 0x0512, 0x0522, 0x0801,
+];
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn mutated_cgm_pictures_never_panic(cut in 0usize..4096, edits in prop::collection::vec((0usize..4096, any::<u8>()), 0..16)) {
+        let mut bytes = cgm_sample();
+        let n = bytes.len();
+        for &(at, b) in &edits {
+            bytes[at % n] = b;
+        }
+        bytes.truncate(cut);
+        survive_metafile("mutated CGM", "x.cgm", &bytes)?;
+    }
+
+    #[test]
+    fn random_cgm_elements_never_panic(els in prop::collection::vec((prop::sample::select(CGM_ELEMENTS.to_vec()), arb_body()), 0..32)) {
+        let body: Vec<(u16, u16, Vec<u8>)> = els.into_iter().map(|(e, d)| (e >> 8, e & 0xFF, d)).collect();
+        survive_metafile("CGM elements", "x.cgm", &cgm_of(&body))?;
     }
 }
 
@@ -4823,6 +5350,53 @@ proptest! {
         prop_assert!(read.is_none());
         let opened = catch_quiet(|| vectorcraft_engine::cmd::fileio::load("x.ai", &bytes).is_ok()).expect("the open panicked");
         prop_assert!(!opened);
+    }
+
+    /// A `.ai` whose private data is cut into streams anywhere, each deflated or not and some
+    /// damaged, opens or is refused without a panic, and its streams read one after the other give
+    /// what joining them gives.
+    #[test]
+    fn ai_private_data_cut_into_streams_anywhere_never_panics(
+        sizes in prop::collection::vec(1usize..400, 1..6),
+        damage in prop::collection::vec((0usize..4_000, any::<u8>()), 0..4),
+        deflate in any::<bool>(),
+    ) {
+        let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing_text())].concat();
+        let mut parts: Vec<Vec<u8>> = vec![];
+        let mut rest = private.as_slice();
+        for size in sizes.iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (part, after) = rest.split_at((*size).min(rest.len()));
+            parts.push(if deflate { deflated(part) } else { part.to_vec() });
+            rest = after;
+        }
+        let total: usize = parts.iter().map(Vec::len).sum();
+        for (at, b) in damage {
+            let mut at = at % total.max(1);
+            for part in &mut parts {
+                if let Some(x) = part.get_mut(at) {
+                    *x = b;
+                    break;
+                }
+                at -= part.len();
+            }
+        }
+        let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let filter = if deflate { "/Filter /FlateDecode " } else { "" };
+        let bytes = vectorcraft_testkit::ai::ai_with_parts(&parts, vectorcraft_testkit::ai::page_pdf(), "", filter);
+        let read_all = |r: &mut dyn std::io::Read| {
+            let mut data = vec![];
+            r.read_to_end(&mut data).map(|_| data).map_err(|e| e.to_string())
+        };
+        let (joined, streamed) = catch_quiet(|| {
+            let opened = vectorcraft_pdf::open_pdf(&bytes, None).ok();
+            (opened.as_ref().and_then(|o| o.illustrator_data()), opened.as_ref().and_then(|o| o.read_illustrator_data(read_all)))
+        })
+        .expect("the private data read panicked");
+        prop_assert_eq!(streamed, joined.map(Ok));
+        survive("a .ai whose private data is cut into streams", || vectorcraft_engine::cmd::fileio::load("x.ai", &bytes).ok().map(|l| l.doc))?;
     }
 
     /// A `.ai` whose strokes have any width (0, which draws a hairline, negative, huge, not a number) on a
@@ -8353,6 +8927,16 @@ fn a_long_thin_shape_with_a_shadow_renders_and_exports() {
     let stream = canvas_stream(vec![with_effects(rectangle(10, (0.0, 0.0), (3_276_800.0, 50.0)), vec![shadow()])]);
     let bytes = affinity_sample_file(&stream, None);
     let doc = vectorcraft_engine::cmd::fileio::load("long.af", &bytes).unwrap().doc;
+    // The shape opens whole, with its shadow, so the exports below draw the shadow that far out.
+    let mut shadowed = Vec::new();
+    doc.walk(|n| {
+        if n.appearance.effects.iter().any(|e| e.id == "stylize.dropShadow") {
+            shadowed.push(n.id);
+        }
+    });
+    assert_eq!(shadowed.len(), 1, "one shape with a drop shadow");
+    let width = doc.bounds_of(&shadowed, false).map(|r| r.width());
+    assert!(width.is_some_and(|w| w > 3_000_000.0), "the shape is {width:?} pt wide");
     survive("long shape", || Some(doc)).unwrap();
 }
 

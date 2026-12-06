@@ -299,6 +299,10 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::prefs_dialog::open(app, s("category").as_deref());
             Ok(Value::Null)
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "prefs.agents" => crate::agents::command(app, p),
+        #[cfg(target_arch = "wasm32")]
+        "prefs.agents" => Err("agents in the open window need the desktop app".into()),
         // Edit → Color Settings… / Assign Profile… (no params): show the colour-management panel
         // wherever it is, as Window › Separations Preview does (it isn't in an icon column, so a
         // flyout for it never opened: #4542), scrolled to its Color Settings section, which a short
@@ -408,7 +412,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
 }
 
 /// UI commands, part 4.
-fn run_ui_part4(app: &mut VectorcraftApp, id: &str, _p: &Value) -> Option<Result<Value, String>> {
+fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let flag = |b: &mut bool| {
         *b = !*b;
         Ok(json!(*b))
@@ -419,6 +423,8 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, _p: &Value) -> Option<Result
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::run_align_to(app, v),
         "view.gradientAnnotator" => flag(&mut app.ui.view.gradient_annotator),
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
+        "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
+        "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
@@ -734,11 +740,44 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 Err(e) => Err(e.to_string()),
             }
         }
+        "tool.quickPen.arcLarger" | "tool.quickPen.arcSmaller" => {
+            // `]` or `[`, for Ctrl+wheel over the canvas: the arc size 15° larger or smaller. Input
+            // held for an edit is finished first, as for Flip Arc. False, with nothing changed beyond
+            // that, while the Quick Pen tool is not active or the step would leave 1° to 359°.
+            match app.session.finish_tool_edit() {
+                Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
+                Err(e) => return Some(Err(e.to_string())),
+            }
+            if app.session.tool_id() != vectorcraft_tools::quickpen::ID {
+                return Some(Ok(json!(false)));
+            }
+            let key =
+                if id == "tool.quickPen.arcLarger" { vectorcraft_tools::ToolKey::BracketRight } else { vectorcraft_tools::ToolKey::BracketLeft };
+            // A step changes the tool's size, or draws the arc again: as an edit between presses, or
+            // as the preview of a drag (applied, or kept for the release with Real-time Drawing off).
+            let state = |app: &VectorcraftApp| {
+                let d = app.session.active();
+                (
+                    app.session.tool_options()["turn"].clone(),
+                    d.map(|d| d.revision),
+                    d.and_then(|d| d.interaction.as_ref()).and_then(|it| it.preview.clone()),
+                )
+            };
+            let before = state(app);
+            let view = app.view_info();
+            match app.session.tool_key(key, vectorcraft_tools::Mods::default(), view) {
+                Ok(reqs) => {
+                    crate::canvas::apply_requests(app, Ok(reqs));
+                    Ok(json!(state(app) != before))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
         "window.dock" => match app.ui_ctx.clone() {
             // Tab: hide the panels, the toolbars and the Control bar, or show what the last Tab
             // hid; the window's shell applies it in its next pass.
             Some(ctx) => {
-                let hidden = craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).hidden;
+                let hidden = crate::panel_docking::tab_hidden(app);
                 request_chrome_toggle(&ctx, egui::ViewportId::ROOT, if hidden { ChromeToggle::ShowPanels } else { ChromeToggle::Panels });
                 Ok(json!(hidden))
             }
@@ -799,22 +838,12 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.setOption" => app.session.set_tool_option_cmd(p),
         "effect.dialog" => crate::dialogs::open_effect_dialog(app, p),
         "ui.recolorDialog" => crate::dialogs::recolor::open(app, p),
+        crate::panels::concept_vector::OPEN => crate::panels::concept_vector::open(app),
+        crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::generate_run(app),
+        crate::panels::concept_vector::CANCEL => Ok(crate::panels::concept_vector::cancel_run(app)),
         "ui.cropImage" if !selected_image(app, |_| true) => Err("select an image".into()),
         "ui.cropImage" => app.try_select_tool(vectorcraft_tools::cropimage::ID).map(|()| json!({"tool": app.session.tool_id()})),
-        // Create Object Mosaic… has a dialog of its own, opened on the selected image.
-        "ui.paramDialog" if s("command").as_deref() == Some(crate::dialogs::object_mosaic::COMMAND) => {
-            crate::dialogs::object_mosaic::open(app, p.get("params").unwrap_or(&Value::Null))
-        }
-        "ui.paramDialog" => {
-            let cmd = s("command").unwrap_or_default();
-            let fields = p.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
-            // Find and Replace has a dialog of its own, which stays open from match to match.
-            if cmd == crate::dialogs::find_replace::COMMAND {
-                return Some(crate::dialogs::find_replace::open(app, &fields));
-            }
-            let label = s("label").unwrap_or(cmd.clone());
-            crate::dialogs::command::open(app, &cmd, &label, fields)
-        }
+        "ui.paramDialog" => param_dialog(app, p),
         "effect.applyLast" => match app.last_effect.clone() {
             Some((e, params)) => app.run("effect.apply", json!({"effect": e, "params": params})),
             None => Err("no effect applied yet".into()),
@@ -825,6 +854,46 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         _ => return None,
     };
     Some(r)
+}
+
+/// `ui.paramDialog`: the parameter dialog of `command`. A missing, empty or unknown `command`, a `label` that is
+/// neither a string nor null and `params` that are neither an object nor null are errors, and no dialog opens or closes.
+/// A null `label` or `params` is treated as omitted.
+fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let cmd = match p.get("command") {
+        None | Some(Value::Null) => return Err("missing `command`".into()),
+        Some(Value::String(c)) if c.is_empty() => return Err("`command` must name a command".into()),
+        Some(Value::String(c)) => c.clone(),
+        Some(_) => return Err("`command` must be a string".into()),
+    };
+    let label = match p.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(l)) => Some(l.clone()),
+        Some(_) => return Err("`label` must be a string".into()),
+    };
+    let fields = match p.get("params") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => return Err("`params` must be an object".into()),
+    };
+    // A plug-in command is known once the plug-ins still loading are installed, as `Session::execute` waits for them.
+    let known = |cmd: &str| vectorcraft_engine::find_command(cmd).is_some() || UI_COMMANDS.iter().any(|c| c.0 == cmd);
+    if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
+        app.session.finish_plugin_loads();
+    }
+    if !known(&cmd) {
+        return Err(format!("unknown command `{cmd}`"));
+    }
+    // Create Object Mosaic… has a dialog of its own, opened on the selected image.
+    if cmd == crate::dialogs::object_mosaic::COMMAND {
+        return crate::dialogs::object_mosaic::open(app, p.get("params").unwrap_or(&Value::Null));
+    }
+    // Find and Replace has a dialog of its own, which stays open from match to match.
+    if cmd == crate::dialogs::find_replace::COMMAND {
+        return crate::dialogs::find_replace::open(app, &fields);
+    }
+    let label = label.unwrap_or_else(|| cmd.clone());
+    crate::dialogs::command::open(app, &cmd, &label, fields)
 }
 
 /// UI commands, part 7.
@@ -913,7 +982,11 @@ fn run_ui_part7(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "ui.newBrush" => crate::dialogs::new_brush::open(app, p.get("ids").cloned()),
         "ui.brushOptions" => crate::dialogs::brush_options::open(app, s("name").as_deref()),
         "ui.brushObjectOptions" => crate::dialogs::brush_options::open_object(app),
-        "tool.options" => crate::toolbar::open_options(app, &s("tool").unwrap_or_default()),
+        "tool.options" => match p.get("tool") {
+            None | Some(Value::Null) => Err("missing `tool`".into()),
+            Some(Value::String(t)) => crate::toolbar::open_options(app, t),
+            Some(_) => Err("`tool` must be a string".into()),
+        },
         _ => return None,
     };
     Some(r)
@@ -1212,6 +1285,7 @@ fn run_ui_part13(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         }
         "ui.printPresetDialog" => crate::dialogs::print::open_preset(app, p),
         "plugin.dialog" => crate::dialogs::plugin::open(app, p),
+        crate::dialogs::plugin::EDIT_COMMAND => crate::dialogs::plugin::open_edit(app, p),
         crate::dialogs::plugin::APPLY_LAST => crate::dialogs::plugin::apply_last(app),
         crate::dialogs::plugin::LAST => crate::dialogs::plugin::open_last(app),
         "ui.installPlugin" => io::install_plugin(app, p),

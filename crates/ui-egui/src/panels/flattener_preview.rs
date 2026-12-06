@@ -364,14 +364,15 @@ fn render(
         overprint_preview: overprints == Overprints::Simulate,
         ..Default::default()
     };
-    let mut img = r.render(&shot.doc, w, hh, view, &opts);
+    let mut img = r.render_words(&shot.doc, w, hh, view, &opts);
     if h != Highlight::None {
         let mask = shot
             .report
             .highlight_art(&shot.doc, h)
             .map(|art| r.render(&art, w, hh, view, &RenderOptions { skip_templates: true, ..Default::default() }));
         let red = [color.r(), color.g(), color.b()].map(f32::from);
-        for (i, p) in img.pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut img.pixels);
+        for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             // A light grey of the art, so the highlight stands out.
             let luma = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
             let grey = 96.0 + luma * 0.62;
@@ -381,7 +382,7 @@ fn render(
             }
         }
     }
-    crate::canvas::color_image(&img)
+    crate::canvas::color_image_owned(img)
 }
 
 const REFRESH: &str = "ui.flattenerPreview.refresh";
@@ -397,8 +398,10 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 
 /// The states of the menu's rows: Refresh needs a document, Show Options is checked while the options show.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
-    states.set(CommandRef::new(REFRESH), CommandState::new().enabled(app.session.active().is_some()));
-    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().checked(app.ui.flattener_preview.show_options));
+    states.set(CommandRef::new(REFRESH), CommandState::new().enabled(app.session.active().is_some()).title(tl!("Refresh")));
+    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().checked(app.ui.flattener_preview.show_options).title(tl!("Show Options")));
+    states.set(CommandRef::new(FIT_IN_WINDOW), CommandState::new().title(tl!("Fit in Window")));
+    states.set(CommandRef::new(SAVE_PRESET), CommandState::new().title(tl!("Save Transparency Flattener Preset…")));
 }
 
 /// Runs a menu row; `None` for an id that is not this panel's.

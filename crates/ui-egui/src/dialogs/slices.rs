@@ -24,28 +24,28 @@ pub const OPTIONS: &str = "sliceOptions";
 /// The dialog kind of Divide Slices.
 pub const DIVIDE: &str = "divideSlices";
 
-#[derive(Default)]
-pub(crate) struct SliceDialogs {
-    options: Option<Target>,
-    divide: Option<Target>,
-}
-
-/// The document and effective slice selection used when opening either dialog.
+/// The document, its revert count and the effective slice selection used when opening either dialog.
 #[derive(PartialEq)]
 struct Target {
     document: u64,
+    reverts: u64,
     slices: Vec<NodeId>,
 }
 
 impl Target {
-    fn new(document: u64, mut slices: Vec<NodeId>) -> Self {
+    fn new(document: u64, reverts: u64, mut slices: Vec<NodeId>) -> Self {
         slices.sort_unstable();
-        Self { document, slices }
+        Self { document, reverts, slices }
     }
 
     fn current(app: &VectorcraftApp) -> Option<Self> {
-        let document = app.session.active()?.uid;
-        Some(Self::new(document, app.session.selected_slice_ids()))
+        let st = app.session.active()?;
+        Some(Self::new(st.uid, st.reverts, app.session.selected_slice_ids()))
+    }
+
+    /// Whether the active document is the opening one, reverted since the dialog opened.
+    fn reverted(&self, app: &VectorcraftApp) -> bool {
+        app.session.active().is_some_and(|st| st.uid == self.document && st.reverts != self.reverts)
     }
 }
 
@@ -128,12 +128,8 @@ pub fn open_options(app: &mut VectorcraftApp) -> Result<Value, String> {
         kinds.push(SliceKind::HtmlText);
     }
     let dialog = SliceOptionsDialog::new(options_of(&map)).kinds(&kinds);
-    app.dialogs().ok_or("no window")?.with(|host| {
-        host.open(dialog);
-        // Replacing a still-open dialog leaves its Cancel behind.
-        let _ = host.take::<SliceOptionsDialog>();
-    });
-    app.slice_dialogs.options = Some(source);
+    crate::dialogs::host::open_held(app, dialog, move |app, o: &SliceOptions| apply(app, &source, "object.slice.options", options_json(o)))
+        .ok_or("no window")?;
     Ok(Value::Null)
 }
 
@@ -143,45 +139,30 @@ pub fn open_divide(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
     let selected = app.session.selected_slice_ids();
     let first = selected.iter().find_map(|id| st.doc.slice_bounds(*id));
-    let source = Target::new(st.uid, selected);
+    let source = Target::new(st.uid, st.reverts, selected);
     let (w, h) = first.map_or((50.0, 50.0), |r| (r.width() / 2.0, r.height() / 2.0));
     let dialog = DivideSlicesDialog::new(DivideSlices::new(Some(DivideBy::Count(2)), Some(DivideBy::Count(2)))).lengths(lengths).start_sizes(h, w);
-    app.dialogs().ok_or("no window")?.with(|host| {
-        host.open(dialog);
-        let _ = host.take::<DivideSlicesDialog>();
-    });
-    app.slice_dialogs.divide = Some(source);
+    crate::dialogs::host::open_held(app, dialog, move |app, d: &DivideSlices| apply(app, &source, "object.slice.divide", divide_json(d)))
+        .ok_or("no window")?;
     Ok(Value::Null)
 }
 
-/// Run the answer of whichever slice dialog closed with OK. The framework dialogs hold no answer, so a
-/// refusal goes to the status line and the dialog is already closed.
-pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    let Some(host) = app.dialogs() else { return };
-    let (options, divide) = host.with(|h| (h.take::<SliceOptionsDialog>(), h.take::<DivideSlicesDialog>()));
-    let answers = [
-        options.and_then(|r| {
-            let source = app.slice_dialogs.options.take();
-            r.ok().map(|o| (source, "object.slice.options", options_json(&o)))
-        }),
-        divide.and_then(|r| {
-            let source = app.slice_dialogs.divide.take();
-            r.ok().map(|d| (source, "object.slice.divide", divide_json(&d)))
-        }),
-    ];
-    for (source, cmd, params) in answers.into_iter().flatten() {
-        if !source.is_some_and(|source| Some(source) == Target::current(app)) {
-            app.status(tl!("The slice selection changed while the dialog was open."));
-        } else if let Err(e) = app.run(cmd, params) {
-            app.status(e);
-        }
+/// Runs a slice dialog's OK on the document and slices it opened with. A refusal keeps the dialog open with
+/// what was typed and the reason under its rows.
+fn apply(app: &mut VectorcraftApp, source: &Target, cmd: &str, params: Value) -> Result<(), String> {
+    if source.reverted(app) {
+        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
+    if Target::current(app).as_ref() != Some(source) {
+        return Err(tl!("The slice selection changed while the dialog was open.").to_owned());
+    }
+    app.run(cmd, params).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft::ui::dialog::{DialogHost, DialogId};
+    use craft::ui::dialog::{DialogHost, DialogId, HeldOk};
     use vectorcraft_doc::NodeId;
     use vectorcraft_engine::Session;
 
@@ -209,12 +190,20 @@ mod tests {
         host(app, |h| h.set_json_field(&ctx, id, field, value)).unwrap();
     }
 
-    /// OK on the open dialog, then the frame's pump runs its answer; whether OK was enabled.
+    /// OK on the open dialog, then the frame's pump runs its held answer, and an accepted answer closes the
+    /// dialog; whether OK was enabled.
     fn ok(app: &mut VectorcraftApp) -> bool {
         let (ctx, (id, _)) = (app.ui_ctx.clone().unwrap(), the_dialog(app));
-        let enabled = host(app, |h| h.confirm_by_id(&ctx, id));
+        let closed = host(app, |h| h.confirm_by_id(&ctx, id));
+        if !closed && host(app, |h| h.held_state(id)) != Some(HeldOk::Waiting) {
+            return false;
+        }
         crate::dialogs::host::pump(app, &ctx);
-        enabled
+        if host(app, |h| h.held_state(id)) == Some(HeldOk::Accepted) {
+            host(app, |h| h.confirm_by_id(&ctx, id));
+            crate::dialogs::host::pump(app, &ctx);
+        }
+        true
     }
 
     fn add_slice(app: &mut VectorcraftApp, x: f64) -> NodeId {
@@ -227,15 +216,33 @@ mod tests {
         app.run("object.slice.select", json!({"slices": [id.0]})).unwrap();
     }
 
+    /// The reason the open dialog shows for its refused OK, if it has one.
+    fn refusal(app: &VectorcraftApp) -> Option<String> {
+        let (id, _) = the_dialog(app);
+        match host(app, |h| h.held_state(id)) {
+            Some(HeldOk::Refused(reason)) => Some(reason.as_str().to_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether either slice dialog is open.
+    fn slice_dialog_open(app: &VectorcraftApp) -> bool {
+        host(app, |h| h.is_open::<SliceOptionsDialog>() || h.is_open::<DivideSlicesDialog>())
+    }
+
+    /// The field each dialog's test types into, and the value typed.
+    fn draft(divide: bool) -> (&'static str, Value) {
+        if divide { ("columns", json!(3)) } else { ("name", json!("Original")) }
+    }
+
     fn check_changed_selection(dialog: &str, divide: bool) {
         let mut app = app();
         let source = app.session.active().unwrap().doc.slice_ids()[0];
         let destination = add_slice(&mut app, 80.0);
         select_slice(&mut app, source);
         app.run(dialog, json!({})).unwrap();
-        if !divide {
-            set(&app, "name", json!("Original"));
-        }
+        let (field, typed) = draft(divide);
+        set(&app, field, typed.clone());
         select_slice(&mut app, destination);
         let st = app.session.active().unwrap();
         let undo = st.history.undo.len();
@@ -245,7 +252,22 @@ mod tests {
         let st = app.session.active().unwrap();
         assert_eq!(*st.doc, *document, "the changed selection is untouched");
         assert_eq!(st.history.undo.len(), undo);
-        assert_eq!(app.ui.status, "The slice selection changed while the dialog was open.");
+        assert!(slice_dialog_open(&app), "the refused dialog stays open");
+        assert_eq!(refusal(&app).as_deref(), Some("The slice selection changed while the dialog was open."));
+        assert_eq!(the_dialog(&app).1[field], typed, "the refused dialog keeps what was typed");
+
+        // With the opening slice selected again, the same draft applies.
+        select_slice(&mut app, source);
+        assert!(ok(&mut app));
+        assert!(!slice_dialog_open(&app), "the accepted dialog closes");
+        let st = app.session.active().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1, "the accepted OK is one undo step");
+        if divide {
+            assert_eq!(st.doc.slices.len(), document.slices.len() + 6, "the opening slice is divided into six cells");
+        } else {
+            assert_eq!(st.doc.slice_options(source).unwrap().name, "Original");
+            assert_eq!(st.doc.slice_options(destination).unwrap().name, "", "the other slice keeps its options");
+        }
     }
 
     #[test]
@@ -256,6 +278,56 @@ mod tests {
     #[test]
     fn stale_slice_dialog_divide_leaves_the_new_selection_untouched() {
         check_changed_selection("object.slice.divide", true);
+    }
+
+    /// Opens `dialog` on the saved document's slice, edits the document, reverts it and reselects the same slice id;
+    /// OK then leaves the restored document as it is and the dialog open with the reason. Returns the app and the slice.
+    fn check_refused_after_file_revert(dialog: &str, divide: bool, tag: &str) -> (VectorcraftApp, NodeId) {
+        let mut app = app();
+        let slice = app.session.active().unwrap().doc.slice_ids()[0];
+        let dir = vectorcraft_testkit::TempDir::new(tag);
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        select_slice(&mut app, slice);
+        app.run(dialog, json!({})).unwrap();
+        if !divide {
+            set(&app, "name", json!("Draft"));
+        }
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap();
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        select_slice(&mut app, slice);
+        let st = app.session.active().unwrap();
+        assert!(st.doc.slice_options(slice).is_some(), "the same id names a slice of the restored document");
+        let (restored, undo) = (st.doc.clone(), st.history.undo.len());
+
+        assert!(ok(&mut app));
+        let st = app.session.active().unwrap();
+        assert_eq!(*st.doc, *restored, "OK leaves the restored document's slices unchanged");
+        assert_eq!(st.history.undo.len(), undo);
+        assert!(slice_dialog_open(&app), "the refused dialog stays open");
+        assert_eq!(refusal(&app).as_deref(), Some("The document was reverted. Reopen this dialog to continue."));
+        (app, slice)
+    }
+
+    #[test]
+    fn slice_options_refuses_its_draft_after_file_revert() {
+        let (mut app, slice) = check_refused_after_file_revert("object.slice.options", false, "slice-options-revert");
+        // Reopened on the restored document, the dialog applies again.
+        app.run("object.slice.options", json!({})).unwrap();
+        set(&app, "name", json!("Reopened"));
+        assert!(ok(&mut app));
+        assert_eq!(app.session.active().unwrap().doc.slice_options(slice).unwrap().name, "Reopened");
+    }
+
+    #[test]
+    fn divide_slices_refuses_its_draft_after_file_revert() {
+        let (mut app, _) = check_refused_after_file_revert("object.slice.divide", true, "divide-slices-revert");
+        let slices = app.session.active().unwrap().doc.slices.len();
+        app.run("object.slice.divide", json!({})).unwrap();
+        assert!(ok(&mut app));
+        assert!(app.session.active().unwrap().doc.slices.len() > slices, "reopened, Divide Slices divides again");
     }
 
     #[test]
@@ -275,6 +347,8 @@ mod tests {
         let st = app.session.active().unwrap();
         assert_eq!(st.doc.slice_options(to).unwrap().name, "");
         assert_eq!(st.history.undo.len(), undo);
+        assert_eq!(refusal(&app).as_deref(), Some("The slice selection changed while the dialog was open."), "the refused dialog stays open");
+        assert_eq!(the_dialog(&app).1["name"], "Source", "the refused dialog keeps what was typed");
     }
 
     #[test]
@@ -285,7 +359,7 @@ mod tests {
         select_slice(&mut app, other);
         app.run("object.slice.options", json!({})).unwrap();
         let ctx = app.ui_ctx.clone().unwrap();
-        pump(&mut app, &ctx);
+        crate::dialogs::host::pump(&mut app, &ctx);
         set(&app, "name", json!("Replacement"));
 
         assert!(ok(&mut app));

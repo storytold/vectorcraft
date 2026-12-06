@@ -1,7 +1,48 @@
 use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
-use super::{Arc, Document, NodeId, NodeKind, Selection, Value, cmd, file_access};
+use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
+
+/// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowView {
+    /// The document point at the centre of the canvas.
+    pub center: vectorcraft_geom::Point,
+    /// The zoom is 1 at the window's displayed 100%.
+    pub zoom: f64,
+    /// The camera uses this scale at the window's displayed 100%.
+    pub zoom_baseline: f64,
+    /// The view's rotation in degrees, clockwise on screen.
+    pub rotation: f64,
+    /// The canvas's width and height in document points at a zoom of 1.
+    pub size: [f64; 2],
+    /// View › Screen Mode: 0 Normal, 1 Full Screen Mode with Menu Bar, 2 Full Screen Mode, 3
+    /// Presentation Mode (`view.screenMode`).
+    pub screen_mode: u8,
+}
+
+impl WindowView {
+    /// The physical camera scale stays within these limits.
+    pub const ZOOM_RANGE: (f64, f64) = (0.0313, 640.0);
+
+    /// `zoom_range` returns this window's allowed displayed zoom ratios.
+    pub fn zoom_range(&self) -> (f64, f64) {
+        let (min, max) = Self::ZOOM_RANGE;
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
+    /// The part of the document the canvas shows: the box around its four corners, which a
+    /// rotated view turns.
+    pub fn visible(&self) -> vectorcraft_geom::Rect {
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let (w, h) = (self.size[0] / self.zoom / 2.0, self.size[1] / self.zoom / 2.0);
+        let (x, y) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
+        vectorcraft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
+    }
+}
+
+/// How many canceled interactions [`DocState::was_canceled`] remembers.
+const CANCELED_INTERACTIONS_KEPT: usize = 32;
 
 /// Per-document editing state.
 #[derive(Clone, Debug)]
@@ -13,6 +54,9 @@ pub struct DocState {
     /// Increments on every change (also selection and view-only changes); UIs re-render when it
     /// moves. Not a dirty flag: see [`DocState::is_dirty`].
     pub revision: u64,
+    /// Increments each time the selection is set through [`crate::Session::select`] and the other
+    /// selection entries, even when it ends as it was. Not saved, not undoable.
+    pub selections: u64,
     /// The document as last saved (or opened). Structural sharing makes "unchanged" a pointer
     /// comparison, and undoing back to the saved state counts as clean.
     pub(crate) saved_doc: Arc<Document>,
@@ -48,6 +92,9 @@ pub struct DocState {
     /// Whether Start Global Edit supports the one selected object
     /// ([`cmd::globaledit::SupportCache`]), as of a revision. Not saved, not undoable.
     pub(crate) global_edit_support: cmd::globaledit::SupportCache,
+    /// The forms Start Global Edit compared the selected object with
+    /// ([`cmd::globaledit::FormCache`]). Not saved, not undoable.
+    pub(crate) global_edit_forms: cmd::globaledit::FormCache,
     /// What leaving symbol editing mode goes back to ([`cmd::symboledit`]).
     pub(crate) symbol_edit_return: cmd::symboledit::Return,
     pub interaction: Option<Interaction>,
@@ -77,9 +124,23 @@ pub struct DocState {
     /// pasted bitmap) is dropped when this has changed by the time it finishes; edits do not
     /// change it, and a batch that fails puts it back with the document.
     pub reverts: u64,
-    /// Advances when Undo or Redo restores an older document snapshot. The same node ID can name different objects
+    /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
+    /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document
+    /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
+    /// whether an interaction is among them. A commit adds nothing. It is not saved.
+    canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
+    /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
+    /// back the entering step, Discard Empty Type taking back the step that made the text, or a command
+    /// that panicked puts back an older document snapshot. A canceled plug-in run advances it
+    /// when its calls changed the document. A preview advances it when it discards an earlier preview
+    /// that allocated node IDs, or fails after discarding an earlier preview's document change.
+    /// A command run during a tool interaction advances it when it sets aside a preview that allocated
+    /// node IDs.
+    /// The same node ID can name different objects across that boundary.
+    pub rollbacks: u64,
     /// Preferences › User Interface › Open Documents As Tabs when the document opened: cleared,
     /// the UI opens it in a floating window of its own.
     pub opened_as_tab: bool,
@@ -91,6 +152,10 @@ pub struct DocState {
     pub spelling_ignored: std::collections::BTreeSet<String>,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
+    /// View → Show Missing Links: transient canvas decoration, never document artwork.
+    pub show_missing_links: bool,
+    /// Last worker scan, tied to the exact document snapshot it inspected.
+    pub missing_link_markers: Option<(Arc<Document>, Vec<NodeId>)>,
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
@@ -162,6 +227,36 @@ pub struct DocState {
     /// The selected objects as [`crate::Session::select`] last checked them or the proxies last
     /// read them, with the document they were checked in ([`SelectionRecord`]). Not saved.
     pub(crate) selection_record: Option<SelectionRecord>,
+    /// The objects that [`DocState::live_paint_covered_kept`] last found no face or edge of a Live
+    /// Paint group among, with the document it read. Not saved.
+    outside_live_paint: std::cell::RefCell<Option<OutsideLivePaint>>,
+    /// The last move of the selected objects that changed nothing else they show ([`Moved`]).
+    /// Not saved.
+    pub moved: Option<Moved>,
+}
+
+/// Objects that hold no face or edge of a Live Paint group that counts with its group
+/// ([`cmd::live_paint_covered`] is empty for them), with the document they were read in, held as
+/// [`EmptyArtboards::doc`] holds it.
+#[derive(Clone, Debug)]
+struct OutsideLivePaint {
+    doc: std::sync::Weak<Document>,
+    ids: Vec<NodeId>,
+}
+
+/// A move of whole objects that took document `from` to document `to`: each object the selection
+/// shows, the key object and the key anchor included, is the one in `from` moved by `by`, and
+/// nothing else they are drawn from changed (no member snapped to the pixel grid, no blend spine
+/// they follow, no pass after the edit). A view that drew the selection of `from` can
+/// move what it drew by `by` instead of building it again. It holds the documents as
+/// [`SelectionRecord::doc`] holds one, so a document changed in place no longer matches.
+#[derive(Clone, Debug)]
+pub struct Moved {
+    pub from: std::sync::Weak<Document>,
+    pub to: std::sync::Weak<Document>,
+    pub by: vectorcraft_geom::Vec2,
+    /// The selection the move was made with, which is also the selection after it.
+    pub selection: Selection,
 }
 
 /// A selection of objects alone ([`objects_only`]) with the document it was checked or read in:
@@ -261,6 +356,8 @@ thread_local! {
     pub(crate) static EMPTY_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: how many times [`DocState::any_art_to_fit`] measured a document on this thread.
     pub(crate) static ART_TO_FIT_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: how many times [`DocState::live_paint_covered_kept`] read the objects' groups on this thread.
+    pub(crate) static LIVE_PAINT_COVER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 static NEXT_DOC_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -418,6 +515,30 @@ impl SameContent {
 }
 
 impl DocState {
+    /// Cached missing links still present and visible in the current art. Geometry-only edits
+    /// keep their markers moving with the objects; relinking or embedding drops them immediately.
+    pub fn marked_missing_links(&self) -> Vec<NodeId> {
+        if !self.show_missing_links {
+            return vec![];
+        }
+        let Some((before, ids)) = &self.missing_link_markers else { return vec![] };
+        fn link(n: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::LinkInfo> {
+            match &n.kind {
+                NodeKind::Image(im) => im.link.as_ref(),
+                NodeKind::PlacedDocument(p) => Some(&p.link),
+                _ => None,
+            }
+        }
+        ids.iter()
+            .copied()
+            .filter(|id| {
+                let old = before.node(*id).and_then(link);
+                let now = self.doc.node(*id).and_then(link);
+                now.is_some() && now == old && self.doc.is_visible(*id)
+            })
+            .collect()
+    }
+
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
@@ -434,6 +555,7 @@ impl DocState {
             history: History { limit: 500, ..Default::default() },
             path,
             revision: 1,
+            selections: 0,
             active_layer,
             layer_rows: vec![],
             layers_reveal: None,
@@ -443,6 +565,7 @@ impl DocState {
             global_edit: None,
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
+            global_edit_forms: Default::default(),
             symbol_edit_return: Default::default(),
             interaction: None,
             undo_group: None,
@@ -454,10 +577,14 @@ impl DocState {
             activated: 0,
             reverts: 0,
             history_restores: 0,
+            canceled_interactions: Vec::new(),
+            rollbacks: 0,
             opened_as_tab: true,
             mask_view: None,
             spelling_ignored: Default::default(),
             transparency_grid,
+            show_missing_links: false,
+            missing_link_markers: None,
             format: "vectorcraft",
             save_options: Default::default(),
             save_artboards: vec![],
@@ -480,6 +607,8 @@ impl DocState {
             measured_in_own: None,
             inline_resolved: None,
             selection_record: None,
+            outside_live_paint: Default::default(),
+            moved: None,
         }
     }
     /// The [`SelectionRecord`] of the selection now: `None` when the document or the selected
@@ -497,11 +626,32 @@ impl DocState {
     pub(crate) fn selection_paints(&self) -> Option<&cmd::SelectionPaints> {
         self.selection_record().and_then(|r| r.paints.as_ref())
     }
+    /// The faces and edges of Live Paint groups among `ids` that count with their group
+    /// ([`cmd::live_paint_covered`]). An empty answer is kept for this version of the document and
+    /// these objects, so the proxies and the Stroke panel, which ask on every frame, read the
+    /// objects' groups once after an edit.
+    pub(crate) fn live_paint_covered_kept(&self, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+        let kept = |k: &OutsideLivePaint| std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc)) && k.ids == ids;
+        if self.outside_live_paint.try_borrow().is_ok_and(|k| k.as_ref().is_some_and(kept)) {
+            return std::collections::HashSet::new();
+        }
+        #[cfg(test)]
+        LIVE_PAINT_COVER_READS.with(|c| c.set(c.get() + 1));
+        let covered = cmd::live_paint_covered(&self.doc, ids);
+        if covered.is_empty()
+            && let Ok(mut k) = self.outside_live_paint.try_borrow_mut()
+        {
+            *k = Some(OutsideLivePaint { doc: Arc::downgrade(&self.doc), ids: ids.to_vec() });
+        }
+        covered
+    }
     /// Keep the [`SelectionRecord`] of the selection that [`crate::Session::select`] left, with
     /// Lock Guides `guides_locked`. `record` is the record of the selection before, in the same
     /// document: the objects that leave the selection are taken out of its paints and the objects
     /// that join it are read into them, unless that reads more objects than reading the selection
-    /// again would, or the paints left can't be told apart without reading them again.
+    /// again would, counting the contents of groups and containers on both sides
+    /// ([`cmd::SelectionPaints::reads_no_more_than`]), or the paints left can't be told apart
+    /// without reading them again.
     pub(crate) fn record_selection(&mut self, record: Option<SelectionRecord>, guides_locked: bool) {
         if !objects_only(&self.selection) {
             self.selection_record = None;
@@ -514,7 +664,8 @@ impl DocState {
                     let (kept, removed) = kept_from(&r.objects, objects);
                     let gone = left_out(&removed, objects);
                     let joined = left_out(&objects[kept..], &r.objects);
-                    if gone.len() + joined.len() > objects.len() || !p.remove(&self.doc, &gone) {
+                    let changed = [gone.as_slice(), joined.as_slice()].concat();
+                    if !cmd::SelectionPaints::reads_no_more_than(&self.doc, &changed, objects) || !p.remove(&self.doc, &gone) {
                         r.paints = None;
                     } else {
                         p.add(&self.doc, &joined);
@@ -681,9 +832,31 @@ impl DocState {
         self.history.clear_redo();
         self.history.trim();
     }
+    /// Whether the interaction whose selection snapshot `selection` points to was canceled. Only an interaction
+    /// whose snapshot something held a `Weak` to when a later interaction was canceled is still known.
+    pub fn was_canceled(&self, selection: &std::sync::Weak<Selection>) -> bool {
+        self.canceled_paints(selection).is_some()
+    }
+    /// The new-art fill and stroke the canceled interaction whose selection snapshot `selection` points to began
+    /// with, or `None` when that interaction is not known to be canceled ([`DocState::was_canceled`]).
+    pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
+        self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
+    }
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
         if let Some(it) = self.interaction.take() {
+            // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
+            // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
+            // anything else still holds one, so only the most recent records are kept.
+            if Arc::weak_count(&it.selection) > 0 {
+                if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
+                    self.canceled_interactions.remove(0);
+                }
+                self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
+            }
+            if !Arc::ptr_eq(&self.doc, &it.doc) {
+                self.rollbacks += 1;
+            }
             self.doc = it.doc;
             self.selection = Arc::unwrap_or_clone(it.selection);
             self.sync_new_art();

@@ -2,6 +2,15 @@ use super::*;
 use crate::i18n::LangExt as _;
 use crate::tests::panel_harness::Panel;
 
+#[test]
+fn halftone_inline_editor_normalizes_stored_style_case() {
+    let mut app = app_with_a_selected_rectangle();
+    let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+    app.run("effect.apply", json!({"effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
+    let n = node(&app);
+    assert_eq!(editor_params(&n.appearance.effects[0])["style"], json!("gridDots"));
+}
+
 /// A selected rectangle, for the panel's rows and footer.
 fn app_with_a_selected_rectangle() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -21,6 +30,21 @@ fn picked(panel: &Panel) -> (Vec<RowKey>, Option<RowKey>, Option<RowKey>) {
     let app = panel.app();
     let s = &app.ui.appearance_panel.selection;
     (s.items.clone(), s.lead, s.anchor)
+}
+
+/// Every footer action is announced as a button named by its label, and none announces a pressed state: they are
+/// plain actions. Add New Effect announces the menu it opens.
+#[test]
+fn the_footer_actions_are_buttons_without_a_pressed_state() {
+    use craft::ui::contract::{PopupKind, Role};
+
+    let panel = Panel::new(app_with_a_selected_rectangle(), show);
+    for name in ["Add New Stroke", "Add New Fill", "Add New Effect", "Delete Selected Item", "Duplicate Selected Item", "Clear Appearance"] {
+        assert!(panel.shows_role(name, Role::BUTTON), "{name} is a button");
+        assert_eq!(panel.toggled(name), None, "{name} announces no pressed state");
+    }
+    assert_eq!(panel.popup_kind("Add New Effect"), Some(PopupKind::Menu));
+    assert_eq!(panel.popup_kind("Clear Appearance"), None);
 }
 
 /// Duplicating rows picks the copies, each right above its original, as the Layers panel does:
@@ -203,7 +227,7 @@ fn a_plug_in_effect_s_editor_follows_its_manifest() {
     }
     assert!(!panel.shows("spacing") && !panel.shows("width"), "the labels replace the names");
     let spacing = panel.value_role("Spacing", craft::ui::contract::Role::SPIN_BUTTON);
-    assert!(spacing.as_deref().is_some_and(|v| v.contains("1.5") && v.contains("mm")), "{spacing:?}");
+    assert!(spacing.as_deref().is_some_and(|v| v.contains(&crate::tests::regional_text("1.5")) && v.contains("mm")), "{spacing:?}");
     assert!(panel.value("Angles").is_some_and(|v| v.contains("45, 135")), "{:?}", panel.value("Angles"));
     // Without the outline, its width isn't shown.
     panel.app().run("effect.setParams", json!({"item": null, "index": 0, "params": {"outline": false}})).unwrap();
@@ -213,6 +237,34 @@ fn a_plug_in_effect_s_editor_follows_its_manifest() {
     panel.type_into("Angles", "10; 400 20");
     assert_eq!(node(&panel.app()).appearance.effects[0].params["angles"], json!([10.0, 360.0, 20.0]));
     panel.app().run("plugin.remove", json!({"id": "test.ui.inlinekeys"})).unwrap();
+}
+
+/// A plug-in effect's editor is named by the plug-in's name in the UI language, as its row is.
+#[test]
+fn a_plug_in_effect_s_editor_is_named_in_the_ui_language() {
+    use vectorcraft_plugins::wat as tpl;
+    let id = "test.ui.inlinename";
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Hatch","version":"1","kind":"effect","params":{{"width":{{"type":"number","min":0,"max":10,"default":1,"label":"Width"}}}},
+            "translations":{{"de":{{"name":"Schraffur"}}}}}}"#
+    );
+    let src = tpl::module(&manifest, tpl::ECHO, "", 1);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wat::parse_str(src).unwrap())})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    app.run("effect.apply", json!({"effect": format!("plugin.{id}")})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Effect(0));
+    let mut panel = Panel::new(app, show);
+    let group = craft::ui::contract::Role::GROUP;
+    let en = panel.shows_role("Hatch", group);
+    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    panel.frame();
+    let de = (panel.shows_role("Schraffur", group), panel.shows_role("Hatch", group));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    panel.app().run("plugin.remove", json!({"id": id})).unwrap();
+    assert!(en, "the editor in English");
+    assert_eq!(de, (true, false), "the editor in German");
 }
 
 /// Glass with a loaded texture lists Loaded Texture in its Texture menu, as its dialog does.
@@ -301,6 +353,8 @@ fn drops_pick_the_command() {
         (mv(&[item(1)], 3, false, None), None),
         (mv(&[item(1)], 3, false, Some(ItemEffect(1, 0))), None),
         (mv(&[ItemEffect(1, 0)], 5, false, None), effects(json!({"from": 0, "fromItem": 1, "to": 1, "toItem": 1, "copy": false}))),
+        (mv(&[ItemEffect(1, 1)], 4, false, Some(item(1))), effects(json!({"from": 1, "fromItem": 1, "to": 0, "toItem": 1, "copy": false}))),
+        (mv(&[ItemEffect(1, 0)], 3, false, Some(item(1))), effects(json!({"from": 0, "fromItem": 1, "to": 1, "toItem": 1, "copy": false}))),
         (mv(&[ItemEffect(1, 0)], 4, false, None), None),
         (mv(&[ItemEffect(1, 1)], 5, true, Some(item(0))), effects(json!({"from": 1, "fromItem": 1, "to": 0, "toItem": 0, "copy": true}))),
         (mv(&[ItemEffect(1, 1)], 7, false, None), effects(json!({"from": 1, "fromItem": 1, "to": 1, "toItem": null, "copy": false}))),
@@ -310,8 +364,8 @@ fn drops_pick_the_command() {
         assert_eq!(reorder_command(&path, &order, &moved), want, "{moved:?}");
     }
     let drag = |keys: &[RowKey]| ListDrag::new(egui::Id::NULL, keys.to_vec(), keys[0]);
-    assert!(accepts(&path, &order, &drag(&[effect(0)]), Some(&item(0)), 2, false), "into a fill's row");
-    assert!(!accepts(&path, &order, &drag(&[effect(0)]), Some(&Object), 1, false), "where it is");
+    assert!(accepts(&path, &order, None, &drag(&[effect(0)]), Some(&item(0)), 2, false), "into a fill's row");
+    assert!(!accepts(&path, &order, None, &drag(&[effect(0)]), Some(&Object), 1, false), "where it is");
 
     // A group listed top-down S3, FA*, Contents, S1*, F0 (paint order F0 S1 FA S3, Contents above
     // two), FA and S1 dragged together.
@@ -367,7 +421,7 @@ fn drops_pick_the_command() {
     ] {
         assert_eq!(reorder_command(&group, &order, &moved), want, "{moved:?}");
     }
-    assert!(!accepts(&group, &order, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
+    assert!(!accepts(&group, &order, None, &drag(&[Contents]), Some(&Contents), 3, false), "where it is");
 }
 
 #[test]
@@ -552,6 +606,74 @@ fn a_mixed_selection_lists_what_its_objects_share() {
     assert!(panel.shows("Mixed Objects"));
 }
 
+#[test]
+fn a_mixed_selection_reorders_its_identical_object_effect_lists() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [b], "color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [a.0, b]})).unwrap();
+    for effect in ["distort.twist", "distort.roughen"] {
+        app.run("effect.apply", json!({"effect": effect, "item": null})).unwrap();
+    }
+    let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let order = |app: &VectorcraftApp| {
+        [a, NodeId(b)]
+            .map(|id| app.session.active().unwrap().doc.node(id).unwrap().appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>())
+    };
+    let before = order(&app);
+    let undo = steps(&app);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Mixed Appearances"));
+    let drag = |panel: &mut Panel| {
+        let from = crate::panels::tests_appearance::row_spot(panel, &effect_row_label("distort.roughen"));
+        let above = panel.rect(&effect_row_label("distort.twist"));
+        panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
+    };
+    drag(&mut panel);
+    {
+        let mut app = panel.app();
+        assert_eq!(order(&app), [vec!["distort.roughen", "distort.twist"], vec!["distort.roughen", "distort.twist"]]);
+        assert_eq!(steps(&app), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(order(&app), before);
+        app.run("effect.apply", json!({"ids": [b], "effect": "stylize.feather", "item": null})).unwrap();
+    }
+    let before = order(&panel.app());
+    drag(&mut panel);
+    assert_eq!(order(&panel.app()), before, "a common prefix does not make both lists reorderable");
+}
+
+#[test]
+fn a_mixed_selection_reorders_shared_stroke_effects_at_different_item_indices() {
+    let mut app = app_with_a_selected_rectangle();
+    let a = node(&app).id;
+    let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.run("appearance.addFill", json!({})).unwrap();
+    app.run("appearance.moveItem", json!({"from": 2, "to": 0})).unwrap();
+    app.run("appearance.setItem", json!({"index": 0, "color": "#ff0000"})).unwrap();
+    for (id, item) in [(a.0, 1), (b, 2)] {
+        for effect in ["distort.twist", "distort.roughen"] {
+            app.run("effect.apply", json!({"ids": [id], "item": item, "effect": effect})).unwrap();
+        }
+    }
+    app.run("select.set", json!({"ids": [b, a.0]})).unwrap();
+    app.ui.appearance_panel.open.insert(RowKey::Item(2));
+
+    let mut panel = Panel::new(app, show);
+    let from = crate::panels::tests_appearance::row_spot(&mut panel, &effect_row_label("distort.roughen"));
+    let above = panel.rect(&effect_row_label("distort.twist"));
+    panel.drag_between(from, egui::pos2(from.x, above.top() + 1.0), egui::Modifiers::NONE);
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    for (id, item) in [(a, 1), (NodeId(b), 2)] {
+        let effects = doc.node(id).unwrap().appearance.effects_at(Some(item)).unwrap();
+        assert_eq!(effects.iter().map(|effect| effect.id.as_str()).collect::<Vec<_>>(), ["distort.roughen", "distort.twist"]);
+    }
+    assert_eq!(app.ui.appearance_panel.selection.lead, Some(RowKey::ItemEffect(2, 0)));
+}
+
 /// The [`summary`] the canvas cache holds for the active document, checked field by field against
 /// what [`object_label`] and [`mixed`] work out from scratch.
 fn fresh_summary(app: &mut VectorcraftApp) -> Arc<Summary> {
@@ -611,6 +733,70 @@ fn the_selection_summary_is_reused_until_the_document_or_its_subjects_change() {
     assert!(fresh_summary(&mut app).mixed(&app).is_some_and(|m| m.transparency), "the second document's own summary");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert!(fresh_summary(&mut app).mixed(&app).is_some_and(|m| !m.transparency), "the first document's again");
+}
+
+/// A fill row held across File › Revert and released on Duplicate Selected Item leaves the restored object's
+/// appearance as it is; the same drag started after the revert still duplicates the row.
+#[test]
+fn an_appearance_row_held_across_file_revert_is_not_dropped_on_the_footer() {
+    use craft::ui::runtime::drag;
+
+    let mut app = app_with_a_selected_rectangle();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let folder = vectorcraft_testkit::TempDir::new("appearance-rows-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+    let items = |panel: &Panel| node(&panel.app()).appearance.items.len();
+
+    let mut panel = Panel::new(app, show);
+    let hold = |panel: &mut Panel| {
+        let (from, to) = (panel.rect("Fill").center(), panel.rect("Duplicate Selected Item").center());
+        panel.drag_hold_between(from, to);
+    };
+    hold(&mut panel);
+    assert!(drag::mark(panel.ctx()).is_some(), "Duplicate Selected Item takes rows of the current contents");
+    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
+    panel.app().run("select.set", json!({ "ids": [id.0] })).unwrap();
+    panel.frame();
+    let before = items(&panel);
+    assert!(drag::mark(panel.ctx()).is_none(), "the footer refuses rows of the contents File › Revert replaced");
+    panel.release();
+    assert_eq!(items(&panel), before, "the stale row duplicates nothing");
+
+    hold(&mut panel);
+    panel.release();
+    assert_eq!(items(&panel), before + 1, "a drag started after the revert still duplicates the row");
+}
+
+/// A floating group at the narrowest panel width shows the "Stroke:" and "Fill:" links whole, as wide as a wide group
+/// shows them: the stroke weight beside them is a small field inside the panel, and the stroke and fill swatches still
+/// stand in one column.
+#[test]
+fn the_narrowest_group_shows_the_stroke_and_fill_labels_whole() {
+    use crate::panel_docking::PANEL_MIN_WIDTH;
+    use crate::tests::panel_harness::{Place, floated};
+    let one = |shown: &crate::tests::panel_harness::Shown, name: &str, width: f32| {
+        let rects = shown.rects(name);
+        assert_eq!(rects.len(), 1, "one {name:?} at {width} pt: {rects:?}");
+        rects[0]
+    };
+    let links = |width: f32| {
+        let shown = floated(app_with_a_selected_rectangle(), "appearance", "en", Place::Floating(width), &["Stroke:", "Fill:"]);
+        let [stroke, fill] = ["Stroke:", "Fill:"].map(|name| one(&shown, name, width).width());
+        let [stroke_well, fill_well] = ["Stroke swatch", "Fill swatch"].map(|name| one(&shown, name, width).left());
+        assert!((stroke_well - fill_well).abs() < 0.5, "the swatches stand at {stroke_well} and {fill_well} pt at {width} pt");
+        let weight = one(&shown, "Weight", width);
+        assert!(shown.body.contains_rect(weight), "the weight field {weight:?} stands inside the panel {:?} at {width} pt", shown.body);
+        ([stroke, fill], format!("stroke swatch at {stroke_well} pt, weight {weight:?}"))
+    };
+    let (wide, _) = links(400.0);
+    let (narrow, row) = links(PANEL_MIN_WIDTH);
+    for (at, name) in ["Stroke:", "Fill:"].iter().enumerate() {
+        assert!(narrow[at] >= wide[at] - 0.5, "{name:?} is {} pt wide at {PANEL_MIN_WIDTH} pt and {} pt at 400 pt ({row})", narrow[at], wide[at]);
+    }
 }
 
 /// The panel's subject is the `Arc` the document holds for the selected object, a targeted group

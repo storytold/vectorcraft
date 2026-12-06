@@ -581,6 +581,74 @@ fn control_bar_name_cancels_typing_and_commits_one_rename() {
     }
 }
 
+/// The artboards' names in each open document.
+fn names_in_every_document(app: &VectorcraftApp) -> Vec<Vec<String>> {
+    app.session.documents().iter().map(|st| st.doc.artboards.iter().map(|a| a.name.clone()).collect()).collect()
+}
+
+/// A name typed in the Control bar's or Properties' Name field and not yet entered is dropped when another
+/// artboard becomes active or moves to the active artboard's number, File Revert replaces the document, or
+/// another document becomes active, each time showing an artboard with the same name: Enter then renames nothing. A name typed after the change renames
+/// the artboard now shown.
+#[test]
+fn a_name_typed_before_the_active_artboard_changes_does_not_rename_another_artboard() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        assert!(control_bar(app, ui, true, false));
+    }
+    type Change = fn(&mut VectorcraftApp);
+    let changes: [(&str, Change); 4] = [
+        ("another artboard became active", |app| select(app, 1)),
+        ("another artboard took its number", |app| {
+            app.run("artboard.reorder", json!({"index": 1, "to": 0})).unwrap();
+        }),
+        ("File Revert", |app| {
+            let uid = app.session.active().unwrap().uid;
+            app.session.document_mut(uid).unwrap().reverts += 1;
+        }),
+        ("another document became active", |app| {
+            app.run("document.activate", json!({"index": 1})).unwrap();
+        }),
+    ];
+    for (field, draw) in [("Name:", bar as fn(&mut VectorcraftApp, &mut Ui)), ("Name", crate::panels::properties::show)] {
+        for (change, apply) in changes {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            for _ in 0..2 {
+                app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+                for index in 0..2 {
+                    app.run("artboard.setProps", json!({"index": index, "name": "Same"})).unwrap();
+                }
+            }
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            app.select_tool("artboard");
+            select(&mut app, 0);
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 500.0));
+            let before = names_in_every_document(&panel.app());
+            panel.click_role(field, Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("Typed");
+            apply(&mut panel.app());
+            panel.frame();
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(names_in_every_document(&panel.app()), before, "{field:?}: a name typed, then {change}, then Enter");
+
+            panel.click_role(field, Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("Typed");
+            panel.key(Key::Enter, Modifiers::NONE);
+            let app = panel.app();
+            let doc = &app.session.active().unwrap().doc;
+            assert_eq!(doc.artboards[selected(&app, doc.artboards.len())].name, "Typed", "{field:?}: a name typed after {change}");
+            let typed = names_in_every_document(&app).concat().iter().filter(|n| *n == "Typed").count();
+            assert_eq!(typed, 1, "{field:?}: a name typed after {change} renames one artboard");
+        }
+    }
+}
+
 /// The Control bar's size fields resize the active artboard about the reference point in one undo
 /// step: about its center, and from its top-left corner once the top-left point is chosen.
 #[test]
@@ -1176,8 +1244,8 @@ fn the_artboard_tools_lock_entries_have_something_to_change() {
         Some(sub) => menu_labels(children_of(sub)),
         None => vec![],
     };
-    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected", "Lock All"], "the selected artboard is locked already");
-    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected", "Unlock All"]);
+    assert_eq!(subs("Lock Artboards"), ["Lock All Except Selected"], "only the unselected artboard can be locked");
+    assert_eq!(subs("Unlock Artboards"), ["Unlock Selected"], "only the selected artboard can be unlocked");
 }
 
 /// A right-click on an artboard that isn't selected selects it alone; on a selected one the selection
@@ -1314,4 +1382,31 @@ fn artboard_options_groups_are_a_section_gap_apart() {
         let gap = between(upper, lower);
         assert!((gap - row).abs() < 0.01, "{upper} to {lower}: {gap} apart, the row gap is {row}");
     }
+}
+
+/// The list fills the panel above its footer, so the footer's buttons sit at the bottom of the panel and follow its
+/// height, as the Layers panel's do, and a list longer than the panel scrolls above them (#6085).
+#[test]
+fn the_list_fills_the_panel_and_the_bottom_bar_follows_its_height() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 150, "artboards": 36})).unwrap();
+    let mut panel = Panel::new(app, show);
+    // The bottom of the footer's New Artboard button in a panel `h` points tall.
+    let bar_bottom = |panel: &mut Panel, h: f32| {
+        panel.room(egui::vec2(300.0, h));
+        panel.frame();
+        panel.frame();
+        panel.rect("New Artboard").bottom()
+    };
+    let short = bar_bottom(&mut panel, 300.0);
+    assert!(short <= 300.0, "the buttons end inside a 300 pt panel, not below it: {short}");
+    assert!(short > 300.0 - 40.0, "the buttons sit at the bottom of a 300 pt panel: {short}");
+    // The 36th row lies at or below the footer: the rows overflow the panel and scroll above it.
+    let footer_top = panel.rect("New Artboard").top();
+    let hidden = !panel.shows("Artboard 36") || panel.rect("Artboard 36").top() >= footer_top;
+    assert!(hidden, "the 36 rows overflow a 300 pt panel and scroll above the buttons at {footer_top}");
+    let tall = bar_bottom(&mut panel, 700.0);
+    assert!(tall <= 700.0, "the buttons end inside a 700 pt panel: {tall}");
+    assert!(tall - short > 350.0, "the buttons follow the panel's height: {short} -> {tall}");
 }

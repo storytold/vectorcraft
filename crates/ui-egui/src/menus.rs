@@ -76,6 +76,7 @@ mod tree;
 mod ui_commands;
 
 pub use context::context_items;
+pub(crate) use context::shown_labels;
 #[cfg(test)]
 use entries::flatten;
 pub use entries::{InsertableItem, MenuEntry, context_entries, insertable, insertable_items, menu_entries, plays_in_app, shown_label};
@@ -91,8 +92,10 @@ pub use run::{check_params, run_ui_command};
 pub(crate) use run::{normalize_panel, opt_bool, opt_index, opt_number};
 #[cfg(test)]
 use slots::RECENT_FONT_IDS;
+#[cfg(test)]
+pub(crate) use state::WHY_OFF_ASKED;
 pub use state::{checked, enabled, plugin_revision, shortcut_of, shown_state};
-pub(crate) use state::{command_shortcuts, why_off};
+pub(crate) use state::{command_shortcuts, shown_state_with, why_off};
 pub(crate) use submenus::PATH_EFFECTS;
 pub use tree::{Listed, menu_tree, menu_tree_named};
 pub use ui_commands::UI_COMMANDS;

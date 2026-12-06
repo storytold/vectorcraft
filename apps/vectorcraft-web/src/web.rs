@@ -22,6 +22,7 @@ use vectorcraft_ui_egui::print::{PrintJob, PrintService, Printer};
 use vectorcraft_ui_egui::{Services, VectorcraftApp};
 use wasm_bindgen::JsCast as _;
 
+use crate::file_drops::{DragPosition, DropBatch, FileDrops};
 use crate::locks::WebLocks;
 use crate::pencil::SharedPointers;
 
@@ -39,7 +40,7 @@ struct OpenInboxes {
 
 /// Where the pointer was over the canvas during the last file drag (CSS px from its top-left) and
 /// whether Shift was held: where dropped files land.
-type DragPos = Rc<Cell<Option<(f32, f32, bool)>>>;
+type DragPos = Rc<Cell<Option<DragPosition>>>;
 
 /// A picture or file pasted into the page, read and waiting for the next frame with the modifiers
 /// held at the paste, and the context to wake for it (the current runner's).
@@ -142,7 +143,8 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                 let pen = host.pointers.borrow().pen();
                 let spec = InstallSpec::new(ShellInfo::current(), Arc::new(SystemWindows)).pen(pen);
                 // The interface faces the page serves are fetched by the stack as text needs them.
-                let fonts = vectorcraft_ui_egui::ui_fonts().fetcher(Arc::new(crate::fonts::BrowserFetcher));
+                let language = taken.borrow().as_ref().map_or_else(i18n::system_lang, VectorcraftApp::ui_language);
+                let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, language, Some(Arc::new(crate::fonts::BrowserFetcher)));
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
                 egui_extras::install_image_loaders(ctx);
                 let files = {
@@ -176,7 +178,7 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                     }
                 };
                 app.adopt_context(ctx);
-                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss }))
+                Ok(Box::new(WebShell { app: Some(app), host, canvas: page, loss, dropped: FileDrops::default() }))
             }),
         )
         .await;
@@ -376,6 +378,7 @@ struct WebShell {
     host: Host,
     canvas: web_sys::HtmlCanvasElement,
     loss: GraphicsLoss,
+    dropped: FileDrops,
 }
 
 impl WebShell {
@@ -410,9 +413,9 @@ impl eframe::App for WebShell {
         embed::logic(ctx, || app.close_decision());
     }
 
-    /// Forward host-gathered pointer events into this frame's raw input, then let the app apply its
-    /// shared input hook before egui runs.
+    /// Gather browser drops and forward host pointer events before egui runs.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.dropped.capture(raw);
         raw.events.extend(self.host.pointers.borrow_mut().take());
         if let Some(app) = &mut self.app {
             app.raw_input(ctx, raw);
@@ -425,18 +428,13 @@ impl eframe::App for WebShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if let Some(app) = &mut self.app {
-            // DOM paste and drop are host input: read them in the UI phase, once per pass, not in
-            // `logic` where a hidden tab replays the last shown frame's input.
+            // Deliver host input in a visible UI pass. Hidden tabs only run `logic`.
             let pasted = self.host.pasted.borrow_mut().flavour.take();
             if let Some((f, held)) = pasted {
                 app.paste_from_host(&ctx, f, held);
             }
-            let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
-            if !dropped.is_empty() {
-                let at = self.host.drag.take();
-                let z = ctx.zoom_factor();
-                let (pos, shift) = (at.map(|(x, y, _)| egui::pos2(x / z, y / z)), at.is_some_and(|a| a.2));
-                for f in dropped {
+            if let Some(DropBatch { files, pos, shift }) = self.dropped.take(&ctx, &self.host.drag) {
+                for f in files {
                     let name = f.path().file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "dropped".into());
                     let target = app.drop_target(&name, app.drop_spot(pos), shift);
                     let (inbox, place_inbox, repaint) = (self.host.inbox.dropped.clone(), self.host.place_inbox.clone(), ctx.clone());

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use egui::{Key, Modifiers};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
@@ -115,6 +116,58 @@ fn each_document_keeps_its_own_check() {
     assert!(last_check(&app).is_some_and(|kept| Arc::ptr_eq(&kept, &second)));
 }
 
+#[test]
+fn a_finding_menu_selects_its_objects_and_restores_keyboard_focus_on_escape() {
+    let (mut app, slit) = blank();
+    let checked = run_check(&mut app, json!({})).unwrap();
+    let row = format!("{}, Error", checked.issues[0].message);
+    let mut panel = Panel::new(app, super::show_check);
+    panel.focus(&row);
+    panel.key(Key::F10, Modifiers::SHIFT);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Select Affected Objects"));
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused(&row));
+    panel.secondary_click(&row);
+    panel.frame();
+    panel.click_menu_item("Select Affected Objects");
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(slit)]);
+}
+
+#[test]
+fn a_recheck_and_a_document_switch_dismiss_the_menu_and_an_objectless_finding_can_be_copied() {
+    let (mut app, a, _) = app();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let checked = run_check(&mut app, json!({})).unwrap();
+    let row = format!("{}, Error", checked.issues[0].message);
+    let mut panel = Panel::new(app, super::show_check);
+    panel.secondary_click(&row);
+    panel.frame();
+    assert!(!panel.menu_item_enabled("Select Affected Objects"));
+    panel.click_menu_item("Copy Finding");
+    assert_eq!(panel.app().clipboard_out.as_deref(), Some(checked.issues[0].message.as_str()));
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(a)]);
+
+    panel.secondary_click(&row);
+    panel.frame();
+    assert!(panel.shows("Copy Finding"));
+    let replacement = run_check(&mut panel.app(), json!({"ids": [a]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Copy Finding"));
+    assert!(!panel.shows("Select Affected Objects"));
+    panel.secondary_click(&format!("{}, Error", replacement.issues[0].message));
+    panel.frame();
+    assert!(panel.shows("Copy Finding"));
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    run_check(&mut panel.app(), json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Copy Finding"));
+    assert!(!panel.shows("Select Affected Objects"));
+}
+
 /// The messages `addon.packaging.check` gives its issues, one for each code (three for `noCut`).
 const ISSUE_MESSAGES: [&str; 17] = [
     "No cut lines are in the selection.",
@@ -206,4 +259,64 @@ fn the_panel_shows_the_selected_lines_fold_angle_and_what_reset_takes_away() {
     assert!(!read_rows(&mut app).selection);
     let text = crate::tests_labels::painted_text(&mut app, show);
     assert!(!text.contains("Fold Angle"), "{text}");
+}
+
+fn undo_len(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
+#[test]
+fn canceling_a_fold_angle_edit_restores_the_angle_and_enter_is_one_undo_step() {
+    // (the angle the second line folds at first, the text typed, the angle the lines then fold at): one angle, angles
+    // that differ, and a typed angle the field holds to its range.
+    for (second, text, typed) in [(None, "135", 135.0), (Some(-45.0), "135", 135.0), (None, "200", 180.0)] {
+        for cancel in [false, true] {
+            let (mut app, a, b) = app();
+            app.run(SET_ROLE, json!({"role": "crease", "ids": [a, b]})).unwrap();
+            if let Some(angle) = second {
+                app.run(SET_FOLD_ANGLE, json!({"angle": angle, "ids": [b]})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [a, b]})).unwrap();
+            let mut panel = Panel::new(app, show);
+            let doc = panel.app().session.active().unwrap().doc.clone();
+            let angle = read_rows(&mut panel.app()).angle;
+            let undo = undo_len(&panel.app());
+            panel.focus("Fold Angle");
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text(text);
+            panel.frame();
+            assert_eq!(read_rows(&mut panel.app()).angle, Some(typed), "{second:?} {text}: the lines fold at the angle while it is typed");
+            panel.key(if cancel { Key::Escape } else { Key::Enter }, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.shows("Fold Angle"), "{text}: the field stays");
+            let mut app = panel.app();
+            if cancel {
+                assert_eq!(app.session.active().unwrap().doc, doc, "{second:?} {text}: Escape restores the lines");
+                assert_eq!(read_rows(&mut app).angle, angle, "{second:?} {text}: Escape restores the angle");
+                assert_eq!(undo_len(&app), undo, "{second:?} {text}: Escape leaves no undo step");
+            } else {
+                assert_eq!(read_rows(&mut app).angle, Some(typed), "{second:?} {text}: Enter keeps the angle");
+                assert_eq!(undo_len(&app), undo + 1, "{second:?} {text}: the edit is one undo step");
+            }
+        }
+    }
+}
+
+/// At the size the panel floats at, the role list is as tall as its rows, and the Fold Angle row,
+/// Check and Fold Preview under it lie inside the panel.
+#[test]
+fn the_fold_angle_row_check_and_fold_preview_show_under_the_roles() {
+    let (mut app, a, _) = app();
+    app.run(SET_ROLE, json!({"role": "crease", "ids": [a]})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let room = crate::panel_docking::floating_size(ID);
+    panel.room(room).frame();
+    panel.frame();
+    let (list, last) = (panel.rect("Fold line roles"), panel.rect("Perforation Line"));
+    assert!(list.bottom() <= last.bottom() + 8.0, "the list ends at its last role: {list:?} {last:?}");
+    for name in ["Fold Angle", "Check", "Fold Preview"] {
+        let rect = panel.rect(name);
+        assert!(rect.top() >= list.bottom() && rect.bottom() <= room.y, "{name} at {rect:?} lies under the list {list:?}, inside {room:?}");
+    }
 }

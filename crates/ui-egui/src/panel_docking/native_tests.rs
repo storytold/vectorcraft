@@ -25,6 +25,11 @@ struct Window {
     hovered: Vec<egui::HoveredFile>,
     dropped: Vec<egui::DroppedFileHandle>,
     close_requested: bool,
+    /// Whether the window shows on the desktop: the builder's visibility when it opened, then each
+    /// `Visible` command.
+    visible: bool,
+    /// Whether the OS reports the window minimized.
+    minimized: bool,
     frames: usize,
     /// The texts its last frame drew, with their rects in the window.
     texts: Vec<(String, Rect)>,
@@ -56,6 +61,7 @@ impl Host {
         std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()))))
             .chain(self.windows.iter().map(|(id, w)| {
                 let mut info = info(*id, w.rect);
+                info.minimized = Some(w.minimized);
                 if w.close_requested {
                     info.events.push(egui::ViewportEvent::Close);
                 }
@@ -72,6 +78,7 @@ impl Host {
                     ViewportCommand::OuterPosition(pos) => window.rect = Rect::from_min_size(*pos, window.rect.size()),
                     ViewportCommand::InnerSize(size) => window.rect = Rect::from_min_size(window.rect.min, *size),
                     ViewportCommand::CancelClose => window.close_requested = false,
+                    ViewportCommand::Visible(visible) => window.visible = *visible,
                     _ => {}
                 }
             }
@@ -91,6 +98,8 @@ impl Host {
                 hovered: Vec::new(),
                 dropped: Vec::new(),
                 close_requested: false,
+                visible: builder.visible != Some(false),
+                minimized: false,
                 frames: 0,
                 texts: Vec::new(),
                 nodes: Vec::new(),
@@ -113,15 +122,10 @@ impl Host {
         };
         let mut full = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
         full.textures_delta.clear();
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
-        let mut shown = Vec::new();
-        full.shapes.iter().for_each(|c| texts(&c.shape, &mut shown));
+        let shown: Vec<(String, Rect)> = crate::tests_labels::text_shapes(&full)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect();
         let nodes = full.platform_output.accesskit_update.as_ref().map_or_else(Vec::new, |update| {
             let rect = |b: egui::accesskit::Rect| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
             update.nodes.iter().filter_map(|(_, node)| Some((node.label()?.to_string(), rect(node.bounds()?)))).collect()
@@ -323,6 +327,61 @@ fn keys_typed_in_a_native_window_run_the_main_windows_shortcuts() {
     h.key_in(viewport, Key::Delete);
     assert!(h.objects() < before, "Delete deletes the selection");
     assert!(h.app.session.active().unwrap().selection.objects.is_empty());
+}
+
+/// A stand-in for the platform menu bar: the key equivalents it reports.
+#[derive(Clone, Default)]
+struct FakeMenu(Rc<RefCell<Vec<craft::menu::Event>>>);
+
+impl craft::menu::Backend for FakeMenu {
+    fn sync(&mut self, _bar: &craft::menu::MenuBar) {}
+    fn drain(&mut self) -> Vec<craft::menu::Event> {
+        std::mem::take(&mut self.0.borrow_mut())
+    }
+    fn attach(&mut self, _dispatch: craft::menu::Dispatch) {}
+}
+
+/// The native menu's Undo and Redo key equivalents, made while a floating panel's or a floating toolbar's OS window
+/// has the keys and none of its text fields is focused, change the document once each.
+#[test]
+fn native_undo_and_redo_from_a_floating_window_change_the_document_once() {
+    for what in ["panel", "toolbar"] {
+        let mut h = Harness::new();
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        let menu = FakeMenu::default();
+        h.app.services.native_menu = Some(craft::menu::NativeMenu::new(Box::new(menu.clone())));
+        let viewport = if what == "panel" {
+            h.float("swatches")
+        } else {
+            h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+            h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+            h.frames(3);
+            let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id);
+            let viewport = h.viewport(&panel);
+            h.host.borrow_mut().focus = viewport;
+            viewport
+        };
+        let [first, second] = [10, 80].map(|x| {
+            let id = h.app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            vectorcraft_doc::NodeId(id)
+        });
+        h.frames(2);
+        let host = craft::ui::runtime::windows::WindowHost::of(&h.ctx);
+        assert!(host.key_window() == viewport && !host.typing(), "{what}: the floating window has the keys, with no field typing");
+        let present = |h: &Harness| {
+            let doc = &h.app.session.active().unwrap().doc;
+            [first, second].map(|id| doc.node(id).is_some())
+        };
+        for (chord, shift, after) in [("Cmd+Z", false, [true, false]), ("Cmd+Shift+Z", true, [true, true])] {
+            menu.0.borrow_mut().push(craft::menu::Event::Key(craft::menu::Chord::parse(chord).unwrap()));
+            h.frame(vec![]);
+            // The key-up reaches the window that has the keys.
+            let modifiers = egui::Modifiers { mac_cmd: true, command: true, shift, ..Default::default() };
+            frame_in(&mut h, viewport, vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
+            h.frames(3);
+            assert_eq!(present(&h), after, "{what}: {chord} changes the document once");
+        }
+    }
 }
 
 /// Enter that commits a field of a floating panel's window, and Escape that cancels one, are the
@@ -576,4 +635,139 @@ fn copy_and_cut_in_a_native_window_act_on_the_art_while_another_windows_label_ha
         assert_eq!(h.objects(), before - 1, "{what}: Cut in the floating window cut the selected object");
         assert!(![copied, cut].concat().iter().any(|t| t == LABEL), "{what}: the floating window copied no label text");
     }
+}
+
+/// A panel or the Tools rail floated out of the dock opens an OS window that shows, in every built-in workspace,
+/// including those whose Contextual Task Bar shows over the canvas.
+#[test]
+fn a_panel_floated_in_any_built_in_workspace_opens_a_shown_window() {
+    for workspace in crate::workspaces::builtins() {
+        for panel in ["tools", "properties"] {
+            let mut h = Harness::new();
+            h.app.run("window.workspace", json!({"name": workspace.name})).unwrap();
+            h.frames(3);
+            h.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
+            h.frames(6);
+            let viewport = h.viewport(panel);
+            let host = h.host.borrow();
+            let window = host.windows.get(&viewport).expect("the panel opened an OS window");
+            assert!(window.visible, "{}: the {panel} window shows", workspace.name);
+        }
+    }
+}
+
+/// Palette windows hide while the main window shows a popup, which an open flyout is: a built-in workspace opens its
+/// panel's flyout, and a panel floated then closes it, so its window shows.
+#[test]
+fn floating_a_panel_closes_the_open_flyout_that_would_hide_its_window() {
+    let mut h = Harness::new();
+    h.app.run("window.workspace", json!({"name": "Essentials Classic"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"), "Essentials Classic opens its Color flyout");
+    h.app.run("window.panel.float", json!({"panel": "tools", "x": 200, "y": 200})).unwrap();
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel, None, "the flyout closed");
+    let viewport = h.viewport("tools");
+    assert!(h.host.borrow().windows[&viewport].visible, "the tools window shows");
+}
+
+/// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
+/// the canvas is selected and moved, and the Selection tool's move ends where it is released.
+#[test]
+fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
+    for (command, params, panel) in
+        [("window.learn", json!({}), crate::panels::learn::ID), ("window.panel", json!({"panel": "imageTrace", "toggle": true}), "imageTrace")]
+    {
+        let mut h = Harness::new();
+        h.app.select_tool("selection");
+        h.app.ui.view.smart_guides = false;
+        h.app.ui.view.snap_to_point = false;
+        h.app.ui.view.snap_to_grid = false;
+        h.app.ui.view.snap_to_pixel = false;
+        let id = h.app.run("shape.rectangle", json!({"x": 280, "y": 180, "width": 60, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        let id = vectorcraft_doc::NodeId(id);
+        h.app.run("select.none", json!({})).unwrap();
+        h.app.run(command, params).unwrap();
+        h.frames(4);
+        let viewport = h.viewport(panel);
+        let shown = |h: &Harness| h.host.borrow().windows.get(&viewport).is_some_and(|w| w.visible);
+        assert!(shown(&h), "{panel}: the window shows");
+        let corner = |h: &Harness| {
+            let b = h.app.session.active().unwrap().doc.node(id).and_then(|n| n.geometric_bounds()).unwrap();
+            (b.min_x(), b.min_y())
+        };
+        let before = corner(&h);
+        let undo = h.app.session.active().unwrap().history.undo.len();
+        let view = h.app.canvas_view().expect("the canvas was drawn");
+        let from = view.to_screen(vectorcraft_geom::Point::new(310.0, 205.0));
+        let to = from + vec2(-40.0, 30.0);
+        let window = h.host.borrow().windows[&viewport].rect.translate(-ORIGIN.to_vec2());
+        assert!(view.rect.contains(from) && view.rect.contains(to), "{panel}: the move stays on the canvas");
+        assert!(!window.contains(from) && !window.contains(to), "{panel}: the move stays clear of the window");
+        h.frame(vec![Event::PointerMoved(from), button(from, true)]);
+        assert!(shown(&h), "{panel}: the window shows with the art selected");
+        for k in 1..=6 {
+            h.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 6.0))]);
+            assert!(shown(&h), "{panel}: the window shows during the move");
+        }
+        h.frame(vec![Event::PointerMoved(to), button(to, false)]);
+        h.frames(3);
+        assert!(shown(&h), "{panel}: the window shows after the move");
+        let st = h.app.session.active().unwrap();
+        assert!(st.interaction.is_none(), "{panel}: no move is left open");
+        assert_eq!(st.history.undo.len(), undo + 1, "{panel}: the move is one undo step");
+        let (dx, dy) = (view.to_doc(to).x - view.to_doc(from).x, view.to_doc(to).y - view.to_doc(from).y);
+        let after = corner(&h);
+        assert!(
+            (after.0 - before.0 - dx).abs() < 0.01 && (after.1 - before.1 - dy).abs() < 0.01,
+            "{panel}: the art stays where it was released: moved by ({}, {}), released at ({dx}, {dy})",
+            after.0 - before.0,
+            after.1 - before.1
+        );
+    }
+}
+
+/// A floating panel's window over the canvas, with the main window holding the keyboard: the window and the point at
+/// its middle, in the main window's points.
+fn palette_over_canvas(h: &mut Harness) -> (ViewportId, Pos2) {
+    let viewport = h.float("graphicStyles");
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.frames(2);
+    let middle = h.host.borrow().windows[&viewport].rect.center() - ORIGIN.to_vec2();
+    let view = h.app.canvas_view().expect("the canvas was drawn");
+    assert!(view.rect.contains(middle), "the window lies over the canvas");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the shown window covers the canvas under it");
+    (viewport, middle)
+}
+
+/// A minimized palette window leaves the canvas under the place it had uncovered, and covers it again once restored.
+#[test]
+fn a_minimized_palette_window_does_not_cover_the_canvas() {
+    let mut h = Harness::new();
+    let (viewport, middle) = palette_over_canvas(&mut h);
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = true;
+    h.frames(2);
+    assert!(!os_window_at(&h.app, &h.ctx, middle), "a minimized window covers nothing");
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = false;
+    h.frames(2);
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the restored window covers the canvas again");
+}
+
+/// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.
+#[test]
+fn a_hidden_palette_window_does_not_cover_the_canvas() {
+    let mut h = Harness::new();
+    let (_, middle) = palette_over_canvas(&mut h);
+    crate::menus::invoke(&mut h.app, "view.rotate", json!({}));
+    h.frames(2);
+    assert!(h.app.any_dialog_open(), "the Rotate View dialog shows");
+    assert!(!os_window_at(&h.app, &h.ctx, middle), "a palette hidden behind a dialog covers nothing");
+    let ctx = h.app.ui_ctx.clone().expect("a frame ran");
+    let id = h.app.dialogs().expect("a window").with(|host| host.open_dialogs().last().map(|d| d.id)).expect("a dialog is open");
+    assert!(h.app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, id)), "the dialog took the answer");
+    crate::dialogs::host::pump(&mut h.app, &ctx);
+    // The palettes show again in the pass after the one that saw the dialog gone, which that pass asks for.
+    h.frames(3);
+    assert!(!h.app.any_dialog_open(), "the dialog closed");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas again once the dialog closes");
 }

@@ -681,7 +681,8 @@ fn a_marquee_selects_frame_anchors_of_area_type() {
     assert_eq!(a[0], Action::Begin("Reshape Type Area".into()));
     assert_eq!(a[1], Action::Preview("text.reshapeArea".into(), json!({"id": text.0, "anchors": [[0, 1], [0, 2]], "dx": 20.0, "dy": 20.0})));
     assert_eq!(t.pointer(&cx2, &ev(PointerKind::Up, 440.0, 360.0)), vec![Action::Commit, Action::Notify(FRAME_PICKED.into())]);
-    // The arrow keys nudge them by the keyboard increment, ten times that with Shift.
+    // The arrow keys nudge them by the keyboard increment, ten times that with Shift, a tenth with
+    // Ctrl/Cmd and one increment with both (#5258).
     let nudged = |anchors: Value, dx: f64, dy: f64| {
         vec![
             Action::Exec("text.reshapeArea".into(), json!({"id": text.0, "anchors": anchors, "dx": dx, "dy": dy})),
@@ -691,6 +692,8 @@ fn a_marquee_selects_frame_anchors_of_area_type() {
     assert!(t.claims_key(&cx2, ToolKey::Right) && !t.claims_key(&cx2, ToolKey::Enter));
     assert_eq!(t.key(&cx2, ToolKey::Right, Mods::default()), nudged(json!([[0, 1], [0, 2]]), 1.0, 0.0));
     assert_eq!(t.key(&cx2, ToolKey::Up, Mods { shift: true, ..Mods::default() }), nudged(json!([[0, 1], [0, 2]]), 0.0, -10.0));
+    assert_eq!(t.key(&cx2, ToolKey::Left, Mods { cmd: true, ..Mods::default() }), nudged(json!([[0, 1], [0, 2]]), -0.1, 0.0));
+    assert_eq!(t.key(&cx2, ToolKey::Down, Mods { shift: true, cmd: true, ..Mods::default() }), nudged(json!([[0, 1], [0, 2]]), 0.0, 1.0));
     // Any other change of the document or the selection (Deselect, then the same type selected
     // again) leaves the type selected whole: the arrow keys are no longer the tool's.
     let mut later = cx(&d, &s, &p);
@@ -1383,6 +1386,52 @@ fn a_press_inside_a_selected_group_keeps_the_group() {
     assert!(moves(&t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 115.0))));
 }
 
+/// With Direct Selection, a Shift-press on the fill of a path inside a selected group deselects
+/// the path and keeps the group's other objects selected (`select.remove`), and a drag from it
+/// moves nothing. A Shift-press on one of the path's anchors toggles that anchor, which the engine
+/// deselects alone. A Shift-press on a path selected itself still toggles it.
+#[test]
+fn a_shift_press_inside_a_selected_group_deselects_the_path() {
+    let (d, inside, outside, _, outer) = nested_group_doc();
+    let p = paint();
+    let shift = Mods { shift: true, ..Mods::default() };
+    let mut s = Selection::default();
+    s.set([outer]);
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(shift)),
+        vec![Action::Exec("select.remove".into(), json!({"id": inside.0}))],
+        "a Shift-press on the fill"
+    );
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 180.0, 165.0).with_mods(shift)).is_empty(), "a Shift-drag from the fill");
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, 180.0, 165.0).with_mods(shift)).is_empty());
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(shift)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": inside.0, "anchors": [[0, 0]], "mode": "toggle"}))],
+        "a Shift-press on an anchor"
+    );
+    let mut both = Selection::default();
+    both.set([inside, outer]);
+    let c = cx(&d, &both, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(shift)),
+        vec![Action::Exec("select.remove".into(), json!({"id": inside.0}))],
+        "a Shift-press on a path selected beside the group around it"
+    );
+    let mut own = Selection::default();
+    own.set([outside]);
+    let c = cx(&d, &own, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert_eq!(
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 350.0).with_mods(shift)),
+        vec![Action::Exec("select.toggle".into(), json!({"id": outside.0}))],
+        "a Shift-press on a path selected itself"
+    );
+}
+
 /// Isolation mode: a marquee and an anchor click take the path inside the isolated group and
 /// leave the path beside it. Group Selection stops at the isolated group instead of adding
 /// the group around it.
@@ -1820,9 +1869,10 @@ fn the_centre_point_selects_and_moves_the_object_whole() {
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
     t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 170.0, 140.0));
     assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Marquee(_))));
-    // Without it, a press inside the unfilled square selects it (#9175).
+    // Without it and with Select Inside Unfilled Shapes on, a press inside the unfilled square
+    // selects it (#9175).
     let mut t = DirectSelectionTool::new(false);
-    let c = cx(&d, &none, &p);
+    let c = ToolContext { unfilled_interiors: true, ..cx(&d, &none, &p) };
     assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)), vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
 }
 

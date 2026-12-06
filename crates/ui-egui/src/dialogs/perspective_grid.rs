@@ -328,7 +328,7 @@ impl Pass<'_> {
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
                     let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).show(ui);
-                    if let Some(v) = field.edit.value().copied().flatten() {
+                    if let Some(v) = field.edit.events.landed().copied().flatten() {
                         draft.def.scale[i] = v;
                     }
                 }
@@ -346,7 +346,7 @@ impl Pass<'_> {
         let label = word("Viewing Angle:");
         row(ui, &label, "angle", |ui| {
             let field = NumberField::new(label.clone(), Bind::given(Some(draft.def.angle))).unit_kind(UnitKind::Degrees);
-            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.value().copied().flatten() {
+            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.events.landed().copied().flatten() {
                 draft.def.angle = v;
             }
         });
@@ -357,7 +357,7 @@ impl Pass<'_> {
             Row::new().id_salt("third-vp-row").show(ui, |ui, _| {
                 for (i, axis) in ["X:", "Y:"].into_iter().enumerate() {
                     let field = NumberField::length(word(axis), Bind::given(Some(draft.def.third_vp[i])), lengths).enabled(kind == 3);
-                    if let Some(v) = field.show(ui).edit.value().copied().flatten() {
+                    if let Some(v) = field.show(ui).edit.events.landed().copied().flatten() {
                         draft.def.third_vp[i] = v;
                     }
                 }
@@ -371,11 +371,12 @@ fn row(ui: &mut egui::Ui, name: &Label, salt: &str, mut body: impl FnMut(&mut eg
     Field::new(name.clone()).id_salt(salt).show(ui, |ui, _| body(ui));
 }
 
-/// A select of `entries` named `name` (an English label), over `value`; `set` takes a pick.
+/// A select of `entries` named `name` (an English label), over `value`; `set` takes the entry chosen, not one only
+/// highlighted.
 fn choose<T: craft::behavior::Value>(ui: &mut egui::Ui, name: &str, salt: &str, entries: &[Entry<T>], value: T, mut set: impl FnMut(T)) {
     let label = word(name);
     row(ui, &label, salt, |ui| {
-        if let Some(picked) = Select::new(label.clone(), Bind::given(value.clone()), entries).show(ui).value().cloned() {
+        if let Some(picked) = Select::new(label.clone(), Bind::given(value.clone()), entries).show(ui).events.committed().cloned() {
             set(picked);
         }
     });
@@ -385,7 +386,7 @@ fn choose<T: craft::behavior::Value>(ui: &mut egui::Ui, name: &str, salt: &str, 
 fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: LengthUnits) {
     let label = word(name);
     row(ui, &label, salt, |ui| {
-        if let Some(v) = NumberField::length(label.clone(), Bind::given(Some(*value)), lengths).show(ui).edit.value().copied().flatten() {
+        if let Some(v) = NumberField::length(label.clone(), Bind::given(Some(*value)), lengths).show(ui).edit.events.landed().copied().flatten() {
             *value = v;
         }
     });

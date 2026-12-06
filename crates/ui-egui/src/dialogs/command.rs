@@ -10,7 +10,7 @@ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 
 use super::form;
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 
@@ -44,8 +44,8 @@ struct Open {
     preview: LivePreview,
     /// Set Role Swatch: the role the Swatch row was last filled for.
     filled_for: Option<String>,
-    /// The uid of the document whose objects the dialog opened on (`__doc`), for Set Fold Angle, and its revert count
-    /// then.
+    /// The uid of the document whose objects the dialog edits, when its caller supplies `__doc`, and its revert count
+    /// when the dialog opened.
     doc: Option<(u64, u64)>,
     /// The document checked for File > Revert, with its revert count when the dialog opened: `doc`, or the active
     /// document for a dialog that previews.
@@ -59,6 +59,9 @@ struct Open {
 struct Setting {
     cmyk: bool,
     units: LengthUnits,
+    /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
+    /// that unit's field rounds the narrowest width to 0.
+    sliver_units: LengthUnits,
 }
 
 impl Setting {
@@ -67,16 +70,36 @@ impl Setting {
             cmyk: app.session.active().is_some_and(|s| s.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk),
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
             units: crate::canvas::rulers::general_lengths(app),
+            sliver_units: crate::canvas::rulers::lengths(app, sliver_unit(app.session.stroke_unit())),
         }
     }
+
+    /// The length units of `command`'s distance rows.
+    fn units_for(self, command: &str) -> LengthUnits {
+        match command {
+            "object.path.cleanUp" | "select.object.hairlineSlivers" => self.sliver_units,
+            _ => self.units,
+        }
+    }
+}
+
+/// The unit Hairline Slivers' widths show in for the stroke unit `stroke`: `stroke`, or points
+/// when `stroke` rounds the narrowest width to 0.
+fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
+    if stroke.number(*vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE.start()) == "0" { vectorcraft_doc::Unit::Points } else { stroke }
 }
 
 /// Opens the parameter dialog of `command`, headed `label`, on `params` (a menu item's own values, `__params` for the
 /// fixed ones, `__rowGutterLinked` for Area Type Options' linked Row Gutter and `__doc` for the uid of the document
 /// whose objects the dialog edits).
 pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
+    let doc = match params.remove("__doc") {
+        None => None,
+        Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
+    };
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     if let Some(old) = app.command_dialog.open.take()
+        && on_document(app, &old)
         && !reverted(app, &old)
     {
         old.preview.cancel(app);
@@ -86,7 +109,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         _ => Map::new(),
     };
     let linked = params.remove("__rowGutterLinked").and_then(|v| v.as_f64());
-    let doc = params.remove("__doc").and_then(|v| v.as_u64()).map(|uid| {
+    let doc = doc.map(|uid| {
         let reverts = app.session.documents().iter().find(|st| st.uid == uid).map_or(0, |st| st.reverts);
         (uid, reverts)
     });
@@ -96,11 +119,12 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let setting = Setting::of(app);
     let fields = form::fields_of(&command_params(command, &params, setting), &params);
     let token = Arc::new(());
+    let canvas = preview_canvas(app);
     let dialog = {
         let (key, heading, opening) = (command.to_string(), heading_label(label), params.clone());
         HostedParamDialog::command(&ctx, command, fields, move |fields| {
             ParamDialog::command(key.clone(), heading.clone(), command_params(&key, &opening, setting))
-                .previews(previews)
+                .previews_on(previews, canvas)
                 .values(craft::ui::contract::Bind::bound(fields))
         })
         // The Preview box starts off, as production's dialogs did (#5360).
@@ -139,6 +163,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 }
 
 fn step(app: &mut VectorcraftApp, open: &mut Open) {
+    if !on_document(app, open) {
+        return;
+    }
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
@@ -189,8 +216,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         app.command_dialog.open = Some(open);
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
     }
-    if open.doc.is_some_and(|(uid, _)| app.session.active().is_none_or(|st| st.uid != uid)) {
-        open.preview.cancel(app);
+    if !on_document(app, &open) {
         return Ok(Value::Null);
     }
     let params = command_params(&open.command, &open.opening, Setting::of(app));
@@ -214,10 +240,15 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 /// Cancel: rolls back the preview of the dialog `token` names.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
     if let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token))
+        && on_document(app, &open)
         && !reverted(app, &open)
     {
         open.preview.cancel(app);
     }
+}
+
+fn on_document(app: &VectorcraftApp, open: &Open) -> bool {
+    open.doc.is_none_or(|(uid, _)| app.session.active().is_some_and(|st| st.uid == uid))
 }
 
 /// Whether the active document is the one the dialog opened on (`__doc`, or the active one for a dialog that
@@ -271,7 +302,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
                 param = param.bounds(Some(*range.start()), Some(*range.end()));
             }
             if lengths(command).contains(&key) {
-                param = param.length(setting.units);
+                param = param.length(setting.units_for(command));
                 if let Some(range) = length_range(command, key) {
                     param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
@@ -319,8 +350,7 @@ fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
 /// too (#5360), as public tutorials of the dialog show, and Type Tools › Release Type on a Path
 /// works the same way (#5532), and so do Image Tools › Remove Background and Color Mask and
 /// Cutting Tools › Weed Box and Lines, Banner Hems and Grommets and Nest Shapes, and Path
-/// Precision Tools › Common Tangents and the bounding shapes (Add Bounding Rectangle… and Add
-/// Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
+/// Precision Tools' bounding shapes (Add Bounding Rectangle… and Add Bounding Circle…). (Cancel rolls a preview back whichever dialog started it.)
 fn previews(command: &str, opening: &Map<String, Value>) -> bool {
     match command {
         "object.repeat.options" => opening.contains_key("gridType"),
@@ -331,7 +361,6 @@ fn previews(command: &str, opening: &Map<String, Value>) -> bool {
         | crate::addons::cutting::WEED
         | crate::addons::cutting::BANNER
         | crate::addons::cutting::NEST
-        | crate::addons::pathtools::COMMON_TANGENTS
         | crate::addons::pathtools::BOUNDING_RECTANGLE
         | crate::addons::pathtools::BOUNDING_CIRCLE => true,
         _ => false,
@@ -387,6 +416,8 @@ fn lengths(command: &str) -> &'static [&'static str] {
         crate::addons::cutting::BRIDGES => &["width"],
         "object.textWrap.options" => &["offset"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset"],
+        "object.path.cleanUp" => &["sliverWidth"],
+        "select.object.hairlineSlivers" => &["width"],
         _ => &[],
     }
 }
@@ -401,6 +432,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
             Some(0.0..=vectorcraft_engine::MAX_COORD)
         }
+        ("object.path.cleanUp", "sliverWidth") | ("select.object.hairlineSlivers", "width") => Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE),
         _ => None,
     }
 }
@@ -432,8 +464,8 @@ fn order(command: &str) -> &'static [&'static str] {
         }
         crate::addons::cutting::BRIDGES => &["width", "count", "direction", "keepOriginal"],
         crate::addons::packaging::SET_ROLE_SWATCH => &["role", "swatch"],
-        crate::addons::pathtools::COMMON_TANGENTS => &["tangents", "centerline"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset", "each"],
+        "object.path.cleanUp" => &["strayPoints", "unpaintedObjects", "emptyTextPaths", "hairlineSlivers", "sliverWidth"],
         _ => &[],
     }
 }
@@ -450,7 +482,6 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("text.areaOptions", "firstBaseline") => Some(FIRST_BASELINE),
         ("text.areaOptions", "verticalAlign") => Some(VERTICAL_ALIGN),
         (crate::addons::cutting::WEED, "direction") => Some(crate::addons::cutting::WEED_DIRECTIONS),
-        (crate::addons::pathtools::COMMON_TANGENTS, "tangents") => Some(crate::addons::pathtools::TANGENT_KINDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "background") => Some(crate::addons::image::BACKGROUNDS),
         (crate::addons::image::REMOVE_BACKGROUND | crate::addons::image::COLOR_MASK, "match") => Some(crate::addons::image::MATCHES),
         ("object.rasterize", "antiAlias") => Some(RASTERIZE_ANTI_ALIAS),
@@ -907,6 +938,41 @@ mod tests {
 
     /// The choices this dialog lists for Rasterize, Create Gradient Mesh and Repeat Options are the
     /// values their commands take (#8020, #7991): each one runs, and every language with complete
+    #[test]
+    fn document_scoped_dialog_confirms_only_in_its_opening_document() {
+        for (scoped, switch) in [(true, false), (true, true), (false, true)] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let mut params = json!({"x": 10, "y": 10, "width": 20, "height": 20}).as_object().unwrap().clone();
+            if scoped {
+                params.insert("__doc".into(), json!(app.session.active().unwrap().uid));
+            }
+            open(&mut app, "shape.rectangle", "Rectangle", params).unwrap();
+            pump(&mut app);
+            if switch {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            }
+            answer_ok(&mut app);
+            assert!(app.command_dialog.open.is_none());
+            assert_eq!(app.session.active().unwrap().selection.is_empty(), scoped && switch);
+            if switch {
+                assert!(app.session.set_active(0));
+                assert!(app.session.active().unwrap().selection.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn document_scoped_dialog_rejects_an_invalid_document_id() {
+        for doc in [json!(null), json!("1"), json!(-1), json!(1.5)] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            let params = json!({"width": 20, "height": 20, "__doc": doc}).as_object().unwrap().clone();
+            assert!(open(&mut app, "shape.rectangle", "Rectangle", params).is_err(), "{doc}");
+            assert!(app.command_dialog.open.is_none());
+        }
+    }
+
     /// menus has a row for each label.
     #[test]
     fn choice_fields_list_the_values_their_commands_take() {
@@ -1109,5 +1175,103 @@ mod tests {
         set(&mut app, "angle", json!(-180));
         answer_ok(&mut app);
         assert_eq!(fold_angle(&mut app, a), Some(-180.0));
+    }
+
+    /// Hairline Slivers' widths show in the stroke unit, or in points when that unit rounds the
+    /// narrowest width (0.001 pt) to 0.
+    #[test]
+    fn sliver_widths_show_in_the_stroke_unit_unless_it_rounds_them_to_zero() {
+        use vectorcraft_doc::Unit;
+        assert_eq!(sliver_unit(Unit::Points), Unit::Points);
+        assert_eq!(sliver_unit(Unit::Millimeters), Unit::Millimeters);
+        assert_eq!(sliver_unit(Unit::Inches), Unit::Points);
+        assert!(lengths("object.path.cleanUp").contains(&"sliverWidth"));
+        assert!(lengths("select.object.hairlineSlivers").contains(&"width"));
+        assert_eq!(length_range("object.path.cleanUp", "sliverWidth"), Some(vectorcraft_engine::HAIRLINE_SLIVER_WIDTH_RANGE));
+    }
+
+    /// The dialogs `ui.inspect` lists, by id and key.
+    fn inspected_kinds(app: &VectorcraftApp) -> Vec<Value> {
+        let dialogs = app.dialogs().unwrap().with(|host| craft::automation::dialogs::inspect(host));
+        dialogs.as_array().unwrap().iter().map(|d| json!([d["id"], d["key"]])).collect()
+    }
+
+    /// `ui.paramDialog` without a command it can open, or with a label or params of the wrong type, is an error that
+    /// opens no dialog and leaves the dialog already open in place.
+    #[test]
+    fn param_dialog_refuses_a_missing_empty_or_unknown_command() {
+        let mut app = windowed();
+        let refused = [
+            (json!({}), "missing `command`"),
+            (json!({"command": null, "params": {}}), "missing `command`"),
+            (json!({"command": "", "params": {}}), "`command` must name a command"),
+            (json!({"command": 5, "params": {}}), "`command` must be a string"),
+            (json!({"command": "no.such", "params": {}}), "unknown command `no.such`"),
+            (json!({"command": "gradient.presets.save", "label": 7, "params": {"name": "a"}}), "`label` must be a string"),
+            (json!({"command": "gradient.presets.save", "params": ["a"]}), "`params` must be an object"),
+            (json!({"command": "edit.findReplace", "params": "a"}), "`params` must be an object"),
+        ];
+        for (params, want) in &refused {
+            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert!(app.command_dialog.open.is_none(), "{params}: no dialog opens");
+            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
+        }
+        app.run("ui.paramDialog", json!({"command": "gradient.presets.save", "label": "Gradient Preset", "params": {"name": "a"}})).unwrap();
+        pump(&mut app);
+        let (id, kinds) = (id_of(&app), inspected_kinds(&app));
+        // Which opening of the dialog shows: the host numbers every open, so a dialog opened again has a new number.
+        let shown_serial = |app: &VectorcraftApp, id: DialogId| app.dialogs().unwrap().with(|host| host.open_serial(id));
+        let serial = shown_serial(&app, id);
+        assert_eq!(kinds.len(), 1, "{kinds:?}");
+        assert!(serial.is_some());
+        for (params, want) in &refused {
+            let e = app.run("ui.paramDialog", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert_eq!(id_of(&app), id, "{params}: the open dialog stays");
+            assert_eq!(shown_serial(&app, id), serial, "{params}: the same opening of the dialog stays");
+            assert_eq!(inspected_kinds(&app), kinds, "{params}: ui.inspect lists the same dialog");
+        }
+    }
+
+    /// `ui.paramDialog` on the command of a plug-in still loading in the background waits for the plug-in to install and
+    /// opens its dialog, as running the command waits for it.
+    #[test]
+    fn param_dialog_waits_for_a_plug_in_still_loading() {
+        use vectorcraft_plugins::wat as tpl;
+        let id = "test.ui.paramdialogloading";
+        let dir = std::env::temp_dir().join(format!("vectorcraft-ui-param-dialog-loading-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"filter","commands":[{{"id":"look","label":"Look"}}]}}"#);
+        std::fs::write(dir.join(format!("{id}.wasm")), wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        let mut app = windowed();
+        app.session.load_plugins_in_background(true);
+        app.session.attach_plugin_store(dir.clone());
+        let command = format!("plugin.{id}.look");
+        let loading = app.session.plugins_loading();
+        let before = vectorcraft_engine::find_command(&command).is_some();
+        let opened = app.run("ui.paramDialog", json!({"command": command, "params": {}}));
+        let (after, shown) = (vectorcraft_engine::find_command(&command).is_some(), app.command_dialog.open.is_some());
+        vectorcraft_plugins::registry::remove(id);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loading, "the store loads in the background");
+        assert!(!before, "the plug-in's command is not registered while it loads");
+        opened.unwrap();
+        assert!(after, "the plug-in installed before the dialog opened");
+        assert!(shown, "the plug-in's dialog opens");
+    }
+
+    /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.
+    #[test]
+    fn tool_options_refuses_a_missing_or_wrongly_typed_tool() {
+        let mut app = windowed();
+        for (params, want) in
+            [(json!({}), "missing `tool`"), (json!({"tool": null}), "missing `tool`"), (json!({"tool": 3}), "`tool` must be a string")]
+        {
+            let e = app.run("tool.options", params.clone()).unwrap_err();
+            assert!(e.contains(want), "{params}: {e}");
+            assert_eq!(inspected_kinds(&app), Vec::<Value>::new(), "{params}: ui.inspect lists no dialog");
+        }
     }
 }

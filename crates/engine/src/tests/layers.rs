@@ -734,6 +734,34 @@ fn object_set_props_that_changes_nothing_deselects_what_it_leaves_hidden_or_lock
     }
 }
 
+/// Layer Options that leave every row as it is change nothing and record no undo step; one that
+/// changes a row records one.
+#[test]
+fn layer_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    let (layer, sub, a, ..) = tree(&mut s);
+    run(&mut s, "layer.setProps", json!({"id": sub.0, "name": "Sub", "color": "red"}));
+    let before = (s.doc().unwrap().doc.clone(), undos(&s));
+    for p in [
+        json!({}),
+        json!({"id": layer.0, "visible": true, "locked": false, "template": false, "printable": true, "preview": true, "dimImages": false}),
+        json!({"id": sub.0, "name": "Sub", "color": "red"}),
+        json!({"id": sub.0, "name": " "}),
+        json!({"ids": [a.0, sub.0], "visible": true}),
+    ] {
+        run(&mut s, "layer.setProps", p.clone());
+        let after = (s.doc().unwrap().doc.clone(), undos(&s));
+        assert!(after.0 == before.0 && after.1 == before.1, "{p} changes nothing");
+    }
+    run(&mut s, "layer.setProps", json!({"id": sub.0, "locked": true}));
+    assert_eq!(undos(&s), before.1 + 1, "locking the sublayer is one undo step");
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let undo = undos(&s);
+    run(&mut s, "layer.setProps", json!({"id": sub.0, "locked": true}));
+    assert_eq!(undos(&s), undo, "locking it again records no undo step");
+    assert!(s.doc().unwrap().selection.objects.is_empty(), "the art of the locked sublayer is deselected");
+}
+
 #[test]
 fn layer_options_validate_and_template_locks_and_dims() {
     let mut s = session();
@@ -990,6 +1018,31 @@ fn moves_are_validated() {
     assert!(s.execute("node.move", &json!({"id": layer.0, "parent": sub.0, "index": 0})).is_err());
     run(&mut s, "node.move", json!({"id": sub.0, "index": 5}));
     assert_eq!(parent(&s, sub), None);
+}
+
+/// `node.move` keeps a clip group's clipping path at its bottom: the path does not leave the group
+/// or move up in it, and a row moved to index 0 goes directly above it.
+#[test]
+fn node_move_keeps_a_clip_groups_clipping_path_at_the_bottom() {
+    let mut s = session();
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    let layer = parent(&s, a).unwrap();
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0, c.0]}));
+    let g = id(&run(&mut s, "object.clippingMask.make", json!({})));
+    let before = children(&s, g);
+    let mask = before[0];
+    for p in [json!({"id": mask.0, "parent": layer.0, "index": 0}), json!({"id": mask.0, "parent": g.0, "index": 2})] {
+        let err = s.execute("node.move", &p).unwrap_err().to_string();
+        assert!(err.contains("clipping path stays at the bottom"), "{p}: {err}");
+        assert_eq!(children(&s, g), before, "{p}");
+    }
+    run(&mut s, "node.move", json!({"id": mask.0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g), before, "the clipping path stays where it is");
+    let d = rect(&mut s, 90.0);
+    run(&mut s, "node.move", json!({"id": d.0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g)[..2], [mask, d], "the row goes directly above the clipping path");
+    run(&mut s, "node.move", json!({"id": before[2].0, "parent": g.0, "index": 0}));
+    assert_eq!(children(&s, g)[..2], [mask, before[2]]);
 }
 
 /// The Layers panel's commands refuse a switch given as text or as another value that is not true

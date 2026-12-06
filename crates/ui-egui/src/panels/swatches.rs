@@ -7,6 +7,7 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft::behavior::{EditEvent, IconId, Selection};
@@ -16,11 +17,12 @@ use craft::theme::Srgba;
 use craft::ui::choice::SwatchFace;
 use craft::ui::contract::{Bind, DropPlace, ListDrag, MemoProps, PopupKind, SelectMode};
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::patterns::presets::{PresetEvent, PresetView, ThumbInfo};
 use craft::ui::primitives::{ContentPainterCx, Glyph, IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
-use craft::ui::sections::{FooterAction, FooterBar};
+use craft::ui::sections::{FooterAction, FooterBar, FooterOutput};
 use craft::ui::style::{DataColor, UiTokens};
 use egui::{Color32, Painter, Rect, Response, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::{Value, json};
@@ -35,11 +37,14 @@ use crate::panel_drag::PanelDrag;
 
 mod actions;
 mod dnd;
+mod index;
 mod libraries;
 
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
 pub(crate) use actions::{menu_rows, menu_states, run};
+pub(crate) use dnd::{HeldRows, follow_drag};
+use index::{IndexCache, SwatchIndex};
 pub(crate) use libraries::{
     DOCUMENT_SWATCHES, SwatchLibraries, USER_SLOT, colour_libraries, library_entries, limit_key, limit_name, load_library, open_library,
     other_library, user_library, window_menu,
@@ -79,7 +84,7 @@ impl View {
 }
 
 /// Swatch-kind filter (Show Swatch Kinds menu).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Kind {
     #[default]
     All,
@@ -129,6 +134,11 @@ pub(crate) struct Model {
     kept: Option<(String, Option<String>)>,
     /// The art and the active swatch the last pass saw ([`Model::focus`]).
     seen: Option<(Option<SelectedArt>, Option<String>)>,
+    /// The rows of the last drag from the list (as it started) and what its last check found
+    /// ([`dnd::follow`]).
+    drag: Option<(Arc<HeldRows>, HeldRows)>,
+    /// The swatch and color group names of the last document asked for ([`Model::index`]).
+    index: IndexCache,
 }
 
 impl Model {
@@ -188,6 +198,11 @@ impl Model {
         active.filter(|_| changed).map(str::to_string)
     }
 
+    /// The names of `d`'s swatches and color groups, built again only when they change ([`IndexCache::get`]).
+    fn index(&self, d: &Document) -> Arc<SwatchIndex> {
+        self.index.get(d)
+    }
+
     /// Selected `old` renamed to `new`, or dropped from the selection with `None`; the lead and the anchor follow.
     fn rename(&mut self, old: &str, new: Option<&str>) {
         let moved = |k: &SwatchKey| -> Option<SwatchKey> {
@@ -208,6 +223,44 @@ impl Model {
     }
 }
 
+/// The browser settings and selection shared with the paint chip popover, without its document caches.
+#[derive(MemoProps)]
+pub(crate) struct BodyInputs {
+    view: PresetView,
+    zoom: f64,
+    toggled: Vec<(bool, String)>,
+    filter: String,
+    selected: Vec<SwatchKey>,
+    lead: Option<SwatchKey>,
+    anchor: Option<SwatchKey>,
+    rename: Option<SwatchKey>,
+    #[memo_props(hash = "the Show Swatch Kinds filter")]
+    kind: Kind,
+    show_find: bool,
+}
+
+impl BodyInputs {
+    pub(crate) fn of(app: &VectorcraftApp) -> Self {
+        let model = &app.ui.swatches_panel;
+        let state = &model.state;
+        let browser = &state.browser;
+        let mut toggled: Vec<_> = browser.toggled.iter().map(|key| (matches!(key, SwatchKey::Group(_)), name_of(key).to_owned())).collect();
+        toggled.sort_unstable();
+        Self {
+            view: browser.view,
+            zoom: browser.zoom,
+            toggled,
+            filter: browser.filter.clone(),
+            selected: state.selection.items.clone(),
+            lead: state.selection.lead.clone(),
+            anchor: state.selection.anchor.clone(),
+            rename: state.rename.clone(),
+            kind: model.kind,
+            show_find: model.show_find,
+        }
+    }
+}
+
 fn name_of(key: &SwatchKey) -> &str {
     match key {
         SwatchKey::Group(n) | SwatchKey::Swatch(n) => n,
@@ -218,26 +271,47 @@ fn name_of(key: &SwatchKey) -> &str {
 /// The swatches and colour groups selected in the panel, in click order, without names that no longer exist
 /// (deleted, renamed or undone).
 pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
+    if app.ui.swatches_panel.state.selection.items.is_empty() {
+        return vec![];
+    }
+    selected_in(app, &app.ui.swatches_panel, &index_of(app))
+}
+
+/// The names of the active document ([`Model::index`]); an empty index without a document.
+pub(crate) fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
+    app.session.active().map_or_else(Default::default, |st| app.ui.swatches_panel.index(&st.doc))
+}
+
+/// The swatches and color groups selected in `model`, as [`selected`] reads them from the app's panel, looked up in
+/// `index`, the active document's names.
+fn selected_in(app: &VectorcraftApp, model: &Model, index: &SwatchIndex) -> Vec<String> {
     let Some(st) = app.session.active() else { return vec![] };
-    let mut names = app.ui.swatches_panel.names();
-    names.retain(|n| n == REGISTRATION || st.doc.swatch_name_taken(n));
+    let mut names = model.names();
+    names.retain(|n| n == REGISTRATION || index.name_taken(&st.doc, n));
     names
 }
 
 /// The names the panel highlights: `sel` plus the swatches of selected colour groups (clicking a folder selects the
 /// whole group).
-fn highlighted<'a>(d: &'a Document, sel: &'a [String]) -> Vec<&'a str> {
-    let mut out: Vec<&str> = sel.iter().map(String::as_str).collect();
-    for g in d.swatch_groups.iter().filter(|g| sel.contains(&g.name)) {
-        out.extend(g.swatches.iter().map(|w| w.name.as_str()));
+fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = sel.iter().cloned().collect();
+    let mut seen = BTreeSet::new();
+    for name in sel {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        for g in index.groups(d, name) {
+            out.extend(g.swatches.iter().map(|w| w.name.clone()));
+        }
     }
     out
 }
 
 /// The `swatch`'s paint as the panel shows it, and whether it is global and spot. A tint swatch shows its base's kind;
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
-fn shown(d: &Document, s: &Swatch) -> (Paint, bool, bool) {
-    let (global, spot) = s.tint_of().and_then(|(base, _)| d.swatch(base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
+/// `index` holds the names of `d`.
+pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+    let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
         Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
         _ => s.paint.clone(),
@@ -254,8 +328,8 @@ fn swatch_color(c: &Color) -> SwatchColor {
     }
 }
 
-fn entry(d: &Document, s: &Swatch) -> SwatchEntry {
-    let (paint, global, spot) = shown(d, s);
+fn entry(d: &Document, index: &SwatchIndex, s: &Swatch) -> SwatchEntry {
+    let (paint, global, spot) = shown(d, index, s);
     let held = match &paint {
         Paint::Solid { color, .. } => match s.tint_of() {
             Some((base, tint)) => SwatchPaint::Tint { base: base.to_string(), tint, color: swatch_color(color) },
@@ -284,19 +358,19 @@ fn registration_entry() -> SwatchEntry {
 
 /// The panel's groups for the kind filter and the find field's `query` (a case-insensitive name match; a colour
 /// group whose name matches shows all its swatches). The first group holds the swatches outside any colour group:
-/// None first, then Registration, then the rest (the reference app's order).
-fn groups(app: &VectorcraftApp, kind: Kind, query: &str) -> Vec<SwatchGroup> {
+/// None first, then Registration, then the rest (the reference app's order). `index` holds the active document's names.
+fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) -> Vec<SwatchGroup> {
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     let q = query.trim().to_lowercase();
     let found = |n: &str| q.is_empty() || n.to_lowercase().contains(&q);
     let mut top = vec![];
     let (specials, rest): (Vec<_>, Vec<_>) = d.swatches.iter().partition(|s| s.paint.is_none());
-    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, s)));
+    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
     if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION) {
         top.push(registration_entry());
     }
-    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, s)));
+    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
     // PLAN: assumed the panel shows the first group, named "", without a folder header (the ungrouped swatches).
     let mut out = vec![SwatchGroup { name: String::new(), entries: top }];
     for g in &d.swatch_groups {
@@ -306,7 +380,7 @@ fn groups(app: &VectorcraftApp, kind: Kind, query: &str) -> Vec<SwatchGroup> {
         if items.is_empty() && !(all && matches!(kind, Kind::Groups | Kind::All)) {
             continue;
         }
-        out.push(SwatchGroup { name: g.name.clone(), entries: items.into_iter().map(|s| entry(d, s)).collect() });
+        out.push(SwatchGroup { name: g.name.clone(), entries: items.into_iter().map(|s| entry(d, index, s)).collect() });
     }
     out
 }
@@ -382,8 +456,18 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::color_guide::choose_base(app, c);
         apply_click(app, ui, json!({"color": color_json(&c)}));
     }
+    // A drag whose rows were all replaced or removed since it started (or that started in another
+    // document) is not taken.
+    let held = match craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).as_deref() {
+        Some(PanelDrag::Paint { rows: Some(r), .. }) => !dnd::follow(app, r).is_empty(),
+        _ => true,
+    };
     // The model leaves the app while the browser borrows the document, and comes back before the events run.
     let mut model = std::mem::take(&mut app.ui.swatches_panel);
+    let Some(index) = app.session.active().map(|st| model.index(&st.doc)) else {
+        app.ui.swatches_panel = model;
+        return;
+    };
     let view = app.ui.swatches_view;
     if model.view != Some(view) {
         (model.state.browser.view, model.state.browser.zoom) = view.preset();
@@ -393,7 +477,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let active = model.kept(app, active);
     let focus = model.focus(app, active.as_deref());
     let query = if model.show_find { model.state.browser.filter.clone() } else { String::new() };
-    let data = groups(app, model.kind, &query);
+    let data = groups(app, &index, model.kind, &query);
     // Without a selection the swatch of the active paint is highlighted.
     let picked = model.names();
     let base = if picked.is_empty() { active.into_iter().collect() } else { picked };
@@ -401,42 +485,68 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.swatches_panel = model;
         return;
     };
-    let thumbs = Thumbs {
-        revision: (st.uid, st.revision),
-        lit: highlighted(&st.doc, &base).into_iter().map(str::to_string).collect(),
-        doc: Arc::clone(&st.doc),
-    };
-    let dragged_doc = Arc::clone(&thumbs.doc);
+    let revision = (st.uid, st.revision);
+    let lit = highlighted(&st.doc, &index, &base);
+    let doc = Arc::clone(&st.doc);
+    let start = dnd::DragStart::of(st, Arc::clone(&index));
+    // The row menu, the drop rules and the drag payload read the document, its reverts and the drag start alone, so
+    // the browser's rows replay while this version holds.
+    let host = start.version(st.revision);
     let document = st.uid;
     let reverts = st.reverts;
+    let foot = Footer::of(app, &model, &index, held);
     let shown_app: &VectorcraftApp = app;
-    let browser = SwatchesPanel::new(&data, Bind::bound(&mut model.state), Srgba::rgb(0.0, 0.0, 0.0))
-        .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&dragged_doc, document, &drag.grabbed, dragged_rows(drag))))
-        .thumb(thumbs, thumb)
-        .row_icons(|key| match key {
-            SwatchKey::Swatch(name) => row_icons(shown_app, name),
-            _ => vec![],
+    let search = model.show_find;
+    let state = &mut model.state;
+    // The browser fills the room the footer leaves, so the footer stays in view under the swatches. The body can run
+    // more than once in a pass, so each run builds its own browser. A list drag is keyed by its browser ID. Each
+    // document's contents have their own browser, so rows held across File › Revert are not this list's.
+    let mut footed = None;
+    let out = Stack::new()
+        .label(tl!("Swatches"))
+        .fill()
+        .footer(|ui, _| footed = Some(foot.show(ui)))
+        .show(ui, |ui, _| {
+            let start = start.clone();
+            let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
+            let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
+                .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&start, &drag.grabbed, dragged_rows(drag))))
+                .thumb(thumbs, thumb)
+                .row_icons(|key| match key {
+                    SwatchKey::Swatch(name) => row_icons(shown_app, &index, name),
+                    _ => vec![],
+                })
+                .row_items(|key| row_items(shown_app, key))
+                .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
+                .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
+                .host_version(host)
+                .select(SelectMode::Multi)
+                .search(search)
+                .reveal(focus.clone().map(SwatchKey::Swatch))
+                .footer(None);
+            ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
         })
-        .row_items(|key| row_items(shown_app, key))
-        .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
-        .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
-        .select(SelectMode::Multi)
-        .search(model.show_find)
-        .reveal(focus.map(SwatchKey::Swatch))
-        .footer(None);
-    // A list drag is keyed by its browser ID. Each document has its own browser.
-    let out = ui.push_id(("swatch-rows", document), |ui| browser.show(ui)).inner;
+        .inner;
     app.ui.swatches_panel = model;
+    // The rows being dragged from the list are checked on every pass, so the footer's drop finds
+    // the ones replaced since the drag started.
+    if let Some(PanelDrag::Paint { rows: Some(r), .. }) = craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).as_deref() {
+        dnd::follow(app, r);
+    }
     let shown = shown_keys(&data);
-    if let Some((at, _, alt)) = out.used
-        && let Some(entry) = data.get(at.group).and_then(|g| g.entries.get(at.index))
-    {
-        apply(app, &entry.name, alt);
+    if let Some(out) = out {
+        if let Some((at, _, alt)) = out.used
+            && let Some(entry) = data.get(at.group).and_then(|g| g.entries.get(at.index))
+        {
+            apply(app, &entry.name, alt);
+        }
+        for event in out.events {
+            on_event(app, &shown, event);
+        }
     }
-    for event in out.events {
-        on_event(app, &shown, event);
+    if let Some(out) = footed {
+        on_footer(app, ui, foot, out);
     }
-    footer(app, ui);
 }
 
 /// The rows `drag` moves: the dragged rows of the grabbed row's kind (colour groups or swatches), in panel order.
@@ -513,9 +623,12 @@ struct Thumbs {
     /// The document's uid and revision.
     revision: (u64, u64),
     /// The selected swatches, those of selected colour groups, or the active paint's swatch.
-    lit: Vec<String>,
+    lit: BTreeSet<String>,
     #[memo_props(covered_by = "revision", reason = "a document's uid and revision change with every edit of it")]
     doc: Arc<Document>,
+    /// The names of `doc`.
+    #[memo_props(covered_by = "revision", reason = "the index is built from the document at this uid and revision")]
+    index: Arc<SwatchIndex>,
 }
 
 /// The thumbnail of swatch cell `info` (a colour group is the browser's folder row, not a thumbnail).
@@ -526,8 +639,8 @@ fn thumb(t: &Thumbs, cx: &ContentPainterCx<'_>, rect: Rect, info: ThumbInfo<'_, 
         paint_swatch(cx, rect, &Paint::registration(), selected, (false, false), None);
         return;
     }
-    let Some(s) = t.doc.swatch(name) else { return };
-    let (paint, global, spot) = shown(&t.doc, s);
+    let Some(s) = t.index.swatch(&t.doc, name) else { return };
+    let (paint, global, spot) = shown(&t.doc, &t.index, s);
     paint_swatch(cx, rect, &paint, selected, (global, spot), Some(&t.doc));
 }
 
@@ -569,10 +682,8 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
         px,
     );
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
-        let tex = vectorcraft_render::render_pattern_swatch(doc, pattern, px).map(|img| {
-            let color = crate::canvas::color_image(&img);
-            ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR)
-        });
+        let tex = pattern_image(doc, pattern, px)
+            .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() > 256 {
@@ -586,6 +697,11 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     cx.data_shapes([Shape::rect_filled(r, 0.0, Color32::WHITE), Shape::image(tex.id(), r, uv, Color32::WHITE)]);
     true
+}
+
+/// The swatch image of pattern `name` in `doc`, `px` pixels square; `None` when `doc` has no such pattern.
+fn pattern_image(doc: &Document, name: &str, px: u32) -> Option<egui::ColorImage> {
+    vectorcraft_render::render_pattern_swatch_words(doc, name, px).map(crate::canvas::color_image_owned)
 }
 
 /// The red of None's slash on a swatch tile and of a disabled opacity mask's cross, drawn on the document's white or
@@ -726,10 +842,11 @@ pub(super) fn kind_icons(paint: &Paint, global: bool, spot: bool) -> Vec<(IconSp
     }
 }
 
-fn row_icons(app: &VectorcraftApp, name: &str) -> Vec<(IconSpec<'static>, String)> {
+/// The kind icons of swatch row `name`, looked up in `index`, the active document's names.
+fn row_icons(app: &VectorcraftApp, index: &SwatchIndex, name: &str) -> Vec<(IconSpec<'static>, String)> {
     let Some(st) = app.session.active() else { return vec![] };
-    let Some(s) = st.doc.swatch(name) else { return vec![] };
-    let (paint, global, spot) = shown(&st.doc, s);
+    let Some(s) = index.swatch(&st.doc, name) else { return vec![] };
+    let (paint, global, spot) = shown(&st.doc, index, s);
     kind_icons(&paint, global, spot)
 }
 
@@ -761,36 +878,71 @@ const NEW_GROUP: usize = 5;
 /// Swatch and Delete. Alt-click on Delete deletes without asking; Cmd/Ctrl-click on New Swatch makes a spot color, and
 /// Cmd/Ctrl+Shift-click a global process color. Swatches dragged from the list and dropped on New Swatch are
 /// duplicated, and rows dropped on Delete are deleted, also with nothing selected.
-fn footer(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let sel = selected(app);
-    let kind = app.ui.swatches_panel.kind;
-    let del = actions::deletable(app, &sel);
-    let opts = actions::editable(app, &sel);
-    let group = actions::selected_group(app, &sel).filter(|_| opts.is_none());
-    let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
-    let document = app.session.active().map(|state| state.uid);
-    let rows_drag = move |d: &PanelDrag| matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some(rows.document) == document);
-    let edit = if group.is_some() {
-        FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
-    } else {
-        FooterAction::new(icon("dc-options"), tl!("Swatch Options")).enabled(opts.is_some())
-    };
-    // Libraries, Show Swatch Kinds and the edit action sit at the start edge; Delete at the end edge, then New Swatch
-    // and New Color Group before it.
-    let actions = [
-        FooterAction::new(icon("library"), tl!(SwatchLibraries::MENU))
-            .popup(PopupKind::Menu)
-            .pressed(library_panel::any_open::<SwatchLibraries>(&app.ui)),
-        FooterAction::new(icon("dc-swatch-kinds"), tl!("Show Swatch Kinds")).popup(PopupKind::Menu).pressed(kind != Kind::All),
-        edit,
-        FooterAction::new(icon("trash-2"), tl!("Delete Swatch"))
-            .enabled(!del.is_empty())
-            .takes_drops_disabled(del.is_empty())
-            .accepts_drops::<PanelDrag>(rows_drag),
-        FooterAction::new(icon("dc-new-item"), tl!("New Swatch")).accepts_drops::<PanelDrag>(rows_drag),
-        FooterAction::new(icon("dc-folder"), tl!("New Color Group")),
-    ];
-    let out = FooterBar::actions(actions).at_start(EDIT + 1).show_footer(ui);
+struct Footer {
+    sel: Vec<String>,
+    kind: Kind,
+    del: Vec<String>,
+    opts: Option<String>,
+    group: Option<String>,
+    libraries_open: bool,
+    /// The uid and revert count of the document the panel shows.
+    document: Option<(u64, u64)>,
+    /// Whether a drag from the list still has rows the document holds unchanged ([`dnd::follow`]).
+    held: bool,
+}
+
+impl Footer {
+    /// The footer's state for the panel `model`, which is out of the app while the swatch browser borrows it, with
+    /// `held` from the drag check ([`Footer::held`]); `index` holds the active document's names.
+    fn of(app: &VectorcraftApp, model: &Model, index: &SwatchIndex, held: bool) -> Self {
+        let sel = selected_in(app, model, index);
+        let del = actions::deletable_in(app, index, &sel);
+        let opts = actions::editable(app, &sel);
+        let group = actions::selected_group_in(app, index, &sel).filter(|_| opts.is_none());
+        Footer {
+            kind: model.kind,
+            libraries_open: library_panel::any_open::<SwatchLibraries>(&app.ui),
+            document: app.session.active().map(|state| (state.uid, state.reverts)),
+            held,
+            sel,
+            del,
+            opts,
+            group,
+        }
+    }
+
+    /// The footer bar, in the room the panel keeps for it under the swatches.
+    fn show(&self, ui: &mut Ui) -> FooterOutput {
+        let icon = |id: &'static str| IconSpec::svg(IconId::new(id));
+        let document = self.document;
+        let held = self.held;
+        let rows_drag =
+            move |d: &PanelDrag| held && matches!(d, PanelDrag::Paint { rows: Some(rows), .. } if Some((rows.document, rows.reverts)) == document);
+        let edit = if self.group.is_some() {
+            FooterAction::new(icon("palette"), tl!("Edit or Apply Color Group"))
+        } else {
+            FooterAction::new(icon("dc-options"), tl!("Swatch Options")).enabled(self.opts.is_some())
+        };
+        // Libraries, Show Swatch Kinds and the edit action sit at the start edge; Delete at the end edge, then New
+        // Swatch and New Color Group before it.
+        let actions = [
+            FooterAction::new(icon("library"), tl!(SwatchLibraries::MENU)).popup(PopupKind::Menu).pressed(self.libraries_open),
+            FooterAction::new(icon("dc-swatch-kinds"), tl!("Show Swatch Kinds")).popup(PopupKind::Menu).pressed(self.kind != Kind::All),
+            edit,
+            FooterAction::new(icon("trash-2"), tl!("Delete Swatch"))
+                .enabled(!self.del.is_empty())
+                .takes_drops_disabled(self.del.is_empty())
+                .accepts_drops::<PanelDrag>(rows_drag),
+            FooterAction::new(icon("dc-new-item"), tl!("New Swatch")).accepts_drops::<PanelDrag>(rows_drag),
+            FooterAction::new(icon("dc-folder"), tl!("New Color Group")),
+        ];
+        FooterBar::actions(actions).at_start(EDIT + 1).show_footer(ui)
+    }
+}
+
+/// Runs what the footer reported: a pressed action, a drop on New Swatch or Delete, or a menu it opened.
+fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterOutput) {
+    let Footer { sel, kind, del, opts, group, .. } = footer;
     match out.picked {
         Some(DELETE) if !del.is_empty() => actions::delete(app, del, out.mods.alt),
         Some(NEW) => actions::new_swatch(app, &sel, out.mods),

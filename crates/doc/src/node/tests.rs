@@ -13,6 +13,7 @@ fn extras_are_written_flat_in_order() {
         e.mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(8), vec![]), true)));
         e.trace = Some(Box::new(serde_json::json!({"preset": "p"})));
         e.series_index = Some(2);
+        e.graph_design_art = true;
         e.type_outlines = true;
         e.graphic_style = Some(3);
         e.attrs = Some(Box::default());
@@ -59,6 +60,7 @@ fn extras_are_written_flat_in_order() {
         "mask",
         "trace",
         "series_index",
+        "graph_design_art",
         "type_outlines",
         "kind",
         "graphic_style",
@@ -154,6 +156,77 @@ fn a_polygon_from_a_file_has_3_to_1000_sides() {
     assert_eq!([0, 5, 1000].map(|n| sides_of(&read(n))), [3, 5, 1000]);
     assert_eq!(sides_of(&huge), 1000);
     assert_eq!(huge.polygon_outline().anchor_count(), 1000);
+}
+
+/// A live star saves and reads back as it was, and one read from a file has 2 to 1000 points.
+#[test]
+fn a_star_round_trips_and_its_file_count_is_clamped() {
+    let star = LiveShape::Star {
+        r1: 40.0,
+        r2: 20.0,
+        points: 7,
+        xf: Affine::translate((10.0, 20.0)),
+        radii: vec![2.0; 14],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let text = serde_json::to_string(&star).unwrap();
+    assert_eq!(serde_json::from_str::<LiveShape>(&text).unwrap(), star);
+    assert_eq!(star.label(), "Star");
+    let read = |points: u64| {
+        let json = serde_json::json!({"shape": "star", "r1": 10.0, "r2": 5.0, "points": points, "xf": [1, 0, 0, 1, 0, 0]});
+        serde_json::from_value::<LiveShape>(json).unwrap().star_points().unwrap()
+    };
+    assert_eq!([0, 2, 5, 1000, 4_000_000_000].map(read), [2, 2, 5, 1000, 1000]);
+    // Points and ratio change; the outer radius stays.
+    let mut s = star.clone();
+    s.set_points(9);
+    s.set_star_ratio(0.25);
+    assert!(matches!(&s, LiveShape::Star { r1, r2, points: 9, radii, .. } if *r1 == 40.0 && *r2 == 10.0 && *radii == vec![2.0; 18]));
+    assert_eq!(s.polygon_outline().anchor_count(), 18);
+}
+
+/// A corner list shorter than the corners holds sharp corners past its end, so a new point or
+/// side count does not give those corners the first corner's radius.
+#[test]
+fn a_short_corner_list_keeps_its_missing_corners_sharp() {
+    let mut star = LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii: vec![2.0], kinds: vec![], radii_relative: false };
+    star.set_points(6);
+    let mut want = vec![0.0; 12];
+    want[0] = 2.0;
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == want), "{star:?}");
+    let mut polygon = LiveShape::Polygon { radius: 40.0, sides: 5, xf: Affine::IDENTITY, radii: vec![2.0], kinds: vec![], radii_relative: false };
+    polygon.set_sides(6);
+    let mut want = vec![0.0; 6];
+    want[0] = 2.0;
+    assert!(matches!(&polygon, LiveShape::Polygon { radii, .. } if *radii == want), "{polygon:?}");
+}
+
+/// A corner list longer than the corners drops its entries past the old last corner, so the
+/// corners a new point count adds are sharp and keep the default kind.
+#[test]
+fn a_long_corner_list_drops_its_entries_past_the_corners() {
+    let mut radii = vec![0.0; 12];
+    radii[0] = 2.0;
+    radii[10] = 7.0;
+    radii[11] = 7.0;
+    let mut kinds = vec![CornerKind::Round; 12];
+    kinds[0] = CornerKind::Chamfer;
+    kinds[10] = CornerKind::Chamfer;
+    kinds[11] = CornerKind::Chamfer;
+    let mut star = LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii, kinds, radii_relative: false };
+    star.set_points(6);
+    let mut want_radii = vec![0.0; 12];
+    want_radii[0] = 2.0;
+    let mut want_kinds = vec![CornerKind::Round; 12];
+    want_kinds[0] = CornerKind::Chamfer;
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == want_radii), "{star:?}");
+    assert!(matches!(&star, LiveShape::Star { kinds, .. } if *kinds == want_kinds), "{star:?}");
+    // A complete list that all corners share still fills the new corners.
+    let mut star =
+        LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: Affine::IDENTITY, radii: vec![3.0; 10], kinds: vec![], radii_relative: false };
+    star.set_points(6);
+    assert!(matches!(&star, LiveShape::Star { radii, .. } if *radii == vec![3.0; 12]), "{star:?}");
 }
 
 #[test]
@@ -537,6 +610,52 @@ fn visual_of_members_unions_the_members_and_grows_by_the_group_stroke() {
     assert_eq!(g.visual_of_members([].into_iter()), None);
 }
 
+/// A group's or layer's own miter-joined stroke is measured along its members' shapes, as a
+/// path's is: a 10 pt stroke round a square reaches 5 pt past it, not the 50 pt a miter spike
+/// could reach, through nested groups and in a turned frame too. It paints nothing round a hidden
+/// member or an image.
+#[test]
+fn a_containers_own_miter_stroke_is_measured_along_its_members() {
+    use vectorcraft_color::{Color, Paint};
+    let path = |id, r: Rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    assert_eq!(stroke.outset(), 50.0, "a 10 pt miter-joined stroke can reach 50 pt");
+    let stroked = |mut n: Node| {
+        n.appearance = stroke.clone().into();
+        n
+    };
+    let square = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let around = Some(Rect::new(95.0, 95.0, 205.0, 205.0));
+    assert_eq!(stroked(Node::group(NodeId(1), vec![path(2, square)])).visual_bounds(), around, "a group");
+    let nested = Node::group(NodeId(1), vec![Arc::new(Node::group(NodeId(3), vec![path(2, square)]))]);
+    assert_eq!(stroked(nested.clone()).visual_bounds(), around, "a nested group");
+    // Measured in a turned frame, as a box square to a turned selection is.
+    let turned = stroked(nested).bounds_in(&crate::Document::new(400.0, 400.0).symbol_boxes(), Affine::rotate(std::f64::consts::FRAC_PI_2), true);
+    let want = Rect::new(-205.0, 95.0, -95.0, 205.0);
+    assert!(
+        turned.is_some_and(|b| (b.x0 - want.x0).abs() + (b.y0 - want.y0).abs() + (b.x1 - want.x1).abs() + (b.y1 - want.y1).abs() < 1e-9),
+        "{turned:?}"
+    );
+    let mut layer = Node::layer(NodeId(1), "Layer 1", LayerColor::Preset(0));
+    if let NodeKind::Layer { children, .. } = &mut layer.kind {
+        children.push(path(2, square));
+    }
+    assert_eq!(stroked(layer).visual_bounds(), around, "a layer");
+    let mut hidden = (*path(3, Rect::new(100.0, 300.0, 200.0, 400.0))).clone();
+    hidden.visible = false;
+    let image = ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: Affine::translate((500.0, 100.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let kids = vec![path(2, square), Arc::new(hidden), Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(image))))];
+    assert_eq!(stroked(Node::group(NodeId(1), kids)).visual_bounds(), Some(Rect::new(95.0, 95.0, 510.0, 400.0)), "a hidden member and an image");
+}
+
 /// Type's visual bounds grow by how far its character strokes paint past the glyphs: half the
 /// weight centred, the whole weight outside, nothing inside; scaled with the type.
 #[test]
@@ -900,4 +1019,38 @@ fn try_walk_ends_at_the_break() {
     });
     assert_eq!(flow, ControlFlow::Break(NodeId(3)));
     assert_eq!(seen, [NodeId(1), NodeId(2), NodeId(3)]);
+}
+
+/// After an edit of one node in a list of 1,000, `changed_nodes` gives that node and a new one
+/// with their counterparts, and looks a counterpart up for those two only: the 999 nodes that are
+/// the same nodes in the same places are passed over by their pointers.
+#[test]
+fn changed_nodes_looks_up_only_the_nodes_that_changed() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before: Vec<Arc<Node>> = (0..1000).map(leaf).collect();
+    let mut after = before.clone();
+    let mut edited = (*after[500]).clone();
+    edited.name = Some("edited".into());
+    after[500] = Arc::new(edited);
+    after.push(leaf(5000));
+    COUNTERPART_LOOKUPS.with(|c| c.set(0));
+    let changed: Vec<_> = changed_nodes(&before, &after).map(|(i, a, b)| (i, a.id, b.map(|b| b.id))).collect();
+    assert_eq!(changed, [(500, NodeId(500), Some(NodeId(500))), (1000, NodeId(5000), None)]);
+    assert_eq!(COUNTERPART_LOOKUPS.with(|c| c.get()), 2);
+}
+
+/// A node that moved to another place in the list is paired with itself by its id and left out
+/// when it is the same node; a changed node that moved is paired with its old node, and a node
+/// that is gone from the list gives nothing.
+#[test]
+fn changed_nodes_pairs_moved_nodes_by_id() {
+    let leaf = |id| Arc::new(Node::group(NodeId(id), vec![]));
+    let before = vec![leaf(1), leaf(2), leaf(3), leaf(4)];
+    let mut edited = (*before[0]).clone();
+    edited.locked = true;
+    let after = vec![Arc::clone(&before[2]), Arc::clone(&before[1]), Arc::new(edited)];
+    let changed: Vec<_> = changed_nodes(&before, &after).map(|(i, a, b)| (i, a.id, b.map(|b| b.id))).collect();
+    assert_eq!(changed, [(2, NodeId(1), Some(NodeId(1)))]);
+    assert!(changed_nodes(&[], &after).map(|(_, _, b)| b).all(|b| b.is_none()), "every node is new against an empty list");
+    assert_eq!(changed_nodes(&[], &after).count(), 3);
 }

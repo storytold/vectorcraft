@@ -756,7 +756,14 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
         NodeKind::Blend { .. } => {
             let b = n.reach_bounds_with(symbols)?;
             let a = live_content_reach(symbols, n);
-            vectorcraft_geom::union_opt(Some(b.inflate(a, a)), placed_blend_effect_bounds(symbols, n))
+            vectorcraft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
+        }
+        // A radial or mirror repeat rotates or reflects each copy before applying the source's
+        // geometry effects.
+        NodeKind::Repeat(_) => {
+            let b = n.visual_bounds_with(symbols)?;
+            let a = live_content_reach(symbols, n);
+            vectorcraft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
         _ => {
             let b = n.visual_bounds_with(symbols)?;
@@ -797,7 +804,7 @@ fn three_d_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Option<Rect>> {
         return None;
     }
     let doc = Some(symbols.document());
-    let art = effects::revolve_art_in(doc, n).or_else(|| effects::solid_art_in(doc, n))?;
+    let art = effects::three_d_bounds_art_in(doc, n)?;
     Some(three_d_art_bounds(symbols, &art))
 }
 
@@ -836,12 +843,13 @@ pub(crate) fn with_own_raster_reach(symbols: &SymbolBoxes, n: &Node, b: Rect) ->
     b.inflate(o, o)
 }
 
-/// `n`'s own box, type's grown to hold its glyphs ([`glyphs_box`]) and a blend's to hold its
-/// spine-placed keys and steps: what it draws when its object effects leave it as it is
-/// (Revolve builds no art from type).
+/// `n`'s own box, type's grown to hold its glyphs ([`glyphs_box`]), a blend's to hold its
+/// spine-placed keys and steps and a radial or mirror repeat's to hold its placed copies: what it
+/// draws when its object effects leave it as it is (Revolve builds no art from type).
 fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let b = match &n.kind {
-        NodeKind::Blend { .. } => vectorcraft_geom::union_opt(n.reach_bounds_with(symbols), placed_blend_effect_bounds(symbols, n)),
+        NodeKind::Blend { .. } => vectorcraft_geom::union_opt(n.reach_bounds_with(symbols), placed_live_effect_bounds(symbols, n)),
+        NodeKind::Repeat(_) => vectorcraft_geom::union_opt(n.visual_bounds_with(symbols), placed_live_effect_bounds(symbols, n)),
         _ => n.visual_bounds_with(symbols),
     }?;
     Some(match &n.kind {
@@ -850,22 +858,26 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     })
 }
 
-/// A rotated blend's effect-bearing content, measured after spine placement. Geometry effects
-/// run on the placed shapes, so their reach on the original keys need not cover what they paint.
-/// Effect-free blends keep the quick rail envelope without evaluating their steps.
-fn placed_blend_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let NodeKind::Blend { spec, .. } = &n.kind else { return None };
-    if spec.orientation != vectorcraft_doc::BlendOrientation::AlignToPath {
-        return None;
+/// A radial or mirror repeat's copies or a spine-aligned blend's steps, measured after they are
+/// rotated or reflected. Geometry effects run on the placed shapes, so their reach on the source
+/// need not cover what they paint.
+/// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
+/// steps; `n`'s own effects run on the placed whole and are measured by the caller.
+fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Blend { spec, .. } if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath => {}
+        NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Radial { .. } | vectorcraft_doc::RepeatKind::Mirror { .. }) => {}
+        _ => return None,
     }
     let mut has_effects = false;
     n.walk(&mut |c| {
-        has_effects |= has_fx(c)
-            || has_object_fx(c)
-            || match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => symbols.has_effects(symbol),
-                _ => false,
-            };
+        has_effects |= !std::ptr::eq(c, n)
+            && (has_fx(c)
+                || has_object_fx(c)
+                || match &c.kind {
+                    NodeKind::SymbolInstance { symbol, .. } => symbols.has_effects(symbol),
+                    _ => false,
+                });
     });
     if !has_effects {
         return None;

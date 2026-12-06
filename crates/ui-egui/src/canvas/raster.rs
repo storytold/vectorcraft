@@ -18,27 +18,15 @@ use super::{BodyKind, in_gesture};
 use crate::doc_windows::Win;
 use crate::{CacheKey, VectorcraftApp};
 
-/// The rendered raster `img` as an egui image. Both are premultiplied RGBA8, so its bytes are copied
-/// over whole instead of pixel by pixel, which costs milliseconds for a canvas on a large screen.
-/// A raster whose bytes don't match its size gives an empty image of that size.
-pub(crate) fn color_image(img: &vectorcraft_render::Rendered) -> egui::ColorImage {
+/// The raster `img` rendered in words ([`vectorcraft_render::Renderer::render_words`]) as an egui
+/// image, in the buffer `img` holds: a word and a [`egui::Color32`] are both four bytes aligned to
+/// four, so the pixels are not copied. A raster whose pixels don't match its size gives an empty
+/// image of that size.
+pub(crate) fn color_image_owned(img: vectorcraft_render::Rendered<Vec<u32>>) -> egui::ColorImage {
+    #[cfg(test)]
+    HANDED_OVER.with(|p| p.set(img.pixels.as_ptr() as usize));
     let size = [img.width as usize, img.height as usize];
-    let expected = size[0].saturating_mul(size[1]).saturating_mul(4);
-    if expected == img.pixels.len() {
-        let pixels: Vec<egui::Color32> = bytemuck::cast_slice(&img.pixels).to_vec();
-        egui::ColorImage::new(size, pixels)
-    } else {
-        egui::ColorImage::new(size, vec![egui::Color32::TRANSPARENT; size[0].saturating_mul(size[1])])
-    }
-}
-
-/// Convert an owned [`vectorcraft_render::Rendered`] raster directly into an [`egui::ColorImage`].
-/// Reuses the raster's heap allocation in place via zero-copy buffer casting when size and
-/// alignment permit, eliminating redundant multi-megabyte allocations on texture upload.
-pub(crate) fn color_image_owned(img: vectorcraft_render::Rendered) -> egui::ColorImage {
-    let size = [img.width as usize, img.height as usize];
-    let expected = size[0].saturating_mul(size[1]).saturating_mul(4);
-    if expected == img.pixels.len() {
+    if size[0].saturating_mul(size[1]) == img.pixels.len() {
         let pixels: Vec<egui::Color32> = bytemuck::allocation::try_cast_vec(img.pixels).unwrap_or_else(|(_, v)| bytemuck::cast_slice(&v).to_vec());
         egui::ColorImage::new(size, pixels)
     } else {
@@ -155,7 +143,7 @@ pub(crate) struct KeptFrame {
 
 /// A frame the render worker finished.
 pub(crate) struct WorkerFrame {
-    pub(crate) img: vectorcraft_render::Rendered,
+    pub(crate) img: vectorcraft_render::Rendered<Vec<u32>>,
     /// [`vectorcraft_render::FrameStats::moved`] of the renders that made the frame.
     pub(crate) moved: usize,
     /// The frame holds pixels copied from the last frame.
@@ -214,10 +202,12 @@ fn exposed_parts(w: u32, h: u32, (dx, dy): (i64, i64)) -> Option<Vec<[u32; 4]>> 
 }
 
 /// `pixels` of a `w`×`h` frame with the art moved by `(dx, dy)` device pixels. The pixels the art
-/// does not reach stay transparent.
-fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u8> {
+/// does not reach stay transparent. The result holds a pixel a word, as
+/// [`vectorcraft_render::Renderer::render_words`] returns a frame.
+fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u32> {
     let (w, h) = (i64::from(w), i64::from(h));
-    let mut out = vec![0; pixels.len()];
+    let mut words = vec![0u32; pixels.len() / 4];
+    let out: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
     let (x0, x1) = (dx.max(0), (w + dx).min(w));
     if x1 > x0 {
         for y in dy.max(0)..(h + dy).min(h) {
@@ -225,7 +215,7 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u8> 
             out[to..to + n].copy_from_slice(&pixels[from..from + n]);
         }
     }
-    out
+    words
 }
 
 /// The frame of `job` from `pixels`, the last frame's moved by the pan, and the exposed `parts`
@@ -233,12 +223,13 @@ fn moved_pixels(pixels: &[u8], w: u32, h: u32, (dx, dy): (i64, i64)) -> Vec<u8> 
 /// art in a way that depends on the frame's size ([`vectorcraft_render::FrameStats::view_sized`]).
 fn composed_frame(
     r: &mut vectorcraft_render::Renderer,
-    mut pixels: Vec<u8>,
+    mut words: Vec<u32>,
     parts: Vec<[u32; 4]>,
     job: &crate::render_worker::Job,
-) -> Option<(vectorcraft_render::Rendered, usize)> {
+) -> Option<(vectorcraft_render::Rendered<Vec<u32>>, usize)> {
     let mut moved = 0;
     let stride = job.w as usize * 4;
+    let pixels: &mut [u8] = bytemuck::cast_slice_mut(&mut words);
     for [x0, y0, x1, y1] in parts {
         let view = Affine::translate((-f64::from(x0), -f64::from(y0))) * job.view;
         let part = r.render(&job.doc, x1 - x0, y1 - y0, view, &job.opts);
@@ -252,7 +243,7 @@ fn composed_frame(
             pixels[to..to + row].copy_from_slice(line);
         }
     }
-    Some((vectorcraft_render::Rendered { width: job.w, height: job.h, pixels }, moved))
+    Some((vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: words }, moved))
 }
 
 /// Render the frame of `job`. A pan by whole device pixels copies the pixels that stay on screen
@@ -276,25 +267,32 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     });
     let reused = copied.is_some();
     let (mut img, moved) = copied.unwrap_or_else(|| {
-        let img = r.render(&job.doc, job.w, job.h, job.view, &job.opts);
+        let img = r.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
         let moved = r.stats.moved;
         (img, moved)
     });
     // A copied frame's parts draw nothing that depends on the frame's size ([`composed_frame`]).
     let view_sized = !reused && r.stats.view_sized > 0;
-    let keeps =
-        job.may_keep && moved == 0 && r.stats.view_sized == 0 && img.pixels.len() <= MAX_KEPT_BYTES && (img.width, img.height) == (job.w, job.h);
-    *kept =
-        keeps.then(|| KeptFrame { key: job.key.clone(), opts: job.opts.clone(), view: job.view, pixels: holds_pixels.then(|| img.pixels.clone()) });
+    let keeps = job.may_keep
+        && moved == 0
+        && r.stats.view_sized == 0
+        && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
+        && (img.width, img.height) == (job.w, job.h);
+    *kept = keeps.then(|| KeptFrame {
+        key: job.key.clone(),
+        opts: job.opts.clone(),
+        view: job.view,
+        pixels: holds_pixels.then(|| bytemuck::cast_slice(&img.pixels).to_vec()),
+    });
     // The kept frame stays sRGB, so the next frame's copied pixels are converted only once.
     let width = img.width;
-    crate::display_profile::convert_over(job.display.as_deref(), &mut img.pixels, width, job.view, job.key.over());
+    crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     WorkerFrame { img, moved, reused, view_sized }
 }
 
-/// Upload the art's raster directly into the canvas texture without reallocating or copying pixels;
-/// Pixel Preview's document pixels keep hard edges when magnified.
-pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorcraft_render::Rendered, pixel: bool) {
+/// Upload the art's raster into the canvas texture in the buffer it was rendered into, without
+/// copying its pixels; Pixel Preview's document pixels keep hard edges when magnified.
+pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorcraft_render::Rendered<Vec<u32>>, pixel: bool) {
     let color = color_image_owned(img);
     let options = if pixel { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
     match &mut app.canvas.texture {
@@ -311,6 +309,27 @@ pub(super) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
     let longest = size.x.max(size.y) * ppp;
     let max = max_side.clamp(1, usize::from(u16::MAX)) as f32;
     if longest.round() <= max { ppp } else { ppp * (max / longest) }
+}
+
+/// Where a frame drawn `size` points across from `min` goes on a display of `device_ppp` pixels a
+/// point: `min` moved to the nearest device pixel, the size unchanged. A canvas whose corner falls
+/// between device pixels would otherwise draw every pixel of the frame across two device pixels,
+/// and each edge in the art would show as a soft double line.
+pub(super) fn snapped_rect(min: egui::Pos2, size: egui::Vec2, device_ppp: f32) -> egui::Rect {
+    if !(device_ppp.is_finite() && device_ppp > 0.0) {
+        return egui::Rect::from_min_size(min, size);
+    }
+    let snap = |c: f32| (c * device_ppp).round() / device_ppp;
+    egui::Rect::from_min_size(pos2(snap(min.x), snap(min.y)), size)
+}
+
+/// Whether a view smooths the bitmaps it draws larger than their pixels. While Pixel Preview draws
+/// its own pixel raster, it follows File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview.
+/// This requires a document pixel larger than a screen pixel and a region within the display's texture limit.
+/// Otherwise it follows File Handling › Display Bitmaps as Anti-aliased Images. Off, each image pixel shows as
+/// a hard-edged square, in pattern tiles and placed documents too. An image marked pixelated is never smoothed (the renderer checks it).
+pub(super) fn smooth_images(prefs: &vectorcraft_engine::Prefs, pixel_preview: bool) -> bool {
+    if pixel_preview { prefs.anti_aliased_bitmaps } else { prefs.smooth_bitmaps }
 }
 
 /// Pixel Preview: the whole document pixels (x0, y0, x1, y1) under the canvas, rotated view
@@ -353,9 +372,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     // View › Pixel Preview: the art as it rasterizes, one pixel per point, while a document pixel
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
-    // File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: off, images show
-    // their pixels as they rasterize, hard-edged.
-    let smooth_images = pixel.is_none() || app.session.prefs.anti_aliased_bitmaps;
+    let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
     let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
@@ -735,6 +752,24 @@ thread_local! {
     /// frame the test finished before it lands in the wait. A test that answers the job from
     /// another thread sets [`std::time::Duration::MAX`] to wait for that answer.
     pub(crate) static TEST_FIRST_FRAME_GRACE: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    /// The address of the words the last [`color_image_owned`] on this thread was given.
+    static HANDED_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Clears what [`assert_handed_over`] checks, before the image it checks is made.
+#[cfg(test)]
+pub(crate) fn clear_handed_over() {
+    HANDED_OVER.with(|p| p.set(0));
+}
+
+/// Asserts that `image` was made by [`color_image_owned`] on this thread since
+/// [`clear_handed_over`], in the words it was given: the pixels were handed over, not copied.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn assert_handed_over(image: &egui::ColorImage, what: &str) {
+    let given = HANDED_OVER.with(std::cell::Cell::get);
+    assert!(given != 0, "{what}: the image is made from words handed over");
+    assert_eq!(image.pixels.as_ptr() as usize, given, "{what}: the image holds the words it was given, not a copy");
 }
 
 /// [`render_ms`] in unit tests: the time [`TEST_RENDER_MS`] holds.
@@ -773,9 +808,9 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
         let renderer = if plain_patch { web_patch_renderer(&mut app.canvas.web_patch_renderer) } else { &mut app.canvas.renderer };
         let part = effects.view(|| {
             if plain_patch {
-                renderer.render_plain_patch(doc, x1 - x0, y1 - y0, part_view, opts)
+                renderer.render_plain_patch_words(doc, x1 - x0, y1 - y0, part_view, opts)
             } else {
-                Some(renderer.render(doc, x1 - x0, y1 - y0, part_view, opts))
+                Some(renderer.render_words(doc, x1 - x0, y1 - y0, part_view, opts))
             }
         });
         let Some(mut part) = part else {
@@ -788,8 +823,8 @@ fn draw_changed(app: &mut VectorcraftApp, frame: &Frame, region: Option<[u32; 4]
             return false;
         }
         let width = part.width;
-        crate::display_profile::convert_over(display.as_deref(), &mut part.pixels, width, part_view, key.over());
-        let color = color_image(&part);
+        crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut part.pixels), width, part_view, key.over());
+        let color = color_image_owned(part);
         let options = if pixel.is_some() { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
         tex.set_partial([x0 as usize, y0 as usize], color, options);
         app.canvas.moved |= renderer.stats.moved > 0;
@@ -900,10 +935,10 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
         _ => {
             let t0 = monotonic_ms();
             let renderer = &mut app.canvas.renderer;
-            let mut img = effects.view(|| renderer.render(doc, w, h, view, &opts));
+            let mut img = effects.view(|| renderer.render_words(doc, w, h, view, &opts));
             effects.first_view_done();
             let width = img.width;
-            crate::display_profile::convert_over(display.as_deref(), &mut img.pixels, width, view, key.over());
+            crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, view, key.over());
             upload(app, ui.ctx(), img, pixel.is_some());
             app.canvas.key = Some(key.clone());
             app.canvas.shown = Some((doc.clone(), opts.clone()));
@@ -975,7 +1010,16 @@ fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasV
                 let old = CanvasView::new(old_rect, Point::new(k.cx, k.cy), k.zoom).rotation(rotation);
                 let a = view.to_screen(old.to_doc(old_rect.min));
                 let b = view.to_screen(old.to_doc(old_rect.max));
-                painter.image(tex.id(), egui::Rect::from_min_max(a, b), egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                // A frame shown for the view, size and pixel density it was rendered for lands on
+                // whole device pixels so its strokes stay sharp. A cached frame shown while the
+                // canvas is panned, zoomed, resized or moved to another display keeps its exact
+                // document mapping until the replacement arrives.
+                let device_ppp = painter.pixels_per_point();
+                let current = (k.ppp - device_ppp).abs() < 1e-4
+                    && (k.cx, k.cy, k.zoom) == (view.center.x, view.center.y, view.zoom)
+                    && (old_rect.size() - rect.size()).abs().max_elem() < 1.0;
+                let placed = if current { snapped_rect(a, b - a, device_ppp) } else { egui::Rect::from_min_max(a, b) };
+                painter.image(tex.id(), placed, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             }
             // The view turned after the last frame was rendered, and the worker renders the frame at
             // the new angle. Until it arrives, the last frame is drawn turned into this view: each

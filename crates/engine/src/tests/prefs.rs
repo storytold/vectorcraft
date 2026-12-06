@@ -64,6 +64,49 @@ fn set_and_get_keyboard_increment_drives_nudge() {
     assert!((b.x0 - 15.0).abs() < 1e-9);
 }
 
+/// Ctrl/Cmd+arrow (`fine`) nudges by a tenth of the keyboard increment, and Shift+Ctrl+arrow
+/// (`big` and `fine`) by one increment: art, direct-selected anchors and ruler guides, one undo
+/// step per press, and repeated fine nudges add up to whole increments.
+#[test]
+fn fine_nudge_moves_a_tenth_of_the_keyboard_increment() {
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "keyboardIncrement", "value": 5})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let x0 = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0;
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo(&s);
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    assert!((x0(&s) - 10.5).abs() < 1e-9, "{}", x0(&s));
+    assert_eq!(undo(&s), n + 1, "one undo step per press");
+    s.execute("object.nudge", &json!({"dx": -1, "dy": 0, "big": true, "fine": true})).unwrap();
+    assert!((x0(&s) - 5.5).abs() < 1e-9, "Shift+Ctrl: one increment, {}", x0(&s));
+    for _ in 0..10 {
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    }
+    assert!((x0(&s) - 10.5).abs() < 1e-9, "ten fine nudges are one increment, {}", x0(&s));
+    assert_eq!(undo(&s), n + 12);
+
+    // Direct-selected anchors.
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]]})).unwrap();
+    let p0 = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    let before = p0(&s);
+    s.execute("object.nudge", &json!({"dx": 0, "dy": 1, "fine": true})).unwrap();
+    let d = p0(&s) - before;
+    assert!(d.x.abs() < 1e-9 && (d.y - 0.5).abs() < 1e-9, "{d:?}");
+
+    // Ruler guides.
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "fine": true})).unwrap();
+    let pos = s.doc().unwrap().doc.ruler_guides()[0].pos;
+    assert!((pos - 100.5).abs() < 1e-9, "{pos}");
+
+    assert!(s.execute("object.nudge", &json!({"dx": 1, "fine": "true"})).is_err());
+}
+
 #[test]
 fn set_rejects_out_of_range_and_wrong_types() {
     let mut s = Session::new();
@@ -1264,6 +1307,22 @@ fn transform_pattern_tiles_is_the_transforms_default() {
     assert_eq!(tiles(&s), [1.0, 0.0, 0.0, 1.0, 10.0, 0.0], "the param wins");
     s.execute("object.scale", &json!({"sx": 50, "origin": [0, 0]})).unwrap();
     assert_eq!(tiles(&s), [0.5, 0.0, 0.0, 0.5, 5.0, 0.0]);
+}
+
+/// A transform of an object whose pattern is only in its linked opacity mask notes Transform
+/// Patterns in the journal too, so a replay moves the mask's tiles alike.
+#[test]
+fn transform_patterns_is_journaled_for_a_pattern_in_a_linked_mask() {
+    let mut s = new_doc();
+    // The mask art is the patterned square above the polygon.
+    let id = NodeId(s.execute("shape.polygon", &json!({"cx": 125, "cy": 125, "radius": 40, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+    let art = patterned_square(&mut s);
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [id.0, art.0]})).unwrap();
+    set_pref(&mut s, "transformPatternTiles", json!(true));
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 10, "dy": 0})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["patterns"], json!(true), "object.move");
+    s.execute("object.setLiveShape", &json!({"ids": [id.0], "polygonAngle": 20})).unwrap();
+    assert_eq!(s.journal.last().unwrap().1["patterns"], json!(true), "object.setLiveShape");
 }
 
 /// A 50 pt square at (100, 100) with a 1 pt stroke, filled with a 20 pt pattern, selected.
@@ -3045,4 +3104,29 @@ fn pixel_snapping_options_read_set_and_reset() {
     assert_eq!(partial.pixel_snap, vectorcraft_tools::PixelSnap { drawing: false, moving: true, scaling: true });
     s.execute("prefs.reset", &json!({})).unwrap();
     assert_eq!(s.execute("view.snapToPixel.options", &json!({})).unwrap(), all);
+}
+
+/// User Interface › Tool Icons is Classic by default and in preferences saved before it existed. Current,
+/// once set, is saved and read back by a new session; a value that is neither is refused and changes nothing.
+#[test]
+fn tool_icons_default_to_classic_and_current_survives_a_restart() {
+    assert_eq!(Prefs::default().ui_tool_icons, "classic");
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.ui_tool_icons, "classic");
+
+    let mut first = Session::new();
+    assert_eq!(first.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("classic"));
+    for bad in [json!("modern"), json!(""), json!(true), json!(1)] {
+        assert!(first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": bad})).is_err(), "{bad}");
+        assert_eq!(first.prefs.ui_tool_icons, "classic", "{bad} left the preference as it was");
+    }
+    first.execute("prefs.set", &json!({"key": "uiToolIcons", "value": "current"})).unwrap();
+    let saved = first.prefs.to_json();
+    assert_eq!(saved["uiToolIcons"], "current");
+
+    let mut restarted = Session::new();
+    restarted.apply_prefs(serde_json::from_value(saved).unwrap());
+    assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
+    restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+    assert_eq!(restarted.prefs.ui_tool_icons, "classic");
 }

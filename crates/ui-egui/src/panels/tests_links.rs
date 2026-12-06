@@ -203,6 +203,20 @@ fn opening_the_panel_on_the_selected_image_leaves_another_document_alone() {
     assert_eq!(h.state().ui.links.show, None, "the request is dropped");
 }
 
+/// A Show filter that hides every image titles the empty panel "No matching images", since the
+/// document still holds images; "No images" stays for a document with none.
+#[test]
+fn a_filter_that_hides_every_image_says_no_matching_images() {
+    let dir = Folder::new("empty-filter-title");
+    let (app, _, _) = app(&dir);
+    let mut h = rig(app);
+    command(&mut h, "ui.links.show", json!({"show": "missing"}));
+    assert!(shown(&h, "No matching images"), "Show Missing with nothing missing");
+    assert!(!shown(&h, "No images"), "the document holds two images");
+    command(&mut h, "ui.links.show", json!({"show": "all"}));
+    assert!(shown(&h, "linked.png") && !shown(&h, "No matching images"), "Show All lists the rows");
+}
+
 /// A frame that fetches nothing keeps the stored rows and Link Info as they are, without a copy; the
 /// two-second recheck, another first selected image and an edit each store a new cache.
 #[test]
@@ -389,6 +403,31 @@ fn a_row_in_a_stored_brushs_art_finds_its_object() {
     let found = super::links::stored_objects(doc, [row].into());
     assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [row]);
     assert!(matches!(found[0].1.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", found[0].1.kind);
+}
+
+/// The rows of a linked and an embedded image in the layer tree find their objects, and their
+/// thumbnails show the images.
+#[test]
+fn the_rows_of_images_in_the_layer_tree_have_thumbnails() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+    let dir = Folder::new("tree-thumbs");
+    let (app, linked, embedded) = app(&dir);
+    let h = rig(app);
+    let st = h.state().session.active().unwrap();
+    let doc = std::sync::Arc::new(st.doc.clone());
+    let cache = std::sync::Arc::clone(&h.state().ui.links.cache);
+    let thumbs = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let request = ThumbRequest::for_cell(24.0, 1.0);
+    for id in [linked, embedded] {
+        let node = cache.row_node(&doc, vectorcraft_doc::NodeId(id)).unwrap_or_else(|| panic!("row {id} finds its object"));
+        assert!(matches!(node.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", node.kind);
+        let key = super::layers::NodeThumb { uid: st.uid, node: vectorcraft_doc::NodeId(id) };
+        match thumbs.render(&key, &request) {
+            ThumbRender::Ready(img) => assert!(img.pixels.iter().any(|p| p.a() > 0), "row {id}'s thumbnail shows the image"),
+            ThumbRender::Later(_) => {}
+            _ => panic!("row {id}'s thumbnail is blank"),
+        }
+    }
 }
 
 #[test]
@@ -640,6 +679,94 @@ fn placement_options_dialog_sets_the_options() {
     assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
     let r = app.run("links.placementOptions", json!({"ids": [linked]})).unwrap();
     assert_eq!(r["placement"], json!({"preserve": "fit", "align": "bottomRight", "clip": false}));
+}
+
+#[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_changes() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-selection");
+    let (app, first, _) = app(&dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    let placement = |app: &mut VectorcraftApp, id: u64| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone();
+    let second_before = placement(&mut app, second);
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+
+    assert_eq!(placement(&mut app, second), second_before, "the image selected after the dialog opened keeps its options");
+    assert_eq!(placement(&mut app, first)["preserve"], json!("fit"), "OK applies to the image the dialog opened on");
+}
+
+/// Two linked images, the first with preserve `fill` and the second with `bounds`, in a window.
+fn two_links(dir: &Folder) -> (VectorcraftApp, u64, u64) {
+    let (app, first, _) = app(dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    (app, first, second)
+}
+
+fn preserve_of(app: &mut VectorcraftApp, id: u64) -> serde_json::Value {
+    app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"]["preserve"].clone()
+}
+
+#[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_is_emptied() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deselect");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("select.set", json!({"ids": []})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
+    assert_eq!(preserve_of(&mut app, first), json!("fit"));
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"));
+}
+
+#[test]
+fn placement_options_dialog_changes_nothing_when_a_link_it_opened_on_is_deleted() {
+    use craft::ui::dialog::HeldOk;
+
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deleted");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("edit.clear", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    let refused = app.dialogs().unwrap().with(|h| matches!(h.held_state(open[0].id), Some(HeldOk::Refused(_))));
+    assert!(refused, "OK is refused and the dialog stays open");
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"), "the selected image keeps its options");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "no undo step");
+}
+
+#[test]
+fn placement_options_dialog_applies_to_the_ids_it_was_given() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-ids");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({"ids": [second]})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert_eq!(preserve_of(&mut app, second), json!("fit"));
+    assert_eq!(preserve_of(&mut app, first), json!("fill"), "the selected image keeps its options");
 }
 
 #[test]
@@ -910,6 +1037,33 @@ fn unembed_writes_several_images_to_one_picked_folder() {
     assert_eq!(app.ui.status, format!("Unembedded 2 images to {picked}"));
 }
 
+/// In the document portal, which takes only the name its save panel answered, Unembed… writes
+/// nothing under a name it had to complete (`photo` for a PNG): the panel opens again in the answer's
+/// folder suggesting `photo.png`, and its answer is written and linked.
+#[test]
+fn unembed_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-portal");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    super::links::unembed(&mut app, embedded, "embedded.png");
+    picker.answer_saved(&format!("{portal}/photo"), None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["status"], "embedded", "nothing is written or linked");
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("photo.png"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert!(app.ui.status.contains("photo.png"), "{}", app.ui.status);
+    let granted = dir.0.join("photo.png").to_string_lossy().into_owned();
+    picker.answer_saved(&granted, None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["path"], granted.as_str());
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
+}
+
 #[test]
 fn switching_documents_dismisses_a_links_row_menu() {
     let dir = Folder::new("context-switched-document");
@@ -949,6 +1103,7 @@ fn switching_documents_dismisses_a_links_row_menu() {
 fn right_click_context_menu_in_links_panel() {
     let dir = Folder::new("context-menu");
     let (mut app, linked, embedded) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
 
     let revealed: Rc<RefCell<Vec<String>>> = Rc::default();
     let rev = revealed.clone();

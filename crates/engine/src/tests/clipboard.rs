@@ -847,6 +847,87 @@ fn pie_legend_labels_follow_wedges_that_take_the_documents_swatch() {
     assert_eq!(north, Some(Paint::solid(Color::WHITE)), "in an opacity mask");
 }
 
+/// A pie in the art of a symbol or a pattern that a paste brings in follows the document's swatch as a pasted pie does:
+/// with Merge, its legend label in the wedge that turned dark is white, and pasting again uses the symbol or pattern the
+/// first paste added. With Add the label stays black.
+#[test]
+fn pie_legend_labels_in_a_pasted_symbol_or_pattern_follow_wedges_that_take_the_documents_swatch() {
+    let csv = ",North,South\nP,1,1";
+    /// A pie with Legends in Wedges whose first wedge is filled with the global swatch "Brand", light yellow.
+    fn branded_pie(s: &mut Session, csv: &str) -> NodeId {
+        if doc(s).swatch("Brand").is_none() {
+            s.execute("swatch.new", &json!({"name": "Brand", "color": "#ffff66", "global": true})).unwrap();
+        }
+        let g = id_of(&s.execute("graph.create", &json!({"type": "pie", "x": 50, "y": 50, "width": 200, "height": 200, "csv": csv})).unwrap());
+        s.execute("graph.setType", &json!({"id": g.0, "pieLegend": "wedges"})).unwrap();
+        let mut wedges = vec![];
+        for c in node(s, g).children().unwrap().iter().filter(|c| c.extras().series_index == Some(0)) {
+            c.walk(&mut |m| {
+                if matches!(m.kind, NodeKind::Path { .. }) {
+                    wedges.push(m.id.0);
+                }
+            });
+        }
+        assert!(!wedges.is_empty());
+        s.execute("paint.setFill", &json!({"ids": wedges, "swatch": "Brand"})).unwrap();
+        s.execute("graph.setData", &json!({"id": g.0, "csv": csv})).unwrap();
+        g
+    }
+    /// The fill of the legend label that says `name` in `art`.
+    fn label_in(art: &[std::sync::Arc<Node>], name: &str) -> Paint {
+        let mut out = None;
+        for a in art {
+            a.walk(&mut |n| {
+                if let NodeKind::Text(t) = &n.kind
+                    && t.plain_text() == name
+                {
+                    out = Some(t.first_style().fill.clone());
+                }
+            });
+        }
+        out.unwrap()
+    }
+    let symbol_art = |s: &Session| vec![doc(s).symbols.iter().find(|x| x.name == "Chart").unwrap().art.clone()];
+    let pattern_art = |s: &Session| doc(s).pattern("Chart").unwrap().art.clone();
+
+    let mut s = session();
+    let g = branded_pie(&mut s, csv);
+    sel(&mut s, &[g]);
+    let instance = id_of(&s.execute("symbol.new", &json!({"name": "Chart"})).unwrap());
+    assert_eq!(label_in(&symbol_art(&s), "North"), Paint::solid(Color::BLACK), "black on the light wedge");
+    copy(&mut s, &[instance]);
+    for (choice, north) in [("merge", Color::WHITE), ("add", Color::BLACK)] {
+        new_doc(&mut s);
+        s.execute("swatch.new", &json!({"name": "Brand", "color": "#202020", "global": true})).unwrap();
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        assert_eq!(label_in(&symbol_art(&s), "North"), Paint::solid(north), "symbol {choice}");
+        assert_eq!(label_in(&symbol_art(&s), "South"), Paint::solid(Color::BLACK), "symbol {choice}");
+        // Pasting again uses the symbol the first paste added.
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        let names: Vec<&str> = doc(&s).symbols.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Chart"], "symbol {choice}");
+    }
+
+    let mut s = session();
+    let g = branded_pie(&mut s, csv);
+    s.execute("object.pattern.make", &json!({"name": "Chart", "edit": false, "ids": [g.0]})).unwrap();
+    assert_eq!(label_in(&pattern_art(&s), "North"), Paint::solid(Color::BLACK), "black on the light wedge");
+    let r = rect(&mut s, 300.0, 300.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Chart"})).unwrap();
+    copy(&mut s, &[r]);
+    for (choice, north) in [("merge", Color::WHITE), ("add", Color::BLACK)] {
+        new_doc(&mut s);
+        s.execute("swatch.new", &json!({"name": "Brand", "color": "#202020", "global": true})).unwrap();
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        assert_eq!(label_in(&pattern_art(&s), "North"), Paint::solid(north), "pattern {choice}");
+        assert_eq!(label_in(&pattern_art(&s), "South"), Paint::solid(Color::BLACK), "pattern {choice}");
+        // Pasting again uses the pattern the first paste added.
+        s.execute("edit.paste", &json!({"swatchConflict": choice})).unwrap();
+        let names: Vec<&str> = doc(&s).patterns.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Chart"], "pattern {choice}");
+    }
+}
+
 /// A two-line legend label in a narrow dark wedge, whose text sits off the wedge's middle line, stays white when its graph
 /// is pasted without formatting.
 #[test]
@@ -1787,6 +1868,51 @@ fn front_and_back_beside_a_compound_paths_member_go_beside_the_compound_path() {
     sel(&mut s, &[before[0]]);
     let path = ids_of(&s.execute("edit.pasteInFront", &json!({})).unwrap());
     assert_eq!(members(&s), [before[0], path[0], before[1]]);
+}
+
+/// The ids of `n`, its members and its opacity-mask art, in depth.
+fn ids_in(n: &Node, out: &mut Vec<NodeId>) {
+    out.push(n.id);
+    n.children().into_iter().flatten().for_each(|c| ids_in(c, out));
+    if let Some(m) = n.extras().mask.as_deref() {
+        ids_in(&m.art, out);
+    }
+}
+
+#[test]
+fn a_copied_member_of_a_compound_path_pastes_with_its_transparency_and_opacity_mask() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let b = rect(&mut s, 10.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let c = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let art = rect(&mut s, 5.0, 5.0, 20.0, 20.0);
+    sel(&mut s, &[c, art]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.setOpacityMask", &json!({"ids": [c.0], "invert": true})).unwrap();
+    let set = json!({"ids": [c.0], "opacity": 30, "blend": "screen", "isolate": true, "knockout": "on"});
+    s.execute("object.setProps", &set).unwrap();
+    let member = node(&s, c).children().unwrap()[0].id;
+    copy(&mut s, &[member]);
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(pasted.len(), 1);
+    let p = node(&s, pasted[0]);
+    assert!(matches!(p.kind, NodeKind::Path { .. }), "the member pastes as a path");
+    assert!((p.opacity - 0.3).abs() < 1e-6, "opacity {}", p.opacity);
+    assert_eq!(p.blend, vectorcraft_color::BlendMode::Screen);
+    assert!(p.isolate, "Isolate Blending");
+    assert_eq!(p.knockout, vectorcraft_doc::Knockout::On, "Knockout Group");
+    let m = p.extras().mask.as_deref().expect("the pasted path has the compound path's opacity mask");
+    assert!(m.invert, "Invert Mask comes along");
+    assert_ne!(m.art.id, art, "the pasted mask art has an id of its own");
+    // Every id in the document, mask art included, is used once.
+    let mut ids = vec![];
+    doc(&s).layers.iter().for_each(|l| ids_in(l, &mut ids));
+    let count = ids.len();
+    ids.sort_by_key(|i| i.0);
+    ids.dedup();
+    assert_eq!(ids.len(), count, "ids are unique");
 }
 
 #[test]

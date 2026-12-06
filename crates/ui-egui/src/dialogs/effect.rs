@@ -286,6 +286,8 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
         super::effect_rows::clamp_blur_center(&mut values);
     } else if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::preset_of(&mut values);
+    } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
+        super::halftone::canonical_style(&mut values);
     }
     values
 }
@@ -350,9 +352,14 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     // Free Distort's Reset puts the corners back on the box, wherever they were when it opened.
     let reset_to = (id == super::free_distort::FREE_DISTORT)
         .then(|| form::fields_of(&rows, &Map::from_iter([("corners".to_string(), json!(super::free_distort::IDENTITY))])));
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, "effect", fields, move |f| {
         let rows = effect_params(&cx, f);
         let dialog = ParamDialog::new("effect", title.clone(), rows).values(Bind::bound(f)).previews(true);
+        let dialog = match canvas {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        };
         let dialog = match &reset_to {
             Some(target) => dialog.reset_to(target.clone()),
             None => dialog,
@@ -701,6 +708,55 @@ mod tests {
     }
 
     #[test]
+    fn drop_shadow_opacity_is_a_bounded_percentage() {
+        use crate::dialogs::tests::{frame, settle};
+
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        app.run("effect.dialog", json!({"effect": DROP_SHADOW})).unwrap();
+        settle(&mut app);
+        let output = frame(&mut app, vec![]);
+        let update = output.platform_output.accesskit_update.unwrap();
+        let (_, opacity) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|label| label.starts_with("Opacity")) && node.numeric_value() == Some(75.0))
+            .expect("the opacity number field");
+        assert!(opacity.value().is_some_and(|value| value.ends_with('%')));
+        assert_eq!((opacity.min_numeric_value(), opacity.max_numeric_value()), (Some(0.0), Some(100.0)));
+
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+        let original_offsets = (number(&mut app, "x"), number(&mut app, "blur"));
+        for (bound, outside) in [(0.0, -5.0), (100.0, 125.0)] {
+            set(&mut app, "opacity", json!(bound));
+            let result = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "opacity", json!(outside)));
+            assert!(result.is_err(), "out-of-range opacity {outside}");
+            assert_eq!(number(&mut app, "opacity"), Some(bound));
+        }
+        set(&mut app, "opacity", json!(40.5));
+        ok(&mut app);
+        let stored = params(&app, node);
+        assert_eq!(stored["opacity"].as_f64(), Some(40.5));
+        assert_eq!((stored["x"].as_f64(), stored["blur"].as_f64()), original_offsets);
+        app.run("effect.dialog", json!({"effect": DROP_SHADOW, "index": 0})).unwrap();
+        assert_eq!(number(&mut app, "opacity"), Some(40.5));
+    }
+
+    #[test]
+    fn halftone_dialog_normalizes_stored_style_case() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+        app.run("effect.apply", json!({"ids": [node], "effect": effect, "item": null, "params": {"style": "GRIDDOTS"}})).unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+        let open = app.effect_dialogs.effect.as_ref().unwrap();
+        assert_eq!(open.opened["style"], json!("gridDots"));
+        assert_eq!(fields(&app, id(&app)).text("style"), Some("gridDots"));
+    }
+
+    #[test]
     fn edit_and_add_new_still_open_after_an_idle_effect_prompt() {
         for (choice, editing) in [("proceed", true), ("alternate", false)] {
             let mut app = app();
@@ -752,17 +808,17 @@ mod tests {
         assert_eq!((pa["detail"].as_f64(), pb["detail"].as_f64()), (Some(3.0), Some(8.0)), "each keeps its untouched value");
     }
 
-    /// Zig Zag's Ridges per segment and Roughen's Detail are counts: their rows show no percent sign, while Size
-    /// with Relative, a share of the object's size, shows one.
+    /// Zig Zag's Ridges per segment is a plain count and Roughen's Detail a count per inch: neither row shows a
+    /// percent sign, while Size with Relative, a share of the object's size, shows one.
     #[test]
-    fn zig_zag_ridges_and_roughen_detail_show_no_percent_sign() {
+    fn zig_zag_ridges_and_roughen_detail_show_their_count_units() {
         use craft::ui::runtime::env::UnitKind;
         let app = app();
-        for (effect, key) in [("distort.zigZag", "ridges"), ("distort.roughen", "detail")] {
+        for (effect, key, expected) in [("distort.zigZag", "ridges", None), ("distort.roughen", "detail", Some(UnitKind::PerInch))] {
             let cx = EffectCx::new(&app, effect, false);
             let rows = super::super::effect_rows::distort(&cx, &DialogFields::new());
             let unit = |k: &str| rows.iter().find(|p| p.key == k).map(|p| p.unit);
-            assert_eq!(unit(key), Some(None), "{effect} {key}");
+            assert_eq!(unit(key), Some(expected), "{effect} {key}");
             assert_eq!(unit("size"), Some(Some(UnitKind::Percent)), "{effect} size");
         }
     }
@@ -1165,6 +1221,29 @@ mod tests {
         assert_eq!(params(&app, node)["size"], 12.0);
         ok(&mut app);
         assert_eq!(params(&app, node)["size"], 12.0);
+    }
+
+    #[test]
+    fn a_new_graphics_context_rolls_back_the_old_effect_preview_and_keeps_the_new_opening() {
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        standalone_effect_source(&mut app);
+        effect_frame(&mut app);
+        assert_eq!(params(&app, node)["size"], 16.0);
+        let history = steps(&app);
+
+        app.adopt_context(&crate::testing::ui_context());
+        effect_frame(&mut app);
+        assert!(!app.session.in_interaction(), "the old context's effect preview is still running");
+        assert!(app.effect_dialogs.effect.is_none());
+        assert!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects.is_empty());
+
+        standalone_effect_source(&mut app);
+        effect_frame(&mut app);
+        assert!(app.effect_dialogs.effect.is_some(), "the old opening's Cancel removed the new opening");
+        ok(&mut app);
+        assert_eq!(params(&app, node)["size"], 16.0);
+        assert_eq!(steps(&app), history + 1);
     }
 
     #[test]

@@ -5,10 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bytecode::CodeKind;
-use crate::heap::{Func, HIDDEN, Object, Prop, key};
+use crate::heap::{Class, Func, HIDDEN, Object, Prop, key};
 use crate::interp::{Abrupt, CompileError, Interp};
+use crate::module::{LinkFail, ModuleLimits, ModuleLoader};
 use crate::value::Value;
 use crate::{Options, SyntaxError};
+
+fn internal_error(message: &str) -> RunError {
+    RunError { kind: RunErrorKind::Internal, message: message.to_string(), line: 0, column: 0, authored: false }
+}
 
 /// The limits a run is held to. Reaching one ends the run with [`RunErrorKind::Limit`]; scripts
 /// cannot catch it, and their `finally` blocks do not run.
@@ -204,6 +209,17 @@ impl Realm {
         Self::with_options(Options::default(), Limits::default())
     }
 
+    /// A realm whose `Math.random` starts from the seed made of `os`, as if the OS random source
+    /// had returned it. The realm is made by [`Realm::new`], so its seed comes through the same
+    /// path as any other realm's.
+    #[cfg(test)]
+    pub(crate) fn with_os_random(os: Result<u64, getrandom::Error>) -> Self {
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(Some(os)));
+        let realm = Self::new();
+        crate::interp::TEST_OS_RANDOM.with(|c| c.set(None));
+        realm
+    }
+
     /// A realm whose scripts (and the source given to `eval` and `Function`) are read with
     /// `options`; [`Options::max_source_units`] caps the source parsed in one run, all of it
     /// counted together.
@@ -248,13 +264,36 @@ impl Realm {
     /// Sets [`Options::es2015`] for the next runs, and for the code they evaluate. The `let` and
     /// `const` names earlier runs declared stay visible when it is turned off. A run begun with
     /// [`Realm::start`] that is still going keeps the language it started with for the code it
-    /// evaluates; the new one applies once it ends.
+    /// evaluates; the new one applies once it ends. A realm made without the option gets `Proxy`
+    /// and `Reflect` at its first run with it, and keeps them when it is turned off.
     pub fn set_es2015(&mut self, es2015: bool) {
         if self.is_running() || self.interp.waiting {
             self.interp.next_es2015 = Some(es2015);
+            if !es2015 {
+                self.interp.next_es2017 = Some(false);
+            }
         } else {
             self.interp.next_es2015 = None;
+            self.interp.next_es2017 = None;
             self.interp.set_es2015(es2015);
+        }
+    }
+
+    /// Sets [`Options::es2017`] for the next runs, and for the code they evaluate; on, it also
+    /// sets [`Options::es2015`]. Async functions an earlier run made keep running when it is
+    /// turned off. Call [`Realm::add_es2015`] too in a realm made without either option, since
+    /// an async function needs `Promise`. Like [`Realm::set_es2015`], it applies once a run that
+    /// is still going ends.
+    pub fn set_es2017(&mut self, es2017: bool) {
+        if self.is_running() || self.interp.waiting {
+            self.interp.next_es2017 = Some(es2017);
+            if es2017 {
+                self.interp.next_es2015 = Some(true);
+            }
+        } else {
+            self.interp.next_es2015 = None;
+            self.interp.next_es2017 = None;
+            self.interp.set_es2017(es2017);
         }
     }
 
@@ -287,6 +326,78 @@ impl Realm {
     /// Compiles `source` and readies the realm for a run.
     fn compile(&mut self, source: &str) -> Result<std::rc::Rc<crate::bytecode::Code>, RunError> {
         self.end();
+        self.reset_run()?;
+        let interp = &mut self.interp;
+        let strict = interp.options.strict;
+        interp.evaluated = next_tag(interp.evaluated);
+        self.script_tag = interp.evaluated;
+        interp.source_tag = self.script_tag;
+        let code = interp.encode_source(source).and_then(|units| interp.compile_source(&units, strict, CodeKind::Global));
+        interp.source_tag = UNKNOWN_SOURCE;
+        match code {
+            Ok(code) => Ok(code),
+            Err(CompileError::Syntax(e)) => {
+                interp.error_tag = self.script_tag;
+                Err(e.into())
+            }
+            Err(CompileError::Internal(m)) => Err(RunError { kind: RunErrorKind::Internal, message: m, line: 0, column: 0, authored: false }),
+        }
+    }
+
+    /// Begins a run of the module `key` with `source` (ECMA-262 2015 section 15.2), which
+    /// [`Realm::advance`] carries on as it does a script [`Realm::start`] began. `load` gives each
+    /// module a module imports ([`ModuleLoader`]). Every module is loaded, parsed and linked before
+    /// any runs, so a syntax error, an import of a missing or ambiguous export, a module `load`
+    /// cannot give or a module past `limits` ends the run here, with no code run. The first module
+    /// has [`Realm::script_tag`] as its source's tag, and each module loaded after it the next tag,
+    /// in the order `load` first gave their sources, as the sources an evaluator gives during a run
+    /// take theirs. A realm without [`Options::es2015`] runs no module: that is a syntax error.
+    /// A paused or waiting run ends before loading; its globals remain available.
+    pub fn start_module(&mut self, key: &str, source: &str, limits: ModuleLimits, load: &mut ModuleLoader<'_>) -> Result<(), RunError> {
+        self.end();
+        self.reset_run()?;
+        if !self.interp.options.es2015 {
+            let message = "modules need ECMAScript 2015; this script runs ECMAScript 5".to_string();
+            return Err(RunError { kind: RunErrorKind::Syntax, message, line: 0, column: 0, authored: false });
+        }
+        let interp = &mut self.interp;
+        interp.evaluated = next_tag(interp.evaluated);
+        self.script_tag = interp.evaluated;
+        let marks = (interp.temp_envs_mark(), interp.temp_roots_mark(), interp.temp_codes_mark());
+        let linked = crate::module::link(interp, key, source, self.script_tag, limits, load);
+        let pushed = match linked {
+            Ok(modules) => interp.push_module_frames(&modules).map_err(LinkFail::Run),
+            Err(fail) => Err(fail),
+        };
+        let interp = &mut self.interp;
+        interp.drop_temp_envs(marks.0);
+        interp.drop_temp_roots(marks.1);
+        interp.drop_temp_codes(marks.2);
+        match pushed {
+            Ok(()) => Ok(()),
+            Err(LinkFail::Syntax { tag, error }) => {
+                self.interp.error_tag = tag;
+                Err(error.into())
+            }
+            Err(LinkFail::At { tag, line, column, abrupt }) => {
+                let e = self.outcome(Err(abrupt)).err();
+                self.interp.error_tag = tag;
+                Err(e.map_or_else(|| internal_error("a module failed without an error"), |e| RunError { line, column, ..e }))
+            }
+            Err(LinkFail::Run(abrupt)) => self.outcome(Err(abrupt)).map(drop),
+        }
+    }
+
+    /// Runs the module `key` with `source` to its end ([`Realm::start_module`]), drains its queued
+    /// Promise jobs, and returns `undefined`.
+    pub fn run_module(&mut self, key: &str, source: &str, limits: ModuleLimits, load: &mut ModuleLoader<'_>) -> Result<JsValue, RunError> {
+        self.start_module(key, source, limits, load)?;
+        let result = self.interp.execute().and_then(|value| self.interp.drain_jobs(value));
+        self.outcome(result)
+    }
+
+    /// Readies the realm for a run: its state from the last run cleared and its fuel filled.
+    fn reset_run(&mut self) -> Result<(), RunError> {
         self.script_tag = UNKNOWN_SOURCE;
         self.rejections = (Vec::new(), 0);
         let interp = &mut self.interp;
@@ -303,8 +414,11 @@ impl Realm {
         interp.host_abort = None;
         interp.waiting = false;
         interp.waiting_hosted = false;
+        interp.answer_throws = false;
         interp.constructing = false;
         interp.resuming = None;
+        interp.again = None;
+        crate::scriptui::end_run(interp);
         interp.error_tag = UNKNOWN_SOURCE;
         interp.thrown_mark = None;
         interp.finally_marks.clear();
@@ -327,20 +441,19 @@ impl Realm {
             };
         }
         let interp = &mut self.interp;
-        let strict = interp.options.strict;
-        interp.evaluated = next_tag(interp.evaluated);
-        self.script_tag = interp.evaluated;
-        interp.source_tag = self.script_tag;
-        let code = interp.encode_source(source).and_then(|units| interp.compile_source(&units, strict, CodeKind::Global));
-        interp.source_tag = UNKNOWN_SOURCE;
-        match code {
-            Ok(code) => Ok(code),
-            Err(CompileError::Syntax(e)) => {
-                interp.error_tag = self.script_tag;
-                Err(e.into())
-            }
-            Err(CompileError::Internal(m)) => Err(RunError { kind: RunErrorKind::Internal, message: m, line: 0, column: 0, authored: false }),
+        // A realm made without `Options::es2015` gets `Proxy` and `Reflect` at its first run with it.
+        if interp.options.es2015
+            && let Err(e) = crate::builtins::install_es2015(interp)
+        {
+            interp.temp_roots.clear();
+            let (kind, message) = match e {
+                Abrupt::Limit(kind) => (RunErrorKind::Limit(kind), format!("limit reached: {kind:?}")),
+                Abrupt::Throw(v) => (RunErrorKind::Internal, format!("Proxy and Reflect could not be installed: {}", interp.describe(&v))),
+                Abrupt::Internal(m) => (RunErrorKind::Internal, format!("Proxy and Reflect could not be installed: {m}")),
+            };
+            return Err(RunError { kind, message, line: 0, column: 0, authored: false });
         }
+        Ok(())
     }
 
     /// The end of a run: its completion value or error, with the interpreter's stacks emptied.
@@ -356,21 +469,27 @@ impl Realm {
         // A generator whose body was running when the run ended cannot go on.
         let running: Vec<_> = interp.frames.iter().filter_map(|f| f.generator).collect();
         running.into_iter().for_each(|g| interp.end_generator(Some(g)));
-        interp.frames.clear();
+        interp.clear_frames();
         interp.temp_roots.clear();
         interp.join_stack.clear();
         interp.waiting = false;
         interp.waiting_hosted = false;
+        interp.answer_throws = false;
         interp.constructing = false;
         interp.resuming = None;
+        interp.again = None;
+        crate::scriptui::end_run(interp);
         interp.passing = Value::Undefined;
         interp.end_jobs(result.is_ok());
         if let Some(es2015) = interp.next_es2015.take() {
             interp.set_es2015(es2015);
         }
+        if let Some(es2017) = interp.next_es2017.take() {
+            interp.set_es2017(es2017);
+        }
         match result {
             Ok(v) => {
-                self.rejections = interp.take_unhandled();
+                self.rejections = interp.unhandled();
                 Ok(interp.to_js_value(&v))
             }
             Err(Abrupt::Throw(v)) => {
@@ -499,8 +618,10 @@ impl Realm {
     /// Gives the call that waits ([`crate::HostError::Wait`]) its result `d`; the next
     /// [`Realm::advance`] goes on from there. When a built-in such as `File.openDialog` made the
     /// call, the built-in takes `d` first and gives its own result, and what it throws is thrown
-    /// at its call. A result past the heap limit ends the run with that
-    /// limit, and with no call waiting this gives an internal error.
+    /// at its call. A result that cannot be read as a value, such as one nested too deep, is
+    /// thrown at the call as an immediate result would be, and the built-in does not get it. A
+    /// result past the heap limit ends the run with that limit, and with no call waiting this gives
+    /// an internal error.
     pub fn answer(&mut self, d: crate::Data) -> Result<(), RunError> {
         let interp = &mut self.interp;
         if !interp.waiting {
@@ -517,10 +638,28 @@ impl Realm {
         let hosted = std::mem::take(&mut interp.waiting_hosted);
         // The value on top of the stack stood in for the result.
         let written = if hosted { interp.write_hosted(d) } else { interp.write_data(d, 0, false) };
-        let r = written.and_then(|v| {
-            interp.stack.pop();
-            interp.push(v)
-        });
+        let r = match written {
+            // An answer that cannot be read as a value (too deep, too many entries, a stale host
+            // reference) is thrown at the call, where the script can catch it, and a built-in
+            // that waited with the call does not get it: it fails as when its host call throws. A
+            // stop its failure gives (an Abort from the host) ends the run before the error is
+            // thrown.
+            Err(Abrupt::Throw(thrown)) => {
+                interp.stack.pop();
+                let stop = match interp.resuming.take() {
+                    Some(r) => r.fail(interp, &thrown),
+                    None => Ok(()),
+                };
+                stop.and_then(|()| {
+                    interp.answer_throws = true;
+                    interp.push(thrown)
+                })
+            }
+            written => written.and_then(|v| {
+                interp.stack.pop();
+                interp.push(v)
+            }),
+        };
         match r {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),
@@ -545,16 +684,17 @@ impl Realm {
         self.interp.script_name = name;
     }
 
-    /// Which source the last error's `line` and `column` are in: 0 for the script last given to
-    /// [`Realm::run`] or [`Realm::start`], `n` for the `n`th source a
-    /// [`crate::HostItem::Evaluator`] gave since then, and [`UNKNOWN_SOURCE`] otherwise, which
-    /// includes code from an earlier script and from the sources given during its run.
+    /// Which source the last error's `line` and `column` are in: 0 for the most recent script or
+    /// module entry source. Later sources are numbered from 1 as tags are assigned: modules in
+    /// load order, then sources a [`crate::HostItem::Evaluator`] gives. Module execution order
+    /// can differ from load order. A script run without modules numbers only evaluator sources.
+    /// [`UNKNOWN_SOURCE`] includes code from earlier runs and their module or evaluator sources.
     pub fn error_source(&self) -> u32 {
         self.source_of(self.interp.error_tag)
     }
 
     /// The source tag of the code the last error's `line` and `column` are in, which stays the same
-    /// from run to run: each script given to [`Realm::run`] or [`Realm::start`] and each source a
+    /// from run to run: each script or module entry, each dependency loaded, and each source a
     /// [`crate::HostItem::Evaluator`] gives gets the next tag, so a function an earlier script
     /// defined has its script's tag. [`UNKNOWN_SOURCE`] for code that `eval` or `Function`
     /// compiled, an error with no place, and sources given once the tags are used up.
@@ -562,9 +702,10 @@ impl Realm {
         self.interp.error_tag
     }
 
-    /// The source tag ([`Realm::error_tag`]) of the script the last [`Realm::run`] or
-    /// [`Realm::start`] compiled; the `n`th source an evaluator gave during that run has this tag
-    /// plus `n`. [`UNKNOWN_SOURCE`] when that call compiled nothing.
+    /// The source tag ([`Realm::error_tag`]) of the most recent script or module entry source.
+    /// Dependency modules receive subsequent tags in load order, followed by evaluator sources
+    /// as they are given. A script run without modules assigns subsequent tags only to evaluator
+    /// sources. [`UNKNOWN_SOURCE`] when no entry tag has been assigned or the tags are used up.
     pub fn script_tag(&self) -> u32 {
         self.script_tag
     }
@@ -599,6 +740,66 @@ impl Realm {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),
         }
+    }
+
+    /// Adds ScriptUI's global constructor `Window` ([`crate::scriptui`]), whose dialogs the host
+    /// functions in `items` show: `open` and `wait`, each given the dialog's description, and
+    /// `end`, given the result of `show()` and whether `show()` ended normally. A run that ends
+    /// while `show()` waits for `wait`'s answer, because it is stopped or the host does not resume
+    /// it, ends without a call to `end`: the host releases what it holds for the dialog when the run
+    /// ends, and does not wait for `end`.
+    pub fn define_script_ui(&mut self, items: Vec<(String, crate::HostItem)>) -> Result<(), RunError> {
+        match crate::scriptui::install(&mut self.interp, items) {
+            Ok(()) => Ok(()),
+            Err(e) => self.outcome(Err(e)).map(drop),
+        }
+    }
+
+    /// Gives the host's `paletteUpdate` the controls of each ScriptUI palette this realm keeps, as
+    /// the run that just ended left them; nothing when it keeps none. A getter it reads runs in the
+    /// run's fuel, at most [`Realm::set_unbroken_fuel`] of it, as a nested run that cannot pause
+    /// does; what it throws ends the run. The promise jobs a getter queues run in the same fuel,
+    /// and the host then gets the controls once more ([`crate::scriptui::refresh`]). The run's
+    /// report of unhandled rejections ([`Realm::unhandled_rejections`]) is then made again: it
+    /// takes in the rejections of those jobs and leaves out a run's rejection that a getter or a
+    /// job gave a handler.
+    pub fn refresh_script_ui(&mut self) -> Result<(), RunError> {
+        let interp = &mut self.interp;
+        let total = interp.fuel;
+        let cap = self.unbroken_fuel.min(total);
+        interp.fuel = cap;
+        let r = crate::scriptui::refresh(interp);
+        let used = cap - interp.fuel;
+        interp.fuel = total - used;
+        match r {
+            Ok(()) => {
+                self.rejections = self.interp.unhandled();
+                Ok(())
+            }
+            // A refresh that fails reports no rejection, as after any failed run.
+            Err(Abrupt::Limit(LimitKind::Fuel)) if total > cap => {
+                self.rejections = (Vec::new(), 0);
+                self.outcome(Err(Abrupt::Limit(LimitKind::Unbroken))).map(drop)
+            }
+            Err(e) => {
+                self.rejections = (Vec::new(), 0);
+                self.outcome(Err(e)).map(drop)
+            }
+        }
+    }
+
+    /// [`Realm::refresh_script_ui`] after a run that failed: what the refresh throws is dropped,
+    /// and the run's error keeps its place ([`Realm::error_source`], [`Realm::error_mark`]) and
+    /// its thrown value. The report of unhandled rejections stays empty, as after any failed run.
+    pub fn refresh_script_ui_after_error(&mut self) {
+        let (tag, mark) = (self.interp.error_tag, self.interp.error_mark);
+        let thrown = self.interp.last_thrown.clone();
+        let rejections = std::mem::take(&mut self.rejections);
+        let _ = self.refresh_script_ui();
+        self.interp.error_tag = tag;
+        self.interp.error_mark = mark;
+        self.interp.last_thrown = thrown;
+        self.rejections = rejections;
     }
 
     /// Adds the global constructors `File` and `Folder`, whose file system work the host functions
@@ -638,6 +839,7 @@ impl Realm {
     /// prototype holds its members, and the global objects `instances`, each made from the
     /// [`crate::host_ref`] given. Prototypes and constructors are frozen; the instances cannot be
     /// replaced. A heap too small for them ends with the error the realm's next run would give.
+    /// A call that fails adds none of its classes or instances, and can be made again.
     pub fn define_host_classes(&mut self, classes: Vec<crate::HostClass>, instances: Vec<(String, crate::Data)>) -> Result<(), RunError> {
         match crate::host_classes::install(&mut self.interp, classes, instances) {
             Ok(()) => Ok(()),
@@ -663,6 +865,11 @@ impl Realm {
     pub fn reset_folder_current(&mut self) -> Result<(), RunError> {
         self.interp.last_thrown = Value::Undefined;
         self.interp.last_error = Value::Null;
+        for id in std::mem::take(&mut self.interp.host_file_objects) {
+            if let Class::Host(host) = &mut self.interp.object_mut(id).map_err(|_| internal_error("missing host file object"))?.class {
+                host.files.clear();
+            }
+        }
         match crate::file_classes::reset_current(&mut self.interp) {
             Ok(()) => Ok(()),
             Err(e) => self.outcome(Err(e)).map(drop),

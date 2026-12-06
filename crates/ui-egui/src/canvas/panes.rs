@@ -19,7 +19,7 @@ use serde_json::json;
 use vectorcraft_geom::{Affine, Point};
 
 use super::BodyKind;
-use super::raster::{backdrop, cache_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key};
+use super::raster::{backdrop, cache_key, frame_options, frame_ppp, frame_view, pixel_region, placed_key, plugin_key, smooth_images, snapped_rect};
 use crate::doc_windows::Win;
 use crate::state::View;
 use crate::{CacheKey, VectorcraftApp};
@@ -101,11 +101,6 @@ pub struct Panes {
     /// panes drawn so far, by window, with their layers. Their drop catchers show after the current window's body
     /// ([`super::drops::show`]).
     pub(crate) drops: Option<Vec<(Win, egui::Rect, egui::LayerId)>>,
-    /// Art released over a pane in the frame the pointer reached it, applied after the current window's body.
-    pub(crate) released: Option<(Win, super::drops::Dropped)>,
-    /// The `(uid, revision)` of the document whose carried art was released this pass, before the release gave up its
-    /// move: the drop catchers that run after the release still take that art.
-    pub(crate) released_from: Option<(u64, u64)>,
 }
 
 impl Panes {
@@ -128,10 +123,10 @@ fn render_pane(
     display: Option<&craft::color_ui::display::DisplayTransform>,
     cms: Arc<vectorcraft_color::cms::Cms>,
     over: Option<(&crate::display_profile::Backdrop, f64)>,
-) -> vectorcraft_render::Rendered {
-    let mut img = vectorcraft_color::cms::with_active(cms, || r.render(doc, w, h, view, opts));
+) -> vectorcraft_render::Rendered<Vec<u32>> {
+    let mut img = vectorcraft_color::cms::with_active(cms, || r.render_words(doc, w, h, view, opts));
     let width = img.width;
-    crate::display_profile::convert_over(display, &mut img.pixels, width, view, over);
+    crate::display_profile::convert_over(display, bytemuck::cast_slice_mut(&mut img.pixels), width, view, over);
     img
 }
 
@@ -141,6 +136,7 @@ impl PaneSource {
     pub(super) fn new(app: &mut VectorcraftApp, ctx: &egui::Context, w: Win, cv: &CanvasView) -> Option<PaneSource> {
         let env = Env::of_root(ctx);
         let ppp = ctx.pixels_per_point();
+        let device_ppp = ppp;
         let space = cv.rect;
         let v = crate::doc_windows::view(app, w).copied()?;
         let st = app.session.documents().get(w.0)?;
@@ -151,7 +147,7 @@ impl PaneSource {
         let ppp = frame_ppp(space.size(), ppp, max_side);
         let side = |l: f32| ((l * ppp).round().max(1.0) as u32).min(u32::from(u16::MAX));
         let (pw, ph) = (side(space.width()), side(space.height()));
-        let smooth_images = pixel.is_none() || app.session.prefs.anti_aliased_bitmaps;
+        let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
         let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
         let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
         let mut cache = cache_key(app, ctx, st, env.tokens.tokens(), cv, (pw, ph, ppp), (pixel, smooth_images, plugins, placed));
@@ -165,7 +161,12 @@ impl PaneSource {
             Some([x0, y0, x1, y1]) => {
                 egui::Rect::from_two_pos(cv.to_screen(Point::new(x0 as f64, y0 as f64)), cv.to_screen(Point::new(x1 as f64, y1 as f64)))
             }
-            None => space,
+            // The frame's own pixel size, centered on the pane and on whole device pixels, so each
+            // of its pixels covers one device pixel.
+            None => {
+                let size = egui::vec2(pw as f32 / ppp, ph as f32 / ppp);
+                snapped_rect(space.center() - size / 2.0, size, device_ppp)
+            }
         };
         let frame = PaneFrame {
             key: PaneKey { slot: (st.uid, w.1) },
@@ -381,7 +382,6 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
             show_body(app, ui, w, cell, BodyKind::Live);
         }
         catch_waiting(app, ui);
-        drop_released(app);
         note_fits(app, &areas, &unfitted);
     });
     let activated = split.output.activated;
@@ -392,15 +392,6 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         crate::doc_windows::show_window(app, w);
     }
     true
-}
-
-/// Drops the art released over a pane in the frame the pointer reached it ([`super::drops::released_on_pane`]), once
-/// the panes that could have taken it as a drop have drawn.
-pub(crate) fn drop_released(app: &mut VectorcraftApp) {
-    app.canvas.panes.released_from = None;
-    if let Some((w, drop)) = app.canvas.panes.released.take() {
-        super::drops::drop_on_pane(app, w, &drop);
-    }
 }
 
 /// Shows the drop catchers of the panes that waited ([`super::drops::show`]) for the current window's body, whose tool
