@@ -326,7 +326,11 @@ impl Interp<'_> {
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         let radial = kind == 3.0;
         let c = |i: usize| coords.get(i).copied().unwrap_or(0.0);
-        let (r0, r1) = (c(2).max(0.0), c(5).max(1e-6));
+        let (r0, r1) = (c(2).max(0.0), c(5).max(0.0));
+        let (c0, c1) = (Point::new(c(0), c(1)), Point::new(c(3), c(4)));
+        let decreasing = radial && r0 > r1;
+        let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
+        let outer_r_safe = outer_r.max(1e-6);
         let mut stops = Vec::with_capacity(ts.len());
         let stop = |paint: Paint, offset: f64| match paint {
             Paint::Solid { color, swatch, tint } => GradientStop { swatch, tint, ..GradientStop::new(offset as f32, color) },
@@ -335,10 +339,16 @@ impl Interp<'_> {
         for t in ts {
             let comps = self.eval(&f, &[d0 + (d1 - d0) * t], 0)?;
             let paint = self.paint_of(&space, &comps)?;
-            let offset = if radial { (r0 + (r1 - r0) * t) / r1 } else { t };
+            let offset = if radial {
+                let s = if decreasing { 1.0 - t } else { t };
+                (inner_r + (outer_r - inner_r) * s) / outer_r_safe
+            } else {
+                t
+            };
             // At a bound of a stitched function the pieces need not meet (a hard colour change):
             // the colour just before the bound is a stop at the same offset, ahead of the one
-            // after it.
+            // after it (and reversing `stops` for `decreasing` puts both stops in outer-going
+            // order too).
             if stitched && t > 0.0 && t < 1.0 {
                 let comps = self.eval(&f, &[d0 + (d1 - d0) * (t - 1e-9)], 0)?;
                 let before = stop(self.paint_of(&space, &comps)?, offset);
@@ -348,14 +358,20 @@ impl Interp<'_> {
             }
             stops.push(stop(paint, offset));
         }
+        if decreasing {
+            stops.reverse();
+        }
         let (gk, geom) = if radial {
-            let centre = Point::new(c(3), c(4));
-            let mut geom = GradientGeom { start: centre, end: centre + Vec2::new(r1, 0.0), aspect: 1.0, focal: None };
-            geom.set_focal(Some(Point::new(c(0), c(1))));
+            // When the inner circle is off the outer circle's centre, the single-focal radial
+            // gradient needs the cone apex (where radius reaches 0) so the level circle at
+            // `inner_r / outer_r` lands on `inner_c`.
+            let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r / (outer_r - inner_r)) } else { inner_c };
+            let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe, 0.0), aspect: 1.0, focal: None };
+            geom.set_focal(Some(apex));
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
         } else {
-            (GradientKind::Linear, GradientGeom { start: m * Point::new(c(0), c(1)), end: m * Point::new(c(2), c(3)), aspect: 1.0, focal: None })
+            (GradientKind::Linear, GradientGeom { start: m * c0, end: m * c1, aspect: 1.0, focal: None })
         };
         let mut g = GradientPaint::new(Gradient::new(gk, stops));
         g.geom = Some(geom);
@@ -459,8 +475,8 @@ const MAX_RING: usize = 1024;
 /// document by `m`, paints, as a convex polygon; `None` when it paints all of it. Without
 /// `Extend` an axial shading paints only between the lines through its ends across its axis, and
 /// a radial one only over its circles (PLRM 3rd ed. §4.9.3, shading types 2 and 3: `Extend`
-/// defaults to `[false false]`). A radial shading extended at one end only, or starting from a
-/// circle with a radius, is not bounded here (it paints all of `area`).
+/// defaults to `[false false]`). A radial shading extended at one end only, or between two circles
+/// that both have a radius, is not bounded here (it paints all of `area`).
 pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<Point>> {
     let d = sh.borrow();
     let nums = |k: &str| -> Vec<f64> {
@@ -496,19 +512,26 @@ pub(super) fn shading_extent(sh: &DictRef, m: Affine, area: Rect) -> Option<Vec<
                 poly = clip_half(&poly, |p| (p1 - p).dot(axis));
             }
         }
-        Some(3.0) if !e0 && !e1 && at(2) <= 0.0 && at(5) > 0.0 => {
-            // The circles from a point to a circle cover the hull of that point and circle.
-            let (p0, c1, r1) = (Point::new(at(0), at(1)), Point::new(at(3), at(4)), at(5));
+        Some(3.0) if !e0 && !e1 && ((at(2) <= 0.0 && at(5) > 0.0) || (at(5) <= 0.0 && at(2) > 0.0)) => {
+            // The circles between a point and a circle cover the hull of that point and circle,
+            // whether the shading grows from the point (`r0 <= 0 < r1`) or shrinks into it
+            // (`r0 > 0 >= r1`).
+            let (pt, outer_c, outer_r) = if at(2) > at(5) {
+                (Point::new(at(3), at(4)), Point::new(at(0), at(1)), at(2))
+            } else {
+                (Point::new(at(0), at(1)), Point::new(at(3), at(4)), at(5))
+            };
             // Enough sides that each lies within `RING_TOLERANCE` of the circle in the document
             // (the radius scaled by the most `m` stretches any direction), from 64 to `MAX_RING`.
             let [a, b, c, d, ..] = m.as_coeffs();
             let (sum, det) = (a * a + b * b + c * c + d * d, a * d - b * c);
             let stretch = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
-            let r = r1 * stretch;
+            let r = outer_r * stretch;
             let sides = (std::f64::consts::PI / (1.0 - RING_TOLERANCE / r).clamp(-1.0, 1.0).acos()).ceil();
             let sides = if sides.is_finite() { (sides as usize).clamp(64, MAX_RING) } else { MAX_RING };
-            let ring: Vec<Point> = (0..sides).map(|i| c1 + Vec2::from_angle(i as f64 * std::f64::consts::TAU / sides as f64) * r1).collect();
-            for edge in hull(&[ring, vec![p0]].concat()).windows(2) {
+            let ring: Vec<Point> =
+                (0..sides).map(|i| outer_c + Vec2::from_angle(i as f64 * std::f64::consts::TAU / sides as f64) * outer_r).collect();
+            for edge in hull(&[ring, vec![pt]].concat()).windows(2) {
                 if let [a, b] = edge {
                     let (a, b) = (*a, *b);
                     poly = clip_half(&poly, |p| (b - a).cross(p - a));

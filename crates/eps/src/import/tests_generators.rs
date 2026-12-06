@@ -1313,3 +1313,60 @@ fn sampled_functions_interpolate_linearly_or_by_cubics() {
     assert!(cubic.iter().all(|s| (0.0..=1.0).contains(&s.1)), "{cubic:?}");
     assert!(cubic.iter().any(|s| s.1 == 1.0), "{cubic:?}");
 }
+
+/// A Type 3 radial shading whose start circle is larger than its end circle (`r0 > r1`) uses the
+/// outer circle for its gradient extent and `shading_extent`, places the focal point at the cone
+/// apex when off-centre with a non-zero inner radius, and orders stops monotonically from inner
+/// (`t = 1`) to outer (`t = 0`), including stitched hard colour transitions.
+#[test]
+fn decreasing_radial_shading_uses_outer_extent_cone_apex_and_monotonic_stops() {
+    // 1. Circle (50, 50, r=30) shrinking to point (50, 50, r=0), unextended.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 30 50 50 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let n = all(&r.document).into_iter().find(|n| matches!(fill(n), Some(Paint::Gradient(_)))).expect("a gradient fill");
+    let b = bounds(&n);
+    assert!((b.width() - 60.0).abs() < 0.5 && (b.height() - 60.0).abs() < 0.5 && (b.center().x - 50.0).abs() < 0.5, "extent {b:?}");
+    let Some(Paint::Gradient(g)) = fill(&n) else { panic!("expected gradient fill") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 30.0).abs() < 1e-4, "radius {:?}", geom.end);
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.0).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 2. Non-concentric decreasing shading: outer (50, 50, r=40), inner (60, 50, r=10).
+    // Cone apex = (60, 50) + (10, 0) * (10 / 30) = (63.3333..., 50); stops run from 0.25 to 1.0.
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 60 50 10] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let geom = g.geom.as_ref().expect("radial geom");
+    assert!((geom.start.distance(Point::new(50.0, 50.0))) < 1e-4, "start {:?}", geom.start);
+    assert!((geom.end.distance(geom.start) - 40.0).abs() < 1e-4, "radius {:?}", geom.end);
+    let focal = geom.focal_point();
+    assert!((focal.x - (60.0 + 10.0 / 3.0)).abs() < 1e-3 && (focal.y - 50.0).abs() < 1e-3, "focal {focal:?}");
+    assert_eq!(g.gradient.stops.len(), 2);
+    assert!((g.gradient.stops[0].offset - 0.25).abs() < 1e-4 && g.gradient.stops[0].color.to_rgb_uncalibrated()[2] > 0.99);
+    assert!((g.gradient.stops[1].offset - 1.0).abs() < 1e-4 && g.gradient.stops[1].color.to_rgb_uncalibrated()[0] > 0.99);
+
+    // 3. Stitched decreasing shading: red on t in [0, 0.5) (outer), blue on t in [0.5, 1] (inner).
+    // In monotonic outer-going order, stops at 0.5 must place blue (inner side) ahead of red (outer side).
+    let r = read(
+        "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 50 40 50 50 0] \
+         /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] /Encode [0 1 0 1] \
+           /Functions [ \
+             << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> \
+             << /FunctionType 2 /Domain [0 1] /C0 [0 0 1] /C1 [0 0 1] /N 1 >> \
+           ] >> >> shfill",
+    );
+    let Some(Paint::Gradient(g)) = all(&r.document).into_iter().find_map(|n| fill(&n).cloned()) else { panic!("no gradient") };
+    let stops: Vec<(f32, [f32; 3])> = g.gradient.stops.iter().map(|s| (s.offset, s.color.to_rgb_uncalibrated())).collect();
+    assert_eq!(stops.len(), 4, "{stops:?}");
+    assert!((stops[0].0 - 0.0).abs() < 1e-4 && stops[0].1[2] > 0.99, "{stops:?}");
+    assert!((stops[1].0 - 0.5).abs() < 1e-4 && stops[1].1[2] > 0.99, "{stops:?}");
+    assert!((stops[2].0 - 0.5).abs() < 1e-4 && stops[2].1[0] > 0.99, "{stops:?}");
+    assert!((stops[3].0 - 1.0).abs() < 1e-4 && stops[3].1[0] > 0.99, "{stops:?}");
+}
