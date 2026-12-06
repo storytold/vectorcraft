@@ -1108,6 +1108,8 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
 /// ([`super::access::with_readable_settings_folder`]), and `p`'s `params`, for the file `p`'s `path`
 /// names (else one named after the document) with that path's extension when the plug-in lists it,
 /// else its first. Its warnings come back with the file, as losses (the plug-in gives them no kind).
+/// An export a limit stops names the plug-in and the limit, with its size for this export
+/// ([`stopped`]).
 fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format, p: &Value) -> Result<Encoded> {
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
@@ -1119,15 +1121,49 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     let name = super::file_stem(path.unwrap_or(&super::default_name(doc, extension)));
     let params = p.get("params").cloned().unwrap_or(Value::Null);
     let target = export::Target { extension, name: &name };
-    let out = export::run(plugin, vectorcraft_format::json_part(&file), &params, target).map_err(|e| match e {
+    let input = vectorcraft_format::json_part(&file);
+    let out = export::run(plugin, input, &params, target).map_err(|e| match e {
         Error::Cancelled => EngineError::Cancelled,
         Error::Params(why) => bad(C, why),
+        Error::Limit(what) => stopped(plugin, &what, input.len()),
         e => EngineError::Other(e.to_string()),
     })?;
     // The plug-in's output, so reported as its other output errors are.
     let invalid = || EngineError::Other(Error::Output("`dataBase64` is not valid base64".into()).to_string());
     let bytes = vectorcraft_format::base64_decode(&out.data_base64).ok_or_else(invalid)?;
     Ok(Encoded { warnings: out.warnings, ..Encoded::one(bytes) })
+}
+
+/// The error of an export by `plugin` of `input_bytes` of document that the limit `what` stopped
+/// ([`vectorcraft_plugins::Error::Limit`]): the plug-in by its name, the limit, and for the
+/// instruction and time budgets what this export had of them. Nothing is written then. The
+/// instructions are those `vc_run` gets ([`vectorcraft_plugins::Limits::run_fuel`]), "up to" them
+/// because a `vc_alloc` call that runs out first had the base alone.
+fn stopped(plugin: &vectorcraft_plugins::Plugin, what: &str, input_bytes: usize) -> EngineError {
+    use vectorcraft_plugins::{export, permissions};
+    let name = permissions::display_text(&plugin.manifest().name, permissions::MAX_SHOWN_NAME);
+    let limits = export::limits(plugin);
+    match what {
+        "instruction budget" => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its instruction budget (up to {} instructions for this export): no file was written",
+            limits.run_fuel(input_bytes)
+        )),
+        "time budget" => EngineError::Other(format!(
+            "the exporter “{name}” stopped at its time budget ({} s for this export): no file was written",
+            seconds(limits.wall_time_ms)
+        )),
+        _ => EngineError::Other(format!("the exporter “{name}” stopped at its {what}: no file was written")),
+    }
+}
+
+/// `ms` milliseconds as exact seconds, without trailing zeros: 300,000 reads `300`, 1,500 reads `1.5`.
+fn seconds(ms: u64) -> String {
+    let (whole, rest) = (ms / 1000, ms % 1000);
+    if rest == 0 {
+        return whole.to_string();
+    }
+    let rest = format!("{rest:03}");
+    format!("{whole}.{}", rest.trim_end_matches('0'))
 }
 
 /// [`encode_all`] without the font substitution warning.
