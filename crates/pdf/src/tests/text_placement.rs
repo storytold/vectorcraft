@@ -509,10 +509,13 @@ fn type3_with_actual_text() {
     assert_eq!(t.len(), 1, "Type 3 with ActualText should import as live text");
     assert_eq!(t[0].plain_text(), "XYZ");
 
-    // Empty ActualText suppresses mapped text
-    let d_empty = open_as(&page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", ""), TextAs::Text);
-    let t_empty = texts(&d_empty);
-    assert!(t_empty.is_empty(), "Empty ActualText should suppress text");
+    // Empty ActualText suppresses mapped text while keeping both glyphs' artwork.
+    let empty = page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
+    let d_empty = open_as(&empty, TextAs::Text);
+    assert!(texts(&d_empty).is_empty(), "Empty ActualText should suppress text");
+    let outline_contours = contours(&open_as(&empty, TextAs::Outlines));
+    assert_eq!(outline_contours.len(), 2, "The fixture draws two glyph boxes");
+    assert_eq!(contours(&d_empty), outline_contours, "Empty ActualText should keep both glyph drawings");
 }
 
 /// A font that isn't embedded or installed is set in a stand-in: the line still starts where
