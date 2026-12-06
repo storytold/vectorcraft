@@ -766,7 +766,7 @@ impl Session {
 
     /// Does a listed profile have `name` as its id or label (ignoring case)?
     fn profile_name_taken(&self, name: &str) -> bool {
-        self.profile_entries().any(|e| e.id.eq_ignore_ascii_case(name) || e.label.eq_ignore_ascii_case(name))
+        self.profile_entries().any(|e| same_profile_name(e.id, name) || same_profile_name(e.label, name))
     }
 
     /// The variable width Add to Profiles saves: the shown stroke's profile, when it isn't listed.
@@ -777,6 +777,11 @@ impl Session {
             None => Ok(p),
         }
     }
+}
+
+/// Are `a` and `b` the same profile name apart from the case of their letters, non-ASCII letters included?
+fn same_profile_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
 }
 
 fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
@@ -844,7 +849,7 @@ fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthProfile.rename";
     let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
     let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad(C, "missing `to`"))?;
-    if WidthProfile::PRESETS.iter().any(|b| b.id.eq_ignore_ascii_case(name) || b.label.eq_ignore_ascii_case(name)) {
+    if WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, name) || same_profile_name(b.label, name)) {
         return Err(bad(C, format!("{name} is built in and can't be renamed")));
     }
     let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
@@ -855,7 +860,7 @@ fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("{name} already has that name")));
     }
     // A change of case alone keeps the profile's own name, which `profile_name_taken` counts as taken.
-    if !to.eq_ignore_ascii_case(name) && s.profile_name_taken(to) {
+    if !same_profile_name(to, name) && s.profile_name_taken(to) {
         return Err(bad(C, format!("a profile is already called {to}")));
     }
     s.prefs.width_profiles[i].name = to.to_string();

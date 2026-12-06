@@ -150,6 +150,15 @@ fn rename_renames_a_saved_profile_in_place_and_refuses_bad_names() {
     // A change of case alone is a new name.
     assert_eq!(rename(&mut s, json!({"name": "Beta", "to": "BETA"})).unwrap()["name"], "BETA");
     assert_eq!(s.prefs.width_profiles[1].name, "BETA");
+
+    // Case is ignored for non-ASCII letters too: a name taken in another case is refused, and a case change is allowed.
+    assert_eq!(rename(&mut s, json!({"name": "BETA", "to": "Éclair"})).unwrap()["name"], "Éclair");
+    let e = rename(&mut s, json!({"name": "Ribbon/Left", "to": "éclair"})).unwrap_err().to_string();
+    assert!(e.contains("already called"), "{e}");
+    set_profile(&mut s, id, WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 1.0, 1.0)] });
+    let e = s.execute("stroke.widthProfile.add", &json!({"name": "ÉCLAIR"})).unwrap_err().to_string();
+    assert!(e.contains("already called"), "{e}");
+    assert_eq!(rename(&mut s, json!({"name": "Éclair", "to": "éclair"})).unwrap()["name"], "éclair");
 }
 
 #[test]
