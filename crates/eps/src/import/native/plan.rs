@@ -1,6 +1,6 @@
 use super::layers::closed_where_ends_meet;
 use super::slots::{
-    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, drawn_box, extent, join_pieces, letters,
+    Content, MAX_PAIRS, OUTLINE_REACH, PAGE_TYPE_LEFT_OUT, PAGE_TYPE_UNCHECKED, SlotInfo, assign, covered, extent, join_pieces, letters, matched_box,
     same_type, word_pieces, words,
 };
 use super::{Affine, Arc, Node, NodeId, NodeKind, Point, Rect, Story, TextKind};
@@ -376,8 +376,9 @@ fn object_words(o: &[Arc<Node>]) -> Vec<String> {
 }
 
 /// Each slot's made type as its content, else nothing yet. Made type that shows has where it draws,
-/// or where its story lies when it draws nothing. `laid`: point type is laid out for its box
-/// ([`drawn_box`]); without it the box is that of type without a layout, as it always was.
+/// or where its story lies when it draws nothing. `laid`: point type and type on a path are laid out
+/// for their box ([`matched_box`]); without it the box is that of type without a layout, as it
+/// always was.
 fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<Content> {
     infos
         .iter()
@@ -385,7 +386,7 @@ fn made_content(infos: &[SlotInfo], made: Vec<Option<Made>>, laid: bool) -> Vec<
         .map(|(info, m)| match m {
             Some((node, region)) => {
                 // Type that doesn't show has no region: it isn't laid out for one.
-                let own = || if laid { drawn_box(&node) } else { node.visual_bounds() };
+                let own = || if laid { matched_box(&node) } else { node.visual_bounds() };
                 let drawn = info.shown.then(|| own().filter(|b| !b.is_zero_area() && b.is_finite()).or(region)).flatten();
                 Content::Made(node, drawn, false)
             }
