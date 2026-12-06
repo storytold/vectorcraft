@@ -338,6 +338,23 @@ impl ScopeHandle {
         self.2 == other.2 && self.covers(other) && other.covers(self)
     }
 
+    /// Whether this scope and `other` let the same files be read: the same script gates, reads
+    /// exempt from them in both or in neither, and read roots that each lie inside the other's
+    /// ([`AutomationRoots::same_reads`]). Write roots are not compared.
+    pub fn same_reads(&self, other: &Self) -> bool {
+        let gates = match (&self.1, &other.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let roots = match (self.roots(), other.roots()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.same_reads(&b),
+            _ => false,
+        };
+        gates && self.2 == other.2 && roots
+    }
+
     /// Run `f` in the captured scope.
     pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
         let Self(scope, gate, exempt) = self;

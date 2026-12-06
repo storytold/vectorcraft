@@ -93,6 +93,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 # Waits for the answer of a file dialog shown as a sheet (src/main.rs, #867). MIT OR Apache-2.0,
 # already in the build through eframe.
 pollster = "1"
+# eframe's OpenGL renderer, which draws the window when Metal lists no graphics adapter that can
+# show it (src/gpu.rs, #11042). MIT OR Apache-2.0.
+eframe = { workspace = true, features = ["glow"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # GNOME/Wayland needs client-side window controls without a bundled title font.
