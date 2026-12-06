@@ -398,6 +398,11 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let Some((pm, image_left_out)) = with_tile_renderer(|r| rasterize(r, doc, def, Rect::new(0.0, 0.0, pw, ph), (w, h), ink, images)) else {
                 // Nested too deep to draw a tile: a draft shows the tile kept at stored quality.
                 let Some(still) = still else {
+                    // The tiles around this grey are not kept for later drafts, which draw them
+                    // again once this pattern's tile is kept.
+                    if f.opts.three_d_draft {
+                        STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(1)));
+                    }
                     ctx.set_paint(missing());
                     return true;
                 };

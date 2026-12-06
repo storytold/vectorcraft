@@ -439,6 +439,66 @@ fn nested_too_deep_frames() -> ([bool; 3], (u64, u64)) {
     ([frame, first_draft, next_draft], (second, drawn() - start))
 }
 
+/// A draft that draws grey for a pattern nested too deep, because no tile of it is kept, does not
+/// keep the tiles around it: once the pattern's tile is kept, the next draft draws it inside them.
+#[test]
+fn a_draft_keeps_no_tiles_around_the_grey_of_a_pattern_nested_too_deep() {
+    // Another test that installs a plug-in or changes the fonts during the frames drops the kept
+    // tiles: the frames are drawn again, from new art, until neither changed.
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let red = grey_then_kept_frames();
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert!(red, "the draft after P4's tile is kept draws it inside P1");
+            return;
+        }
+    }
+}
+
+/// [`a_draft_keeps_no_tiles_around_the_grey_of_a_pattern_nested_too_deep`]'s frames: whether the
+/// last draft drew red at (5, 5).
+fn grey_then_kept_frames() -> bool {
+    let mut d = Document::new(200.0, 200.0);
+    let dot = Node::path(
+        NodeId(930),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let tile = |name: &str, art: Node| {
+        let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        def
+    };
+    let filled = |id: u64, inner: &str| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(pattern_paint(inner), Paint::None, 0.0))
+    };
+    d.patterns.push(tile("P4", Node::new(NodeId(931), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+    d.patterns.push(tile("P3", filled(932, "P4")));
+    d.patterns.push(tile("P2", filled(933, "P3")));
+    d.patterns.push(tile("P1", filled(934, "P2")));
+    let l = d.layers[0].id;
+    let mut alone = d.clone();
+    let top = Node::path(
+        alone.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 200.0)),
+        Appearance::basic(pattern_paint("P4"), Paint::None, 0.0),
+    );
+    alone.insert(Some(l), 0, top).unwrap();
+    let deep =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 200.0)), Appearance::basic(pattern_paint("P1"), Paint::None, 0.0));
+    d.insert(Some(l), 0, deep).unwrap();
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let mut r = Renderer::new();
+    // P1 is kept at stored quality, and P4 has no tile yet: the draft draws P4 grey.
+    r.render(&d, 200, 200, Affine::IDENTITY, &still);
+    r.render(&d, 200, 200, Affine::IDENTITY, &draft);
+    // P4's tile is drawn and kept at the top level.
+    r.render(&alone, 200, 200, Affine::IDENTITY, &still);
+    is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5))
+}
+
 /// Low-quality 3D can change a tile through a character fill or stroke with a pattern that holds a
 /// 3D effect and through opacity-mask art with a 3D effect; a pattern without one changes nothing.
 #[test]
