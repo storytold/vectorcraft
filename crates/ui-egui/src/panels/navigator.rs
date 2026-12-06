@@ -173,8 +173,8 @@ impl ThumbSource<NavKey> for NavThumbs {
         ThumbRender::Later(Box::new(move |_cancel| {
             let options = image_options(key);
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
-            let image = renderer.with(|r| r.borrow_mut().render_region_with(&doc, region, scale, &options));
-            Ok(LoadedPicture::Image(crate::canvas::color_image(&image)))
+            let image = renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options));
+            Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
         }))
     }
 }
@@ -293,6 +293,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 mod tests {
     use super::*;
 
+    /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
+    #[test]
+    fn the_navigator_picture_is_handed_to_its_image_without_a_copy() {
+        let doc = Arc::new(vectorcraft_doc::Document::new(200.0, 100.0));
+        let source = NavThumbs::new(&doc, 1, DRect::new(-10.0, -10.0, 210.0, 110.0));
+        for solid_dashes in [false, true] {
+            let key = NavKey { uid: 1, artboard_only: false, solid_dashes };
+            let ThumbRender::Later(job) = source.render(&key, &ThumbRequest::for_cell(60.0, 1.0)) else { panic!("the picture is made on a lane") };
+            crate::canvas::clear_handed_over();
+            let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("the job draws the document") };
+            crate::canvas::assert_handed_over(&image, if solid_dashes { "with solid dashes" } else { "with dashes" });
+        }
+    }
+
     #[test]
     fn navigator_reports_a_malformed_zoom_entry() {
         assert_malformed_zoom_entry_reported(show);
@@ -312,7 +326,9 @@ mod tests {
         app.run("view.setZoom", json!({"zoom": 100})).unwrap();
         let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
         panel.app().ui.status.clear();
-        panel.type_into("Zoom", "80..2");
+        let decimal = craft::i18n::Format::new(&craft::i18n::Region::system(), craft::i18n::Digits::Latin).number_ungrouped(0.2, 1);
+        let mark = decimal.strip_prefix('0').unwrap().strip_suffix('2').unwrap();
+        panel.type_into("Zoom", &format!("80{mark}{mark}2"));
         {
             let app = panel.app();
             assert!((app.view().unwrap().zoom - 0.8).abs() < 1e-9, "applies the valid prefix");

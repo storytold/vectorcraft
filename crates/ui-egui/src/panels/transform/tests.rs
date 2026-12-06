@@ -20,7 +20,7 @@ fn pt(v: f64) -> String {
 
 /// A shown angle, in degrees.
 fn degrees(p: &Panel, name: &str) -> Option<f64> {
-    p.value(name)?.trim_end_matches('°').trim_end().parse().ok()
+    vectorcraft_doc::parse_number(&vectorcraft_doc::decimal_point(p.value(name)?.trim_end_matches('°').trim_end()))
 }
 
 /// The state of panel-menu row `id`, as the panel menus' states give it.
@@ -1133,6 +1133,35 @@ fn polygon_app(sides: u32) -> VectorcraftApp {
     app
 }
 
+/// The selected live star's point count and ratio.
+fn star_points(app: &VectorcraftApp) -> (u32, f64) {
+    let l = first_selected(app).unwrap().live_shape().cloned();
+    match l {
+        Some(l @ LiveShape::Star { points, .. }) => (points, l.star_ratio().unwrap()),
+        k => panic!("{k:?}"),
+    }
+}
+
+/// Star Properties' Points field sets a live star's point count past the slider's 20, and its Ratio field sets the
+/// inner radius against the outer one, each in one undo step.
+#[test]
+fn star_points_and_ratio_fields_edit_a_live_star() {
+    use craft::ui::contract::Role;
+    let mut app = new_app();
+    app.run("shape.star", json!({"cx": 150, "cy": 150, "radius1": 50, "radius2": 25, "points": 5})).unwrap();
+    let mut p = Panel::new(app, show);
+    assert_eq!(p.value_role("Points", Role::SLIDER).as_deref(), Some("5"));
+    let depth = undo_depth(&p.app());
+    p.type_into("Points", "12");
+    assert_eq!(star_points(&p.app()).0, 12);
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+    p.type_into("Ratio", "0.3");
+    let (points, ratio) = star_points(&p.app());
+    assert_eq!(points, 12);
+    assert!((ratio - 0.3).abs() < 1e-9, "{ratio}");
+    assert_eq!(undo_depth(&p.app()), depth + 2);
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1200,4 +1229,43 @@ fn polygon_sides_slider_drag_is_one_undo_step() {
     p.release();
     assert_eq!(polygon_sides(&p.app()), 6);
     assert_eq!(undo_depth(&p.app()), depth, "a canceled drag records no undo step");
+}
+
+/// The selected live polygon's corner kind and fill.
+fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<vectorcraft_geom::shapes::CornerKind>, String) {
+    let n = first_selected(app).unwrap();
+    (crate::panels::corner_style(app, &n).1, format!("{:?}", n.appearance.fill()))
+}
+
+/// Escape in the polygon's open Corner list puts back the kind a highlighted row previewed and records no undo
+/// step. A fill set through automation while the list is open stays after Escape, as its own undo step, which Undo
+/// then takes back.
+#[test]
+fn escape_in_the_corner_list_keeps_an_edit_made_by_automation_meanwhile() {
+    use craft::automation::{ControlRequest, Reply};
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut p = Panel::new(polygon_app(6), show);
+    let (kind, fill) = polygon_corner_and_fill(&p.app());
+    let depth = undo_depth(&p.app());
+
+    p.click_role("Corner", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    assert_ne!(polygon_corner_and_fill(&p.app()).0, kind, "the highlighted row previews its kind");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill.clone()), "Escape puts the kind back");
+    assert_eq!(undo_depth(&p.app()), depth, "Escape records no undo step");
+
+    p.click_role("Corner", Role::COMBO_BOX);
+    p.key(Key::ArrowDown, Modifiers::NONE);
+    let (req, _) = ControlRequest::new("engine.execute", json!({"command": "paint.setFill", "params": {"color": "#ff0000"}}));
+    let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    let red = polygon_corner_and_fill(&p.app()).1;
+    assert_ne!(red, fill, "automation sets the fill");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, red), "Escape puts the kind back and keeps the fill");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "the fill is one undo step");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(polygon_corner_and_fill(&p.app()), (kind, fill), "Undo takes back the fill");
 }

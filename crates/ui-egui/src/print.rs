@@ -13,6 +13,7 @@
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::script::printing::{PreparedPrint, Printers};
+use vectorcraft_pdf::Media;
 
 use crate::{VectorcraftApp, io};
 
@@ -25,6 +26,9 @@ pub struct PrintJob<'a> {
     /// The job's name in the print queue.
     pub title: &'a str,
     pub pdf: &'a [u8],
+    /// The printer driver's keyword for the paper the job prints on (`Letter`, `CR80`, `iso_a4_210x297mm`), sent to
+    /// CUPS as the job's `media`; `None` leaves the paper to the queue.
+    pub paper: Option<&'a str>,
     /// Send the PDF to the printer's own PDF interpreter over its RAW TCP port instead of
     /// spooling it through the platform driver (Windows).
     pub direct_pdf: bool,
@@ -42,6 +46,10 @@ pub trait PrintService {
     fn printers(&mut self) -> Vec<Printer>;
     /// Send `job` to its printer → what happened, for the status bar.
     fn print(&mut self, job: &PrintJob) -> Result<String, String>;
+    /// Whether the service applies the job's paper keyword when printing through the driver.
+    fn applies_paper(&self) -> bool {
+        false
+    }
     /// Desktop services can submit on the existing background worker; browser services stay
     /// on the UI thread to invoke their print dialog.
     fn shared_print(&self) -> Option<SharedPrintFn> {
@@ -194,6 +202,154 @@ pub fn windows_papers(out: &str) -> Vec<Paper> {
     papers
 }
 
+/// The paper sizes of a queue that has no local PPD, from `lpoptions -p NAME -l` (`PageSize/Media Size: *Letter A4
+/// na_legal_8.5x14in`), which asks the queue's server: each choice of its `PageSize` or `media` line, sized by a PWG
+/// self-describing name (`iso_a4_210x297mm`, `na_letter_8.5x11in`) or by one of the dialog's own paper names. Custom
+/// sizes (`Custom.WxH`), keywords of unknown size and the limits of [`ppd_papers`] are left out.
+pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
+    let mut papers: Vec<Paper> = Vec::new();
+    for line in out.lines() {
+        let Some((head, choices)) = line.trim_end_matches('\r').split_once(':') else { continue };
+        let key = head.split('/').next().unwrap_or_default().trim();
+        if !key.eq_ignore_ascii_case("PageSize") && !key.eq_ignore_ascii_case("media") {
+            continue;
+        }
+        for choice in choices.split_whitespace().map(|c| c.trim_start_matches('*')) {
+            if !is_paper_keyword(choice) || choice.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("custom.")) {
+                continue;
+            }
+            let size = pwg_size(choice).or_else(|| cups_b_size(choice)).or_else(|| Media::from_name(choice).and_then(Media::size));
+            if let Some((width, height)) = size {
+                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height });
+            }
+        }
+    }
+    papers
+}
+
+/// The IPP URI of the queue `printer` on the CUPS scheduler `server` (`CUPS_SERVER` or a `ServerName`: `host`,
+/// `host:port`, `host:port/version=1.1`; `None` or empty for this machine's). `None` for a domain-socket server (a path),
+/// which `ipptool` can't reach by URI. A server named without a port of its own gets `port` (from [`ipp_port`]) when
+/// there is one; a bracketed IPv6 host (`[::1]`) has a port only after its `]`. With no server named, the URI is
+/// `localhost` on the IPP default port, for a CUPS that reaches its own scheduler through its domain socket; a caller
+/// whose CUPS has no socket names `localhost` to get `port`. The queue name is percent-encoded.
+pub fn ipp_queue_uri(server: Option<&str>, port: Option<u16>, printer: &str) -> Option<String> {
+    let named = server.map(str::trim).filter(|s| !s.is_empty());
+    let port = if named.is_some() { port } else { None };
+    let server = named.unwrap_or("localhost");
+    if server.starts_with('/') || printer.is_empty() {
+        return None;
+    }
+    let host = server.split('/').next().unwrap_or_default();
+    if host.is_empty() || host.contains(['@', '?', '#', ' ']) {
+        return None;
+    }
+    let mut name = String::new();
+    for b in printer.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            name.push(char::from(b));
+        } else {
+            name.push_str(&format!("%{b:02X}"));
+        }
+    }
+    let (host, suffix) = if host.starts_with('[') {
+        (host, "")
+    } else {
+        host.rsplit_once(':')
+            .filter(|(_, last)| last.starts_with(|c: char| c.is_ascii_digit()))
+            .map_or((host, ""), |(name, _)| host.split_at(name.len()))
+    };
+    let has_port =
+        !suffix.is_empty() || host.strip_prefix('[').and_then(|rest| rest.split_once(']')).is_some_and(|(_, after)| after.starts_with(':'));
+    let host = if !host.starts_with('[') && host.contains(':') { format!("[{host}]") } else { host.to_string() };
+    let host = host.replace('%', "%25");
+    let port = match port {
+        Some(port) if !has_port => format!(":{port}"),
+        _ => String::new(),
+    };
+    Some(format!("ipp://{host}{suffix}{port}/printers/{name}"))
+}
+
+/// The server CUPS reaches for `server` (`CUPS_SERVER` or a `ServerName`) when `IPP_PORT` gives `port`: a server
+/// named without a port of its own gets `port`, before any `/version=` suffix, and a bare IPv6 address gets brackets
+/// around it. A domain socket (a path), a server with a port, and any server when `port` is `None` stay as named.
+pub fn server_with_ipp_port(server: &str, port: Option<u16>) -> String {
+    let Some(port) = port else { return server.to_string() };
+    if server.starts_with('/') {
+        return server.to_string();
+    }
+    let (host, suffix) = server.find('/').map_or((server, ""), |at| server.split_at(at));
+    let host = match host.strip_prefix('[') {
+        Some(rest) if rest.split_once(']').is_some_and(|(_, after)| after.starts_with(':')) => return server.to_string(),
+        Some(_) => host.to_string(),
+        None if is_bare_ipv6(host) => format!("[{host}]"),
+        None if host.contains(':') || host.is_empty() => return server.to_string(),
+        None => host.to_string(),
+    };
+    format!("{host}:{port}{suffix}")
+}
+
+/// Whether `host` is an IPv6 address without brackets and without a port. CUPS (`cupsSetServer`) reads the text
+/// after the last `:` of an unbracketed server as its port when it starts with a digit, so `::1` and `2001:db8::1`
+/// are a host and a port there; an address whose last group starts with a letter (`fd00::cafe`) is the whole host,
+/// and a URI needs it in brackets.
+fn is_bare_ipv6(host: &str) -> bool {
+    !host.starts_with('[')
+        && host.matches(':').count() > 1
+        && !host.rsplit_once(':').is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The port CUPS clients use for a server named without one, from the value of `IPP_PORT`: `None` when it is unset,
+/// empty or not a port number from 1 to 65535.
+pub fn ipp_port(value: Option<&str>) -> Option<u16> {
+    value.and_then(|v| v.trim().parse::<u16>().ok()).filter(|p| *p != 0)
+}
+
+/// The size in points of a CUPS PPD keyword for a B size: `B4` and `B5` are the JIS sizes, `ISOB4` and `ISOB5` the ISO
+/// ones.
+fn cups_b_size(keyword: &str) -> Option<(f64, f64)> {
+    let mm = match keyword.to_ascii_uppercase().as_str() {
+        "B4" => (257.0, 364.0),
+        "B5" => (182.0, 257.0),
+        "ISOB4" => (250.0, 353.0),
+        "ISOB5" => (176.0, 250.0),
+        _ => return None,
+    };
+    Some((mm.0 * 72.0 / 25.4, mm.1 * 72.0 / 25.4))
+}
+
+/// The paper sizes of a queue that serves no PPD at all, from the `media-supported` line of `ipptool -tv URI
+/// get-printer-attributes.test` (`media-supported (1setOf keyword) = na_letter_8.5x11in,iso_a4_210x297mm`): each PWG
+/// self-describing name, sized by its name. Custom ranges (`custom_min_…`, `custom_max_…`) and the limits of
+/// [`ppd_papers`] are left out.
+pub fn ipp_papers(out: &str) -> Vec<Paper> {
+    let mut papers: Vec<Paper> = Vec::new();
+    for line in out.lines() {
+        let Some((head, values)) = line.trim_end_matches('\r').split_once('=') else { continue };
+        if head.split_whitespace().next() != Some("media-supported") {
+            continue;
+        }
+        for name in values.split(',').map(str::trim) {
+            if !is_paper_keyword(name) || name.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("custom_")) {
+                continue;
+            }
+            if let Some((width, height)) = pwg_size(name) {
+                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height });
+            }
+        }
+    }
+    papers
+}
+
+/// The size in points a PWG 5101.1 self-describing media name ends with (`_8.5x11in`, `_210x297mm`).
+fn pwg_size(name: &str) -> Option<(f64, f64)> {
+    let dims = name.rsplit('_').next()?;
+    let (dims, scale) = if let Some(d) = dims.strip_suffix("mm") { (d, 72.0 / 25.4) } else { (dims.strip_suffix("in")?, 72.0) };
+    let (w, h) = dims.split_once('x')?;
+    let (w, h) = (w.parse::<f64>().ok()?, h.parse::<f64>().ok()?);
+    (w.is_finite() && h.is_finite()).then_some((w * scale, h * scale))
+}
+
 /// `print.printers`: the system's printers, and what the print service offers.
 pub fn printers(app: &mut VectorcraftApp) -> Value {
     let (printers, setup) = app.services.print.as_mut().map(|s| (s.printers(), s.has_setup())).unwrap_or_default();
@@ -233,7 +389,10 @@ const NO_SCRIPT_PRINTING: &str = "Printing from scripts is not available here: t
 const SCRIPT_PRINT_FAILED: &str = "Printing from a script failed";
 
 /// Sends the jobs a script prepared, which the person approved, each to its printer. Every printer
-/// must still be one the service lists, by its exact name, or no job is sent. → `{sent}`, or
+/// must still be one the service lists, by its exact name, or no job is sent. When the desktop's
+/// worker sends them all, the status bar drops the failures of batches that failed before these
+/// were submitted and keeps its other hover notes; it shows a failure reported since then, or else
+/// the last job's note. → `{sent}`, or
 /// `{background: true}` while the desktop's worker sends them.
 pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPrint>) -> Result<Value, String> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print()).ok_or(NO_SCRIPT_PRINTING)?;
@@ -243,6 +402,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
     }
     let count = jobs.len();
     if let Some(submit) = service.shared_print() {
+        let failed_before = app.ui.script_print_failures;
         return crate::background::run(
             app,
             true,
@@ -251,23 +411,102 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
             move |_| send_each(&mut |job| submit(job), &jobs).map(|notes| json!({ "notes": notes })),
             move |app, result| {
                 let notes = result.inspect_err(|e| {
+                    app.ui.script_print_failures = app.ui.script_print_failures.wrapping_add(1);
                     let failure = format!("{SCRIPT_PRINT_FAILED}: {e}");
+                    let mut failures = std::mem::take(&mut app.ui.script_print_failure_notes);
                     let mut kept = app
                         .ui
                         .status_notes
                         .take()
                         .filter(|(status, notes)| *status == app.ui.status || notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)))
                         .map(|(_, notes)| notes)
-                        .unwrap_or_default();
+                        .unwrap_or_else(|| {
+                            failures.clear();
+                            Vec::new()
+                        });
+                    if failures.len() >= 64 {
+                        let (_, index) = failures.remove(0);
+                        if kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
+                            kept.remove(index);
+                        }
+                        for (_, i) in &mut failures {
+                            if *i > index {
+                                *i -= 1;
+                            }
+                        }
+                    }
+                    for (_, i) in &mut failures {
+                        *i += 1;
+                    }
                     kept.insert(0, failure.clone());
+                    failures.push((app.ui.script_print_failures, 0));
                     io::show_with_notes(app, failure, kept);
+                    app.ui.script_print_failure_notes = failures;
                 })?;
-                let failed = app.ui.status_notes.clone().filter(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
-                if let Some((status, kept)) = failed {
-                    io::show_with_notes(app, status, kept);
-                } else if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
-                    app.status(notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default());
+                let noted = app.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
+                if !noted {
+                    app.ui.script_print_failure_notes.clear();
+                    if !app.ui.status.starts_with(SCRIPT_PRINT_FAILED) {
+                        let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
+                        let shown = app
+                            .ui
+                            .status_notes
+                            .as_ref()
+                            .filter(|(status, notes)| *status == app.ui.status && !notes.is_empty())
+                            .map(|(_, notes)| notes.clone());
+                        match shown {
+                            Some(mut kept) => {
+                                if !note.is_empty() {
+                                    if kept.len() > 1 && kept.first() == app.ui.script_print_receipt.as_ref() {
+                                        kept.remove(0);
+                                    }
+                                    kept.insert(0, note.clone());
+                                    app.ui.script_print_receipt = Some(note);
+                                }
+                                if let Some(first) = kept.first().cloned() {
+                                    io::show_with_notes(app, first, kept);
+                                }
+                            }
+                            None => app.status(note),
+                        }
+                    }
+                    return Ok(json!({ "sent": count }));
                 }
+                let mut kept = app.ui.status_notes.take().map(|(_, notes)| notes).unwrap_or_default();
+                let mut failures = std::mem::take(&mut app.ui.script_print_failure_notes);
+                let mut stale: Vec<usize> = failures.iter().filter(|(id, _)| *id <= failed_before).map(|(_, i)| *i).collect();
+                failures.retain(|(id, _)| *id > failed_before);
+                stale.sort_unstable();
+                for index in stale.into_iter().rev() {
+                    if !kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
+                        continue;
+                    }
+                    kept.remove(index);
+                    for (_, i) in &mut failures {
+                        if *i > index {
+                            *i -= 1;
+                        }
+                    }
+                }
+                if let Some(failure) = kept.iter().find(|n| n.starts_with(SCRIPT_PRINT_FAILED)).cloned() {
+                    io::show_with_notes(app, failure, kept);
+                } else {
+                    let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
+                    if !note.is_empty() && !kept.is_empty() {
+                        if kept.first() == app.ui.script_print_receipt.as_ref() {
+                            kept.remove(0);
+                        }
+                        if !kept.is_empty() {
+                            kept.insert(0, note.clone());
+                            app.ui.script_print_receipt = Some(note.clone());
+                        }
+                    }
+                    match kept.first().cloned() {
+                        Some(first) => io::show_with_notes(app, first, kept),
+                        None => app.status(note),
+                    }
+                }
+                app.ui.script_print_failure_notes = failures;
                 Ok(json!({ "sent": count }))
             },
         );
@@ -282,13 +521,28 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
 fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jobs: &[PreparedPrint]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, direct_pdf: false }) {
+        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, direct_pdf: false }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
         }
     }
     Ok(notes)
+}
+
+/// `file.print`'s `paper`: the printer driver's keyword for the paper (absent: none). Anything but printable
+/// ASCII without spaces, `,`, `/`, `:`, `=`, `"`, `'` or `\`, up to 64 characters, null included, is an error.
+fn paper_param(p: &Value) -> Result<Option<String>, String> {
+    match p.get("paper") {
+        None => Ok(None),
+        Some(Value::String(k)) if is_paper_keyword(k) => Ok(Some(k.clone())),
+        Some(v) => Err(format!("paper must be a printer driver's paper keyword, such as `Letter` or `CR80`, not {v}")),
+    }
+}
+
+/// A driver's paper keyword: 1 to 64 printable ASCII characters other than space, `,`, `/`, `:`, `=`, `"`, `'` and `\`.
+pub fn is_paper_keyword(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 64 && k.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'/' | b':' | b'=' | b'"' | b'\'' | b'\\'))
 }
 
 /// `file.print` with settings: print the active document with `settings` (over the document's, or
@@ -301,6 +555,11 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let postscript = s("format").as_deref() == Some("postscript") || s("path").is_some_and(|path| fileio::extension(&path) == "ps");
     let to_file = p.get("toFile").and_then(Value::as_bool).unwrap_or(false) || s("path").is_some() || postscript;
+    let paper = paper_param(p)?;
+    let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
+    if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
+        return Err("The print service cannot apply a paper keyword for this job.".into());
+    }
     let mut q = json!({});
     for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
@@ -338,7 +597,6 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let printer = s("printer").filter(|n| !n.is_empty());
-    let direct_pdf = p.get("directPdf").and_then(Value::as_bool).unwrap_or(false);
     let service = app.services.print.as_mut().ok_or("no print service")?;
     if let Some(submit) = service.shared_print() {
         let pending_printer = printer.clone();
@@ -348,7 +606,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             format!("Printing {title}"),
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, direct_pdf })
+                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })
                     .map(|note| json!({ "note": note, "printer": printer }))
             },
             move |app, result| {
@@ -370,7 +628,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, direct_pdf })?;
+    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })?;
     app.status(done);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);

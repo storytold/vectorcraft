@@ -450,7 +450,8 @@ fn piece_to(out: &mut BezPath, s: CubicBez, map: &FaceMap, splits: usize) -> Opt
 
 /// The graphics `graphics` lists for `face`, drawn on caps `caps` (the faces of that end of the
 /// object's solids that the viewer sees) through `map`, for an object whose bounds have
-/// center `center`: one clipping group of every such graphic, shaded with the first cap's light.
+/// center `center`: one clipping group of every such graphic, shaded with the first cap's light
+/// and material highlight.
 /// Pattern tiles keep their colors: the document's pattern draws them. A graphic whose symbol
 /// `doc` does not have draws nothing. `elements` counts the path elements
 /// the effect's graphics have drawn so far, after a perspective cuts their curves, and is shared by
@@ -467,6 +468,7 @@ pub(super) fn face_art(
 ) -> Option<Node> {
     let doc = doc?;
     let light = caps.first()?.illumination;
+    let highlight = caps.first()?.highlight.map(|h| h.flat.map(|v| v.clamp(0.0, 1.0) as f32));
     let affine = map.local_affine(center).filter(|_| map.is_affine());
     let mut children = vec![];
     for g in graphics.iter().filter(|g| g.face == face) {
@@ -526,7 +528,12 @@ pub(super) fn face_art(
             };
             *elements = before.saturating_add(mapped.elements().len());
             let mut paint = piece.paint;
-            vectorcraft_doc::recolor::map_paint(&mut paint, &|c| crate::lighting::shade(c, light));
+            vectorcraft_doc::recolor::map_paint(&mut paint, &|c| {
+                let shaded = crate::lighting::shade(c, light);
+                let Some([hr, hg, hb]) = highlight else { return shaded };
+                let [r, g, b] = shaded.to_rgb();
+                vectorcraft_doc::color::Color::rgb(1.0 - (1.0 - r) * (1.0 - hr), 1.0 - (1.0 - g) * (1.0 - hg), 1.0 - (1.0 - b) * (1.0 - hb))
+            });
             // A pattern's tiles follow the graphic onto the face, as its gradients do below.
             if let Paint::Pattern { xf, .. } = &mut paint {
                 *xf = gradient_map * *xf;

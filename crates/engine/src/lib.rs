@@ -5,8 +5,10 @@
 //! server all go through [`Session::execute`]. Tools (pointer gestures) are hosted here too and
 //! reduce to commands, so every gesture is journaled and replayable.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod cmd;
+pub mod concept_vector;
 pub mod file_access;
 pub mod guard;
 pub mod inspect;
@@ -34,7 +36,7 @@ pub use cmd::create::constrain_click;
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, StopOwner};
-pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject};
+pub use cmd::graph::{GraphTypeSubject, calculated_axes as graph_calculated_axes, graph_type_subject, has_graph_selection};
 pub use cmd::params::{check_keys, check_params};
 pub use cmd::pathops::{HAIRLINE_SLIVER_WIDTH, HAIRLINE_SLIVER_WIDTH_RANGE, auto_simplify_level, can_outline_stroke};
 pub use cmd::rasterfx::{export_pdf, flatten_raster_effects};
@@ -45,6 +47,9 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use journal::Journal;
 pub use tooling::{UiRequest, ViewInfo};
+/// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
+/// `main` and `dwg::use_own_worker` at startup.
+pub use vectorcraft_cad::dwg;
 pub use vectorcraft_doc as doc;
 pub use vectorcraft_doc::cancel;
 pub use vectorcraft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
@@ -54,12 +59,22 @@ pub use vectorcraft_tools as tools;
 pub use vectorcraft_doc::MAX_COORD;
 const _: () = assert!(vectorcraft_doc::MAX_DEPTH == 32, "TOO_DEEP (and its catalog rows) names the cap");
 
+pub struct ArtboardDeletionGuard {
+    pub document: (u64, u64),
+    pub artboard: u32,
+    pub message: String,
+}
+
+/// The maximum number of newest swatch renames a session keeps until they are taken.
+pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
     pub prefs: Prefs,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
     /// Which proxy is in front (true = Fill, false = Stroke) — the X key toggles.
@@ -93,6 +108,8 @@ pub struct Session {
     /// ([`Session::painting_tool`]); None for a stop of the selection's paint. A pick armed for
     /// such a stop samples only into a stop selected on that gradient, and otherwise ends.
     pub(crate) stop_pick: Option<cmd::gradient::StopOwner>,
+    /// The point and document revision the Eyedropper was armed for.
+    freeform_point_pick: Option<tooling::FreeformPointPick>,
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
@@ -258,6 +275,11 @@ pub struct Session {
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
+    /// `state` it last returned, handed back with its next event, with the plug-in's
+    /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
+    /// removal in any session since ends it. Not saved.
+    panel_states: std::collections::BTreeMap<String, (u64, serde_json::Value)>,
     /// The modules a load in another place checked, with the manifest it read
     /// ([`Session::hand_in_checked_plugin`]), the newest last.
     plugin_checked: Vec<cmd::plugin::Checked>,
@@ -309,6 +331,9 @@ pub struct Session {
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
     /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
+    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
+    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
+    pub(crate) swatch_renames: Vec<(u64, String, String)>,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,
@@ -322,6 +347,10 @@ pub struct Session {
     /// While [`Session::place_read`] runs `file.place`: the file read for it, which the command
     /// places instead of reading the file; `None` otherwise.
     pub(crate) place_hand_off: Option<cmd::place::PlaceRead>,
+    /// While a script places or relinks a file as an image: `Some(true)`, and `file.place` or
+    /// `links.relink` refuses a file that holds no image before the document changes, setting it to
+    /// `Some(false)`; `None` otherwise.
+    pub(crate) image_only: std::cell::Cell<Option<bool>>,
     /// While [`Session::place_queue_read`] runs `file.place.queue`: the files read for it, which
     /// the command loads the place cursor with instead of reading them; `None` otherwise.
     pub(crate) queue_hand_off: Option<cmd::place::QueueRead>,
@@ -338,6 +367,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
+    /// saved.
+    pub(crate) concept: cmd::conceptvector::ConceptState,
     /// The installed fonts a [`cmd::RetypeSearch`] found, until the next `type.retype` or
     /// `type.retypeFonts` takes it ([`cmd::RetypeFound::hand_in`]).
     pub(crate) retype_hand_off: Option<cmd::RetypeFound>,
@@ -389,6 +421,9 @@ pub struct Session {
     pub(crate) script_style_trail: script::StyleTrail,
     /// While a slice of a script runs in this session.
     pub(crate) script_in_run: bool,
+    /// The ScriptUI palettes the named engines' runs showed, and the events that wait for a run
+    /// ([`script::palettes`]).
+    pub(crate) script_palettes: script::palettes::Palettes,
     /// A script's `file.new` asked for Overprint Preview, which is turned on when the run ends and
     /// is not turned on when the run fails.
     pub(crate) overprint_after_run: bool,
@@ -441,6 +476,13 @@ pub struct Session {
     /// The pointer button is held: the last pointer event was a press or a drag, not a release or
     /// a move ([`Session::pointer_held`]).
     pub(crate) pointer_held: bool,
+    /// While [`Session::pointer_samples`] feeds a pass's samples to the tool, the tool's previews are
+    /// held in [`Self::sampled_preview`] instead of being applied.
+    pub(crate) holds_previews: bool,
+    /// The last preview the tool asked for during [`Session::pointer_samples`], not yet applied. It is
+    /// applied before any other action of the tool, before a preview of another command, and when the
+    /// samples end.
+    pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
     /// The id and persistent options of the tool when the press under way began, which a dropped
     /// press puts back ([`Session::drop_tool_press`]).
     pub(crate) press_options: Option<(String, serde_json::Map<String, serde_json::Value>)>,

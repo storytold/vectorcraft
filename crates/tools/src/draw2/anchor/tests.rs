@@ -672,6 +672,62 @@ fn anchor_tools_leave_out_shaper_sources_and_art_outside_isolation() {
     assert_eq!(picked(Some(rect), "deleteAnchor", 100.0, 100.0), Some(rect));
 }
 
+/// #10862: selected type on a path's path takes the Anchor Point, Add and Delete Anchor Point tools
+/// as a path does; Scissors leaves it alone, and type that is not selected is not picked.
+#[test]
+fn anchor_tools_edit_selected_type_on_a_path() {
+    let (d, text) = doc_with_path_type();
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(text);
+    let names = |a: &[Action]| -> Vec<(String, u64)> {
+        a.iter()
+            .filter_map(|x| match x {
+                Action::Preview(c, v) | Action::Exec(c, v) => Some((c.clone(), v["id"].as_u64()?)),
+                _ => None,
+            })
+            .collect()
+    };
+    let gesture = |sel: &Selection, tool: &str, from: (f64, f64), to: (f64, f64)| {
+        let cx = cx(&d, sel, &p);
+        let mut t = AnchorTool::new(tool);
+        let mut out = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, from.0, from.1));
+        if from != to {
+            out.extend(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1)));
+        }
+        out.extend(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, to.0, to.1)));
+        names(&out)
+    };
+    let convert = gesture(&s, "anchorPoint", (400.0, 300.0), (420.0, 260.0));
+    assert!(convert.contains(&("path.convertAnchor".into(), text.0)), "{convert:?}");
+    assert_eq!(gesture(&s, "addAnchor", (250.0, 300.0), (250.0, 300.0)), vec![("path.insertAnchor".to_string(), text.0)]);
+    assert_eq!(gesture(&s, "deleteAnchor", (400.0, 300.0), (400.0, 300.0)), vec![("path.removeAnchor".to_string(), text.0)]);
+    assert!(gesture(&s, "scissors", (250.0, 300.0), (250.0, 300.0)).is_empty(), "Scissors does not cut type");
+    let none = Selection::default();
+    assert!(gesture(&none, "anchorPoint", (400.0, 300.0), (420.0, 260.0)).is_empty(), "type that is not selected");
+}
+
+/// #10862: the anchors of selected type on a path's path show with the tools that edit them (the
+/// canvas draws only a path's own), not with Scissors, and not when the type is not selected.
+#[test]
+fn anchor_tools_show_the_anchors_of_selected_type_on_a_path() {
+    let (d, text) = doc_with_path_type();
+    let p = paint();
+    let mut s = Selection::default();
+    s.add(text);
+    let anchors =
+        |o: Vec<Overlay>| -> Vec<Point> { o.into_iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(p) } else { None }).collect() };
+    let ends = [Point::new(100.0, 300.0), Point::new(400.0, 300.0)];
+    let selected = cx(&d, &s, &p);
+    for tool in ["anchorPoint", "addAnchor", "deleteAnchor"] {
+        assert_eq!(anchors(AnchorTool::new(tool).overlays(&selected)), ends, "{tool}");
+    }
+    assert_eq!(anchors(crate::pen::PenTool::default().overlays(&selected)), ends, "pen");
+    assert!(anchors(AnchorTool::new("scissors").overlays(&selected)).is_empty());
+    let none = Selection::default();
+    assert!(anchors(AnchorTool::new("anchorPoint").overlays(&cx(&d, &none, &p))).is_empty());
+}
+
 #[test]
 fn anchor_point_drag_pulls_handles_click_converts() {
     let (d, id) = doc_with_rect();

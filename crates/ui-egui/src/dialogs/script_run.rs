@@ -55,6 +55,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use craft::color_ui::ui::ColorPickerDialog;
 use craft::host::{PickRequest, Picked};
 use craft::keymap::Key;
 use craft::theme::variant::Tone;
@@ -78,6 +79,7 @@ use vectorcraft_engine::script::files::{MAX_ENTRIES, PickAnswer, PickerKind, Scr
 use vectorcraft_engine::script::printing::PreparedPrint;
 use vectorcraft_engine::script::{DialogAnswer, MAX_SOURCE_BYTES, ScriptDialog};
 
+use super::color_picker;
 use super::script_window::{self, ScriptWindow};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
@@ -532,9 +534,15 @@ pub(crate) fn asking_to_print(app: &VectorcraftApp) -> bool {
     with_host(app, |host, _| host.is_open::<ScriptPrint>()).unwrap_or(false)
 }
 
-/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing.
+/// Whether a dialog is open or waits to open: a script's dialog opens only over nothing. A
+/// script's palettes ([`crate::script_palettes`]) stay open beside the documents and are not
+/// counted.
 pub(crate) fn busy(app: &VectorcraftApp) -> bool {
-    app.any_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false)
+    let other = |host: &mut DialogHost| {
+        let open = host.open_dialogs();
+        !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
+    };
+    app.any_dialog_open() || with_host(app, |host, _| other(host)).unwrap_or(false)
 }
 
 /// Whether the run's question can open now: over nothing, or over the script's ScriptUI dialog
@@ -572,6 +580,22 @@ pub(crate) fn forget<D: StackDialog>(app: &VectorcraftApp) {
             host.open(close_question());
         }
     });
+}
+
+/// [`forget`] for the Color Picker a script's `app.showColorPicker` opened.
+pub(crate) fn forget_color_picker(app: &mut VectorcraftApp) {
+    let Some(ctx) = app.ui_ctx.clone() else { return };
+    if color_picker::script_picker(app).is_none() {
+        return;
+    }
+    let asking = with_host(app, |host, _| host.is_open::<CloseQuestion>()).unwrap_or(false);
+    color_picker::forget_script(app, &ctx);
+    if asking {
+        with_host(app, |host, _| {
+            let _ = host.take::<CloseQuestion>();
+            host.open(close_question());
+        });
+    }
 }
 
 /// `ui.runScript`: the script at `path` or given as `source`; without either, pick a file.
@@ -754,17 +778,20 @@ pub(crate) fn open_picker(app: &VectorcraftApp, p: ScriptPicker) {
 /// Cancel shows again as it was, with the events a ScriptUI dialog has not given the script yet and
 /// the text typed in its fields. Any other open dialog stays, and quitting asks nothing yet.
 pub(crate) fn ask_to_close(app: &mut VectorcraftApp) {
+    let picker = color_picker::script_picker(app);
     with_host(app, |host, _| {
         let own = [
             host.get::<ScriptNotice>().map(StackDialog::id),
             host.get::<ScriptFiles>().map(StackDialog::id),
             host.get::<ScriptWindow>().map(StackDialog::id),
+            picker.filter(|&id| host.get_by_id::<ColorPickerDialog>(id).is_some()),
         ];
         match own.into_iter().flatten().find(|id| host.stack().is_top(*id)) {
             Some(parent) => {
                 host.open_child(close_question(), parent);
             }
-            None if host.is_empty() => {
+            // The script's palettes stay open beside the question.
+            None if host.is_empty() || host.open_dialogs().iter().all(|d| d.key.as_deref() == Some(crate::script_palettes::KIND)) => {
                 host.open(close_question());
             }
             None => {}
@@ -880,6 +907,7 @@ fn answer_close(app: &mut VectorcraftApp, close: Option<DialogResult<<CloseQuest
         forget::<ScriptNotice>(app);
         forget::<ScriptFiles>(app);
         forget::<ScriptWindow>(app);
+        forget_color_picker(app);
         app.sync_views();
     }
 }
@@ -1192,6 +1220,9 @@ mod tests {
             error_icon: false,
             no_as_default: true,
             preset: String::new(),
+            color: None,
+            cmyk_document: false,
+            profiles: (None, None),
         };
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.
