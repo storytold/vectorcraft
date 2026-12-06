@@ -38,22 +38,30 @@ pub(super) const AGENTS_KEY: &str = "integrations";
 
 /// Preferences › AI Integrations: the framework's Agents page over the agent settings in the draft. With the suite's
 /// `AI-MCP` flag the ArtCraft Launcher's switch decides and the page shows the link, the folders and the closed-app
-/// choice; without it the page shows Allow Agent Control and Control Port, VectorCraft's own consent
-/// ([`crate::agents::connects_without_flag`]), under a line that says how they let agents in. Returns whether the
+/// choice. Without it, Connect Agents ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent) comes first,
+/// under a line that says what it does, then the page's Allow Agent Control and Control Port. Returns whether the
 /// draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
-    use craft::ui::contract::Show as _;
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
     use craft::ui::display::{Shade, Text};
     let Some((status, mcp_flag)) = crate::agents::page_state(live.app) else { return false };
+    let mut changed = false;
     if !mcp_flag {
         Text::new(tl!(
-            "AI apps on this computer reach this window through vectorcraft-cli mcp while Allow Agent Control is on and Control Port is a port other than 0. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft."
+            "With Connect Agents and Allow Agent Control on, AI apps on this computer can use this window through vectorcraft-cli mcp. Agents open and save files only in their agent folders, by default Documents/ArtCraft/Agents/VectorCraft."
         ))
         .shade(Shade::Muted)
         .show(ui);
+        let key = format!("{AGENTS_KEY}.{}", crate::agents::CONNECT_AGENTS);
+        let on = live.w.draft.get::<bool>(&key).unwrap_or(false);
+        if let Some(next) = Checkbox::new(Bind::given(on)).label(tl!("Connect Agents")).show(ui).value().copied().filter(|next| *next != on) {
+            live.w.draft.set(&key, &next);
+            changed = true;
+        }
     }
-    craft::automation::ui::agents::AgentsPage::new(AGENTS_KEY, &mut live.w.draft, &status).mcp_flag(mcp_flag).show(ui).changed
+    craft::automation::ui::agents::AgentsPage::new(AGENTS_KEY, &mut live.w.draft, &status).mcp_flag(mcp_flag).show(ui).changed || changed
 }
 
 /// Turns the warning preferences `keys` back on in the draft, as Reset All Warning Dialogs does; OK or Apply writes

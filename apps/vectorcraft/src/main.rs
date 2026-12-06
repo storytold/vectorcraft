@@ -521,8 +521,8 @@ fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<Stri
     if nightly { arguments.iter().map(|a| a.to_string_lossy().into_owned()).collect() } else { std::env::args().skip(1).collect() }
 }
 
-/// Agents in the open window (`vectorcraft_ui_egui::agents`): while the ArtCraft Launcher's switch
-/// names VectorCraft, the window serves agents on loopback and publishes the connection in its
+/// Agents in the open window (`vectorcraft_ui_egui::agents`): while the person lets agents use
+/// VectorCraft (Connect Agents, or with the `AI-MCP` flag the ArtCraft Launcher's switch), the window serves agents on loopback and publishes the connection in its
 /// settings folder, where `vectorcraft-cli mcp` finds it. A connection file a crashed run left is
 /// removed first. With `--control` (`control_port`, served by `launched`) that channel serves the
 /// whole run and the link stays off. A nightly and a run without preferences have no link.
@@ -536,11 +536,13 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
         move || ctx.request_repaint()
     });
     let save_dir = dir.clone();
-    let save: SaveFn = Box::new(move |settings| {
-        agent_settings::write_settings(&save_dir, settings).map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    let save: SaveFn = Box::new(move |settings, connect_agents| {
+        agent_settings::write_settings(&save_dir, settings, connect_agents)
+            .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
     });
     let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
-    let agents = Agents::new(Some(dir.clone()), version, switch, agent_settings::read_settings(&dir), save);
+    let agents = Agents::new(Some(dir.clone()), version, switch, agent_settings::read_settings(&dir), save)
+        .with_connect_agents(agent_settings::read_connect_agents(&dir));
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
 }

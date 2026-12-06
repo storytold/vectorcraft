@@ -95,7 +95,7 @@ fn settings_error(_: &Path) -> AgentSettings {
     s
 }
 
-fn live(dir: &Path, allowed: fn(&AgentSettings) -> bool, read_settings: fn(&Path) -> AgentSettings, default_folder: PathBuf) -> LiveBackend {
+fn live(dir: &Path, allowed: fn(bool) -> bool, read_settings: fn(&Path) -> AgentSettings, default_folder: PathBuf) -> LiveBackend {
     let mut cfg = LiveConfig::new(dir.to_path_buf(), read_settings);
     cfg.allowed = allowed;
     cfg.default_folder = Some(default_folder);
@@ -118,23 +118,28 @@ fn plain_mcp_reaches_the_window_while_agents_are_allowed() {
     assert_eq!(folders["write_folder"], folders["read_folder"]);
 }
 
-// Without the `AI-MCP` flag, VectorCraft's own consent decides: a saved Control Port other than 0
-// sends plain `mcp` to the window it published, and with the port back at 0 calls stay headless.
+// Without the `AI-MCP` flag, VectorCraft's own consent decides: Connect Agents saved in the settings
+// folder sends plain `mcp` to the window it published, and with it off calls stay headless.
 #[test]
-fn without_the_flag_a_saved_control_port_lets_plain_mcp_reach_the_window() {
-    fn port_set(_: &Path) -> AgentSettings {
-        let mut s = settings_headless(Path::new(""));
-        s.control_port = 7979;
-        s
+fn without_the_flag_connect_agents_lets_plain_mcp_reach_the_window() {
+    fn no_flag(connect_agents: bool) -> bool {
+        craft::automation::agents::agents_allowed(false, true, connect_agents)
     }
-    let dir = TempFolder::new("agents-control-port");
+    let dir = TempFolder::new("agents-connect");
     let (port, served) = fake_window(TOKEN);
     publish(&dir, port);
-    let mut off = live(&dir, crate::agents::connects_without_flag, settings_headless, dir.file("Agents"));
+    let backend = |connect_agents: fn(&Path) -> bool| {
+        let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+        cfg.allowed = no_flag;
+        cfg.connect_agents = connect_agents;
+        cfg.default_folder = Some(dir.file("Agents"));
+        LiveBackend::new(cfg)
+    };
+    let mut off = backend(|_| false);
     let r = off.call("document.inspect", json!({})).unwrap();
     assert_ne!(r["window"], true, "{r}");
-    assert_eq!(served.load(Ordering::SeqCst), 0, "port 0 keeps agents out of the window");
-    let mut on = live(&dir, crate::agents::connects_without_flag, port_set, dir.file("Agents"));
+    assert_eq!(served.load(Ordering::SeqCst), 0, "off keeps agents out of the window");
+    let mut on = backend(|_| true);
     let r = on.call("document.inspect", json!({})).unwrap();
     assert_eq!(r["window"], true, "{r}");
     assert!(served.load(Ordering::SeqCst) >= 1);

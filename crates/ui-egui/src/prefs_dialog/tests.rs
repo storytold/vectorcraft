@@ -1599,7 +1599,7 @@ fn ai_integrations_page_saves_the_agent_settings_on_ok() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1627,7 +1627,7 @@ fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1674,7 +1674,7 @@ fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1702,7 +1702,7 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });

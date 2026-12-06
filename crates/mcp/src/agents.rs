@@ -43,18 +43,12 @@ pub const FOLDERS_METHOD: &str = "agent.folders";
 /// What a tool that needs the window says in a session without one.
 pub const NEEDS_WINDOW: &str = "needs the open VectorCraft window: open VectorCraft, let agents use it (Preferences › AI Integrations) and run `vectorcraft-cli mcp` without --headless or automation roots";
 
-/// Whether the person lets agents use VectorCraft now, with the agent `settings` the app saved: with
-/// the suite's `AI-MCP` flag, the launcher's switch; without it, VectorCraft's own consent
-/// ([`connects_without_flag`]). Allow Agent Control off still refuses them either way.
-pub fn allowed_now(settings: &AgentSettings) -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), connects_without_flag(settings))
-}
-
-/// VectorCraft's own consent, which counts only without the `AI-MCP` flag: a Control Port other than
-/// 0 in Preferences › AI Integrations. The window applies the same rule
-/// (`vectorcraft_ui_egui::agents::connects_without_flag`), so both agree.
-pub fn connects_without_flag(settings: &AgentSettings) -> bool {
-    settings.control_port != 0
+/// Whether the person lets agents use VectorCraft now: with the suite's `AI-MCP` flag, the
+/// launcher's switch; without it, VectorCraft's own consent, Connect Agents in Preferences › AI
+/// Integrations (`connect_agents`, as the window reads it). Allow Agent Control off still refuses
+/// them either way.
+pub fn allowed_now(connect_agents: bool) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), connect_agents)
 }
 
 /// The automation roots for `folders`: what a session with these folders may open and save. A kind
@@ -251,8 +245,11 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether agents may use the app now with the saved settings ([`allowed_now`]); tests replace it.
-    pub allowed: fn(&AgentSettings) -> bool,
+    /// Reads Connect Agents saved in the settings folder, VectorCraft's own consent without the
+    /// `AI-MCP` flag; none saved is off.
+    pub connect_agents: fn(&Path) -> bool,
+    /// Whether agents may use the app now, given Connect Agents ([`allowed_now`]); tests replace it.
+    pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
@@ -271,6 +268,7 @@ impl LiveConfig {
             write_root: None,
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
+            connect_agents: |_| false,
             allowed: allowed_now,
             default_folder: craft::control::agents::default_folder(APP_NAME),
             headless: Box::new(|roots| Headless::with_document().with_automation_roots(roots)),
@@ -290,15 +288,25 @@ pub struct LiveBackend {
 
 impl LiveBackend {
     pub fn new(cfg: LiveConfig) -> Self {
-        let LiveConfig { config_dir, read_settings, when_closed, read_roots, write_root, launch, launch_timeout, allowed, default_folder, headless } =
-            cfg;
+        let LiveConfig {
+            config_dir,
+            read_settings,
+            when_closed,
+            read_roots,
+            write_root,
+            launch,
+            launch_timeout,
+            connect_agents,
+            allowed,
+            default_folder,
+            headless,
+        } = cfg;
         // The router's own decision on the last lookup (it asks for consent, then makes the
         // headless session, under one lock), so the session's file access follows that decision.
         let agents_in = Arc::new(AtomicBool::new(false));
         let decided = Arc::clone(&agents_in);
         let consent = move |dir: &Path| {
-            let settings = read_settings(dir);
-            let consent = Consent::new(allowed(&settings), settings);
+            let consent = Consent::new(allowed(connect_agents(dir)), read_settings(dir));
             decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
             consent
         };

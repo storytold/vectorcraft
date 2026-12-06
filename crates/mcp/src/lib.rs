@@ -5,7 +5,7 @@
 //! tools and resources and forwards everything to a [`Backend`]:
 //!
 //! - [`agents::LiveBackend`] (plain `vectorcraft-cli mcp`) sends each call to the open window
-//!   while the person lets agents use VectorCraft (its own Control Port, or the ArtCraft Launcher's
+//!   while the person lets agents use VectorCraft (its own Connect Agents, or the ArtCraft Launcher's
 //!   switch with the suite's `AI-MCP` flag), through the connection file
 //!   the window publishes ([`agents::Window`]). While agents may not use it, calls go to a
 //!   [`Headless`] session; while they may but VectorCraft is closed, the closed-app choice of

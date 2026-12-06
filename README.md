@@ -218,7 +218,7 @@ apps/vectorcraft-cli --locked` from the repository root puts it in Cargo's `bin`
 ship it beside the app).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(Allow Agent Control on, Control Port set to a port other than 0, for example 7979) and register plain `mcp`:
+(Connect Agents and Allow Agent Control on) and register plain `mcp`:
 
 ```sh
 claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp

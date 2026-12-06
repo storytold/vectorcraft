@@ -1,8 +1,8 @@
 //! Agents in the open window: while the person lets agents use VectorCraft, the window serves its
 //! control channel to agents on loopback. Without the suite's `AI-MCP` flag that is VectorCraft's
-//! own consent in Preferences › AI Integrations (Allow Agent Control on and a Control Port other than
-//! 0, [`connects_without_flag`]); with the flag, the ArtCraft Launcher's *Settings › AI agents* switch
-//! naming VectorCraft.
+//! own consent, Connect Agents in Preferences › AI Integrations ([`CONNECT_AGENTS`]); with the flag,
+//! the ArtCraft Launcher's *Settings › AI agents* switch naming VectorCraft. Allow Agent Control off
+//! refuses agents either way.
 //!
 //! The switch, the control server, its token and the connection file `vectorcraft-cli mcp` finds
 //! the window by are the framework's (`craft::automation::agents::AgentSwitch` and `AgentLink`).
@@ -32,8 +32,14 @@ pub const PAGE: &str = "integrations";
 /// The page's title in Preferences, as PhotoCraft names it.
 pub const PAGE_TITLE: &str = "AI Integrations";
 
-/// Saves the agent settings where `vectorcraft-cli mcp` reads them; `Err` says why it couldn't.
-pub type SaveFn = Box<dyn Fn(&AgentSettings) -> Result<(), String>>;
+/// The key of Connect Agents in the saved agent settings and in `prefs.agents`: without the suite's
+/// `AI-MCP` flag, agents may use the open window (off by default). With the flag the launcher's
+/// switch decides instead. `vectorcraft-cli mcp` reads the same key, so both agree.
+pub const CONNECT_AGENTS: &str = "connectAgents";
+
+/// Saves the agent settings and Connect Agents ([`CONNECT_AGENTS`]) where `vectorcraft-cli mcp`
+/// reads them; `Err` says why it couldn't.
+pub type SaveFn = Box<dyn Fn(&AgentSettings, bool) -> Result<(), String>>;
 
 /// The agents link of the open window.
 pub struct Agents {
@@ -43,6 +49,8 @@ pub struct Agents {
     launch: AgentLinkStatus,
     switch: AgentSwitch,
     settings: AgentSettings,
+    /// Connect Agents ([`CONNECT_AGENTS`]).
+    connect_agents: bool,
     save: SaveFn,
     default_folder: Option<PathBuf>,
 }
@@ -57,9 +65,16 @@ impl Agents {
             launch: AgentLinkStatus::default(),
             switch,
             settings,
+            connect_agents: false,
             save,
             default_folder: craft::control::agents::default_folder(APP_NAME),
         }
+    }
+
+    /// `on` is the saved Connect Agents ([`CONNECT_AGENTS`]).
+    pub fn with_connect_agents(mut self, on: bool) -> Self {
+        self.connect_agents = on;
+        self
     }
 
     /// The window was started with `--control`, listening on `port` (none when it couldn't): that
@@ -94,26 +109,28 @@ impl Agents {
     }
 
     /// Whether agents may use VectorCraft now: with the `AI-MCP` flag the launcher's switch,
-    /// without it the saved Control Port ([`connects_without_flag`]). Allow Agent Control off still
-    /// refuses them either way.
+    /// without it Connect Agents ([`CONNECT_AGENTS`]). Allow Agent Control off still refuses them
+    /// either way.
     pub fn allowed(&self) -> bool {
-        self.switch.allows(connects_without_flag(&self.settings))
+        self.switch.allows(self.connect_agents)
     }
 
-    /// Saves `settings`; the link applies them on the next pass.
-    fn set(&mut self, settings: AgentSettings) -> Result<(), String> {
-        (self.save)(&settings)?;
+    /// The saved settings with Connect Agents, as `prefs.agents` answers and Preferences edits them.
+    fn saved(&self) -> Value {
+        let mut value = serde_json::to_value(&self.settings).unwrap_or_else(|_| json!({}));
+        if let Some(o) = value.as_object_mut() {
+            o.insert(CONNECT_AGENTS.into(), json!(self.connect_agents));
+        }
+        value
+    }
+
+    /// Saves `settings` and Connect Agents; the link applies them on the next pass.
+    fn set(&mut self, settings: AgentSettings, connect_agents: bool) -> Result<(), String> {
+        (self.save)(&settings, connect_agents)?;
         self.settings = settings;
+        self.connect_agents = connect_agents;
         Ok(())
     }
-}
-
-/// VectorCraft's own consent, which counts only without the suite's `AI-MCP` flag: a Control Port
-/// other than 0 in Preferences › AI Integrations lets agents into the open window on that port (the
-/// Control Port setting Craft apps had before the launcher's switch). `vectorcraft_mcp::agents::allowed_now`
-/// applies the same rule to the settings `vectorcraft-cli mcp` reads, so both agree.
-pub fn connects_without_flag(settings: &AgentSettings) -> bool {
-    settings.control_port != 0
 }
 
 /// What agent requests may open and save with `settings`: the agent folders (`default` for an empty
@@ -179,10 +196,10 @@ pub(crate) fn sync(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The keys `prefs.agents` takes.
-const KEYS: [&str; 5] = ["allowAgentControl", "controlPort", "readRoot", "writeRoot", "whenAppClosed"];
+const KEYS: [&str; 6] = [CONNECT_AGENTS, "allowAgentControl", "controlPort", "readRoot", "writeRoot", "whenAppClosed"];
 
 /// `prefs.agents`: the agent settings of Preferences › AI Integrations, the link's status and the
-/// launcher's switch. `{allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
+/// launcher's switch. `{connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}` changes and saves those
 /// settings first. Agents can't change them: their requests run confined to the agent folders, and
 /// widening those is the person's choice. A control client started without automation roots can't
 /// change them either.
@@ -199,22 +216,28 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
         if automated {
             return Err("agents can't change the agent settings: the person sets them in Preferences › AI Integrations".into());
         }
+        let mut given = given.clone();
+        let connect = match given.remove(CONNECT_AGENTS) {
+            None => agents.connect_agents,
+            Some(Value::Bool(on)) => on,
+            Some(other) => return Err(format!("{CONNECT_AGENTS} must be true or false, not {other}")),
+        };
         let mut next = serde_json::to_value(agents.settings()).map_err(|e| e.to_string())?;
         if let Some(next) = next.as_object_mut() {
-            next.extend(given.clone());
+            next.extend(given);
         }
         let next: AgentSettings = serde_json::from_value(next).map_err(|e| format!("bad agent setting: {e}"))?;
         if next.control_port > u32::from(u16::MAX) {
             return Err(format!("controlPort must be 0 to {}, not {}", u16::MAX, next.control_port));
         }
-        agents.set(next)?;
+        agents.set(next, connect)?;
     }
-    Ok(json!({"settings": agents.settings(), "status": agents.status(), "allowed": agents.allowed(), "mcpFlag": agents.mcp_flag()}))
+    Ok(json!({"settings": agents.saved(), "status": agents.status(), "allowed": agents.allowed(), "mcpFlag": agents.mcp_flag()}))
 }
 
 /// The agent settings as Preferences shows them: under [`PAGE`] in its draft.
 pub(crate) fn draft_value(app: &VectorcraftApp) -> Option<Value> {
-    serde_json::to_value(app.agents.as_ref()?.settings()).ok()
+    Some(app.agents.as_ref()?.saved())
 }
 
 /// What Preferences' Agents page needs each pass: the link's status and the suite's `AI-MCP` flag.
