@@ -428,6 +428,49 @@ fn a_click_activates_its_artboard_and_paste_in_place_goes_onto_it() {
     assert_eq!((b.x0, b.y0), (boards[2].x0 + 10.0, boards[2].y0 + 15.0));
 }
 
+/// A marquee with the Selection tool from off the artboards makes the artboard of the art it
+/// selects the active one, as a click on the art does, so Copy measures Paste in Place from that
+/// artboard and not from the one that was active before (#10842).
+#[test]
+fn a_marquee_activates_the_artboard_of_the_art_it_selects() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    app.session.execute("shape.rectangle", &json!({"x": boards[0].x0 + 10.0, "y": boards[0].y0 + 15.0, "width": 20, "height": 20})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.select_tool("selection");
+    let view = app.view_info();
+    let event = |kind, pos| PointerEvent { kind, pos, mods: Default::default(), backquote: false, pressure: 1.0, pen: None };
+    let click = |app: &mut VectorcraftApp, at: Point| {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            dispatch(app, &event(kind, at), view);
+        }
+    };
+    click(&mut app, boards[2].center());
+    assert_eq!(app.view().unwrap().artboard, 2);
+    let (from, to) = (Point::new(boards[0].x0 - 5.0, boards[0].y0 - 5.0), Point::new(boards[0].x0 + 40.0, boards[0].y0 + 50.0));
+    dispatch(&mut app, &event(PointerKind::Down, from), view);
+    dispatch(&mut app, &event(PointerKind::Drag, to), view);
+    dispatch(&mut app, &event(PointerKind::Up, to), view);
+    assert_eq!(app.session.active().unwrap().selection.objects.len(), 1, "the marquee selects the rectangle");
+    assert_eq!(app.view().unwrap().artboard, 0, "the selected art's artboard is the active one");
+    app.run("edit.copy", json!({})).unwrap();
+    // A marquee over the empty pasteboard clears the selection and leaves the active artboard.
+    let below = Point::new(boards[2].x0, boards[2].y1 + 30.0);
+    dispatch(&mut app, &event(PointerKind::Down, below), view);
+    dispatch(&mut app, &event(PointerKind::Drag, below + vectorcraft_geom::Vec2::new(20.0, 10.0)), view);
+    dispatch(&mut app, &event(PointerKind::Up, below + vectorcraft_geom::Vec2::new(20.0, 10.0)), view);
+    assert!(app.session.active().unwrap().selection.objects.is_empty());
+    assert_eq!(app.view().unwrap().artboard, 0, "clearing the selection keeps the active artboard");
+    click(&mut app, boards[1].center());
+    let pasted = app.run("edit.pasteInPlace", json!({})).unwrap();
+    let id = vectorcraft_doc::NodeId(pasted["ids"][0].as_u64().unwrap());
+    let b = app.session.active().unwrap().doc.bounds_of(&[id], false).unwrap();
+    assert_eq!((b.x0, b.y0), (boards[1].x0 + 10.0, boards[1].y0 + 15.0), "pasted in place on the artboard clicked");
+}
+
 /// Copy uses the active board as its origin even when selected art lies on a different board.
 #[test]
 fn copy_and_paste_use_the_active_source_and_destination_artboards() {
