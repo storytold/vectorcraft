@@ -603,6 +603,33 @@ fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument
     can
 }
 
+/// The files a draft could not read again, by key and linked path: tried once a draft, and again
+/// after a frame that is not a draft ([`draft_ended`]) or when the link changes. A draft adds at
+/// most one entry for each placed link it draws.
+static DRAFT_UNREAD: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
+
+/// Forget every file a draft could not read: called for each frame that is not a draft, so that
+/// the next draft tries them again, also the links that frame does not draw.
+pub(crate) fn draft_ended() {
+    let mut unread = lock(&DRAFT_UNREAD);
+    if !unread.is_empty() {
+        unread.clear();
+    }
+}
+
+/// The [`DRAFT_UNREAD`] entry of placed document `p`.
+fn unread_key(p: &PlacedDocument) -> (String, String) {
+    (p.key.clone(), p.link.path.clone())
+}
+
+/// Forget that a draft could not read `p`'s file, so that the next draft tries it again.
+fn forget_unread(p: &PlacedDocument) {
+    let mut unread = lock(&DRAFT_UNREAD);
+    if !unread.is_empty() {
+        unread.retain(|(key, _)| *key != p.key);
+    }
+}
+
 impl Renderer {
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
@@ -611,14 +638,23 @@ impl Renderer {
         if self.crosses_placed(f) {
             return self.draw_crossed_placed(ctx, f, p);
         }
+        if !f.opts.three_d_draft && depth() == 0 {
+            forget_unread(p);
+        }
         if progressive_bitmaps(f) && depth() == 0 && !draft_changes(f, p) && self.draw_placed_bitmap(ctx, f, p) {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
         // A draft draws the file exactly, read again now when it is no longer kept read, rather
-        // than from its bitmap or its preview.
+        // than from its bitmap or its preview. A file that could not be read is tried once a draft.
         let read_again = || {
-            let bytes = (f.opts.three_d_draft && depth() == 0).then(|| vectorcraft_doc::placed_document::full_bytes(p, blob)).flatten();
+            if !f.opts.three_d_draft || depth() != 0 || lock(&DRAFT_UNREAD).contains(&unread_key(p)) {
+                return None;
+            }
+            let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob);
+            if bytes.is_none() {
+                lock(&DRAFT_UNREAD).insert(unread_key(p));
+            }
             bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
         };
         let Some(e) = read_placed(p, blob).or_else(read_again) else {

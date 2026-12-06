@@ -71,7 +71,9 @@ pages describe it.
   values), at the effect's `resolution` or, without one, at Document Raster Effects Settings › Resolution. While a
   3D and Materials panel control is dragged and its preview differs from the document the drag began from, the canvas
   draws the Rendered 3D effects of that document at Low quality (one sample a pixel and draft shadow maps). A pattern nested too deeply to draw again during the
-  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. Before the
+  drag, with no Low-quality tile kept, shows its tile kept at the effect's own quality when one is kept. A placed
+  file kept only as its saved preview that cannot be read, or that is nested too deeply to draw, shows that preview,
+  which keeps the 3D at the quality it was saved with. Before the
   value changes, and after it returns to its starting value, the canvas draws each effect's own quality. From the frame after the drag ends, by release, Escape or the control
   going away, each draws at its own quality again. Exports, printing and saved files always use the effect's own
   quality, and a drag of a mapped graphic's handle on the canvas keeps it.

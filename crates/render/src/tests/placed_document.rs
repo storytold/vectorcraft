@@ -244,8 +244,36 @@ fn a_draft_reads_a_file_no_longer_kept_again() {
     assert!(drawn == low, "the draft draws Low");
 }
 
-/// The files the draft tests read again.
+/// A draft whose file cannot be read again tries it once, draws the preview in the later frames of
+/// the same draft without reading the file, and tries again in the next draft.
+#[test]
+fn a_draft_tries_a_file_it_cannot_read_once() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = preview_only_doc("draft-3d-missing");
+    placed_document::mark_draft_sensitive("draft-3d-missing");
+    let reads = || MISSING_READS.load(std::sync::atomic::Ordering::SeqCst);
+    let before = reads();
+    let mut r = Renderer::new();
+    let first = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert_eq!(reads(), before + 1, "the first draft frame tries the file");
+    let second = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert_eq!(reads(), before + 1, "a later frame of the draft does not read it again");
+    assert!(first == second, "both frames draw the preview");
+    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
+    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    assert_eq!(reads(), before + 2, "the next draft tries the file again");
+}
+
+/// How many times the draft tests tried to read `draft-3d-missing` again.
+static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The files the draft tests read again; `draft-3d-missing` cannot be read.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    if p.key == "draft-3d-missing" {
+        MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        return None;
+    }
     matches!(p.key.as_str(), "draft-3d-cold" | "draft-3d-evicted").then(|| b"extrude-high".to_vec())
 }
 
