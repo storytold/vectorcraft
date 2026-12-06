@@ -7256,7 +7256,9 @@ has no effect at `index`, the others are edited at that index as without `aligne
 something left a target out, the answer also has `skipped: [ids]` and a `warning`, which the status bar shows. A new `warpStyle` or
 `threeDType` is refused when a target left out has an effect of another kind at the index, and
 `effect.lightingPreset` when a target is left out. With a graph design's art given first, a target without the art's
-effect is left out as before, and the answer does not list it.
+row or effect is left out and listed in `skipped` too; the art, which is not edited, is not listed, and what such a
+target has at the index refuses nothing, also for `effect.lightingPreset`. A target is listed and counted once, also
+when its id is given twice.
 `effect.remove` and `effect.duplicate` with `aligned: true` find each index's effect the same way, leave out a target
 that has another effect or none in its place, and answer with `skipped` and a `warning` when one was left out of every
 index.
