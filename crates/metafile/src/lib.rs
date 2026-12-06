@@ -1,4 +1,5 @@
-//! Windows metafiles: hand-written EMF and WMF writers and readers.
+//! Windows metafiles: hand-written EMF and WMF writers and readers, and a QuickDraw picture (PICT)
+//! writer and reader.
 //!
 //! [`export`] writes the visible art over one region of a document (an artboard) as a metafile,
 //! and [`export_regions`] one metafile per region:
@@ -13,6 +14,9 @@
 //!   placeable header that gives the size; WMF has no clipping paths, transparency, dashes on wide
 //!   lines or gradients, so clipped art is written whole, images over white, dashes as separate
 //!   lines and gradients and patterns as one colour (each loss comes back as a warning).
+//! - **PICT**: the art WMF gets, as a QuickDraw version 2 picture in device units of up to 16 to a
+//!   point: fills are polygons cut to the picture's frame, strokes their filled outlines, and images
+//!   24-bit pixel maps over white (see `pict`).
 //!
 //! [`import`] reads either format (an EMF with its EMF+ records too, through `craft_metafile`)
 //! into a document of one artboard (the picture's frame) and one layer: paths with fills and
@@ -33,26 +37,31 @@ mod bytes;
 mod dib;
 mod encode;
 mod import;
+mod pict;
 mod scene;
 
 use vectorcraft_doc::Document;
 use vectorcraft_geom::Rect;
 
-/// A Windows metafile format.
+/// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
+/// [`is_pict`] and [`import_pict`] read ([`sniff`] and [`import`] read only the Windows formats).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Enhanced Metafile (32-bit coordinates, Bézier curves, paths and clipping).
     Emf,
     /// Windows Metafile with a placeable header (16-bit coordinates, polygons).
     Wmf,
+    /// QuickDraw picture, version 2, in a PICT file (16-bit coordinates, polygons).
+    Pict,
 }
 
 impl Kind {
-    /// The format id (`emf`, `wmf`).
+    /// The format id (`emf`, `wmf`, `pict`).
     pub fn id(self) -> &'static str {
         match self {
             Self::Emf => "emf",
             Self::Wmf => "wmf",
+            Self::Pict => "pict",
         }
     }
 }
@@ -93,11 +102,21 @@ pub fn check_regions(regions: &[Rect]) -> Result<(), String> {
     Ok(())
 }
 
+/// [`check_regions`] for `kind`: a PICT picture's frame is also at most 32,767 points on a side.
+pub fn check_regions_for(regions: &[Rect], kind: Kind) -> Result<(), String> {
+    check_regions(regions)?;
+    if kind == Kind::Pict {
+        regions.iter().try_for_each(|r| pict::check_region(r.abs()))?;
+    }
+    Ok(())
+}
+
 /// Write the visible art of `doc` over each of `regions` as `kind`, one metafile per region in the
 /// same order, each as [`export`] writes it over that region. The live effects are applied once
-/// for all of them. When any region is empty, nothing is written and the result is an error.
+/// for all of them. When any region is empty (or, for PICT, over 32,767 points on a side),
+/// nothing is written and the result is an error.
 pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Vec<Output>, String> {
-    check_regions(regions)?;
+    check_regions_for(regions, kind)?;
     let regions: Vec<Rect> = regions.iter().map(|r| r.abs()).collect();
     if regions.is_empty() {
         return Ok(Vec::new());

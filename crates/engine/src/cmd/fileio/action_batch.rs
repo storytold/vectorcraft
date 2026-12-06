@@ -573,6 +573,7 @@ fn dataset_output_extensions(run: &Run<'_>, doc: &vectorcraft_doc::Document, def
                                 | "dwg"
                                 | "emf"
                                 | "wmf"
+                                | "pict"
                                 | "hpgl"
                                 | "ai"
                         )

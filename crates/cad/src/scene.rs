@@ -597,6 +597,7 @@ impl<'a> Scene<'a> {
             linetypes: self.linetypes,
             styles: self.styles,
             images: self.images,
+            blocks: Vec::new(),
             entities: self.e.into_string(),
             extents: self.extents.unwrap_or(limits),
             limits,
