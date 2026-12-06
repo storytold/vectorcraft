@@ -7639,11 +7639,13 @@ effect's shadow plane, drawn in the image; with either off, none does. `render` 
 `quality` (`"low"`, `"medium"` or `"high"`: 1, 2 × 2 or 3 × 3 samples a pixel, default `"medium"`, VectorCraft's own
 values), `resolution` (`null` for Document Raster Effects Settings › Resolution, the default, or 1..2400 ppi),
 `background` (`"transparent"`, the default, or `"white"`) and `colorModel` (`"document"`, the default, for RGB
-pixels in every document; `"grayscale"` for the Rec. 709 luma of each pixel; or `"bitmap"` for black and white
-pixels only). The color model applies after the background, in the same way as Effect › Rasterize's `colorModel`,
-and leaves each pixel's transparency as it is. In a CMYK document the `"document"` image is made in RGB and is
-converted as raster effect images are when a PDF export converts colors; Grayscale and Bitmap images are stored as
-gray images. A quality whose samples would pass 16,777,216 pixels
+pixels in every document; `"grayscale"` for the Rec. 709 luma of each pixel; or `"bitmap"` for an image with two
+pixel values). The color model applies after the background. Grayscale leaves each pixel's transparency as it is.
+Bitmap makes each pixel black or white with `"white"`, and black or transparent with `"transparent"`, where a dark
+pixel at least half covered is black and every other pixel is transparent. In a CMYK document the `"document"` image
+is made in RGB and is converted as raster effect images are when a PDF export converts colors; Grayscale and Bitmap
+images are stored as 8-bit gray PNGs, with an 8-bit alpha channel unless every pixel is opaque. A quality whose
+samples would pass 16,777,216 pixels
 takes fewer, and an image past that limit at one sample a pixel draws the shaded faces. The shaded faces are also
 drawn for a scene past the renderer's limits on triangles, vertices, lights or work, for a mesh point at or behind
 the eye, for solids painted with a gradient, a pattern, graphics, an

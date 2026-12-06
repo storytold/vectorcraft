@@ -199,16 +199,18 @@ pub fn render(
         .iter()
         .flat_map(|p| {
             let p = if settings.white { [p[0] + 1.0 - p[3], p[1] + 1.0 - p[3], p[2] + 1.0 - p[3], 1.0] } else { *p };
-            color_model_pixel(p, settings.color_model)
+            color_model_pixel(p, settings.color_model, settings.white)
         })
         .collect();
     Ok(Rendered { rect, cols, rows, samples: k, pixels, gray: settings.color_model != RasterColorModel::Document })
 }
 
-/// Premultiplied sRGB float pixel `p` as a straight RGBA8 pixel in color model `model`. Grayscale
-/// and Bitmap map the straight color before the coverage is rounded, so an edge pixel takes the
-/// gray or the black or white of the surface it covers.
-fn color_model_pixel(p: [f32; 4], model: RasterColorModel) -> [u8; 4] {
+/// Premultiplied sRGB float pixel `p` as a straight RGBA8 pixel in color model `model`, `white`
+/// when `p` is already on the white background. Grayscale and Bitmap map the straight color before
+/// the coverage is rounded, so an edge pixel takes the gray or the black or white of the surface it
+/// covers. Bitmap on a transparent background is black and transparent: a dark pixel at least half
+/// covered is opaque black, and every other pixel is transparent.
+fn color_model_pixel(p: [f32; 4], model: RasterColorModel, white: bool) -> [u8; 4] {
     let a = p[3].clamp(0.0, 1.0);
     let straight = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
     if model == RasterColorModel::Document {
@@ -219,6 +221,9 @@ fn color_model_pixel(p: [f32; 4], model: RasterColorModel) -> [u8; 4] {
         return [0; 4];
     }
     let luma = 0.2126 * straight(p[0]) + 0.7152 * straight(p[1]) + 0.0722 * straight(p[2]);
+    if model == RasterColorModel::Bitmap && !white {
+        return if alpha >= 128 && luma < 0.5 { [0, 0, 0, 255] } else { [0; 4] };
+    }
     let gray = if model == RasterColorModel::Bitmap { if luma < 0.5 { 0 } else { 255 } } else { (luma * 255.0).round() as u8 };
     [gray, gray, gray, alpha]
 }

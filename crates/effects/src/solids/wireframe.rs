@@ -38,7 +38,8 @@ pub const RENDER_QUALITIES: [&str; 3] = ["low", "medium", "high"];
 pub const RENDER_BACKGROUNDS: [&str; 2] = ["transparent", "white"];
 
 /// The color models of the rendered image, the ids of [`RasterColorModel`]: RGB pixels in every
-/// document, grayscale, or black and white pixels only, as Effect › Rasterize makes them.
+/// document, grayscale, or two pixel values, black and white on a white background and black and
+/// transparent on a transparent one.
 pub const RENDER_COLOR_MODELS: [&str; 3] = ["document", "grayscale", "bitmap"];
 
 /// The index in [`RENDER_QUALITIES`] of the quality a `render` without one takes (VectorCraft's own
