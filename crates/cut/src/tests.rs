@@ -597,7 +597,7 @@ fn toolpaths_past_the_point_limit_with_passes_and_overcut_are_refused_before_the
     let line = poly(1, &zigzag, false);
     // 5 mm in from the media's corner, so the overcut past the top corners stays on the media.
     let layout = Layout { position_mm: (5.0, 5.0), ..Layout::default() };
-    let with = |passes: u8, overcut_mm: f64| plan(&[&line], &Options { passes, overcut_mm, layout: layout.clone(), ..Options::default() });
+    let with = |passes: u8, overcut_mm: f64| plan(&[&line], &Options { passes, overcut_mm, layout, ..Options::default() });
     // Ten passes of the plain path hold a million points: a job with several passes is still taken.
     let ten = with(10, 0.0).unwrap();
     assert_eq!(ten.toolpaths.iter().map(Vec::len).sum::<usize>(), 1_000_000);
