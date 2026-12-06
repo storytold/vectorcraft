@@ -8859,6 +8859,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-cut"
+version = "0.25.1"
+dependencies = [
+ "craft-plotter",
+ "kurbo 0.13.1",
+ "serde_json",
+ "thiserror 2.0.21",
+ "vectorcraft-doc",
+ "vectorcraft-geom 0.25.1",
+]
+
+[[package]]
 name = "vectorcraft-doc"
 version = "0.25.1"
 dependencies = [
@@ -8954,6 +8966,7 @@ dependencies = [
  "vectorcraft-brush",
  "vectorcraft-cad",
  "vectorcraft-color",
+ "vectorcraft-cut",
  "vectorcraft-doc",
  "vectorcraft-eps",
  "vectorcraft-format",
