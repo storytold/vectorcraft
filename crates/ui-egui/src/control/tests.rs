@@ -792,8 +792,8 @@ fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
 
 /// Once the app accepts a dialog's held OK, the dialog closes at the next pass. Until then `ui.inspect` does not list
 /// it, and a `ui.dialog.confirm` or `ui.dialog.cancel` of it, as `"top"` or by id, is refused instead of answering it
-/// again, and Reset does not reach it: the adjustment applies once. A `"top"` request reaches Preferences while no other
-/// hosted dialog is open.
+/// again, and Reset does not reach it: the adjustment applies once. While no other hosted dialog is open, a `"top"` set
+/// with an answer finds no dialog, and a `"top"` request reaches the Simplify and Smooth sliders and Preferences.
 #[test]
 fn an_accepted_held_ok_leaves_its_dialog_out_of_automation() {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -830,6 +830,16 @@ fn an_accepted_held_ok_leaves_its_dialog_out_of_automation() {
     }
     let reset = app.run("ui.dialogReset", json!({}));
     assert!(reset.is_err(), "Reset does not reach the accepted dialog: {reset:?}");
+    // A set with an answer as `"top"` finds no open dialog instead of naming the accepted one.
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "r", "value": 5, "action": "confirm"}));
+    assert_eq!(r["error"], json!("no hosted dialog is open"), "{r}");
+    // With no other hosted dialog open, `"top"` names the Simplify or Smooth slider.
+    for kind in [crate::dialogs::simplify_slider::StripKind::Simplify, crate::dialogs::simplify_slider::StripKind::Smooth] {
+        crate::dialogs::simplify_slider::open(&mut app, kind);
+        let r = request(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{kind:?}: {r}");
+        assert!(app.object_dialogs.strip.is_none(), "{kind:?}: the slider closed");
+    }
     // With no other hosted dialog open, `"top"` names Preferences.
     crate::prefs_dialog::open(&mut app, None);
     let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "__search", "value": "grid"}));
