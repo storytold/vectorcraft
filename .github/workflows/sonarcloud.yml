@@ -50,6 +50,10 @@ jobs:
     # archive stays within hosted-runner memory (craft-common-actions#333).
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
+      # Each test writes its own raw coverage profile, about 80 GB per shard at 4 shards, which
+      # fills the runner. 8 shards halve that. Go back to the default once
+      # storytold/craft-common-actions#486 merges.
+      shards: 8
       python-coverage-source: .github/scripts
       python-coverage-script: .github/scripts/tests/test_release_rpm_smoke.py
     secrets: inherit
