@@ -273,6 +273,22 @@ fn a_restart_moves_the_failed_runs_log_to_the_first_previous_log() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// When the restart fails to start, the run that goes on keeps `vectorcraft.log`: the next start
+/// writes `vectorcraft-<pid>.log` beside it.
+#[test]
+fn a_failed_restart_keeps_the_live_log() {
+    let dir = temp_dir("failed-restart");
+    let failed = AppLogger::new(NAMES, Filter::parse("info"), false);
+    failed.attach_dir(&dir).expect("attach");
+    hand_over_from(&failed);
+    take_back_from(&failed);
+    let next = AppLogger::new(NAMES, Filter::parse("info"), false);
+    assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join(format!("vectorcraft-{}.log", std::process::id())));
+    assert!(!dir.join("vectorcraft.1.log").exists(), "the live log stays in place");
+    drop((failed, next));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn records_from_many_threads_are_whole_lines() {
     use log::Log;

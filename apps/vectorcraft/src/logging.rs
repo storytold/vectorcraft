@@ -49,5 +49,21 @@ fn hand_over_from(logger: &AppLogger) {
     logger.hand_over();
 }
 
+/// Starting the app again after [`hand_over`] failed: lock `vectorcraft.log` again, so the next
+/// start writes `vectorcraft-<pid>.log` instead of moving this run's live log away. No-op without
+/// a logger.
+pub fn take_back() {
+    if let Some(logger) = INSTALLED.get() {
+        take_back_from(logger);
+    }
+}
+
+/// [`take_back`] for `logger`.
+fn take_back_from(logger: &AppLogger) {
+    if !logger.take_back() {
+        log::warn!("another instance took the log over; the next start moves this run's log to vectorcraft.1.log");
+    }
+}
+
 #[cfg(test)]
 mod tests;

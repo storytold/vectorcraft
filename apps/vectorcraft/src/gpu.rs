@@ -1136,20 +1136,25 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
 /// which then exits.
 fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     log::logger().flush();
+    let mut c = std::process::Command::new(std::env::current_exe()?);
     // The new app moves this run's log to `vectorcraft.1.log` (`docs/development.md`).
     crate::logging::hand_over();
-    let mut c = std::process::Command::new(std::env::current_exe()?);
     c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
     if software {
         c.envs(fallback_env().iter().copied());
     }
     #[cfg(unix)]
-    {
+    let started = {
         use std::os::unix::process::CommandExt as _;
         Err(c.exec())
-    }
+    };
     #[cfg(not(unix))]
-    c.spawn().map(|_| ())
+    let started = c.spawn().map(|_| ());
+    if started.is_err() {
+        // This run goes on writing its log: keep the next start from moving it away.
+        crate::logging::take_back();
+    }
+    started
 }
 
 #[cfg(test)]
