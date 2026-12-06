@@ -1429,7 +1429,8 @@ fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
 /// The document's uid, revert, history restore and rollback counts, the Type tool's offsets during
 /// unapplied typing in threaded text or when its preview cannot be read, the count of `\n` in
 /// preceding frames, the text hash, and the paragraphs a change goes to ([`paragraph_target`]).
-/// The hash covers bytes from the edited frame's start through the last targeted paragraph's
+/// The hash covers bytes from the edited frame's start, or from the start of the frame's first
+/// paragraph in an earlier frame when that paragraph is targeted, through the last targeted paragraph's
 /// terminating `\n` or the end of the story, including continuations in following frames.
 /// The preceding count and hash are 0 when the change goes to the whole story; the hash is also
 /// 0 when no frame is edited.
@@ -1445,8 +1446,10 @@ pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, u
 /// paragraph with the same text to the caret changes it. While Real-time Drawing off leaves
 /// typing unapplied, the paragraphs are read in the frame's text with that typing ([`preview_parts`]).
 /// A hash of the text bytes from the edited frame's start through the last targeted paragraph's
-/// terminating `\n` or the end of the story is a separate part of the target. It includes that
-/// paragraph's continuation in following frames. It is 0 when no frame is edited or when the
+/// terminating `\n` or the end of the story is a separate part of the target. It includes the
+/// last targeted paragraph's continuation in following frames and, when the frame's first
+/// paragraph is targeted and begins in an earlier frame, that paragraph's part there, so reflow
+/// that only moves a targeted paragraph's text between frames leaves it unchanged. It is 0 when no frame is edited or when the
 /// change goes to the whole story. Text after the last targeted paragraph does not change the
 /// hash. It stays the same when unthreaded typing is applied.
 /// During unapplied typing in a frame of threaded text, whose text can reflow to other frames when
@@ -1479,8 +1482,33 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
         let first = paragraph_index(&parts, a.min(b));
         let last = paragraph_index(&parts, a.max(b));
         let story = st.doc.story_of(id);
+        let earlier: Vec<&[u8]> = story
+            .iter()
+            .take_while(|&&frame| frame != id)
+            .filter_map(|&frame| match &st.doc.node(frame)?.kind {
+                NodeKind::Text(text) => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| &text.runs)
+            .map(|run| run.text.as_bytes())
+            .collect();
+        let mut lead = Vec::new();
+        if first == 0 {
+            for part in earlier.iter().rev() {
+                match part.iter().rposition(|&byte| byte == b'\n') {
+                    Some(i) => {
+                        lead.push(&part[i + 1..]);
+                        break;
+                    }
+                    None => lead.push(*part),
+                }
+            }
+        }
         let mut left = last + 1;
         let mut hasher = DefaultHasher::new();
+        for part in lead.iter().rev() {
+            hasher.write(part);
+        }
         let following = story
             .iter()
             .skip_while(|&&frame| frame != id)
@@ -1508,21 +1536,7 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
             }
         }
         text_hash = hasher.finish();
-        preceding = if story.len() > 1 {
-            story
-                .iter()
-                .take_while(|&&frame| frame != id)
-                .filter_map(|&frame| match &st.doc.node(frame)?.kind {
-                    NodeKind::Text(text) => Some(text),
-                    _ => None,
-                })
-                .flat_map(|text| &text.runs)
-                .flat_map(|run| run.text.bytes())
-                .filter(|&byte| byte == b'\n')
-                .count()
-        } else {
-            0
-        };
+        preceding = earlier.iter().flat_map(|part| part.iter()).filter(|&&byte| byte == b'\n').count();
         Some((id, first, last))
     });
     let target = format_target(app, editing);

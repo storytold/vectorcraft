@@ -1622,6 +1622,80 @@ fn a_paragraph_target_survives_indent_reflow_in_threaded_text() {
     );
 }
 
+/// An indent or spacing change that reflows a paragraph begun in the previous frame keeps the
+/// target of a caret in the frame that holds the paragraph's continuation.
+#[test]
+fn a_paragraph_target_survives_reflow_in_the_continuation_frame() {
+    fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("not text"),
+        }
+    }
+    // Space before does not apply to a story's first paragraph, so the spacing case puts a short
+    // paragraph first.
+    for (lead, height, key, value) in [("", 20, "leftIndent", 60), ("A\n", 40, "spaceBefore", 12)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+        let text = format!("{lead}{}", "The quick brown fox jumps over the lazy dog. ".repeat(3));
+        let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": height}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        let first = frame(&app, a).plain_text();
+        assert!(first.len() > lead.len() && first.starts_with(lead), "the paragraph begins in the first frame");
+        let before = frame(&app, b).plain_text();
+        assert!(!before.is_empty(), "the paragraph continues into the second frame");
+        app.run("select.set", json!({"ids": [b]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+        let target = super::super::character::paragraph_target(&app);
+        assert!(target.is_some());
+        app.run("text.setFormat", json!({"id": b, key: value})).unwrap();
+        assert_ne!(frame(&app, b).plain_text(), before, "the {key} change reflows the second frame's text");
+        assert_eq!(
+            super::super::character::paragraph_target(&app),
+            target,
+            "a {key} change that reflows the paragraph keeps the continuation frame's paragraph target"
+        );
+    }
+}
+
+/// A change to the earlier frame's part of a paragraph that continues into the edited frame keeps
+/// the target of a caret in a later paragraph of that frame.
+#[test]
+fn a_paragraph_target_ignores_an_untargeted_continuation_in_the_previous_frame() {
+    fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("not text"),
+        }
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let text = format!("{}\nNext", "The quick brown fox jumps over the lazy dog. ".repeat(3));
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    let first = frame(&app, a).plain_text();
+    let start = first.find("quick").unwrap();
+    let continuation = frame(&app, b).plain_text();
+    let next = continuation.find("Next").unwrap();
+    assert!(next > 0, "the second frame starts with the first paragraph's continuation");
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": next, "caret": next}));
+    let target = super::super::character::paragraph_target(&app);
+    assert!(target.is_some());
+    app.run("text.editRange", json!({"id": a, "start": start, "end": start + "quick".len(), "insert": "quiet"})).unwrap();
+    assert_ne!(frame(&app, a).plain_text(), first, "the first frame's text changes");
+    assert_eq!(frame(&app, b).plain_text(), continuation, "the second frame's text stays byte-identical");
+    assert_eq!(
+        super::super::character::paragraph_target(&app),
+        target,
+        "a change to an untargeted paragraph in the previous frame keeps the paragraph target"
+    );
+}
+
 /// Changing a paragraph only in its second frame drops the unfinished value while the first
 /// frame's text and caret stay the same.
 #[test]
