@@ -69,8 +69,24 @@ pub(super) fn options(cmd: &str, p: Option<&Value>) -> Result<ImportOptions> {
     // A relative path is taken from the working folder, as the path of the file opened is.
     let xref_paths: Vec<(String, String)> = given.into_iter().map(|(n, p)| (n, super::absolute_path(&p))).collect();
     // Reference names match in any case, so two names that differ only in case must give one file.
-    // On Windows `\` and `/` both separate folders, so they spell the same file.
-    let spelled = |p: &str| if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
+    // On Windows `\` and `/` both separate folders, so they spell the same file. `.` segments and
+    // repeated separators before the file name are dropped from a local path; a network, device or
+    // verbatim path (starting `//` or `\\`) is compared as written. The folders named must
+    // otherwise be spelled alike, since nested references are looked for from the folder the path
+    // names.
+    let spelled = |p: &str| {
+        let p = if cfg!(windows) { p.replace('\\', "/") } else { p.to_string() };
+        if p.starts_with("//") {
+            return p;
+        }
+        let lead = if p.starts_with('/') { "/" } else { "" };
+        let segments: Vec<&str> = p.split('/').collect();
+        let last = segments.len().saturating_sub(1);
+        // A trailing `/` or `/.` asks for a folder, so it is kept.
+        let kept = |(i, s): &(usize, &str)| *i == last || !(s.is_empty() || *s == ".");
+        let parts: Vec<&str> = segments.into_iter().enumerate().filter(kept).map(|(_, s)| s).collect();
+        format!("{lead}{}", parts.join("/"))
+    };
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     for (name, path) in &xref_paths {
         let path = spelled(path);
@@ -129,24 +145,14 @@ pub(super) fn import_drawing_held_within(
     path: Option<&str>,
     budget: usize,
 ) -> std::result::Result<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>), String> {
-    // Conversions past the budget are held until the import has read them, then let go.
-    let held = std::cell::RefCell::new((Vec::new(), 0usize, Vec::new()));
+    let held = std::cell::RefCell::new(HeldConversions::default());
     let keep = |file: XrefFile| {
         if let XrefFile::Read { bytes, .. } = &file
             && vectorcraft_cad::dwg::is_dwg(bytes)
-            && let Ok(conversion) = vectorcraft_cad::dwg::hold(bytes)
         {
-            let mut held = held.borrow_mut();
-            // A drawing referenced again shares the conversion already kept: it is charged once.
-            let shared = held.0.iter().any(|h: &vectorcraft_cad::dwg::Held| h.same(&conversion));
-            let total = held.1.saturating_add(conversion.dxf_len());
-            if shared {
-                held.2.push(conversion);
-            } else if total <= budget {
-                held.1 = total;
-                held.0.push(conversion);
-            } else {
-                held.2.push(conversion);
+            held.borrow_mut().found(bytes);
+            if let Ok(conversion) = vectorcraft_cad::dwg::hold(bytes) {
+                held.borrow_mut().add(bytes, conversion, budget);
             }
         }
         file
@@ -162,8 +168,60 @@ pub(super) fn import_drawing_held_within(
             identity: &file_identity,
         },
     )?;
-    let (kept, _, _read_once) = held.into_inner();
-    Ok((imported, kept))
+    Ok((imported, held.into_inner().kept))
+}
+
+/// The referenced DWG conversions a preview import holds.
+#[derive(Default)]
+pub(super) struct HeldConversions {
+    /// Conversions kept for the dialog's later reads, within the budget.
+    pub kept: Vec<vectorcraft_cad::dwg::Held>,
+    /// How many bytes of DXF `kept` holds.
+    charged: usize,
+    /// The hash and length of the DWG bytes of each of `kept`.
+    kept_keys: Vec<(u64, usize)>,
+    /// The last conversion past the budget, by a hash and the length of its DWG bytes. The import
+    /// reads each drawing right after it is found, so this is held only until another DWG drawing
+    /// is found ([`HeldConversions::found`]).
+    pub reading: Option<((u64, usize), vectorcraft_cad::dwg::Held)>,
+}
+
+/// A hash and the length of `bytes`.
+fn bytes_key(bytes: &[u8]) -> (u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    (h.finish(), bytes.len())
+}
+
+impl HeldConversions {
+    /// The import found a DWG drawing of `bytes`: the last conversion past the budget is let go
+    /// before another drawing is converted, and kept for the same drawing or one `kept` holds,
+    /// which needs no conversion.
+    pub fn found(&mut self, bytes: &[u8]) {
+        let Some((key, _)) = &self.reading else { return };
+        let found = bytes_key(bytes);
+        if *key != found && !self.kept_keys.contains(&found) {
+            self.reading = None;
+        }
+    }
+
+    /// Hold `conversion` of `bytes`: in `kept` while `budget` bytes of DXF allow it, else until
+    /// another drawing is found.
+    pub fn add(&mut self, bytes: &[u8], conversion: vectorcraft_cad::dwg::Held, budget: usize) {
+        // A drawing referenced again shares the conversion already kept: it is charged once.
+        if self.kept.iter().any(|h| h.same(&conversion)) {
+            return;
+        }
+        let total = self.charged.saturating_add(conversion.dxf_len());
+        if total <= budget {
+            self.charged = total;
+            self.kept.push(conversion);
+            self.kept_keys.push(bytes_key(bytes));
+        } else {
+            self.reading = Some((bytes_key(bytes), conversion));
+        }
+    }
 }
 
 /// The identity of the file at `path`: on Unix its device and inode, so every name of one file

@@ -218,6 +218,59 @@ fn a_dwg_referenced_twice_is_charged_once_against_the_budget() {
     assert!(kept.contains(&big_len) && kept.contains(&small_len), "both drawings fit when the shared one is charged once: {kept:?}");
 }
 
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn conversions_past_the_budget_are_held_one_at_a_time() {
+    vectorcraft_cad::dwg::allow_in_process();
+    let big = dxf(
+        &[],
+        &[(0, "LINE"), (8, "0"), (10, "0"), (20, "0"), (11, "10"), (21, "0"), (0, "LINE"), (8, "0"), (10, "0"), (20, "5"), (11, "10"), (21, "5")],
+    );
+    let (a_dwg, b_dwg) = (craft_dwg::dxf_to_dwg_as(&big, "AC1018").unwrap(), craft_dwg::dxf_to_dwg_as(&plan(), "AC1018").unwrap());
+    let a = vectorcraft_cad::dwg::hold(&a_dwg).unwrap();
+    let b = vectorcraft_cad::dwg::hold(&b_dwg).unwrap();
+    assert!(!a.same(&b));
+    let reading = |held: &dxfimport::HeldConversions, h: &vectorcraft_cad::dwg::Held| held.reading.as_ref().is_some_and(|(_, r)| r.same(h));
+    let mut held = dxfimport::HeldConversions::default();
+    held.add(&a_dwg, a.clone(), 0);
+    assert!(reading(&held, &a));
+    held.found(&a_dwg);
+    assert!(reading(&held, &a), "the same drawing found again reuses its conversion");
+    held.found(&b_dwg);
+    assert!(held.reading.is_none(), "the conversion past the budget is let go before another drawing is converted");
+    held.add(&b_dwg, b.clone(), 0);
+    assert!(reading(&held, &b));
+    assert!(held.kept.is_empty());
+    // A drawing already kept needs no conversion, so the one past the budget stays held.
+    let c_dwg = craft_dwg::dxf_to_dwg_as(&dxf(&[], &[(0, "POINT"), (8, "0"), (10, "1"), (20, "1")]), "AC1018").unwrap();
+    let c = vectorcraft_cad::dwg::hold(&c_dwg).unwrap();
+    assert!(!c.same(&b));
+    held.add(&c_dwg, c, usize::MAX);
+    held.found(&c_dwg);
+    assert!(reading(&held, &b), "finding a kept drawing let the conversion past the budget go");
+}
+
+#[test]
+fn xref_paths_spelled_with_dot_segments_name_one_file() {
+    // A drive-qualified path on Windows is absolute, so it reaches the comparison as given.
+    let root = if cfg!(windows) { "C:/tmp" } else { "/tmp" };
+    let pair = |other: &str| json!({"xrefPaths": {"Plan": format!("{root}/plan.dxf"), "PLAN": format!("{root}/{other}")}});
+    assert!(dxfimport::options("document.open", Some(&pair("./plan.dxf"))).is_ok(), "two spellings of one file were taken as different files");
+    assert!(dxfimport::options("document.open", Some(&pair("/plan.dxf"))).is_ok(), "a repeated separator was taken as another file");
+    assert!(dxfimport::options("document.open", Some(&pair("x/../plan.dxf"))).is_err(), "a path through another folder was taken as the same file");
+    assert!(dxfimport::options("document.open", Some(&pair("plan.dxf/"))).is_err(), "a path naming a folder was taken as the file");
+    let share = json!({"xrefPaths": {"Plan": "//server/share/plan.dxf", "PLAN": "//server/./share/plan.dxf"}});
+    assert!(dxfimport::options("document.open", Some(&share)).is_err(), "the share of a network path was tidied");
+    if cfg!(windows) {
+        let verbatim = json!({"xrefPaths": {"Plan": r"\\?\C:\tmp\plan.dxf", "PLAN": r"\\?\C:\tmp\.\plan.dxf"}});
+        assert!(dxfimport::options("document.open", Some(&verbatim)).is_err(), "a verbatim path was compared as tidied");
+        let unc = json!({"xrefPaths": {"Plan": "//?/UNC/server/share/plan.dxf", "PLAN": "//?/UNC/server/./share/plan.dxf"}});
+        assert!(dxfimport::options("document.open", Some(&unc)).is_err(), "a verbatim network path was compared as tidied");
+        let share = json!({"xrefPaths": {"Plan": r"\\server\share\plan.dxf", "PLAN": r"\\server\.\share\plan.dxf"}});
+        assert!(dxfimport::options("document.open", Some(&share)).is_err(), "a network share named `.` was dropped");
+    }
+}
+
 #[test]
 fn xref_paths_may_not_give_one_reference_two_files() {
     // Reference names match whatever their case, so `Plan` and `PLAN` name the same reference.
