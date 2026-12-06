@@ -1680,7 +1680,11 @@ fn a_paragraph_target_ignores_an_untargeted_continuation_in_the_previous_frame()
     let start = first.find("quick").unwrap();
     let continuation = frame(&app, b).plain_text();
     let next = continuation.find("Next").unwrap();
-    assert!(next > 0, "the second frame starts with the first paragraph's continuation");
+    assert!(first.contains("quick") && !first.contains('\n'), "the first frame holds words of the first paragraph");
+    assert!(
+        continuation[..next].trim_end_matches('\n').chars().any(char::is_alphabetic),
+        "the second frame starts with words of the first paragraph's continuation, not only its newline"
+    );
     app.run("select.set", json!({"ids": [b]})).unwrap();
     app.session.select_tool("type", Default::default()).unwrap();
     app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": next, "caret": next}));
@@ -1733,6 +1737,45 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_changed_in_the_next_
     assert_ne!(super::super::character::paragraph_target(&p.app()), target, "a paragraph that changes in the next frame is another target");
     finish_typing(&mut p);
     assert_eq!(frame(&p.app(), a).para_at(0).space_before, 1.0, "the changed paragraph takes 1, not 3+1");
+}
+
+/// Changing a paragraph only in its previous frame drops the unfinished value while the edited
+/// frame's text and caret stay the same.
+#[test]
+fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_changed_in_the_previous_frame() {
+    use crate::tests::panel_harness::Panel;
+    fn frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("not text"),
+        }
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let text = "The quick brown fox jumps over the lazy dog. ".repeat(3);
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 20}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [a, b], "spaceBefore": 0})).unwrap();
+    let first = frame(&app, a).plain_text();
+    assert!(!first.is_empty() && !first.contains('\n'), "the first frame ends inside the original paragraph");
+    let start = first.find("quick").unwrap();
+    let continuation = frame(&app, b).plain_text();
+    assert!(!continuation.is_empty(), "the paragraph continues into the second frame");
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    let target = super::super::character::paragraph_target(&app);
+    assert!(target.is_some());
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Add space before paragraph");
+    p.app().run("text.editRange", json!({"id": a, "start": start, "end": start + "quick".len(), "insert": "quiet"})).unwrap();
+    assert_ne!(frame(&p.app(), a).plain_text(), first, "the paragraph changes in the first frame");
+    assert_eq!(frame(&p.app(), b).plain_text(), continuation, "the second frame's text stays byte-identical");
+    assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(b), 0, 0)), "the caret stays at byte 0");
+    assert_ne!(super::super::character::paragraph_target(&p.app()), target, "a paragraph that changes in the previous frame is another target");
+    finish_typing(&mut p);
+    assert_eq!(frame(&p.app(), b).para_at(0).space_before, 1.0, "the changed paragraph takes 1, not 3+1");
 }
 
 /// Replacing unapplied typing with a newline in threaded text drops a paragraph field's unfinished
