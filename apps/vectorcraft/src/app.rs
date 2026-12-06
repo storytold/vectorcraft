@@ -65,7 +65,9 @@ impl eframe::App for App {
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
-        super::mac_color_space::tag(ui);
+        if self.metal_layers {
+            super::mac_color_space::tag(ui);
+        }
         file_access::unconfined(|| self.app.ui(ui));
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
@@ -87,7 +89,20 @@ impl eframe::App for App {
         }
         self.end_frame(ui.ctx(), frame);
     }
+    // eframe passes the OpenGL context when its OpenGL renderer is built in (macOS, #11042).
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
+        self.exit();
+    }
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exit();
+    }
+}
+
+impl App {
+    /// The window is closing ([`eframe::App::on_exit`]).
+    fn exit(&mut self) {
         // The window is closing: saving and teardown are not timed for the hang report, and a report
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());

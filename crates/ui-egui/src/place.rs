@@ -363,12 +363,21 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 let job = app.session.prepare_place(&p).and_then(|job| job.with_bytes(bytes).read());
                 let r = job.and_then(|read| app.session.place_read(read)).map_err(|e| e.to_string());
                 app.sync_views();
-                if let Err(e) = &r {
-                    app.status(e.clone());
+                match &r {
+                    Err(e) => app.status(e.clone()),
+                    // As a place read off the UI thread shows them ([`crate::placing`]).
+                    Ok(v) => crate::placing::report_warnings(app, crate::placing::warnings(v)),
                 }
                 r
             }
-            None => engine(app, "file.place", &p),
+            None => {
+                let r = engine(app, "file.place", &p);
+                // A file the user places shows its warnings, as one read off the UI thread does.
+                if let (Read::ForUser { .. }, Ok(v)) = (read, &r) {
+                    crate::placing::report_warnings(app, crate::placing::warnings(v));
+                }
+                r
+            }
         },
     }
 }
@@ -743,8 +752,8 @@ pub(crate) fn place_from_cursor(app: &mut VectorcraftApp, p: &Value) {
                 if let Err(e) = crate::placing::start(app, &p, false) {
                     app.status(e);
                 }
-            } else {
-                let _ = engine(app, "file.place", &p);
+            } else if let Ok(r) = engine(app, "file.place", &p) {
+                crate::placing::report_warnings(app, crate::placing::warnings(&r));
             }
         }
     });
