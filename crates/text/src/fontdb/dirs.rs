@@ -47,6 +47,22 @@ pub fn set_platform_font_files(list: PlatformFontFiles) {
     let _ = list;
 }
 
+/// [`set_platform_font_files`] for a lister that lists every font the platform's font service
+/// lists. [`FontDb::global`]'s scan then reads the lister's files and does not also ask the font
+/// service, which opens every installed face a second time. Only the first lister set counts.
+pub fn set_platform_font_files_complete(list: PlatformFontFiles) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if PLATFORM_FONT_FILES.set(list).is_ok() {
+        LISTER_IS_COMPLETE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = list;
+}
+
+/// Whether the lister was set with [`set_platform_font_files_complete`].
+#[cfg(not(target_arch = "wasm32"))]
+static LISTER_IS_COMPLETE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The most files [`platform_font_files`] takes from the lister.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_PLATFORM_FILES: usize = 1 << 16;
@@ -64,10 +80,20 @@ fn platform_font_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// The catalog of [`FontDb::global`]: the platform's font folders and font service, the font
-/// store, VectorCraft's own folders ([`app_dirs`]) and the files [`set_platform_font_files`] lists.
+/// Whether [`system_catalog`] asks the platform's font service: not when the lister was set with
+/// [`set_platform_font_files_complete`].
+pub(crate) fn uses_font_service() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return !LISTER_IS_COMPLETE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    true
+}
+
+/// The catalog of [`FontDb::global`]: the platform's font folders, the platform's font service
+/// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
+/// [`set_platform_font_files`] lists.
 pub(super) fn system_catalog() -> Catalog {
-    let catalog = Catalog::new(FontEnv::from_process()).with_lister(Arc::new(platform_font_files));
+    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(uses_font_service()).with_lister(Arc::new(platform_font_files));
     catalog.set_app_dirs(app_dirs());
     catalog
 }

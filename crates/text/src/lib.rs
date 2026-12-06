@@ -49,8 +49,8 @@ pub use fontdb::{
     CompositeCoverage, FALLBACK_FAMILY, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, GlyphAlternate,
     GlyphCategory, GlyphCategoryKind, GlyphOrigin, IcfMargins, InstalledFace, JoiningPosition, LentCompositeFonts, MAX_FILE_FACES, OutlineFormat,
     PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, StylisticSet, Substitution, SubstitutionKind, UnloadedFile, WantedFont, WantedFonts,
-    app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files, set_user_font_dirs,
-    set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
+    app_font_dir, is_font_file, is_generic_family, is_suitcase, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
+    set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, user_font_dirs,
 };
 pub use hyphen::{hyphenation_exceptions, set_hyphenation_exceptions};
 pub use layout::{envelope_ink, layout_inputs, register_envelope_ink};
@@ -60,7 +60,7 @@ pub use svg_glyph::{SvgGlyphReader, set_svg_glyph_reader};
 pub use kept::{KeptLayoutsFrame, LayoutStamp, keep_layout, take_kept_layout};
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_with, scaled};
-pub use shape::{aki_space, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
+pub use shape::{aki_space, drawn_chars, inseparable, kinsoku_set_from, line_start_space, repeat_base, spacing_scale};
 pub use vectorcraft_doc::TextObject;
 
 pub use vectorcraft_doc::{AreaFit, FirstBaseline, TextFlow, VerticalAlign};
@@ -388,6 +388,9 @@ pub struct TextLayout {
     pub lines: Vec<LineInfo>,
     /// Ink/advance bounds in text space.
     pub bounds: Rect,
+    /// Ink bounds per text run when layout completed, excluding decorations. These bounds do
+    /// not update when glyph geometry changes; [`Self::ink_bounds`] measures the current geometry.
+    pub run_ink_bounds: Vec<Option<Rect>>,
     /// True if area text did not fit its frame (the red overflow "+" marker), or on-path text ran
     /// past the end of the path.
     pub overflow: bool,
@@ -422,6 +425,7 @@ impl Default for TextLayout {
             ruby: Vec::new(),
             lines: Vec::new(),
             bounds: Rect::ZERO,
+            run_ink_bounds: Vec::new(),
             overflow: false,
             on_path: false,
             frames: Vec::new(),
@@ -477,16 +481,34 @@ impl TextLayout {
     /// inline graphics included, without the lines' em boxes that [`Self::bounds`] also covers.
     /// What Align to Glyph Bounds aligns. `None` when nothing draws (only spaces, or no text).
     pub fn ink_bounds(&self) -> Option<Rect> {
-        let outlined = |g: &PositionedGlyph| (!g.outline.elements().is_empty()).then(|| g.outline.bounding_box());
-        let glyphs = self.glyphs.iter().flat_map(|g| {
+        let mut bounds: Option<Rect> = None;
+        self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
+        bounds
+    }
+    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
+        let outlined = |g: &PositionedGlyph| {
+            (!g.outline.elements().is_empty()).then(|| {
+                #[cfg(any(test, feature = "test-fonts"))]
+                test_fonts::count_ink_outline();
+                g.outline.bounding_box()
+            })
+        };
+        for g in &self.glyphs {
             let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
             let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            [outlined(g), image, colour]
-        });
+            for ink in [outlined(g), image, colour].into_iter().flatten() {
+                add(g.run, ink);
+            }
+        }
         // Ruby is covered by its line's ascent, but its ink can overhang sideways past the line.
-        let ruby = self.ruby.iter().map(outlined);
-        let inlines = self.inlines.iter().map(|i| Some(i.bounds));
-        glyphs.chain(ruby).chain(inlines).flatten().reduce(|a, b| a.union(b))
+        for g in &self.ruby {
+            if let Some(ink) = outlined(g) {
+                add(g.run, ink);
+            }
+        }
+        for inline in &self.inlines {
+            add(inline.run, inline.bounds);
+        }
     }
     /// The box of [`Self::ink_bounds`]' ink with text space mapped by `m`: the glyph and ruby
     /// outlines are mapped point by point, so a rotated or sheared `m` gives the outlines' own

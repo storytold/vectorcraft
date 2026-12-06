@@ -1,9 +1,11 @@
 //! DWG drawings, read as DXF: `craft_dwg` converts the bytes and the DXF reader reads the result.
+//! Export writes a DWG the other way: the DXF writer's drawing, converted by `craft_dwg` ([`from_dxf`]).
 //!
-//! The conversion runs in a child process once the program has called [`use_own_worker`] (and
+//! Each conversion runs in a child process once the program has called [`use_own_worker`] (and
 //! [`serve_if_asked`] first thing in `main`), so a damaged file that makes the DWG reader abort
 //! ends that process, not VectorCraft. Without a worker the conversion is refused, unless
-//! [`allow_in_process`] was called (tests). Web builds answer that DWG can't be read there.
+//! [`allow_in_process`] was called (tests). Web builds answer that DWG can't be read or written
+//! there.
 
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
@@ -11,7 +13,10 @@ use std::time::Duration;
 
 use web_time::Instant;
 
-pub use craft_dwg::{WORKER_ARG, allow_in_process, use_own_worker};
+pub use craft_dwg::{Unwritten, WORKER_ARG, allow_in_process, use_own_worker};
+
+/// Whether this build decodes DWG drawings. Web builds and FreeBSD on 64-bit ARM have no DWG decoder.
+pub const DECODES: bool = !cfg!(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64")));
 
 /// The worker argument after [`WORKER_ARG`] that gives its deadline in milliseconds since the UNIX epoch
 /// ([`use_own_worker_for`]).
@@ -59,9 +64,72 @@ pub fn use_own_worker_for(limit: std::time::Duration) {
 /// The largest DXF rendition kept for the next read of the same drawing (128 MiB).
 const MAX_KEPT: usize = 128 << 20;
 
-/// Is `bytes` a DWG drawing (an `AC10nn` version code first)?
+/// Is `bytes` a DWG drawing (an `AC10nn` or `AD10nn` version code first)?
 pub fn is_dwg(bytes: &[u8]) -> bool {
-    craft_dwg::is_dwg(bytes)
+    craft_dwg::is_dwg(bytes) || craft_dwg::is_dwg(&ac_code(bytes))
+}
+
+/// The first six bytes of `bytes`, with an `AD10` start read as `AC10`.
+fn ac_code(bytes: &[u8]) -> Vec<u8> {
+    let mut head = bytes.get(..bytes.len().min(7)).unwrap_or(bytes).to_vec();
+    if head.starts_with(b"AD10") {
+        head[1] = b'C';
+    }
+    head
+}
+
+/// The version codes of DWG drawings and the name of each version, oldest first
+/// (<https://en.wikipedia.org/wiki/.dwg#Version_history>).
+const VERSIONS: [(&str, &str); 21] = [
+    ("MC0.0", "R1.0"),
+    ("AC1.2", "R1.2"),
+    ("AC1.40", "R1.40"),
+    ("AC1.50", "R2.05"),
+    ("AC2.10", "R2.10"),
+    ("AC2.21", "R2.21"),
+    ("AC2.22", "R2.22"),
+    ("AC1001", "R2.22"),
+    ("AC1002", "R2.50"),
+    ("AC1003", "R2.60"),
+    ("AC1004", "R9"),
+    ("AC1006", "R10"),
+    ("AC1009", "R11/12"),
+    ("AC1012", "R13"),
+    ("AC1014", "R14"),
+    ("AC1015", "2000"),
+    ("AC1018", "2004"),
+    ("AC1021", "2007"),
+    ("AC1024", "2010"),
+    ("AC1027", "2013"),
+    ("AC1032", "2018"),
+];
+
+/// The version codes the DWG reader reads, each also with `AD` in place of `AC` except `AC1006`.
+const READS: [&str; 10] = ["AC1006", "AC1009", "AC1012", "AC1014", "AC1015", "AC1018", "AC1021", "AC1024", "AC1027", "AC1032"];
+
+/// Why `bytes` can't be read when they start with a DWG version code that the DWG reader does
+/// not read: the message names the version and says to save the drawing as DXF or as a DWG
+/// version that is read. `None` for any other bytes, a DWG drawing of a version that is read
+/// included.
+pub fn unreadable(bytes: &[u8]) -> Option<String> {
+    let head = ac_code(bytes);
+    let numbered = head.starts_with(b"AC10");
+    if !numbered && ![&b"MC0."[..], b"AC1.", b"AC2."].iter().any(|m| head.starts_with(m)) {
+        return None;
+    }
+    if numbered && READS.iter().any(|c| head.starts_with(c.as_bytes())) && !bytes.starts_with(b"AD1006") {
+        return None;
+    }
+    let named = match VERSIONS.iter().find(|(c, _)| head.starts_with(c.as_bytes())) {
+        Some((code, name)) => format!("DWG {name} ({})", if bytes.starts_with(b"AD") { code.replacen("AC", "AD", 1) } else { code.to_string() }),
+        None => {
+            let shown: String = bytes.iter().take(6).take_while(|b| b.is_ascii_graphic()).map(|&b| char::from(b)).collect();
+            format!("DWG version {shown}")
+        }
+    };
+    Some(format!(
+        "this drawing is {named}, a DWG version VectorCraft can't read: save it from the CAD app as a DXF, or as a DWG from R10 to 2018, and open that"
+    ))
 }
 
 /// A DWG drawing as DXF bytes, and what the conversion left out.
@@ -170,11 +238,57 @@ pub fn hold(bytes: &[u8]) -> Result<Held, String> {
 }
 
 fn convert(bytes: &[u8]) -> Result<Converted, String> {
+    if let Some(why) = unreadable(bytes) {
+        return Err(why);
+    }
     let (dxf, notes) = craft_dwg::decode(bytes, craft_dwg::Limits::DEFAULT).map_err(|e| worded(&e))?;
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
 }
 
-/// craft-dwg's message or note in VectorCraft's words: VectorCraft opens a DWG and never saves one.
+/// Can a DWG file of `version` be written? DWG export writes 2000, 2004, 2007, 2010, 2013 and 2018. craft-dwg also
+/// writes R13 and R14, which DWG export does not offer yet.
+pub fn writes(version: crate::DxfVersion) -> bool {
+    !matches!(version, crate::DxfVersion::R12 | crate::DxfVersion::R13 | crate::DxfVersion::R14)
+        && craft_dwg::VERSIONS.iter().any(|(code, _)| *code == version.acadver())
+}
+
+/// A DWG file of `version` from `dxf`, an ASCII DXF of that version as [`crate::export_drawings`]
+/// writes it, and what the DWG writer left out: how many records of each DXF type. The conversion
+/// runs in the worker, as reading does.
+///
+/// # Errors
+///
+/// When `version` is one a DWG can't be written as, or the conversion fails.
+pub fn from_dxf(dxf: &[u8], version: crate::DxfVersion) -> Result<(Vec<u8>, craft_dwg::Unwritten), String> {
+    if !writes(version) {
+        return Err(format!("DWG version `{}` can't be written: use {}", version.id(), written_versions()));
+    }
+    craft_dwg::encode_noted(dxf, version.acadver())
+}
+
+/// The versions a DWG can be written as, as the `version` param names them ("2000, 2004 … or 2018").
+pub fn written_versions() -> String {
+    let ids: Vec<&str> = crate::DxfVersion::ALL.iter().rev().filter(|v| writes(**v)).map(|v| v.id()).collect();
+    match ids.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        Some((last, _)) => (*last).to_string(),
+        None => String::new(),
+    }
+}
+
+/// The warning for what the DWG writer left out of `files` files, by DXF type, else none.
+pub fn left_out_warning(left_out: &craft_dwg::Unwritten, files: usize) -> Option<String> {
+    let total: usize = left_out.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let kinds: Vec<String> = left_out.iter().map(|(kind, n)| format!("{kind} × {n}")).collect();
+    let of = if files > 1 { format!("these {files} drawings") } else { "this drawing".to_string() };
+    let records = if total == 1 { "record" } else { "records" };
+    Some(format!("DWG: {total} {records} of {of} can't be written in this DWG version and were left out ({})", kinds.join(", ")))
+}
+
+/// craft-dwg's message or note on reading a DWG, in VectorCraft's words.
 fn worded(message: &str) -> String {
     message
         .replace("accepted by this bridge", "VectorCraft opens")
@@ -274,5 +388,69 @@ mod tests {
         assert_eq!(m, "DWG: the file is 9.9 MB, larger than the 1.0 MB VectorCraft opens");
         let n = worded("DWG: 2 objects of types this bridge can't preserve were left out (X × 2); saving over the original file would lose them");
         assert_eq!(n, "DWG: 2 objects of types VectorCraft can't read were left out (X × 2)");
+    }
+
+    #[test]
+    fn a_version_before_2000_is_refused_before_converting() {
+        // No worker is configured here, so a conversion that ran would fail for that reason instead.
+        let e = from_dxf(b"  0\nEOF\n", crate::DxfVersion::R14).unwrap_err();
+        assert!(e.starts_with("DWG version `R14` can't be written: use 2000,") && e.ends_with("or 2018"), "{e}");
+        assert!(writes(crate::DxfVersion::R2000) && !writes(crate::DxfVersion::R13) && !writes(crate::DxfVersion::R12));
+    }
+
+    #[test]
+    fn records_the_dwg_writer_left_out_are_counted_by_type() {
+        assert_eq!(left_out_warning(&craft_dwg::Unwritten::new(), 1), None);
+        let one: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&one, 1).unwrap();
+        assert!(w.contains("1 record of this drawing") && w.contains("ACME_WIDGET × 1"), "{w}");
+        let some: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 2), ("ACME_OBJECT".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&some, 3).unwrap();
+        assert!(w.contains("3 records of these 3 drawings") && w.contains("ACME_OBJECT × 1, ACME_WIDGET × 2"), "{w}");
+    }
+
+    #[test]
+    fn a_dwg_version_the_reader_skips_is_named_with_what_to_save_it_as() {
+        let named = [
+            (&b"AC1001\x00\x00\x00\x00"[..], "DWG R2.22 (AC1001)"),
+            (b"AD1006\x00\x00\x00\x00", "DWG R10 (AD1006)"),
+            (b"AD1004\x00\x00\x00\x00", "DWG R9 (AD1004)"),
+            (b"AC1.50\x00\x00\x00\x00", "DWG R2.05 (AC1.50)"),
+            (b"AC1.2\x00\x00\x00\x00", "DWG R1.2 (AC1.2)"),
+            (b"MC0.0\x00\x00\x00\x00", "DWG R1.0 (MC0.0)"),
+            (b"AC1033\x00\x00\x00\x00", "DWG version AC1033"),
+            (b"AC1010\x00\x00\x00\x00", "DWG version AC1010"),
+            (b"AC10\x00\x00\x00\x00", "DWG version AC10"),
+        ];
+        for (bytes, name) in named {
+            let why = unreadable(bytes).unwrap_or_default();
+            assert!(why.starts_with(&format!("this drawing is {name},")), "{name}: {why}");
+            assert!(why.contains("as a DXF, or as a DWG from R10 to 2018"), "{why}");
+        }
+        for read in [
+            &b"AC1006\x00\x00"[..],
+            b"AC1009\x00\x00",
+            b"AD1009\x00\x00",
+            b"AC1018\x00\x00",
+            b"AC1032\x00\x00",
+            b"AD1015\x00\x00",
+            b"0\nSECTION\n",
+            b"AC",
+            b"",
+        ] {
+            assert_eq!(unreadable(read), None, "{:?}", String::from_utf8_lossy(read));
+        }
+    }
+
+    #[test]
+    fn an_ad_version_code_is_a_dwg_drawing() {
+        assert!(is_dwg(b"AD1018\x00\x00") && is_dwg(b"AC1018\x00\x00"));
+        assert!(!is_dwg(b"AD10\x00\x00\x00") && !is_dwg(b"AD1018") && !is_dwg(b"0\nSECTION\n"));
+    }
+
+    #[test]
+    fn a_dwg_version_the_reader_skips_is_refused_before_converting() {
+        let e = hold(b"AC1004\x00\x00\x00\x00").unwrap_err();
+        assert!(e.starts_with("this drawing is DWG R9 (AC1004),"), "{e}");
     }
 }

@@ -550,6 +550,11 @@ fn mean_scale(a: Affine) -> f64 {
     a.determinant().abs().sqrt()
 }
 
+/// Whether frame `f` allows placed documents to draw from progressive bitmaps.
+pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
+    f.opts.progressive_placed && f.ink == Ink::Display && !f.opts.outline && f.opts.proof.is_none() && !f.opts.overprint_preview
+}
+
 impl Renderer {
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
@@ -558,8 +563,7 @@ impl Renderer {
         if self.crosses_placed(f) {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        let plain = f.ink == Ink::Display && !f.opts.outline && f.opts.proof.is_none() && !f.opts.overprint_preview;
-        if f.opts.progressive_placed && plain && depth() == 0 && self.draw_placed_bitmap(ctx, f, p) {
+        if progressive_bitmaps(f) && depth() == 0 && self.draw_placed_bitmap(ctx, f, p) {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };

@@ -108,6 +108,50 @@ fn reveal_command(path: &str) -> std::process::Command {
     c
 }
 
+/// Opens the `file:` URL of a file the app wrote (View PDF after Saving, Show in Browser) in the
+/// default web browser.
+fn open_file_url(url: &str) -> Result<(), String> {
+    webbrowser::open(url).map_err(|e| format!("can't open {url}: {e}"))
+}
+
+/// Opens a link with the system's handler, without waiting for it:
+/// `craft::platform::open::open_external` on macOS and Windows, xdg-open elsewhere ([`link_command`]).
+pub(crate) fn open_link(url: &str) -> Result<(), String> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let mut c = link_command(url)?;
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.spawn().map(|_| ()).map_err(|e| format!("can't open {url}: {e}"))
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        craft::platform::open::open_external(url)
+    }
+}
+
+/// xdg-open with `url` as its only argument. xdg-open stops with "unexpected option" at any
+/// argument that starts with `-`, `--` included, which `craft::platform::open::open_external` puts
+/// before the URL, so a URL that starts with `-` is refused here instead. Remove this once
+/// craft-libs' `open_external` runs xdg-open without `--`.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn link_command(url: &str) -> Result<std::process::Command, String> {
+    if url.starts_with('-') {
+        return Err(format!("can't open {url}: it starts with '-'"));
+    }
+    let mut c = std::process::Command::new("xdg-open");
+    c.arg(url);
+    Ok(c)
+}
+
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
+#[test]
+fn xdg_open_gets_the_link_alone_and_never_an_option() {
+    let c = link_command("https://discord.gg/artcraft").unwrap();
+    assert_eq!(c.get_program(), "xdg-open");
+    assert_eq!(c.get_args().collect::<Vec<_>>(), ["https://discord.gg/artcraft"], "xdg-open refuses a `--` before the URL");
+    assert!(link_command("--help").is_err(), "xdg-open would read it as an option");
+}
+
 /// Read a whole file. A device or pipe may never end: only a regular file is read.
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
@@ -183,6 +227,8 @@ pub(crate) fn services(window: Parent) -> Services {
         reveal: Some(Box::new(reveal)),
         // Links panel: Edit Original; Package: Show Package. Relink to Folder and Package pick folders.
         open_file: Some(Box::new(open_file)),
+        // View PDF after Saving and Show in Browser open the file they wrote.
+        open_file_url: Some(Box::new(open_file_url)),
         // Edit Original of a raster image with Use System Defaults for Edit Original off (#5236).
         open_in_photocraft: Some(Box::new(open_in_photocraft)),
         check_application: Some(Box::new(|p| check_app(std::path::Path::new(p)))),

@@ -1789,6 +1789,243 @@ fn raster_settings_rendered_warning_reaches_the_status_bar() {
     panel.frame();
     assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(2400.0));
     assert_eq!(panel.app().ui.status, vectorcraft_effects::rendered::TOO_LARGE);
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(1))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), id)["resolution"].as_f64(), Some(1.0));
+    assert_eq!(panel.app().ui.status, "", "a resolution that renders again clears the warning");
+}
+
+/// Raster Settings OK keeps a rendered warning that a selected object outside the dialog still
+/// gives after the objects the dialog opened on render again.
+#[test]
+fn raster_settings_keeps_the_warning_of_another_selected_object() {
+    use craft::ui::dialog::dialog_id;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let render = json!({"render": {"mode": "rendered", "quality": "low", "resolution": 2400}});
+    let mut big = || {
+        let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 3000, "height": 3000})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": render})).unwrap();
+        id
+    };
+    let (p, q) = (big(), big());
+    // An object with a gradient fill, selected first, gives another warning.
+    let o = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]});
+    app.run("paint.setFill", json!({"gradient": gradient})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"render": {"mode": "rendered", "quality": "low"}}})).unwrap();
+    app.run("select.set", json!({"ids": [o]})).unwrap();
+    assert_eq!(super::rendered_warning_of(&app, &[o]).as_deref(), Some(vectorcraft_effects::rendered::OPAQUE_ONLY));
+    app.run("select.set", json!({"ids": [q]})).unwrap();
+    app.ui.status = vectorcraft_effects::rendered::TOO_LARGE.to_owned();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    panel.app().run("select.set", json!({"ids": [o, p, q]})).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(1))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), q)["resolution"].as_f64(), Some(1.0));
+    assert_eq!(render_of(&panel.app(), p)["resolution"].as_f64(), Some(2400.0));
+    assert_eq!(panel.app().ui.status, vectorcraft_effects::rendered::TOO_LARGE, "the other selected object still falls back");
+}
+
+/// After an undo group that created the object Raster Settings opened on is canceled, OK keeps the
+/// dialog open even when the same steps make an equal object with the same id again.
+#[test]
+fn raster_settings_ok_is_refused_after_a_canceled_undo_group() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, _) = two_renders();
+    let make = |app: &mut VectorcraftApp| {
+        let c = app.run("shape.rectangle", json!({"x": 500, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+        let render = json!({"mode": "rendered", "resolution": 150});
+        app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": render}})).unwrap();
+        c
+    };
+    app.session.begin_undo_group();
+    let c = make(&mut app);
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().session.end_undo_group(true);
+    assert!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(c)).is_none());
+    assert_eq!(make(&mut panel.app()), c, "the same steps make an object with the same id");
+    assert_refused(&mut panel, a, c);
+}
+
+/// While a Shape Builder merge is computed on another thread, Raster Settings OK keeps the dialog
+/// open and the merge pending, and leaves the render settings as they are.
+#[test]
+fn raster_settings_ok_is_refused_while_a_tool_edit_is_pending() {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+    use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    let rects: Vec<u64> = (0..40)
+        .map(|k| app.run("shape.rectangle", json!({"x": 1000 + k * 10, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap())
+        .collect();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    {
+        let mut app = panel.app();
+        app.run("select.set", json!({"ids": rects})).unwrap();
+        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
+        let view = app.view_info();
+        let at = |kind| PointerEvent {
+            kind,
+            pos: vectorcraft_geom::Point::new(1015.0, 10.0),
+            mods: Mods::default(),
+            pressure: 1.0,
+            backquote: false,
+            pen: None,
+        };
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
+        app.session.tool_poll(view, true).unwrap();
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
+        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+        assert!(app.session.tool_editing(), "the merge is being computed");
+    }
+    let history = undo_len(&panel.app());
+    assert_refused(&mut panel, a, b);
+    let dialog = dialog_id(super::raster::KIND);
+    let refused = panel.app().dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert!(matches!(refused, Some(HeldOk::Refused(reason)) if format!("{reason:?}").contains("Finish the active edit first.")));
+    assert!(panel.app().session.tool_editing(), "the merge stays pending");
+    assert_eq!(undo_len(&panel.app()), history);
+}
+
+/// Raster Settings OK sets the objects the dialog opened on: an object selected after it opened
+/// keeps its render settings.
+#[test]
+fn raster_settings_ok_keeps_the_objects_it_opened_on() {
+    use craft::ui::dialog::dialog_id;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let a_before = render_of(&app, a);
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(300))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    assert_eq!(render_of(&panel.app(), a), a_before, "the object selected after the dialog opened keeps its settings");
+    assert_eq!(render_of(&panel.app(), b)["resolution"].as_f64(), Some(300.0), "OK sets the object the dialog opened on");
+}
+
+/// After an Undo while Raster Settings is open, OK keeps the dialog open and changes nothing: the
+/// objects it opened on may no longer be the ones with their ids.
+#[test]
+fn raster_settings_ok_is_refused_after_undo() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_refused(&mut panel, a, b);
+}
+
+/// An object locked while Raster Settings is open keeps its settings: OK keeps the dialog open.
+#[test]
+fn raster_settings_ok_is_refused_after_a_lock() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().run("object.lock", json!({})).unwrap();
+    assert_refused(&mut panel, a, b);
+}
+
+/// Raster Settings OK keeps another object's preview in progress and leaves its undo history unchanged.
+#[test]
+fn raster_settings_ok_is_refused_during_another_preview() {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, a, b) = two_renders();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    panel.click("Render Settings");
+    panel.click("Raster Settings…");
+    panel.frame();
+    panel.app().run("select.set", json!({"ids": [a]})).unwrap();
+    let before = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().clone();
+    panel.app().session.begin_interaction("Change fill").unwrap();
+    panel.app().session.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let preview = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().clone();
+    assert_ne!(preview, before, "the other object has a previewed edit");
+    let history = undo_len(&panel.app());
+    assert_refused(&mut panel, a, b);
+    let dialog = dialog_id(super::raster::KIND);
+    let refused = panel.app().dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert!(matches!(refused, Some(HeldOk::Refused(reason)) if format!("{reason:?}").contains("Finish the active edit first.")));
+    assert_eq!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)), Some(&preview));
+    assert!(panel.app().session.in_interaction(), "the other edit stays in progress");
+    assert_eq!(undo_len(&panel.app()), history);
+    panel.app().session.cancel_interaction().unwrap();
+    assert_eq!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)), Some(&before));
+}
+
+/// Raster Settings, open, is given a resolution and OK: it stays open, and `a` and `b` keep their
+/// render settings.
+fn assert_refused(panel: &mut crate::tests::panel_harness::Panel, a: u64, b: u64) {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (dialog, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let renders = |panel: &Panel| {
+        let app = panel.app();
+        [render_of(&app, a), render_of(&app, b)]
+    };
+    let before = renders(panel);
+    panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, dialog, "resolution", json!(300))).unwrap();
+    panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, dialog));
+    panel.frame();
+    panel.frame();
+    let refused = panel.app().dialogs().unwrap().with(|h| matches!(h.held_state(dialog), Some(HeldOk::Refused(_))));
+    assert!(refused, "OK is refused and the dialog stays open");
+    assert_eq!(renders(panel), before);
 }
 
 /// The panel with the window's dialogs run and their held answers applied, as in the app's frame.

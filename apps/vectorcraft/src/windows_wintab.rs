@@ -625,7 +625,7 @@ fn message(message: u32, wparam: usize, lparam: isize) -> Message {
 }
 
 #[cfg(windows)]
-pub use win::{forget, msg_hook, pen_wheel, set_wheel_used, wheel_pen};
+pub use win::{forget, hook_sent_messages, msg_hook, pen_wheel, set_wheel_used, wheel_pen};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -758,8 +758,9 @@ mod win {
     /// The thread's hook on the messages Windows sends to its windows' procedures, which winit's
     /// message hook does not see: another app becoming the active one (`WM_ACTIVATEAPP`, sent to a
     /// top-level window of the app, <https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-activateapp>)
-    /// closes the context ([`deactivate`]), and a pen's `WM_POINTERENTER` and `WM_POINTERLEAVE`
-    /// (<https://learn.microsoft.com/en-us/windows/win32/inputmsg/wm-pointerleave>) go to
+    /// closes the context ([`deactivate`]), and a pointer's `WM_POINTERENTER`, `WM_POINTERLEAVE`
+    /// (<https://learn.microsoft.com/en-us/windows/win32/inputmsg/wm-pointerleave>) and
+    /// `WM_POINTERCAPTURECHANGED` go to
     /// [`crate::windows_stylus::sent_message`]. The hook sees them whichever of the app's windows
     /// they are sent to (<https://learn.microsoft.com/en-us/windows/win32/winmsg/callwndproc>).
     unsafe extern "system" fn call_wnd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1087,6 +1088,13 @@ mod win {
             }
         });
         settle();
+    }
+
+    /// Installs [`call_wnd_proc`] for a pointer that went into contact at the message time `time`,
+    /// so the pointer's sent `WM_POINTERLEAVE` and `WM_POINTERCAPTURECHANGED` reach
+    /// [`crate::windows_stylus::sent_message`] whether or not a context opens ([`hook_thread`]).
+    pub fn hook_sent_messages(time: u32) -> bool {
+        hook_thread(time)
     }
 
     /// The pen whose leaving starts the readings afresh, for a message of the pen with the pointer

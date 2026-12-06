@@ -373,6 +373,11 @@ pub struct Prefs {
     /// Preferences dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub width_profiles: Vec<vectorcraft_doc::SavedProfile>,
+    /// The order of the Profile list's rows after Uniform (`stroke.widthProfile.move`): built-in ids and saved
+    /// profile names. Empty is the default order, the built-ins and then the saved profiles. Not a Preferences
+    /// dialog field, so resetting the preferences keeps it; Reset Profiles clears it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub width_profile_order: Vec<String>,
     /// General → Use Japanese Crop Marks: the style of Create Trim Marks and Effect → Crop Marks.
     pub japanese_crop_marks: bool,
     /// Appearance panel → New Art Has Basic Appearance (on): new art takes one fill and stroke;
@@ -732,6 +737,7 @@ impl Default for Prefs {
             trace_presets: vec![],
             gradient_presets: vec![],
             width_profiles: vec![],
+            width_profile_order: vec![],
             japanese_crop_marks: false,
             new_art_basic: true,
             color_themes: vec![],

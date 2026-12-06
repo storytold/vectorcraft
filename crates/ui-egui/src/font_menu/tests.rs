@@ -157,10 +157,10 @@ fn a_preview_keeps_the_document_filters_families() {
     let mut app = app_with_type(&["Source Serif 4", "Inter"]);
     assert_eq!(used(&mut app), ["inter", "source serif 4"]);
     // The selected text, the only type in Inter, previewed in Source Serif 4.
-    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()));
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.active().unwrap().interaction.is_some(), "the preview is open");
     assert_eq!(used(&mut app), ["inter", "source serif 4"], "the preview leaves the set as it was");
-    super::apply_preview(&mut app, owner, Preview::Shows("Inter".into()));
+    super::apply_preview(&mut app, owner, Preview::Shows("Inter".into()), None);
     assert_eq!(used(&mut app), ["inter", "source serif 4"], "previewing back changes nothing");
     super::apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     assert_eq!(used(&mut app), ["source serif 4"], "the pick is an edit: Inter is no longer used");
@@ -281,7 +281,7 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
         vectorcraft_doc::NodeKind::Text(t) => t.first_style().font_family,
         _ => String::new(),
     };
-    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()));
+    super::apply_preview(&mut app, owner, Preview::Shows("Source Serif 4".into()), None);
     assert_eq!(font(&app), "Source Serif 4");
     assert!(!app.take_prefs_changed(), "nothing to write yet");
     let undo_depth = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
@@ -299,7 +299,7 @@ fn a_preview_size_asked_for_sets_the_preference_and_keeps_the_preview() {
     assert_eq!(app.ui.engine_prefs["fontPreviewSize"], "large");
     assert!(app.session.in_interaction(), "the preview is still open");
     assert_eq!(font(&app), "Source Serif 4", "the preview stays on the type");
-    super::apply_preview(&mut app, owner, Preview::Ended);
+    super::apply_preview(&mut app, owner, Preview::Ended, None);
     assert_eq!(font(&app), "Inter");
     app.run("edit.undo", serde_json::json!({})).unwrap();
     assert!(
