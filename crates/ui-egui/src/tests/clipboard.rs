@@ -145,6 +145,38 @@ fn ok_pastes_nothing_after_another_document_became_active() {
 }
 
 #[test]
+fn immediate_swatch_conflict_pastes_nothing_after_destination_revert() {
+    let mut app = conflicting();
+    let dir = vectorcraft_testkit::TempDir::new("immediate-swatch-conflict-revert");
+    let path = dir.join("destination.vectorcraft");
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
+    run(&mut app, "file.saveAs", json!({"path": path.to_string_lossy()}));
+    rect(&mut app);
+
+    assert_eq!(run(&mut app, "edit.paste", json!({"profileMismatch": "preserveNumbers"}))["dialog"], dialogs::swatch_conflict::KIND);
+    let id = question(&app);
+    host::set(&app, id, "choice", json!("add"));
+    host::set(&app, id, "applyToAll", json!(true));
+    let before = app.session.active().unwrap();
+    let (uid, reverts) = (before.uid, before.reverts);
+    run(&mut app, "file.revert", json!({"confirmed": true}));
+    let restored = app.session.active().unwrap();
+    assert_eq!((restored.uid, restored.reverts), (uid, reverts + 1));
+    assert!(objects(&app).is_empty());
+    assert_eq!(question(&app), id, "the old question is still waiting");
+    let saved = restored.doc.clone();
+    let undo = restored.history.undo.len();
+
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    let after = app.session.active().unwrap();
+    assert!(after.doc == saved, "the old swatch approval must leave the restored drawing intact");
+    assert_eq!(after.history.undo.len(), undo);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+}
+
+#[test]
 fn paste_goes_to_the_centre_of_the_view() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     run(&mut app, "file.new", json!({"width": 400, "height": 300}));
@@ -241,6 +273,27 @@ fn a_paste_check_runs_in_line_when_the_probe_has_stopped() {
     assert!(until(&mut app, true), "the in-line check sees the bitmap");
     super::sysclip::copy_elsewhere(&board, vec![]);
     assert!(!until(&mut app, false), "and stops seeing it once it is gone");
+}
+
+/// While the probe thread runs, no frame asks the app's own clipboard handle whether Paste has
+/// something to take: that check can block for seconds on a slow clipboard owner.
+#[test]
+fn frames_leave_the_paste_check_to_a_running_probe() {
+    let (fake, board) = super::sysclip::fake();
+    let (probe_fake, probe_board) = super::sysclip::fake();
+    super::sysclip::copy_elsewhere(&probe_board, vec![(vectorcraft_engine::cmd::clipboard::PNG, super::sysclip::blue_png())]);
+    let services = Services {
+        clipboard: Some(Box::new(fake)),
+        clipboard_probe: Some(Box::new(move || -> Box<dyn ClipboardBackend> { Box::new(probe_fake) })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    for _ in 0..20 {
+        super::sysclip::frame(&mut app, vec![]);
+    }
+    assert!(app.clipboard_probe.is_some(), "the probe is running");
+    assert_eq!(super::sysclip::has_calls(&board), 0, "no frame checked the clipboard in line");
 }
 
 #[test]

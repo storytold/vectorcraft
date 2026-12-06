@@ -121,6 +121,7 @@ fn the_builtin_libraries_are_original_brushes_generated_in_code() {
             "game-trails",
             "energy-beams",
             "dry-media",
+            "impact-bursts",
             "tech-circuit",
             "engraving",
             "arrows",
@@ -171,6 +172,12 @@ fn the_builtin_libraries_list_their_brush_names_and_counts() {
         [("Chalk Grain", "art"), ("Graphite Pencil", "art"), ("Wax Crayon", "art"), ("Charcoal Dust", "art")]
     );
     assert_eq!((entry("dry-media")["name"].as_str(), entry("dry-media")["count"].as_u64()), (Some("Dry Media"), Some(4)));
+    let impact = run(&mut s, "brush.library", json!({"library": "impact-bursts"}));
+    assert_eq!(
+        impact["brushes"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["Star Burst", "Ring Shock", "Slash Arc", "Spark Fan", "Debris Spray", "Crack Line"]
+    );
+    assert_eq!((libs[14]["name"].as_str(), libs[14]["count"].as_u64()), (Some("Impact Bursts"), Some(6)));
     let arrows = run(&mut s, "brush.library", json!({"library": "Arrows"}));
     assert_eq!(
         arrows["brushes"].as_array().unwrap().iter().map(|b| (b["name"].as_str().unwrap(), b["type"].as_str().unwrap())).collect::<Vec<_>>(),
@@ -204,6 +211,7 @@ fn every_builtin_library_brush_has_its_kind_and_draws() {
         ("game-trails", "art"),
         ("energy-beams", "art"),
         ("dry-media", "art"),
+        ("impact-bursts", "art"),
         ("arrows", "art"),
         ("image-brush", "scatter"),
         ("artistic", "art"),
@@ -1247,10 +1255,13 @@ fn pasted_brushed_art_brings_the_patterns_its_brush_art_uses() {
     run(&mut s, "brush.apply", json!({"name": "Dotted Band", "ids": [line]}));
     run(&mut s, "select.set", json!({"ids": [line]}));
     run(&mut s, "edit.copy", json!({}));
+    let (brush, dots) = (vectorcraft_brush::find(doc(&s), "Dotted Band"), doc(&s).pattern("Dots").cloned());
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    assert_eq!((vectorcraft_brush::find(doc(&s), "Dotted Band"), doc(&s).pattern("Dots")), (None, None), "a new document has neither");
     run(&mut s, "edit.paste", json!({}));
-    assert!(vectorcraft_brush::find(doc(&s), "Dotted Band").is_some());
-    assert!(doc(&s).pattern("Dots").is_some(), "the brush's art is filled with it");
+    assert_eq!(vectorcraft_brush::find(doc(&s), "Dotted Band"), brush);
+    assert_eq!(doc(&s).pattern("Dots").cloned(), dots, "the brush's art is filled with it");
+    assert!(dots.is_some());
 }
 
 #[test]

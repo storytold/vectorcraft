@@ -9,6 +9,7 @@
 //! selected. Easing and Reverse Spine are dimmed for a blend made without a spine.
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::ui::buttons::Button;
@@ -22,8 +23,8 @@ use craft::ui::pickers::Select;
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::live::BlendSpineMode;
+use vectorcraft_doc::{NodeId, NodeKind, SymbolPart};
 
 use super::selection_len;
 use crate::VectorcraftApp;
@@ -80,47 +81,108 @@ fn spacing_params(mode: &str, steps: f64, distance: f64) -> Value {
     }
 }
 
-/// The Ramp or Shift slider: `key` of `object.blend.options` as a percentage over `range`. A drag
-/// previews the selected blends and its release records one undo step; a change without a drag,
-/// from the keyboard, records one at once.
-fn percent_slider(
-    app: &mut VectorcraftApp,
-    ui: &mut Ui,
+/// The label, options key and percentage range for a Ramp or Shift slider.
+struct PercentSlider {
     label: &'static str,
     key: &'static str,
-    value: Option<f64>,
     range: RangeInclusive<f64>,
-    on: bool,
-) {
+}
+
+/// The Ramp or Shift slider: `slider.key` of `object.blend.options` over `slider.range`. A drag
+/// previews the selected blends and its release records one undo step; a change without a drag,
+/// from the keyboard, records one at once. A value typed into its field and not yet committed is
+/// dropped when the [`EditTarget`] changes, and an enabled field keeps the focus.
+fn percent_slider(app: &mut VectorcraftApp, ui: &mut Ui, target: &EditTarget, slider: PercentSlider, value: Option<f64>, on: bool) {
+    let PercentSlider { label, key, range } = slider;
     Field::new(label).enabled(on).show(ui, |ui, _| {
         let shown = value.unwrap_or(0.0).clamp(*range.start(), *range.end());
-        let out =
-            SliderField::new(label, Bind::given(shown), range.clone()).layout(SliderFieldLayout::Inline).unit("%").step(1.0).enabled(on).show(ui);
+        let out = SliderField::new(label, Bind::given(shown), range.clone())
+            .layout(SliderFieldLayout::Inline)
+            .unit("%")
+            .step(1.0)
+            .enabled(on)
+            .edit_target(target)
+            .show(ui);
         apply_edits(app, &out.edit, EditPath::Preview, |app, v, phase| {
             crate::panels::live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
         });
     });
 }
 
+/// The Steps, Distance, Ramp and Shift draft key: the document uid, how many times File › Revert,
+/// Undo or Redo and other rollbacks replaced its content (after which a node id can name another
+/// object), as [`crate::panels::SelectionTarget`] counts them, and each selected object id paired
+/// with its nearest blend id, or None when it resolves to no blend. Symbol-part selections resolve
+/// to no blend, as the Blend commands require. A field drops an unfinished value when this key
+/// changes, even when the new target shows the same value. [`settings`] reuses this key until the
+/// document or selection changes and shares it with its fields.
+pub(super) type EditTarget = Option<((u64, u64, u64, u64), Arc<Vec<(NodeId, Option<NodeId>)>>)>;
+
+/// The resolved objects also hold the selection's ids, so checking the cache copies no selection.
+struct TargetCache {
+    document: (u64, u64, u64, u64),
+    revision: u64,
+    symbol_part: Option<SymbolPart>,
+    objects: Arc<Vec<(NodeId, Option<NodeId>)>>,
+}
+
+/// The active document's uid with its revert, history restore and rollback counts, and each
+/// selected id with its resolved blend id. Resolution uses the same nearest-node finder and
+/// symbol-part guard as the Blend commands. Unchanged document revisions and selections reuse the
+/// resolved objects between passes.
+pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarget {
+    let st = app.session.active()?;
+    let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
+    let key = egui::Id::unique("blend-edit-target");
+    if let Some(held) = ctx.data(|d| d.get_temp::<Arc<TargetCache>>(key))
+        && held.document == document
+        && held.revision == st.revision
+        && held.symbol_part == st.selection.symbol_part
+        && held.objects.iter().map(|(id, _)| id).eq(st.selection.objects.iter())
+    {
+        return Some((document, held.objects.clone()));
+    }
+    let mut find = st.doc.nearest_finder();
+    let objects: Vec<(NodeId, Option<NodeId>)> = st
+        .selection
+        .objects
+        .iter()
+        .map(|id| {
+            let blend =
+                if st.selection.symbol_part.is_none() { find.nearest(*id, |n| matches!(n.kind, NodeKind::Blend { .. })).map(|n| n.id) } else { None };
+            (*id, blend)
+        })
+        .collect();
+    let objects = Arc::new(objects);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            key,
+            Arc::new(TargetCache { document, revision: st.revision, symbol_part: st.selection.symbol_part.clone(), objects: objects.clone() }),
+        );
+    });
+    Some((document, objects))
+}
+
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs
 /// `object.blend.options`.
 fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+    let target = &edit_target(app, ui.ctx());
     let mode = info["spacing"].as_str().unwrap_or("smooth");
     let steps = info["steps"].as_f64().unwrap_or(5.0);
     let distance = info["distance"].as_f64().unwrap_or(10.0);
     let mut change = None;
     let spacings: Vec<Entry<&'static str>> = SPACING.iter().map(|(v, l)| Entry::new(*v, *l)).collect();
     Field::new(tl!("Spacing:")).show(ui, |ui, _| {
-        let picked = Select::new(tl!("Spacing:"), Bind::given(mode_id(mode)), &spacings).show(ui).value().copied();
+        let picked = Select::new(tl!("Spacing:"), Bind::given(mode_id(mode)), &spacings).show(ui).events.committed().copied();
         if let Some(value) = picked.filter(|value| *value != mode) {
             change = Some(spacing_params(value, steps, distance));
         }
     });
     if mode == "distance" {
         Field::new(tl!("Distance:")).show(ui, |ui, _| {
-            let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).show(ui);
-            if let Some(d) = out.value().copied().flatten() {
+            let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).edit_target(target).show(ui);
+            if let Some(d) = out.events.committed().copied().flatten() {
                 change = Some(spacing_params("distance", steps, d));
             }
         });
@@ -128,8 +190,13 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Smooth Color picks the count itself: the field shows the steps, disabled.
         let on = mode == "steps";
         Field::new(tl!("Steps:")).enabled(on).show(ui, |ui, _| {
-            let out = NumberField::new(tl!("Steps:"), Bind::given(Some(steps))).range(1.0..=1000.0).commit_decimals(0).enabled(on).show(ui);
-            if let Some(n) = out.value().copied().flatten() {
+            let out = NumberField::new(tl!("Steps:"), Bind::given(Some(steps)))
+                .range(1.0..=1000.0)
+                .commit_decimals(0)
+                .enabled(on)
+                .edit_target(target)
+                .show(ui);
+            if let Some(n) = out.events.committed().copied().flatten() {
                 change = Some(spacing_params("steps", n, distance));
             }
         });
@@ -140,7 +207,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     ];
     let orientation = if info["orientation"] == "path" { "path" } else { "page" };
     Field::new(tl!("Orientation:")).show(ui, |ui, _| {
-        let picked = Segmented::new(tl!("Orientation:"), Bind::given(orientation), &orientations).show(ui).value().copied();
+        let picked = Segmented::new(tl!("Orientation:"), Bind::given(orientation), &orientations).show(ui).events.committed().copied();
         if let Some(value) = picked.filter(|value| *value != orientation) {
             change = Some(json!({ "orientation": value }));
         }
@@ -155,13 +222,27 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let easings: Vec<Entry<&'static str>> = modes.iter().zip(labels).map(|(m, l)| Entry::new(*m, l)).collect();
     let easing = modes.iter().copied().find(|m| Some(*m) == info["easingType"].as_str()).unwrap_or(modes[0]);
     Field::new(tl!("Type:")).enabled(selected && spined).show(ui, |ui, _| {
-        let picked = Select::new(tl!("Type:"), Bind::given(easing), &easings).enabled(selected && spined).show(ui).value().copied();
+        let picked = Select::new(tl!("Type:"), Bind::given(easing), &easings).enabled(selected && spined).show(ui).events.committed().copied();
         if let Some(value) = picked.filter(|value| *value != easing) {
             change = Some(json!({"easingType": value}));
         }
     });
-    percent_slider(app, ui, tl!("Ramp:"), "ramp", info["ramp"].as_f64(), 0.0..=100.0, selected && spined);
-    percent_slider(app, ui, tl!("Shift:"), "colorShift", info["colorShift"].as_f64(), -100.0..=100.0, selected);
+    percent_slider(
+        app,
+        ui,
+        target,
+        PercentSlider { label: tl!("Ramp:"), key: "ramp", range: 0.0..=100.0 },
+        info["ramp"].as_f64(),
+        selected && spined,
+    );
+    percent_slider(
+        app,
+        ui,
+        target,
+        PercentSlider { label: tl!("Shift:"), key: "colorShift", range: -100.0..=100.0 },
+        info["colorShift"].as_f64(),
+        selected,
+    );
     if let Some(p) = change {
         app.run("object.blend.options", p).ok();
     }
@@ -180,7 +261,7 @@ fn create_spine(app: &mut VectorcraftApp, ui: &mut Ui) {
     let entries: Vec<Entry<&'static str>> = BlendSpineMode::ALL.iter().zip(labels).map(|(m, l)| Entry::new(m.id(), l)).collect();
     let mut picked = None;
     Field::new(tl!("Create Spine:")).show(ui, |ui, _| {
-        picked = Select::new(tl!("Create Spine:"), Bind::given(current), &entries).show(ui).value().copied();
+        picked = Select::new(tl!("Create Spine:"), Bind::given(current), &entries).show(ui).events.committed().copied();
     });
     if let Some(mode) = picked.filter(|mode| *mode != current) {
         app.run("object.blend.createSpine", json!({ "mode": mode })).ok();
@@ -201,4 +282,98 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     actions(app, ui, &[(tl!("Reverse Spine"), "object.blend.reverseSpine"), (tl!("Replace Spine"), "object.blend.replaceSpine")]);
     Divider::horizontal().show(ui);
     actions(app, ui, &[(tl!("Expand"), "object.blend.expand"), (tl!("Release"), "object.blend.release")]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use vectorcraft_engine::Session;
+
+    fn app() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+        app.run("object.blend.createSpine", json!({"mode": "always"})).unwrap();
+        for x in [10, 200] {
+            app.run("shape.rectangle", json!({"x": x, "y": 30, "width": 30, "height": 30})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.blend.make", json!({})).unwrap();
+        app.run("object.blend.options", json!({"spacing": "smooth", "orientation": "path", "easingType": "easeIn", "ramp": 50})).unwrap();
+        app
+    }
+
+    #[test]
+    fn canceled_dropdown_choices_leave_blend_options_and_defaults_unchanged() {
+        for label in ["Spacing:", "Type:", "Create Spine:"] {
+            let app = app();
+            let original = app.session.active().unwrap().doc.clone();
+            let revision = app.session.active().unwrap().revision;
+            let undo = app.session.active().unwrap().history.undo.len();
+            let prefs = serde_json::to_value(app.session.prefs.blend_options).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(400.0, 900.0));
+            panel.click_role(label, Role::COMBO_BOX);
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            {
+                let app = panel.app();
+                let state = app.session.active().unwrap();
+                assert_eq!(state.doc, original, "canceling {label} keeps the blend");
+                assert_eq!(state.revision, revision);
+                assert_eq!(state.history.undo.len(), undo);
+                assert_eq!(serde_json::to_value(app.session.prefs.blend_options).unwrap(), prefs);
+            }
+            panel.click_role(label, Role::COMBO_BOX);
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            let info = panel.app().run("object.blend.info", json!({})).unwrap();
+            if label == "Create Spine:" {
+                assert_eq!(panel.app().session.prefs.blend_options.unwrap().create_spine, BlendSpineMode::Never);
+                assert_eq!(panel.app().session.active().unwrap().doc, original);
+                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+            } else {
+                assert_eq!(
+                    if label == "Spacing:" { &info["spacing"] } else { &info["easingType"] },
+                    if label == "Spacing:" { "steps" } else { "easeOut" }
+                );
+                assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+                panel.app().run("edit.undo", json!({})).unwrap();
+                assert_eq!(panel.app().session.active().unwrap().doc, original);
+            }
+        }
+    }
+
+    #[test]
+    fn canceled_step_and_distance_typing_leaves_the_blend_and_history_unchanged() {
+        for (mode, label, key, typed, value) in [("steps", "Steps:", "steps", "12", 12.0), ("distance", "Distance:", "distance", "24 pt", 24.0)] {
+            let mut app = app();
+            app.run("object.blend.options", json!({"spacing": mode, "steps": 5, "distance": 10})).unwrap();
+            let original = app.session.active().unwrap().doc.clone();
+            let revision = app.session.active().unwrap().revision;
+            let undo = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(400.0, 900.0));
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            {
+                let app = panel.app();
+                let state = app.session.active().unwrap();
+                assert_eq!(state.doc, original, "canceling {label} keeps the blend");
+                assert_eq!(state.revision, revision);
+                assert_eq!(state.history.undo.len(), undo);
+            }
+            panel.click_role(label, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            assert_eq!(panel.app().run("object.blend.info", json!({})).unwrap()[key], value);
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1);
+            panel.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(panel.app().session.active().unwrap().doc, original);
+        }
+    }
 }

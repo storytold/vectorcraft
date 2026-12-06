@@ -4,7 +4,8 @@ use super::{Sep, Value, VectorcraftApp, c, cp, heading, json, sub};
 use craft::menu::{Node, tidy};
 
 /// The canvas context menu (right-click): what applies to the selection, or to the view when
-/// nothing is selected. Commands that can't run now are left out rather than greyed out.
+/// nothing is selected. Commands that can't run now are left out rather than greyed out; a plug-in
+/// command whose `when` fails for the selection is greyed out in the Plug-ins submenu.
 pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
     use vectorcraft_doc::NodeKind;
     let Some(st) = app.session.active() else { return vec![] };
@@ -88,6 +89,10 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if paths {
             v.extend([c("Join", "path.join"), c("Average…", "path.average")]);
         }
+        // Outline Stroke turns strokes into filled art: offered when the command has a stroke to outline in its roots.
+        if vectorcraft_engine::can_outline_stroke(st) {
+            v.push(c("Outline Stroke", "object.path.outlineStroke"));
+        }
         if !st.selection.anchors.is_empty() {
             v.extend([c("Remove Anchor Points", "path.removeAnchors"), c("Cut Path at Selected Anchor Points", "path.cutAtAnchors")]);
         }
@@ -113,6 +118,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if any(|k| matches!(k, NodeKind::Compound { .. })) {
             v.push(c("Release Compound Path", "object.compoundPath.release"));
         }
+        if vectorcraft_engine::can_create_outlines(&app.session) {
+            v.push(c("Create Outlines", "type.createOutlines"));
+        }
         // The paragraphs of the selected type, or those the Type tool's selection touches.
         if crate::panels::character::text_style(app).is_some() {
             v.push(sub("Bullets and Numbering", vec![c("Apply Bullets", "type.applyBullets"), c("Apply Numbers", "type.applyNumbers")]));
@@ -124,6 +132,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
                 vec![c("Auto Spell Check", "edit.autoSpellCheck"), c("Check Spelling…", crate::dialogs::check_spelling::COMMAND)],
             ));
         }
+        // One image or unexpanded Image Trace object; left out otherwise, as the menu leaves out
+        // every command that can't run.
+        v.push(c("Concept to Vector…", crate::panels::concept_vector::OPEN));
         v.extend([c("Make Guides", "view.guides.make"), Sep, sub("Transform", transform_items())]);
         if intertwine.is_none() {
             v.push(sub("Arrange", arrange_items()));
@@ -136,6 +147,11 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
             Sep,
             c("Export Selection…", "file.exportSelection"),
         ]);
+        // The commands plug-in manifests list here (`menu.context`), each run on the selection.
+        let ids: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
+        if let Some(plugins) = crate::dialogs::plugin::canvas_submenu(&st.doc, &ids) {
+            v.extend([Sep, plugins]);
+        }
     }
     [spelling, prune(app, v)].concat()
 }
@@ -239,7 +255,10 @@ fn artboard_items(app: &VectorcraftApp) -> Vec<Node> {
             .collect();
     let unlock: Vec<Node> =
         [entry("Unlock Selected", sel.clone(), false), entry("Unlock All", (0..n).collect(), false)].into_iter().flatten().collect();
-    for (label, items) in [("Lock Artboards", lock), ("Unlock Artboards", unlock)] {
+    for (label, mut items) in [("Lock Artboards", lock), ("Unlock Artboards", unlock)] {
+        // The selected and unselected targets are disjoint. If All matches a narrower row, it
+        // is adjacent to it after empty rows are removed. Keep the narrower row for that command key.
+        items.dedup_by(|a, b| matches!((a, b), (Node::Item(a), Node::Item(b)) if a.command == b.command));
         if !items.is_empty() {
             v.push(sub(label, items));
         }
@@ -288,6 +307,25 @@ fn prune(app: &VectorcraftApp, mut items: Vec<Node>) -> Vec<Node> {
     retain_runnable(app, &mut items);
     tidy(&mut items);
     items
+}
+
+/// Gives each item of `items` (and of its submenus, at every depth) the label the menus draw for it
+/// ([`super::shown_label`]): Undo and Redo name the step, as the Edit menu does. The English label stays for the
+/// item's letter.
+pub(crate) fn shown_labels(app: &VectorcraftApp, items: &mut [Node]) {
+    for n in items {
+        match n {
+            Node::Item(i) => {
+                let shown = super::shown_label(app, &i.command.id, &i.command.params, &i.label);
+                if shown != i.label {
+                    i.english.get_or_insert_with(|| i.label.clone());
+                    i.label = shown;
+                }
+            }
+            Node::Submenu { children, .. } => shown_labels(app, children),
+            _ => {}
+        }
+    }
 }
 
 /// Drops the items of `items` (and of its submenus, at every depth) whose command can't run now.

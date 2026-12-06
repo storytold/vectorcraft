@@ -22,11 +22,41 @@ pub(crate) fn install(ctx: &egui::Context) {
 /// `app` shown in a window of its own: its context is the one every frame of the test runs on, so its dialogs open on
 /// the window's host, focus and drags last from frame to frame, and the access tree is on for the tests that find a
 /// control by its role.
-pub(crate) fn windowed(mut app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+pub(crate) fn windowed(app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+    windowed_in(app, &window_context())
+}
+
+/// The context of a window [`windowed`] shows an app in, with the access tree on. A test that makes a new app for each
+/// item can show each one in the same window with [`windowed_in`].
+pub(crate) fn window_context() -> egui::Context {
     let ctx = ui_context();
     ctx.enable_accesskit();
-    app.ui_ctx = Some(ctx);
+    ctx
+}
+
+/// `app` shown in the window of `ctx`, as [`windowed`] shows it in a window of its own.
+pub(crate) fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate::VectorcraftApp {
+    app.ui_ctx = Some(ctx.clone());
     app
+}
+
+/// Waits until the process's lookup of the installed CJK faces has ended: fontconfig's scan on Linux, which
+/// [`crate::ui_fonts`]'s loader starts the first time a CJK character has no glyph. Nothing waits on macOS and Windows.
+/// While the scan runs, Japanese, Chinese and Korean text draws without glyphs; the pass after it ends registers the
+/// face it found, and the next frame lays the text out again, wider or narrower, moving the controls around it. A test
+/// that measures controls in one frame and clicks them in a later one calls this first; then each new context
+/// registers its face after its first pass, and the controls hold still from the second frame on.
+pub(crate) fn wait_for_cjk_fonts() {
+    use craft::ui::fonts::{FontCandidates as _, SystemCandidates};
+    // `pending` starts the scan when it has not started.
+    if !SystemCandidates.pending() {
+        return;
+    }
+    let (ended, wait) = std::sync::mpsc::channel();
+    SystemCandidates.wake_when_ready(craft::host::Wake::new(move || {
+        let _ = ended.send(());
+    }));
+    let _ = wait.recv();
 }
 
 /// A context with the runtime, the app's interface fonts and its root theme installed.
@@ -83,12 +113,60 @@ pub(crate) fn run_fired(app: &mut crate::VectorcraftApp, ctx: &egui::Context) {
     let _ = app.frame_input(take_output(ctx));
 }
 
+/// The reply to `req`, which [`crate::control::handle`] answered with `reply` just before, as the app sends it on
+/// `answer` ([`crate::VectorcraftApp::settle_control`]): at once, or for a confirm that filed a dialog's held OK, after
+/// the frame whose dialog pump accepted or refused that OK. For that frame the app answers a control channel that
+/// holds the reply.
+pub(crate) fn settled_reply(
+    app: &mut crate::VectorcraftApp,
+    ctx: &egui::Context,
+    req: craft::automation::ControlRequest,
+    answer: &std::sync::mpsc::Receiver<serde_json::Value>,
+    reply: craft::automation::Reply,
+) -> serde_json::Value {
+    let (_requests, rx) = std::sync::mpsc::channel();
+    let previous = app.channel.replace(craft::automation::ControlChannel::new(rx));
+    let now = app.instant();
+    app.settle_control(req, reply, None, 0.0, now);
+    let sent = answer.try_recv().or_else(|_| {
+        app_frame(app, ctx, egui::RawInput::default());
+        answer.try_recv()
+    });
+    app.channel = previous;
+    app.held_confirms.clear();
+    sent.unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "no reply after the frame that pumps the dialogs"}))
+}
+
 /// Held by a test that changes the custom dictionary, which the whole process shares, or that needs it to hold still:
 /// every change moves the dictionary's generation, and a Check Spelling walk that sees it move checks its scope again
 /// from the start.
 pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
     static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
     HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs the test `name` (its path in the crate, such as `canvas::tests::a_test`) alone in a child test process, for a
+/// test that loads or removes a color profile. The loaded profiles are the whole process's, and the canvas's frame key
+/// holds their generation ([`vectorcraft_color::cms::profiles_generation`]), so a profile loaded in this process while
+/// another test renders changes that test's keys. A test that assigns a profile to its front document, or changes
+/// Color Settings, also runs here: the active color settings ([`vectorcraft_color::cms::active`]) are the whole
+/// process's too, and another test converting a color while they are changed gets that profile's values. In the child
+/// it returns `true`, and the test goes on. Here it waits for the child, fails when the child's test fails, and returns
+/// `false`.
+pub(crate) fn in_own_process(name: &str) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let output =
+        std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD, name).output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
 }
 
 /// The default proof view, held: View › Proof Colors, Overprint Preview and Separations Preview are the whole process's

@@ -5,7 +5,7 @@ use std::cell::Cell;
 
 use serde_json::{Value, json};
 
-use crate::script::{PANIC_IN_SLICE, TEST_GROWTH, TEST_RESULT_BYTES};
+use crate::script::{PANIC_IN_SLICE, TEST_GROWTH, TEST_GROWTH_BYTES, TEST_RESULT_BYTES};
 use crate::*;
 
 fn rect(x: i64) -> Value {
@@ -88,10 +88,10 @@ fn a_run_is_one_undo_step_in_each_document_it_changed() {
 
 #[test]
 fn a_run_that_changes_nothing_leaves_no_step_no_mark_and_no_journal_entry() {
+    let dir = fresh_folder("noop");
     for source in ["", "var a = 1 + 2;", "vc.log(vc.document); vc.commands.length;"] {
         let mut s = two_docs();
-        s.execute("document.save", &json!({"path": std::env::temp_dir().join(format!("vc-noop-{}.svg", std::process::id())).to_string_lossy()}))
-            .unwrap();
+        s.execute("document.save", &json!({"path": dir.join("noop.svg").to_string_lossy()})).unwrap();
         let before = state(&s);
         let revisions = |s: &Session| s.documents().iter().map(|d| d.revision).collect::<Vec<_>>();
         let revisions_before = revisions(&s);
@@ -165,7 +165,7 @@ fn an_error_names_the_script_its_place_and_kind() {
     assert_eq!(e, "t.js: line 2, column 3: TypeError: no (thrown)");
     let e = run(&mut s, "var = 1;").unwrap_err().to_string();
     assert!(e.starts_with("t.js: line 1,") && e.ends_with("(syntax)"), "{e}");
-    assert!(run(&mut s, "new Window('dialog');").unwrap_err().to_string().contains("`vc`"));
+    assert!(run(&mut s, "new BridgeTalk();").unwrap_err().to_string().contains("`vc`"));
     // The application's members need no `app.`, so naming one alone is not an error.
     assert_eq!(run(&mut s, "activeDocument;").unwrap()["ok"], true);
     assert!(run(&mut s, "#targetengine 9x\n1").unwrap_err().to_string().contains("#targetengine needs a name of letters, digits and _"));
@@ -182,7 +182,13 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         ("throw new Error('invalid array length');", "thrown", "Error: invalid array length", "script"),
         ("throw new RangeError('invalid array length');", "thrown", "RangeError: invalid array length", "script"),
         ("throw 'invalid array length';", "thrown", "invalid array length", "script"),
+        // Names the app's own reference errors give a hint for: a script's own text keeps none.
+        ("throw 'ReferenceError: BridgeTalk is not defined';", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
+        ("throw new ReferenceError('BridgeTalk is not defined');", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw 'ReferenceError: Window is not defined';", "thrown", "ReferenceError: Window is not defined", "script"),
+        ("throw new ReferenceError('Window is not defined');", "thrown", "ReferenceError: Window is not defined", "script"),
+        ("throw 'ReferenceError: activeDocument is not defined';", "thrown", "ReferenceError: activeDocument is not defined", "script"),
+        ("throw new ReferenceError('activeDocument is not defined');", "thrown", "ReferenceError: activeDocument is not defined", "script"),
         ("try { new Array(-1); } catch (e) { throw new Error(e.message); }", "thrown", "Error: invalid array length", "script"),
         ("new Array(-1);", "thrown", "RangeError: invalid array length", "built-in"),
         ("try { new Array(-1); } catch (e) { throw e; }", "thrown", "RangeError: invalid array length", "built-in"),
@@ -206,7 +212,7 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         assert_eq!(error, Some(json!(format!("t.js:{line}:{column}: {message}"))), "{source}");
     }
     // The app's own reference error names the `vc` object; the same text a script threw does not.
-    run(&mut s, "new Window('dialog');").unwrap_err();
+    run(&mut s, "new BridgeTalk();").unwrap_err();
     assert!(s.script_report().unwrap()["message"].as_str().unwrap().contains("`vc`"));
     assert_eq!(s.script_report().unwrap()["messageOrigin"], "built-in");
     // An error in code `eval` compiled keeps where its message came from.
@@ -266,9 +272,7 @@ fn bad_parameters_are_refused_before_anything_runs() {
 
 #[test]
 fn files_are_checked_before_they_are_read() {
-    let dir = std::env::temp_dir().join(format!("vc-script-run-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fresh_folder("checked");
     let write = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
@@ -296,7 +300,40 @@ fn files_are_checked_before_they_are_read() {
     assert_eq!(s.execute("script.run", &path(&upper)).unwrap()["log"], json!([3]));
     std::fs::create_dir_all(dir.join("folder.js")).unwrap();
     assert!(s.execute("script.run", &path(&dir.join("folder.js").to_string_lossy())).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `$.evalFile` also tries a path in a `File`'s URI notation, as `File.parent` gives
+/// it: on Windows `/c/…` as the drive path `C:/…`, and on every platform with its escapes decoded,
+/// after the path as written misses. Relative, share, device and `..` forms are not tried.
+#[test]
+fn include_paths_in_uri_notation_name_a_windows_drive() {
+    use crate::script::include::uri_forms;
+    assert_eq!(uri_forms("/c/Users/Test/more.jsx", true), ["C:/Users/Test/more.jsx"]);
+    assert_eq!(uri_forms("/d", true), ["D:/"]);
+    assert_eq!(uri_forms("/c/My%20Scripts/more.jsx", true), ["C:/My Scripts/more.jsx", "C:/My%20Scripts/more.jsx"]);
+    assert_eq!(uri_forms("/home/My%20Scripts/more.jsx", false), ["/home/My Scripts/more.jsx"]);
+    assert!(uri_forms("/c/Users/Test/more.jsx", false).is_empty());
+    for kept in
+        ["//host/share/more.jsx", "//?/c/more.jsx", "/c/x/../more.jsx", "/Users/more.jsx", "more.jsx", "my%20file.jsx", "C:/more.jsx", "/1/more.jsx"]
+    {
+        assert!(uri_forms(kept, true).is_empty(), "{kept}: {:?}", uri_forms(kept, true));
+    }
+    assert_eq!(uri_forms("/c/%2E%2E/more.jsx", true), ["C:/%2E%2E/more.jsx"], "an escaped `..` is not decoded into a parent name");
+    // From a folder whose name has a space, `File.parent` gives `%20`, and the sibling is read.
+    let dir = fresh_folder("uri forms");
+    std::fs::write(dir.join("more.jsx"), "'more';").unwrap();
+    let main = dir.join("main.jsx");
+    std::fs::write(&main, "vc.log(File($.fileName).parent + '');\nvc.log($.evalFile(File($.fileName).parent + '/more.jsx'));\n").unwrap();
+    let r = two_docs().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert!(r["log"][0].as_str().is_some_and(|p| p.contains("uri%20forms")), "{r}");
+    assert_eq!(r["log"][1], "more", "{r}");
+    // A file whose name holds `%20` as written is read before the decoded name.
+    std::fs::write(dir.join("part%20one.jsx"), "'literal';").unwrap();
+    std::fs::write(dir.join("part one.jsx"), "'decoded';").unwrap();
+    let literal = dir.join("part%20one.jsx").to_string_lossy().replace('\\', "/");
+    std::fs::write(&main, format!("vc.log($.evalFile({literal:?}));\n")).unwrap();
+    let r = two_docs().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert_eq!(r["log"], json!(["literal"]), "{r}");
 }
 
 #[test]
@@ -341,7 +378,6 @@ fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     assert_eq!(kept["log"], json!(["1xy"]), "{kept}");
     let e = s.execute("script.run", &path(&write("pattern.jsx", "var [a] = [1];"))).unwrap_err().to_string();
     assert!(e.contains("SyntaxError"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -367,6 +403,59 @@ fn a_js_script_reads_object_literal_extensions_and_function_names_and_a_jsx_scri
     assert_eq!(legacy["log"], json!([false]), "{legacy}");
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "var a = 1; var o = { a };").unwrap_err().to_string().contains("SyntaxError"));
+}
+
+#[test]
+fn a_js_script_has_proxy_and_reflect_and_a_jsx_script_does_not() {
+    let dir = fresh_folder("proxy");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        json!({"path": p.to_string_lossy()})
+    };
+    let mut s = two_docs();
+    let names = "vc.log(typeof Proxy + ' ' + typeof Reflect);";
+    let modern = s.execute("script.run", &write("names.js", names)).unwrap();
+    assert_eq!(modern["log"], json!(["function object"]), "{modern}");
+    let legacy = s.execute("script.run", &write("names.jsx", names)).unwrap();
+    assert_eq!(legacy["log"], json!(["undefined undefined"]), "{legacy}");
+    assert_eq!(run(&mut s, names).unwrap()["log"], json!(["undefined undefined"]));
+    // A proxy given to the app is refused by name, and its traps do not run.
+    let given = "var ran = false;\nvar p = new Proxy({}, { ownKeys: function () { ran = true; return []; } });\n\
+                 try { vc.run('document.list', p); } catch (e) { vc.log(e.name + ': ' + e.message); }\nvc.log(ran);";
+    let r = s.execute("script.run", &write("given.js", given)).unwrap();
+    let log = r["log"].as_array().unwrap();
+    assert!(log[0].as_str().is_some_and(|m| m.starts_with("TypeError") && m.contains("is a proxy")), "{r}");
+    assert_eq!(log[1], json!(false), "{r}");
+    // An engine that `#targetengine` keeps gets both at its first `.js` run, after a `.jsx` one.
+    let kept = format!("#targetengine proxykept\n{names}");
+    let first = s.execute("script.run", &write("kept.jsx", &kept)).unwrap();
+    assert_eq!(first["log"], json!(["undefined undefined"]), "{first}");
+    let second = s.execute("script.run", &write("kept.js", &kept)).unwrap();
+    assert_eq!(second["log"], json!(["function object"]), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_runs_async_functions_and_a_jsx_script_does_not_read_them() {
+    let dir = fresh_folder("es2017");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let src = "async function twice(p) { return 2 * await p; }\nvar half = async x => x / 2;\n\
+               twice(Promise.resolve(3)).then(function (v) { vc.log(v); });\n\
+               (async function () { try { await Promise.reject(new Error('no')); } catch (e) { vc.log(await half(8) + e.message); } })();\n\
+               vc.log('sync');\n";
+    let r = s.execute("script.run", &path(&write("async.js", src))).unwrap();
+    assert_eq!(r["log"], json!(["sync", 6, "4no"]), "{r}");
+    for (name, text) in [("async.jsx", "async function f() {}"), ("arrow.jsx", "var f = async x => x;")] {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -390,7 +479,6 @@ fn a_js_script_reads_optional_chains_and_coalescing_and_a_jsx_script_does_not() 
     }
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "vc.log(null ?? 1);").unwrap_err().to_string().contains("SyntaxError"));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -417,7 +505,6 @@ fn a_js_script_runs_generators_and_a_jsx_script_does_not_read_them() {
     s.execute("script.run", &path(&write("keep.jsx", "#targetengine genkept\nvar a = 1;"))).unwrap();
     let e = s.execute("script.run", &path(&write("keep.js", "#targetengine genkept\nfunction* g() {}\ng();"))).unwrap_err().to_string();
     assert!(e.contains("TypeError"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -451,15 +538,33 @@ fn every_script_reads_e4x_and_has_the_xml_objects() {
     s.execute("script.run", &path(&write("first.js", "#targetengine xmlkept\nlet k = 1;"))).unwrap();
     let later = s.execute("script.run", &path(&write("second.jsx", "#targetengine xmlkept\nvc.log(XML('<k>2</k>').toString());"))).unwrap();
     assert_eq!(later["log"], json!(["2"]), "{later}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A new empty folder for test `name`.
-fn fresh_folder(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("vc-script-run-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+#[test]
+fn a_js_script_defines_classes_and_a_jsx_script_cannot() {
+    let dir = fresh_folder("es2015-classes");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let modern = "class Shape { constructor(n) { this.n = n; } sides() { return this.n; } }\n\
+                  class Square extends Shape { constructor() { super(4); } sides() { return super.sides() * 10; } }\n\
+                  vc.log(new Square().sides());\nvc.log(eval('class E {} typeof E'));\n";
+    let r = s.execute("script.run", &path(&write("shapes.js", modern))).unwrap();
+    assert_eq!(r["log"], json!([40, "function"]), "{r}");
+    for (name, text) in [("legacy.jsx", "class A {}"), ("object.jsx", "var o = { m() {} };")] {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
+    assert!(run(&mut s, "var C = class {};").unwrap_err().to_string().contains("SyntaxError"));
+}
+
+/// A new empty folder for test `name`, removed when dropped, also when the test fails.
+fn fresh_folder(name: &str) -> vectorcraft_testkit::TempDir {
+    vectorcraft_testkit::TempDir::new(&format!("script-run-{name}"))
 }
 
 /// Starts `source` in the app after a folder dialog it opens first, and allows the script the folder
@@ -507,7 +612,6 @@ fn a_failed_batch_puts_back_the_session_and_names_a_file_it_wrote() {
     assert!(!s.guides_locked(), "the failed batch's Lock Guides does not stay");
     assert!(path.exists());
     assert_eq!(r["written"], json!([p]), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -521,7 +625,6 @@ fn an_export_that_fails_names_no_file() {
     assert_eq!(r["log"], json!(["Error"]), "{r}");
     assert!(!path.exists());
     assert_eq!(r["written"], json!([]), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The commands a script runs read and write only where its `File` and `Folder` objects may (its
@@ -571,7 +674,6 @@ fn a_scripts_commands_reach_only_its_own_places_and_the_open_documents() {
     let r = run(&mut s, &call("document.save", &own)).unwrap();
     assert_eq!(r["log"], json!(["ok"]), "a document's own file that was removed is made again: {r}");
     assert!(own.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The color at the middle of the PNG at `path`.
@@ -633,7 +735,6 @@ fn a_scripts_export_reads_the_files_the_documents_open_before_it_link_to() {
     assert!(near(middle_color(&first), BLUE), "the linked file, not its preview: {:?}", middle_color(&first));
     assert!(near(middle_color(&second), RED), "a document the script opened gets no linked file: {:?}", middle_color(&second));
     assert_eq!(std::fs::read(&pic).unwrap(), png(600, 300, BLUE), "the linked file is not written");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A script line that runs command `id` with `params` and logs `ok`, or `denied` when the gate
@@ -651,7 +752,8 @@ fn tried(id: &str, params: &str) -> String {
 #[test]
 fn a_document_a_script_opened_from_a_linked_file_stays_read_only_in_later_runs() {
     use crate::tests_links::{RED, open, place, png, save, session, write};
-    let art = fresh_folder("gate-linked-runs").join("art");
+    let root = fresh_folder("gate-linked-runs");
+    let art = root.join("art");
     std::fs::create_dir_all(&art).unwrap();
     let p = |f: std::path::PathBuf| f.to_string_lossy().into_owned();
     let (pic, inner, poster) = (p(art.join("photo.png")), p(art.join("inner.vectorcraft")), p(art.join("poster.vectorcraft")));
@@ -681,7 +783,6 @@ fn a_document_a_script_opened_from_a_linked_file_stays_read_only_in_later_runs()
     log.push(later["log"][0].clone());
     assert_eq!(log, [json!("denied"), json!("denied")], "a save in the next run, then a read once nothing the person left links to it");
     assert_eq!(std::fs::read(&inner).unwrap(), bytes, "the linked file is as it was");
-    let _ = std::fs::remove_dir_all(art.parent().unwrap());
 }
 
 /// A data set value a script gives a document, and a document a script opens, let no later run
@@ -718,7 +819,6 @@ fn what_a_script_adds_to_the_documents_lets_no_later_run_read_more() {
     s.execute("document.save", &json!({"path": mine})).unwrap();
     let saved = run(&mut s, &read_secret).unwrap();
     assert_eq!(saved["log"], json!(["ok"]), "saved by the person: {saved}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A save the person started before a script's command changed the document, and that finishes
@@ -743,7 +843,6 @@ fn a_save_started_before_a_scripts_change_lets_no_later_run_read_more() {
     job.complete(&mut s, uid);
     let r = run(&mut s, &tried("file.place", &format!("{{path: {secret:?}, at: [200, 150]}}"))).unwrap();
     assert_eq!(r["log"], json!(["denied"]), "{r}");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A command a script runs does not save into the app's own libraries; the same command run
@@ -761,7 +860,6 @@ fn a_scripts_commands_do_not_save_into_the_apps_libraries() {
     assert!(std::fs::read_dir(&user).map_or(true, |mut d| d.next().is_none()), "nothing is written in the user library folder");
     s.execute("swatch.library.save", &json!({"user": true, "name": "Mine"})).unwrap();
     assert_eq!(std::fs::read_dir(&user).unwrap().count(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -844,7 +942,6 @@ fn an_abandoned_run_reports_the_files_it_wrote() {
     let report = s.script_report().unwrap();
     assert_eq!((report["kind"].as_str(), report["written"].clone()), (Some("stopped"), json!([p])), "{report}");
     assert!(s.script_failure_text().unwrap().contains(&p));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1349,6 +1446,141 @@ fn a_person_can_let_a_growing_run_go_on_or_stop_it() {
 }
 
 #[test]
+fn point_changes_written_as_the_script_ends_wait_for_the_growth_answer() {
+    // The point change waits in the object model until the script ends.
+    let source = "app.activeDocument.pathItems[0].pathPoints[0].anchor = [3, -4];";
+    let mut s = two_docs();
+    let start = s.documents()[1].doc.clone();
+    assert_eq!(run(&mut s, source).unwrap()["ok"], true);
+    let added = start.retained_bytes_each(&s.documents()[1].doc).1 as u64;
+    assert!(added >= 3, "{added}");
+    // The change goes past this allowance and stays within twice it.
+    TEST_GROWTH_BYTES.with(|g| g.set(Some(added * 2 / 3)));
+    let run_to_the_question = |s: &mut Session| {
+        s.script_frames = true;
+        run(s, source).unwrap();
+        for _ in 0..1_000 {
+            if s.script_waiting() {
+                break;
+            }
+            assert!(s.script_pump().is_none());
+        }
+        assert!(s.script_waiting());
+        assert!(s.script_pump().is_none());
+        assert!(s.script_running());
+    };
+    let mut s = two_docs();
+    let before = state(&s);
+    let undo = s.documents()[1].history.undo.len();
+    run_to_the_question(&mut s);
+    assert_eq!(state(&s), before);
+    s.script_continue();
+    assert!(!s.script_waiting());
+    let done = s.script_pump().expect("the run ends once it may go on");
+    assert_eq!(done.unwrap()["ok"], true);
+    assert_eq!(s.documents()[1].history.undo.len(), undo + 1);
+    assert_ne!(state(&s), before);
+
+    let mut s = two_docs();
+    let before = state(&s);
+    run_to_the_question(&mut s);
+    assert_eq!(s.execute("script.stop", &json!({})).unwrap()["stopped"], true);
+    let ended = s.script_pump().expect("a stopped run ends");
+    TEST_GROWTH_BYTES.with(|g| g.set(None));
+    assert!(ended.is_err());
+    assert_eq!(s.script_report().unwrap()["kind"], "stopped");
+    assert!(!s.script_running());
+    assert_eq!(state(&s), before);
+}
+
+/// A script that ends past the allowance the person's last answer gave is asked again before its
+/// changes are kept.
+#[test]
+fn a_finished_run_past_its_last_allowance_asks_again() {
+    let draw = "vc.run('shape.rectangle', {x:1,y:1,width:1,height:1}); vc.run('shape.rectangle', {x:2,y:1,width:1,height:1});";
+    let point = "var P = app.activeDocument.pathItems, q = P[0];\
+                 for (var k = 1; k < P.length; k++) if (P[k].pathPoints.length > q.pathPoints.length) q = P[k];\
+                 var p = q.pathPoints; for (var i = 0; i < p.length; i++) p[i].anchor = [i * 3, -4 - i];";
+    // The path the script moves has 600 anchors, so its point changes weigh more than the
+    // rectangles do.
+    let two_docs = || {
+        let mut s = two_docs();
+        let id = s.documents()[1].doc.layers[0].children().unwrap()[0].id;
+        let anchors: Vec<Value> = (0..600)
+            .map(|i| json!({"x": f64::from(i), "y": f64::from(i % 7), "in": [f64::from(i), 0.0], "out": [f64::from(i), 0.0], "smooth": false}))
+            .collect();
+        s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": [{"anchors": anchors, "closed": false}]})).unwrap();
+        s
+    };
+    let added = |source: &str| {
+        let mut s = two_docs();
+        let start = s.documents()[1].doc.clone();
+        assert_eq!(run(&mut s, source).unwrap()["ok"], true);
+        start.retained_bytes_each(&s.documents()[1].doc).1 as u64
+    };
+    let whole = format!("{draw} {point}");
+    let (m, p) = (added(draw), added(&whole) - added(draw));
+    // The rectangles go past one object, which asks once, and stay within twice the bytes; the
+    // point changes, written as the script ends, then go past the second allowance and also past
+    // the third.
+    let b = (m + p - 1) / 3;
+    assert!(m <= 2 * b && 3 * b < m + p && m + p <= 4 * b, "m {m}, p {p}, b {b}");
+    TEST_GROWTH.with(|g| g.set(Some(1)));
+    TEST_GROWTH_BYTES.with(|g| g.set(Some(b)));
+    let mut s = two_docs();
+    s.script_frames = true;
+    run(&mut s, &whole).unwrap();
+    let mut questions = 0;
+    let done = loop {
+        assert!(questions < 10);
+        if s.script_waiting() {
+            questions += 1;
+            s.script_continue();
+        }
+        if let Some(r) = s.script_pump() {
+            break r;
+        }
+    };
+    TEST_GROWTH.with(|g| g.set(None));
+    TEST_GROWTH_BYTES.with(|g| g.set(None));
+    assert_eq!(done.unwrap()["ok"], true);
+    assert_eq!(questions, 3, "asked mid-run, as the script ended, and again for the third allowance");
+}
+
+/// A script that ends with nothing left to write, past the allowance the person's last answer
+/// gave, is asked again before its changes are kept.
+#[test]
+fn a_run_that_ends_past_its_last_allowance_with_nothing_to_write_asks_again() {
+    TEST_GROWTH.with(|g| g.set(Some(20)));
+    // 21 rectangles go past the first allowance, and the 45 the document opens go past the
+    // second and stay within twice it, which leaves them past the third.
+    let rects: String = (0..45).map(|i| format!(r#"<rect x="{i}" y="0" width="1" height="1"/>"#)).collect();
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{rects}</svg>"#);
+    let data = vectorcraft_format::base64_encode(svg.as_bytes());
+    let source = format!(
+        "for (var i = 0; i < 21; i++) vc.run('shape.rectangle', {{x:i,y:1,width:1,height:1}});\
+         vc.run('document.open', {{name: 'a.svg', dataBase64: '{data}'}});"
+    );
+    let mut s = two_docs();
+    s.script_frames = true;
+    run(&mut s, &source).unwrap();
+    let mut questions = 0;
+    let done = loop {
+        assert!(questions < 10);
+        if s.script_waiting() {
+            questions += 1;
+            s.script_continue();
+        }
+        if let Some(r) = s.script_pump() {
+            break r;
+        }
+    };
+    TEST_GROWTH.with(|g| g.set(None));
+    assert_eq!(done.unwrap()["ok"], true);
+    assert_eq!(questions, 3, "asked for the rectangles, for the document, and again as the script ended");
+}
+
+#[test]
 fn a_run_waiting_to_grow_stops_at_the_next_slice_once_its_work_is_canceled() {
     TEST_GROWTH.with(|g| g.set(Some(20)));
     let mut s = two_docs();
@@ -1386,15 +1618,13 @@ fn a_file_saved_before_a_failure_stays_written_and_is_named() {
     assert!(e.contains(&p), "{e}");
     assert_eq!(s.script_report().unwrap()["written"], json!([p]));
     assert_eq!(state(&s), before, "the document does not keep the new path");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A run in the app's frames keeps the file-access scope its `script.run` came in, whatever scope
 /// the frames that advance it run in.
 #[test]
 fn a_framed_run_keeps_the_file_access_scope_it_started_in() {
-    let dir = std::env::temp_dir().join(format!("vc-script-scope-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = fresh_folder("scope");
     let (allowed, outside) = (dir.join("allowed"), dir.join("outside"));
     std::fs::create_dir_all(&allowed).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
@@ -1421,13 +1651,12 @@ fn a_framed_run_keeps_the_file_access_scope_it_started_in() {
     let r = crate::file_access::confine(Some(&roots), || finish(&mut s)).unwrap();
     assert_eq!(r["log"], json!(["ok"]), "a run the person started is not confined by a later caller: {r}");
     assert!(user_target.exists());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_committed_run_exports_what_it_drew() {
-    let path = std::env::temp_dir().join(format!("vc-script-export-{}.svg", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = fresh_folder("export");
+    let path = dir.join("export.svg");
     let p = path.to_string_lossy().into_owned();
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
@@ -1438,7 +1667,6 @@ fn a_committed_run_exports_what_it_drew() {
     assert_eq!(svg.matches("<rect").count() + svg.matches("<path").count(), 7, "{svg}");
     let inspected = s.execute("document.inspect", &json!({})).unwrap();
     assert_eq!(inspected["layers"][0]["children"].as_array().map(Vec::len), Some(7));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

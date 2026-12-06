@@ -2,9 +2,10 @@ use vectorcraft_doc::AnchorRef;
 use vectorcraft_geom::PathData;
 
 use super::spans::Span;
+use super::transform::{scaling_options, transform_patterns};
 use super::{
-    BTreeSet, CornerKind, EngineError, LiveCorners, LiveShape, NodeId, NodeKind, Result, Session, Value, bad, check_numbers, check_switches,
-    convert_radii_relative, ok, selected_roots, set_corners, targets,
+    Affine, BTreeSet, CornerKind, EngineError, LiveCorners, LiveShape, NodeId, NodeKind, Result, Scaling, Session, Value, bad, check_numbers,
+    check_switches, convert_radii_relative, ok, selected_roots, set_corners, targets,
 };
 use crate::MAX_COORD;
 
@@ -102,7 +103,7 @@ fn corners_param(p: &Value) -> Result<Option<BTreeSet<usize>>> {
 /// Whether `relativeRadii` applies to a path with live shape `live`: a live rectangle, a live
 /// polygon or a path with Live Corners. A plain path, an ellipse and a line stay as they are.
 fn takes_rounding(live: Option<&LiveShape>) -> bool {
-    matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Path { .. }))
+    matches!(live, Some(LiveShape::Rectangle { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. } | LiveShape::Path { .. }))
 }
 
 /// Live line `l` with Line Length `len` (its first end stays) and then Line Angle `angle` (about
@@ -129,9 +130,62 @@ fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<Live
     (changed && new != *l).then_some(new)
 }
 
+/// Whether a star's anchors are laid out differently after an edit: a new point count, or a ratio
+/// that changes which corners a rounded star cuts (each drawn anchor's source corner).
+fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
+    fn layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
+        let path = l.to_path();
+        LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
+    }
+    old.star_points().is_some() && (old.star_points() != new.star_points() || layout(old) != layout(new))
+}
+
+/// The transform that takes live shape `old` to `new` where they differ only in place, angle and
+/// size (a new Rectangle, Ellipse or Polygon Angle, Polygon Radius, Side Length, Make Sides Equal,
+/// Line Length or Line Angle): what moves, turns and scales the rest of the object (a linked
+/// opacity mask, gradients and patterns placed on it) with the new shape. A line takes the turn
+/// and even scale that take its old ends to its new ones. None when the shape keeps its place,
+/// angle and size (a new side count or pie), for a line whose ends met, and when no finite
+/// transform takes one to the other.
+fn carry(old: &LiveShape, new: &LiveShape) -> Option<Affine> {
+    let ratio = |was: f64, now: f64| if was == now { 1.0 } else { now / was };
+    let xf = match (old, new) {
+        (LiveShape::Rectangle { w, h, xf, .. }, LiveShape::Rectangle { w: w2, h: h2, xf: xf2, .. })
+        | (LiveShape::Ellipse { w, h, xf, .. }, LiveShape::Ellipse { w: w2, h: h2, xf: xf2, .. }) => {
+            if xf == xf2 && w == w2 && h == h2 {
+                return None;
+            }
+            *xf2 * Affine::scale_non_uniform(ratio(*w, *w2), ratio(*h, *h2)) * xf.inverse()
+        }
+        (LiveShape::Polygon { radius, xf, .. }, LiveShape::Polygon { radius: r2, xf: xf2, .. }) => {
+            if xf == xf2 && radius == r2 {
+                return None;
+            }
+            *xf2 * Affine::scale(ratio(*radius, *r2)) * xf.inverse()
+        }
+        (LiveShape::Line { a, b }, LiveShape::Line { a: a2, b: b2 }) => {
+            let (d, d2) = (*b - *a, *b2 - *a2);
+            let len2 = d.hypot2();
+            if (a == a2 && b == b2) || len2 <= 0.0 {
+                return None;
+            }
+            // `d2` divided by `d` as complex numbers: the turn and even scale between them.
+            let (c, s) = ((d2.x * d.x + d2.y * d.y) / len2, (d2.y * d.x - d2.x * d.y) / len2);
+            let turn = Affine::new([c, s, -s, c, 0.0, 0.0]);
+            Affine::translate(*a2 - turn * *a) * turn
+        }
+        _ => return None,
+    };
+    xf.as_coeffs().iter().all(|c| c.is_finite()).then_some(xf)
+}
+
 pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
-    check_switches(p, &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "relativeRadii"], "object.setLiveShape")?;
-    check_numbers(p, &["radius", "sides"], "object.setLiveShape")?;
+    check_switches(
+        p,
+        &["constrainPie", "invertPie", "makeSidesEqual", "rectanglesOnly", "relativeRadii", "strokes", "patterns"],
+        "object.setLiveShape",
+    )?;
+    check_numbers(p, &["radius", "sides", "points", "ratio"], "object.setLiveShape")?;
     // `items`: objects each with its own `corners`; else `ids` (or the selection) sharing them.
     let items = match p.get("items").filter(|v| !v.is_null()) {
         None => None,
@@ -196,6 +250,16 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         number("sides", |n| n.fract() == 0.0 && (3.0..=1000.0).contains(&n), "a whole number from 3 to 1000")?.map(|n| n as u64)
     };
+    // A star's Star Properties: its point count (a whole number from 2 to 1000, as `shape.star`
+    // takes it) and its ratio (inner radius over outer radius, above 0 and up to 1). Both are
+    // checked on replay too: no recording predates them.
+    let points = number("points", |n| n.fract() == 0.0 && (2.0..=1000.0).contains(&n), "a whole number from 2 to 1000")?.map(|n| n as u64);
+    let ratio = number("ratio", |r| r > 0.0 && r <= 1.0, "a ratio above 0 and up to 1")?;
+    // A new point count lays a star's corners out again, so the corners a radius or kind would set
+    // can't be told from the anchors selected before it.
+    if points.is_some() && (radius.is_some() || kind.is_some()) {
+        return Err(bad("object.setLiveShape", "`points` can't be set with `radius` or `kind`: set the corners in a call of their own"));
+    }
     // An ellipse's pie (Ellipse Properties: Pie Start and End Angle, degrees; Invert Pie swaps them).
     let (pie_start, pie_end) = (angle("pieStart")?, angle("pieEnd")?);
     let invert = p.get("invertPie").and_then(Value::as_bool) == Some(true);
@@ -248,6 +312,11 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         ids
     };
+    // A ratio is the inner radius over the outer one: a star whose outer radius is 0 has none to set.
+    if ratio.is_some() && ids.iter().any(|id| matches!(st.doc.node(*id).and_then(|n| n.live_shape()), Some(LiveShape::Star { r1, .. }) if *r1 <= 0.0))
+    {
+        return Err(bad("object.setLiveShape", "a star whose outer radius is 0 has no ratio to set"));
+    }
     // The lines that Line Length or Line Angle changes, as they become. A line that would reach
     // past the document's coordinate limit is an error before anything changes.
     let mut lines = std::collections::BTreeMap::new();
@@ -274,6 +343,12 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                     && (!equal || l.polygon_sides_equal())
                     && polygon_angle.is_none_or(|a| at_angle(l.polygon_angle(), a))
                     && side.and_then(|len| l.polygon_radius_for_side(len)).or(polygon_radius).is_none_or(|r| l.polygon_radius() == Some(r))) =>
+            {
+                return false;
+            }
+            Some(l @ LiveShape::Star { points: now, .. })
+                if !(points.is_none_or(|n| n.clamp(2, 1000) == u64::from(*now))
+                    && ratio.is_none_or(|r| l.star_ratio().is_some_and(|k| (k - r).abs() < 1e-12))) =>
             {
                 return false;
             }
@@ -317,50 +392,113 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return ok();
     }
+    // The live shapes that the polygon, rectangle, ellipse and line values change: each as it is and
+    // as it becomes.
+    let mut reshaped = std::collections::BTreeMap::new();
+    for id in &ids {
+        let Some(NodeKind::Path { live: Some(old), .. }) = st.doc.node(*id).map(|n| &n.kind) else { continue };
+        let mut new = (**old).clone();
+        let mut edited = false;
+        if let l @ LiveShape::Polygon { .. } = &mut new
+            && (sides.is_some() || polygon_angle.is_some() || polygon_radius.is_some() || side.is_some() || equal)
+        {
+            if let Some(n) = sides {
+                l.set_sides(n);
+            }
+            if equal {
+                l.make_sides_equal();
+            }
+            if let Some(a) = polygon_angle {
+                l.set_polygon_angle(a);
+            }
+            // A side length sets the radius that gives it (with the new side count).
+            if let Some(r) = side.and_then(|len| l.polygon_radius_for_side(len)).or(polygon_radius) {
+                l.set_polygon_radius(r);
+            }
+            edited = true;
+        }
+        if let l @ LiveShape::Star { .. } = &mut new
+            && (points.is_some() || ratio.is_some())
+        {
+            if let Some(n) = points {
+                l.set_points(n);
+            }
+            if let Some(r) = ratio {
+                l.set_star_ratio(r);
+            }
+            edited = true;
+        }
+        if let Some(a) = rectangle_angle
+            && let l @ LiveShape::Rectangle { .. } = &mut new
+        {
+            l.set_shape_angle(a);
+            edited = true;
+        }
+        if let l @ LiveShape::Ellipse { .. } = &mut new
+            && (pie_start.is_some() || pie_end.is_some() || invert || ellipse_angle.is_some())
+        {
+            if let Some(a) = ellipse_angle {
+                l.set_shape_angle(a);
+            }
+            if let LiveShape::Ellipse { pie, .. } = l {
+                *pie = pie_of(*pie);
+            }
+            edited = true;
+        }
+        if let Some(line) = lines.get(id) {
+            new = line.clone();
+            edited = true;
+        }
+        if edited {
+            reshaped.insert(*id, ((**old).clone(), new));
+        }
+    }
+    // A ratio that changes which corners a rounded star cuts lays its anchors out again, as a new
+    // point count does, so the corners a radius or kind would set can't be told apart.
+    if ratio.is_some() && (radius.is_some() || kind.is_some()) && reshaped.values().any(|(old, new)| star_relaid(old, new)) {
+        return Err(bad(
+            "object.setLiveShape",
+            "this `ratio` changes the star's anchors, so it can't be set with `radius` or `kind`: set the corners in a call of their own",
+        ));
+    }
+    // A shape that moves, turns or scales takes the rest of the object along as a transform does:
+    // Scale Strokes & Effects and Transform Patterns come from `strokes` and `patterns` or the
+    // preferences, and are noted in the journal so a replay does the same. Corner radii in the rest
+    // of the object keep their size, as the shape's own do; Scale Corners does not apply.
+    let carried: Vec<NodeId> = reshaped.iter().filter(|(_, (old, new))| carry(old, new).is_some()).map(|(id, _)| *id).collect();
+    let scales = reshaped.values().any(|(old, new)| carry(old, new).is_some_and(|xf| Scaling::factor(xf).is_some()));
+    let base = if scales {
+        let sc = scaling_options(s, p);
+        s.note_journal("strokes", serde_json::json!(sc.strokes));
+        sc
+    } else {
+        Scaling::default()
+    };
+    let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
     s.edit("Live Shape", |d, sel| {
+        // Each object once, however often `ids` or `items` names it.
+        for (id, (old, new)) in &reshaped {
+            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if let Some(xf) = carry(old, new) {
+                // The bounding box keeps its angle: a shape angle is the shape's own.
+                let bbox_angle = n.bbox_angle;
+                n.transform(xf, sc);
+                n.bbox_angle = bbox_angle;
+            }
+            if let NodeKind::Path { path, live, .. } = &mut n.kind {
+                *live = Some(Box::new(new.clone()));
+                *path = new.to_path();
+            }
+            // A new point count, or a ratio that changes which corners the rounded star cuts, lays its
+            // anchors out again: anchors and segments selected on the old layout would name others,
+            // or none.
+            if star_relaid(old, new) {
+                sel.anchors.remove(id);
+                sel.segments.remove(id);
+            }
+        }
         for id in &ids {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            if let Some(l @ LiveShape::Polygon { .. }) = live.as_deref_mut()
-                && (sides.is_some() || polygon_angle.is_some() || polygon_radius.is_some() || side.is_some() || equal)
-            {
-                if let Some(n) = sides {
-                    l.set_sides(n);
-                }
-                if equal {
-                    l.make_sides_equal();
-                }
-                if let Some(a) = polygon_angle {
-                    l.set_polygon_angle(a);
-                }
-                // A side length sets the radius that gives it (with the new side count).
-                if let Some(r) = side.and_then(|len| l.polygon_radius_for_side(len)).or(polygon_radius) {
-                    l.set_polygon_radius(r);
-                }
-                *path = l.to_path();
-            }
-            if let Some(a) = rectangle_angle
-                && let Some(l @ LiveShape::Rectangle { .. }) = live.as_deref_mut()
-            {
-                l.set_shape_angle(a);
-                *path = l.to_path();
-            }
-            if let Some(l @ LiveShape::Ellipse { .. }) = live.as_deref_mut()
-                && (pie_start.is_some() || pie_end.is_some() || invert || ellipse_angle.is_some())
-            {
-                if let Some(a) = ellipse_angle {
-                    l.set_shape_angle(a);
-                }
-                if let LiveShape::Ellipse { pie, .. } = l {
-                    *pie = pie_of(*pie);
-                }
-                *path = l.to_path();
-            }
-            if let Some(new) = lines.get(id)
-                && let Some(l) = live.as_deref_mut()
-            {
-                *l = new.clone();
-                *path = l.to_path();
-            }
             if let Some(on) = relative_radii
                 && let Some(l) = live.as_deref_mut()
             {
@@ -385,8 +523,10 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             };
             recut(path, live, partial, &picked, radius, kind);
         }
+        // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
-            super::pixelgrid::resnap(d, *id);
+            let snap = Scaling { patterns: sc.patterns && carried.contains(id), ..Scaling::default() };
+            super::pixelgrid::resnap_with(d, *id, snap);
         }
         // A shape named in `ids` and not selected is not checked after the edit: one that a turn or
         // a new radius would take past the coordinate limit is an error here, and nothing changes.

@@ -113,6 +113,62 @@ fn stays_open(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn a_queued_download_requires_fresh_confirmation_after_file_revert() {
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    for artboards in [1, 2] {
+        let dir = vectorcraft_testkit::TempDir::new("screens-held-revert");
+        let path = dir.join("saved.vectorcraft").to_string_lossy().into_owned();
+        let (mut app, log) = app(artboards, true);
+        app.run("artboard.rename", json!({"indices": [0], "name": "Saved"})).unwrap();
+        app.session.execute("document.save", &json!({"path": path})).unwrap();
+        app.run("artboard.rename", json!({"indices": [0], "name": "Edited"})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let reverts = app.session.active().unwrap().reverts;
+        open(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let dialogs = app.dialogs().unwrap();
+        let id = dialog_id(export_for_screens::KIND);
+        assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, id)));
+        assert_eq!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Waiting));
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        assert_eq!(app.session.active().unwrap().uid, uid);
+        assert!(app.session.active().unwrap().reverts > reverts, "the actual file was loaded back into its tab");
+        let settings = app.session.active().unwrap().doc.export_settings.clone();
+        export_for_screens::pump(&mut app, &ctx);
+        assert!(log.borrow().is_empty(), "the retired drawing's approval exports no restored content");
+        assert_eq!(app.session.active().unwrap().doc.export_settings, settings);
+        assert!(matches!(dialogs.with(|host| host.held_state(id)), Some(HeldOk::Refused(_))));
+        try_confirm(&mut app).unwrap();
+        let log = log.borrow();
+        let [(name, bytes)] = log.as_slice() else { panic!("one download") };
+        if artboards == 1 {
+            assert_eq!(name, "Saved.png");
+        } else {
+            let names = zip_names(bytes);
+            assert!(names.iter().any(|name| name.ends_with("Saved.png")));
+            assert!(!names.iter().any(|name| name.contains("Edited")));
+        }
+    }
+}
+
+#[test]
+fn a_queued_download_still_uses_ordinary_edits_in_the_same_loaded_drawing() {
+    use craft::ui::dialog::dialog_id;
+
+    let (mut app, log) = app(1, true);
+    open(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let dialogs = app.dialogs().unwrap();
+    let id = dialog_id(export_for_screens::KIND);
+    assert!(!dialogs.with(|host| host.confirm_by_id(&ctx, id)));
+    app.run("artboard.rename", json!({"indices": [0], "name": "Current"})).unwrap();
+    export_for_screens::pump(&mut app, &ctx);
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Current.png"]);
+}
+
+#[test]
 fn a_queued_export_requires_fresh_confirmation_after_switching_documents() {
     use craft::ui::dialog::{HeldOk, dialog_id};
 
@@ -239,18 +295,15 @@ fn checked_artboards_read_as_a_range() {
 
 /// The rect the frame `shapes` paint `texture` over; `None` when none paints it.
 fn painted(shapes: &[egui::epaint::ClippedShape], texture: egui::TextureId) -> Option<egui::Rect> {
-    fn walk(shape: &egui::Shape, texture: egui::TextureId, out: &mut Option<egui::Rect>) {
-        match shape {
-            egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, texture, out)),
-            egui::Shape::Mesh(mesh) if mesh.texture_id == texture => {
-                let at = mesh.calc_bounds();
-                *out = Some(out.map_or(at, |r| r.union(at)));
-            }
-            _ => {}
+    let mut out: Option<egui::Rect> = None;
+    for (shape, transform, _) in crate::tests_labels::painted_shapes(shapes) {
+        if let egui::Shape::Mesh(mesh) = shape
+            && mesh.texture_id == texture
+        {
+            let at = transform * mesh.calc_bounds();
+            out = Some(out.map_or(at, |r| r.union(at)));
         }
     }
-    let mut out = None;
-    shapes.iter().for_each(|clipped| walk(&clipped.shape, texture, &mut out));
     out
 }
 
@@ -600,14 +653,10 @@ fn an_export_made_at_once_waits_for_one_in_the_background() {
     let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
     assert_eq!(app.run("file.exportForScreens", p.clone()).unwrap()["background"], true);
     background_export(&mut app, false);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     let r = app.run("file.exportForScreens", p).unwrap();
+    assert!(waited.get(), "the export made at once waited for the one in the background");
     assert!(app.background.jobs.is_empty(), "the export in the background was written first");
-    release.join().unwrap();
     let file = format!("{folder}/Artboard-1.svg");
     assert_eq!((written(&files), r["files"].clone()), (vec![file.clone()], json!([file])));
     assert_eq!(app.ui.status, format!("Exported 1 file to {folder}"));
@@ -887,14 +936,11 @@ fn a_preset_export_reopens_on_its_rows() {
 }
 
 fn screen_text_at(out: &egui::FullOutput, label: &str) -> egui::Pos2 {
-    fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-        match shape {
-            egui::Shape::Text(t) if t.galley.text().trim() == label => Some(t.visual_bounding_rect().center()),
-            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, label)),
-            _ => None,
-        }
-    }
-    out.shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("missing {label}: {}", crate::tests_labels::shapes_text(out)))
+    crate::tests_labels::text_shapes(out)
+        .into_iter()
+        .find(|(t, _)| t.galley.text().trim() == label)
+        .map(|(t, transform)| (transform * t.visual_bounding_rect()).center())
+        .unwrap_or_else(|| panic!("missing {label}: {}", crate::tests_labels::shapes_text(out)))
 }
 
 /// First-directory entries of the big-endian TIFF chosen below: tag, type, count, inline value.
@@ -1493,6 +1539,30 @@ fn renaming_an_artboard_in_export_for_screens_renames_it() {
     }
 }
 
+/// A rename begun before File Revert cannot rename an artboard restored from the saved file.
+#[test]
+fn an_artboard_name_cannot_reach_the_contents_loaded_by_file_revert() {
+    for view in ["grid", "list"] {
+        let dir = vectorcraft_testkit::TempDir::new("screens-rename-revert");
+        let path = dir.join("saved.vectorcraft").to_string_lossy().into_owned();
+        let (mut app, log) = app(2, true);
+        app.session.execute("document.save", &json!({"path": path})).unwrap();
+        app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+        let reverts = app.session.active().unwrap().reverts;
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, "2  Artboard 2", "Retired Name");
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        assert!(app.session.active().unwrap().reverts > reverts);
+        w.key(&mut app, egui::Key::Enter);
+        assert_eq!(app.session.active().unwrap().doc.artboards[1].name, "Artboard 2");
+        assert!(app.session.active().unwrap().history.undo.is_empty());
+        assert!(log.borrow().is_empty(), "the stale name does not export either");
+    }
+}
+
 /// A name typed while another document becomes active (a command from the control channel or MCP)
 /// renames no artboard of the active document.
 #[test]
@@ -1588,5 +1658,89 @@ fn the_format_rows_fit_the_right_column_at_the_default_and_least_window_sizes() 
             let gear = find("Format Settings", Role::Button);
             assert!((gear.right() - column.right()).abs() <= 0.5, "the gear at {gear:?} ends at the column's edge {column:?}");
         }
+    }
+}
+
+/// The items pane, in the grid and in the list, with one artboard and with many: the artboards sit in a sunken frame
+/// at least one and a half tiles or five rows tall, the view buttons and the prefix sit under the frame, and the checked
+/// artboards are the selected ones.
+#[test]
+fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_are_selected() {
+    for (boards, view) in [(1, "grid"), (1, "list"), (12, "grid"), (12, "list")] {
+        let (mut app, _) = app(boards, false);
+        let mut w = Window::default();
+        w.run(&mut app, vec![]);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        let shown = |w: &mut Window, app: &mut VectorcraftApp| {
+            w.run(app, vec![]);
+            let out = w.run(app, vec![]);
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            (out.shapes, nodes)
+        };
+        let rect = |n: &egui::accesskit::Node| {
+            n.bounds().map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+        };
+        let (shapes, nodes) = shown(&mut w, &mut app);
+        let find = |label: &str, role: Role| {
+            nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label) && n.role() == role)
+                .and_then(|(_, n)| rect(n))
+                .unwrap_or_else(|| panic!("{view}: no {role:?} {label:?}"))
+        };
+        let pane = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Export for Screens") && matches!(n.role(), Role::ListBox | Role::List))
+            .and_then(|(_, n)| rect(n))
+            .unwrap_or_else(|| panic!("{boards} {view}: no items view"));
+        let clear = find("Clear Selection", Role::Button);
+        let tile = find("1  Artboard 1", Role::ListItem);
+        // The frame: a filled or outlined rectangle that holds the items view.
+        fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                egui::Shape::Rect(r) => out.push(r.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                _ => {}
+            }
+        }
+        let mut painted = Vec::new();
+        shapes.iter().for_each(|c| rects(&c.shape, &mut painted));
+        let near: Vec<_> = painted.iter().filter(|r| r.rect.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(r.rect)).collect();
+        let framed = near.iter().any(|r| r.stroke.width > 0.0 || r.fill.a() > 0);
+        assert!(framed, "{boards} {view}: the items view at {pane:?} has a frame: {near:?}");
+        assert!(clear.top() >= pane.bottom(), "{boards} {view}: Clear Selection {clear:?} is under the items {pane:?}");
+        // One and a half tiles tall in the grid, five rows in the list, whatever the count of artboards.
+        let least = if view == "grid" { 1.5 } else { 5.0 } * tile.height();
+        assert!(pane.height() >= least, "{boards} {view}: the items view {pane:?} is at least {least} tall (an item is {tile:?})");
+        let selected = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+            nodes.iter().find(|(_, n)| n.label() == Some("1  Artboard 1") && n.role() == Role::ListItem).and_then(|(_, n)| n.is_selected())
+        };
+        assert_eq!(selected(&nodes), Some(true), "{boards} {view}: the checked artboard is selected");
+        let mut off = vec![true; boards];
+        off[0] = false;
+        set(&mut app, "boards", json!(off));
+        let (_, nodes) = shown(&mut w, &mut app);
+        assert_ne!(selected(&nodes), Some(true), "{boards} {view}: an artboard that is not checked is not selected");
+    }
+}
+
+/// With two artboards checked, the arrow keys move to a checked one and, a frame later, Space unchecks only that one,
+/// in the grid and in the list.
+#[test]
+fn space_on_a_checked_artboard_flips_only_its_own_check() {
+    for (view, back) in [("grid", egui::Key::ArrowLeft), ("list", egui::Key::ArrowUp)] {
+        let (mut app, _) = app(3, false);
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        set(&mut app, "boards", json!([true, true, false]));
+        w.press(&mut app, "3  Artboard 3", Role::ListItem);
+        assert_eq!(field(&app, "boards"), json!([true, true, false]), "{view}: a click on the third artboard leaves the checks");
+        w.key(&mut app, back);
+        w.run(&mut app, vec![]);
+        w.key(&mut app, egui::Key::Space);
+        assert_eq!(field(&app, "boards"), json!([true, false, false]), "{view}: Space unchecks only the second artboard");
     }
 }

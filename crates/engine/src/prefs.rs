@@ -134,6 +134,9 @@ pub struct Prefs {
     /// Selection-tool marquee: touching (default), enclosed, or screen drag direction.
     pub marquee_selection: String,
     pub object_selection_by_path_only: bool,
+    /// Off (the default), a selection tool click inside a closed path with no fill starts a
+    /// marquee; on, it selects the path when no other object is hit there (#9175).
+    pub select_inside_unfilled_shapes: bool,
     pub snap_to_point_tolerance: f64,
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
@@ -243,6 +246,9 @@ pub struct Prefs {
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
+    /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
+    pub ui_tool_icons: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     pub ui_scaling: f64,
@@ -300,7 +306,16 @@ pub struct Prefs {
     /// machine lacks is drawn in the file's own glyphs (on by default); off, it is set in the
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
+    /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: smooths images
+    /// (except images marked pixelated, such as envelope images made with Anti-Alias off) while Pixel Preview draws its own pixel raster (the view zoomed above one screen pixel per
+    /// document pixel and the region within the largest texture side); otherwise
+    /// `smooth_bitmaps` applies, in Pixel Preview too.
     pub anti_aliased_bitmaps: bool,
+    /// File Handling › Display Bitmaps as Anti-aliased Images: placed and embedded bitmaps drawn
+    /// larger than their pixels are smoothed (on by default); off, each of their pixels shows as a
+    /// hard-edged square (#10712). It applies whenever Pixel Preview does not draw its own pixel
+    /// raster; while it does, `anti_aliased_bitmaps` applies.
+    pub smooth_bitmaps: bool,
     pub update_links: String,
     /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
     /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
@@ -358,6 +373,11 @@ pub struct Prefs {
     /// Preferences dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub width_profiles: Vec<vectorcraft_doc::SavedProfile>,
+    /// The order of the Profile list's rows after Uniform (`stroke.widthProfile.move`): built-in ids and saved
+    /// profile names. Empty is the default order, the built-ins and then the saved profiles. Not a Preferences
+    /// dialog field, so resetting the preferences keeps it; Reset Profiles clears it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub width_profile_order: Vec<String>,
     /// General → Use Japanese Crop Marks: the style of Create Trim Marks and Effect → Crop Marks.
     pub japanese_crop_marks: bool,
     /// Appearance panel → New Art Has Basic Appearance (on): new art takes one fill and stroke;
@@ -438,6 +458,12 @@ pub struct Prefs {
     /// resetting the preferences keeps them; `tool.setOption` edits them.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub tool_settings: std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
+    /// The version of [`Self::tool_settings`]: [`TOOL_SETTINGS_VERSION`] once this version stores
+    /// or updates a tool setting, 0 while none is stored and in preferences saved without one.
+    /// [`Prefs::migrate_tool_settings`] updates older tool settings once. Not a Preferences dialog
+    /// field: resetting the preferences keeps it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tool_settings_version: u32,
     /// View → Perspective Grid presets: the user's (the built-in ones aren't stored). A local
     /// library, not a Preferences dialog field: resetting the preferences keeps it;
     /// `perspective.presets.*` edit it.
@@ -457,6 +483,34 @@ pub struct Prefs {
     /// preferences keeps it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub import_matches: Vec<cmd::importmatches::ImportMatch>,
+    /// The values scripts store with `app.preferences` under keys that are not VectorCraft
+    /// preferences. Not a Preferences dialog field: it has no [`cmd::prefscmds::PREF_SPECS`] row,
+    /// and resetting the preferences keeps it.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
+}
+
+/// A value a script stored with `app.preferences`, with the type it was stored as. Two real
+/// values are equal when their bits are, so 0 and -0 differ.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScriptPreference {
+    Boolean(bool),
+    Integer(i64),
+    Real(f64),
+    String(String),
+}
+
+impl PartialEq for ScriptPreference {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Boolean(a), Self::Boolean(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Real(a), Self::Real(b)) => a.to_bits() == b.to_bits(),
+            (Self::String(a), Self::String(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 /// The default Hold Shortcut Delay, in seconds (VectorCraft's own value).
@@ -464,7 +518,36 @@ pub const KEY_HOLD_DELAY: f64 = 0.35;
 /// The range of the Hold Shortcut Delay, in seconds.
 pub const KEY_HOLD_DELAY_RANGE: (f64, f64) = (0.2, 1.0);
 
+/// The version of the tool settings these preferences write ([`Prefs::tool_settings_version`]).
+/// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
+pub const TOOL_SETTINGS_VERSION: u32 = 1;
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
 impl Prefs {
+    /// Update tool settings saved by an earlier version to [`TOOL_SETTINGS_VERSION`], once. Before
+    /// version 1, leaving the Shape Builder saved its `pickColorFrom` whether or not it was
+    /// changed, so a saved `artwork` becomes `swatches`. Without tool settings, nothing changes; a
+    /// version newer than this one is kept.
+    pub fn migrate_tool_settings(&mut self) {
+        if self.tool_settings_version < 1
+            && let Some(saved) = self.tool_settings.get_mut("shapeBuilder")
+            && saved.get("pickColorFrom").and_then(Value::as_str) == Some("artwork")
+        {
+            saved.insert("pickColorFrom".into(), Value::from("swatches"));
+        }
+        self.mark_tool_settings_current();
+    }
+
+    /// Record that [`Self::tool_settings`], when any is stored, is in this version's form.
+    pub(crate) fn mark_tool_settings_current(&mut self) {
+        if !self.tool_settings.is_empty() {
+            self.tool_settings_version = self.tool_settings_version.max(TOOL_SETTINGS_VERSION);
+        }
+    }
+
     /// The `document.open` / place params `p` with `embeddedFonts: false` added when Preferences
     /// › File Handling › Use fonts embedded in imported PDFs is off and `p` gives no choice of its own.
     pub fn with_pdf_font_choice(&self, p: &serde_json::Value) -> serde_json::Value {
@@ -527,6 +610,7 @@ impl Default for Prefs {
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
+            select_inside_unfilled_shapes: false,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,
@@ -601,6 +685,7 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
+            ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
             ui_scaling: 1.0,
@@ -627,6 +712,7 @@ impl Default for Prefs {
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
             anti_aliased_bitmaps: false,
+            smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,
@@ -651,6 +737,7 @@ impl Default for Prefs {
             trace_presets: vec![],
             gradient_presets: vec![],
             width_profiles: vec![],
+            width_profile_order: vec![],
             japanese_crop_marks: false,
             new_art_basic: true,
             color_themes: vec![],
@@ -672,10 +759,12 @@ impl Default for Prefs {
             use_registration_point_for_symbol: false,
             show_on_shape_creation: false,
             tool_settings: Default::default(),
+            tool_settings_version: 0,
             perspective_presets: vec![],
             blend_options: None,
             perspective_widget: Default::default(),
             import_matches: vec![],
+            script_preferences: Default::default(),
         }
     }
 }

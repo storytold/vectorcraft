@@ -870,6 +870,31 @@ fn symbols_nested_too_deep_are_left_out_with_a_warning() {
     assert_eq!(text(&out), "IN;PU;SP0;");
 }
 
+#[test]
+fn rejected_symbol_keeps_the_budget_for_a_later_fitting_symbol() {
+    let mut d = doc_with(|_| vec![]);
+    let leaf = stroked(&mut d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    let big = Node::group(d.alloc_id(), vec![Arc::new(leaf.clone()), Arc::new(leaf.clone())]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "big".into(), art: Arc::new(big) });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "small".into(), art: Arc::new(leaf) });
+    let mut first = None;
+    for name in ["big", "small"] {
+        let id = d.alloc_id();
+        first.get_or_insert(id);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })).unwrap();
+    }
+    let mut expected = d.clone();
+    expected.remove(first.unwrap()).unwrap();
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let actual = plot(&d, &opts(&d));
+        let control = plot(&expected, &opts(&expected));
+        assert!(actual.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT), "{:?}", actual.warnings);
+        assert_ne!(text(&control), "IN;PU;SP0;");
+        assert_eq!(text(&actual), text(&control), "HP-GL keeps the later fitting instance");
+    });
+}
+
 /// A symbol instance stained by its fill draws in the stained color.
 #[test]
 fn a_stained_symbol_instance_takes_its_stain() {

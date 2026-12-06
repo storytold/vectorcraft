@@ -92,25 +92,26 @@ fn pdf() -> Vec<u8> {
     vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()
 }
 
-/// Poll each frame until every file read for Place has been placed (at most 60 s).
+/// Waits for each file read for Place in turn and polls once it is read, until every one has been
+/// placed.
 fn placed(app: &mut VectorcraftApp) {
-    let t0 = std::time::Instant::now();
-    while !app.placing.pending.is_empty() && t0.elapsed().as_secs() < 60 {
+    while !app.placing.pending.is_empty() {
+        let waiting = app.placing.pending.len();
+        wait(app);
         poll(app);
-        std::thread::yield_now();
+        assert!(app.placing.pending.len() < waiting, "the file that was read is placed");
     }
-    assert!(app.placing.pending.is_empty(), "read within 60 s");
 }
 
 /// Waits until the read that was started has finished on its job (the held reader was let go).
 fn read_finished(app: &VectorcraftApp) {
-    let t0 = std::time::Instant::now();
-    while !(app.placing.reading[1].load(std::sync::atomic::Ordering::SeqCst) >= 1
-        && app.placing.reading[0].load(std::sync::atomic::Ordering::SeqCst) == 0)
-    {
-        assert!(t0.elapsed().as_secs() < 60, "read within 60 s");
-        std::thread::yield_now();
-    }
+    app.placing.reading.wait_ended();
+}
+
+/// Waits until the first file read for Place has been read, then polls once.
+fn poll_read(app: &mut VectorcraftApp) {
+    wait(app);
+    poll(app);
 }
 
 /// What a place changes: the active document (without the second it was made in), its
@@ -250,7 +251,8 @@ impl ClipboardBackend for OtherApps {
         let hold = if self.holds.is_empty() { None } else { self.holds.remove(0) };
         Ok(Some(Box::new(move || {
             if let Some(hold) = hold {
-                let _ = hold.recv_timeout(std::time::Duration::from_secs(10));
+                // A send lets the read go on, and so does a sender dropped without one.
+                let _ = hold.recv();
             }
             *thread.lock().unwrap() = std::thread::current().name().map(str::to_string);
             bitmap.map(platform)
@@ -623,11 +625,8 @@ fn a_find_font_dialog_releases_a_deferred_swatch_paste_before_queued_work() {
         app.run("select.set", json!({"ids": [anchor]})).unwrap();
         crate::menus::invoke(&mut app, id, json!({}));
         crate::menus::invoke(&mut app, id, json!({}));
-        let start = std::time::Instant::now();
-        while open_dialogs(&app).is_empty() && start.elapsed().as_secs() < 60 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
+        assert!(!open_dialogs(&app).is_empty(), "the first paste asks its question");
         assert!(swatches_asked(&app));
         assert_eq!(app.placing.pending.len(), 1);
         let later = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
@@ -871,11 +870,8 @@ fn a_queued_paste_stacks_after_a_deferred_swatch_confirmation() {
         app.run("select.set", json!({"ids": [anchor]})).unwrap();
         crate::menus::invoke(&mut app, id, json!({}));
         crate::menus::invoke(&mut app, id, json!({}));
-        let start = std::time::Instant::now();
-        while open_dialogs(&app).is_empty() && start.elapsed().as_secs() < 60 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
+        assert!(!open_dialogs(&app).is_empty(), "the first paste asks its question");
         assert_eq!(app.placing.pending.len(), 1);
         answer_swatches(&mut app, true);
         placed(&mut app);
@@ -985,11 +981,7 @@ fn a_second_paste_in_front_follows_the_first() {
         app.run("select.set", json!({"ids": [b]})).unwrap();
         crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
         crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
-        let t0 = std::time::Instant::now();
-        while app.placing.pending.len() > 1 && t0.elapsed().as_secs() < 60 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
         assert_eq!(app.placing.pending.len(), 1, "the first paste ran");
         if third {
             crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
@@ -1023,11 +1015,7 @@ fn a_paste_beside_a_finished_picture_does_not_follow_another_chain() {
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
     app.run("select.set", json!({"ids": [y]})).unwrap();
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
-    let t0 = std::time::Instant::now();
-    while app.placing.pending.len() > 1 && t0.elapsed().as_secs() < 60 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert_eq!(app.placing.pending.len(), 1, "the first paste ran");
     // The first picture is selected.
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
@@ -1055,11 +1043,7 @@ fn pastes_in_two_documents_follow_their_own() {
     app.run("select.set", json!({"ids": [b]})).unwrap();
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
     crate::menus::invoke(&mut app, "edit.pasteInFront", json!({}));
-    let t0 = std::time::Instant::now();
-    while app.placing.pending.len() > 1 && t0.elapsed().as_secs() < 60 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert_eq!(app.placing.pending.len(), 1, "the first paste ran");
     // A paste in another document, then one more in the first.
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
@@ -1413,17 +1397,12 @@ fn the_place_dialogs_lines_are_read_off_the_ui_thread() {
     app.run("file.place", p).unwrap();
     assert_eq!(place_lines(&app), ["", ""]);
     let host = app.dialogs().expect("the window's dialog host");
-    let t0 = std::time::Instant::now();
-    loop {
-        let reading = host.with(|h| {
-            let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().expect("the dialog stays open");
-            crate::place::fill_lines(&mut app, &d.files, &mut d.info)
-        });
-        if !reading || t0.elapsed().as_secs() > 60 {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    crate::place::wait_lines(&mut app);
+    let reading = host.with(|h| {
+        let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().expect("the dialog stays open");
+        crate::place::fill_lines(&mut app, &d.files, &mut d.info)
+    });
+    assert!(!reading, "the lines were read");
     assert_eq!(place_lines(&app), want);
 }
 
@@ -1455,7 +1434,7 @@ fn files_dropped_together_are_read_one_at_a_time() {
     crate::place::drop_files(&mut app, dropped);
     placed(&mut app);
     assert_eq!(names(&app).len(), 4);
-    assert_eq!(app.placing.reading[1].load(std::sync::atomic::Ordering::SeqCst), 1, "the most reads at once");
+    assert_eq!(app.placing.reading.most(), 1, "the most reads at once");
 }
 
 /// A PNG read off the UI thread is decoded there once: its pixels are in the image store the
@@ -1828,11 +1807,7 @@ fn a_file_read_while_a_dialog_is_open_waits_for_it_to_close() {
     let mut app = app(true);
     start(&mut app, &json!({"path": path}), false).unwrap();
     let question = crate::tests::picks::show_question(&mut app);
-    let t0 = std::time::Instant::now();
-    while t0.elapsed().as_millis() < 400 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert!(names(&app).is_empty() && app.placing.pending.len() == 1, "the file waits for the dialog");
     crate::tests::picks::close_shown(&mut app, question);
     placed(&mut app);
@@ -1859,11 +1834,7 @@ fn a_file_read_during_a_drag_waits_for_it_to_end() {
             app.session.pointer(&PointerEvent::new(kind, x, 20.0), view).unwrap();
         }
         assert!(app.session.in_interaction());
-        let t0 = std::time::Instant::now();
-        while t0.elapsed().as_millis() < 400 {
-            poll(&mut app);
-            std::thread::yield_now();
-        }
+        poll_read(&mut app);
         assert!(app.placing.pending.len() == 1 && app.session.in_interaction(), "other document: {other_document}");
         // The drag moves on before it ends.
         for kind in [PointerKind::Drag, PointerKind::Up] {
@@ -1892,11 +1863,7 @@ fn a_file_read_during_a_place_cursor_drag_waits_for_it_to_end() {
         crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, x, 20.0), view);
     }
     assert!(app.session.tool_busy() && !app.session.in_interaction());
-    let t0 = std::time::Instant::now();
-    while t0.elapsed().as_millis() < 400 {
-        poll(&mut app);
-        std::thread::yield_now();
-    }
+    poll_read(&mut app);
     assert!(app.placing.pending.len() == 1 && app.session.tool_busy(), "the file waits for the drag");
     crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Up, 60.0, 20.0), view);
     placed(&mut app);
@@ -1961,13 +1928,7 @@ fn a_file_read_again_when_placed_stays_within_the_roots_it_was_read_in() {
     let mut app = app(true);
     let p = json!({"path": link.to_string_lossy(), "dxf": {"fit": true}, "at": [100, 150]});
     vectorcraft_engine::file_access::confine(Some(&roots), || start(&mut app, &p, false)).unwrap();
-    let t0 = std::time::Instant::now();
-    while !(app.placing.reading[1].load(std::sync::atomic::Ordering::SeqCst) == 1
-        && app.placing.reading[0].load(std::sync::atomic::Ordering::SeqCst) == 0)
-    {
-        assert!(t0.elapsed().as_secs() < 60, "read within 60 s");
-        std::thread::yield_now();
-    }
+    wait(&mut app);
     // Read; now the path leads outside the roots and the artboard under `at` changes.
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(base.join("out").join("real.dxf"), &link).unwrap();
@@ -1990,11 +1951,9 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::export_progress::show(app, ui));
     out.textures_delta.clear();
     let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
+    for (t, _) in crate::tests_labels::text_shapes(&out) {
+        texts.push_str(t.galley.text());
+        texts.push('\n');
     }
     texts
 }
@@ -2003,13 +1962,12 @@ fn progress(app: &mut VectorcraftApp, ctx: &egui::Context) -> String {
 /// an indeterminate moving bar and a Cancel button (Escape); never two modals at once.
 #[test]
 fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
-    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let hold_read = hold.clone();
+    // Each read waits until `go` is dropped.
+    let (go, hold) = channel::<()>();
+    let hold = Mutex::new(hold);
     let services = Services {
         read: Some(Box::new(move |p: &str| {
-            while hold_read.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            let _ = hold.lock().map(|hold| hold.recv());
             std::fs::read(p).map_err(|e| e.to_string())
         })),
         ..Default::default()
@@ -2022,6 +1980,7 @@ fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
 
     let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
     assert_eq!(progress(&mut app, &ctx), "", "nothing placing");
 
     let slow_path = saved("progress", "slow.png", &picture(Png, 100, 100));
@@ -2044,23 +2003,24 @@ fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
     start(&mut app, &json!({"path": next_path, "at": [200, 150]}), false).unwrap();
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Placing slow.png…") && texts.contains("waiting"), "{texts}");
+    assert!(app.any_dialog_open());
 
-    // Release and finish
-    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Releasing the read applies both files without dismissing the progress window first.
+    drop(go);
     placed(&mut app);
+    assert_eq!(progress(&mut app, &ctx), "", "completion closes progress");
 }
 
 /// #5930: cancelling a place aborts the operation, drops the parsed asset, leaves the document
 /// completely unmodified (no undo step added, no nodes added), and clears the status bar.
 #[test]
 fn cancelling_a_place_places_nothing() {
-    let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let hold_read = hold.clone();
+    // Each read waits until `go` is dropped.
+    let (go, hold) = channel::<()>();
+    let hold = Mutex::new(hold);
     let services = Services {
         read: Some(Box::new(move |p: &str| {
-            while hold_read.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            let _ = hold.lock().map(|hold| hold.recv());
             std::fs::read(p).map_err(|e| e.to_string())
         })),
         ..Default::default()
@@ -2091,7 +2051,7 @@ fn cancelling_a_place_places_nothing() {
     assert!(!crate::menus::enabled(&app, "file.cancelPlace"));
 
     // Let the background read finish and drain
-    hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(go);
     read_finished(&app);
     poll(&mut app);
 
@@ -2099,4 +2059,337 @@ fn cancelling_a_place_places_nothing() {
     assert_eq!(state(&app), before, "document unmodified, no undo step added");
     assert_eq!(names(&app), initial_names, "no document nodes mutated or added");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), 0, "no undo step added");
+}
+
+/// The selection a failed Replace gives back, after the object it swaps was selected in its place.
+fn swapped_out(app: &mut VectorcraftApp, other: NodeId) -> Reselect {
+    let user = app.session.doc().unwrap().selection.clone();
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let st = app.session.doc().unwrap();
+    Reselect { doc: st.uid, swapped: st.selection.clone(), selections: st.selections, art: st.doc.clone(), isolation: st.isolation, user }
+}
+
+/// Restore `back`, then check that the journal entries the restore added select the same again
+/// when they are run after the swapped object is selected.
+fn reselect_and_replay(app: &mut VectorcraftApp, back: &Reselect, other: NodeId) {
+    let from = app.session.journal.len();
+    reselect(app, back);
+    let restored = app.session.doc().unwrap().selection.clone();
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    assert!(!steps.is_empty(), "the journal records the restored selection");
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc().unwrap().selection, restored, "the journal replays the restored selection");
+}
+
+#[test]
+fn a_restored_segment_selection_replays_as_segments() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.segments", json!({"id": mine.0, "segments": [[0, 1]]})).unwrap();
+    assert!(!app.session.doc().unwrap().selection.segments.is_empty());
+    let back = swapped_out(&mut app, other);
+    reselect_and_replay(&mut app, &back, other);
+    assert!(app.session.doc().unwrap().selection.segments.contains_key(&mine), "the segment is selected again");
+}
+
+#[test]
+fn a_restore_inside_a_canceled_undo_group_leaves_the_journal() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let before = app.session.journal.len();
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    let made = NodeId(app.run("shape.rectangle", json!({"x": 120, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [made.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![made]);
+    let last = app.session.journal.last().cloned().unwrap();
+    assert_eq!(last, ("select.set".to_string(), json!({"ids": [made.0]})), "the restore is journaled");
+    app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+    let left: Vec<&str> = app.session.journal.since(before).iter().map(|(id, _)| id.as_str()).collect();
+    assert!(!left.iter().any(|id| *id == "select.set" || *id == "shape.rectangle"), "{left:?}");
+}
+
+#[test]
+fn a_restored_selection_is_journaled_and_brings_its_paints_back() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    // Selecting the red rectangle loads its paints for new art.
+    app.run("select.none", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let red = app.session.paint.clone();
+    let back = swapped_out(&mut app, other);
+    assert_ne!(app.session.paint, red, "selecting the swapped object loads its paints");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine]);
+    assert_eq!(app.session.paint, red, "the restored selection's paints are the paints for new art");
+    let last = app.session.journal.last().cloned().unwrap();
+    assert_eq!(last, ("select.set".to_string(), json!({"ids": [mine.0]})), "the journal records the restored selection");
+    // Replayed, the journal leaves the same paints for new art.
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    app.run(&last.0, last.1).unwrap();
+    assert_eq!(app.session.paint, red, "the replay loads the same paints");
+}
+
+#[test]
+fn a_restored_selection_gives_new_art_its_appearance_with_basic_appearance_off() {
+    let mut app = app(false);
+    app.session.prefs.new_art_basic = false;
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let red = app.session.paint.clone();
+    let back = swapped_out(&mut app, other);
+    assert_ne!(app.session.paint, red, "new art takes the swapped object's appearance");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.paint, red, "new art takes the restored object's appearance again");
+}
+
+#[test]
+fn a_restore_after_a_defaults_only_paint_gives_new_art_the_restored_appearance() {
+    let mut app = app(false);
+    app.session.prefs.new_art_basic = false;
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("paint.setFill", json!({"ids": [mine.0], "color": "#ff0000"})).unwrap();
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#0000ff"})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0, other.0]})).unwrap();
+    let back = swapped_out(&mut app, mine);
+    let red = app.session.paint.clone();
+    app.run("paint.setFill", json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    assert_ne!(app.session.paint, red, "the defaults-only paint changes the defaults");
+    let from = app.session.journal.len();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.paint, red, "new art takes the restored selection's appearance");
+    // Replayed after the same defaults-only paint, the journal leaves the same defaults.
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.paint, red, "the replay gives new art the same appearance");
+}
+
+#[test]
+fn a_restored_symbol_part_leaves_the_paints_as_its_replay_does() {
+    let mut app = app(false);
+    let rect = |app: &mut VectorcraftApp, x: i32, color: &str| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        id
+    };
+    let (left, right) = (rect(&mut app, 10, "#ff0000"), rect(&mut app, 40, "#00ff00"));
+    let other = NodeId(rect(&mut app, 120, "#0000ff"));
+    let instance = app.run("symbol.new", json!({"type": "dynamic", "ids": [left, right]})).unwrap()["id"].as_u64().unwrap();
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    let blue = app.session.paint.clone();
+    let from = app.session.journal.len();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.symbol_part.as_ref().map(|p| p.path.clone()), Some(vec![0]));
+    // `symbol.instance.selectPart` keeps the paints for new art, and so does the restore.
+    assert_eq!(app.session.paint, blue, "the restored part keeps the paints for new art");
+    let steps: Vec<(String, serde_json::Value)> = app.session.journal.since(from).to_vec();
+    assert!(steps.iter().any(|(id, _)| id == "symbol.instance.selectPart"), "{steps:?}");
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    for (id, p) in steps {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.paint, blue, "the replay leaves the same paints");
+}
+
+/// The objects selected before the swap, with two rectangles drawn: the user's and the swapped one.
+fn two_rectangles(app: &mut VectorcraftApp) -> (NodeId, NodeId) {
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let (mine, other) = (rect(10.0), rect(60.0));
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    (mine, other)
+}
+
+#[test]
+fn a_raised_revision_alone_does_not_block_the_restore() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    // The rollback of a failed Replace puts the document back as it was and raises its revision
+    // (`Session::place_read`), which this does alone.
+    let uid = app.session.doc().unwrap().uid;
+    app.session.document_mut(uid).unwrap().revision += 1;
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_selection_undo_and_redo_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "Redo selects the object again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the selection Redo gave back is kept");
+}
+
+#[test]
+fn a_selection_isolation_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("object.exitIsolation", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection leaving isolation made is kept");
+}
+
+#[test]
+fn a_selection_a_batch_step_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    let steps = json!([{"command": "object.isolate", "params": {"id": group.0}}, {"command": "object.exitIsolation"}]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group again");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection the batch made is kept");
+}
+
+#[test]
+fn leaving_isolation_onto_the_swapped_group_keeps_it_selected() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let back = swapped_out(&mut app, group);
+    app.run("object.exitIsolation", json!({})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "leaving isolation selects the group");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![group], "the selection leaving isolation made is kept");
+}
+
+#[test]
+fn a_selection_a_lock_and_unlock_batch_gave_back_is_kept() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.set", json!({"ids": [mine.0]})).unwrap();
+    let back = swapped_out(&mut app, other);
+    let steps = json!([{"command": "object.lock"}, {"command": "object.unlockAll"}]);
+    app.run("command.batch", json!({"commands": steps})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "Unlock All selects what it unlocks");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the selection the batch made is kept");
+}
+
+#[test]
+fn a_selection_is_not_restored_into_another_isolation() {
+    let mut app = app(false);
+    let (_, other) = two_rectangles(&mut app);
+    let group = NodeId(app.run("object.group", json!({ "ids": [other.0] })).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": []})).unwrap();
+    let mut back = swapped_out(&mut app, group);
+    app.run("object.isolate", json!({"id": group.0})).unwrap();
+    app.run("select.set", json!({"ids": [group.0]})).unwrap();
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections) = (st.selection.clone(), st.selections);
+    let selected = st.selection.objects.clone();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, selected, "the selection made in isolation is kept");
+}
+
+#[test]
+fn a_command_that_fails_and_puts_the_selection_back_does_not_block_the_restore() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    let far = NodeId(app.run("shape.rectangle", json!({"x": 300, "y": 300, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [other.0]})).unwrap();
+    let mut back = back;
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections, back.art) = (st.selection.clone(), st.selections, st.doc.clone());
+    assert!(app.run("object.pathfinder.intersect", json!({"ids": [other.0, far.0]})).is_err(), "disjoint shapes have no intersection");
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the failed command puts the selection back");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_symbol_part_is_not_restored_after_an_edit() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let mut back = swapped_out(&mut app, other);
+    back.user.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: mine, path: vec![0] });
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "a part of art that may have changed is not restored");
+}
+
+#[test]
+fn selected_anchors_of_a_reversed_path_are_not_restored() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    app.run("select.anchors", json!({"id": mine.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let back = swapped_out(&mut app, other);
+    app.run("path.reverse", json!({"ids": [mine.0], "reversed": true})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "anchor numbers of the edited path are not restored");
+}
+
+#[test]
+fn an_edit_that_keeps_the_selection_still_restores_it() {
+    let mut app = app(false);
+    let (mine, other) = two_rectangles(&mut app);
+    let back = swapped_out(&mut app, other);
+    let revision = app.session.doc().unwrap().revision;
+    app.run("artboard.setProps", json!({"index": 0, "name": "Front"})).unwrap();
+    assert_ne!(app.session.doc().unwrap().revision, revision, "the edit changes the document");
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
+    reselect(&mut app, &back);
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+#[test]
+fn a_restored_selection_leaves_out_guides_locked_since() {
+    let mut app = app(false);
+    let other = NodeId(app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    assert_eq!(app.session.doc().unwrap().selection.guides.len(), 1, "the ruler guide is selected");
+    let mut back = swapped_out(&mut app, other);
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    let st = app.session.doc().unwrap();
+    (back.swapped, back.selections) = (st.selection.clone(), st.selections);
+    reselect(&mut app, &back);
+    assert!(app.session.doc().unwrap().selection.guides.is_empty(), "the locked guide is not selected again");
+}
+
+#[test]
+fn a_restored_selection_keeps_new_art_on_a_locked_artboard() {
+    let mut app = app(false);
+    app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+    let mut rect = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let (other, drawn) = (rect(60.0), rect(10.0));
+    assert_eq!(app.session.doc().unwrap().selection.objects, vec![drawn], "new art is selected");
+    let back = swapped_out(&mut app, other);
+    reselect(&mut app, &back);
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects, vec![drawn], "the new art is selected again");
+    assert!(st.selection.new_art.contains(&drawn), "it is still new art");
 }

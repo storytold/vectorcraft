@@ -146,10 +146,11 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 }
 
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners
-/// where the sets give pills, the Home title is 26-point under 60 points of page margin with a 36-point call to
-/// action, Home keeps production's rhythm (its item spacing of 5 plus the room it added: 9 from title to subtitle, 27
-/// to New and Open, 28-point New and Open with 16 points beside their labels and 14 between them, 33 between sections,
-/// 15 under a heading, 24-point link rows 5 apart), and the compact set takes the reference app's metrics:
+/// where the sets give pills, the Home title is 24-point on a 29-point line (its nominal 26 points on 32 at the 92%
+/// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
+/// points beside their labels and 24-point link rows. Home's margin and the gaps between its title, actions, sections,
+/// headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
+/// takes the reference app's metrics:
 /// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 5 between rows, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
 /// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
@@ -159,24 +160,21 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 const SIZES: &[u8] = br#"{
     "all": {
         "radius.button": 4,
-        "typography.display.size": 26,
-        "typography.display.line_height": 32,
-        "size.page.margin": 60,
+        "typography.display.size": 24,
+        "typography.display.line_height": 29,
         "size.page.action": 36,
         "size.page.button": 28,
         "size.page.button_side": 16,
-        "size.page.gap.title": 9,
-        "size.page.gap.lead": 27,
-        "size.page.gap.actions": 14,
-        "size.page.gap.section": 33,
-        "size.page.gap.heading": 15,
-        "size.page.gap.link": 5,
         "size.page.link": 24
+    },
+    "comfortable": {
+        "size.icon.lg": 26
     },
     "compact": {
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
+        "size.icon.lg": 24,
         "size.rail.width": 38,
         "size.dock.column": 310,
         "size.bar.column": 14,
@@ -221,18 +219,65 @@ pub fn mono(size: f32) -> FontId {
 mod tests {
     use super::*;
 
-    /// The saved strings are what Preferences and old settings files hold.
+    /// Preferences saves a brightness by its id, and old settings files hold its label, in any
+    /// case; any other text is not a brightness.
     #[test]
-    fn brightness_roundtrip() {
-        for b in Brightness::ALL {
-            assert_eq!(Brightness::parse(b.id()), Some(b));
-            assert_eq!(Brightness::parse(b.label()), Some(b));
-        }
+    fn brightness_reads_saved_ids_and_old_labels() {
+        assert_eq!(Brightness::MediumDark.id(), "mediumDark", "the id Preferences saves");
+        assert_eq!(Brightness::parse("mediumDark"), Some(Brightness::MediumDark));
+        assert_eq!(Brightness::parse("Medium Light"), Some(Brightness::MediumLight));
+        assert_eq!(Brightness::parse("LIGHT"), Some(Brightness::Light));
+        assert_eq!(Brightness::parse("medium"), None);
+        assert_eq!(Brightness::parse(""), None);
     }
 
     /// A size `app_sizes` cannot read is only logged and dropped, which brings the pill buttons back unnoticed.
     #[test]
     fn the_app_sizes_are_read_whole() {
         assert!(AppSizes::parse(SIZES).is_ok_and(|sizes| !sizes.is_empty()));
+    }
+
+    /// The Home title (the display type) is set at the same scale as the compact body type, so it keeps the nominal
+    /// 26-point title over a 13-point body proportion, and its line keeps the framework's display line proportion.
+    #[test]
+    fn the_home_title_is_scaled_with_the_body_type() {
+        use craft::theme::Size;
+        use craft::ui::runtime::env::{Env, RootEnv};
+        use craft::ui::testing::Fixture;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        const NOMINAL_TITLE_OVER_BODY: f32 = 26.0 / 13.0;
+        let typography = |sizes: Arc<AppSizes>| {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                let t = Env::of(ui).tokens.tokens().typography;
+                seen_in.set(Some((t.display, t.body)));
+            });
+            let mut root = RootEnv::new().density(Size::Compact);
+            root.sizes = sizes;
+            fixture.root(root);
+            fixture.frame(vec![]);
+            seen.get().expect("the fixture drew a frame")
+        };
+        let (display, body) = typography(app_sizes());
+        let ratio = display.size / body.size;
+        assert!((ratio - NOMINAL_TITLE_OVER_BODY).abs() < 0.05, "a {}-point title over a {}-point body", display.size, body.size);
+        let (framework, _) = typography(Arc::new(AppSizes::default()));
+        let (line, framework_line) = (display.line_height / display.size, framework.line_height / framework.size);
+        assert!((line - framework_line).abs() < 0.05, "a {}-point line for a {}-point title", display.line_height, display.size);
+    }
+
+    /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow
+    /// the framework's spacing scale.
+    #[test]
+    fn home_spacing_follows_the_framework_tokens() {
+        let sets: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(SIZES).unwrap();
+        for (set, sizes) in &sets {
+            let keys = sizes.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default();
+            for key in keys {
+                assert!(!key.starts_with("size.page.gap.") && key != "size.page.margin", "{set} sets {key}");
+            }
+        }
     }
 }

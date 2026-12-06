@@ -65,12 +65,20 @@ fn icon_button(ui: &mut Ui, icon: &'static str, label: &'static str, enabled: bo
     IconButton::new(IconId::new(icon)).label(label).enabled(enabled).show(ui).response().clicked()
 }
 
-/// The Control bar's Name field showing `name` → the name typed, trimmed, when it is new. An empty field
-/// keeps the old name, as in the Properties panel; names are never translated.
-fn name_field(ui: &mut Ui, name: &str) -> Option<String> {
+/// The edit target of the Name field of artboard `i` with id `id`, in the Control bar and Properties: the active
+/// document and its reverts, and the artboard. A name typed and not yet entered is dropped when this changes, so
+/// it does not rename another artboard, even one with the same name.
+pub(crate) fn name_target(app: &VectorcraftApp, i: usize, id: u32) -> egui::IdSalt {
+    egui::IdSalt::new((app.session.active().map(|st| (st.uid, st.reverts)), i, id))
+}
+
+/// The Control bar's Name field showing `name`, for edit target `target` ([`name_target`]) → the name typed,
+/// trimmed, when it is new. An empty field keeps the old name, as in the Properties panel; names are never
+/// translated.
+fn name_field(ui: &mut Ui, name: &str, target: egui::IdSalt) -> Option<String> {
     let mut typed = None;
     Field::new(tl!("Name:")).id_salt("ab-name").show(ui, |ui, _| {
-        typed = TextField::new(tl!("Name:"), Bind::given(name.to_owned())).show(ui).events.landed().cloned();
+        typed = TextField::new(tl!("Name:"), Bind::given(name.to_owned())).edit_target(target).show(ui).events.committed().cloned();
     });
     typed.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty() && n != name)
 }
@@ -100,7 +108,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui, options: bool, 
             if icon_button(ui, "trash-2", tl!("Delete Artboard"), n > 1) {
                 delete_selected(app);
             }
-            if let Some(name) = name_field(ui, &ab.name) {
+            if let Some(name) = name_field(ui, &ab.name, name_target(app, i, ab.id)) {
                 app.run("artboard.setProps", json!({"index": i, "name": name})).ok();
             }
         });
@@ -436,10 +444,11 @@ pub(crate) fn toggle(app: &mut VectorcraftApp, i: usize, n: usize) {
 }
 
 /// Whether Select All's shortcut selects every artboard ([`select_all`]) instead of the art: the list has
-/// key focus and the Artboard tool is in use. The list keeps the keys only while its window draws it in every pass, so
-/// a closed panel gives them back to the art; the fired commands run after the frame, a pass after the list's last.
+/// key focus and the Artboard tool is in use. Fired commands run a pass after the list's last draw.
+/// A detached window's pass counter stops when it closes, so the panel must still be visible.
 pub(crate) fn selects_all(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     app.session.tool_id() == "artboard"
+        && crate::panel_docking::visible(app, "artboards")
         && app.ui.artboards_ui.focused_pass.is_some_and(|(window, pass)| ctx.cumulative_pass_nr_for(window) <= pass + 1)
 }
 

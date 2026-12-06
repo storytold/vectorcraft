@@ -8,10 +8,10 @@
 //! 1. Add `xx.tsv` next to `zh-hant.tsv` (copy its header; translate from the *meaning* of the
 //!    English text, clean-room, see `zh-hant.tsv`), with an `@id` row `language.name` holding the
 //!    language's name in itself.
-//! 2. Add one entry to [`EMBEDDED`].
 //!
-//! That is all: the Preferences dropdown, the system-locale match, the catalog tests (parse,
-//! placeholders, plural forms) and the untranslated report pick it up from the embedded list.
+//! That is all: `build.rs` embeds every `*.tsv` in that folder, Brotli-compressed, and the
+//! Preferences dropdown, the system-locale match, the catalog tests (parse, placeholders, plural
+//! forms) and the untranslated report pick it up from the embedded list.
 //!
 //! # Looking strings up
 //! - [`t`] / the `tl!` macro: a plain string in the language the UI is drawn in. [`tr`] takes the
@@ -31,59 +31,86 @@
 // PLAN: crates/ui-egui/Cargo.toml needs `craft-i18n = { workspace = true }`; the manifest is not in
 // this set's Files table.
 use std::borrow::Cow;
+use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use craft::i18n::{Embedded, I18n, fmt_plain};
+use craft::i18n::{CatalogSource, I18n, fmt_plain};
 
 pub use craft::i18n::Lang;
 
-/// The catalogs of every language but English (the source language), by code. English is reserved
-/// by `craft-i18n` and has no catalog.
-static EMBEDDED: &Embedded = &[
-    ("hi", "", include_str!("i18n/hi.tsv")),
-    ("gu", "", include_str!("i18n/gu.tsv")),
-    ("el", "", include_str!("i18n/el.tsv")),
-    ("ja", "", include_str!("i18n/ja.tsv")),
-    ("ko", "", include_str!("i18n/ko.tsv")),
-    ("vi", "", include_str!("i18n/vi.tsv")),
-    ("cs", "", include_str!("i18n/cs.tsv")),
-    ("bs", "", include_str!("i18n/bs.tsv")),
-    ("de", "", include_str!("i18n/de.tsv")),
-    ("es", "", include_str!("i18n/es.tsv")),
-    ("fr", "", include_str!("i18n/fr.tsv")),
-    ("it", "", include_str!("i18n/it.tsv")),
-    ("ka", "", include_str!("i18n/ka.tsv")),
-    ("ru", "", include_str!("i18n/ru.tsv")),
-    ("uk", "", include_str!("i18n/uk.tsv")),
-    ("bg", "", include_str!("i18n/bg.tsv")),
-    ("hu", "", include_str!("i18n/hu.tsv")),
-    ("pl", "", include_str!("i18n/pl.tsv")),
-    ("sv", "", include_str!("i18n/sv.tsv")),
-    ("pt-br", "", include_str!("i18n/pt-br.tsv")),
-    ("zh-hant", "", include_str!("i18n/zh-hant.tsv")),
-    ("zh-hans", "", include_str!("i18n/zh-hans.tsv")),
-    ("nl", "", include_str!("i18n/nl.tsv")),
-    ("da", "", include_str!("i18n/da.tsv")),
-    ("id", "", include_str!("i18n/id.tsv")),
-    ("fi", "", include_str!("i18n/fi.tsv")),
-    ("tr", "", include_str!("i18n/tr.tsv")),
-    ("ca", "", include_str!("i18n/ca.tsv")),
-];
+// The catalogs of every language but English (the source language), by code: `CATALOGS`, each
+// `(code, Brotli-compressed text, text length in bytes, the language's name in itself or "")`,
+// which `build.rs` writes from `i18n/*.tsv`.
+// English is reserved by `craft-i18n` and has no catalog.
+include!(concat!(env!("OUT_DIR"), "/i18n_catalogs.rs"));
 
-/// The codes of [`EMBEDDED`] the interface offers. Browsers cannot use the native installed-font
-/// fallback, so on the web a language whose text would be missing-glyph boxes (Gujarati without a
-/// bundled Gujarati face) is not offered, including when restoring a preference.
-fn offered_codes(web: bool, gujarati_font: bool) -> Vec<&'static str> {
-    EMBEDDED.iter().map(|(code, ..)| *code).filter(|code| *code != "gu" || !web || gujarati_font).collect()
+/// One entry of [`CATALOGS`].
+type CatalogEntry = (&'static str, &'static [u8], usize, &'static str);
+
+/// The largest catalog [`unpack`] returns, in bytes (`build.rs` embeds none larger).
+const MAX_CATALOG_BYTES: usize = 8 << 20;
+
+/// A catalog's text from its compressed bytes, which must unpack to exactly `len` bytes of UTF-8.
+fn unpack(packed: &[u8], len: usize) -> Result<String, String> {
+    if len > MAX_CATALOG_BYTES {
+        return Err(format!("{len} bytes is over the {MAX_CATALOG_BYTES}-byte limit"));
+    }
+    let mut text = Vec::new();
+    text.try_reserve_exact(len).map_err(|e| e.to_string())?;
+    brotli_decompressor::Decompressor::new(packed, 4096).take(len as u64 + 1).read_to_end(&mut text).map_err(|e| e.to_string())?;
+    if text.len() != len {
+        return Err(format!("unpacked {} bytes instead of {len}", text.len()));
+    }
+    String::from_utf8(text).map_err(|e| e.to_string())
 }
 
-/// The one catalog set of the process, built on first use.
+/// The embedded catalogs as `I18n::from_sources` takes them: (code, the language's name in itself,
+/// a source that unpacks the catalog). Each catalog is unpacked when its language is first looked
+/// up in, so an interface shown in English unpacks none. A catalog that can't be unpacked leaves its
+/// language in English, and `I18n::check_all` reports it.
+/// `unpack` is [`unpack`] outside tests.
+fn sources(
+    list: &'static [CatalogEntry],
+    unpack: fn(&[u8], usize) -> Result<String, String>,
+) -> impl Iterator<Item = (String, Option<String>, CatalogSource)> {
+    list.iter().map(move |&(code, packed, len, name)| {
+        let source: CatalogSource = Box::new(move || unpack(packed, len));
+        (code.to_string(), Some(name.to_string()), source)
+    })
+}
+
+/// The codes of [`CATALOGS`] the interface offers. Browsers cannot use the native installed-font
+/// fallback, so on the web a language whose text would be missing-glyph boxes (Gujarati without a
+/// Gujarati face, see [`has_gujarati_face`]) is not offered, including when restoring a preference.
+/// Arabic is kept unavailable to users until the shared catalog in `storytold/craft-i18n` is consumed.
+fn offered_codes(web: bool, gujarati_font: bool) -> Vec<&'static str> {
+    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| *code != "ar" && (*code != "gu" || !web || gujarati_font)).collect()
+}
+
+/// Whether the interface has a Gujarati face: an embedded craft-fonts face, or on the web a face
+/// the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
+/// `crates/text/web-fonts.txt`) and fetches when Gujarati text needs it.
+fn has_gujarati_face() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
+    #[cfg(not(target_arch = "wasm32"))]
+    let served = std::iter::empty();
+    has_gujarati_face_in(vectorcraft_text::CRAFT_FONTS, served)
+}
+
+/// [`has_gujarati_face`] for the given embedded faces and the scripts of each served face.
+fn has_gujarati_face_in<'a>(embedded: &[vectorcraft_text::EmbeddedFace], mut served: impl Iterator<Item = &'a [&'a str]>) -> bool {
+    embedded.iter().any(|f| f.has_script("Gujr")) || served.any(|scripts| scripts.contains(&"Gujr"))
+}
+
+/// The one catalog set of the process, built on first use. A catalog is unpacked on the first
+/// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Gujr")));
-        let (i18n, problems) = I18n::new(EMBEDDED, &offered);
+        let offered = offered_codes(cfg!(target_arch = "wasm32"), has_gujarati_face());
+        let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
         for problem in problems {
             log::warn!("vectorcraft: interface language catalog: {problem}");
         }
@@ -141,7 +168,7 @@ impl LangExt for Lang {
     }
 
     fn complete_menus(self) -> bool {
-        self != Lang::EN
+        self != Lang::EN && self.code() != "ar"
     }
 
     fn from_code(code: &str) -> Option<Lang> {

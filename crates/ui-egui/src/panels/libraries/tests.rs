@@ -71,7 +71,8 @@ fn art(app: &mut VectorcraftApp, x: f64, name: Option<&str>) -> Vec<vectorcraft_
 /// New art at `x`, as the canvas drags it.
 fn art_drag(app: &mut VectorcraftApp, x: f64) -> PanelDrag {
     let ids = art(app, x, None);
-    PanelDrag::Art { document: app.session.active().unwrap().uid, ids }
+    let state = app.session.active().unwrap();
+    PanelDrag::Art { document: state.uid, reverts: state.reverts, ids }
 }
 
 fn graphics(app: &mut VectorcraftApp) -> Vec<String> {
@@ -276,6 +277,49 @@ fn a_library_drop_does_not_collect_unrelated_artwork_after_a_document_switch() {
     assert_eq!(graphics(&mut panel.app()).len(), 1, "artwork from the current document can still be added");
 }
 
+#[test]
+fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
+    use crate::panel_drag::SwatchRows;
+
+    let mut app = app();
+    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.run("library.create", json!({"name": "Brand"})).unwrap();
+    let name = "Sunset";
+    let gradient = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
+    app.run("swatch.new", json!({"name": name, "gradient": gradient})).unwrap();
+    let folder = vectorcraft_testkit::TempDir::new("library-swatch-drop-revert");
+    let path = folder.join("drawing.vectorcraft");
+    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]});
+    app.run("swatch.edit", json!({"name": name, "paint": {"gradient": gradient}})).unwrap();
+    let state = app.session.active().unwrap();
+    let held = PanelDrag::Paint {
+        paint: state.doc.swatch(name).unwrap().paint.clone(),
+        params: json!({"swatch": name}),
+        rows: Some(SwatchRows {
+            document: state.uid,
+            reverts: state.reverts,
+            grabbed: name.into(),
+            names: vec![name.into()],
+            groups: false,
+            unlinked_process_color: false,
+            held: Default::default(),
+        }),
+        library: None,
+    };
+    app.run("file.revert", json!({"confirmed": true})).unwrap();
+    let state = app.session.active().unwrap();
+    let membership = Membership::of("Brand", app.session.libraries.get("Brand").unwrap(), Some((state.uid, state.reverts)));
+    assert!(membership.landing(&held, None).is_none(), "hover refuses the stale swatch row");
+    let mut panel = Harness::new(app, with_source);
+    panel.frame();
+    let at = panel.rect("This library is empty").center();
+    drop_at(&mut panel, held, at);
+    assert!(panel.app().session.libraries.get("Brand").unwrap().gradients.is_empty(), "release adds no gradient");
+}
+
+#[test]
 fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     let mut app = app();
     app.run("library.create", json!({"name": "Brand"})).unwrap();
@@ -390,6 +434,59 @@ fn last_dialog(app: &VectorcraftApp) -> (craft::ui::dialog::DialogId, Value) {
     let open = open_dialogs(app);
     let last = open.last().expect("a dialog is open");
     (last.id, last.fields.as_ref().and_then(|f| f.get("name")).cloned().unwrap_or_default())
+}
+
+/// Enter a name through the real text field, then let the held OK run its library command.
+fn type_library_name(panel: &mut Harness, name: &str) {
+    panel.click("Name");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text(name);
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+}
+
+/// Every library naming action uses the same hosted form. Keyboard edits must reach its held
+/// answer, just as automation's explicit field updates do.
+#[test]
+fn typed_library_group_and_item_names_reach_the_library_commands() {
+    let mut panel = Harness::new(app(), crate::tests::picks::dialogs);
+    panel.app().run(CREATE, json!({})).unwrap();
+    type_library_name(&mut panel, "Brand");
+    let lib = panel.app().session.libraries.current().unwrap().to_string();
+    assert_eq!(panel.app().session.libraries.get(&lib).unwrap().name, "Brand");
+    assert!(open_dialogs(&panel.app()).is_empty());
+
+    panel.app().run(RENAME, json!({})).unwrap();
+    type_library_name(&mut panel, "House");
+    assert_eq!(panel.app().session.libraries.get(&lib).unwrap().name, "House");
+    panel.app().run("library.add", json!({"kind": "fillColor", "color": "#0044aa", "name": "Blue"})).unwrap();
+    ask_group_name(&mut panel.app(), &lib, None, json!([{"kind": "fillColor", "item": "Blue"}]));
+    type_library_name(&mut panel, "Cool");
+    assert_eq!(group_names(&mut panel.app()), [("Cool".to_string(), vec!["Blue".to_string()])]);
+    ask_group_name(&mut panel.app(), &lib, Some("Cool"), Value::Null);
+    type_library_name(&mut panel, "Cold");
+    assert_eq!(group_names(&mut panel.app()), [("Cold".to_string(), vec!["Blue".to_string()])]);
+    ask_item_name(&mut panel.app(), &lib, ItemKind::Color, "Blue");
+    type_library_name(&mut panel, "Ocean");
+    assert_eq!(group_names(&mut panel.app()), [("Cold".to_string(), vec!["Ocean".to_string()])]);
+    assert!(open_dialogs(&panel.app()).is_empty());
+
+    panel.app().run(RENAME, json!({})).unwrap();
+    type_library_name(&mut panel, " ");
+    assert!(last_dialog(&panel.app()).1.as_str().unwrap().trim().is_empty(), "the refused edit stays in the dialog");
+    assert_eq!(panel.app().session.libraries.get(&lib).unwrap().name, "House");
+    panel.click("Cancel");
+    panel.frame();
+
+    panel.app().run(RENAME, json!({})).unwrap();
+    panel.click("Name");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Discarded");
+    panel.click("Cancel");
+    panel.frame();
+    assert_eq!(panel.app().session.libraries.get(&lib).unwrap().name, "House");
+    assert!(open_dialogs(&panel.app()).is_empty());
 }
 
 fn group_dialogs_run_with_their_library_and_group() {
@@ -512,6 +609,33 @@ fn menu_rows_and_dialogs_run_library_commands() {
     }
 }
 
+#[test]
+fn a_highlighted_library_becomes_current_only_once_it_is_chosen() {
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    for name in ["Brand", "House"] {
+        app.run("library.create", json!({"name": name})).unwrap();
+    }
+    let ids: Vec<String> = app.session.libraries.all().iter().map(|(id, _)| id.clone()).collect();
+    app.run("library.setCurrent", json!({"library": ids[0]})).unwrap();
+    let mut panel = Harness::new(app, show);
+    let current = |panel: &Harness| panel.app().session.libraries.current().map(|id| id.to_string());
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()));
+    panel.click_role("Library", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()), "a highlighted library does not become current");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[0].as_str()), "Escape leaves the current library as it was");
+    panel.click_role("Library", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(current(&panel).as_deref(), Some(ids[1].as_str()), "Enter makes the chosen library current");
+}
+
 /// Export Library… writes the library's file under its name and Import Library… adds it back as a
 /// new library.
 #[cfg(not(target_arch = "wasm32"))]
@@ -552,6 +676,34 @@ fn a_shrunk_thumbnail_keeps_its_color_beside_clear_pixels() {
     let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
     for p in small.pixels() {
         assert!(p[3] > 0 && [200, 30, 30].iter().zip(p.0).all(|(&want, c)| m(c, p[3]).abs_diff(m(want, p[3])) <= 1), "{p:?}");
+    }
+}
+
+/// A library longer than the panel scrolls: the wheel over the items brings the last one into view, in the list view
+/// and in the thumbnail view, while the footer's New Group stays in view.
+#[test]
+fn a_long_library_scrolls_with_the_wheel() {
+    for list in [false, true] {
+        let mut app = app();
+        app.run("library.create", json!({"name": "Brand"})).unwrap();
+        for i in 0..400 {
+            app.run("library.add", json!({"kind": "fillColor", "color": format!("#{:06x}", i * 0x9731), "name": format!("Swatch {i}")})).unwrap();
+        }
+        app.ui.libraries_list_view = list;
+        let mut panel = Harness::new(app, show);
+        panel.room(egui::vec2(300.0, 400.0));
+        panel.frame();
+        panel.frame();
+        assert!(panel.in_view("Swatch 0"), "the first item shows (list view {list})");
+        assert!(!panel.in_view("Swatch 399"), "the last item starts out of view (list view {list})");
+        let at = panel.rect("Swatch 0").center();
+        for _ in 0..40 {
+            panel.scroll_at(at, -400.0);
+        }
+        panel.frame();
+        assert!(panel.in_view("Swatch 399"), "the wheel scrolls the last item into view (list view {list})");
+        assert!(!panel.in_view("Swatch 0"), "the first item scrolls out of view (list view {list})");
+        assert!(panel.in_view("New Group"), "the footer stays in view (list view {list})");
     }
 }
 

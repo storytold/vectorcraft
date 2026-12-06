@@ -77,7 +77,8 @@ fn a_plane_has_only_a_front_and_a_hollow_solid_none() {
     let hollow = Extrude { cap: false, ..Extrude::default() };
     assert_eq!(extrude_face_map(bounds, hollow, view, PlanarFace::Front), None);
     let facets = extrude(&path, FillRule::NonZero, bounds, hollow, view).unwrap();
-    assert!(facets.iter().all(|f| f.end.is_none()));
+    // A hollow extrusion still draws its sides, and none of them is an end.
+    assert!(!facets.is_empty() && facets.iter().all(|f| f.end.is_none()));
 }
 
 #[test]

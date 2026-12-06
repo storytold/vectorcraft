@@ -49,6 +49,10 @@ impl Picker {
     pub(crate) fn cancel(&self) {
         self.files.answer(Picked::Cancelled);
     }
+    /// The newest open pick fails with `why`, as the browser's picker does when it cannot read the file.
+    pub(crate) fn fail(&self, why: &str) {
+        self.files.answer(Picked::Failed(why.into()));
+    }
     /// The bytes a save through the service (`Files::save`) wrote to `path`.
     pub(crate) fn file(&self, path: &str) -> Option<Vec<u8>> {
         self.files.file(std::path::Path::new(path))
@@ -70,11 +74,36 @@ pub(crate) fn scripted_sheets(app: &mut VectorcraftApp, on: bool) -> Picker {
     scripted_files(app, ScriptedFiles::held().sheets(on))
 }
 
+/// [`scripted`] with a browser's file service: picks answer names and contents, not paths.
+pub(crate) fn scripted_browser(app: &mut VectorcraftApp) -> Picker {
+    scripted_files(app, ScriptedFiles::held().in_browser())
+}
+
 /// [`scripted`] with `files` as the app's file service: the app's host carries it, and so does the
 /// window's context, as a frame installs the app's host there.
 fn scripted_files(app: &mut VectorcraftApp, files: ScriptedFiles) -> Picker {
     let files = Arc::new(files);
     install_files(app, files.clone());
+    picker(app, files)
+}
+
+/// [`scripted_browser`] installed as the web shell installs its file service: in the window's context only, while
+/// the app's own host keeps its default service, which has no picker.
+pub(crate) fn scripted_web(app: &mut VectorcraftApp) -> Picker {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    install_window_files(app, files.clone());
+    picker(app, files)
+}
+
+/// Makes `files` the file service of `app`'s window's context only, as the web shell installs its browser service;
+/// the app's own host keeps its service. An app without a window gets one.
+pub(crate) fn install_window_files(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) {
+    let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
+    app.host.with_files(files).install(&ctx);
+}
+
+/// The [`Picker`] of `files`, with the reader and writer [`scripted`] describes.
+fn picker(app: &mut VectorcraftApp, files: Arc<ScriptedFiles>) -> Picker {
     let written = Rc::new(RefCell::new(Vec::new()));
     let w = written.clone();
     app.services.read.get_or_insert_with(|| Box::new(|_: &str| Ok(SVG.to_vec())));
@@ -197,6 +226,27 @@ fn app() -> VectorcraftApp {
     VectorcraftApp::new(Session::new(), Services::default())
 }
 
+/// File › Open and Install Plug-in ask for no second picker while a file dialog is still open, and
+/// say so; an open picker that fails says why, and opens nothing (#6160).
+#[test]
+fn an_open_picker_is_refused_while_a_dialog_is_open_and_a_failed_one_says_why() {
+    for command in ["file.open", "ui.installPlugin"] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        asks(&mut app, command);
+        for again in ["file.open", "ui.installPlugin"] {
+            assert_eq!(app.run(again, json!({})), Err(file_asks::busy().to_string()), "{again} after {command}");
+        }
+        assert_eq!(picker.requests().len(), 1, "no second picker waits behind the first after {command}");
+        picker.fail("the file could not be read");
+        settle(&mut app);
+        assert_eq!(app.ui.status, "the file could not be read", "{command}");
+        assert!(app.session.documents().is_empty(), "{command}");
+        asks(&mut app, command);
+        assert_eq!(picker.requests().len(), 2, "{command} asks again once the first answered");
+    }
+}
+
 /// The picks' answers, then the rest of a frame's pumps (Save Changes goes on once its save is written).
 fn settle(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().unwrap_or_default();
@@ -261,19 +311,13 @@ fn frame(
     events: Vec<egui::Event>,
     draw: &impl Fn(&mut VectorcraftApp, &mut egui::Ui),
 ) -> Vec<(String, Rect)> {
-    fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.0, SCREEN.1))), events, ..Default::default() };
     // With the app's frame input, as the window's frames have it: its host carries the file service a dialog picks with.
     let out = crate::testing::part_frame(app, ctx, raw, |app, ui| draw(app, ui));
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out)
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+        .collect()
 }
 
 /// Where text `label` was drawn (menu items pad theirs).
@@ -551,6 +595,37 @@ fn keyboard_shortcuts_export_text_writes_the_format_picked_in_its_save_dialog() 
         assert_eq!(written, path);
         assert!(bytes.starts_with(start), "{path}: {:?}", String::from_utf8_lossy(&bytes[..bytes.len().min(40)]));
     }
+}
+
+/// In the document portal, which takes only the name its save panel answered, Export Text writes
+/// nothing under a name it had to change (`list` with the sheet picked): the panel opens again in the
+/// answer's folder, suggesting `list.pdf` and offering only the sheet, and its answer is written.
+#[test]
+fn keyboard_shortcuts_export_text_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let files: Rc<RefCell<Vec<String>>> = Default::default();
+    let f = files.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        f.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    app_frame(&app.ui_ctx.clone().unwrap(), &mut app, false);
+    let _ = app.run("shortcuts.exportText", json!({}));
+    picker.answer_saved(&format!("{portal}/list"), Some(1));
+    settle(&mut app);
+    assert!(files.borrow().is_empty(), "nothing is written under a name the portal did not grant: {:?}", files.borrow());
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("list.pdf"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert_eq!(again.filters.iter().map(|f| f.extensions.join(",")).collect::<Vec<_>>(), ["pdf"]);
+    assert!(app.ui.status.contains("list.pdf"), "{}", app.ui.status);
+    picker.answer_saved(&format!("{portal}/list.pdf"), Some(0));
+    settle(&mut app);
+    assert_eq!(files.borrow().as_slice(), [format!("{portal}/list.pdf")]);
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
 }
 
 /// Keyboard Shortcuts' Import opens a shortcut set another app saved as text (`.kys`) in a review

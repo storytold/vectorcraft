@@ -108,6 +108,9 @@ pub const MAX_MASK_STEPS: usize = 1 << 24;
 
 pub(crate) const ACCESS_DENIED: &str = "Script file access denied";
 pub(crate) const TOO_LARGE: &str = "Script file exceeds 8 MiB";
+/// The largest document `app.open` reads, checked before the file is read.
+pub(crate) const MAX_OPEN_BYTES: u64 = 256 << 20;
+pub(crate) const OPEN_TOO_LARGE: &str = "Script document exceeds 256 MiB";
 pub(crate) const NOT_OPEN: &str = "Script file is not open";
 pub(crate) const UNDECODABLE: &str = "Script file cannot be decoded";
 pub(crate) const NOT_REGULAR: &str = "Script file is not a regular file";
@@ -124,7 +127,10 @@ pub(crate) const MASK_TOO_COSTLY: &str = "Script folder mask takes too many step
 pub(crate) const NOT_WRITABLE: &str = "Script file is not open for writing";
 pub(crate) const UNENCODABLE: &str = "Script file cannot encode the text";
 pub(crate) const WRITE_FAILED: &str = "Script file could not be written";
+pub(crate) const READ_ONLY: &str = "Script file is read-only";
+pub(crate) const OPEN_FOR_WRITING: &str = "Script file is open for writing";
 pub(crate) const NOT_EMPTY: &str = "Script folder is not empty";
+pub(crate) const NOT_FOLDER: &str = "Script folder is a file";
 pub(crate) const NAME_TAKEN: &str = "Script file name is already in use";
 pub(crate) const BAD_NAME: &str = "Script file name must be a name without a folder";
 #[cfg(not(unix))]
@@ -218,6 +224,9 @@ pub(crate) struct Setup {
     pub script: Option<String>,
     /// The script's text with the files it includes, whose SHA-256 the grants it keeps are for.
     pub source: String,
+    /// The SHA-256 the grants are for in place of `source`'s: for the run of a ScriptUI palette's
+    /// handler, the one of the script that showed the palette.
+    pub own: Option<String>,
     /// The folder that holds each script's data folder ([`crate::Session::attach_script_data`]).
     pub data_dir: Option<std::path::PathBuf>,
     /// The code the run's named engine kept from its earlier runs: the SHA-256 of each source
@@ -281,6 +290,9 @@ pub(crate) struct Disk {
     /// when they were last written to the grants file.
     kept: Vec<(std::path::PathBuf, bool, bool)>,
     recorded: usize,
+    /// While set, the gate of a command the script runs leaves out the files of the open documents
+    /// ([`Disk::gate`]): the command reads and writes only where the script's `File` objects may.
+    pub(crate) exact: bool,
     /// The write bits setting `readonly` cleared from each file in this run, by its device and
     /// inode, which a rename keeps, at most [`MAX_ENTRIES`] files: clearing `readonly` gives them back.
     #[cfg(unix)]
@@ -304,7 +316,7 @@ impl Disk {
         let start = scope.folder().map_or_else(|| home.clone(), |p| p.to_string_lossy().into_owned());
         let web = cfg!(target_arch = "wasm32");
         let script = setup.script.as_deref().filter(|_| !web).and_then(|p| std::fs::canonicalize(p).ok());
-        let own = vectorcraft_plugins::permissions::sha256_hex(setup.source.as_bytes());
+        let own = setup.own.unwrap_or_else(|| vectorcraft_plugins::permissions::sha256_hex(setup.source.as_bytes()));
         let script = script.map(|p| (p, own.clone()));
         let fenced = setup.data_dir.as_deref().filter(|_| !web).and_then(Path::parent).and_then(real_or_planned);
         let held = scope.roots().iter().map(|r| (r.clone(), false, true)).collect();
@@ -334,6 +346,7 @@ impl Disk {
             ran_too_much: setup.engine_code.1,
             kept: Vec::new(),
             recorded: 0,
+            exact: false,
             #[cfg(unix)]
             cleared: HashMap::new(),
         };
@@ -373,6 +386,11 @@ impl Disk {
         if self.saw(code_hash(units)) {
             self.withdraw();
         }
+    }
+
+    /// The SHA-256 the run's grants are for ([`Setup::own`]).
+    pub(crate) fn own(&self) -> &str {
+        &self.own
     }
 
     /// Adds the source with SHA-256 `hash` to what the run's code may run. → whether it was new.
@@ -466,9 +484,12 @@ impl Disk {
 
     /// The gate for a command the script runs: the places it reads and writes now, the files the
     /// person gave the open documents, `documents`, and the files it may only read because the documents open when
-    /// the run began link to them, `linked`.
+    /// the run began link to them, `linked`, but not the files its `File` objects hold open for writing.
     pub(crate) fn gate(&self, documents: Vec<String>, linked: crate::file_access::LinkedFiles) -> crate::file_access::ScriptGate {
-        crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, linked, also: None }
+        // A save, export or open of a `File` the script names reads and writes as its `File` would.
+        let (documents, linked) = if self.exact { (Vec::new(), Default::default()) } else { (documents, linked) };
+        let held = self.open.values().filter_map(|o| o.target.clone()).collect();
+        crate::file_access::ScriptGate { read: self.scope.clone(), write: self.writes.clone(), documents, held, linked, also: None }
     }
 
     /// The files written since this was last asked, to name in the report.
@@ -685,6 +706,57 @@ impl Disk {
             Err(ScriptRead::Failed(_)) => Err(WRITE_FAILED),
             Err(_) => Err(ACCESS_DENIED),
         }
+    }
+
+    /// The real path a save or export of the document to `path` writes, as a `File` opened for
+    /// writing would write it ([`Disk::target`]), or why it may not: a folder is not a file, a
+    /// read-only file is not written over, and neither is a file a `File` object holds open for
+    /// writing, whose bytes the run's end would write over the saved file.
+    pub(crate) fn save_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let real = self.target(path, true)?;
+        if self.open.values().any(|o| o.target.as_deref() == Some(real.as_path())) {
+            return Err(OPEN_FOR_WRITING);
+        }
+        match std::fs::metadata(&real) {
+            Ok(m) if !m.is_file() => Err(NOT_REGULAR),
+            Ok(m) if m.permissions().readonly() => Err(READ_ONLY),
+            _ => Ok(real),
+        }
+    }
+
+    /// The real path of the folder `path` that an export writes its files into, as a `File`
+    /// opened for writing there would reach it ([`Disk::target`]), or why it may not: a file is
+    /// not a folder. A root (`/`, `E:\`) has no name of its own: its real path must be inside a
+    /// folder the script may write to and the automation write roots in force.
+    pub(crate) fn folder_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let p = self.checked(path)?;
+        if p.file_name().is_none() {
+            let real = std::fs::canonicalize(p).map_err(|_| ACCESS_DENIED)?;
+            let writable = crate::file_access::check_write(&crate::cmd::findfiles::plain(real.clone()).to_string_lossy()).is_ok();
+            return if self.writes.allows(&real) && writable { Ok(real) } else { Err(ACCESS_DENIED) };
+        }
+        let real = self.target(path, true)?;
+        match std::fs::metadata(&real) {
+            Ok(m) if !m.is_dir() => Err(NOT_FOLDER),
+            _ => Ok(real),
+        }
+    }
+
+    /// The real path of the file `path` that opening it as a document reads, as a `File` reads it
+    /// ([`ScriptScope::locate`]), or why it may not: it is not there, it is not a regular file, or
+    /// the script may not read it.
+    pub(crate) fn open_target(&self, path: &str) -> Result<std::path::PathBuf, &'static str> {
+        let p = self.checked(path)?;
+        let real = match self.scope.locate(p) {
+            Ok(real) => real,
+            Err(ScriptRead::Missing) => return Err(NOT_FOUND),
+            Err(ScriptRead::Refused | ScriptRead::TooLarge) => return Err(ACCESS_DENIED),
+            Err(ScriptRead::Failed(_)) => return Err(READ_FAILED),
+        };
+        if !std::fs::metadata(&real).map_err(|_| READ_FAILED)?.is_file() {
+            return Err(NOT_REGULAR);
+        }
+        Ok(real)
     }
 
     /// Counts `n` more bytes written in the run, which ends past [`MAX_RUN_BYTES`].
@@ -1026,7 +1098,7 @@ const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 /// then the result is `Err` with [`std::io::ErrorKind::TimedOut`]. A change is not made when the
 /// lock cannot be taken.
 #[cfg(not(target_arch = "wasm32"))]
-fn lock_store(store: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn lock_store(store: &Path) -> std::io::Result<crate::store::LockedFile> {
     let lock = store.with_extension("lock");
     let opened = store
         .parent()
@@ -1041,11 +1113,11 @@ fn lock_store(store: &Path) -> std::io::Result<std::fs::File> {
 
 /// `file`, locked within [`lock_store`]'s tries.
 #[cfg(not(target_arch = "wasm32"))]
-fn take_lock(file: std::fs::File) -> std::io::Result<std::fs::File> {
+fn take_lock(file: std::fs::File) -> std::io::Result<crate::store::LockedFile> {
     let mut tries = 1;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(crate::store::LockedFile::new(file)),
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
             Err(std::fs::TryLockError::WouldBlock) if tries >= LOCK_TRIES => {
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "another process holds the lock"));
@@ -1068,7 +1140,7 @@ thread_local! {
 
 /// The browser has no folders to keep anything in.
 #[cfg(target_arch = "wasm32")]
-fn lock_store(_: &Path) -> std::io::Result<std::fs::File> {
+fn lock_store(_: &Path) -> std::io::Result<crate::store::LockedFile> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no file system"))
 }
 
@@ -1310,7 +1382,7 @@ fn encode(s: &str) -> String {
 }
 
 /// `s` with its `%xx` escapes read as UTF-8 bytes; `s` as it is when they do not make UTF-8.
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1684,8 +1756,12 @@ fn millis(t: Option<std::time::SystemTime>) -> Data {
 
 /// One host function of `__vcFiles`, counted and charged as a host call of the run `link` holds.
 fn call(link: &super::Link, f: fn(&Host, &[Data]) -> Result<Data, HostError>) -> HostItem {
+    HostItem::Function(call_function(link, f))
+}
+
+fn call_function(link: &super::Link, f: fn(&Host, &[Data]) -> Result<Data, HostError>) -> vectorcraft_js::HostFunction {
     let l = link.clone();
-    HostItem::Function(Rc::new(move |a| {
+    Rc::new(move |a| {
         let h = super::current(&l)?;
         bump(&h.counts.file_calls);
         let r = f(&h, &a);
@@ -1693,7 +1769,7 @@ fn call(link: &super::Link, f: fn(&Host, &[Data]) -> Result<Data, HostError>) ->
         let r = r?;
         h.charge_call(super::data_size(&r).saturating_add(a.iter().map(super::data_size).sum()))?;
         Ok(r)
-    }))
+    })
 }
 
 /// `Ok(true)`, or `{error}` for a failure.
@@ -1872,6 +1948,228 @@ fn copy(host: &Host, a: &[Data]) -> Result<Data, HostError> {
             file.dirty = false;
         }
     }
+    Ok(done(r.map_err(|_| WRITE_FAILED)))
+}
+
+/// Is `path` an XMP sidecar file, by its `.xmp` extension in any case?
+fn is_sidecar(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
+}
+
+/// The text of a sidecar's bytes and its character form as `XMPFile.getPacketInfo` gives it: 0 for
+/// UTF-8, 2 for UTF-16 big-endian and 3 for UTF-16 little-endian, by its byte order mark.
+fn sidecar_text(bytes: &[u8]) -> Option<(String, u32)> {
+    let utf16 = |rest: &[u8], big: bool| {
+        let units = rest.as_chunks::<2>().0.iter().map(|&pair| if big { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) });
+        rest.len().is_multiple_of(2).then(|| char::decode_utf16(units).collect::<Result<String, _>>().ok()).flatten()
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => std::str::from_utf8(rest).ok().map(|t| (t.to_string(), 0)),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, true).map(|t| (t, 2)),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, false).map(|t| (t, 3)),
+        _ => std::str::from_utf8(bytes).ok().map(|t| (t.to_string(), 0)),
+    }
+}
+
+/// `xmpOpen(path, update, scan)`: the XMP packet of the file at `path` for `XMPFile`, read under
+/// the rules for reading; with `update`, a file that can take a packet must also be one the run may write. A `.xmp` file
+/// is read whole as its packet unless `scan`; any other file is scanned for its first UTF-8 packet.
+/// → `{packet, offset, length, writeable, sidecar, charForm}`, with `packet` null when the file has
+/// none.
+fn xmp_open(host: &Host, a: &[Data]) -> Result<Data, HostError> {
+    let path = arg_text(a, 0);
+    let (update, scan) = (matches!(a.get(1), Some(Data::Bool(true))), matches!(a.get(2), Some(Data::Bool(true))));
+    let mut disk = host.disk.borrow_mut();
+    match disk.stat(&path) {
+        Ok(Some(e)) if !e.file => return Ok(error(NOT_REGULAR)),
+        Ok(Some(e)) if e.len > MAX_FILE_BYTES as u64 => return Ok(error(TOO_LARGE)),
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(error(NOT_FOUND)),
+        Err(m) => return Ok(error(m)),
+    }
+    let (real, bytes) = match disk.scope.read(Path::new(&path), MAX_FILE_BYTES) {
+        Ok(read) => read,
+        Err(ScriptRead::TooLarge) => return Ok(error(TOO_LARGE)),
+        Err(ScriptRead::Missing) => return Ok(error(NOT_FOUND)),
+        Err(ScriptRead::Refused) => return Ok(error(ACCESS_DENIED)),
+        Err(ScriptRead::Failed(_)) => return Ok(error(READ_FAILED)),
+    };
+    disk.charge_read(&real, bytes.len())?;
+    let sidecar = is_sidecar(&path) && is_sidecar(&real.to_string_lossy()) && !scan;
+    // Only a file that can take a packet needs to be one the run may write.
+    if update
+        && sidecar
+        && let Err(m) = disk.target(&path, true)
+    {
+        return Ok(error(m));
+    }
+    let number = |n: usize| Data::Number(n as f64);
+    let (packet, offset, length, writeable, char_form) = if sidecar {
+        let Some((text, form)) = sidecar_text(&bytes) else { return Ok(error(UNDECODABLE)) };
+        (Data::String(text), 0, bytes.len(), true, form)
+    } else {
+        match vectorcraft_js::find_xmp_packet(&bytes) {
+            Some(span) => match bytes.get(span.start..span.end).map(std::str::from_utf8) {
+                Some(Ok(text)) => (Data::String(text.to_string()), span.start, span.end - span.start, span.writeable, 0),
+                _ => return Ok(error(UNDECODABLE)),
+            },
+            None => (Data::Null, 0, 0, false, 0),
+        }
+    };
+    Ok(Data::Object(vec![
+        ("packet".into(), packet),
+        ("offset".into(), number(offset)),
+        ("length".into(), number(length)),
+        ("writeable".into(), Data::Bool(writeable)),
+        ("sidecar".into(), Data::Bool(sidecar)),
+        ("charForm".into(), Data::Number(f64::from(char_form))),
+    ]))
+}
+
+fn xmp_utf8_packet(text: &str) -> Result<Vec<u8>, &'static str> {
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if body.starts_with("<?xml") && body.as_bytes().get(5).is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')) {
+        let options = craft_xml::Options { pis: true, comments: true, drop_blank_text: false, ..craft_xml::Options::default() }.strict();
+        let mut events = options.events(body.as_bytes());
+        match events.next() {
+            Ok(Some(_)) => Ok(body.as_bytes()[events.span().start..].to_vec()),
+            _ => Err(UNDECODABLE),
+        }
+    } else {
+        Ok(text.as_bytes().to_vec())
+    }
+}
+
+/// `xmpWrite(path, packet, safely)`: the `.xmp` file at `path` replaced by `packet` in UTF-8, under
+/// the rules for writing. The packet goes to a temporary file in the same folder that then takes the
+/// file's name, when the run may write there; otherwise to the file itself, unless `safely`, which
+/// fails and leaves the file as it is. Open objects of the file hold the new bytes.
+/// The writer omits a leading XML declaration.
+/// On Unix, the destination folder is flushed after writing. A folder flush failure returns an
+/// error after the written path is recorded and open readers receive the replacement packet.
+fn xmp_write(host: &Host, a: &[Data]) -> Result<Data, HostError> {
+    let path = arg_text(a, 0);
+    let packet = match xmp_utf8_packet(&arg_text(a, 1)) {
+        Ok(packet) => packet,
+        Err(message) => return Ok(error(message)),
+    };
+    let safely = matches!(a.get(2), Some(Data::Bool(true)));
+    if !is_sidecar(&path) {
+        return Ok(error(ACCESS_DENIED));
+    }
+    if packet.len() > MAX_FILE_BYTES {
+        return Ok(error(TOO_LARGE));
+    }
+    let mut disk = host.disk.borrow_mut();
+    let target = match disk.target(&path, true) {
+        Ok(t) => t,
+        Err(m) => return Ok(error(m)),
+    };
+    // A `.xmp` link that leads to another kind of file does not make that file a sidecar.
+    if !is_sidecar(&target.to_string_lossy()) {
+        return Ok(error(ACCESS_DENIED));
+    }
+    if std::fs::metadata(&target).is_ok_and(|m| !m.is_file()) {
+        return Ok(error(NOT_REGULAR));
+    }
+    // An open object of the file with changes not yet written keeps them: the packet is not written
+    // over them.
+    if disk.open.values().any(|o| o.dirty && o.holds(&target)) {
+        return Ok(error(WRITE_FAILED));
+    }
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp_name = |n: u32| target.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let first = temp_name(0);
+    let temp_allowed = disk.target(&first.to_string_lossy(), false).is_ok_and(|t| t == first);
+    // A safe update writes only through a temporary file.
+    if safely && !temp_allowed {
+        return Ok(error(WRITE_FAILED));
+    }
+    let holders = disk.open.values().filter(|o| o.holds(&target)).count();
+    disk.charge_write(packet.len().saturating_mul(holders.saturating_add(1)))?;
+    // `changed` is whether the file's bytes may differ from before: after a replacement, or once a
+    // direct write has opened (and so emptied) the file.
+    let (r, changed) = if temp_allowed {
+        // The temporary file takes a name no file or link has, so only the sidecar is replaced; when
+        // none of the names is free the sidecar is left as it is.
+        // Each name is checked against the places the run may write before it is made.
+        let allowed = |t: &Path| disk.target(&t.to_string_lossy(), false).is_ok_and(|r| r == t);
+        let new_file = |t: &Path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            // On Unix the file starts readable and writable by its owner alone, until the packet is in
+            // it and the sidecar's permission bits are copied to it.
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            allowed(t).then(|| options.open(t).ok()).flatten()
+        };
+        let Some((temp, mut out)) = (0..16).map(temp_name).find_map(|t| new_file(&t).map(|f| (t, f))) else {
+            return Ok(error(WRITE_FAILED));
+        };
+        let mut write_temp = || {
+            #[cfg(test)]
+            if XMP_WRITE_FAILS.with(std::cell::Cell::get) {
+                return Err(std::io::Error::other("write failed"));
+            }
+            #[cfg(all(test, unix))]
+            {
+                let mode = std::os::unix::fs::PermissionsExt::mode(&out.metadata()?.permissions());
+                XMP_TEMP_MODE.with(|m| m.set(Some(mode)));
+            }
+            std::io::Write::write_all(&mut out, &packet)?;
+            // The packet is on the disk before it takes the sidecar's name, as a saved document's is.
+            #[cfg(not(target_arch = "wasm32"))]
+            vectorcraft_format::sync_file(&out)?;
+            Ok(())
+        };
+        let r = write_temp();
+        drop(out);
+        // The replacement keeps the sidecar's permission bits, group and (Linux) access ACL, or is
+        // readable by its owner alone, as a saved document is (`vectorcraft_format::keep_permissions`).
+        // On Windows the only permission is the read-only attribute, and a read-only temporary file
+        // could not be removed after a failed rename. The web build has no such files. Keeping them
+        // is best effort, as for a saved document: a volume without Unix permissions (SMB, FAT) refuses them, and the
+        // update still goes through.
+        #[cfg(not(target_arch = "wasm32"))]
+        if r.is_ok() {
+            let _ = vectorcraft_format::keep_permissions(&target, &temp);
+        }
+        let r = r.and_then(|()| std::fs::rename(&temp, &target)).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp);
+        });
+        let changed = r.is_ok();
+        (r, changed)
+    } else {
+        match std::fs::File::create(&target) {
+            Ok(mut f) => (std::io::Write::write_all(&mut f, &packet), true),
+            Err(e) => (Err(e), false),
+        }
+    };
+    if changed {
+        disk.wrote(&target);
+    }
+    if r.is_ok() {
+        for file in disk.open.values_mut().filter(|o| o.holds(&target)) {
+            let reset = file.bytes.starts_with(&[0xEF, 0xBB, 0xBF]) || matches!(file.encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+            file.bytes.clone_from(&packet);
+            // `File` readers with a UTF-8 byte order mark or UTF-16 encoding restart in UTF-8.
+            if reset {
+                file.encoding = Encoding::Utf8;
+                file.name = Encoding::Utf8.name().to_string();
+                file.pos = 0;
+            }
+            file.pos = file.pos.min(packet.len());
+            file.dirty = false;
+        }
+    }
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    let r = r.and_then(|()| {
+        #[cfg(test)]
+        if XMP_DIRECTORY_SYNC_FAILS.with(std::cell::Cell::get) {
+            return Err(std::io::Error::other("directory flush failed"));
+        }
+        vectorcraft_format::sync_parent(&target)
+    });
     Ok(done(r.map_err(|_| WRITE_FAILED)))
 }
 
@@ -2480,8 +2778,20 @@ pub(super) fn install(realm: &mut Realm, link: &super::Link) -> Result<(), RunEr
         ("setHidden".into(), call(link, set_hidden)),
         ("createAlias".into(), call(link, create_alias)),
         ("pick".into(), call(link, pick)),
+        ("xmpOpen".into(), call(link, xmp_open)),
+        (
+            "xmpWrite".into(),
+            HostItem::FunctionWithLimits {
+                limits: vectorcraft_js::DataLimits {
+                    bytes: 3 * vectorcraft_js::XMP_MAX_BYTES + (128 << 10),
+                    ..vectorcraft_js::DataLimits::default()
+                },
+                function: call_function(link, xmp_write),
+            },
+        ),
     ];
-    realm.define_file_classes(items)
+    realm.define_file_classes(items)?;
+    realm.define_external_object()
 }
 
 /// Tests: what the next `copy` does with its source's path, as given and as its real path, after
@@ -2501,6 +2811,13 @@ thread_local! {
     pub(crate) static BEFORE_ALIAS_LINK: std::cell::RefCell<Option<AliasHook>> = const { std::cell::RefCell::new(None) };
     /// Tests: while set, the bytes `flush` writes fail after the file was opened for them.
     pub(crate) static FLUSH_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: while set, `xmpWrite` fails after its checks and before it writes.
+    pub(crate) static XMP_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(unix)]
+    pub(crate) static XMP_DIRECTORY_SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: the permission bits of the last temporary file `xmpWrite` made, before it wrote to it.
+    #[cfg(unix)]
+    pub(crate) static XMP_TEMP_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

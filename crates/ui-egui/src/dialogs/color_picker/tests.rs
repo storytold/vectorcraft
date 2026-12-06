@@ -61,6 +61,129 @@ fn two_documents_with_artboards() -> (VectorcraftApp, egui::Context) {
     (app, ctx)
 }
 
+/// The fill (or stroke) colour of the active document's selection.
+fn paint_hex(app: &VectorcraftApp, stroke: bool) -> Option<String> {
+    let (fill, line) = crate::panels::current_paints(app);
+    if stroke { line } else { fill }.color().map(|c| c.to_hex())
+}
+
+/// Two documents, each with a selected rectangle; the first is active.
+fn two_documents_with_selected_art() -> (VectorcraftApp, egui::Context) {
+    let (mut app, ctx) = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    (app, ctx)
+}
+
+fn picker_params(stroke: bool) -> Value {
+    json!({ "stroke": stroke })
+}
+
+#[test]
+fn fill_and_stroke_pickers_preview_only_in_their_opening_document() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = two_documents_with_selected_art();
+        app.run("ui.colorPicker", picker_params(stroke)).unwrap();
+        set_hex(&mut app, &ctx, "#ff0000");
+        assert_eq!(paint_hex(&app, stroke).as_deref(), Some("#ff0000"), "the opening document previews");
+
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        let other = app.session.doc().unwrap().doc.layers.clone();
+        let before = undo_len(&app);
+        set_hex(&mut app, &ctx, "#00ff00");
+        assert_eq!(app.session.doc().unwrap().doc.layers, other, "the other document never previews the color");
+        assert!(!app.session.in_interaction());
+        assert_eq!(undo_len(&app), before);
+
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        assert_ne!(paint_hex(&app, stroke).as_deref(), Some("#ff0000"), "leaving the source rolled its preview back");
+        let before = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(paint_hex(&app, stroke).as_deref(), Some("#00ff00"), "OK back in the opening document applies");
+        assert_eq!(undo_len(&app), before + 1);
+    }
+}
+
+#[test]
+fn confirming_a_fill_or_stroke_picker_in_another_document_leaves_both_unchanged() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = two_documents_with_selected_art();
+        let source = app.session.doc().unwrap().doc.layers.clone();
+        let source_undo = undo_len(&app);
+        app.run("ui.colorPicker", json!({"stroke": stroke, "color": "#00ff00"})).unwrap();
+        frame(&mut app, &ctx);
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        let destination = app.session.doc().unwrap().doc.layers.clone();
+        let destination_undo = undo_len(&app);
+        ok(&mut app, &ctx);
+        assert_eq!(app.ui.status, "The active document changed while the Color Picker was open");
+        assert_eq!(app.session.doc().unwrap().doc.layers, destination);
+        assert_eq!(undo_len(&app), destination_undo);
+
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc.layers, source);
+        assert_eq!(undo_len(&app), source_undo);
+    }
+}
+
+#[test]
+fn canceling_a_fill_or_stroke_picker_preserves_the_other_documents_interaction() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = two_documents_with_selected_art();
+        app.run("ui.colorPicker", picker_params(stroke)).unwrap();
+        set_hex(&mut app, &ctx, "#ff0000");
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        app.begin_interaction("Other edit").unwrap();
+        app.session.preview("paint.setFill", &json!({"color": "#445566"})).unwrap();
+
+        cancel(&mut app, &ctx);
+        assert!(app.session.in_interaction(), "the current document keeps its own interaction");
+        assert_eq!(paint_hex(&app, false).as_deref(), Some("#445566"));
+    }
+}
+
+#[test]
+fn a_picker_opened_without_a_document_leaves_a_document_opened_later_unchanged() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui_ctx = Some(ctx.clone());
+    app.run("ui.colorPicker", json!({"color": "#00ff00"})).unwrap();
+    frame(&mut app, &ctx);
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let art = app.session.doc().unwrap().doc.layers.clone();
+    let steps = undo_len(&app);
+    ok(&mut app, &ctx);
+    assert_eq!(app.ui.status, "The active document changed while the Color Picker was open");
+    assert_eq!(app.session.doc().unwrap().doc.layers, art);
+    assert_eq!(undo_len(&app), steps);
+}
+
+#[test]
+fn a_fill_or_stroke_picker_leaves_a_reverted_document_unchanged() {
+    for stroke in [false, true] {
+        let (mut app, ctx) = app();
+        let dir = vectorcraft_testkit::TempDir::new("paint-picker-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        app.run("ui.colorPicker", picker_params(stroke)).unwrap();
+        set_hex(&mut app, &ctx, "#abcdef");
+        assert_eq!(paint_hex(&app, stroke).as_deref(), Some("#abcdef"));
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        let restored = app.session.doc().unwrap().doc.layers.clone();
+        let steps = undo_len(&app);
+        frame(&mut app, &ctx);
+        ok(&mut app, &ctx);
+        assert!(app.ui.status.contains("document was reverted"));
+        assert_eq!(app.session.doc().unwrap().doc.layers, restored);
+        assert_eq!(undo_len(&app), steps);
+    }
+}
+
 /// The selected art takes each colour as it is picked; OK keeps the last as one undo step and
 /// Cancel puts the art back.
 #[test]
@@ -286,4 +409,122 @@ fn sampler_above_the_field_previews_and_cancel_restores_the_original() {
     assert_eq!(fill_hex(&app), "#00ff00");
     cancel(&mut app, &ctx);
     assert_eq!(fill_hex(&app), original);
+}
+
+#[test]
+fn the_artboard_picker_leaves_restored_artboards_unchanged() {
+    for accept in [true, false] {
+        let (mut app, ctx) = app();
+        app.run("artboard.new", json!({})).unwrap();
+        app.run("artboard.setProps", json!({"index": 1, "color": "#123456"})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("artboard-picker-revert");
+        app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
+        app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+        app.run("file.saveAs", json!({"path": dir.join("Art.vectorcraft")})).unwrap();
+        app.run("artboard.setProps", json!({"index": 1, "color": "#ff0000"})).unwrap();
+        app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
+        set_hex(&mut app, &ctx, "#abcdef");
+        assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
+
+        app.run("file.revert", json!({"confirmed": true})).unwrap();
+        let restored = artboard_color(&app);
+        assert_eq!(restored.map(|c| c.to_hex()).as_deref(), Some("#123456"));
+        let steps = undo_len(&app);
+        frame(&mut app, &ctx);
+        assert_eq!(artboard_color(&app), restored);
+        assert!(!app.session.in_interaction());
+        if accept {
+            ok(&mut app, &ctx);
+            assert!(app.ui.status.contains("document was reverted"));
+        } else {
+            app.begin_interaction("New drawing edit").unwrap();
+            cancel(&mut app, &ctx);
+            assert!(app.session.in_interaction());
+            app.session.cancel_interaction().unwrap();
+        }
+        assert_eq!(artboard_color(&app), restored);
+        assert_eq!(undo_len(&app), steps);
+
+        app.run("ui.colorPicker", json!({"artboard": 1})).unwrap();
+        set_hex(&mut app, &ctx, "#abcdef");
+        ok(&mut app, &ctx);
+        assert_eq!(artboard_color(&app).map(|c| c.to_hex()).as_deref(), Some("#abcdef"));
+    }
+}
+
+/// The picker keeps the document's canvas open under its modal layer (#10639): the canvas is not dimmed, so the live
+/// preview shows the true color, and the wheel over the canvas still scrolls the view.
+#[test]
+fn the_canvas_stays_open_under_the_picker() {
+    let step = |app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+    };
+    let (mut app, ctx) = app();
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    app.run("ui.colorPicker", json!({})).unwrap();
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    assert!(!app.color_dialogs.pickers.is_empty(), "the picker is open");
+    let at = app.canvas_view().unwrap().rect.left_top() + egui::vec2(20.0, 20.0);
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    }
+    let before = app.canvas_view().unwrap().center;
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..5 {
+        step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+    }
+    assert_ne!(app.canvas_view().unwrap().center, before, "the wheel over the canvas scrolls the view under the picker");
+    // A click on the canvas stays blocked: it does not reach the tool and clear the selection.
+    let selected = app.session.doc().unwrap().selection.clone();
+    let press =
+        |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
+    step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press(true)]);
+    step(&mut app, &ctx, vec![press(false)]);
+    step(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.doc().unwrap().selection, selected, "the click under the picker leaves the selection");
+}
+
+#[test]
+fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
+    // The front document keeps the working CMYK profile; the script's document is assigned another.
+    let (mut app, _ctx) = app();
+    assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
+    let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let [r, g, b] = cms::for_document(None, Some(cms::FOGRA52_CMYK)).display_rgb(&color);
+    assert_eq!(open.start, Srgba::rgb(r, g, b), "the picker shows the color through the script document's profile");
+    assert_ne!(open.start, srgba(&color), "the front document's profile shows the color differently");
+    let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    assert_eq!(inks.settings().cmyk, cms::FOGRA52_CMYK, "the CMYK fields and gamut use the script document's profile");
+}
+
+#[test]
+fn a_script_picker_in_an_rgb_document_fills_cmyk_fields_in_the_scripts_profile() {
+    // An RGB document can carry its own CMYK profile; the picker's CMYK fields convert through it.
+    let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
+    let fields = picker_cmyk(false, Some(&inks)).map(|c| c.settings().cmyk.clone());
+    assert_eq!(fields.as_deref(), Some(cms::FOGRA52_CMYK), "the script document's CMYK profile, in an RGB document too");
+    assert!(picker_cmyk(false, None).is_none(), "the front RGB document keeps the built-in CMYK fields");
+}
+
+#[test]
+fn a_script_picker_opens_an_rgb_color_as_its_rgb_fields_read_it() {
+    // The RGB fields read channel values in the working RGB profile, so the opening swatch matches them.
+    let inks = script_inks(&(Some(cms::WIDE_GAMUT_RGB.to_string()), None));
+    let color = Color::rgb(0.5, 0.3, 0.2);
+    let [r, g, b] = inks.display_rgb(&color);
+    assert_ne!(Srgba::rgb(r, g, b), srgba(&color), "the two RGB profiles show the color differently");
+    assert_eq!(srgba_in(&color, Some(&inks)), srgba(&color), "the opening color and the RGB fields use one profile");
 }

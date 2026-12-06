@@ -7,8 +7,8 @@ use vectorcraft_engine::Session;
 use super::super::tests_export::save_panel;
 use super::*;
 use crate::Services;
-use craft::ui::dialog::{DialogHost, DialogId};
-use craft::ui::patterns::form_dialogs::{HostedPdfExport, PdfExportWords};
+use craft::ui::dialog::{DialogHost, DialogId, HeldOk};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, HostedPdfExport, ParamDialog, PdfExportWords};
 
 type Log = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
@@ -285,6 +285,9 @@ fn save_summary_sees_a_deleted_flattener_preset() {
 /// dialog stays open: they are then refused, and nothing is written.
 #[test]
 fn save_summary_sees_a_removed_profile() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::save_summary_sees_a_removed_profile") {
+        return;
+    }
     use vectorcraft_color::cms;
     let name = "Summary Stamp CMYK";
     // The built-in CMYK profile's file renamed `name`: padded with spaces, which names drop.
@@ -425,6 +428,28 @@ fn confirm_runs_export_pdf_with_the_dialog_options() {
     let url = app.pending_url.take().expect("View PDF after Saving opens the file");
     assert!(url.starts_with("file:///") && url.ends_with("/tmp/out.pdf"), "the written file as a URL: {url}");
     assert!(app.ui.status.starts_with("Saved /tmp/out.pdf"), "{}", app.ui.status);
+}
+
+#[test]
+fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
+    let (mut app, written) = app();
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.5"})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    let error = app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap_err();
+    assert!(error.contains("original drawing"), "{error}");
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert!(written.borrow().is_empty());
+    assert_eq!(fget(&app, "compatibility"), "1.5");
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    let w = written.borrow();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].0, "/tmp/out.pdf");
+    assert_eq!(vectorcraft_pdf::import(&w[0].1).unwrap().artboards.len(), 3);
 }
 
 /// A Save PDF that fails keeps the dialog open (#6861); saving again, once it works, closes it.
@@ -693,6 +718,58 @@ fn a_settings_object_keeps_the_options_it_leaves_out() {
         assert!(r["error"].as_str().is_some_and(|e| e.contains("`bleed` must be an object of options")), "{bad}: {r}");
         assert_eq!(fields(&app), before, "{bad}");
     }
+}
+
+/// A dialog over Save PDF whose held OK the app accepted closes at the next pass. Until then `"top"` names Save PDF,
+/// so a Custom… flattener option and a settings object set on `"top"` reach it, but Save PDF is not confirmed or
+/// canceled.
+#[test]
+fn top_names_save_pdf_while_an_accepted_dialog_over_it_closes() {
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "Marked", "marks": {"trim": true, "offset": 9}})).unwrap();
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "preset": "Marked"})).unwrap();
+    pump(&mut app);
+    let pdf = pdf_id(&app);
+    let ctx = app.ui_ctx.clone().expect("a UI context");
+    let over = HostedParamDialog::new(&ctx, "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
+    let options = crate::dialogs::host::HeldOptions { parent: Some(pdf), cancel: None };
+    let over = crate::dialogs::host::open_held_with(&mut app, over, |_, _| Ok(()), options).unwrap();
+    assert!(!host(&app, |h, c| h.confirm_by_id(c, over)), "OK waits for the app's answer");
+    for _ in 0..2 {
+        crate::dialogs::host::pump(&mut app, &ctx);
+    }
+    assert_eq!(host(&app, |h, _| h.held_state(over)), Some(HeldOk::Accepted), "the app accepted the OK");
+
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
+    assert_eq!(job_flattener(&app).and_then(|f| f["lineArtPpi"].as_f64()), Some(600.0), "the Custom… option went to Save PDF");
+    // The id `ui.inspect` lists, a decimal string, names Save PDF too.
+    let r = dialog_request(&mut app, json!({"dialog": pdf.value().to_string(), "field": "flattener.gradientPpi", "value": 200}));
+    assert_eq!(r["result"]["id"], json!(pdf.value().to_string()), "the reply is the dialog set: {r}");
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(200.0), "the listed id names Save PDF");
+    // `field` beside `fields` is refused before any option changes.
+    let mixed = json!({"dialog": pdf.value().to_string(), "field": "flattener.gradientPpi", "value": 300, "fields": []});
+    assert_eq!(dialog_request(&mut app, mixed)["ok"], false);
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(200.0), "a refused request changes nothing");
+    // An unknown key is refused before any option changes.
+    let extra = json!({"dialog": pdf.value().to_string(), "field": "flattener.gradientPpi", "value": 300, "choice": "x"});
+    assert_eq!(dialog_request(&mut app, extra)["ok"], false);
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(200.0), "an unknown key changes nothing");
+    // A `null` `fields` is omitted.
+    let omitted = json!({"dialog": "top", "field": "flattener.gradientPpi", "value": 250, "fields": null});
+    assert_eq!(dialog_request(&mut app, omitted)["ok"], true);
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(250.0), "a null `fields` is omitted");
+    dialog_set(&mut app, "marks", json!({"weight": 0.5}));
+    assert_eq!((fget(&app, "marks.trim"), fget(&app, "marks.offset"), fget(&app, "marks.weight")), (json!(true), json!(9.0), json!(0.5)));
+    // Save PDF cannot be answered while the dialog over it closes: a set that would confirm it changes nothing, and a
+    // cancel leaves the accepted answer in place.
+    let confirm = json!({"dialog": "top", "field": "marks", "value": {"weight": 2.0}, "action": "confirm"});
+    assert_eq!(dialog_request(&mut app, confirm)["ok"], false);
+    assert_eq!(fget(&app, "marks.weight"), json!(0.5), "a refused answer sets no field");
+    let (req, _) = craft::automation::ControlRequest::new("ui.dialog.cancel", json!({"dialog": pdf.value()}));
+    let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.cancel answered later") };
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(host(&app, |h, _| h.held_state(over)), Some(HeldOk::Accepted), "the dialog over it keeps the accepted answer");
+    assert!(is_open(&app), "Save PDF stays open");
 }
 
 /// The preset editor's settings objects keep the options they leave out too.
@@ -1149,4 +1226,18 @@ fn the_range_bleed_and_subset_fields_are_named() {
             assert!(names.iter().any(|n| n == name), "{section}: {name} in {names:?}");
         }
     }
+}
+
+/// `ui.pdfPresetDialog` opens the preset editor whose `key` its params text names, as `ui.inspect` lists it.
+#[test]
+fn preset_editor_params_text_names_the_dialog_key_ui_inspect_lists() {
+    const COMMAND: &str = "ui.pdfPresetDialog";
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let (mut app, _) = app();
+    app.run(COMMAND, json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, PDF_KEY);
+    assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
 }

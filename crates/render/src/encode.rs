@@ -53,6 +53,8 @@ pub struct RasterExportOptions {
     pub quality: u8,
     /// WebP: lossless (`true`), or lossy at [`Self::quality`].
     pub webp_lossless: bool,
+    /// WebP: the sRGB profile in an `ICCP` chunk.
+    pub webp_embed_icc: bool,
     /// JPEG colour model, coding and profile.
     pub jpeg: jpeg::JpegOptions,
     /// PNG-8 and GIF: the colour reduction (also BMP's at 1, 4 and 8 bits).
@@ -79,6 +81,7 @@ impl Default for RasterExportOptions {
             interlaced: false,
             quality: 90,
             webp_lossless: true,
+            webp_embed_icc: true,
             jpeg: jpeg::JpegOptions::default(),
             palette: quantize::PaletteOptions::default(),
             tiff: tiff::TiffOptions::default(),
@@ -128,7 +131,7 @@ impl RasterExportOptions {
                 };
                 jpeg::encode(&px, img.width, img.height, self.quality, Some(self.ppi), &self.jpeg)
             }
-            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality)),
+            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc),
             RasterFormat::Png8 | RasterFormat::Gif => {
                 let ix = quantize::quantize(&img.to_straight(), img.width, img.height, &self.palette);
                 match format {
@@ -188,8 +191,14 @@ pub fn on_white(p: &[u8; 4]) -> [u8; 3] {
 }
 
 /// WebP: lossless (`VP8L`) when `lossy_quality` is `None`, else lossy (`VP8 `, with an `ALPH`
-/// chunk when some pixels are not opaque) at that quality 0–100.
-pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>) -> Result<Vec<u8>, String> {
+/// chunk when some pixels are not opaque) at that quality 0–100. With `embed_icc` the file is
+/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk.
+pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -> Result<Vec<u8>, String> {
+    let icc = if embed_icc {
+        Some(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).map_err(|e| format!("WebP colour profile: {e}"))?.to_vec())
+    } else {
+        None
+    };
     let src = craft_image_codecs::Image::from_raw(
         img.width,
         img.height,
@@ -197,10 +206,12 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>) -> Result<Vec<u8>,
         craft_image_codecs::SampleType::U8,
         img.to_straight(),
     )
-    .map_err(|e| format!("WebP encoding failed: {e}"))?;
+    .map_err(|e| format!("WebP encoding failed: {e}"))?
+    .with_icc(icc);
     let opts = craft_image_codecs::EncodeOptions {
         webp_lossless: lossy_quality.is_none(),
         webp_quality: lossy_quality.unwrap_or(100).min(100),
+        embed_icc,
         ..craft_image_codecs::EncodeOptions::default()
     };
     let file = craft_image_codecs::encode(&src, craft_image_codecs::Format::WebP, &opts).map_err(|e| format!("WebP encoding failed: {e}"))?;
@@ -241,6 +252,22 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
     let symbols = doc.symbol_boxes();
     doc.layers.iter().fold(None, |acc, l| vectorcraft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+}
+
+/// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
+/// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
+/// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
+/// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
+pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
+    let r = doc.artboards.first().map(|a| a.rect).or_else(|| art_bounds(doc))?;
+    let scale = f64::from(max_side) / r.width().max(r.height());
+    crate::raster_size(r, scale).ok()?;
+    Some(Renderer::new().render_region(doc, r, scale, false))
+}
+
+/// [`first_artboard`] as a PNG.
+pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8>>, String> {
+    first_artboard(doc, max_side).map(|img| img.to_png()).transpose()
 }
 
 /// Bounds of the art an export draws ([`art_bounds`]) that is on artboard rectangle `rect`: each

@@ -1,4 +1,4 @@
-use super::bounds::{cull_bounds, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
@@ -453,7 +453,7 @@ impl Renderer {
         let rfx = effects::raster_effects(&paints.appearance.effects);
         // Document-space reach of the painted geometry (strokes, arrowheads…).
         let outset = n.appearance.outset();
-        let reach = g.bounding_box().inflate(outset, outset);
+        let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
         let bounds = rasterize_bounds(f.symbols, n, &rfx);
         // Under Rasterize the content reaches as far as its fills' and strokes' raster effects paint.
         let reach = bounds.map_or(reach, |b| reach.union(b));
@@ -488,9 +488,9 @@ impl Renderer {
         // A placed document whose effects make no art of their own (raster effects and color
         // adjustments, which Outline mode does not draw) shows its box crossed as without effects
         // ([`Self::draw_placed`]). Effects that change geometry (plug-in effects among them,
-        // [`effects::is_geometry`]), 3D and Pathfinder make art from
-        // the file's art, which is drawn; Crop Marks and Vector Halftone draw the placed document
-        // itself among their art.
+        // [`effects::is_geometry`]), 3D and Pathfinder make art from the crossed box, which the
+        // frame gives as the placed document's art ([`Self::cross_placed`]), and that art is drawn;
+        // Crop Marks and Vector Halftone draw the placed document itself among their art.
         if let NodeKind::PlacedDocument(p) = &a.kind
             && self.crosses_placed(f)
             && !effects::has_geometry(&a.appearance.effects)
@@ -715,7 +715,7 @@ impl Renderer {
         let art = match effects::crop_marks_art(a)
             .or_else(|| crate::addons::halftone::art(doc, a))
             .or_else(|| {
-                let art = effects::revolve_art_in(Some(doc), a).or_else(|| effects::solid_art_in(Some(doc), a));
+                let art = effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a));
                 self.stats.three_d_built += usize::from(art.is_some());
                 three_d |= art.is_some();
                 art
@@ -1142,6 +1142,7 @@ mod tests {
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
             opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
             ink: Ink::Display,
             output: Affine::IDENTITY,
             plates: None,

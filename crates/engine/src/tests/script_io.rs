@@ -19,7 +19,7 @@ fn folder(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("vc-script-io-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
-    std::fs::canonicalize(&base).unwrap()
+    crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap())
 }
 
 fn write(path: &Path, bytes: &[u8]) {
@@ -746,6 +746,29 @@ fn a_grants_change_waits_for_a_held_lock_a_bounded_number_of_tries() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A grants lock that is dropped frees the grants file while a copy of its handle is open, as a
+/// child process that is starting holds one: the next change takes the lock without waiting.
+#[test]
+fn a_dropped_grants_lock_frees_the_file_while_a_copy_of_its_handle_is_open() {
+    use crate::script::files::{GRANTS_FILE, WHILE_GRANTS_LOCKED, lock_store, revoke_grants};
+    let base = folder("grants-lock-copied");
+    let data = base.join("settings/Script Data");
+    let grant = json!({"script": "/s.jsx", "sha256": "0", "code": [], "path": "/p", "write": false, "folder": false});
+    write(&base.join("settings").join(GRANTS_FILE), json!({"version": 1, "grants": [grant]}).to_string().as_bytes());
+    let lock = lock_store(&base.join("settings").join(GRANTS_FILE)).unwrap();
+    let copy = lock.file().try_clone().unwrap();
+    drop(lock);
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = waits.clone();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || counted.set(counted.get() + 1))));
+    let revoked = revoke_grants(&data, None, None);
+    WHILE_GRANTS_LOCKED.set(None);
+    assert_eq!(revoked.map_err(|e| e.kind()), Ok(1), "a dropped lock is free");
+    assert_eq!(waits.get(), 0, "it is taken without waiting");
+    drop(copy);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `rename` of a file an earlier run wrote names both its old and its new path in `written`.
 #[test]
 fn a_renamed_file_names_its_old_and_new_paths_in_written() {
@@ -997,6 +1020,7 @@ fn script_file_alias_is_not_left_behind_a_folder_replaced_by_a_link() {
 /// Where a hidden file is not one whose name starts with a dot, setting `hidden` and `createAlias`
 /// set `error` and change nothing.
 #[cfg(not(unix))]
+// test-lint: allow never-run Windows only (not Unix); CI runs tests on Linux and FreeBSD
 #[test]
 fn script_file_hidden_and_aliases_are_refused_off_unix() {
     let base = folder("hiddenoff");
@@ -1614,6 +1638,7 @@ fn script_file_rename_does_not_take_the_settings_folders_name() {
 /// Where case does not matter, a folder named in another case is still the folder that holds the
 /// settings folder, or the settings folder itself: it is not renamed or removed.
 #[cfg(any(windows, target_os = "macos"))]
+// test-lint: allow never-run needs a case-insensitive file system (Windows, macOS); CI runs tests on Linux and FreeBSD
 #[test]
 fn script_file_rename_does_not_move_the_settings_folder_named_in_another_case() {
     let base = folder("moveupcase");
@@ -1637,6 +1662,7 @@ fn script_file_rename_does_not_move_the_settings_folder_named_in_another_case() 
 /// Where case does not matter, a folder renamed under its name in another case still moves the open
 /// objects of the files in it: changes are written under the new name, not lost at the old one.
 #[cfg(any(windows, target_os = "macos"))]
+// test-lint: allow never-run needs a case-insensitive file system (Windows, macOS); CI runs tests on Linux and FreeBSD
 #[test]
 fn script_file_rename_of_a_folder_named_in_another_case_moves_its_open_files() {
     let base = folder("renamecase");

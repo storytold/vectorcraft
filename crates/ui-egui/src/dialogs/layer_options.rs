@@ -7,9 +7,11 @@
 //! `#rrggbb`), `template`, `locked`, `visible`, `printable`, `preview`, `dimImages` and
 //! `dimPercent`. OK runs `layer.setProps`, `layer.new` or `layer.newSublayer`. For several rows
 //! the dialog shows the first row's settings, and OK sends only the ones set in the dialog.
+//! Existing rows keep their stored names unless Name is edited; unchanged approval adds no Undo step.
 
 use std::cell::RefCell;
 
+use craft::behavior::CancelReason;
 // PLAN: `craft::color_ui` and `craft::theme` need the `craft` facade (feature `color-ui`) in ui-egui's Cargo.toml, which has only `craft-ui`; the owner of the craft-libs pin adds it.
 use craft::color_ui::ui::{ChosenColor, ColorChoice, NamedColor};
 use craft::theme::Srgba;
@@ -71,6 +73,8 @@ pub(crate) struct LayerOptionsValue {
     ids: Vec<u64>,
     /// The fields set in the dialog, by its controls or `ui.dialog.set`.
     set: Vec<&'static str>,
+    /// While a typed percentage runs: whether the percentage was set in the dialog when the typing began.
+    dim_set_before_typing: Option<bool>,
     opened: Option<Opened>,
 }
 
@@ -92,6 +96,7 @@ impl Default for LayerOptionsValue {
             mode: "edit",
             ids: Vec::new(),
             set: Vec::new(),
+            dim_set_before_typing: None,
             opened: None,
         }
     }
@@ -327,7 +332,9 @@ fn flag_row(ui: &mut egui::Ui, v: &mut LayerOptionsValue, key: &'static str, tex
 fn body(ui: &mut egui::Ui, v: &mut LayerOptionsValue, requested: &RefCell<Option<ColorRequest>>) {
     if v.shows("name") {
         Field::new(tl!("Name:")).id_salt("name").show(ui, |ui, _| {
-            TextField::new(tl!("Name:"), Bind::bound(&mut v.name)).show(ui);
+            if TextField::new(tl!("Name:"), Bind::bound(&mut v.name)).show(ui).value().is_some() {
+                v.mark("name");
+            }
         });
     }
     if v.layer {
@@ -359,9 +366,21 @@ fn body(ui: &mut egui::Ui, v: &mut LayerOptionsValue, requested: &RefCell<Option
                         .unit_kind(UnitKind::Percent)
                         .enabled(v.dim_images)
                         .show(ui);
-                    if let Some(Some(percent)) = field.edit.value().copied() {
+                    let events = &field.edit.events;
+                    if events.began() {
+                        v.dim_set_before_typing = Some(v.is_set("dimPercent"));
+                    }
+                    if let Some(Some(percent)) = events.landed().copied() {
                         v.dim_percent = percent;
                         v.mark("dimPercent");
+                    }
+                    // A user rollback restores the percentage's mark; other cancels keep the host's mark.
+                    if events.ended().is_some() {
+                        if matches!(events.cancel_reason(), Some(CancelReason::Escape | CancelReason::Blur)) && v.dim_set_before_typing == Some(false)
+                        {
+                            v.set.retain(|field| *field != "dimPercent");
+                        }
+                        v.dim_set_before_typing = None;
                     }
                 });
             }
@@ -379,7 +398,7 @@ fn body(ui: &mut egui::Ui, v: &mut LayerOptionsValue, requested: &RefCell<Option
 /// so each row keeps its own values for the rest.
 pub(crate) fn params(v: &LayerOptionsValue) -> (&'static str, Value) {
     let mut p = serde_json::Map::new();
-    if !v.many {
+    if !v.many && (v.mode != "edit" || v.is_set("name")) {
         p.insert("name".into(), json!(v.name));
     }
     p.insert("visible".into(), json!(v.visible));
@@ -415,6 +434,8 @@ pub(crate) struct LayerOptionsDialog {
     reverts: u64,
     open: bool,
     value: LayerOptionsValue,
+    /// Unchanged approval is not an edit, even though the engine command records one.
+    opening_params: Value,
     held: HeldAnswer<LayerOptionsValue>,
     /// The value the held OK was refused for: the reason shows until it changes.
     refused_at: Option<LayerOptionsValue>,
@@ -425,12 +446,14 @@ pub(crate) struct LayerOptionsDialog {
 impl LayerOptionsDialog {
     /// The dialog over `value`.
     fn new(document: u64, reverts: u64, value: LayerOptionsValue) -> Self {
+        let opening_params = params(&value).1;
         LayerOptionsDialog {
             id: dialog_id(KEY),
             document,
             reverts,
             open: true,
             value,
+            opening_params,
             held: HeldAnswer::new(),
             refused_at: None,
             color_request: None,
@@ -553,7 +576,10 @@ impl StackDialog for LayerOptionsDialog {
         }
         let rejects = || FieldRefusal::Rejects(&value).message(field);
         match key {
-            "name" => v.name = value.as_str().ok_or_else(rejects)?.to_owned(),
+            "name" => {
+                v.name = value.as_str().ok_or_else(rejects)?.to_owned();
+                v.mark("name");
+            }
             "color" => v.set_color_text(value.as_str().ok_or_else(rejects)?).ok_or_else(rejects)?,
             "dimPercent" => {
                 v.dim_percent = value.as_f64().filter(|p| p.is_finite()).ok_or_else(rejects)?;
@@ -583,9 +609,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     // The closed dialog's answer was run when OK was filed.
     let _ = dialogs.with(|host| host.take::<LayerOptionsDialog>());
-    let Some((document, reverts, value)) = dialogs.with(|host| {
+    let Some((document, reverts, value, opening_params)) = dialogs.with(|host| {
         let dialog = host.get_mut::<LayerOptionsDialog>()?;
-        Some((dialog.document, dialog.reverts, dialog.take_filed()?))
+        Some((dialog.document, dialog.reverts, dialog.take_filed()?, dialog.opening_params.clone()))
     }) else {
         return;
     };
@@ -603,7 +629,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             Err(Label::from("exit isolation mode first"))
         }
         _ => {
-            if let Err(e) = app.run(cmd, p) {
+            let targets_exist = app.session.active().is_some_and(|st| value.ids.iter().all(|id| st.doc.node(NodeId(*id)).is_some()));
+            if (cmd != "layer.setProps" || p != opening_params || !value.set.is_empty() || !targets_exist)
+                && let Err(e) = app.run(cmd, p)
+            {
                 app.status(e);
             }
             Ok(())
@@ -664,6 +693,191 @@ mod tests {
         dialogs.with(|host| host.confirm_by_id(&ctx, id));
     }
 
+    /// Accepting displayed labels must not turn generated object names into stored names, or
+    /// add an edit when the user accepts an existing layer's unchanged options.
+    #[test]
+    fn normal_unchanged_ok_preserves_names_document_and_history() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        for xml_id in [false, true] {
+            for kind in ["text", "path", "layer"] {
+                let mut app = app();
+                if xml_id {
+                    app.session.prefs.identify_objects_by = "xmlId".into();
+                }
+                let id = match kind {
+                    "text" => app.run("text.create", json!({"x": 10, "y": 30, "text": "Opening words"})).unwrap()["id"].as_u64().unwrap(),
+                    "path" => app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap(),
+                    _ => app.session.active().unwrap().doc.layers[0].id.0,
+                };
+                let before = app.session.active().unwrap().doc.clone();
+                let revision = app.session.active().unwrap().revision;
+                let undo = app.session.active().unwrap().history.undo.len();
+                if kind != "layer" {
+                    assert_eq!(before.node(NodeId(id)).unwrap().name, None);
+                }
+                let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+                panel.room(egui::vec2(800.0, 900.0));
+                panel.app().run("ui.layerOptions", json!({"id": id})).unwrap();
+                panel.frame();
+                panel.click_role("Name:", Role::TEXT_INPUT);
+                panel.click("OK");
+                panel.frame();
+                panel.frame();
+                {
+                    let app = panel.app();
+                    assert!(!app.any_dialog_open());
+                    let st = app.session.active().unwrap();
+                    assert_eq!(st.doc, before, "{kind}, XML ID: {xml_id}");
+                    assert_eq!(st.revision, revision);
+                    assert_eq!(st.history.undo.len(), undo);
+                }
+                if kind == "text" {
+                    panel.app().run("text.setText", json!({"id": id, "text": "Later words"})).unwrap();
+                    let app = panel.app();
+                    let node = app.session.active().unwrap().doc.node(NodeId(id)).unwrap();
+                    assert_eq!(node.name, None);
+                    assert_eq!(node.display_name(), "Later words", "the Layers label still follows the text");
+                }
+            }
+        }
+    }
+
+    /// A deliberate Name edit may assign even the generated caption; clearing it still means
+    /// removing the explicit name. Cancel and changes to other options preserve the name.
+    #[test]
+    fn normal_name_edits_other_options_and_cancel_keep_their_intended_effects() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+        for cancel in [false, true] {
+            let mut app = app();
+            let id = app.run("text.create", json!({"x": 10, "y": 30, "text": "Opening words"})).unwrap()["id"].as_u64().unwrap();
+            let original = app.session.active().unwrap().doc.clone();
+            let undo = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(800.0, 900.0));
+            panel.app().run("ui.layerOptions", json!({"id": id})).unwrap();
+            panel.frame();
+            panel.click_role("Name:", Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+            panel.type_text("Opening words");
+            panel.click(if cancel { "Cancel" } else { "OK" });
+            panel.frame();
+            panel.frame();
+            {
+                let app = panel.app();
+                let st = app.session.active().unwrap();
+                assert!(!app.any_dialog_open());
+                assert_eq!(st.history.undo.len(), undo + usize::from(!cancel));
+                if cancel {
+                    assert_eq!(st.doc, original);
+                } else {
+                    assert_eq!(st.doc.node(NodeId(id)).unwrap().name.as_deref(), Some("Opening words"));
+                }
+            }
+            if !cancel {
+                panel.app().run("edit.undo", json!({})).unwrap();
+                assert_eq!(panel.app().session.active().unwrap().doc, original);
+            }
+            panel.app().run("ui.layerOptions", json!({"id": id})).unwrap();
+            panel.frame();
+            panel.click("Lock");
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            let app = panel.app();
+            let st = app.session.active().unwrap();
+            let node = st.doc.node(NodeId(id)).unwrap();
+            assert!(node.locked);
+            assert_eq!(node.name, None, "a different option does not store the generated caption");
+            assert_eq!(st.history.undo.len(), undo + 1);
+        }
+    }
+
+    #[test]
+    fn explicit_automation_can_name_the_generated_caption_or_clear_a_name() {
+        let mut app = app();
+        let id = app.run("text.create", json!({"x": 10, "y": 30, "text": "Opening words"})).unwrap()["id"].as_u64().unwrap();
+        app.run("ui.layerOptions", json!({"id": id})).unwrap();
+        set(&mut app, "name", json!("Opening words"));
+        ok(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.node(NodeId(id)).unwrap().name.as_deref(), Some("Opening words"));
+        app.run("ui.layerOptions", json!({"id": id})).unwrap();
+        set(&mut app, "name", json!(""));
+        ok(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.node(NodeId(id)).unwrap().name, None);
+        app.run("ui.layerOptions", json!({"id": id})).unwrap();
+        app.run("layer.setProps", json!({"ids": [id], "name": "Newer name"})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        ok(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.node(NodeId(id)).unwrap().name.as_deref(), Some("Newer name"));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "unchanged approval keeps an external rename");
+    }
+
+    #[test]
+    fn normal_multi_row_approval_preserves_mixed_names_and_options() {
+        use crate::tests::panel_harness::Panel;
+        let mut app = app();
+        let a = app.run("text.create", json!({"x": 10, "y": 30, "text": "Opening words"})).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("layer.setProps", json!({"ids": [b], "name": "Named path", "locked": true})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let revision = app.session.active().unwrap().revision;
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(800.0, 900.0));
+        panel.app().run("ui.layerOptions", json!({"ids": [a, b]})).unwrap();
+        panel.frame();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        let app = panel.app();
+        assert!(!app.any_dialog_open());
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.revision, revision);
+        assert_eq!(st.history.undo.len(), undo);
+    }
+
+    #[test]
+    fn explicit_settings_still_override_changes_made_while_options_are_open() {
+        let mut app = app();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("ui.layerOptions", json!({"id": id})).unwrap();
+        app.run("layer.setProps", json!({"ids": [id], "locked": true})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        set(&mut app, "locked", json!(false));
+        ok(&mut app);
+        let st = app.session.active().unwrap();
+        assert!(!st.doc.node(NodeId(id)).unwrap().locked);
+        assert_eq!(st.history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked);
+    }
+
+    #[test]
+    fn unchanged_approval_of_a_deleted_row_still_reports_the_command_error() {
+        let mut app = app();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("ui.layerOptions", json!({"id": id})).unwrap();
+        app.run("edit.clear", json!({"ids": [id]})).unwrap();
+        assert!(app.session.active().unwrap().doc.node(NodeId(id)).is_none());
+        let before = app.session.active().unwrap().doc.clone();
+        let revision = app.session.active().unwrap().revision;
+        let undo = app.session.active().unwrap().history.undo.len();
+        let expected = app.session.execute("layer.setProps", &json!({"ids": [id]})).unwrap_err().to_string();
+        app.ui.status.clear();
+        ok(&mut app);
+        assert!(!app.any_dialog_open());
+        assert_eq!(app.ui.status, expected);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc, before);
+        assert_eq!(st.revision, revision);
+        assert_eq!(st.history.undo.len(), undo);
+    }
+
     /// Explicit object ids must not silently disappear or fall back to the highlighted row.
     #[test]
     fn invalid_layer_options_targets_do_not_open_a_partial_dialog() {
@@ -698,6 +912,72 @@ mod tests {
         assert_eq!(n.display_name(), "Sky");
         assert!(matches!(n.kind, NodeKind::Layer { color: LayerColor::Custom([0, 255, 0]), dim_images: Some(30), preview: false, .. }));
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
+    }
+
+    /// Leaving the Dim Images percentage on text that is not a number cancels the typing: the field goes back to the
+    /// percentage it had before it, and for several layers OK still leaves each layer's own percentage alone.
+    #[test]
+    fn a_canceled_dim_percentage_restores_it_and_sends_nothing_for_several_layers() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+        for many in [false, true] {
+            let mut app = app();
+            app.run("layer.new", json!({})).unwrap();
+            let ids: Vec<u64> = app.session.active().unwrap().doc.layers.iter().map(|l| l.id.0).collect();
+            for (id, percent) in ids.iter().zip([30, 70]) {
+                app.run("layer.setProps", json!({"ids": [id], "dimImages": percent})).unwrap();
+            }
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(800.0, 900.0));
+            let edited = if many { ids.clone() } else { vec![ids[0]] };
+            panel.app().run("ui.layerOptions", json!({"ids": edited})).unwrap();
+            panel.frame();
+            let state = |panel: &Panel| {
+                let app = panel.app();
+                (fields(&app), current_params(&app))
+            };
+            let before = state(&panel);
+            panel.click_role("Dim Images to:", Role::SPIN_BUTTON);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("45");
+            assert_ne!(state(&panel).0, before.0, "typing proposes a percentage");
+            panel.type_text("x");
+            panel.key(Key::Tab, Modifiers::NONE);
+            panel.frame();
+            assert!(panel.app().any_dialog_open(), "leaving the field keeps the dialog open");
+            assert_eq!(state(&panel), before, "leaving the field on text that is not a number restores the percentage, several layers: {many}");
+        }
+    }
+
+    /// An outside percentage replaces a running edit and stays marked for every layer on OK.
+    #[test]
+    fn an_outside_dim_percentage_survives_a_running_edit() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        let mut app = app();
+        app.run("layer.new", json!({})).unwrap();
+        let ids: Vec<u64> = app.session.active().unwrap().doc.layers.iter().map(|l| l.id.0).collect();
+        for (id, percent) in ids.iter().zip([30, 70]) {
+            app.run("layer.setProps", json!({"ids": [id], "dimImages": percent})).unwrap();
+        }
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(800.0, 900.0));
+        panel.app().run("ui.layerOptions", json!({"ids": ids})).unwrap();
+        panel.frame();
+        panel.click_role("Dim Images to:", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("45");
+        set(&mut panel.app(), "dimPercent", json!(60));
+        let assigned = current_params(&panel.app());
+        panel.frame();
+        assert_eq!(current_params(&panel.app()), assigned, "the host's percentage stays marked after cancellation");
+        ok(&mut panel.app());
+        for id in ids {
+            assert!(matches!(layer(&panel.app(), NodeId(id)).kind, NodeKind::Layer { dim_images: Some(60), .. }), "OK applies the host's percentage");
+        }
     }
 
     #[test]
@@ -986,5 +1266,21 @@ mod tests {
         set(&mut app, "name", json!("Fresh Draft"));
         ok(&mut app);
         assert_eq!(app.session.active().unwrap().doc.node(layer).unwrap().display_name(), "Fresh Draft");
+    }
+
+    /// `ui.layerOptions` and `ui.newLayer` open the dialog whose `key` their params text names, as `ui.inspect`
+    /// lists it.
+    #[test]
+    fn layer_options_params_text_names_the_dialog_key_ui_inspect_lists() {
+        for (command, arguments) in [("ui.layerOptions", json!({})), ("ui.newLayer", json!({})), ("ui.newLayer", json!({"sublayer": true}))] {
+            let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+            let mut app = app();
+            app.run(command, arguments).unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            let ui = crate::control::inspect(&app, &ctx);
+            let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+            assert_eq!(key, KEY);
+            assert!(doc.contains(&format!("dialog `{key}`")), "{command} opens `{key}`, which its params text does not name");
+        }
     }
 }

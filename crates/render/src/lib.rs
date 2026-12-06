@@ -5,6 +5,7 @@
 //! (multiple fills/strokes, opacity, blend modes, stroke alignment, dashes), clip groups,
 //! gradients, images and text (via `vectorcraft-text` glyph outlines).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 mod brush_fx;
@@ -46,7 +47,7 @@ pub use effects::stroke::width_outline;
 pub use fx::pinned_appearance_for_geometry_edit;
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::render_pattern_swatch;
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
@@ -182,6 +183,9 @@ pub struct Renderer {
     /// ([`lru::MEASURED_BUDGET`]).
     measured_bytes: usize,
     measured_budget: usize,
+    /// [`Renderer::changed`] measured through this renderer since its last frame began or since
+    /// [`Renderer::finish_measurement_only`] last aged its caches.
+    measuring: bool,
     /// The export bounds of the objects measured without their hidden members
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
     /// let go when a frame ends.
@@ -294,7 +298,9 @@ mod renderer;
 mod text_geom;
 mod threads;
 
-pub use bounds::{drawn_bounds, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage};
+pub use bounds::{
+    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, painted_bounds, painted_bounds_with, rasterize_stage,
+};
 pub use frame::FrameStats;
 use frame::{
     ClipEntry, ClipPaintEntry, Frame, FxArtEntry, GeomEntry, PlacedEntry, PlacedKey, PtrHasher, PtrMap, SliceEntry, StrokeEntry, StrokeKey,
@@ -304,9 +310,9 @@ use frame::{
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
 pub use node_checks::draws_plugin_effects;
-use node_checks::holds_plugin_effect;
 #[cfg(test)]
 use node_checks::painted_items;
+use node_checks::{holds_placed_document, holds_plugin_effect};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;

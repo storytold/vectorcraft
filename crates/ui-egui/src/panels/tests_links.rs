@@ -203,6 +203,20 @@ fn opening_the_panel_on_the_selected_image_leaves_another_document_alone() {
     assert_eq!(h.state().ui.links.show, None, "the request is dropped");
 }
 
+/// A Show filter that hides every image titles the empty panel "No matching images", since the
+/// document still holds images; "No images" stays for a document with none.
+#[test]
+fn a_filter_that_hides_every_image_says_no_matching_images() {
+    let dir = Folder::new("empty-filter-title");
+    let (app, _, _) = app(&dir);
+    let mut h = rig(app);
+    command(&mut h, "ui.links.show", json!({"show": "missing"}));
+    assert!(shown(&h, "No matching images"), "Show Missing with nothing missing");
+    assert!(!shown(&h, "No images"), "the document holds two images");
+    command(&mut h, "ui.links.show", json!({"show": "all"}));
+    assert!(shown(&h, "linked.png") && !shown(&h, "No matching images"), "Show All lists the rows");
+}
+
 /// A frame that fetches nothing keeps the stored rows and Link Info as they are, without a copy; the
 /// two-second recheck, another first selected image and an edit each store a new cache.
 #[test]
@@ -287,10 +301,10 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     let row = list["links"].as_array().unwrap().iter().find(|r| r["name"] == "inside.png").unwrap_or_else(|| panic!("{list}")).clone();
     assert_eq!(row["owner"]["kind"], "symbol", "{list}");
     let mut h = Panel::new(app, super::links::show);
-    assert!(h.shows("20 × 20 px"), "Link Info of the selected image in the layers");
+    assert!(h.label_has_value("Dimensions", "20 × 20 px"), "Link Info of the selected image in the layers");
     h.click_with("inside.png", egui::Modifiers::NONE);
     assert!(selected(&h.app()).is_empty(), "the canvas can't select it");
-    assert!(h.shows("30 × 20 px"), "Link Info of the symbol's image");
+    assert!(h.label_has_value("Dimensions", "30 × 20 px"), "Link Info of the symbol's image");
     // Copy Info without ids copies the row picked in the panel.
     assert!(crate::menus::enabled(&h.app(), "links.copyInfo"));
     assert_eq!(h.app().run("links.copyInfo", json!({})).unwrap()["text"], "inside.png");
@@ -302,13 +316,13 @@ fn a_link_inside_a_symbol_is_listed_and_picked_in_the_panel() {
     h.advance(1.0);
     h.click_with("layer.png", egui::Modifiers::COMMAND);
     assert!(selected(&h.app()).is_empty());
-    assert!(h.shows("30 × 20 px"), "the symbol's image is still picked");
+    assert!(h.label_has_value("Dimensions", "30 × 20 px"), "the symbol's image is still picked");
     h.app().run("select.set", json!({"ids": [layer]})).unwrap();
     h.frame();
-    assert!(h.shows("20 × 20 px"));
+    assert!(h.label_has_value("Dimensions", "20 × 20 px"));
     h.app().run("select.set", json!({"ids": []})).unwrap();
     h.frame();
-    assert!(!h.shows("30 × 20 px") && !h.shows("20 × 20 px"), "nothing is picked");
+    assert!(!h.label_has_value("Dimensions", "30 × 20 px") && !h.label_has_value("Dimensions", "20 × 20 px"), "nothing is picked");
     // Go To clears the selection and says the link has no place on the canvas.
     h.app().run("select.set", json!({"ids": [layer]})).unwrap();
     super::links::go_to(&mut h.app(), row["id"].as_u64().unwrap());
@@ -389,6 +403,31 @@ fn a_row_in_a_stored_brushs_art_finds_its_object() {
     let found = super::links::stored_objects(doc, [row].into());
     assert_eq!(found.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [row]);
     assert!(matches!(found[0].1.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", found[0].1.kind);
+}
+
+/// The rows of a linked and an embedded image in the layer tree find their objects, and their
+/// thumbnails show the images.
+#[test]
+fn the_rows_of_images_in_the_layer_tree_have_thumbnails() {
+    use craft::ui::primitives::textures::{ThumbRender, ThumbRequest, ThumbSource as _};
+    let dir = Folder::new("tree-thumbs");
+    let (app, linked, embedded) = app(&dir);
+    let h = rig(app);
+    let st = h.state().session.active().unwrap();
+    let doc = std::sync::Arc::new(st.doc.clone());
+    let cache = std::sync::Arc::clone(&h.state().ui.links.cache);
+    let thumbs = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
+    let request = ThumbRequest::for_cell(24.0, 1.0);
+    for id in [linked, embedded] {
+        let node = cache.row_node(&doc, vectorcraft_doc::NodeId(id)).unwrap_or_else(|| panic!("row {id} finds its object"));
+        assert!(matches!(node.kind, vectorcraft_doc::NodeKind::Image(_)), "{:?}", node.kind);
+        let key = super::layers::NodeThumb { uid: st.uid, node: vectorcraft_doc::NodeId(id) };
+        match thumbs.render(&key, &request) {
+            ThumbRender::Ready(img) => assert!(img.pixels.iter().any(|p| p.a() > 0), "row {id}'s thumbnail shows the image"),
+            ThumbRender::Later(_) => {}
+            _ => panic!("row {id}'s thumbnail is blank"),
+        }
+    }
 }
 
 #[test]
@@ -643,6 +682,94 @@ fn placement_options_dialog_sets_the_options() {
 }
 
 #[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_changes() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-selection");
+    let (app, first, _) = app(&dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    let placement = |app: &mut VectorcraftApp, id: u64| app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"].clone();
+    let second_before = placement(&mut app, second);
+
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+
+    assert_eq!(placement(&mut app, second), second_before, "the image selected after the dialog opened keeps its options");
+    assert_eq!(placement(&mut app, first)["preserve"], json!("fit"), "OK applies to the image the dialog opened on");
+}
+
+/// Two linked images, the first with preserve `fill` and the second with `bounds`, in a window.
+fn two_links(dir: &Folder) -> (VectorcraftApp, u64, u64) {
+    let (app, first, _) = app(dir);
+    let mut app = crate::testing::windowed(app);
+    let c = dir.file("second.png", &png(60, 40));
+    let second = app.run("file.place", json!({"path": c, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+    app.run("links.placementOptions", json!({"ids": [first], "preserve": "fill"})).unwrap();
+    app.run("links.placementOptions", json!({"ids": [second], "preserve": "bounds"})).unwrap();
+    (app, first, second)
+}
+
+fn preserve_of(app: &mut VectorcraftApp, id: u64) -> serde_json::Value {
+    app.run("links.placementOptions", json!({"ids": [id]})).unwrap()["placement"]["preserve"].clone()
+}
+
+#[test]
+fn placement_options_dialog_keeps_the_links_it_opened_on_when_the_selection_is_emptied() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deselect");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("select.set", json!({"ids": []})).unwrap();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert!(open_dialogs(&app).is_empty(), "OK closes the dialog");
+    assert_eq!(preserve_of(&mut app, first), json!("fit"));
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"));
+}
+
+#[test]
+fn placement_options_dialog_changes_nothing_when_a_link_it_opened_on_is_deleted() {
+    use craft::ui::dialog::HeldOk;
+
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-deleted");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({})).unwrap();
+    let open = open_dialogs(&app);
+    app.run("edit.clear", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    let refused = app.dialogs().unwrap().with(|h| matches!(h.held_state(open[0].id), Some(HeldOk::Refused(_))));
+    assert!(refused, "OK is refused and the dialog stays open");
+    assert_eq!(preserve_of(&mut app, second), json!("bounds"), "the selected image keeps its options");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "no undo step");
+}
+
+#[test]
+fn placement_options_dialog_applies_to_the_ids_it_was_given() {
+    use crate::tests::picks::{answer_dialog, open_dialogs};
+    let dir = Folder::new("dialog-ids");
+    let (mut app, first, second) = two_links(&dir);
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.placementOptionsDialog", json!({"ids": [second]})).unwrap();
+    let open = open_dialogs(&app);
+    assert_eq!(open.len(), 1, "the dialog is open");
+    answer_dialog(&mut app, open[0].id, &[("preserve", json!("fit"))], true);
+    assert_eq!(preserve_of(&mut app, second), json!("fit"));
+    assert_eq!(preserve_of(&mut app, first), json!("fill"), "the selected image keeps its options");
+}
+
+#[test]
 fn properties_shows_the_selected_image_and_its_link_actions() {
     let dir = Folder::new("props");
     let (mut app, linked, _) = app(&dir);
@@ -708,6 +835,174 @@ fn replace_image_with_a_desktop_path_remains_linked() {
     assert_eq!(image.link.as_ref().unwrap().path, path);
 }
 
+/// The Properties panel and the Control bar, each drawn over `app` in a room wide enough for its
+/// image controls (a narrow Control bar drops its lower ranks).
+fn image_surfaces(app: impl Fn() -> VectorcraftApp) -> [(&'static str, Panel); 2] {
+    let mut bar = Panel::new(app(), crate::chrome::control_bar);
+    bar.room(vec2(2200.0, 200.0)).frame();
+    [("Properties", Panel::new(app(), super::properties::show)), ("Control bar", bar)]
+}
+
+/// Whether image `id` is embedded.
+fn is_embedded(app: &mut VectorcraftApp, id: u64) -> bool {
+    app.run("links.info", json!({"id": id})).unwrap()["status"] == "embedded"
+}
+
+/// With several linked images selected, the Properties panel's Quick Actions and the Control bar
+/// offer Embed, which embeds every one of them in one undo step.
+#[test]
+fn embed_takes_several_selected_linked_images() {
+    let dir = Folder::new("embed-several");
+    let placed = Cell::new(0);
+    let app = || {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        for i in 0..2 {
+            placed.set(placed.get() + 1);
+            let path = dir.file(&format!("linked-{}.png", placed.get()), &png(30, 20));
+            app.run("file.place", json!({"path": path, "at": [50 + 100 * i, 50]})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app
+    };
+    for (surface, mut h) in image_surfaces(app) {
+        let ids = selected(&h.app());
+        assert_eq!(ids.len(), 2, "{surface}");
+        assert!(!h.shows("Unembed…"), "{surface}: no image is embedded");
+        let undo = h.app().session.doc().unwrap().history.undo.len();
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(ids.iter().all(|id| is_embedded(&mut app, *id)), "{surface}: every selected image is embedded");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{surface}: in one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert!(ids.iter().all(|id| !is_embedded(&mut app, *id)), "{surface}: one undo links them again");
+    }
+}
+
+/// With a linked and an embedded image selected, both surfaces offer Embed for the linked one and
+/// Unembed… for the embedded one.
+#[test]
+fn several_mixed_images_offer_embed_and_unembed() {
+    let dir = Folder::new("mixed-several");
+    let app = || {
+        let (mut app, linked, embedded) = app(&dir);
+        app.run("select.set", json!({"ids": [linked, embedded]})).unwrap();
+        app
+    };
+    for (surface, h) in image_surfaces(app) {
+        assert!(h.shows("Embed") && h.shows("Unembed…"), "{surface}");
+    }
+}
+
+/// A single-file DCS 2.0 file with one Cyan plate, a 2 × 2 grayscale image on a 20 × 10 pt page,
+/// made from scratch as http://www.telegraphics.net/doc/DCS.txt describes it; without a clipping
+/// path it places as a plain linked image.
+fn dcs_file() -> Vec<u8> {
+    let plate = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%EndComments\n20 10 scale\n2 2 8 [2 0 0 -2 0 2] <0000ffff> image\nshowpage\n%%Trailer\n%%EOF\n";
+    let header = |at: usize| {
+        format!(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%PlateFile: (Cyan) EPS #{at:010} {:010}\n%%EndComments\n20 10 scale 2 2 8 [2 0 0 -2 0 2] <808080808080808080808080> false 3 colorimage showpage\n%%EOF\n",
+            plate.len()
+        )
+    };
+    let mut out = header(header(0).len()).into_bytes();
+    out.extend(plate.as_bytes());
+    out
+}
+
+/// Images placed from DCS files stay linked (`links.embed` refuses them): with one selected,
+/// neither surface offers Embed; with a DCS image and a linked image selected, Embed embeds the
+/// linked one and leaves the DCS image linked; with a DCS image and an embedded one, only
+/// Unembed… is offered.
+#[test]
+fn several_images_leave_dcs_images_out_of_embed() {
+    let dir = Folder::new("dcs-several");
+    let placed = Cell::new(0);
+    let setup = |with: &'static str| {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        placed.set(placed.get() + 1);
+        let dcs = dir.file(&format!("plates-{}.eps", placed.get()), &dcs_file());
+        let r = app.run("file.place", json!({"path": dcs, "at": [50, 50]})).unwrap();
+        let dcs = r["ids"][0].as_u64().unwrap();
+        let png = dir.file(&format!("other-{}.png", placed.get()), &png(30, 20));
+        let other = match with {
+            "linked" => Some(app.run("file.place", json!({"path": png, "at": [200, 50]})).unwrap()["ids"][0].as_u64().unwrap()),
+            "embedded" => Some(app.run("file.place", json!({"path": png, "at": [200, 50], "link": false})).unwrap()["ids"][0].as_u64().unwrap()),
+            _ => None,
+        };
+        let ids: Vec<u64> = [Some(dcs), other].into_iter().flatten().collect();
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        (app, dcs, other)
+    };
+    let alone = || setup("alone").0;
+    {
+        let app = alone();
+        let st = app.session.active().unwrap();
+        let id = st.selection.objects[0];
+        assert!(matches!(st.doc.node(id).unwrap().kind, vectorcraft_doc::NodeKind::Image(_)), "placed as one image");
+    }
+    for (surface, h) in image_surfaces(alone) {
+        assert!(h.shows("Edit Original") && !h.shows("Embed"), "{surface}: one DCS image");
+    }
+    let ids = RefCell::new(vec![]);
+    let with_linked = || {
+        let (app, dcs, other) = setup("linked");
+        ids.borrow_mut().push((dcs, other.unwrap()));
+        app
+    };
+    // Each surface draws its own app, made in this order.
+    for (n, (surface, mut h)) in image_surfaces(with_linked).into_iter().enumerate() {
+        let (dcs, linked) = ids.borrow()[n];
+        assert_eq!(selected(&h.app()).len(), 2, "{surface}");
+        h.click("Embed");
+        let mut app = h.app();
+        assert!(is_embedded(&mut app, linked), "{surface}: the linked image is embedded");
+        assert!(!is_embedded(&mut app, dcs), "{surface}: the DCS image stays linked");
+    }
+    for (surface, h) in image_surfaces(|| setup("embedded").0) {
+        assert!(h.shows("Unembed…") && !h.shows("Embed"), "{surface}: a DCS image and an embedded one");
+    }
+}
+
+/// The Links panel's Embed and Break Link leave images placed from DCS files out: with a DCS image
+/// and a linked image selected, each embeds the linked one and leaves the DCS image linked; with
+/// only the DCS image selected, its row menu's Embed Image is unavailable.
+#[test]
+fn links_panel_leaves_dcs_images_out_of_embed() {
+    let dir = Folder::new("dcs-links-panel");
+    let placed = Cell::new(0);
+    let setup = || {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        placed.set(placed.get() + 1);
+        let dcs = dir.file(&format!("plates-{}.eps", placed.get()), &dcs_file());
+        let dcs = app.run("file.place", json!({"path": dcs, "at": [50, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+        let png = dir.file(&format!("other-{}.png", placed.get()), &png(30, 20));
+        let linked = app.run("file.place", json!({"path": png, "at": [200, 50]})).unwrap()["ids"][0].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [dcs, linked]})).unwrap();
+        (app, dcs, linked)
+    };
+    for (how, act) in [("Embed", "ui.links.embed"), ("Break Link", "")] {
+        let (app, dcs, linked) = setup();
+        let mut h = Panel::new(app, super::links::show);
+        if act.is_empty() {
+            h.click(how);
+        } else {
+            super::links::run(&mut h.app(), act, &json!({})).expect("a panel command").unwrap();
+            h.frame();
+        }
+        let mut app = h.app();
+        assert!(is_embedded(&mut app, linked), "{how}: the linked image is embedded");
+        assert!(!is_embedded(&mut app, dcs), "{how}: the DCS image stays linked");
+    }
+    let (mut app, dcs, _) = setup();
+    app.run("select.set", json!({"ids": [dcs]})).unwrap();
+    let mut h = Panel::new(app, super::links::show);
+    h.secondary_click(&format!("plates-{}.eps", placed.get()));
+    assert!(!h.menu_item_enabled("Embed Image"), "one DCS image");
+}
+
 /// Unembed… acts on several selected embedded images: it asks for one folder, writes a file for
 /// each image there and links each one to its file; with no folder picked, nothing changes.
 #[test]
@@ -740,6 +1035,33 @@ fn unembed_writes_several_images_to_one_picked_folder() {
         assert_eq!(info["path"], out.join(name).to_string_lossy().as_ref(), "{info}");
     }
     assert_eq!(app.ui.status, format!("Unembedded 2 images to {picked}"));
+}
+
+/// In the document portal, which takes only the name its save panel answered, Unembed… writes
+/// nothing under a name it had to complete (`photo` for a PNG): the panel opens again in the answer's
+/// folder suggesting `photo.png`, and its answer is written and linked.
+#[test]
+fn unembed_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    use crate::tests::picks::{poll, scripted};
+    let dir = Folder::new("unembed-portal");
+    let (mut app, _, embedded) = app(&dir);
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    super::links::unembed(&mut app, embedded, "embedded.png");
+    picker.answer_saved(&format!("{portal}/photo"), None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["status"], "embedded", "nothing is written or linked");
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("photo.png"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert!(app.ui.status.contains("photo.png"), "{}", app.ui.status);
+    let granted = dir.0.join("photo.png").to_string_lossy().into_owned();
+    picker.answer_saved(&granted, None);
+    poll(&mut app, &ctx);
+    assert_eq!(app.run("links.info", json!({"id": embedded})).unwrap()["path"], granted.as_str());
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
 }
 
 #[test]
@@ -781,6 +1103,7 @@ fn switching_documents_dismisses_a_links_row_menu() {
 fn right_click_context_menu_in_links_panel() {
     let dir = Folder::new("context-menu");
     let (mut app, linked, embedded) = app(&dir);
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
 
     let revealed: Rc<RefCell<Vec<String>>> = Rc::default();
     let rev = revealed.clone();

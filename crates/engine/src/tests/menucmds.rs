@@ -1153,6 +1153,28 @@ fn transform_each_random_is_deterministic_with_seed() {
     assert!(x.x0.abs() <= 50.0 && x.width() == 100.0);
 }
 
+/// Random with the same horizontal and vertical scale scales each object evenly, Relative and
+/// Absolute alike: one random share takes both sides toward the value, so squares stay square, each
+/// by its own share (#9320).
+#[test]
+fn transform_each_random_with_equal_scales_keeps_proportions() {
+    for p in [
+        json!({"scaleH": 40, "scaleV": 40, "random": true, "seed": 7}),
+        json!({"scaleH": 40, "scaleV": 40, "relative": false, "random": true, "seed": 7}),
+    ] {
+        let mut s = session();
+        let ids: Vec<NodeId> = (0..8).map(|i| rect(&mut s, f64::from(i) * 150.0, 0.0, 100.0, 100.0)).collect();
+        sel(&mut s, &ids);
+        s.execute("object.transformEach", &p).unwrap();
+        let sizes: Vec<(f64, f64)> = ids.iter().map(|id| bounds(&s, *id)).map(|b| (b.width(), b.height())).collect();
+        for (w, h) in &sizes {
+            assert!(close(*w, *h), "{p}: a square came out {w} × {h}");
+            assert!(*w < 100.0, "{p}: a square didn't shrink: {w}");
+        }
+        assert!(sizes.iter().any(|(w, _)| !close(*w, sizes[0].0)), "{p}: every square took the same share: {sizes:?}");
+    }
+}
+
 /// A `reference` or `seed` that is not a whole number (a fraction, a negative number or a string) is an error naming
 /// the key, and the object stays as it was; a `reference` of 0.0 is the top-left point.
 #[test]
@@ -4091,7 +4113,8 @@ fn smart_punctuation_with_nothing_to_change_records_no_undo_step() {
         let before = history(&s);
         let r = s.execute("type.smartPunctuation", &json!({})).unwrap();
         assert_eq!(r["changed"], 0, "{id:?}");
-        assert!(r["replaced"].as_object().unwrap().values().all(|n| n == 0), "{id:?}: {r}");
+        let none = json!({"fiLigatures": 0, "flLigatures": 0, "quotes": 0, "spaces": 0, "dashes": 0, "ellipses": 0, "fractions": 0});
+        assert_eq!(r["replaced"], none, "{id:?}: {r}");
         assert_eq!(history(&s), before, "{id:?}");
     }
     assert_eq!(plain(&s, t), "“Hi” it’s 1–2 and 3—4…");
@@ -4252,19 +4275,44 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
-/// Convert To Area Type with no point type selected, and Convert To Point Type with no area type
-/// selected, record no undo step and reply with the objects. With point type and area type
-/// selected, Convert To Area Type converts the point type in one undo step, and Convert To Point
-/// Type then converts both in another.
 #[test]
-fn converting_type_to_the_kind_it_is_records_no_undo_step() {
+fn type_conversion_availability_requires_its_source_kind() {
+    let mut s = session();
+    let point = text(&mut s, "Point");
+    let area = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
+    let rectangle = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let to_area = find_command("type.convertToAreaType").unwrap();
+    let to_point = find_command("type.convertToPointType").unwrap();
+    for (selection, can_convert_to_area, can_convert_to_point) in
+        [(&[point][..], true, false), (&[area][..], false, true), (&[rectangle][..], false, false), (&[area, point][..], true, true)]
+    {
+        sel(&mut s, selection);
+        for (spec, can_convert) in [(to_area, can_convert_to_area), (to_point, can_convert_to_point)] {
+            let info = spec.info(&s);
+            assert_eq!(info.enabled, can_convert, "{} on {selection:?}", info.id);
+            assert_eq!(info.disabled_reason.is_some(), !can_convert, "{} on {selection:?}", info.id);
+        }
+    }
+
+    sel(&mut s, &[rectangle, point]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    sel(&mut s, &[group]);
+    assert!(to_area.info(&s).enabled);
+    assert!(!to_point.info(&s).enabled);
+}
+
+/// An inapplicable conversion is disabled and leaves undo history intact. With point type and
+/// area type selected, Convert To Area Type converts the point type in one undo step, and
+/// Convert To Point Type then converts both in another.
+#[test]
+fn inapplicable_type_conversions_record_no_undo_step() {
     let mut s = session();
     let p = text(&mut s, "Point");
     let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
     for (c, id) in [("type.convertToAreaType", a), ("type.convertToPointType", p)] {
         select_with_a_step_to_redo(&mut s, &[id]);
         let before = history(&s);
-        assert_eq!(s.execute(c, &json!({})).unwrap(), json!({"ids": [id.0]}), "{c}");
+        assert!(matches!(s.execute(c, &json!({})), Err(EngineError::Disabled(..))), "{c}");
         assert_eq!(history(&s), before, "{c}");
     }
     for c in ["type.convertToAreaType", "type.convertToPointType"] {
