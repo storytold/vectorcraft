@@ -91,11 +91,12 @@ USAGE:
       with the suite's AI-MCP flag, ArtCraft Launcher › Settings › AI agents), found
       through the connection file the window publishes in the settings folder: no port or token to
       configure in the MCP client, and an app opened after the session started is found too. Otherwise the call runs in a session without
-      a window. While agents may use VectorCraft but it is closed, the choice in Preferences › AI
-      Integrations applies (open VectorCraft, a session without a window in the agent folders, or
+      a window. While agents may use VectorCraft but it is closed, the saved closed-app choice
+      applies (open VectorCraft, the default; a session without a window in the agent folders; or
       an error); --when-closed overrides it. Files of the open window's agent requests stay in the
-      agent folders set there (Documents/ArtCraft/Agents/VectorCraft when none is set); the
-      agent_folders tool names them. --headless always runs without a window.
+      saved agent folders (Documents/ArtCraft/Agents/VectorCraft when none is set); the
+      agent_folders tool names them. With the suite's AI-MCP flag, Preferences › AI Integrations
+      shows both; without it, they keep their saved values. --headless always runs without a window.
       --connect ADDR (deprecated, removed in a later release) drives an app started with
       vectorcraft --control PORT and its VECTORCRAFT_CONTROL_TOKEN.
       --automation-read-root / --automation-write-root confine the files the agent's commands read
@@ -989,6 +990,25 @@ fn bench(args: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod live_config_tests {
+    use super::*;
+
+    // Without the suite's AI-MCP flag, “Let AI agents use this window” saved in agents.json lets
+    // agents in: while the app is closed, plain `mcp` follows the saved closed-app choice instead of
+    // running a headless session.
+    #[test]
+    fn the_saved_consent_applies_the_closed_app_choice() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let saved = r#"{"connectAgents": true, "whenAppClosed": "error"}"#;
+        std::fs::write(dir.path().join(agent_settings::SETTINGS_FILE), saved).unwrap_or_else(|e| panic!("{e}"));
+        let mut cfg = live_config(dir.path().to_path_buf(), None);
+        cfg.allowed = |connect_agents| craft::automation::agents::agents_allowed(false, false, connect_agents);
+        let e = LiveBackend::new(cfg).call("document.inspect", json!({})).unwrap_err();
+        assert!(e.contains("isn't running"), "{e}");
+    }
 }
 
 #[cfg(test)]

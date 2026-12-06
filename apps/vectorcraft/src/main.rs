@@ -541,16 +541,10 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
             .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
     });
     let version = format!("VectorCraft {}", env!("VECTORCRAFT_BUILT_VERSION"));
-    // Settings and consent from one read of the file; read again whenever its time stamp changes
-    // (another window saved), so a revoke there stops this window's link too.
-    let stamp = |dir: &std::path::Path| std::fs::metadata(dir.join(agent_settings::SETTINGS_FILE)).and_then(|m| m.modified()).ok();
-    let read_at = std::cell::Cell::new(stamp(&dir));
-    let (settings, connect_agents) = agent_settings::read_agents(&dir);
-    let reload_dir = dir.clone();
-    let reload: ReloadFn = Box::new(move || {
-        let now = stamp(&reload_dir);
-        (now != read_at.replace(now)).then(|| agent_settings::read_agents(&reload_dir))
-    });
+    // Settings and consent from one read of the file, read again whenever another window saves, so
+    // a revoke there stops this window's link too.
+    let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
+    let reload: ReloadFn = Box::new(reload);
     let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })

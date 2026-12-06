@@ -21,8 +21,8 @@ Logs go to stderr; stdout carries only protocol messages.
 ## Agents in the open window
 
 The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
-window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off refuses
-agents in every case). **Control Port** is the port the window listens on (0, the default, picks a free one).
+window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off keeps
+agents out of the window, and plain `mcp` then runs headless with only the folders on its command line). **Control Port** is the port the window listens on (0, the default, picks a free one).
 Settings saved before `connectAgents` existed read it as off. The window follows a change at once, without a
 restart, also one saved from another VectorCraft window. Only the person
 changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
@@ -175,6 +175,7 @@ The release packages ship `vectorcraft-cli` alongside the desktop app, so no bui
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe` by default (`C:\Program Files\ArtCraft\VectorCraft\vectorcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/vectorcraft-cli` |
+| Linux (Flatpak) | `/app/bin/vectorcraft-cli` inside the sandbox, run with `flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft` |
 | macOS | `VectorCraft.app/Contents/MacOS/vectorcraft-cli`, beside the app, where the ArtCraft Launcher finds it (`/Applications/VectorCraft.app` by default), or the separate `vectorcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
@@ -184,7 +185,11 @@ claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\v
 claude mcp add vectorcraft -- "/Applications/VectorCraft.app/Contents/MacOS/vectorcraft-cli" mcp
 # Linux (deb, rpm)
 claude mcp add vectorcraft -- /usr/bin/vectorcraft-cli mcp
+# Linux (Flatpak)
+claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft mcp
 ```
+
+For any other install, give the absolute path of its `vectorcraft-cli`.
 
 These register the open window; add the two automation roots for a server without a window. Open VectorCraft
 as usual (Dock, Start menu, desktop launcher) with agents allowed as in [The open window](#the-open-window).

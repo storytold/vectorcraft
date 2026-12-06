@@ -1,7 +1,8 @@
-//! Agents in the open window: the CLI's side of the ArtCraft Launcher's switch.
+//! Agents in the open window: the CLI's side of the person's consent.
 //!
-//! While the launcher's *Settings › AI agents* switch names VectorCraft (behind the suite's `AI-MCP`
-//! flag), the desktop app serves its control channel on loopback and publishes where in its
+//! While agents may use VectorCraft (“Let AI agents use this window” in Preferences › AI
+//! Integrations, or with the suite's `AI-MCP` flag the launcher's *Settings › AI agents* switch
+//! naming VectorCraft; [`allowed_now`]), the desktop app serves its control channel on loopback and publishes where in its
 //! settings folder (`craft::automation::agents::AgentLink`, `vectorcraft_ui_egui::agents`). Plain
 //! `vectorcraft-cli mcp` reads that file on every tool call ([`LiveBackend`], over the shared
 //! `craft::automation::agents::Live`), so an MCP client's configuration holds no port and no token,
