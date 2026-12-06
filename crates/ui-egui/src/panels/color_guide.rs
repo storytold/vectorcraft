@@ -1038,6 +1038,54 @@ mod tests {
     }
 
     #[test]
+    fn tile_menu_saves_the_clicked_harmony_strip_color() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut app = app();
+        choose_base(&mut app, Color::rgb(0.2, 0.4, 0.8));
+        let color = guide_of(&app).colors[1];
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        let before = panel.app().session.active().unwrap().doc.swatches.len();
+
+        // The strip's options precede the grid, which repeats every harmony color in its center column.
+        panel.secondary_click_nth(Role::LIST_BOX_OPTION, 1);
+        panel.click_menu_item("Add This Color to Swatches");
+
+        let app = panel.app();
+        let swatches = &app.session.active().unwrap().doc.swatches;
+        assert_eq!(swatches.len(), before + 1);
+        assert_eq!(swatches.last().unwrap().paint.color(), Some(color));
+    }
+
+    #[test]
+    fn tile_menu_keeps_an_rgb_variation_rgb_in_a_cmyk_document() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        choose_base(&mut app, Color::rgb(0.2, 0.4, 0.8));
+        let guide = guide_of(&app);
+        let column = guide.centre() - 1;
+        let color = guide.grid[0][column];
+        let name = shown_guide(&app).grid[0][column].to_hex();
+        let mut panel = Panel::new(app, show);
+        panel.room(egui::vec2(360.0, 900.0)).frame();
+        let before = panel.app().session.active().unwrap().doc.swatches.len();
+
+        panel.secondary_click(&name);
+        panel.click_menu_item("Add This Color to Swatches");
+
+        let app = panel.app();
+        let swatches = &app.session.active().unwrap().doc.swatches;
+        assert_eq!(swatches.len(), before + 1);
+        let saved = swatches.last().unwrap().paint.color().unwrap();
+        assert!(matches!(saved, Color::Rgb { .. }));
+        assert_eq!(saved, color);
+    }
+
+    #[test]
     fn tile_menu_saves_the_clicked_tint_and_groups_the_selected_cells() {
         use crate::tests::panel_harness::Panel;
 
