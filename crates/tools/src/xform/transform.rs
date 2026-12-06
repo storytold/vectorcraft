@@ -484,12 +484,18 @@ impl Tool for TransformTool {
                 out
             }
             PointerKind::Up => {
+                // A dragged reference point lands where the pointer is released, snapped as during
+                // the drag, so the release position is snapped before the drag's snap state ends.
+                let released = match self.drag {
+                    Some(d) if d.began && d.pivot => Some(self.snap.as_ref().map_or(p, |s| s.snap(cx, p).0)),
+                    _ => None,
+                };
                 let Some(d) = self.end_drag() else { return vec![] };
-                if d.began && d.pivot {
+                if let Some(released) = released {
                     // The reference point dragged to a new place, for the selection as it is. A
                     // Reflect axis waiting from the old point is dropped, as a new point drops it.
                     if d.revision == cx.revision {
-                        self.origin = Some((d.pointer, selected_ids(cx)));
+                        self.origin = Some((released, selected_ids(cx)));
                         self.drop_axis();
                     }
                     vec![]
@@ -891,10 +897,11 @@ mod tests {
         assert!(t.drop_press(&c).is_empty());
         assert!(t.pointer(&c, &ev(PointerKind::Up, 173.0, 121.0)).is_empty());
         assert_eq!(t.reference_point(&c), Some(center));
+        // A release away from the last drag position sets the point where the pointer is released.
         t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
         t.pointer(&c, &ev(PointerKind::Drag, 173.0, 121.0));
-        assert!(t.pointer(&c, &ev(PointerKind::Up, 173.0, 121.0)).is_empty());
-        assert_eq!(t.reference_point(&c), Some(Point::new(173.0, 121.0)));
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 181.0, 127.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(Point::new(181.0, 127.0)));
 
         let mut t = TransformTool::new(TransformKind::Reflect);
         assert!(click(&mut t, &c, 100.0, 100.0, none).is_empty());
