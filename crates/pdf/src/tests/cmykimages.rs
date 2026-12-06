@@ -876,7 +876,8 @@ fn a_kept_cmyk_jpeg_declaring_too_many_pixels_is_left_out() {
     ] {
         let out = export_with_report(&d, &opts(s.clone())).unwrap();
         assert!(written(&out.bytes).is_empty(), "{s}");
-        assert!(out.warnings.iter().any(|w| w.contains("couldn't be decoded")), "{s}: {:?}", out.warnings);
+        // Its inks can't be read to scale it down: the warning gives its size as the cause.
+        assert!(out.warnings.iter().any(|w| w.contains("16384 × 16384") && w.contains("missing from the picture")), "{s}: {:?}", out.warnings);
     }
 }
 

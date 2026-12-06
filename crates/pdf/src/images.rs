@@ -6,6 +6,8 @@
 //! monochrome (greyscale that is only black and white). An image already as asked (not resampled,
 //! a JPEG kept as JPEG or another kept lossless) is embedded as it is; the others are decoded,
 //! resampled and encoded again. JPEG needs opaque pixels: images with transparency stay lossless.
+//! An image of more pixels than are written ([`MAX_EMBED_PIXELS`]) is scaled down to that many
+//! first, whatever the settings.
 //! A gray or RGB image that carries a profile the Output settings convert from ([`ToSrgb`]) is
 //! always decoded: its pixels are converted to sRGB and written without the profile, at 16 bits a
 //! sample when it has them and is otherwise kept as it is; a JPEG kept as JPEG whose samples the
@@ -184,9 +186,78 @@ fn lossless(
     Image::from_custom(raw, interpolate).ok()
 }
 
-/// Most pixels an image may have to be embedded: twice what the app reads (64 million), so every image
-/// it holds is still written.
+/// Most pixels an image is written with (134 million). The writer's decoders allocate what an
+/// image's header declares, so one that declares more is not handed to them as it is: [`recode`]
+/// writes it scaled down to this many ([`fit_size`]), and one that can't be scaled down is left
+/// out. Open and Place hold larger images than this ([`vectorcraft_doc::MAX_RASTER_ALLOC`]).
 pub(crate) const MAX_EMBED_PIXELS: u64 = 1 << 27;
+
+/// [`MAX_EMBED_PIXELS`], lowered by tests that need an image past it.
+#[cfg(not(test))]
+pub(crate) fn max_embed_pixels() -> u64 {
+    MAX_EMBED_PIXELS
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MAX_EMBED_PIXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_EMBED_PIXELS) };
+}
+
+#[cfg(test)]
+pub(crate) fn max_embed_pixels() -> u64 {
+    TEST_MAX_EMBED_PIXELS.with(std::cell::Cell::get)
+}
+
+/// The size the header of image `bytes` declares, when it has more pixels than are written
+/// ([`MAX_EMBED_PIXELS`]). `None` for a smaller image, and for a header that can't be read.
+pub(crate) fn oversize(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    (u64::from(w) * u64::from(h) > max_embed_pixels()).then_some((w, h))
+}
+
+/// The largest size of at most `max` pixels with the proportions of `w` × `h`, at least a pixel a
+/// side: `w` × `h` itself when it has no more.
+fn fit_size((w, h): (u32, u32), max: u64) -> (u32, u32) {
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels <= max {
+        return (w, h);
+    }
+    let k = (max as f64 / pixels as f64).sqrt();
+    let side = |n: u32| ((f64::from(n) * k).floor() as u32).clamp(1, n);
+    let (mut nw, mut nh) = (side(w), side(h));
+    // A side held at a pixel leaves the other too long: cut to what fits.
+    if u64::from(nw) * u64::from(nh) > max {
+        let cut = |long: u32, short: u32| u32::try_from(max / u64::from(short)).unwrap_or(long).clamp(1, long);
+        if nw >= nh {
+            nw = cut(nw, nh);
+        } else {
+            nh = cut(nh, nw);
+        }
+    }
+    (nw, nh)
+}
+
+/// Image `bytes`, whose header declares more pixels than are written ([`MAX_EMBED_PIXELS`]),
+/// decoded as Open and Place decode it: within [`vectorcraft_doc::MAX_RASTER_ALLOC`], which the
+/// header is checked against before any pixel is read, and by the decoders that refuse a file too
+/// short to hold the pixels it declares, so a few kilobytes can't ask for the whole allowance.
+/// `Err` as [`decoded_within`]'s: `true` for an image beyond the allowance (always on the web,
+/// whose allowance is no more than the pixels written), `false` for one that can't be read.
+fn decoded_oversize(bytes: &[u8]) -> Result<DynamicImage, bool> {
+    match vectorcraft_doc::decode::decode_within(bytes, vectorcraft_doc::MAX_RASTER_ALLOC) {
+        Ok(Some((img, _))) => Ok(img),
+        Ok(None) => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
+/// `img` scaled down to the pixels that are written ([`fit_size`]), each new pixel the mean of
+/// the old ones it covers ([`Resample::Average`]): filtered resampling would hold the whole image
+/// again as floats. `img` itself when it has no more pixels than that.
+fn fitted(img: DynamicImage) -> DynamicImage {
+    let (w, h) = fit_size((img.width(), img.height()), max_embed_pixels());
+    resized(img, w, h, Resample::Average)
+}
 
 /// The most bytes an ICC profile carried by an image is written or read with (16 MiB).
 pub(crate) const MAX_ICC: usize = 16 << 20;
@@ -551,7 +622,10 @@ pub(crate) fn is_grey(bytes: &[u8]) -> bool {
 /// gray or RGB profile other than sRGB are converted from it to sRGB instead ([`ToSrgb`]), and
 /// colour ones then by `convert`, or without it by the conversion `to_srgb` gives
 /// ([`ToSrgb::then`]); grey ones keep their profile unless the destination is sRGB
-/// ([`ToSrgb::grey`]). `interpolate` lets viewers smooth it. An image that can't be decoded is
+/// ([`ToSrgb::grey`]). `interpolate` lets viewers smooth it. An image of more pixels than are
+/// written ([`MAX_EMBED_PIXELS`]) is never kept as it is: it is decoded as Open and Place decode it
+/// ([`decoded_oversize`]) and scaled down to fit ([`fitted`]) before the settings apply, so its
+/// resolution is the scaled pixels'. An image that can't be decoded is
 /// kept as it is, with a warning when its pixels were to be converted to sRGB. When `convert`
 /// was to convert its colors, it is [`Recoded::unconverted`] if its header can't be read (it may
 /// be in color) or its pixels are beyond the decode allowance; a color image whose pixel data
@@ -569,7 +643,14 @@ pub(crate) fn recode(
     let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format() else { return keep };
     let jpeg = reader.format() == Some(ImageFormat::Jpeg);
     let Ok(mut decoder) = reader.into_decoder() else { return keep };
-    let dims = decoder.dimensions();
+    let source_dims = decoder.dimensions();
+    // An image of more pixels than are written is scaled down to fit before the settings apply.
+    let dims = fit_size(source_dims, max_embed_pixels());
+    let oversize = dims != source_dims;
+    // Is the image already as `r` asks ([`kept`])? Never one that is scaled down to fit.
+    let kept = |r: &Rule| !oversize && kept(r, dims, size, jpeg);
+    // The pixels, within the allowance: of an image scaled down to fit, the one Open and Place have.
+    let read = || if oversize { decoded_oversize(bytes) } else { decoded_within(bytes) };
     let grey = grey_type(decoder.original_color_type());
     // Pixels in a profile they are converted from are decoded, whatever the Compression settings.
     // Grey pixels keep their profile unless the destination is sRGB ([`ToSrgb::grey`]).
@@ -597,23 +678,25 @@ pub(crate) fn recode(
     let (mut kind, pixels) = if grey {
         // Only the pixels tell monochrome images from greyscale ones: decoded unless both keep it.
         let (g, m) = (rule(c, Kind::Gray), rule(c, Kind::Mono));
-        if source.is_none() && kept(&g, dims, size, jpeg) && kept(&m, dims, size, jpeg) && g.instead == m.instead {
+        if source.is_none() && kept(&g) && kept(&m) && g.instead == m.instead {
             return Recoded { image: None, warning: g.instead, note: None, unconverted: false };
         }
         // Grey pixels aren't converted.
-        let Ok(img) = DynamicImage::from_decoder(decoder) else { return Recoded { unconverted: false, ..keep } };
-        (if bilevel(&img) { Kind::Mono } else { Kind::Gray }, Some(img))
+        let img = if oversize { read().ok() } else { DynamicImage::from_decoder(decoder).ok() };
+        let Some(img) = img else { return Recoded { unconverted: false, ..keep } };
+        // Scaling greys the edges of a black-and-white image: told apart before it.
+        (if bilevel(&img) { Kind::Mono } else { Kind::Gray }, Some(fitted(img)))
     } else {
         (Kind::Color, None)
     };
     let mut rule = rule(c, kind);
     let convert = convert.filter(|_| kind == Kind::Color);
-    if kept(&rule, dims, size, jpeg) && convert.is_none() && source.is_none() {
+    if kept(&rule) && convert.is_none() && source.is_none() {
         return Recoded { image: None, warning: rule.instead, note: None, unconverted: false };
     }
     // Pixels that can't be read can't be written in their own colors either; ones beyond the
     // allowance can.
-    let mut img = match pixels.map_or_else(|| decoded_within(bytes), Ok) {
+    let mut img = match pixels.map_or_else(|| read().map(fitted), Ok) {
         Ok(img) => img,
         Err(limited) => return Recoded { unconverted: limited && convert.is_some(), ..keep },
     };
@@ -638,7 +721,7 @@ pub(crate) fn recode(
                 }
                 from_profile = true;
                 // Written as it is only when nothing converts it further.
-                let as_is = kept(&rule, dims, size, jpeg) && convert.is_none() && then.is_none();
+                let as_is = kept(&rule) && convert.is_none() && then.is_none();
                 // A JPEG kept as JPEG whose samples the conversion leaves unchanged (an sRGB
                 // profile): its JPEG data, without the profile (and, with `Remove`, without its
                 // segments: encoded again when those can't be taken out).
@@ -657,7 +740,7 @@ pub(crate) fn recode(
                 }
                 srgb
             }
-            None => match decoded_within(bytes) {
+            None => match read().map(fitted) {
                 Ok(img) => img,
                 Err(limited) => return Recoded { unconverted: limited && convert.is_some(), ..keep },
             },
@@ -751,11 +834,12 @@ pub(crate) fn recode_cmyk(
         let dims = ImageReader::new(Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
         // The JPEG data as it is (without its `ICC_PROFILE` segments with `CmykTag::Removed`: its
         // inks are encoded again when those can't be taken out), tagged with `icc` rather than
-        // with its own segments; one larger than [`MAX_EMBED_PIXELS`] is not written.
+        // with its own segments; one larger than [`MAX_EMBED_PIXELS`] is not written (its inks
+        // are beyond [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] too, so it can't be scaled down).
         if let Some((w, h)) = dims.filter(|d| kept(&rule, *d, size, true))
             && let Some(data) = jpeg_data(&blob.bytes, tag == CmykTag::Removed)
         {
-            let image = (u64::from(w) * u64::from(h) <= MAX_EMBED_PIXELS)
+            let image = (u64::from(w) * u64::from(h) <= max_embed_pixels())
                 .then(|| Image::from_jpeg_with_icc(data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok())
                 .flatten();
             return Recoded { image, warning: rule.instead, note: None, unconverted: false };
@@ -902,6 +986,22 @@ fn to_jpeg(samples: &[u8], space: ImageColorspace, width: u32, height: u32, qual
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size an image is scaled down to has as many pixels as fit in its proportions; a line
+    /// of pixels longer than the limit is cut to it, and a side never goes below a pixel.
+    #[test]
+    fn fit_size_is_the_largest_size_in_proportion_within_the_limit() {
+        for ((w, h), max) in [((600u32, 600u32), 359_999), ((9921, 22677), MAX_EMBED_PIXELS)] {
+            let (nw, nh) = fit_size((w, h), max);
+            let (pixels, more) = (u64::from(nw) * u64::from(nh), u64::from(nw + 1) * u64::from(nh + 1));
+            assert!(pixels <= max && more > max, "{w} × {h} in {max}: {nw} × {nh}");
+            // In proportion, to the pixel each side is rounded down to.
+            assert!((u64::from(nw) * u64::from(h)).abs_diff(u64::from(nh) * u64::from(w)) < u64::from(w.max(h)), "{w} × {h}: {nw} × {nh}");
+        }
+        assert_eq!(fit_size((30_000, 7), 1000), (1000, 1));
+        assert_eq!(fit_size((7, 30_000), 1000), (1, 1000));
+        assert_eq!(fit_size((600, 600), 360_000), (600, 600));
+    }
 
     /// The inks of a CMYK image with alpha, resampled, keep the amounts of the opaque pixels: the
     /// inks under the clear pixels beside them don't thin them out.

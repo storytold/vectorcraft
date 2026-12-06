@@ -1,4 +1,4 @@
-use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, writable, xf};
+use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, scaled_down, too_large, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
@@ -150,7 +150,9 @@ impl Exporter<'_> {
     /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
     /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
     /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]).
+    /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
+    /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be.
     fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), interpolate: bool) -> Option<Image> {
         let key = im.key.as_str();
         let c = self.compression;
@@ -169,7 +171,9 @@ impl Exporter<'_> {
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
         let mut unconverted = false;
+        let mut oversize = None;
         let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
+            oversize = crate::images::oversize(&blob.bytes);
             let cmyk_image = blob.is_cmyk();
             // RGB images of a CMYK document go to CMYK only with a CMYK destination; grey ones stay
             // grey ([`crate::images::recode`]).
@@ -204,6 +208,9 @@ impl Exporter<'_> {
         });
         if unconverted {
             self.warn(UNCONVERTED);
+        } else if let Some(source) = oversize {
+            // Its size is the cause, whether it is written smaller or left out.
+            self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {
             self.warn(UNDECODED);
         }
@@ -428,9 +435,9 @@ pub(super) fn png_8_bit(bytes: &[u8]) -> Option<Vec<u8>> {
 /// image of 16 bits a sample is written at 8 bits ([`png_8_bit`]).
 pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
-    // bytes of an image that is far larger than any the app reads may be a few kilobytes.
-    let size = image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions();
-    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::MAX_EMBED_PIXELS) {
+    // bytes of an image that declares far more pixels than it holds may be a few kilobytes. One of
+    // more pixels than are written is not written as it is ([`crate::images::recode`] scales it down).
+    if crate::images::oversize(&blob.bytes).is_some() {
         return None;
     }
     let bytes = blob.bytes.as_ref().clone();
