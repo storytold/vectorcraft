@@ -183,6 +183,7 @@ fn copies_follow_in_rows_of_the_given_columns() {
     }
     // Without columns every copy is in one row.
     let placed = Layout { copies: 3, ..Layout::default() }.place(&pts).unwrap();
+    assert_eq!(placed.paths.len(), 3);
     assert!(placed.paths.iter().all(|p| p[0].1.abs() < 1e-9), "{:?}", first_points(&placed.paths));
 }
 
@@ -207,6 +208,7 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
     let far = at((20.0 + 399.0 * 10.0, 20.0));
     assert!(far > 0 && ordered[0][0] == (20.0, 20.0), "{:?}", &ordered[..3]);
     assert!(far < ordered.len() / 2, "the far end is cut at {far} of {}", ordered.len());
+    // test-lint: allow all-unguarded the asserts above leave more than 200 paths from `far` on
     assert!(ordered[far..].windows(2).all(|w| w[1][0].0 < w[0][0].0), "the rest keep paint order");
 }
 
