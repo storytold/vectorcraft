@@ -107,6 +107,7 @@ Weights, evidence and the missing items per area: [target-app-parity.md](docs/ta
 | German | `de` | full | 98% |
 | Korean | `ko` | full | 100% |
 | Bosnian | `bs` | full (AI-assisted, native review pending) | 100% |
+| Hebrew | `he` | catalog from `storytold/craft-i18n`, native review pending; the interface layout stays left to right | menus, dialogs, status and error messages |
 | Vietnamese | `vi` | full | 100% |
 
 Also shipped: Traditional Chinese (partial, 80%), Bulgarian, Finnish, Greek, Hungarian, Italian, Polish, Russian, Swedish, Ukrainian, Georgian, Dutch, Danish and Turkish (full), Catalan (full; AI-drafted, native review welcome), Czech (catalog complete; render-site gaps reduced; native review pending).

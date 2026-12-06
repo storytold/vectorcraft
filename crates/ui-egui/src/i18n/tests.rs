@@ -233,7 +233,7 @@ fn messages_translate_in_every_complete_language() {
 #[test]
 fn gujarati_web_selection_requires_a_bundled_interface_font() {
     let codes = |web, font| {
-        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, font));
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, font, true));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
@@ -255,10 +255,38 @@ fn web_offers_gujarati_with_the_served_gujarati_face() {
     }
     let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
     let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Gujr")).copied().collect();
-    let font = has_gujarati_face_in(&web_embedded, served());
+    let font = has_face_in("Gujr", &web_embedded, served());
     assert!(font, "a served Gujarati face counts on the web");
-    assert!(offered_codes(true, font).contains(&"gu"));
-    assert!(!has_gujarati_face_in(&web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
+    assert!(offered_codes(true, font, true).contains(&"gu"));
+    assert!(!has_face_in("Gujr", &web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
+}
+
+/// Hebrew is offered under its own name, after the Cyrillic names in the picker, on desktop, and on
+/// the web when a Hebrew face is served. A saved `he` preference and a Hebrew system locale select
+/// it, and counted strings take Hebrew's forms for one, two and other.
+#[test]
+fn hebrew_is_offered_and_a_saved_preference_selects_it() {
+    let he = lang("he");
+    assert_eq!(he.name(), "עברית");
+    assert!(offered_codes(false, false, false).contains(&"he"));
+    assert!(offered_codes(true, false, true).contains(&"he"));
+    assert!(!offered_codes(true, true, false).contains(&"he"), "the web does not offer Hebrew without a Hebrew face");
+    if vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Hebr")) {
+        let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
+        let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Hebr")).copied().collect();
+        assert!(has_face_in("Hebr", &web_embedded, served()), "a served Hebrew face counts on the web");
+        assert!(!has_face_in("Hebr", &web_embedded, std::iter::empty()), "without it, nothing draws Hebrew on the web");
+    }
+    let picker = Lang::for_picker();
+    let at = |code: &str| picker.iter().position(|l| l.code() == code).unwrap_or_else(|| panic!("{code} in the picker"));
+    assert!(at("ru") < at("he"), "{:?}", picker.iter().map(|l| l.name()).collect::<Vec<_>>());
+    assert_eq!(Lang::from_pref("he"), he);
+    for tag in ["he", "HE", "he-IL", "he_IL.UTF-8"] {
+        assert_eq!(i18n().match_tag(tag), Some(he), "{tag}");
+    }
+    for (n, want) in [(1, "טבלת צבעים (1 צבע)"), (2, "טבלת צבעים (2 צבעים)"), (7, "טבלת צבעים (7 צבעים)")] {
+        assert_eq!(trn(he, n, "Color Table ({n} color)", "Color Table ({n} colors)"), want, "for n={n}");
+    }
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -2152,7 +2180,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu",
+    "nl", "da", "id", "bg", "gu", "he",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the

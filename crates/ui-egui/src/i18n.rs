@@ -82,26 +82,32 @@ fn sources(
 
 /// The codes of [`CATALOGS`] the interface offers. Browsers cannot use the native installed-font
 /// fallback, so on the web a language whose text would be missing-glyph boxes (Gujarati without a
-/// Gujarati face, see [`has_gujarati_face`]) is not offered, including when restoring a preference.
+/// Gujarati face, Hebrew without a Hebrew face, see [`has_face`]) is not offered, including when
+/// restoring a preference.
 /// Arabic is kept unavailable to users until the shared catalog in `storytold/craft-i18n` is consumed.
-fn offered_codes(web: bool, gujarati_font: bool) -> Vec<&'static str> {
-    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| *code != "ar" && (*code != "gu" || !web || gujarati_font)).collect()
+fn offered_codes(web: bool, gujarati_font: bool, hebrew_font: bool) -> Vec<&'static str> {
+    CATALOGS
+        .iter()
+        .map(|(code, ..)| *code)
+        .filter(|code| *code != "ar" && (*code != "gu" || !web || gujarati_font) && (*code != "he" || !web || hebrew_font))
+        .collect()
 }
 
-/// Whether the interface has a Gujarati face: an embedded craft-fonts face, or on the web a face
-/// the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
-/// `crates/text/web-fonts.txt`) and fetches when Gujarati text needs it.
-fn has_gujarati_face() -> bool {
+/// Whether the interface has a face for `script` (an ISO 15924 code such as `Gujr` or `Hebr`): an
+/// embedded craft-fonts face, or on the web a face the interface font stack serves (`SERVED_FONTS`,
+/// the `startup` and `demand` lines of `crates/text/web-fonts.txt`) and fetches when text in that
+/// script needs it.
+fn has_face(script: &str) -> bool {
     #[cfg(target_arch = "wasm32")]
     let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
     #[cfg(not(target_arch = "wasm32"))]
     let served = std::iter::empty();
-    has_gujarati_face_in(vectorcraft_text::CRAFT_FONTS, served)
+    has_face_in(script, vectorcraft_text::CRAFT_FONTS, served)
 }
 
-/// [`has_gujarati_face`] for the given embedded faces and the scripts of each served face.
-fn has_gujarati_face_in<'a>(embedded: &[vectorcraft_text::EmbeddedFace], mut served: impl Iterator<Item = &'a [&'a str]>) -> bool {
-    embedded.iter().any(|f| f.has_script("Gujr")) || served.any(|scripts| scripts.contains(&"Gujr"))
+/// [`has_face`] for the given embedded faces and the scripts of each served face.
+fn has_face_in<'a>(script: &str, embedded: &[vectorcraft_text::EmbeddedFace], mut served: impl Iterator<Item = &'a [&'a str]>) -> bool {
+    embedded.iter().any(|f| f.has_script(script)) || served.any(|scripts| scripts.contains(&script))
 }
 
 /// The one catalog set of the process, built on first use. A catalog is unpacked on the first
@@ -109,7 +115,7 @@ fn has_gujarati_face_in<'a>(embedded: &[vectorcraft_text::EmbeddedFace], mut ser
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), has_gujarati_face());
+        let offered = offered_codes(cfg!(target_arch = "wasm32"), has_face("Gujr"), has_face("Hebr"));
         let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
         for problem in problems {
             log::warn!("vectorcraft: interface language catalog: {problem}");
@@ -154,7 +160,7 @@ pub trait LangExt: Sized {
     /// Every available language in the order a picker lists them: English first (the source
     /// language and the fallback), then the rest by their own name with accents folded, so
     /// Čeština sits under C rather than after Z. Names in other scripts follow the Latin ones in
-    /// code point order: Greek, Cyrillic, Arabic, then the CJK languages.
+    /// code point order: Greek, Cyrillic, Hebrew, Arabic, then the CJK languages.
     fn for_picker() -> Vec<Lang>;
 }
 

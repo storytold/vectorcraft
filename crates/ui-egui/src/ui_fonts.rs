@@ -1,5 +1,5 @@
 //! The app's interface font stack: the craft faces it embeds (Japanese, Georgian, Devanagari,
-//! Gujarati), JetBrains Mono for monospace, and the framework's loader for every other script.
+//! Gujarati, Hebrew), JetBrains Mono for monospace, and the framework's loader for every other script.
 //! The shell installs the stack at startup and refreshes it when the interface language changes.
 
 use std::sync::Arc;
@@ -109,6 +109,51 @@ mod tests {
         let gujarati: String = include_str!("i18n/gu.tsv").chars().filter(|c| ('\u{0A80}'..='\u{0AFF}').contains(c)).collect();
         assert!(!gujarati.is_empty());
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("gu", "gu.tsv", &gujarati)]);
+    }
+
+    /// A saved `he` preference draws the interface in Hebrew, and the craft face for Hebrew (Noto
+    /// Sans Hebrew) draws every Hebrew character of the Hebrew catalog on its own, without installed
+    /// fonts.
+    #[test]
+    fn hebrew_ui_draws_with_the_craft_hebrew_face() {
+        if !embeds("Hebr") {
+            eprintln!("skipped: built without craft-fonts, or one without a Hebrew face");
+            return;
+        }
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.prefs.interface_language = "he".into();
+        let he = app.ui_language();
+        assert_eq!(he.code(), "he");
+        let label = crate::i18n::tr(he, "Layers");
+        assert_eq!(label, "שכבות");
+        let faces: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| f.has_script("Hebr")).copied().collect();
+        assert!(faces.iter().any(|f| f.family == "Noto Sans Hebrew"), "{:?}", faces.iter().map(|f| f.family).collect::<Vec<_>>());
+        let hebrew: String = include_str!("i18n/he.tsv").chars().filter(|c| ('\u{0590}'..='\u{05FF}').contains(c)).collect();
+        assert!(!hebrew.is_empty());
+        let stack = UiFonts::new(&I18nScripts).craft_faces(&faces).stack();
+        assert_covers(&stack, [Sample::new("he", "label", label), Sample::new("he", "he.tsv", &hebrew)]);
+    }
+
+    /// The face the web serves for Hebrew (a `demand` line of `crates/text/web-fonts.txt`) draws
+    /// every Hebrew character of the Hebrew catalog on its own, as on the web, which has no other
+    /// Hebrew face.
+    #[test]
+    fn web_hebrew_face_covers_the_hebrew_catalog() {
+        if !embeds("Hebr") {
+            eprintln!("skipped: built without craft-fonts, or one without a Hebrew face");
+            return;
+        }
+        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Hebr") && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
+        let hebrew: String = include_str!("i18n/he.tsv").chars().filter(|c| ('\u{0590}'..='\u{05FF}').contains(c)).collect();
+        assert!(!hebrew.is_empty());
+        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "he.tsv", &hebrew)]);
     }
 
     #[test]
