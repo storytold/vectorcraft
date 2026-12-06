@@ -65,7 +65,7 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 ///
 /// Objects aligned to the pixel grid snap to it after the transform, each horizontal and vertical
 /// edge to its nearest grid line, so a size that is not a whole number of points can come out up
-/// to a point short or long. When the snapped size along a side is more than half a point from the
+/// to a point short or long. When the snapped size along a side given is more than half a point from the
 /// size asked for, the objects are sized again for the whole size nearest it, and that transform is
 /// kept when its snapped size is nearer.
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
@@ -81,15 +81,18 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     let snapped = |xf: Affine| snapped_box(s, p, d, ids, xf, &frame);
     let Some(b) = snapped(*xf) else { return Ok(first) };
     // A side that the snap leaves within half a point of the size asked for is as near as whole sizes go.
-    let whole = |size: f64, got: f64| if size > 0.0 && (got - size).abs() > 0.5 + 1e-9 { size.round().max(1.0) } else { size };
-    let mut size = [whole(w, b.width()), whole(h, b.height())];
+    // A side not given keeps its size.
+    let whole = |key: &str, size: f64, got: f64| {
+        if given(p, key) && size > 0.0 && (got - size).abs() > 0.5 + 1e-9 { size.round().max(1.0) } else { size }
+    };
+    let mut size = [whole("width", w, b.width()), whole("height", h, b.height())];
     // With `proportional`, the side given leads ([`wanted_size`]): the other keeps its proportion to it,
     // and only the side given counts toward how near a size is.
     let mut counts = [1.0, 1.0];
     if bool_or(p, "proportional", false) {
-        if p.get("width").is_some() && w > 0.0 {
+        if given(p, "width") && w > 0.0 {
             (size[1], counts) = (h * size[0] / w, [1.0, 0.0]);
-        } else if p.get("height").is_some() && h > 0.0 {
+        } else if given(p, "height") && h > 0.0 {
             (size[0], counts) = (w * size[1] / h, [0.0, 1.0]);
         }
     }
@@ -323,13 +326,18 @@ fn wanted_size(p: &Value, b: Rect) -> (f64, f64) {
     let mut w = f64_or(p, "width", b.width());
     let mut h = f64_or(p, "height", b.height());
     if bool_or(p, "proportional", false) {
-        if p.get("width").is_some() && b.width() > 0.0 {
+        if given(p, "width") && b.width() > 0.0 {
             h = b.height() * w / b.width();
-        } else if p.get("height").is_some() && b.height() > 0.0 {
+        } else if given(p, "height") && b.height() > 0.0 {
             w = b.width() * h / b.height();
         }
     }
     (w, h)
+}
+
+/// Whether `object.setBounds` params `p` give a number for `key`. A missing key and null are omitted.
+fn given(p: &Value, key: &str) -> bool {
+    p.get(key).and_then(Value::as_f64).is_some()
 }
 
 /// `object.setBounds` with anchors selected with Direct Selection (#1824): the values are those of

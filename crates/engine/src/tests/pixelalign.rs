@@ -147,6 +147,30 @@ fn set_bounds_gives_a_pixel_aligned_path_the_nearest_whole_size() {
     assert!((width(&s, id) - 5.669_291).abs() < 1e-9, "{}", width(&s, id));
 }
 
+/// `object.setBounds` rounds only the sides given: a move of two pixel-aligned paths whose snap
+/// changes their combined width does not scale them, and with `proportional`, a null width counts
+/// as omitted, so the height given leads and comes out whole.
+#[test]
+fn set_bounds_rounds_only_the_sides_given() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M0.5 0.5 L2.5 0.5 L2.5 10.5 L0.5 10.5 Z", 1.0);
+    let b = path(&mut s, "M8 0 L10 0 L10 10 L8 10 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [a, b]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("object.setBounds", &json!({"x": 1, "reference": 0, "strokes": false})).unwrap();
+    // The move by 0.5 pt snaps A to 1.5 and B back to 8: a retry scaled for a whole combined width
+    // would move B to 9.
+    assert_eq!(points(&s, a), [(1.5, 0.5), (3.5, 0.5), (3.5, 10.5), (1.5, 10.5)]);
+    assert_eq!(points(&s, b), [(8.0, 0.0), (10.0, 0.0), (10.0, 10.0), (8.0, 10.0)]);
+    let mut s = new_doc();
+    let id = path(&mut s, "M10.5 20.5 L30.5 20.5 L30.5 23.5 L10.5 23.5 Z", 1.0);
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    s.execute("object.setBounds", &json!({"width": null, "height": 5.669_291, "proportional": true})).unwrap();
+    let r = s.transform_box(&[NodeId(id)]).unwrap().rect;
+    assert!((r.height() - 6.0).abs() < 1e-9 && (r.width() - 40.0).abs() < 1e-9, "{r:?}");
+}
+
 /// With `typeAreas`, `object.setBounds` of a pixel-aligned path and area type reshapes the type
 /// area, keeping the type's size, and the selection comes within half a point of the width asked
 /// for, with and without Use Preview Bounds.
