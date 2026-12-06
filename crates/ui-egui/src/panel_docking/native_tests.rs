@@ -322,6 +322,37 @@ fn home_hides_floating_tools_and_restores_their_placement() {
     assert_eq!(floating_window(layout_of(&restarted.app.ui), "tools").unwrap().rect, placement);
 }
 
+#[test]
+fn closing_one_document_on_home_shows_floating_tools_on_the_next_frame() {
+    let mut h = Harness::new();
+    let remaining = h.app.session.active().unwrap().uid;
+    let tools = h.float("tools");
+    let swatches = h.float("swatches");
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    let before = h.host.borrow().windows[&tools].rect;
+
+    h.app.run("file.new", json!({})).unwrap();
+    let home_key = crate::menus::home_key(&h.app);
+    assert_eq!(home_key.1, 2);
+    h.app.run("app.home", json!({})).unwrap();
+    let home = h.main_frame(vec![]);
+    assert!(!home.viewport_output.contains_key(&tools));
+    assert!(home.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    h.host.borrow_mut().windows.remove(&tools);
+
+    h.app.run("file.close", json!({})).unwrap();
+    assert_eq!(crate::menus::home_key(&h.app), (Some(remaining), 1));
+    assert_eq!(h.app.ui.home, Some(home_key));
+    // The canvas clears the stale key after docking. A layout retry could hide a missed first pass.
+    h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let editor = h.main_frame(vec![]);
+    assert!(editor.viewport_output.contains_key(&tools));
+    assert!(editor.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    assert_eq!(h.host.borrow().windows[&tools].rect, before);
+}
+
 /// `window.toolbar.float` with x, y moves the OS window a toolbar made with New Toolbar already has.
 #[test]
 fn floating_a_toolbar_at_a_point_moves_its_native_window() {
