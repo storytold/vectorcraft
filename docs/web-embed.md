@@ -43,7 +43,8 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   says `file: false`: a `vectorcraft:open` with `file` (a `File` or `Blob`), even beside `bytes`,
   is refused with `vectorcraft:failed`, and one with neither isn't heard. One over 512 MiB, by the
   data's own length, is refused the same way before it is copied into the app, and so is one the
-  app hasn't the memory to copy or whose bytes it couldn't read. The `name` is
+  app hasn't the memory to copy or whose bytes it couldn't read (a `Uint8Array` whose buffer was
+  transferred away or shrank past it). An `ArrayBuffer` already transferred away isn't heard. The `name` is
   cleaned of folders and control characters, and its extension chooses how the file is read
   (`.svg`, `.pdf`, `.ai`, `.vectorcraft`, …), so one without a name, or whose name cleans to
   nothing, is refused too. The file opens as `window.vectorcraft.openFile`
