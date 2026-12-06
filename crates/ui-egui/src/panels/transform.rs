@@ -410,18 +410,7 @@ fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformField
     // The field that had the focus at the end of the last pass, and still has it.
     let focused_field = ui.data(|d| d.get_temp::<Option<egui::Id>>(focus_memory)).flatten();
     let had_focus = focused_field.is_some() && ui.ctx().memory(|m| m.focused()) == focused_field;
-    if let Some(preview) = app.ui.transform_panel.preview_target {
-        // A stale target cannot settle an interaction that replaced the Transform preview.
-        if !preview.owns_interaction(app) {
-            app.ui.transform_panel.preview_target = None;
-        } else if preview.target != target && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
-            if let Err(e) = app.session.commit_interaction() {
-                app.ui.status = e.to_string();
-            }
-            app.sync_views();
-            app.ui.transform_panel.preview_target = None;
-        }
-    }
+    settle_preview_for(app, target);
     let reset = last != target && app.ui.transform_panel.own_target != Some(target);
     let scope = if reset {
         app.ui.transform_panel.own_target = None;
@@ -440,6 +429,23 @@ fn show_for_target(app: &mut VectorcraftApp, ui: &mut Ui, fields: TransformField
     let focused = ctx.memory(|m| m.focused()).filter(|&id| drawn(id).is_some_and(|rect| out.response.rect.contains_rect(rect)));
     ui.data_mut(|d| d.insert_temp(focus_memory, focused));
     out
+}
+
+/// Commits the panel's running preview when the fields now shown edit a target other than `target`'s preview. A preview
+/// whose interaction another one replaced is forgotten and left as it is.
+fn settle_preview_for(app: &mut VectorcraftApp, target: egui::IdSalt) {
+    if let Some(preview) = app.ui.transform_panel.preview_target {
+        // A stale target cannot settle an interaction that replaced the Transform preview.
+        if !preview.owns_interaction(app) {
+            app.ui.transform_panel.preview_target = None;
+        } else if preview.target != target && app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
+            if let Err(e) = app.session.commit_interaction() {
+                app.ui.status = e.to_string();
+            }
+            app.sync_views();
+            app.ui.transform_panel.preview_target = None;
+        }
+    }
 }
 
 /// The width and height of the box a row reports, along its own sides.
@@ -641,11 +647,12 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
     let mut state = BoxState::from_rect(r);
     state.pivot = vectorcraft_geom::reference_point(r, refi);
     // The artboards a value goes to, by index and id: artboard `index`, and for W and H the other selected artboards it
-    // resizes. A value typed for one set is dropped when another artboard becomes active or the selection changes.
+    // resizes. A value typed for one set is dropped when another artboard becomes active, the selection changes, or Undo
+    // or Redo restores the document.
     let target = app.session.active().map(|st| {
         let ids: Vec<Option<u32>> =
             crate::panels::artboards::resized_with(app, index).into_iter().map(|i| st.doc.artboards.get(i).map(|a| a.id)).collect();
-        (st.uid, st.reverts, index, ids)
+        (st.uid, st.reverts, st.history_restores, index, ids)
     });
     let target = egui::IdSalt::new(target);
     let out = show_for_target(app, ui, fields(app, Some(state), r, panel_groups(), bar), target);
@@ -704,6 +711,8 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
             (st.uid, st.reverts, st.history_restores, guides)
         }))
     });
+    // A preview the object or artboard fields left running edits another target: it is committed here.
+    settle_preview_for(app, egui::IdSalt::new(targets));
     for ((label, pos, zero, by, vertical), target) in [("X", x, origin.x, "dx", true), ("Y", y, origin.y, "dy", false)].into_iter().zip(targets) {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())

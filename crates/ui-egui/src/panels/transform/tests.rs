@@ -2038,3 +2038,36 @@ fn an_unfinished_artboard_size_does_not_reach_a_new_or_reverted_document() {
         assert_eq!(width(&p), 1.0, "{how:?}: the artboard takes 1 pt");
     }
 }
+
+#[test]
+fn an_unfinished_artboard_width_does_not_survive_an_undo() {
+    let mut app = new_app();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    app.session.set_tool_option("active", &json!(0));
+    app.run("artboard.setProps", json!({"index": 0, "x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+    let mut p = panel(app);
+    // Undo restores the artboard's height; its width and the active artboard stay the same.
+    finish_after(&mut p, "Width", |app| {
+        app.run("edit.undo", json!({})).unwrap();
+    });
+    let width = |p: &Panel| p.app().session.active().unwrap().doc.artboards[0].rect.width();
+    assert_eq!(width(&p), 300.0, "the artboard does not take 3+1 or anything typed after it");
+    retype(&mut p, "Width");
+    assert_eq!(width(&p), 1.0, "the artboard takes 1 pt");
+}
+
+#[test]
+fn a_previewed_position_ends_its_gesture_when_only_a_guide_is_selected() {
+    let (mut app, a, _) = two_squares(100.0, 0.0);
+    app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    let y = |p: &Panel| p.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(a)).unwrap().geometric_bounds().unwrap().center().y;
+    finish_typing_after(&mut p, "Y position", ["3", "1"], |app| {
+        assert!(app.session.in_interaction(), "the typed value previews");
+        app.run("select.set", json!({"ids": []})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+    });
+    assert!(!p.app().session.in_interaction(), "the preview's gesture ends when the panel shows the guide's fields");
+    assert_eq!(y(&p), 3.0, "a keeps the value it previewed");
+}
