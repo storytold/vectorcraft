@@ -39,6 +39,8 @@ pub(super) struct Board {
     refuse: bool,
     /// `has` finds text only, as the Linux clipboard's does.
     text_only_has: bool,
+    /// How many times `has` was asked.
+    has_calls: usize,
 }
 
 /// A [`ClipboardBackend`] over a shared [`Board`]. It is `Send`, so the board is shared through a
@@ -117,6 +119,7 @@ impl ClipboardBackend for Fake {
     }
 
     fn has(&mut self, mimes: &[&str]) -> bool {
+        self.board().has_calls += 1;
         if self.board().text_only_has {
             return mimes.contains(&TEXT) && self.find(&[TEXT]).is_some();
         }
@@ -153,6 +156,11 @@ pub(super) fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static 
     let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
     let mut b = board.lock().unwrap();
     *b = Board { flavours, ours: false, ..std::mem::take(&mut *b) };
+}
+
+/// How many times the app asked the fake clipboard's `has`.
+pub(super) fn has_calls(board: &Arc<Mutex<Board>>) -> usize {
+    board.lock().unwrap().has_calls
 }
 
 /// Another app opens the clipboard (`true`) or closes it.
