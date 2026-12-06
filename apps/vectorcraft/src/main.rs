@@ -247,6 +247,10 @@ struct App {
     min_frame: Option<std::time::Duration>,
     /// When the last frame started, after its wait for [`Self::min_frame`].
     last_frame_began: Option<std::time::Instant>,
+    /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
+    /// renderer of a start with no Metal adapter has none (#11042).
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    metal_layers: bool,
 }
 
 /// `vectorcraft --help`. Headless work (convert, run, MCP) is `vectorcraft-cli`'s.
@@ -806,6 +810,12 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
+        // wgpu, except on macOS when Metal listed no adapter that could show the window and the
+        // app started again on the OpenGL renderer (#11042).
+        options.renderer = gpu::renderer(gpu::software_start());
+        if options.renderer != eframe::Renderer::Wgpu {
+            log::warn!("Metal listed no graphics adapter that could show the window: drawing with OpenGL");
+        }
         // One frame queued, not two: the canvas is rasterized on the CPU and the GPU only
         // composites it, so the window answers the pointer a frame sooner (#444).
         // `--present-mode` and `--frame-latency` change it for a launch, and Low-Latency Drawing
@@ -1016,6 +1026,20 @@ fn main() -> std::process::ExitCode {
                     let (loss, ctx) = (graphics_loss.clone(), cc.egui_ctx.clone());
                     rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
                 }
+                // Metal listed no adapter that could show the window, so the app started again on
+                // the OpenGL renderer (#11042).
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                if let Some(gl) = &cc.gl {
+                    use eframe::glow::HasContext as _;
+                    let version = gl.version();
+                    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
+                    log::info!("rendering with {summary}");
+                    created.created(&cc.egui_ctx);
+                    app.status(format!(
+                        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
+                    ));
+                    app.graphics_adapter = Some(summary);
+                }
                 // The hang report and Help › Copy Troubleshooting Info (`hang_watch`).
                 // The surface settings the options asked for; the driver resolves the present mode.
                 #[cfg(feature = "wgpu")]
@@ -1132,6 +1156,8 @@ fn main() -> std::process::ExitCode {
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
+                    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                    metal_layers: cc.wgpu_render_state.is_some(),
                 }))
             }),
         )
