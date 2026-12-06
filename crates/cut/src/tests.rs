@@ -469,6 +469,8 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     assert!(export(&across(1.04), width(1.04), Language::Gpgl).is_ok());
     assert!(matches!(export(&along(1.06), length(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
     assert!(export(&along(1.04), length(1.04), Language::Gpgl).is_ok());
+    // The writer multiplies 1.15 mm by 10 and rounds it up to 12 units (1.2 mm).
+    assert!(matches!(export(&across(1.15), width(1.15), Language::Gpgl), Err(Error::PastLimits(_))));
     // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
     assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
     assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
@@ -480,6 +482,8 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     let silhouette = Language::Silhouette(Generation::Cameo4);
     assert!(matches!(export(&along(1.08), length(1.08), silhouette), Err(Error::PastLimits(_))));
     assert!(export(&along(1.06), length(1.06), silhouette).is_ok());
+    // The writer multiplies 1.025 mm by 20 and rounds it up to 21 units (1.05 mm).
+    assert!(matches!(export(&along(1.025), length(1.025), silhouette), Err(Error::PastLimits(_))));
     // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
     assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
 }

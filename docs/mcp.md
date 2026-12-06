@@ -13961,7 +13961,8 @@ past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`,
 `toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
 only in the Silhouette ones: given in another language, or for a
 machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
-255 without a machine) is refused too. Left out, the machine's panel sets them.
+255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
+Silhouette job without `bladeOffset` writes a blade offset of 0.9 mm.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the media's origin to the first path and from the end of each path to the start of the next, both in
@@ -14014,7 +14015,7 @@ of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
 to save and runs `cut.export`; a refused setting keeps the dialog open. Dry Run (`ui.cutDryRun`) shows the program as
-text in the dialog. Send is disabled. OK and Dry Run remember the settings in the preferences, the tool settings and
+text in the dialog: its first 500 lines, then how many more lines the program has. Send is disabled. OK and Dry Run remember the settings in the preferences, the tool settings and
 media size under the machine.
 
 ## TIFF, BMP and Targa export
