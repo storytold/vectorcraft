@@ -796,7 +796,7 @@ fn rendered_images_are_reused_until_an_input_changes() {
 /// faces, which apply them; without either, the group draws the image.
 #[test]
 fn masked_or_blended_members_draw_the_shaded_faces() {
-    for id in [super::super::EXTRUDE, super::super::INFLATE, super::super::ROTATE] {
+    for id in FOUR {
         let group = |member: Node| {
             let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
             g.appearance.effects.push(crate::new_effect(id, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
@@ -817,21 +817,168 @@ fn masked_or_blended_members_draw_the_shaded_faces() {
     }
 }
 
-/// Revolve on a group, or on a fill or stroke, draws the shaded faces and reports why.
+/// The page rectangle image `i` covers.
+fn image_rect(i: &vectorcraft_doc::ImageObject) -> Rect {
+    let [a, _, _, d, e, f] = i.xf.as_coeffs();
+    Rect::new(e, f, e + a * f64::from(i.width), f + d * f64::from(i.height))
+}
+
+/// Revolve on a group draws one image of every member's surface, over the area of the shaded faces
+/// of all of them, and its painted bounds are that image's rectangle; nothing is reported.
 #[test]
-fn revolve_on_a_group_or_a_paint_reports_objects_only() {
+fn revolve_on_a_group_draws_one_image_of_every_member() {
+    let doc = vectorcraft_doc::Document::new(600.0, 400.0);
+    let member =
+        |id: u64, x: f64, color: Color| Node::path(NodeId(id), square(x, 100.0, 100.0), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    let members =
+        vec![std::sync::Arc::new(member(11, 100.0, Color::rgb(0.2, 0.5, 0.8))), std::sync::Arc::new(member(12, 300.0, Color::rgb(0.8, 0.3, 0.2)))];
+    let mut group = Node::group(NodeId(10), members);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &group), None, "a group's rendered Revolve reports a fallback");
+    let art = crate::revolve_art_drawn_in(Some(&doc), &group).unwrap();
+    let found = images(&art);
+    assert_eq!(found.len(), 1, "a group's Revolve draws one image of every member, not the shaded faces");
+    assert!(faces_bounds(&art).is_none(), "a group's rendered Revolve draws no shaded faces");
+    let shaded = faces_bounds(&crate::revolve_art_in(Some(&doc), &group).unwrap()).unwrap();
+    let rect = image_rect(&found[0]);
+    let grown = rect.inflate(1.0, 1.0);
+    assert!(grown.contains(shaded.origin()) && grown.contains(Point::new(shaded.x1, shaded.y1)), "the image {rect:?} misses the faces {shaded:?}");
+    let bounds = crate::three_d_bounds_art_in(Some(&doc), &group).unwrap();
+    let measured = images(&bounds);
+    assert_eq!(measured.len(), 1, "the painted bounds of a group's rendered Revolve are its image's rectangle");
+    assert_eq!(image_rect(&measured[0]), rect);
+}
+
+/// A group's rendered Revolve draws the shaded faces, and reports why, when a member is not opaque.
+#[test]
+fn revolve_on_a_group_with_a_see_through_member_draws_the_shaded_faces() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mut member =
+        Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+    member.opacity = 0.5;
+    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some(OPAQUE_ONLY), "member at 50%");
+    let art = drawn(&group);
+    assert!(images(&art).is_empty() && faces_bounds(&art).is_some(), "member at 50%");
+}
+
+/// A member with no surface paint does not prevent the group's Revolve from rendering.
+#[test]
+fn revolve_on_a_group_ignores_blending_on_an_unpainted_member() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let painted = Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+    let mut unpainted = Node::path(NodeId(12), square(250.0, 100.0, 100.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+    unpainted.blend = vectorcraft_doc::color::BlendMode::Multiply;
+    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(painted), std::sync::Arc::new(unpainted)]);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &group), None);
+    assert_eq!(images(&drawn(&group)).len(), 1);
+}
+
+/// A group whose members can't be revolved reports why in rendered mode.
+#[test]
+fn revolve_on_a_group_that_cant_be_revolved_reports_why() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mut group = Node::group(NodeId(10), vec![]);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let warning = crate::rendered_warning(&doc, &group);
+    assert!(warning.as_deref().is_some_and(|w| w.starts_with("Revolve requires")), "an empty group's rendered Revolve reports {warning:?}");
+    // An image with a fill of its own inside a clipping group is refused while the clipping group
+    // is resolved, before the members are listed.
+    let mut clip = Node::path(NodeId(21), square(100.0, 100.0, 100.0), Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let mut image = Node::new(
+        NodeId(22),
+        NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+            key: "k".into(),
+            width: 10,
+            height: 10,
+            xf: vectorcraft_geom::Affine::translate((150.0, 150.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    image.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let clipped = Node::new(NodeId(20), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(image)], clip: true });
+    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(clipped.clone())]);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    let warning = crate::rendered_warning(&doc, &group);
+    assert!(warning.as_deref().is_some_and(|w| w.contains("trace it first")), "a clipped image's rendered Revolve reports {warning:?}");
+    // A clipping group draws no Revolve on its own fill, so that one reports nothing.
+    let mut on_fill = clipped;
+    on_fill.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    on_fill.appearance.items[0].effects_mut().push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &on_fill), None, "a clipping group's fill Revolve");
+}
+
+/// A group's rendered Revolve reports when no member has a fill or stroke.
+#[test]
+fn revolve_on_a_group_without_surface_paint_reports_why() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let member = Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(member)]);
+    group.appearance.effects.push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some("Revolve requires a group holding a shape with a fill or stroke"));
+}
+
+/// Revolve on a fill, or on a stroke, draws an image of that paint's surface under the effects
+/// after it, with nothing reported; with both, each draws its own image. A fill at 50% draws the
+/// shaded faces and reports why.
+#[test]
+fn revolve_on_a_fill_or_a_stroke_draws_its_image() {
+    use vectorcraft_doc::AppearanceItem;
     let doc = vectorcraft_doc::Document::new(400.0, 400.0);
     let rendered = || crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap();
-    let member = || Node::path(NodeId(11), square(100.0, 100.0, 100.0), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
-    let mut group = Node::group(NodeId(10), vec![std::sync::Arc::new(member())]);
-    group.appearance.effects.push(rendered());
-    assert_eq!(crate::rendered_warning(&doc, &group).as_deref(), Some(OBJECTS_ONLY), "group");
-    assert!(images(&drawn(&group)).is_empty(), "group");
-    let mut fill = member();
-    fill.appearance.items[0].effects_mut().push(rendered());
-    assert_eq!(crate::rendered_warning(&doc, &fill).as_deref(), Some(OBJECTS_ONLY), "fill");
-    assert!(images(&drawn(&fill)).is_empty(), "fill");
+    let painted = || {
+        Node::path(
+            NodeId(11),
+            square(100.0, 100.0, 100.0),
+            Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::solid(Color::BLACK), 4.0),
+        )
+    };
+    let at = |n: &Node, stroke: bool| n.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(_)) == stroke).unwrap();
+    for stroke in [false, true] {
+        let mut n = painted();
+        let i = at(&n, stroke);
+        n.appearance.items[i].effects_mut().push(rendered());
+        n.appearance.items[i].effects_mut().push(crate::new_effect("stylize.dropShadow", &json!({})).unwrap());
+        assert_eq!(crate::rendered_warning(&doc, &n), None, "stroke {stroke}: a paint's rendered Revolve reports a fallback");
+        let art = crate::revolve_art_drawn_in(Some(&doc), &n).unwrap();
+        let mut later = vec![];
+        art.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Image(_)) {
+                later.push(c.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+            }
+        });
+        assert_eq!(later, [["stylize.dropShadow"]], "stroke {stroke}: Revolve on one paint draws one image under the effects after it");
+    }
+    let mut both = painted();
+    for item in &mut both.appearance.items {
+        item.effects_mut().push(rendered());
+    }
+    assert_eq!(images(&crate::revolve_art_drawn_in(Some(&doc), &both).unwrap()).len(), 2, "each paint draws its own image");
+    let mut faint = painted();
+    let i = at(&faint, false);
+    faint.appearance.items[i].effects_mut().push(rendered());
+    if let AppearanceItem::Fill(f) = &mut faint.appearance.items[i] {
+        f.opacity = 0.5;
+    }
+    assert_eq!(crate::rendered_warning(&doc, &faint).as_deref(), Some(OPAQUE_ONLY), "fill at 50%");
+    assert!(images(&drawn(&faint)).is_empty(), "fill at 50%");
     assert_eq!(crate::rendered_warning(&doc, &solid_square(crate::REVOLVE, Color::BLACK, json!({"render": {"mode": "rendered"}}))), None);
+}
+
+/// A rendered Revolve on an empty fill profile reports why it cannot render.
+#[test]
+fn revolve_on_an_empty_fill_profile_reports_why() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let mut n = Node::path(NodeId(1), PathData::new(vec![]), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    n.appearance.items[0].effects_mut().push(crate::new_effect(crate::REVOLVE, &json!({"render": {"mode": "rendered", "quality": "low"}})).unwrap());
+    assert_eq!(crate::rendered_warning(&doc, &n).as_deref(), Some("Revolve requires a shape with at least two anchors"));
 }
 
 /// Baking a rendered object's appearance, as an envelope with Distort Appearance does, keeps its

@@ -5435,6 +5435,27 @@ fn the_task_bar_removes_a_selected_images_background() {
     assert_eq!((px.get_pixel(0, 0).0[3], px.get_pixel(10, 10).0[3]), (0, 255), "the white background is cleared, the red dot kept");
 }
 
+/// For one selected image the Contextual Task Bar offers Concept to Vector, which opens its panel;
+/// a rectangle gets no such item.
+#[test]
+fn the_task_bar_opens_concept_to_vector_for_a_selected_image() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let raw = (0..20 * 20).flat_map(|i| if i % 20 < 10 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let img = craft_image_codecs::Image::from_raw(20, 20, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    app.run("file.place", json!({"name": "half.png", "dataBase64": data, "link": false, "at": [200, 150]})).unwrap();
+    app.select_tool("selection");
+    let actions = task_bar_actions(&mut app);
+    assert!(actions.contains(&"Concept to Vector"), "{actions:?}");
+    click(&mut app, "Concept to Vector");
+    assert!(crate::panel_docking::showing(&app.ui, crate::panels::concept_vector::ID), "{}", app.ui.status);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    let actions = task_bar_actions(&mut app);
+    assert!(!actions.is_empty() && !actions.contains(&"Concept to Vector"), "{actions:?}");
+}
+
 /// A selected group's Contextual Task Bar offers Ungroup and Isolate. While an opacity mask is
 /// edited, when Enter Isolation Mode is off, a group in the mask art gets Ungroup without Isolate.
 #[test]
@@ -6002,6 +6023,32 @@ fn the_pasteboard_fade_leaves_exports_unchanged() {
     assert_eq!(exports(&mut app), plain);
 }
 
+/// The fade's pieces around the artboard are painted as one mesh with no feathered edges. Each
+/// piece used to be filled on its own and faded out along the edges it shares with the next, so a
+/// lighter line ran from each artboard corner to the edges of the canvas (#10221).
+#[test]
+fn the_pasteboard_fade_is_one_mesh_with_no_seam_between_its_pieces() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("prefs.set", json!({"key": "fadeRegionOutsideArtboard", "value": true})).unwrap();
+    app.select_tool("artboard");
+    let ctx = crate::testing::ui_context();
+    let fade = Color32::from_black_alpha(102);
+    let drawn = shapes(&mut app, &ctx);
+    assert!(super::artboards::fades_outside_artboards(&app));
+    let meshes: Vec<_> = drawn
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == fade) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(meshes.len(), 1, "the fade is one mesh");
+    assert!(meshes[0].vertices.iter().all(|v| v.color == fade), "no vertex of the fade fades out (a feathered edge)");
+    // The pieces surround the artboard: more than one quad's two triangles.
+    assert!(meshes[0].indices.len() > 6, "{} indices", meshes[0].indices.len());
+}
+
 /// Finished worker renders are uploaded whenever they are not older than what is currently
 /// displayed on screen. During continuous edit streams (drag previews, held arrow nudges, or
 /// command bursts) where the document revision advances every frame, intermediate worker frames
@@ -6245,6 +6292,309 @@ fn a_whole_pixel_pan() {
         img[at..at + 4].copy_from_slice(&whole.pixels[at..at + 4]);
         assert_eq!(img, whole.pixels, "{pan:?}: the same picture as a whole render");
     }
+}
+
+/// Wheel steps of part of a device pixel, at a zoom and center that put the document's origin between device pixels,
+/// move the frame the render worker kept: every frame that may copy from the last one does.
+#[test]
+fn wheel_steps_of_part_of_a_pixel_move_the_kept_frame() {
+    keeping_color_settings(|| {
+        for rulers in [false, true] {
+            for scaling in [1.0, 1.75] {
+                wheel_steps_of_part_of_a_pixel(rulers, scaling);
+            }
+        }
+    });
+}
+
+fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.ui_scaling = scaling;
+    app.ui.view.rulers = rulers;
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    for x in [20, 160, 300] {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 80, "height": 200})).unwrap();
+    }
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    {
+        let v = app.view_mut().unwrap();
+        let zoom = 1.37;
+        let scale = f64::from(scaling as f32);
+        if scaling != 1.0 {
+            assert_ne!((zoom * scale) / scale, zoom, "the UI scaling round trip changes the canvas zoom");
+        }
+        v.zoom = zoom * scale;
+        v.center = Point::new(200.3, 150.7);
+    }
+    app_step(&mut app, &ctx, vec![]);
+    let (worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+    let at = app.canvas_view().unwrap().rect.center();
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.3, -0.4),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    let start = app.canvas_view().unwrap().center;
+    let mut r = vectorcraft_render::Renderer::new();
+    let (mut kept, mut copying) = (None, 0);
+    for _ in 0..10 {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+        while let Ok(job) = jobs.try_recv() {
+            let may = job.may_copy && kept.is_some();
+            let frame = render_job(&mut r, &mut kept, &job);
+            copying += usize::from(may);
+            if may {
+                assert!(frame.reused, "each new frame of the pan copies the kept frame's pixels, rulers: {rulers}, UI scaling: {scaling}");
+            }
+            let (img, reused) = (frame.img, frame.reused);
+            done.send(crate::render_worker::Done { key: job.key, doc: job.doc, opts: job.opts, img, ms: 50.0, moved: 0, reused, view_sized: false })
+                .unwrap();
+        }
+    }
+    assert_ne!(app.canvas_view().unwrap().center, start, "the wheel pans the view");
+    assert!(copying >= 3, "the pan asks for new frames: {copying}");
+}
+
+/// Pans by part of a device pixel, each from the view the last one settled on, move the document by whole device pixels
+/// at the view's zoom and rotation, and the parts left over add up: after each step the document is within half a device
+/// pixel of where the pans together put it. A change of more than the center is not a pan.
+#[test]
+fn pans_by_part_of_a_pixel_move_by_whole_device_pixels_and_add_up() {
+    let rect = egui::Rect::from_min_size(pos2(10.5, 7.25), vec2(640.0, 480.0));
+    for (zoom, rotation, ppp) in [(1.37, 0.0, 1.0), (0.613, 30.0, 2.0), (7.9, -75.0, 1.25)] {
+        let start = CanvasView::new(rect, Point::new(203.17, -48.6), zoom).rotation(rotation);
+        let origin = |v: &CanvasView| v.affine() * Point::ZERO;
+        let (mut view, mut owed) = (start, (0.0, 0.0));
+        // Each step moves the document 0.3 points right and 0.45 points up on screen.
+        let step = vec2(0.3, -0.45);
+        for n in 1..=12 {
+            let mut next = view;
+            next.center = view.center - view.unmap_vec(step);
+            let (shown, left) = super::pan_step(view, next, owed, ppp).expect("a pan");
+            let ppp = f64::from(ppp);
+            let (a, b) = (origin(&view), origin(&shown));
+            let wanted = origin(&start) + vectorcraft_geom::Vec2::new(f64::from(step.x), f64::from(step.y)) * f64::from(n);
+            for (from, to, want) in [(a.x, b.x, wanted.x), (a.y, b.y, wanted.y)] {
+                let moved = (to - from) * ppp;
+                assert!((moved - moved.round()).abs() < 1e-6, "{zoom} {rotation}° step {n}: moved {moved} device pixels");
+                assert!(((to - want) * ppp).abs() <= 0.5 + 1e-6, "{zoom} {rotation}° step {n}: {} device pixels short", (want - to) * ppp);
+            }
+            assert_eq!((shown.zoom, shown.rotation, shown.rect), (start.zoom, start.rotation, start.rect));
+            (view, owed) = (shown, left);
+        }
+        let mut zoomed = view;
+        zoomed.zoom = zoom * 1.1;
+        assert_eq!(super::pan_step(view, zoomed, owed, ppp), None, "a zoom is not a pan");
+    }
+}
+
+/// A drag (a button held) sets where the view goes: each pass's view stays within half a device pixel of the view the
+/// drag asked for, however many passes it lasts, and moves by whole device pixels from the last one.
+#[test]
+fn a_drag_s_views_stay_within_half_a_pixel_of_the_pointer() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.37);
+    let mut rest = Some(super::PanRest::none(start, 1.0));
+    for n in 1..=20 {
+        // The drag asks for the view at its press moved 0.35 points a pass.
+        let mut asked = start;
+        asked.center = start.center - start.unmap_vec(vec2(0.35, 0.35) * n as f32);
+        let last = rest.unwrap().view;
+        let (view, next) = super::settled_on_device_pixels(rest, asked, false);
+        let [a, b, c] = [last, view, asked].map(|v| v.affine() * Point::ZERO);
+        for (from, to, want) in [(a.x, b.x, c.x), (a.y, b.y, c.y)] {
+            assert!(((to - from) - (to - from).round()).abs() < 1e-6, "pass {n}: whole pixels from the last view");
+            assert!((to - want).abs() <= 0.5 + 1e-6, "pass {n}: {} device pixels from the drag", want - to);
+        }
+        rest = next;
+    }
+}
+
+/// A drag's rounding is not owed to the pans after it: a drag by 0.4 device pixels leaves the view where it was and
+/// nothing owed, so a later step of 0.2 device pixels does not move the view either.
+#[test]
+fn a_drag_leaves_nothing_owed_to_later_pans() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.0);
+    let mut asked = start;
+    asked.center = start.center - start.unmap_vec(vec2(0.4, 0.0));
+    let (view, rest) = super::settled_on_device_pixels(Some(super::PanRest::none(start, 1.0)), asked, false);
+    assert_eq!(view.center, start.center, "a drag by 0.4 device pixels rounds to no move");
+    assert_eq!(rest.map(|rest| rest.owed), Some((0.0, 0.0)), "the drag leaves nothing owed");
+    let mut stepped = view;
+    stepped.center = view.center - view.unmap_vec(vec2(0.2, 0.0));
+    let (after, _) = super::settled_on_device_pixels(rest, stepped, true);
+    assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
+}
+
+/// A drag pass that leaves the view where it was clears what earlier pans left owed, so a later step of 0.2 device
+/// pixels after 0.4 owed does not move the view by a whole pixel.
+#[test]
+fn a_drag_that_leaves_the_view_in_place_clears_what_is_owed() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.0);
+    let owing = super::PanRest { owed: (0.4, 0.0), ..super::PanRest::none(start, 1.0) };
+    let (view, rest) = super::settled_on_device_pixels(Some(owing), start, false);
+    assert_eq!(view, start, "the drag keeps the view");
+    assert_eq!(rest.map(|rest| rest.owed), Some((0.0, 0.0)), "the drag leaves nothing owed");
+    let mut stepped = view;
+    stepped.center = view.center - view.unmap_vec(vec2(0.2, 0.0));
+    let (after, _) = super::settled_on_device_pixels(rest, stepped, true);
+    assert_eq!(after.center, view.center, "a step of 0.2 device pixels alone does not move the view");
+    // A pass that carries the rest keeps what is owed when the view stays where it was.
+    let (_, kept) = super::settled_on_device_pixels(Some(owing), start, true);
+    assert_eq!(kept.map(|rest| rest.owed), Some((0.4, 0.0)), "a carrying pass keeps what is owed");
+}
+
+/// Steps a tool takes from where the view was (a drag's autoscroll, the Hand's glide) keep the parts of a pixel they
+/// leave: after each pass the view is within half a device pixel of all the steps together.
+#[test]
+fn a_tool_s_steps_keep_the_parts_of_a_pixel_they_leave() {
+    let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    let start = CanvasView::new(rect, Point::new(100.0, 80.0), 1.37);
+    let mut rest = Some(super::PanRest::none(start, 1.25));
+    for n in 1..=12 {
+        let last = rest.unwrap().view;
+        // Each pass the tool moves the view it was given 2.4 device pixels left.
+        let mut asked = last;
+        asked.center = last.center - last.unmap_vec(vec2(-2.4 / 1.25, 0.0));
+        let (view, next) = super::settled_on_device_pixels(rest, asked, true);
+        let moved = (view.affine() * Point::ZERO).x - (start.affine() * Point::ZERO).x;
+        assert!((moved * 1.25 + 2.4 * f64::from(n)).abs() <= 0.5 + 1e-5, "pass {n}: moved {} device pixels", moved * 1.25);
+        rest = next;
+    }
+}
+
+/// A Hand drag by parts of a device pixel, at a zoom and center that put the document's origin between device pixels,
+/// ends where the pointer let go: the document is within half a device pixel of where the drag puts it, after the
+/// release too.
+#[test]
+fn a_hand_drag_by_parts_of_a_pixel_ends_where_the_pointer_lets_go() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("hand");
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    {
+        let v = app.view_mut().unwrap();
+        v.zoom = 1.37;
+        v.center = Point::new(200.3, 150.7);
+    }
+    app_step(&mut app, &ctx, vec![]);
+    let start = app.canvas_view().unwrap();
+    let at = start.rect.center();
+    let end = at + vec2(17.7, 12.35);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at), press(at, true)]);
+    for to in [at + vec2(13.7, 9.35), end] {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
+    }
+    let origin = |v: &CanvasView| v.affine() * Point::ZERO;
+    let wanted = origin(&start) + vectorcraft_geom::Vec2::new(f64::from(end.x - at.x), f64::from(end.y - at.y));
+    let near = |app: &VectorcraftApp, when: &str| {
+        let got = origin(&app.canvas_view().unwrap());
+        assert!((got.x - wanted.x).abs() <= 0.5 + 1e-6 && (got.y - wanted.y).abs() <= 0.5 + 1e-6, "{when}: {got:?}, the drag puts it at {wanted:?}");
+    };
+    near(&app, "dragging");
+    app_step(&mut app, &ctx, vec![press(end, false)]);
+    app_step(&mut app, &ctx, vec![]);
+    near(&app, "released");
+}
+
+/// A middle-button drag at 1.25 device pixels a point moves the view by whole device pixels and keeps the parts of a
+/// pixel each move leaves: after moves of one point each the document is within half a device pixel of the pointer.
+#[test]
+fn a_middle_button_drag_keeps_the_parts_of_a_pixel_it_moves() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.25);
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    {
+        let v = app.view_mut().unwrap();
+        v.zoom = 1.37;
+        v.center = Point::new(200.3, 150.7);
+    }
+    step(&mut app, vec![]);
+    assert_eq!(ctx.pixels_per_point(), 1.25);
+    let start = app.canvas_view().unwrap();
+    let at = start.rect.center();
+    let middle =
+        |at: Pos2, pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: Default::default() };
+    step(&mut app, vec![egui::Event::PointerMoved(at), middle(at, true)]);
+    let mut to = at;
+    for _ in 0..8 {
+        to += vec2(1.0, 0.0);
+        step(&mut app, vec![egui::Event::PointerMoved(to)]);
+    }
+    let origin = |v: &CanvasView| v.affine() * Point::ZERO;
+    let (got, from) = (origin(&app.canvas_view().unwrap()), origin(&start));
+    let moved = (got.x - from.x) * 1.25;
+    assert!((moved - f64::from(to.x - at.x) * 1.25).abs() <= 0.5 + 1e-6, "moved {moved} device pixels for {} points", to.x - at.x);
+    assert!(((got.y - from.y) * 1.25).abs() <= 0.5 + 1e-6, "no move down");
+    step(&mut app, vec![middle(to, false)]);
+}
+
+/// A fit the app asks for after a pan by parts of a device pixel, at the zoom the pan kept, puts the view at the fitted
+/// center exactly: the pan's leftover part of a pixel does not round it.
+#[test]
+fn a_fit_after_a_pan_by_part_of_a_pixel_keeps_its_exact_center() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 850.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.25);
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![]);
+    }
+    let fitted = app.canvas_view().unwrap();
+    let at = fitted.rect.center();
+    // The pans start from a view whose document origin is between device pixels of the fitted one.
+    {
+        let v = app.view_mut().unwrap();
+        v.center = Point::new(v.center.x + 0.37, v.center.y + 0.21);
+    }
+    step(&mut app, vec![]);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0.3, -0.45),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    for _ in 0..3 {
+        step(&mut app, vec![egui::Event::PointerMoved(at), wheel.clone()]);
+    }
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center, fitted.center, "the wheel pans the view");
+    assert_eq!(panned.zoom, fitted.zoom, "the pan keeps the zoom");
+    assert!(app.view().unwrap().pan_rest.is_some(), "the pan keeps a rest");
+    app.view_mut().unwrap().fitted = false;
+    step(&mut app, vec![]);
+    let refit = app.canvas_view().unwrap();
+    assert_eq!(refit.zoom, fitted.zoom, "the fit gives the same zoom");
+    let (got, want) = (refit.affine() * Point::ZERO, fitted.affine() * Point::ZERO);
+    assert!((got.x - want.x).abs() < 1e-6 && (got.y - want.y).abs() < 1e-6, "the fit is not rounded: {got:?}, fitted at {want:?}");
 }
 
 /// Installing, replacing or removing a plug-in draws a document with a plug-in effect again, and a
@@ -7039,6 +7389,33 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
 
+/// Artboards made with no spacing touch, and the canvas paints every artboard's drop shadow before any artboard's
+/// paper, so the lower artboard's shadow does not darken the upper one along the shared edge.
+#[test]
+fn touching_artboards_cast_no_shadow_on_each_other() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 0}})).unwrap();
+    let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|ab| ab.rect).collect();
+    assert_eq!(boards[0].y1, boards[1].y0, "the artboards touch");
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 200.0));
+    let all = shapes(&mut app, &ctx);
+    let papers: Vec<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default() && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE)))
+        .map(|(at, _)| at)
+        .collect();
+    let shadows: Vec<usize> = all.iter().enumerate().filter(|(_, s)| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).map(|(at, _)| at).collect();
+    assert_eq!((papers.len(), shadows.len()), (2, 2), "each artboard paints its paper and casts a shadow");
+    assert!(shadows.iter().all(|s| papers.iter().all(|p| s < p)), "every shadow lies under both papers: shadows {shadows:?}, papers {papers:?}");
+}
+
 #[test]
 fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_into() {
     let (doc, key) = pan_doc();
@@ -7049,7 +7426,7 @@ fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_in
     let color = color_image_owned(frame);
     assert_eq!(color.pixels.as_ptr() as usize, at, "the frame's pixels are handed to the image, not copied");
     let bytes = vectorcraft_render::Renderer::new().render(&doc, job.w, job.h, job.view, &job.opts);
-    assert!(color.pixels == color_image(&bytes).pixels, "the image holds the frame's pixels");
+    assert!(bytemuck::cast_slice::<Color32, u8>(&color.pixels) == bytes.pixels.as_slice(), "the image holds the frame's pixels");
     assert_eq!(color.size, [256, 128]);
     // A raster whose pixels don't match its size gives an empty image of that size.
     let short = vectorcraft_render::Rendered { width: 3, height: 2, pixels: vec![u32::MAX; 5] };

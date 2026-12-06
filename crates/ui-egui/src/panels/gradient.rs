@@ -107,13 +107,6 @@ pub struct GradientUi {
     /// from the previewed gradient differ from them after an Alt copy (two stops with one tag), and
     /// the editor would take the difference for a change by the app and cancel the gesture.
     pub(crate) previewed: Option<GradientStops>,
-    /// The press of a double click that asked for a stop's color is still held. Until craft-libs#5131 reaches the
-    /// pin, the slider also drags the stop when the pointer drifts during that press, and the moved stop closes the
-    /// popover the double click opened: the panel drops that press's slider edits.
-    pub(crate) color_press: bool,
-    /// The slider's gesture that the press above began, dropped until its `Commit` or `Cancel`, which can arrive in a
-    /// pass after the button is up.
-    pub(crate) color_drag: bool,
 }
 
 /// Select stop `i` (the session's selected stop, shared with the Gradient tool's annotator, the
@@ -854,21 +847,6 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         .shared_selection(Bind::bound(&mut shared))
         .drop_target::<PanelDrag>()
         .show(ui);
-    let panel = &mut app.ui.gradient_panel;
-    let color_press = panel.color_press || out.color_requested.is_some();
-    let held = craft::ui::runtime::pointer::press_state(ui.ctx()).buttons.contains(craft::behavior::Buttons::PRIMARY);
-    let dropping = panel.color_drag || (color_press && out.edit.events.began());
-    let ended = matches!(out.edit.events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. }));
-    panel.color_press = color_press && held;
-    panel.color_drag = dropping && !ended;
-    if color_press || dropping {
-        // The drift of the press that asked for the color moves no stop (craft-libs#5131).
-        if is_grad && let Some(request) = &out.color_requested {
-            let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());
-            open_popover(app, request.index, at);
-        }
-        return;
-    }
     let events = &out.edit.events;
     if !is_grad {
         // The slider shows the default gradient: an edit of it applies a gradient first.
@@ -935,10 +913,18 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
 /// selected stop, then hands back to the current tool (or, while a pick is already armed, to the
 /// tool that armed it).
 pub(crate) fn stop_eyedropper(app: &mut VectorcraftApp) {
+    gradient_eyedropper(app, "stop");
+}
+
+pub(crate) fn point_eyedropper(app: &mut VectorcraftApp) {
+    gradient_eyedropper(app, "freeformPoint");
+}
+
+fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
     let tool = app.session.tool_id();
     let back = (tool == "eyedropper").then(|| app.session.tool_returns_to()).flatten().unwrap_or_else(|| tool.to_string());
     app.select_tool("eyedropper");
-    app.session.set_tool_option("stop", &json!(back));
+    app.session.set_tool_option(option, &json!(back));
 }
 
 /// Open the stop popover for stop `i` at screen position `at`, the stop selected first.

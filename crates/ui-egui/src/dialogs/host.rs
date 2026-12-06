@@ -2,6 +2,7 @@
 //! module and every held dialog.
 
 use craft::ui::dialog::{DialogId, DialogResult, HoldsOk};
+use craft::ui::patterns::form_dialogs::ParamDialog;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::WindowDialogs;
 use serde_json::Value;
@@ -140,6 +141,28 @@ pub(crate) fn open_held_with<D: HoldsOk>(
     Some(id)
 }
 
+/// The canvas of the window that shows the active document, for a dialog that previews on it.
+pub(crate) fn preview_canvas(app: &VectorcraftApp) -> Option<egui::Id> {
+    crate::doc_windows::current(app).map(crate::canvas::canvas_id)
+}
+
+/// A parameter dialog's Preview box over a document canvas.
+pub(crate) trait PreviewsOn {
+    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer's
+    /// scrim leaves that canvas undimmed, so the preview shows its true colors, and the wheel still moves the view.
+    fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self;
+}
+
+impl PreviewsOn for ParamDialog<'_> {
+    fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self {
+        let dialog = self.previews(on);
+        match canvas.filter(|_| on) {
+            Some(canvas) => dialog.canvas(canvas),
+            None => dialog,
+        }
+    }
+}
+
 /// The dialog on top of the stack.
 pub(crate) fn top_dialog(app: &VectorcraftApp) -> Option<DialogId> {
     // `open_dialogs` lists in opening order, the top one last.
@@ -188,6 +211,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::find_links::pump,
     );
     super::missing_fonts::open_next(app);
+    super::text_import::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
         super::import_pdf::pump,

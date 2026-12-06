@@ -29,7 +29,7 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, EditEvents, Mixed, Selection, SelectionChange, keyed};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Sampler as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogOutput, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
@@ -53,6 +53,7 @@ use vectorcraft_doc::text::{LIST_HANGING_INDENT, LIST_LEVELS, MAX_LIST_START, Nu
 use crate::VectorcraftApp;
 use crate::panels::paragraph::BulletGlyph;
 
+use super::host::preview_canvas;
 use super::preview::LivePreview;
 
 /// The dialog kind of Bullets and Numbering.
@@ -131,6 +132,9 @@ pub(crate) struct BulletsDialog {
     active_document: bool,
     held: HeldAnswer<Map<String, Value>>,
     open: bool,
+    /// The canvas the dialog previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the wheel
+    /// still moves its view.
+    canvas: Option<egui::Id>,
 }
 
 /// The preview from the opening drawing and the interaction that owns its undo snapshot.
@@ -269,6 +273,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         active_document: true,
         held: HeldAnswer::default(),
         open: true,
+        canvas: preview_canvas(app),
     };
     host.with(|h| h.open(dialog));
     app.bullets_preview = Some(Preview { document, live: LivePreview::default(), selection: None });
@@ -572,10 +577,14 @@ impl StackDialog for BulletsDialog {
             FooterButton::new(common.cancel.clone(), DialogRole::Cancel),
         ];
         let mut open = self.open;
+        let canvas = self.canvas;
         let dialog = Dialog::new(tl!("Bullets and Numbering")).buttons(buttons).opened(Bind::bound(&mut open)).refusal(move || refusal.clone());
         let shown = dialog.show(ui, |ui, cx| {
             if finish && !measure::active(ui.ctx()) {
                 cx.request_close_as(CloseReason::Activated);
+            }
+            if let Some(canvas) = canvas {
+                cx.keep_view_open(canvas);
             }
             self.body(ui);
         });

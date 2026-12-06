@@ -402,9 +402,17 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }
 
-pub(super) fn finish_bounds(out: &mut TextLayout) {
+pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
     let xf = out.line_xf;
-    let mut b: Option<Rect> = out.ink_bounds();
+    let mut ink: Vec<Option<Rect>> = vec![None; runs];
+    let mut b: Option<Rect> = None;
+    out.for_each_ink(|run, bounds| {
+        b = Some(b.map_or(bounds, |b| b.union(bounds)));
+        if let Some(ink) = ink.get_mut(run) {
+            *ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+        }
+    });
+    out.run_ink_bounds = ink;
     let mut add = |r: Rect| b = Some(b.map_or(r, |b| b.union(r)));
     if !out.on_path {
         for l in &out.lines {

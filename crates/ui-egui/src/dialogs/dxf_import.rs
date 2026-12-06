@@ -512,14 +512,26 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             // Where new art goes now is taken before Replace selects the object it swaps again.
             let current = placement.and_then(|_| crate::placing::Insertion::of(app));
             // A drawing converted off the UI thread replaces the object selected when Place
-            // started, selected again, unless it changed meanwhile.
+            // started, selected again, unless it changed meanwhile. When the drawing is not placed,
+            // the user's selection comes back.
+            let mut user_selection = None;
             if let Some((old, node)) = placement.and_then(|pl| pl.replaced.as_ref()) {
                 let st = app.session.doc().map_err(|e| e.to_string())?;
                 if st.doc.node(*old) != Some(node) {
                     return Err("replace: the object to replace was changed or deleted".into());
                 }
                 if st.selection.objects != [*old] || st.selection.symbol_part.is_some() {
+                    let user = st.selection.clone();
                     app.session.execute("select.set", &json!({ "ids": [old.0] })).map_err(|e| e.to_string())?;
+                    let st = app.session.doc().map_err(|e| e.to_string())?;
+                    user_selection = Some(crate::placing::Reselect {
+                        doc: st.uid,
+                        swapped: st.selection.clone(),
+                        selections: st.selections,
+                        art: st.doc.clone(),
+                        isolation: st.isolation,
+                        user,
+                    });
                 }
             }
             // It goes where new art went when Place started, and what the user changed since is
@@ -537,11 +549,18 @@ fn confirm(app: &mut VectorcraftApp, source: &Source, choices: &DxfChoices) -> R
             if let Some(path) = &source.path {
                 app.placing.bytes_next = Some((path.clone(), source.file.clone()));
             }
+            app.placing.select_on_failure = user_selection.clone();
             let r = crate::place::run_for_user(app, &p).map(|_| ());
             app.placing.keep_next = None;
             app.placing.bytes_next = None;
+            app.placing.select_on_failure = None;
             if let (Some(current), Some(insertion)) = (current, restore) {
                 current.restore_changed(&insertion, app);
+            }
+            if r.is_err()
+                && let Some(back) = &user_selection
+            {
+                crate::placing::reselect(app, back);
             }
             r
         }
@@ -1107,6 +1126,60 @@ mod tests {
             crate::place::run_for_user(&mut app, &json!({ "path": plan, "replace": true })).unwrap();
             assert!(app.opening.converting.is_empty());
             assert!(app.ui.status.contains("select the one object to replace"), "{}", app.ui.status);
+            // A Replace that fails keeps the selection the user made since Place started.
+            let replaced = rect(&mut app, 90.0);
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "replace": true })).unwrap();
+            let selected_since = rect(&mut app, 130.0);
+            finish_conversions(&mut app);
+            set(&app, "layout", json!("No such layout"));
+            let undo = undo_steps(&app, first);
+            let _ = host::confirm(&mut app, KIND);
+            placed(&mut app);
+            assert!(app.ui.status.contains("no layout"), "{}", app.ui.status);
+            let st = app.session.doc().unwrap();
+            assert!(st.doc.node(replaced).is_some(), "the object is not replaced");
+            assert_eq!(st.selection.objects, vec![selected_since], "the selection made since Place started is kept");
+            assert_eq!(undo_steps(&app, first), undo);
+            host::cancel(&app, KIND);
+            // A selection made while the drawing is read is kept too.
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "replace": true })).unwrap();
+            rect(&mut app, 170.0);
+            finish_conversions(&mut app);
+            set(&app, "layout", json!("No such layout"));
+            let _ = host::confirm(&mut app, KIND);
+            app.run("select.set", json!({ "ids": [selected_since.0] })).unwrap();
+            placed(&mut app);
+            assert_eq!(app.session.doc().unwrap().selection.objects, vec![selected_since], "the selection made since OK is kept");
+            host::cancel(&app, KIND);
+            // Selecting the replacement target again after OK keeps that selection on failure.
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "replace": true })).unwrap();
+            rect(&mut app, 210.0);
+            finish_conversions(&mut app);
+            set(&app, "layout", json!("No such layout"));
+            let _ = host::confirm(&mut app, KIND);
+            app.run("select.set", json!({ "ids": [replaced.0] })).unwrap();
+            placed(&mut app);
+            assert_eq!(app.session.doc().unwrap().selection.objects, vec![replaced], "the target selected again since OK is kept");
+            host::cancel(&app, KIND);
+            // Cancel restores the source document's selection while another document stays active.
+            crate::place::run_for_user(&mut app, &json!({ "path": plan, "replace": true })).unwrap();
+            let selected_since = rect(&mut app, 250.0);
+            finish_conversions(&mut app);
+            set(&app, "layout", json!("No such layout"));
+            let _ = host::confirm(&mut app, KIND);
+            let other_index = app.session.documents().iter().position(|st| st.uid == other).unwrap();
+            let undo = undo_steps(&app, first);
+            app.session.set_active(other_index);
+            let other_selection = app.session.doc().unwrap().selection.clone();
+            assert_eq!(crate::placing::cancel_all(&mut app)["cancelled"], 1);
+            assert_eq!(app.session.doc().unwrap().uid, other);
+            assert_eq!(app.session.doc().unwrap().selection, other_selection);
+            let st = app.session.documents().iter().find(|st| st.uid == first).unwrap();
+            assert_eq!(st.selection.objects, vec![selected_since], "Cancel restores the background document's selection");
+            assert_eq!(st.history.undo.len(), undo);
+            host::cancel(&app, KIND);
+            let first_index = app.session.documents().iter().position(|st| st.uid == first).unwrap();
+            app.session.set_active(first_index);
             // Closed meanwhile.
             crate::place::run_for_user(&mut app, &json!({ "path": plan })).unwrap();
             app.session.execute("file.close", &json!({})).unwrap();

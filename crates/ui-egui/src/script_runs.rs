@@ -42,6 +42,9 @@ pub fn poll(app: &mut VectorcraftApp) {
     let name = app.session.script_name().unwrap_or_default();
     let startup = app.session.startup_script_running();
     let shared = share_views(app);
+    // A slice may delete an artboard; the one an open Create Font Sheet dialog uses is refused.
+    let guard = crate::addons::dialogs::artboard_deletion_guard(app);
+    let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
     // Between two queued runs, this pump starts the next one: it lists the printers listed when the
     // runs were queued.
     if app.session.script_name().is_none() {
@@ -49,6 +52,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
     let pumped = app.session.script_pump();
     app.session.script_printers = None;
+    app.session.artboard_deletion_guard = previous_guard;
     if !app.session.script_running() {
         app.queued_script_printers = None;
     }

@@ -69,10 +69,12 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
         return load(app, p).map(|_| Value::Null);
     }
     // A PDF with several pages or a password asks first (the Import PDF dialog), and so do a DXF
-    // drawing (DXF Import Options) and a PSD file with several layers or with slices (PSD Import
-    // Options), unless `p` says how its layers come in.
+    // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
+    // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
+    // layers come in.
     if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
         || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
+        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
         || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
     {
         return Ok(Value::Null);
@@ -178,7 +180,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.watch.known_now(st.uid, Path::new(path));
+        app.saves.known_now(st.uid, Path::new(path));
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -513,7 +515,9 @@ fn check_import_size(path: &str, explicit: bool) -> Result<(), String> {
     use std::io::Read as _;
     use vectorcraft_plugins::import;
     let ext = fileio::extension(path);
-    if !explicit && (fileio::readable_format(&ext).is_some() || import::for_extension(&ext).is_empty()) {
+    if !explicit
+        && (fileio::readable_format(&ext).is_some() || fileio::TEXT_DOCUMENT_EXTS.contains(&ext.as_str()) || import::for_extension(&ext).is_empty())
+    {
         return Ok(());
     }
     if std::fs::metadata(path).map_or(true, |m| m.len() <= import::MAX_INPUT_BYTES as u64) {
@@ -676,10 +680,11 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         if crate::dialogs::dxf_import::convert_in_background(app, path, &bytes, Some(path.to_string()), None) {
             return Ok(Value::Null);
         }
-        // A PDF with several pages or a password, a DXF drawing, or a PSD file with several layers
-        // or with slices asks first, as at once.
+        // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
+        // several layers or with slices asks first, as at once.
         if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
             || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
+            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
             || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
         {
             note_recent(app, path);
