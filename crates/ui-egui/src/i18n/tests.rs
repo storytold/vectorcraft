@@ -232,8 +232,8 @@ fn messages_translate_in_every_complete_language() {
 /// it then; every other build offers it.
 #[test]
 fn gujarati_web_selection_requires_a_bundled_interface_font() {
-    let codes = |web, font| {
-        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, font));
+    let codes = |web, font: bool| {
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, |_| font));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
@@ -255,10 +255,10 @@ fn web_offers_gujarati_with_the_served_gujarati_face() {
     }
     let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
     let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Gujr")).copied().collect();
-    let font = has_gujarati_face_in(&web_embedded, served());
+    let font = has_script_face_in("Gujr", &web_embedded, served());
     assert!(font, "a served Gujarati face counts on the web");
-    assert!(offered_codes(true, font).contains(&"gu"));
-    assert!(!has_gujarati_face_in(&web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
+    assert!(offered_codes(true, |script| has_script_face_in(script, &web_embedded, served())).contains(&"gu"));
+    assert!(!has_script_face_in("Gujr", &web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -275,11 +275,34 @@ fn numbered_labels_translate_the_name_before_the_number() {
     assert_eq!(numbered_label(Lang::EN, "Grays 12"), "Grays 12");
 }
 
+/// Arabic is offered: the picker lists it, a saved `ar` preference selects it, and its catalog
+/// counts as complete. The web offers it only with an Arabic face to draw it, as Gujarati.
 #[test]
-fn arabic_is_preparatory_and_unavailable_to_users() {
-    assert_eq!(Lang::from_code("ar"), None);
-    assert!(!Lang::for_picker().iter().any(|l| l.code() == "ar"));
-    assert_eq!(Lang::from_pref("ar"), Lang::from_pref("auto"));
+fn arabic_is_offered_and_a_saved_preference_restores_it() {
+    let ar = Lang::from_code("ar").expect("Arabic is offered");
+    assert!(Lang::for_picker().contains(&ar));
+    assert_eq!(Lang::from_pref("ar"), ar);
+    assert!(ar.complete_menus());
+    assert_eq!(tr(ar, "Layers"), "الطبقات");
+    assert!(offered_codes(false, |_| false).contains(&"ar"));
+    assert!(!offered_codes(true, |script| script != "Arab").contains(&"ar"));
+    assert!(offered_codes(true, |script| script == "Arab").contains(&"ar"));
+}
+
+/// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
+/// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
+/// has the face.
+#[test]
+fn web_offers_arabic_with_the_served_arabic_face() {
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Arab")) {
+        eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
+        return;
+    }
+    let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
+    let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Arab")).copied().collect();
+    assert!(has_script_face_in("Arab", &web_embedded, served()), "a served Arabic face counts on the web");
+    assert!(offered_codes(true, |script| has_script_face_in(script, &web_embedded, served())).contains(&"ar"));
+    assert!(!has_script_face_in("Arab", &web_embedded, std::iter::empty()), "without it, nothing draws Arabic on the web");
 }
 
 #[test]
@@ -2152,7 +2175,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu",
+    "nl", "da", "id", "bg", "gu", "ar",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
