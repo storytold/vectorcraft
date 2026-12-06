@@ -247,6 +247,62 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
 }
 
+/// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
+/// PNG whose compressed pixel data is unreadable still says Grayscale. The Control bar asks again
+/// after every step of a drag, so a decode there redid a large image's whole decode each step.
+#[test]
+fn image_color_mode_reads_the_header_without_decoding_the_pixels() {
+    let raw: Vec<u8> = (0..64u32 * 64).map(|i| (i * 7 % 251) as u8).collect();
+    let gray = craft_image_codecs::Image::from_raw(64, 64, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, raw).unwrap();
+    let mut png = craft_image_codecs::encode(&gray, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    assert_eq!(cmd::place::color_mode(&png), "Grayscale");
+    // Each IDAT chunk's data zeroed (an invalid zlib stream) under a correct CRC.
+    let mut at = 8;
+    let mut idat = 0;
+    while at + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+        if &png[at + 4..at + 8] == b"IDAT" {
+            png[at + 8..at + 8 + len].fill(0);
+            let crc = crc32fast::hash(&png[at + 4..at + 8 + len]);
+            png[at + 8 + len..at + 12 + len].copy_from_slice(&crc.to_be_bytes());
+            idat += 1;
+        }
+        at += 12 + len;
+    }
+    assert!(idat > 0, "the PNG has pixel data");
+    assert!(craft_image_codecs::decode(&png).is_err(), "the pixels no longer decode");
+    assert_eq!(cmd::place::color_mode(&png), "Grayscale", "the header alone gives the colour mode");
+}
+
+/// The colour mode read from a file's header is the one its decoded pixels have, in every format
+/// and channel layout the codecs write.
+#[test]
+fn image_color_mode_from_the_header_matches_the_decoded_pixels() {
+    use craft_image_codecs::{ChannelLayout as L, Format as F};
+    let decoded = |bytes: &[u8]| match craft_image_codecs::decode(bytes).map(|i| i.layout()) {
+        Ok(L::Gray | L::GrayA) => "Grayscale",
+        Ok(L::Cmyk | L::CmykA) => "CMYK",
+        Ok(_) => "RGB",
+        Err(e) => panic!("the written file decodes: {e}"),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut checked = 0;
+    for format in [F::Png, F::Jpeg, F::Tiff, F::Gif, F::Bmp, F::WebP] {
+        for layout in [L::Gray, L::GrayA, L::Rgb, L::Rgba, L::Cmyk] {
+            let n = 16 * 16 * layout.channels();
+            let raw: Vec<u8> = (0..n).map(|i| (i * 13 % 256) as u8).collect();
+            let img = craft_image_codecs::Image::from_raw(16, 16, layout, craft_image_codecs::SampleType::U8, raw).unwrap();
+            let Ok(bytes) = craft_image_codecs::encode(&img, format, &craft_image_codecs::EncodeOptions::default()) else { continue };
+            let want = decoded(&bytes);
+            assert_eq!(cmd::place::color_mode(&bytes), want, "{format:?} written from {layout:?}");
+            seen.insert(want);
+            checked += 1;
+        }
+    }
+    assert!(checked >= 12, "{checked} files written");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["CMYK", "Grayscale", "RGB"]);
+}
+
 #[test]
 fn replace_needs_exactly_one_selected_object() {
     let mut s = session();
@@ -657,6 +713,28 @@ fn pdf_pages_and_native_artboards_place_as_clipped_groups() {
     }
 }
 
+/// Place and Set Bounds use the layout of native point type, including its alignment.
+#[test]
+fn bounding_native_placement_measures_aligned_point_type() {
+    for (justify, x) in [("center", 190), ("right", 275)] {
+        let mut src = session();
+        let square = src.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 180, "height": 180})).unwrap()["id"].clone();
+        src.execute("paint.setStroke", &json!({"id": square, "none": true})).unwrap();
+        src.execute("text.create", &json!({"text": "Sample test", "x": x, "y": 150, "size": 18, "justify": justify})).unwrap();
+        let shown = vectorcraft_render::encode::art_bounds(&src.doc().unwrap().doc).unwrap();
+        let width = node(&src, &square).geometric_bounds().unwrap().width();
+        assert!(close(shown.width(), width), "the {justify}-aligned text starts inside the square");
+        let native = serialize(&mut src, "vectorcraft");
+
+        let mut placed = session();
+        let r = place(&mut placed, "aligned.vectorcraft", &native, json!({"crop": "bounding", "link": false}));
+        assert!(close(r["width"].as_f64().unwrap(), width), "{justify}: {r}");
+        placed.execute("object.setBounds", &json!({"width": width, "proportional": true})).unwrap();
+        let after = vectorcraft_render::encode::art_bounds(&placed.doc().unwrap().doc).unwrap();
+        assert!(close(after.width(), shown.width()), "{justify}: {shown:?} became {after:?}");
+    }
+}
+
 /// With crop "bounding", the art's box is the box of what shows, as an export measures it: a hidden
 /// member of a group does not count, and is still placed, hidden.
 #[test]
@@ -999,7 +1077,10 @@ fn a_placed_brush_whose_art_uses_a_renamed_image_is_copied() {
         let mut s = session();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
         s.edit("Brush", |d, _| {
-            d.images.insert("k".into(), vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None });
+            d.images.insert(
+                "k".into(),
+                vectorcraft_doc::ImageBlob { mime: "image/png".into(), bytes: Arc::new(png), proxy: None, file_font: Default::default() },
+            );
             let im = vectorcraft_doc::ImageObject {
                 key: "k".into(),
                 width: 2,
@@ -1199,9 +1280,16 @@ fn a_click_of_the_place_cursor_asks_the_frontend_to_place_the_file_when_asked_to
     let reqs = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
     let [UiRequest::Place(p)] = &reqs[..] else { panic!("{reqs:?}") };
     assert_eq!(p["rect"], json!([10.0, 10.0, 40.0, 20.0]));
+    assert_eq!(p[vectorcraft_tools::place::SOURCE_INDEX], 0);
+    assert_eq!(p[vectorcraft_tools::place::CLICK], true);
     assert!(top_children(&s).is_empty(), "the frontend places it");
     assert_eq!(s.tool_options()["names"], json!(["b.png"]), "the cursor goes on to the next file");
-    s.execute("file.place", p).unwrap();
+    // The frontend consumes the private source identity before placing the file.
+    let mut p = p.clone();
+    for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+        p.as_object_mut().unwrap().remove(key);
+    }
+    s.execute("file.place", &p).unwrap();
     // Left out: the second each document was made in.
     let doc = |s: &Session| {
         let mut d = (*s.doc().unwrap().doc).clone();

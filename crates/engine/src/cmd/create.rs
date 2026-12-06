@@ -12,6 +12,25 @@ use super::{
 };
 use crate::EngineError;
 
+pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+    if p.get("onLayer").is_none() {
+        return run(s);
+    }
+    let parent = object_param(p, "onLayer", cmd)?;
+    let d = &s.doc()?.doc;
+    if let Some(id) = parent
+        && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
+    {
+        return Err(bad(cmd, "onLayer must name an editable layer"));
+    }
+    let mode = std::mem::replace(&mut s.draw_mode, crate::DrawMode::Normal);
+    let isolation = std::mem::replace(&mut s.doc_mut()?.isolation, parent);
+    let result = run(s);
+    s.doc_mut()?.isolation = isolation;
+    s.draw_mode = mode;
+    result
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -19,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rectangle",
             [],
             None,
-            "{x, y, width, height, radius?: pt, rotation?: deg clockwise about the centre (0: upright)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), radius?: pt, rotation?: deg clockwise about the centre (0: upright)} → {id}",
             has_doc,
             rectangle
         ),
@@ -28,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ellipse",
             [],
             None,
-            "{x, y, width, height, rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse)} → {id}",
             has_doc,
             ellipse
         ),
@@ -37,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius, sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
+            "{cx, cy, radius, onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
             has_doc,
             polygon
         ),
@@ -46,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1, radius2, points=5, rotation?: deg clockwise (0: a point straight up)} → {id}",
+            "{cx, cy, radius1, radius2, onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -55,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flare",
             [],
             None,
-            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise), x2?, y2? (ring end; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes)} → {id}",
+            "{cx, cy, diameter=100, opacity=50 (%), brightness=30 (%), growth=20 (%), fuzziness=50 (%), rays=15, longest=300 (%), rayFuzziness=100 (%), rotation=0 (deg, turns the rays clockwise), x2?, y2? (ring end, both or neither: one alone is an error; else pathLength at direction), pathLength=300, rings=10, largest=50 (%), direction=45 (deg counter-clockwise from 3 o'clock: where the rings run from the centre), seed?, ringSeed? (whole number below 2^53: deterministically places every ring along the path, including the first for small seed values, keeping their count and sizes)} → {id}",
             has_doc,
             super::flare::flare
         ),
@@ -73,7 +92,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Circle Through Points",
             [],
             None,
-            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, three on one line, or a circle reaching past the canvas are an error, and nothing is drawn",
+            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
             has_doc,
             circle_through_points
         ),
@@ -82,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature Circle",
             [],
             None,
-            "{id, subpath?=0, segment, t: 0..1, convex?=false} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
+            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
             has_doc,
             curvature_circle
         ),
@@ -110,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Three-Point Arc",
             [],
             None,
-            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`)} → {id, cx, cy, radius, sweep}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
+            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
             has_doc,
             three_point_arc
         ),
@@ -137,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Path",
             [],
             None,
-            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], closed?: bool, d?: SVG path data} → {id}",
+            "{anchors: [{x, y, in?: [x,y], out?: [x,y]}], onLayer?: layer id|null (draw normally on this layer), closed?: bool, d?: SVG path data} → {id}",
             has_doc,
             path_create
         ),
@@ -155,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from [Normal Character Style], the defaults unless the document redefined it), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -236,6 +255,7 @@ fn insert_look_turned(
         }
         n.name = name;
         n.bbox_angle = bbox_angle;
+        let pre = wrap_snapshot(d, &n, &look);
         let mut into = None;
         match (mode, inside) {
             (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => {
@@ -255,6 +275,7 @@ fn insert_look_turned(
                 d.insert(parent, usize::MAX, n)?;
             }
         }
+        place_after_wrap(d, pre, id, &look);
         if select {
             sel.set([id]);
         }
@@ -266,29 +287,27 @@ fn insert_look_turned(
     Ok(json!({ "id": id.0 }))
 }
 
-/// Draw Inside's clip group for `target`, the object new art goes inside: the clip group
-/// [mask copy, target, …] `target` already is the clipped object of, else one made where `target`
-/// was, holding an unpainted clipping copy of it and then `target`. New art and pastes go on top
-/// of its children.
+/// Draw Inside's clip group for `target`, the object new art goes inside: the clip group `target`
+/// already is the clipping path of, else one made where `target` was, with `target` as its
+/// clipping path. `target` keeps its appearance, so its fills paint behind the art drawn inside it
+/// and its strokes over that art, unclipped ([`Node::clip_paint`], #8753). New art and pastes go
+/// on top of the group's children.
 pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeId) -> Result<NodeId> {
     if let Some(p) = d.parent_of(target)
-        && d.node(p).is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.get(1).is_some_and(|c| c.id == target)))
+        && d.node(p)
+            .is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.first().is_some_and(|c| c.id == target)))
     {
         return Ok(p);
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
-    // The mask is a copy with ids of its own, its subpaths' too (a compound path's).
-    let original = d.node(target).cloned().ok_or(crate::EngineError::NoNode(target))?;
-    let mut mask = d.reid(&original);
-    mask.appearance = Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0).into();
-    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+    let gid = d.alloc_id();
+    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+    d.move_node(target, Some(gid), 0)?;
+    // A compound path or type is the clipping path by being the group's first child; a path is
+    // marked as well, as Make Clipping Mask marks it.
+    if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
         *clipping = true;
     }
-    let gid = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![std::sync::Arc::new(mask)], clip: true }))?;
-    d.move_node(target, Some(gid), usize::MAX)?;
-    // Copied type whose layout caches `reid` dropped has them again.
-    super::typecmd::refresh_bounds_of(d, &[gid]);
     Ok(gid)
 }
 
@@ -449,9 +468,33 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
 /// Ellipse tool drag is.
 fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.circleThroughPoints";
-    let points = match p.get("points").filter(|v| !v.is_null()) {
-        Some(v) => two_or_three_points(v).ok_or_else(|| bad(C, "`points` must be two or three [x, y] pairs of numbers"))?,
-        None => selected_anchor_points(s)?.ok_or_else(|| bad(C, "direct-select two or three anchor points, or give `points`"))?,
+    const SAME: &str = "no circle passes through these points: two are the same or all three lie on one line";
+    let (center, radius, points) = match p.get("center") {
+        // From a center: the circle at `center` whose edge passes through the one point. A null
+        // `center` is refused, as a null `points` with a center is.
+        Some(c) => {
+            let one = p.get("points").and_then(Value::as_array).and_then(|v| match v.as_slice() {
+                [q] => pair(q),
+                _ => None,
+            });
+            let (c, q) = pair(c).zip(one).ok_or_else(|| bad(C, "`center` must be an [x, y] pair of numbers, with one [x, y] pair in `points`"))?;
+            let r = c.distance(q);
+            if r == 0.0 {
+                return Err(bad(C, "the point in `points` is on `center`"));
+            }
+            if !r.is_finite() {
+                return Err(bad(C, "result would exceed the canvas (coordinates out of range)"));
+            }
+            (c, r, vec![q])
+        }
+        None => {
+            let points = match p.get("points").filter(|v| !v.is_null()) {
+                Some(v) => two_or_three_points(v).ok_or_else(|| bad(C, "`points` must be two or three [x, y] pairs of numbers"))?,
+                None => selected_anchor_points(s)?.ok_or_else(|| bad(C, "direct-select two or three anchor points, or give `points`"))?,
+            };
+            let (c, r) = shapes::circle_through_points(&points).ok_or_else(|| bad(C, SAME))?;
+            (c, r, points)
+        }
     };
     let key = "anchors";
     let at_points = match p.get(key).map(Value::as_str) {
@@ -459,13 +502,15 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Some("points")) => true,
         Some(_) => return Err(bad(C, format!("`{key}` must be one of {}", "standard, points"))),
     };
-    let (center, radius) = shapes::circle_through_points(&points)
-        .ok_or_else(|| bad(C, "no circle passes through these points: two are the same or all three lie on one line"))?;
+    let r = Rect::new(center.x - radius, center.y - radius, center.x + radius, center.y + radius);
+    // A radius below the step between doubles at the center leaves opposite edges on one number.
+    if !(r.width() > 0.0 && r.height() > 0.0) {
+        return Err(bad(C, "the circle is too small to draw at these coordinates"));
+    }
     // Not pixel-aligned: the circle stays through the points.
     let mut out = if at_points {
         add_art_unaligned(s, "Ellipse", path_kind(shapes::circle_with_anchors_at(center, radius, &points), None))?
     } else {
-        let r = Rect::new(center.x - radius, center.y - radius, center.x + radius, center.y + radius);
         let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()) };
         add_art_unaligned(s, "Ellipse", path_kind(live.to_path(), Some(live)))?
     };
@@ -475,13 +520,17 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The point an `[x, y]` pair of finite numbers gives.
+fn pair(v: &Value) -> Option<Point> {
+    match v.as_array().map(Vec::as_slice) {
+        Some([x, y]) => x.as_f64().zip(y.as_f64()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| Point::new(x, y)),
+        _ => None,
+    }
+}
+
 /// The two or three points `[[x, y], [x, y]]` or `[[x, y], [x, y], [x, y]]` holds, each pair two
 /// finite numbers.
 fn two_or_three_points(v: &Value) -> Option<Vec<Point>> {
-    let pair = |v: &Value| match v.as_array().map(Vec::as_slice) {
-        Some([x, y]) => x.as_f64().zip(y.as_f64()).filter(|(x, y)| x.is_finite() && y.is_finite()).map(|(x, y)| Point::new(x, y)),
-        _ => None,
-    };
     match v.as_array() {
         Some(pairs) if matches!(pairs.len(), 2 | 3) => pairs.iter().map(pair).collect(),
         _ => None,
@@ -518,7 +567,8 @@ fn selected_anchor_points(s: &Session) -> Result<Option<Vec<Point>>> {
 }
 
 /// A live ellipse that touches a path at a point with the path's curvature there
-/// ([`curvature::curvature_circle_on`]). One undo step, named as an Ellipse tool drag is.
+/// ([`curvature::curvature_circle_on_with`]); with `anchors: "touch"`, a plain path with an anchor
+/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). One undo step, named as an Ellipse tool drag is.
 fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.curvatureCircle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -529,6 +579,13 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`t` must be from 0 to 1"));
     }
     let convex = switch_or(p, "convex", false, C)?;
+    let arcs = switch_or(p, "constantRadius", true, C)?;
+    let key = "anchors";
+    let at_touch = match p.get(key).map(Value::as_str) {
+        None | Some(Some("standard")) => false,
+        Some(Some("touch")) => true,
+        Some(_) => return Err(bad(C, format!("`{key}` must be one of {}", "standard, touch"))),
+    };
     let found = {
         let st = s.doc()?;
         let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
@@ -540,7 +597,7 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
         if seg >= sp.segment_count() {
             return Err(bad(C, "no such segment"));
         }
-        curvature::curvature_circle_on(sp, seg, t, convex)
+        curvature::curvature_circle_on_with(sp, seg, t, convex, arcs)
     };
     let circle = found.map_err(|e| match e {
         NoCircle::Straight => bad(C, "the path is straight there, so no circle matches its curvature"),
@@ -549,12 +606,19 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let (center, radius) = (circle.center, circle.radius);
     let r = Rect::new(center.x - radius, center.y - radius, center.x + radius, center.y + radius);
-    if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= MAX_COORD) {
+    let (path, live) = if at_touch {
+        (shapes::circle_with_anchors_at(center, radius, &[circle.at]), None)
+    } else {
+        let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()) };
+        (live.to_path(), Some(live))
+    };
+    // The bounds of the path drawn: started where it touches, its cubics reach a little past the
+    // circle.
+    if path.bounds().is_none_or(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= MAX_COORD)) {
         return Err(bad(C, "the circle that matches the path there would reach past the canvas"));
     }
-    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()) };
     // Not pixel-aligned: the circle stays on the path.
-    let mut out = add_art_unaligned(s, "Ellipse", path_kind(live.to_path(), Some(live)))?;
+    let mut out = add_art_unaligned(s, "Ellipse", path_kind(path, live))?;
     out["cx"] = json!(center.x);
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
@@ -591,14 +655,11 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let r2 = f64_or(p, "radius2", r1 / 2.0).abs();
     let n = count_or(p, "points", 5, "shape.star")?.clamp(2, 1000) as u32;
     let rot = f64_or(p, "rotation", 0.0);
-    let turn = vectorcraft_geom::rotate_deg(rot);
     // A quarter or whole turn (a Constrain Angle of 90°, say) turns the upright star exactly.
-    let path = if rot != 0.0 && turn.as_coeffs()[..4].iter().all(|c| c.fract() == 0.0) {
-        shapes::star(Point::ZERO, r1, r2, n, 0.0).transformed(Affine::translate(c.to_vec2()) * turn)
-    } else {
-        shapes::star(c, r1, r2, n, rot)
-    };
-    add_art_turned(s, "Star", path_kind(path, None), constrained_turn(s, rot))
+    let xf = Affine::translate(c.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
+    let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
+    add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
@@ -702,7 +763,8 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// An open circular arc from `start` to `end` ([`shapes::CircularArc`]): through `through`, or
-/// leaving the end `at` names toward `toward`. One undo step, named as an Arc tool drag is.
+/// leaving the end `at` names toward `toward`. With `join`, joined to the open paths whose ends
+/// its ends lie on ([`super::path::join_arc`]). One undo step, named as an Arc tool drag is.
 fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.threePointArc";
     let point = |key: &str| finite_numbers::<2>(&p[key]).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, format!("`{key}` must be [x, y]")));
@@ -729,8 +791,32 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(C, "give exactly one of `through` and `toward`")),
     };
+    let join = match p.get("join") {
+        None => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err(bad(C, "`join` must be true or false")),
+    };
     let arc = arc.ok_or_else(|| bad(C, "no arc fits these points: two are the same or all three lie on one line"))?;
     let path = via.map_or_else(|| arc.to_path(), |v| arc.to_path_via(v));
+    let ends = if join {
+        let st = s.doc()?;
+        let selected = st.selection.objects.clone();
+        let find = |at| super::path::open_end_at(&st.doc, st.isolation, &selected, at);
+        (find(start), find(end))
+    } else {
+        (None, None)
+    };
+    if ends.0.is_some() || ends.1.is_some() {
+        let sub = path.subpaths.first().cloned().ok_or_else(|| bad(C, "no arc fits these points"))?;
+        let id = s.edit("Arc", |d, sel| {
+            let id = super::path::join_arc(d, &sub, ends.0, ends.1)?;
+            sel.set([id]);
+            Ok(id)
+        })?;
+        return Ok(
+            json!({ "id": id.0, "joined": true, "cx": arc.center.x, "cy": arc.center.y, "radius": arc.radius, "sweep": arc.sweep.to_degrees() }),
+        );
+    }
     let look = s.new_art_look(
         vectorcraft_color::Paint::None,
         if s.paint.stroke.is_none() { vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK) } else { s.paint.stroke.clone() },
@@ -850,7 +936,8 @@ pub(crate) fn anchor_from_json(v: &Value, cmd: &str) -> Result<Anchor> {
     };
     let mut anchor = Anchor::with_handles(p, handle("in")?, handle("out")?);
     match v.get("smooth").filter(|b| !b.is_null()) {
-        None | Some(Value::Bool(false)) => {}
+        None => {}
+        Some(Value::Bool(false)) => anchor.kind = AnchorKind::Corner,
         Some(Value::Bool(true)) => anchor.kind = AnchorKind::Smooth,
         Some(_) => return Err(bad(cmd, "anchor `smooth` must be true or false")),
     }
@@ -885,7 +972,60 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     add_look(s, "Pen", path_kind(path, None), look, None)
 }
 
+/// The shown, unlocked layer or group `text.create`'s `parent` names, if it names one.
+fn text_parent(s: &Session, p: &Value) -> Result<Option<NodeId>> {
+    const C: &str = "text.create";
+    let Some(parent) = object_param(p, "parent", C)? else { return Ok(None) };
+    let d = &s.doc()?.doc;
+    let Some(n) = d.node(parent) else { return Err(bad(C, format!("no layer or group {}", parent.0))) };
+    if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || n.extras().graph.is_some() {
+        return Err(bad(C, format!("{} is not a layer or group", parent.0)));
+    }
+    if !d.is_editable(parent) {
+        return Err(bad(C, "the layer or group is hidden or locked"));
+    }
+    Ok(Some(parent))
+}
+
+/// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
+fn insert_text_into(s: &mut Session, parent: NodeId, kind: NodeKind, look: NewArt, bbox_angle: f64) -> Result<Value> {
+    let id = s.edit("Type", |d, sel| {
+        let id = d.alloc_id();
+        let mut n = Node::new(id, kind);
+        look.apply(d, &mut n);
+        super::object::align_new_object(d, &mut n);
+        n.bbox_angle = bbox_angle;
+        let pre = wrap_snapshot(d, &n, &look);
+        d.insert(Some(parent), usize::MAX, n)?;
+        place_after_wrap(d, pre, id, &look);
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0 }))
+}
+
+/// The document before new type `n` goes in, when `look` places gradients on it: text wrap can
+/// reflow the type once it is in ([`place_after_wrap`]).
+fn wrap_snapshot(d: &vectorcraft_doc::Document, n: &Node, look: &NewArt) -> Option<vectorcraft_doc::Document> {
+    (matches!(n.kind, NodeKind::Text(_)) && look.places_gradients()).then(|| d.clone())
+}
+
+/// New type `id` just inserted into `d` (`pre`: `d` before, from [`wrap_snapshot`]): text wrap
+/// reflows it now, and when that changes its bounds (an Auto Size frame below a wrap object grows),
+/// `look`'s gradients are placed on the bounds it ends with.
+fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_doc::Document>, id: NodeId, look: &NewArt) {
+    let Some(pre) = pre else { return };
+    let placed_on = d.node(id).and_then(Node::geometric_bounds);
+    super::textwrap::refresh(&pre, d);
+    if let Some(n) = d.node_mut(id)
+        && n.geometric_bounds() != placed_on
+    {
+        look.place(n);
+    }
+}
+
 fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
+    let parent = text_parent(s, p)?;
     let x = f64_req(p, "x", "text.create")?;
     let y = f64_req(p, "y", "text.create")?;
     super::paint::check_keep_model(p, "text.create")?;
@@ -922,8 +1062,17 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
         // Lays the text out (and sizes an Auto Size frame).
         super::typecmd::refresh_bounds(&mut t);
     }
-    let made =
-        insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), NewArt::plain(Appearance::default()), None, true, bbox_turn(rotation), true)?;
+    // New art's fills, strokes and effects (New Art Has Basic Appearance off, or a graphic style
+    // picked with nothing selected), with the characters' paint under Override Character Color as
+    // graphicStyle.apply gives type; a `color` given keeps the characters' fill.
+    let look = s.new_type_look();
+    if s.prefs.override_char_color {
+        super::style::override_text_chars(&mut t, &look.appearance, p.get("color").and_then(color_value).is_none());
+    }
+    let made = match parent {
+        Some(parent) => insert_text_into(s, parent, NodeKind::Text(Box::new(t)), look, bbox_turn(rotation))?,
+        None => insert_look_turned(s, "Type", NodeKind::Text(Box::new(t)), look, None, true, bbox_turn(rotation), true)?,
+    };
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);
     let mut made = super::typecmd::with_overflow(s, id.as_slice(), made);

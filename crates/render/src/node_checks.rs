@@ -100,6 +100,15 @@ pub(crate) fn holds_type(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold a placed document, in it or in the opacity masks of the objects in it?
+pub(crate) fn holds_placed_document(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| {
+        holds |= matches!(c.kind, NodeKind::PlacedDocument(_)) || c.extras().mask.as_ref().is_some_and(|m| holds_placed_document(&m.art))
+    });
+    holds
+}
+
 /// Is `n` a symbol instance, or does it hold one? Its cull bounds measure the instance by its
 /// symbol's art.
 pub(crate) fn holds_instance(n: &Node) -> bool {
@@ -112,9 +121,7 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
 /// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
 /// symbol is being edited from?
 pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Document, a: &Node) -> bool {
-    let view_item = a.is_ruler_guide()
-        || (opts.skip_templates || opts.hide_templates) && matches!(a.kind, NodeKind::Layer { template: true, .. })
-        || (opts.skip_templates || opts.hide_guides) && matches!(a.kind, NodeKind::Path { guide: true, .. });
+    let view_item = a.is_ruler_guide() || a.hidden_by_view(opts.skip_templates || opts.hide_templates, opts.skip_templates || opts.hide_guides);
     !a.visible || view_item || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
 }
 

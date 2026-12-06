@@ -161,7 +161,11 @@ fn auto_height_x_composer() {
     }
     s.execute("text.setFormat", &json!({"ids": [id.0], "composer": "singleLine"})).unwrap();
     s.execute("text.setStyle", &json!({"id": id.0, "justify": "justifyAll"})).unwrap();
-    assert!(text(&s, id).paragraph_styles().iter().all(|p| p.composer == Composer::SingleLine && p.justify == Justify::JustifyAll));
+    let t = text(&s, id);
+    assert_eq!(t.paragraph_count(), 2);
+    for k in 0..2 {
+        assert_eq!((t.para_at(k).composer, t.para_at(k).justify), (Composer::SingleLine, Justify::JustifyAll), "paragraph {k}");
+    }
     assert_tight(&s, id, "justified");
 }
 

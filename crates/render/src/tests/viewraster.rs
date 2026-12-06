@@ -276,6 +276,10 @@ fn a_frame_counts_the_art_it_draws_by_its_size() {
     let mut r = Renderer::new();
     r.render(&mesh(100.0), 2100, 2100, Affine::IDENTITY, &RenderOptions::default());
     assert_eq!(r.stats.view_sized, 0, "a mesh within the mesh buffer");
+    assert!(
+        r.render_plain_patch(&mesh(100.0), 60, 60, Affine::translate((-50.0, -50.0)), &RenderOptions::default()).is_none(),
+        "a patch through a mesh must fall back even when the full mesh fits"
+    );
     r.render(&mesh(3000.0), 2100, 2100, Affine::IDENTITY, &RenderOptions::default());
     assert!(r.stats.view_sized > 0, "a mesh past the mesh buffer");
 }
@@ -416,18 +420,11 @@ fn a_shadow_over_a_cropped_shadow_keeps_to_the_earlier_ones_margin() {
 
 /// Time a drag of the square over each backdrop in a 2560 × 1440 view: the first frame renders as
 /// before a drag, the next eight as a drag's frames (`interacting` and `dragging`, as the canvas
-/// renders them), then the frame after the drag. The hashes of that frame and of a fresh renderer's
-/// frame compare builds.
+/// renders them), then the frame after the drag, which draws what a fresh renderer draws.
 /// Run with `cargo test --release -p vectorcraft-render backdrop_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
 fn backdrop_drag_perf() {
-    let hash = |px: &[u8]| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        px.hash(&mut h);
-        h.finish()
-    };
     let size = (2560, 1440);
     for (name, effects, zoom) in cases() {
         let (base, id) = backdrop(&effects);
@@ -451,15 +448,14 @@ fn backdrop_drag_perf() {
         let still = r.render(&doc, size.0, size.1, xf, &opts);
         let after = start.elapsed().as_secs_f64() * 1000.0;
         let fresh = Renderer::new().render(&doc, size.0, size.1, xf, &opts);
+        assert!(still.pixels == fresh.pixels, "{name} at {zoom}x: the frame after the drag");
         ms.sort_by(f64::total_cmp);
         println!(
-            "{name} at {:.0}%: first frame {first:.1} ms; drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms; hashes {:016x} {:016x}",
+            "{name} at {:.0}%: first frame {first:.1} ms; drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms",
             zoom * 100.0,
             (ms[3] + ms[4]) * 0.5,
             ms[0],
             ms[7],
-            hash(&still.pixels),
-            hash(&fresh.pixels)
         );
     }
 }

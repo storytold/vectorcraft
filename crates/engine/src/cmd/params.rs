@@ -34,7 +34,8 @@
 //! plays. A key a schema doesn't name passes there too, and the values of the parameters it names
 //! are still checked. Even there, an effect's `color` that the effect can't read and a Levels or Curves
 //! `channel` that the effect doesn't have are refused by `effect.apply` and `effect.setParams`
-//! themselves ([`check_effect_color`], [`check_effect_channel`]).
+//! themselves ([`check_effect_color`], [`check_effect_channel`]). A saved step may keep an unknown
+//! shadow or glow blend mode, which the effect draws as Normal.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -42,7 +43,7 @@ use std::sync::OnceLock;
 use serde_json::Value;
 use vectorcraft_apischema::shown_key;
 
-use super::{bad, command_specs, find_command};
+use super::{bad, color_is_finite, command_specs, find_command};
 use crate::Result;
 
 /// What a params description says about the keys of the params object.
@@ -259,6 +260,8 @@ thread_local! {
     pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`known`] is skipped on this thread ([`uncached`]).
     static UNCACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The cells [`distance`] worked out on this thread: one for each pair of characters it compared.
+    pub(crate) static DISTANCE_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether [`read_descriptions`] keeps what `doc` says.
@@ -329,6 +332,8 @@ fn no_required_id_beside_ids(doc: &str) -> bool {
 /// The edits (insert, delete, replace, swap of neighbours) that turn `a` into `b`, ignoring case.
 fn distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().map(|c| c.to_ascii_lowercase()).collect(), b.chars().map(|c| c.to_ascii_lowercase()).collect());
+    #[cfg(test)]
+    DISTANCE_CELLS.with(|n| n.set(n.get().saturating_add(a.len().saturating_mul(b.len()))));
     let (mut before, mut prev): (Vec<usize>, Vec<usize>) = (Vec::new(), (0..=b.len()).collect());
     for (i, ca) in a.iter().enumerate() {
         let mut row = vec![i + 1];
@@ -383,6 +388,7 @@ const EXCLUSIVE_KEYS: &[(&str, &str, &str)] = &[
     ("addon.pathtools.cornerSet", "items", "ids"),
     ("addon.pathtools.cornerRemove", "items", "ids"),
     ("addon.pathtools.bridge", "radius", "gap"),
+    ("addon.pathtools.commonTangents", "radius", "gap"),
     ("links.unembed", "id", "ids"),
     ("links.unembed", "path", "folder"),
 ];
@@ -456,7 +462,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// `params` of built-in effect `effect`, as command `id` was given them (#1592): only keys the
 /// effect takes (those of its dialog defaults and of its params description), each of the type
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
-/// and a Levels or Curves `channel` the effect has ([`check_effect_channel`]). Numbers out of range
+/// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
+/// glow's `mode` that names a blend mode ([`check_effect_blend`]). Numbers out of range
 /// pass: the effect clamps them when it draws. An installed effect plug-in's are checked against its
 /// manifest, and an unknown effect is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
@@ -476,6 +483,7 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
     }
+    check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
     // An SVG filter's XML is one drawable <filter> element.
     if effect == vectorcraft_render::effects::SVG_FILTER
@@ -517,7 +525,20 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     check_effect_color(id, effect, params)?;
     check_effect_channel(id, effect, params)?;
     check_effect_center(id, effect, params)?;
+    check_effect_halftone_style(id, effect, params)?;
     check_effect_pathfinder(id, effect, params)
+}
+
+/// The `style` in `params` of Vector Halftone (`effect`), as command `id` was given it: a parameter
+/// error unless it names Custom or one of the named styles, in any letter case. `effect.apply` and
+/// `effect.setParams` run this themselves before they edit, as they run [`check_effect_channel`].
+pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value) -> Result<()> {
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style};
+    let Some(v) = params.get("style") else { return Ok(()) };
+    if effect != HALFTONE || v.as_str().and_then(style).is_some() {
+        return Ok(());
+    }
+    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle"))
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
@@ -601,16 +622,16 @@ pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
 
 /// Can an effect read `v` as its `color`: a string [`Color::from_hex`] reads (`#rrggbb`, `#rgb`,
 /// `#rrggbbaa`, black, white, red, green, blue), `[r, g, b]` whose first three entries are numbers
-/// (read on a 0..1 scale) or a color object (`{"model": "rgb", "r": …}`)? The effect draws its
-/// default color for any other value, except that an array of three or more entries draws an
-/// entry that isn't a number as 0.
+/// (read on a 0..1 scale) or a color object (`{"model": "rgb", "r": …}`), with no component too
+/// large to store ([`color_is_finite`])? The effect draws its default color for any other value,
+/// except that an array of three or more entries draws an entry that isn't a number as 0.
 ///
 /// [`Color::from_hex`]: vectorcraft_color::Color::from_hex
 fn is_effect_color(v: &Value) -> bool {
     match v {
         Value::String(s) => vectorcraft_color::Color::from_hex(s).is_some(),
-        Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(Value::is_number),
-        Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok(),
+        Value::Array(a) => a.len() >= 3 && a.iter().take(3).all(|n| n.as_f64().is_some_and(|n| (n as f32).is_finite())),
+        Value::Object(_) => serde_json::from_value::<vectorcraft_color::Color>(v.clone()).is_ok_and(|c| color_is_finite(&c)),
         _ => false,
     }
 }
@@ -661,6 +682,20 @@ pub(crate) fn check_effect_channel(id: &str, effect: &str, params: &Value) -> Re
     Err(bad(id, format!("`{key}` must be one of {}", vectorcraft_render::effects::CHANNELS.join(", "))))
 }
 
+/// The `mode` in `params` of Drop Shadow, Inner Glow or Outer Glow (`effect`), as command `id` was
+/// given it: a parameter error naming the blend modes unless the effect reads it as one
+/// ([`vectorcraft_render::effects::parse_blend_mode`]); an older step with another value still replays in Normal.
+fn check_effect_blend(id: &str, effect: &str, params: &Value) -> Result<()> {
+    use vectorcraft_render::effects;
+    let key = "mode";
+    let Some(v) = params.get(key) else { return Ok(()) };
+    if !effects::takes_blend_mode(effect, key) || v.as_str().and_then(effects::parse_blend_mode).is_some() {
+        return Ok(());
+    }
+    let modes: Vec<String> = vectorcraft_color::BlendMode::ALL.into_iter().map(effects::blend_mode_id).collect();
+    Err(bad(id, format!("`{key}` must be one of {}", modes.join(", "))))
+}
+
 /// The Blur Center (`centerX`, `centerY`) in `params` of Radial Blur (`effect`), as command `id`
 /// was given it: a parameter error unless each is a number from 0 to 1 (a share of the object's
 /// bounds). `effect.apply` and `effect.setParams` run this themselves before they edit, as they
@@ -698,6 +733,7 @@ pub const UNCHECKED: &[&str] = &[
     "document.exportForScreens",
     "document.exportForWeb",
     "document.exportForWeb.preview",
+    "document.exportForWeb.saveColorTable",
     "document.exportPdf",
     "document.find",
     "document.inspect",
@@ -803,6 +839,7 @@ pub const UNCHECKED: &[&str] = &[
     "transparency.setOpacityMask",
     "transparency.unlinkOpacityMask",
     "type.pathOptions",
+    "webExport.loadColorTable",
     "webExport.optimizeToFileSize",
     "webExport.presets.save",
     "webExport.settings",
@@ -933,11 +970,10 @@ fn option_trees() -> Value {
     let mut trees = pdf_option_tree();
     if let Some(tree) = trees.as_object_mut() {
         tree.insert("flattener".into(), serde_json::to_value(super::flatten::FlattenOptions::default()).unwrap_or_default());
-        let mut svg = serde_json::to_value(vectorcraft_svg::ExportOptions::default()).unwrap_or_default();
-        if let Some(svg) = svg.as_object_mut() {
-            svg.extend(super::fileio::ARTBOARD_PARAMS.iter().chain(&["useArtboards"]).map(|k| (k.to_string(), Value::Null)));
-        }
-        tree.insert("svg".into(), svg);
+        // Serialized defaults omit optional overrides such as units; the registry lists every key.
+        let svg = super::fileio::FORMATS.iter().find(|f| f.id == "svg").into_iter().flat_map(|f| f.options);
+        let svg = svg.filter(|o| o.name != "svg").map(|o| (o.name.to_string(), Value::Null)).collect();
+        tree.insert("svg".into(), Value::Object(svg));
     }
     trees
 }
@@ -1066,8 +1102,11 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
 /// `command.batch` or `action.batch` step aren't checked (running it reports that), however deep they go.
 fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     let Some(spec) = find_command(id) else { return Ok(()) };
+    if id == "addon.document.floodFillArtboards" && !params.is_null() && !params.is_object() {
+        return Err(bad(id, "params must be an object or null"));
+    }
     if let ("effect.apply" | "appearance.addEffect", Some(effect), Some(given)) =
-        (id, params.get("effect").or_else(|| params.get("id")).and_then(Value::as_str), params.get("params"))
+        (id, super::effectcmd::requested_effect(params), params.get("params"))
     {
         check_effect_params(id, effect, given)?;
     }

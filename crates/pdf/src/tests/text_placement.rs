@@ -509,10 +509,13 @@ fn type3_with_actual_text() {
     assert_eq!(t.len(), 1, "Type 3 with ActualText should import as live text");
     assert_eq!(t[0].plain_text(), "XYZ");
 
-    // Empty ActualText suppresses mapped text
-    let d_empty = open_as(&page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", ""), TextAs::Text);
-    let t_empty = texts(&d_empty);
-    assert!(t_empty.is_empty(), "Empty ActualText should suppress text");
+    // Empty ActualText suppresses mapped text while keeping both glyphs' artwork.
+    let empty = page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
+    let d_empty = open_as(&empty, TextAs::Text);
+    assert!(texts(&d_empty).is_empty(), "Empty ActualText should suppress text");
+    let outline_contours = contours(&open_as(&empty, TextAs::Outlines));
+    assert_eq!(outline_contours.len(), 2, "The fixture draws two glyph boxes");
+    assert_eq!(contours(&d_empty), outline_contours, "Empty ActualText should keep both glyph drawings");
 }
 
 /// A font that isn't embedded or installed is set in a stand-in: the line still starts where
@@ -592,8 +595,8 @@ fn vertical_type_takes_the_fonts_position_vectors() {
 /// (whose charset maps them) take /DW's.
 #[test]
 fn vertical_font_metrics_are_read_from_w2_w_and_dw() {
-    use craft_pdf::syntax::Pdf;
-    use craft_pdf::syntax::object::{Dict, ObjectIdentifier};
+    use craft::pdf::syntax::Pdf;
+    use craft::pdf::syntax::object::{Dict, ObjectIdentifier};
     let n = first_extra(1);
     // CID → glyph: 10 → 5, 20 → 6, 30 → 7, 31 → 9, 40 → 8 (others 0).
     let mut map = [0u16; 41];
@@ -745,7 +748,7 @@ fn text_heavy(columns: usize, rows: usize) -> Vec<u8> {
 
 /// How long a text-heavy file takes to open as type (run by hand: `-- --ignored --nocapture`).
 #[test]
-#[ignore]
+#[ignore = "timing, run by hand"]
 fn perf_text_heavy_open() {
     let bytes = text_heavy(20, 200);
     for _ in 0..2 {

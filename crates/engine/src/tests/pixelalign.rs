@@ -205,6 +205,7 @@ fn stroke_edits_keep_it_aligned() {
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
     let pts = points(&s, id);
+    assert_eq!(pts.len(), 4, "{pts:?}");
     assert!(pts.iter().all(|(x, y)| (x - x.floor() - 0.5).abs() < 1e-9 && (y - y.floor() - 0.5).abs() < 1e-9), "{pts:?}");
     // Inside alignment puts the stroke within the path, so the anchors go back to whole points.
     s.execute("stroke.set", &json!({"align": "inside"})).unwrap();
@@ -326,6 +327,45 @@ fn a_path_with_live_corners_snaps_its_inner_edges() {
     assert_eq!(base(&s), [(10.0, 10.0), (40.0, 10.0), (40.0, 20.0), (25.0, 20.0), (25.0, 40.0), (10.0, 40.0)]);
     let pts = points(&s, id);
     assert!(pts.iter().all(|p| (p.1 - 20.3).abs() > 1e-6), "{pts:?}");
+}
+
+/// With relative radii, a move that bends a straightened corner and that the snap takes back
+/// leaves the path, its stored radius and the undo history as they were, and the corner rounds at
+/// its radius when a later move bends it.
+#[test]
+fn a_snap_that_takes_back_a_move_keeps_a_straightened_corners_relative_radius() {
+    let mut s = new_doc();
+    let id = path(&mut s, "M10 10 L40 20 L70 10 L70 40 L10 40 Z", 2.0);
+    s.execute("object.setLiveShape", &json!({"id": id, "corners": [1], "radius": 4})).unwrap();
+    // The corner's two anchors as drawn are 1 and 2: straighten it.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": -10.0})).unwrap();
+    s.execute("object.setLiveShape", &json!({"id": id, "relativeRadii": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [id]})).unwrap();
+    let live = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
+        let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("no Live Corners") };
+        (path.clone(), live.clone())
+    };
+    let (path_before, live_before) = live(&s);
+    assert_eq!(points(&s, id), [(10.0, 10.0), (40.0, 10.0), (70.0, 10.0), (70.0, 40.0), (10.0, 40.0)]);
+    let undo = undo_len(&s);
+    // The straight corner and the anchor after it: the move bends the corner, the snap undoes it.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 0.3})).unwrap();
+    let (path_after, live_after) = live(&s);
+    assert_eq!(path_after, path_before);
+    assert_eq!(live_after, live_before, "the stored radius is unchanged");
+    assert_eq!(undo_len(&s), undo, "no undo step for a move the snap took back");
+    // Bend it again: it rounds at 4 points.
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    s.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    s.execute("path.moveAnchors", &json!({"dx": 0.0, "dy": 10.0})).unwrap();
+    let (path, live) = live(&s);
+    let c = vectorcraft_doc::LiveCorners::new(&path, Some(&*live)).unwrap();
+    assert!((c.drawn_radius(1) - 4.0).abs() < 1e-6, "{live:?}");
 }
 
 /// `path.setAnchors` and `object.setLiveShape` snap a pixel-aligned path again after they replace
@@ -478,6 +518,25 @@ fn paths_added_to_or_moved_in_an_aligned_compound_path_keep_it_aligned() {
     assert!(halves(&pts), "slice: {pts:?}");
 }
 
+/// A path that `node.move` puts into a pixel-aligned compound path snaps with it, though neither
+/// the path nor where it came from was pixel-aligned.
+#[test]
+fn a_path_node_move_puts_into_an_aligned_compound_path_snaps() {
+    let mut s = new_doc();
+    let a = path(&mut s, "M100 100 L110 100 L110 110 L100 110 Z", 1.0);
+    let b = path(&mut s, "M200 100 L210 100 L210 110 L200 110 Z", 1.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
+    let loose = path(&mut s, "M300.25 100 L310 100 L310 110 L300.25 110 Z", 1.0);
+    assert!(!aligned(&s, loose));
+    s.execute("node.move", &json!({"id": loose, "parent": c, "index": 99})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(NodeId(loose)), Some(NodeId(c)));
+    let pts = compound_points(&s, c);
+    assert_eq!(pts.len(), 12);
+    assert!(halves(&pts), "{pts:?}");
+}
+
 /// Art moved by Artboard Options with Move Artwork with Artboard, and the art copies of an
 /// artboard copied with its art, stay on the pixel grid.
 #[test]
@@ -577,23 +636,29 @@ fn the_art_of_a_linked_opacity_mask_keeps_it_aligned() {
     let m = path(&mut s, "M12 23 L39 23 L39 28 L12 28 Z", 2.0);
     s.execute("object.setPixelAligned", &json!({"ids": [m]})).unwrap();
     s.execute("transparency.makeOpacityMask", &json!({"ids": [o, m]})).unwrap();
-    let mask_points = |s: &Session| {
-        let n = s.doc().unwrap().doc.node(NodeId(o)).unwrap().clone();
+    let mask_points = |s: &Session, id: u64| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone();
         let mask = n.extras().mask.clone().expect("an opacity mask");
         assert!(mask.art.extras().pixel_aligned);
         mask.art.path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect::<Vec<_>>()
     };
     s.execute("select.set", &json!({"ids": [o]})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.4})).unwrap();
-    assert_eq!(mask_points(&s), [(12.0, 23.0), (39.0, 23.0), (39.0, 28.0), (12.0, 28.0)]);
-    // The masked path inside a pixel-aligned compound path.
+    assert_eq!(mask_points(&s, o), [(12.0, 23.0), (39.0, 23.0), (39.0, 28.0), (12.0, 28.0)]);
+    // A pixel-aligned compound path made with the masked path at the back takes its mask.
+    // The masked path in front keeps its own mask inside it.
     let other = path(&mut s, "M110 21 L141 21 L141 30 L110 30 Z", 2.0);
+    let om = path(&mut s, "M112 23 L139 23 L139 28 L112 28 Z", 2.0);
+    s.execute("object.setPixelAligned", &json!({"ids": [om]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [other, om]})).unwrap();
     s.execute("select.set", &json!({"ids": [o, other]})).unwrap();
     let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
     s.execute("object.setPixelAligned", &json!({"ids": [c]})).unwrap();
     s.execute("select.set", &json!({"ids": [c]})).unwrap();
     s.execute("object.move", &json!({"dx": 0.3, "dy": 0.4})).unwrap();
-    assert!(whole(&mask_points(&s)), "{:?}", mask_points(&s));
+    assert!(s.doc().unwrap().doc.node(NodeId(o)).unwrap().extras().mask.is_none());
+    assert!(whole(&mask_points(&s, c)), "{:?}", mask_points(&s, c));
+    assert!(whole(&mask_points(&s, other)), "{:?}", mask_points(&s, other));
 }
 
 /// The start point of path object `id`'s placed gradient fill.
@@ -763,8 +828,10 @@ fn objects_on_path_members_stay_on_the_grid() {
     // Editing the path places the member again, and it goes back on the grid.
     let anchors = json!([{"x": 0.6, "y": 120.7}, {"x": 300.6, "y": 120.7}]);
     s.execute("path.setAnchors", &json!({"id": spine, "subpaths": [{"anchors": anchors, "closed": false}]})).unwrap();
-    assert!(whole(&points(&s, a)), "path edited: {:?}", points(&s, a));
-    assert!(points(&s, a).iter().all(|(_, y)| *y > 105.0), "followed the path: {:?}", points(&s, a));
+    let placed = points(&s, a);
+    assert_eq!(placed.len(), 4, "{placed:?}");
+    assert!(whole(&placed), "path edited: {placed:?}");
+    assert!(placed.iter().all(|(_, y)| *y > 105.0), "followed the path: {placed:?}");
 }
 
 fn align_new(s: &Session) -> bool {
@@ -1465,6 +1532,7 @@ fn an_instance_snapped_to_the_grid_moves_its_linked_mask() {
     assert!(whole(&[(e, f)]) && (e, f) != (e0, f0), "{e} {f}");
     let moved: Vec<_> = mask_before.iter().map(|(x, y)| (x + e - e0, y + f - f0)).collect();
     let after = mask_points(&s, linked);
+    assert!(!moved.is_empty() && after.len() == moved.len(), "{after:?} != {moved:?}");
     assert!(moved.iter().zip(&after).all(|(a, b)| close(*a, *b)), "{after:?} != {moved:?}");
     assert!(whole(&placed_points(&s, unlinked)));
     assert_eq!(mask_points(&s, unlinked), unlinked_before);

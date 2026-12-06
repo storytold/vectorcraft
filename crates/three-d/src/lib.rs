@@ -7,6 +7,7 @@
 //!
 //! [`fold`] finds the panels and hinges of a flat packaging blank from its fold lines.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod fold;
 mod solid;
@@ -21,9 +22,14 @@ mod shading;
 pub use shading::{ClassicShading, ClassicSurface, LightGradient, RgbGradient, ShadeGradient};
 mod lights;
 pub use lights::{Light, Lights, MAX_LIGHTS};
+mod material;
+pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
-pub use mesh::{Mesh, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, revolve_mesh, revolve_mesh_surface};
+pub use mesh::{
+    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
+    revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
+};
 mod shadow;
 pub use shadow::{
     MAX_SHADOW_FACES, Shadow, ShadowCaster, ShadowPlane, ShadowPosition, SolidFaces, TOO_COMPLEX_SHADOW, extrude_shadowed, inflate_shadowed,
@@ -104,6 +110,9 @@ pub struct Revolve {
     /// Ambient Light, 0 to 2.
     pub ambient: f64,
     pub shade: bool,
+    /// The surface's Roughness and Metallic. [`Material::DEFAULT`] shades as before they existed;
+    /// any other material adds its specular light ([`Highlight`]).
+    pub material: Material,
     /// Interpolate profile normals using vector gradients. Enabled by default.
     pub smooth_shading: bool,
     /// Close circular endpoint rings of open profiles (sectors on a partial sweep), and the two
@@ -147,6 +156,7 @@ impl Default for Revolve {
             lights: None,
             ambient: 0.25,
             shade: true,
+            material: Material::DEFAULT,
             smooth_shading: true,
             cap_ends: true,
             fill_rule: FillRule::NonZero,
@@ -305,6 +315,23 @@ impl Revolve {
         [ch * cr, -ch * sr, if o.light_behind { -sh } else { sh }]
     }
 
+    /// The directional lights the surface is shaded with: its [`Revolve::lights`], or the one light
+    /// its single-light settings describe.
+    pub fn active_lights(self) -> Vec<Light> {
+        let o = self.sanitized();
+        match o.lights {
+            Some(lights) => lights.iter().copied().collect(),
+            None => vec![Light {
+                rotation: o.light_rotation,
+                height: o.light_height,
+                behind: o.light_behind,
+                color: o.light_color,
+                intensity: o.light_intensity,
+                softness: o.light_softness,
+            }],
+        }
+    }
+
     /// Light-direction orbits as (centre, cosine basis, sine basis), in view space.
     /// The first changes the Rotation at the current Height: a circle on the page. The second
     /// changes the Height at the current Rotation; its parameter runs 0..90 degrees.
@@ -375,6 +402,9 @@ pub struct Face {
     pub illumination: [f64; 3],
     pub light_gradient: Option<LightGradient>,
     pub rgb_gradient: Option<RgbGradient>,
+    /// The light a material other than [`Material::DEFAULT`] reflects over the paint; `None` for
+    /// the default material and when the face is not shaded.
+    pub highlight: Option<Highlight>,
     /// Curved vector boundary; points remain a bounded visibility approximation.
     pub outline: Option<PathData>,
     /// A single endpoint disk or sector, with its axis centre first in points.
@@ -693,6 +723,29 @@ fn project_face(vertices: &[V3], normals: Option<&[V3]>, o: Revolve, origin: Poi
     if area.abs() < 1e-10 {
         return Ok(None);
     }
+    if material::shades(&o) {
+        let seen = |n: &V3| if n.dot(normal) < 0.0 { V3(-n.0, -n.1, -n.2) } else { *n };
+        let corners: Vec<material::Lit> = normals
+            .map(|normals| normals.iter().zip(vertices).map(|(n, v)| material::lit(&o, seen(n), material::to_eye(eye, *v), light)).collect())
+            .unwrap_or_default();
+        let shading = Shading::of(&points, &corners, material::lit(&o, normal, material::to_eye(eye, centre), light));
+        return Ok(Some(Face {
+            points,
+            depth: vertices.iter().map(|v| v.2).sum::<f64>() / vertices.len() as f64,
+            normal: [normal.0, normal.1, normal.2],
+            brightness: shading.brightness,
+            gradient: shading.gradient,
+            illumination: shading.illumination,
+            light_gradient: shading.light_gradient,
+            rgb_gradient: shading.rgb_gradient,
+            highlight: Some(shading.highlight),
+            outline: None,
+            cap: false,
+            visibility_pieces: None,
+            surface: None,
+            plane,
+        }));
+    }
     let (brightness, gradient) = if let Some(normals) = normals {
         let values: Vec<_> = normals
             .iter()
@@ -739,12 +792,70 @@ fn project_face(vertices: &[V3], normals: Option<&[V3]>, o: Revolve, origin: Poi
         illumination,
         light_gradient,
         rgb_gradient,
+        highlight: None,
         outline: None,
         cap: false,
         visibility_pieces: None,
         surface: None,
         plane,
     }))
+}
+
+/// A face's lighting under a material other than [`Material::DEFAULT`].
+pub(crate) struct Shading {
+    pub(crate) brightness: f64,
+    pub(crate) gradient: Option<ShadeGradient>,
+    pub(crate) illumination: [f64; 3],
+    /// The tone ramp with the face's mean hue for mapped graphics. Proportional, unclipped RGB
+    /// channels share this ramp exactly; independent channel placements retain only their mean hue.
+    pub(crate) light_gradient: Option<LightGradient>,
+    pub(crate) rgb_gradient: Option<RgbGradient>,
+    pub(crate) highlight: Highlight,
+}
+
+impl Shading {
+    /// The lighting of a face drawn at `points` whose corners are lit as `corners` (none for a
+    /// flatly shaded face) and whose own normal is lit as `flat`. A face with corner values takes
+    /// their mean; three corners also give the smooth ramps.
+    pub(crate) fn of(points: &[Point], corners: &[material::Lit], flat: material::Lit) -> Self {
+        let mean = |pick: fn(&material::Lit) -> [f64; 3]| -> [f64; 3] {
+            if corners.is_empty() {
+                return pick(&flat);
+            }
+            let mut sum = [0.0; 3];
+            for c in corners {
+                for (s, v) in sum.iter_mut().zip(pick(c)) {
+                    *s += v;
+                }
+            }
+            sum.map(|s| s / corners.len() as f64)
+        };
+        let illumination = mean(|l| l.paint).map(|v| v.clamp(0.0, 1.0));
+        let average = |rgb: [f64; 3]| (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+        let paints: Vec<[f64; 3]> = corners.iter().map(|c| c.paint).collect();
+        let overs: Vec<[f64; 3]> = corners.iter().map(|c| c.over).collect();
+        let tones: Vec<f64> = paints.iter().map(|p| average(p.map(|v| v.clamp(0.0, 1.0)))).collect();
+        let brightness = average(illumination);
+        let gradient = ShadeGradient::triangle(points, &tones);
+        let rgb_gradient = RgbGradient::triangle(points, &paints);
+        let light_gradient = rgb_gradient.map(|rgb| LightGradient {
+            diffuse: gradient.unwrap_or(ShadeGradient {
+                start: rgb.channels[0].start,
+                end: rgb.channels[0].start,
+                brightness: [tones.iter().sum::<f64>() / tones.len() as f64; 2],
+            }),
+            ambient: 0.0,
+            color: if brightness == 0.0 || illumination == [illumination[0]; 3] { [1.0; 3] } else { illumination.map(|v| v / brightness) },
+        });
+        Self {
+            brightness,
+            gradient,
+            illumination,
+            light_gradient,
+            rgb_gradient,
+            highlight: Highlight { flat: mean(|l| l.over), ramp: RgbGradient::triangle(points, &overs) },
+        }
+    }
 }
 
 /// Evaluate a profile in document space. All subpaths share one axis from `bounds`.
@@ -1071,9 +1182,21 @@ fn keep_profile(
     turn: f64,
     caps: &[usize],
     surface: Option<SurfaceLayout<'_>>,
-    mut keep: impl FnMut(Vec<V3>, V3, Option<[Point; 4]>) -> Result<(), String>,
+    mut keep: impl FnMut(Vec<V3>, V3, Option<[Point; 4]>, MeshPart, solid::Attrs) -> Result<(), String>,
 ) -> Result<(), String> {
     let (o, steps) = (at.o, at.steps);
+    // For the mesh's texture, the side runs around the sweep (0 to 1 from its start) and along the
+    // profile (0 to 1 from its first point); each end cap spans its disk.
+    let mut profile = Vec::with_capacity(s.points.len());
+    let mut length = 0.0;
+    for (k, p) in s.points.iter().enumerate() {
+        if let Some(q) = k.checked_sub(1).and_then(|k| s.points.get(k)) {
+            length += q.distance(*p);
+        }
+        profile.push(length);
+    }
+    let along = |k: usize| if length > 1e-12 { (profile.get(k).copied().unwrap_or(0.0) / length).clamp(0.0, 1.0) } else { 0.5 };
+    let around = |j: usize| j as f64 / steps.max(1) as f64;
     for (i, (pair, hole)) in s.points.windows(2).zip(&s.holes).enumerate() {
         let [a, b] = pair else { continue };
         let turn = if *hole { -turn } else { turn };
@@ -1088,7 +1211,9 @@ fn keep_profile(
             let (sin, cos) = (at.sweep * (j as f64 + 0.5) / steps as f64).sin_cos();
             // The corners on the side surface, as the drawn faces place them.
             let uv = surface.map(|(along, angle)| surface_corners(*a, *b, at.axis, along.get(i).copied().unwrap_or_default(), angle(j)));
-            keep(vec![v0, v1, v2, v3], o.rotate(V3(dy * cos, -dr, dy * sin)), uv)?;
+            let (u0, u1, w0, w1) = (around(j), around(j + 1), along(i), along(i + 1));
+            let texture = solid::Attrs::Corners(vec![vec![([u0, w0], None), ([u0, w1], None), ([u1, w1], None), ([u1, w0], None)]]);
+            keep(vec![v0, v1, v2, v3], o.rotate(V3(dy * cos, -dr, dy * sin)), uv, MeshPart::Side, texture)?;
         }
     }
     for &index in caps {
@@ -1099,7 +1224,14 @@ fn keep_profile(
         } else {
             cap.insert(0, o.rotate(V3(0.0, end.y - at.center_y, 0.0)));
         }
-        keep(cap, o.rotate(V3(0.0, outward, 0.0)), None)?;
+        let r = (end.x - at.axis).abs();
+        let plane = solid::PlaneUv {
+            origin: o.rotate(V3(0.0, end.y - at.center_y, 0.0)),
+            x: o.rotate(V3(1.0, 0.0, 0.0)),
+            y: o.rotate(V3(0.0, 0.0, 1.0)),
+            area: Rect::new(-r, -r, r, r),
+        };
+        keep(cap, o.rotate(V3(0.0, outward, 0.0)), None, MeshPart::Cap, solid::Attrs::Planar(plane))?;
     }
     Ok(())
 }
@@ -1324,8 +1456,8 @@ impl CutRegions {
         let (draw, mesh, lost) = kept;
         let result = match mesh.as_deref_mut() {
             Some(m) => cut_loops(&self.kept, rule, axis).and_then(|loops| {
-                keep_cuts(at, &loops, |contours, normal| {
-                    m.push((contours, normal));
+                keep_cuts(at, &loops, |contours, normal, attrs| {
+                    m.push(solid::Face3 { contours, normal, part: MeshPart::Cut, attrs });
                     if m.len() > face_limit { Err(TOO_COMPLEX_SURFACE.to_string()) } else { Ok(()) }
                 })
             }),
@@ -1343,14 +1475,19 @@ impl CutRegions {
 
 /// Keep for a mesh the two cut sides of a partial sweep: the loops `loops` of their regions
 /// ([`cut_loops`]) turned to each side. Outlines run one way round and holes the other, so the mesh
-/// leaves the holes open. `keep` keeps one face with its outward normal.
-fn keep_cuts(at: &Sweeping, loops: &[Vec<Point>], mut keep: impl FnMut(Vec<Vec<V3>>, V3) -> Result<(), String>) -> Result<(), String> {
+/// leaves the holes open. `keep` keeps one face with its outward normal and where its corners lie
+/// on its texture: each corner's profile point in the bounds of the loops.
+fn keep_cuts(at: &Sweeping, loops: &[Vec<Point>], mut keep: impl FnMut(Vec<Vec<V3>>, V3, solid::Attrs) -> Result<(), String>) -> Result<(), String> {
     if loops.is_empty() {
         return Ok(());
     }
+    let area = solid::rings_bounds(loops.iter().map(Vec::as_slice));
     for (step, normal) in cut_sides(at) {
         let contours = loops.iter().map(|r| r.iter().map(|p| at.vertex(*p, step)).collect()).collect();
-        keep(contours, at.o.rotate(normal))?;
+        // A profile point goes to view space by one affine map at each step.
+        let origin = at.vertex(Point::ZERO, step);
+        let (x, y) = (at.vertex(Point::new(1.0, 0.0), step).sub(origin), at.vertex(Point::new(0.0, 1.0), step).sub(origin));
+        keep(contours, at.o.rotate(normal), solid::Attrs::Planar(solid::PlaneUv { origin, x, y, area }))?;
     }
     Ok(())
 }
@@ -1399,8 +1536,8 @@ fn revolve_sweep(
     }
     let face_limit = revolve_face_limit(o);
     // A face kept for a mesh: its normal follows from its corners.
-    let keep = |mesh: &mut Vec<solid::Face3>, face: Vec<V3>, normal: V3| {
-        mesh.push((vec![face], normal));
+    let keep = |mesh: &mut Vec<solid::Face3>, face: Vec<V3>, normal: V3, part: MeshPart, attrs: solid::Attrs| {
+        mesh.push(solid::Face3 { contours: vec![face], normal, part, attrs });
         if mesh.len() > face_limit { Err(TOO_COMPLEX_SURFACE.to_string()) } else { Ok(()) }
     };
     if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite() && v.abs() <= 1e8) {
@@ -1584,8 +1721,8 @@ fn revolve_sweep(
             let caps: Vec<usize> = rings.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|_| i)).collect();
             let along = (surface.is_some() && surface_contour == Some(contour)).then(|| along_profile(&kept.points, axis, sp.closed));
             let layout = along.as_deref().map(|along| (along, &surface_angle as &dyn Fn(usize) -> [f64; 2]));
-            let kept = keep_profile(&at, &kept, turn, &caps, layout, |face, normal, uv| {
-                keep(m, face, normal)?;
+            let kept = keep_profile(&at, &kept, turn, &caps, layout, |face, normal, uv, part, attrs| {
+                keep(m, face, normal, part, attrs)?;
                 if let (Some(uv), Some(s)) = (uv, surface.as_deref_mut()) {
                     s.push((m.len() - 1, uv));
                 }

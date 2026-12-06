@@ -1153,6 +1153,28 @@ fn transform_each_random_is_deterministic_with_seed() {
     assert!(x.x0.abs() <= 50.0 && x.width() == 100.0);
 }
 
+/// Random with the same horizontal and vertical scale scales each object evenly, Relative and
+/// Absolute alike: one random share takes both sides toward the value, so squares stay square, each
+/// by its own share (#9320).
+#[test]
+fn transform_each_random_with_equal_scales_keeps_proportions() {
+    for p in [
+        json!({"scaleH": 40, "scaleV": 40, "random": true, "seed": 7}),
+        json!({"scaleH": 40, "scaleV": 40, "relative": false, "random": true, "seed": 7}),
+    ] {
+        let mut s = session();
+        let ids: Vec<NodeId> = (0..8).map(|i| rect(&mut s, f64::from(i) * 150.0, 0.0, 100.0, 100.0)).collect();
+        sel(&mut s, &ids);
+        s.execute("object.transformEach", &p).unwrap();
+        let sizes: Vec<(f64, f64)> = ids.iter().map(|id| bounds(&s, *id)).map(|b| (b.width(), b.height())).collect();
+        for (w, h) in &sizes {
+            assert!(close(*w, *h), "{p}: a square came out {w} × {h}");
+            assert!(*w < 100.0, "{p}: a square didn't shrink: {w}");
+        }
+        assert!(sizes.iter().any(|(w, _)| !close(*w, sizes[0].0)), "{p}: every square took the same share: {sizes:?}");
+    }
+}
+
 /// A `reference` or `seed` that is not a whole number (a fraction, a negative number or a string) is an error naming
 /// the key, and the object stays as it was; a `reference` of 0.0 is the top-left point.
 #[test]
@@ -4091,7 +4113,8 @@ fn smart_punctuation_with_nothing_to_change_records_no_undo_step() {
         let before = history(&s);
         let r = s.execute("type.smartPunctuation", &json!({})).unwrap();
         assert_eq!(r["changed"], 0, "{id:?}");
-        assert!(r["replaced"].as_object().unwrap().values().all(|n| n == 0), "{id:?}: {r}");
+        let none = json!({"fiLigatures": 0, "flLigatures": 0, "quotes": 0, "spaces": 0, "dashes": 0, "ellipses": 0, "fractions": 0});
+        assert_eq!(r["replaced"], none, "{id:?}: {r}");
         assert_eq!(history(&s), before, "{id:?}");
     }
     assert_eq!(plain(&s, t), "“Hi” it’s 1–2 and 3—4…");
@@ -4252,19 +4275,44 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
-/// Convert To Area Type with no point type selected, and Convert To Point Type with no area type
-/// selected, record no undo step and reply with the objects. With point type and area type
-/// selected, Convert To Area Type converts the point type in one undo step, and Convert To Point
-/// Type then converts both in another.
 #[test]
-fn converting_type_to_the_kind_it_is_records_no_undo_step() {
+fn type_conversion_availability_requires_its_source_kind() {
+    let mut s = session();
+    let point = text(&mut s, "Point");
+    let area = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
+    let rectangle = rect(&mut s, 200.0, 50.0, 20.0, 20.0);
+    let to_area = find_command("type.convertToAreaType").unwrap();
+    let to_point = find_command("type.convertToPointType").unwrap();
+    for (selection, can_convert_to_area, can_convert_to_point) in
+        [(&[point][..], true, false), (&[area][..], false, true), (&[rectangle][..], false, false), (&[area, point][..], true, true)]
+    {
+        sel(&mut s, selection);
+        for (spec, can_convert) in [(to_area, can_convert_to_area), (to_point, can_convert_to_point)] {
+            let info = spec.info(&s);
+            assert_eq!(info.enabled, can_convert, "{} on {selection:?}", info.id);
+            assert_eq!(info.disabled_reason.is_some(), !can_convert, "{} on {selection:?}", info.id);
+        }
+    }
+
+    sel(&mut s, &[rectangle, point]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    sel(&mut s, &[group]);
+    assert!(to_area.info(&s).enabled);
+    assert!(!to_point.info(&s).enabled);
+}
+
+/// An inapplicable conversion is disabled and leaves undo history intact. With point type and
+/// area type selected, Convert To Area Type converts the point type in one undo step, and
+/// Convert To Point Type then converts both in another.
+#[test]
+fn inapplicable_type_conversions_record_no_undo_step() {
     let mut s = session();
     let p = text(&mut s, "Point");
     let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": "Area", "area": {"width": 100, "height": 50}})).unwrap());
     for (c, id) in [("type.convertToAreaType", a), ("type.convertToPointType", p)] {
         select_with_a_step_to_redo(&mut s, &[id]);
         let before = history(&s);
-        assert_eq!(s.execute(c, &json!({})).unwrap(), json!({"ids": [id.0]}), "{c}");
+        assert!(matches!(s.execute(c, &json!({})), Err(EngineError::Disabled(..))), "{c}");
         assert_eq!(history(&s), before, "{c}");
     }
     for c in ["type.convertToAreaType", "type.convertToPointType"] {
@@ -4535,6 +4583,156 @@ fn release_guides_turns_ruler_guides_into_paths() {
     assert_eq!(guides(&s).len(), 1);
 }
 
+/// The direction of a two-anchor line, in degrees from the page's x axis (y down), from 0 to 180.
+fn line_angle(ends: &[(f64, f64)]) -> f64 {
+    let [(x0, y0), (x1, y1)] = ends[..] else { panic!("not a line of two anchors") };
+    (y1 - y0).atan2(x1 - x0).to_degrees().rem_euclid(180.0)
+}
+
+/// A selected ruler guide rotates with `object.rotate` on its own, in one undo step, about the
+/// middle of the line Release Guides makes of it. At 30° it becomes a selected guide path along
+/// the turned line; Transform Again turns that path on, and undo gives the ruler guide back.
+#[test]
+fn rotating_a_ruler_guide_makes_an_angled_guide() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let line = s.doc().unwrap().doc.guide_line(&s.doc().unwrap().doc.ruler_guides()[0]).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    assert_eq!(undo_len(&s), n + 1);
+    assert!(guides(&s).is_empty(), "the ruler guide is replaced");
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert!(selected_guides(&s).is_empty());
+    let (ends, guide) = line_ends(&s, path);
+    assert!(guide, "the path is a guide");
+    let (mid, len) = (line.0.midpoint(line.1), line.0.distance(line.1));
+    let (a, b) = (vectorcraft_geom::Point::new(ends[0].0, ends[0].1), vectorcraft_geom::Point::new(ends[1].0, ends[1].1));
+    assert!(a.midpoint(b).distance(mid) < 1e-6 && close(a.distance(b), len), "it turns about its middle");
+    // Counter-clockwise on the page: the downward vertical line now points 30° toward the right.
+    assert!(close(line_angle(&ends), 60.0), "{ends:?}");
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert!(close(line_angle(&line_ends(&s, path).0), 30.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(guides(&s), vec![(true, 100.0)]);
+    assert!(s.doc().unwrap().doc.node(path).is_none());
+}
+
+/// A ruler guide turned by a quarter turn stays a ruler guide, horizontal now, through the same
+/// middle; a turn of 0 changes nothing and records no undo step; a copy leaves the guide where it
+/// was; and locked guides cannot be rotated.
+#[test]
+fn ruler_guides_turned_square_stay_ruler_guides() {
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let mid = {
+        let d = &s.doc().unwrap().doc;
+        let (a, b) = d.guide_line(&d.ruler_guides()[0]).unwrap();
+        a.midpoint(b)
+    };
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let n = undo_len(&s);
+    s.execute("object.rotate", &json!({"angle": 0})).unwrap();
+    assert_eq!((guides(&s), undo_len(&s)), (vec![(true, 100.0)], n));
+    // Guides alone have no bounding box angle for `absolute` to set.
+    assert!(s.execute("object.rotate", &json!({"angle": 90, "absolute": true})).is_err());
+    assert_eq!((guides(&s), undo_len(&s)), (vec![(true, 100.0)], n));
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let [(vertical, pos)] = guides(&s)[..] else { panic!("one ruler guide") };
+    assert!(!vertical && close(pos, mid.y), "{pos}");
+    assert_eq!((selected_guides(&s), undo_len(&s)), (vec![0], n + 1));
+    // A copy at 45° adds a guide path and keeps the ruler guide.
+    s.execute("object.rotate", &json!({"angle": 45, "copy": true})).unwrap();
+    assert_eq!(guides(&s).len(), 1);
+    let [path] = selected(&s)[..] else { panic!("the copy is selected") };
+    assert!(line_ends(&s, path).1);
+    // Locked guides are deselected, and nothing is left to rotate.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    assert!(s.execute("object.rotate", &json!({"angle": 30})).is_err());
+    assert_eq!(guides(&s).len(), 1);
+}
+
+/// Art and a ruler guide selected together rotate about the center of the art's box and the
+/// guide's line together, and the angled guide survives a save and reopen as a guide path.
+#[test]
+fn a_ruler_guide_rotates_with_the_selected_art() {
+    let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert_eq!((selected(&s), selected_guides(&s)), (vec![a], vec![0]));
+    let center = {
+        let d = &s.doc().unwrap().doc;
+        let (p, q) = d.guide_line(&d.ruler_guides()[0]).unwrap();
+        Rect::from_points(p, q).union(bounds(&s, a)).center()
+    };
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let [(vertical, pos)] = guides(&s)[..] else { panic!("one ruler guide") };
+    assert!(vertical && close(pos, center.x + (50.0 - center.y)), "{pos}");
+    let turned = bounds(&s, a);
+    assert!(close(turned.center().x, center.x + (150.0 - center.y)), "{turned:?}");
+    s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+    let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    let [path] = paths[..] else { panic!("the guide path is selected with the art") };
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let saved = back.node(path).unwrap();
+    assert!(matches!(&saved.kind, NodeKind::Path { guide: true, path: p, .. } if *p == match &node(&s, path).kind {
+        NodeKind::Path { path, .. } => path.clone(),
+        _ => panic!("not a path"),
+    }));
+    // With anchors selected with Direct Selection, the selected guide turns with them.
+    s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert!(!s.doc().unwrap().selection.anchors.is_empty());
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    assert!(!guides(&s)[0].0, "the vertical guide is horizontal now: {:?}", guides(&s));
+}
+
+/// The reply to a transform lists the guide paths it makes of ruler guides: for a guide alone,
+/// with a copy, beside selected art and beside direct-selected anchors.
+#[test]
+fn a_transform_replies_with_the_guide_paths_it_makes() {
+    fn reply_ids(r: &Value) -> Vec<NodeId> {
+        r["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect()
+    }
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    // A copy keeps the ruler guide and adds a guide path, the only new object.
+    let r = s.execute("object.rotate", &json!({"angle": 45, "copy": true})).unwrap();
+    let [copy] = selected(&s)[..] else { panic!("the copy is selected") };
+    assert_eq!(reply_ids(&r), vec![copy]);
+    // Without a copy the guide becomes a guide path.
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let [path] = selected(&s)[..] else { panic!("one guide path selected") };
+    assert_ne!(path, copy);
+    assert_eq!(reply_ids(&r), vec![path]);
+    // With art selected, the reply lists the art and then the guide path.
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    s.execute("guide.add", &json!({"vertical": false, "pos": 50})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    let r = s.execute("object.rotate", &json!({"angle": 20})).unwrap();
+    let paths: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    let [mixed] = paths[..] else { panic!("the guide path is selected with the art") };
+    assert_eq!(reply_ids(&r), vec![a, mixed]);
+    // With direct-selected anchors, the guide path joins the reply too.
+    s.execute("guide.add", &json!({"vertical": true, "pos": 600})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    assert!(!s.doc().unwrap().selection.anchors.is_empty());
+    let r = s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let anchored: Vec<NodeId> = selected(&s).into_iter().filter(|id| *id != a).collect();
+    let [made] = anchored[..] else { panic!("the guide path is selected with the path") };
+    assert!(line_ends(&s, made).1, "it is a guide path");
+    assert!(reply_ids(&r).contains(&made), "{r}");
+}
+
 #[test]
 fn ruler_guides_and_lock() {
     let mut s = session();
@@ -4619,6 +4817,38 @@ fn locked_guides_lock_guide_paths() {
     assert_eq!(selected(&s), vec![a, b]);
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
     assert_eq!(selected(&s), vec![b]);
+}
+
+/// A guide path added to the selection after another object stays unselected while Lock Guides is
+/// on, and is selected once it is off.
+#[test]
+fn a_guide_path_added_after_another_object_stays_unselected_while_guides_are_locked() {
+    let mut s = session();
+    let b = rect(&mut s, 20.0, 20.0, 10.0, 10.0);
+    let g = guide_path(&mut s, 0.0);
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    for id in [b, g] {
+        s.execute("select.add", &json!({"ids": [id.0]})).unwrap();
+    }
+    assert_eq!(selected(&s), vec![b]);
+    s.execute("view.guides.lock", &json!({"locked": false})).unwrap();
+    s.execute("select.add", &json!({"ids": [g.0]})).unwrap();
+    assert_eq!(selected(&s), vec![b, g]);
+}
+
+/// An id that names no object and a ruler guide's id, added to a selection after another object,
+/// leave the selection as a whole new selection of the same ids would.
+#[test]
+fn a_missing_object_and_a_ruler_guide_added_after_another_object_stay_unselected() {
+    let mut s = session();
+    let (b, c) = (rect(&mut s, 20.0, 20.0, 10.0, 10.0), rect(&mut s, 40.0, 20.0, 10.0, 10.0));
+    s.execute("guide.add", &json!({"vertical": true, "pos": 100})).unwrap();
+    let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("select.add", &json!({"ids": [b.0]})).unwrap();
+    let missing = NodeId(u64::MAX);
+    s.select(|_, sel| sel.objects.extend([missing, guide, c])).unwrap();
+    assert_eq!(selected(&s), vec![b, c]);
 }
 
 /// A rectangle at (`x`, 0), 10 pt wide, made into a guide; nothing is selected after.

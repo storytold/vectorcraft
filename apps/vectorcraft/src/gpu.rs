@@ -32,6 +32,14 @@
 //! that adapter, as the next one in the order would be tried. Each restart leaves out one more
 //! adapter, so it ends when none is left.
 //!
+//! When no adapter is picked at all, because none is left or no graphics backend started (wgpu
+//! needs Vulkan, OpenGL 3.3 or OpenGL ES 3.0, and the driver of Intel's Ironlake graphics offers
+//! none of them, so the window's surface failed "for any enabled backend" with no backend listed,
+//! #2654), Linux and the BSDs start once more on Mesa's software renderer ([`Software`]). macOS
+//! starts once more with eframe's OpenGL renderer, which draws through the system's OpenGL: Metal
+//! is wgpu's only backend there, and a GPU without Metal support lists no adapter at all (#11042).
+//! After that, the error that ends the app says what the graphics driver needs.
+//!
 //! An adapter can also hang instead of failing: on a hybrid laptop with High Performance chosen,
 //! the discrete GPU never put the window's first frame on the screen, with no error and no panic,
 //! and the app stayed in the background without a window (#964). [`watch_first_frame`] gives the
@@ -398,6 +406,31 @@ pub fn adapter_order(
     order.into_iter().map(|(i, _)| i).collect()
 }
 
+/// [`adapter_order`] without the adapters a restart left out after they failed (`skip`) and those
+/// that crashed an earlier start (`crashed`), and `true` when that left none and the ones that
+/// crashed are tried again. A crash record can't stop a start that has no other adapter to try:
+/// the record may be from a start ended from outside before its first frame (#9183), which looks
+/// the same as a crash in the driver. An adapter in `skip` failed in this run of the app and
+/// stays left out.
+pub fn order_leaving_out(
+    candidates: &[Candidate],
+    power: PowerPreference,
+    displays: &[DisplayGpu],
+    compositor: Option<(u32, u32)>,
+    named: Option<&str>,
+    skip: &[String],
+    crashed: &[String],
+) -> (Vec<usize>, bool) {
+    let left_out: Vec<String> = skip.iter().chain(crashed).cloned().collect();
+    let order = adapter_order(candidates, power, displays, compositor, named, &left_out);
+    if !order.is_empty() || crashed.is_empty() {
+        return (order, false);
+    }
+    let again = adapter_order(candidates, power, displays, compositor, named, skip);
+    let retried = !again.is_empty();
+    (again, retried)
+}
+
 /// wgpu's own ranking for a power preference: the preferred kind of GPU, the other kind, unknown,
 /// virtual, software.
 fn power_rank(t: DeviceType, power: PowerPreference) -> u8 {
@@ -604,6 +637,15 @@ struct StartFile {
     record: StartRecord,
 }
 
+impl Drop for StartFile {
+    /// Frees the lock when the start releases the file. A child process that any thread starts holds
+    /// a copy of the file's handle until it runs its program, and the lock is only freed by closing
+    /// every copy or by unlocking.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl StartFile {
     /// Open `dir`'s [`START_FILE`], with the record the last start left in it (`None` when there is
     /// none or it can't be read). `Ok(None)` when another copy of the app holds it.
@@ -683,7 +725,7 @@ impl Startup {
                 return LeftOut::default();
             }
         };
-        let (record, crash) = StartRecord::begin(previous, env!("CARGO_PKG_VERSION"), preference_name(preference));
+        let (record, crash) = StartRecord::begin(previous, vectorcraft_ui_egui::os_window::version(), preference_name(preference));
         let left_out = record.left_out(crash.clone(), explicit);
         match &crash {
             Some(Crash::Adapter { key, name }) => {
@@ -819,7 +861,7 @@ pub fn watch_first_frame(startup: Arc<Startup>) {
         // The new app records its own start.
         startup.ended();
         skip.push(failed.to_string());
-        match restart(&skip.join(",")) {
+        match restart(&skip.join(","), false) {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 log::error!("starting again failed: {e}");
@@ -845,10 +887,9 @@ pub fn selector(
 ) -> NativeAdapterSelectorMethod {
     let named = std::env::var(NAME_ENV).ok();
     let skip = skipped();
-    let left_out: Vec<String> = skip.iter().chain(&crashed).cloned().collect();
     Arc::new(move |adapters, surface| {
         let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::new(a, surface)).collect();
-        let order = adapter_order(&candidates, power, &displays, compositor, named.as_deref(), &left_out);
+        let (order, retried) = order_leaving_out(&candidates, power, &displays, compositor, named.as_deref(), &skip, &crashed);
         let listed: Vec<String> = candidates
             .iter()
             .map(|c| {
@@ -872,6 +913,9 @@ pub fn selector(
             })
             .collect();
         log::info!("graphics adapters: {}", listed.join("; "));
+        if retried {
+            log::warn!("every graphics adapter that can show the window crashed an earlier start: trying them again");
+        }
         let first = order.first().and_then(|&i| adapters.get(i).zip(candidates.get(i)));
         let Some((adapter, chosen)) = first else {
             startup.none_left();
@@ -903,15 +947,163 @@ pub fn watch_panics() {
     }));
 }
 
-/// A source file of wgpu (`wgpu-core-30.0.1/src/…`, `wgpu-hal-…`), egui-wgpu or naga.
+/// A source file of wgpu (`wgpu-core-30.0.1/src/…`, `wgpu-hal-…`), egui-wgpu or naga, or of the
+/// OpenGL renderer macOS falls back to: egui_glow, glutin, glow and eframe's
+/// `glow_integration.rs`. egui-wgpu and egui_glow come from the egui fork's git checkout
+/// (`…/crates/egui-wgpu/src/…`), whose folders carry no version.
 fn in_graphics_stack(file: &str) -> bool {
-    file.split(['/', '\\']).any(|dir| ["wgpu-", "egui-wgpu-", "naga-"].iter().any(|p| dir.starts_with(p)))
+    file.split(['/', '\\']).any(|dir| {
+        ["egui-wgpu", "egui_glow", "glow_integration.rs"].contains(&dir)
+            || ["wgpu-", "egui-wgpu-", "naga-", "glutin-", "glutin_", "glow-"].iter().any(|p| dir.starts_with(p))
+    })
 }
 
 /// The adapter to start again without: the one picked, when the graphics failed while the window
 /// was starting up and it wasn't already left out.
 fn restart_without<'a>(graphics_failed: bool, frames: u64, picked: Option<&'a str>, skip: &[String]) -> Option<&'a str> {
     picked.filter(|p| graphics_failed && frames < STARTUP_FRAMES && !skip.iter().any(|s| s == p))
+}
+
+/// Whether a start whose window no graphics adapter could show may start again on the
+/// [`FALLBACK`] renderer: Mesa's software renderer, which draws OpenGL on the CPU (llvmpipe), on
+/// Linux and the BSDs, and eframe's OpenGL renderer on macOS (#11042).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Software {
+    /// Linux, the BSDs and macOS, and this start isn't on the fallback renderer yet.
+    Possible,
+    /// This start already draws on it: the app started again with [`SOFTWARE_ENV`], or the user
+    /// set `LIBGL_ALWAYS_SOFTWARE` (Linux and the BSDs).
+    Tried,
+    /// Windows, or a start that `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` chooses.
+    Unavailable,
+}
+
+impl Software {
+    /// This start's [`Software`], from the platform and the environment.
+    pub fn from_env() -> Self {
+        let libgl_software = !cfg!(target_os = "macos") && std::env::var_os("LIBGL_ALWAYS_SOFTWARE").is_some();
+        Self::decide(cfg!(windows), explicit_choice(), software_start() || libgl_software)
+    }
+
+    /// [`from_env`](Self::from_env), on Windows when `windows`, with `WGPU_BACKEND` or
+    /// `WGPU_ADAPTER_NAME` set when `explicit`, and already on the fallback renderer when `tried`.
+    fn decide(windows: bool, explicit: bool, tried: bool) -> Self {
+        if windows || explicit {
+            Software::Unavailable
+        } else if tried {
+            Software::Tried
+        } else {
+            Software::Possible
+        }
+    }
+}
+
+/// The renderer a start makes when no graphics adapter could show the window, in messages.
+pub const FALLBACK: &str = if cfg!(target_os = "macos") { "the OpenGL renderer" } else { "Mesa's software renderer" };
+
+/// Set by the app when it starts again on the [`FALLBACK`] renderer because no graphics adapter
+/// could show the window (#2654, #11042).
+pub const SOFTWARE_ENV: &str = "VECTORCRAFT_GPU_SOFTWARE";
+
+/// Whether this start is the one the app made on the [`FALLBACK`] renderer ([`SOFTWARE_ENV`]).
+pub fn software_start() -> bool {
+    std::env::var_os(SOFTWARE_ENV).is_some()
+}
+
+/// The [`renderer`] this start draws the window with: the [`FALLBACK`] renderer on a start the
+/// app made on it ([`software_start`]), unless `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` names the
+/// graphics ([`explicit_choice`]).
+pub fn start_renderer() -> eframe::Renderer {
+    renderer(uses_fallback(software_start(), explicit_choice()))
+}
+
+/// Whether a start draws with the [`FALLBACK`] renderer: one the app made on it (`software`)
+/// with no graphics named in the environment (`explicit`).
+fn uses_fallback(software: bool, explicit: bool) -> bool {
+    software && !explicit
+}
+
+/// The environment of a start on the [`FALLBACK`] renderer: [`SOFTWARE_ENV`], and on Linux and
+/// the BSDs `LIBGL_ALWAYS_SOFTWARE`, which puts Mesa's OpenGL on llvmpipe.
+fn fallback_env() -> &'static [(&'static str, &'static str)] {
+    if cfg!(target_os = "macos") { &[(SOFTWARE_ENV, "1")] } else { &[("LIBGL_ALWAYS_SOFTWARE", "1"), (SOFTWARE_ENV, "1")] }
+}
+
+/// The renderer eframe draws the window with: wgpu, and on macOS eframe's OpenGL renderer for a
+/// start on the [`FALLBACK`] renderer (`fallback`), since Metal listed no adapter that could show
+/// the window. Elsewhere Mesa's software renderer draws through wgpu's OpenGL backend.
+#[cfg(target_os = "macos")]
+pub fn renderer(fallback: bool) -> eframe::Renderer {
+    if fallback { eframe::Renderer::Glow } else { eframe::Renderer::Wgpu }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn renderer(_fallback: bool) -> eframe::Renderer {
+    eframe::Renderer::Wgpu
+}
+
+/// Whether eframe's error comes from the graphics: wgpu, or on macOS the OpenGL renderer.
+fn graphics_error(e: &eframe::Error) -> bool {
+    match e {
+        eframe::Error::Wgpu(_) => true,
+        #[cfg(target_os = "macos")]
+        eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..) | eframe::Error::OpenGL(_) => true,
+        _ => false,
+    }
+}
+
+/// The graphics APIs the window can draw with on this platform, for the error that ends the app
+/// when no adapter can show it and for the note of a start on the [`FALLBACK`] renderer.
+pub const NEEDS: &str = if cfg!(windows) {
+    "Direct3D 12, OpenGL 3.3 or OpenGL ES 3.0"
+} else if cfg!(target_os = "macos") {
+    "Metal or OpenGL"
+} else {
+    "Vulkan, OpenGL 3.3 or OpenGL ES 3.0"
+};
+
+/// What follows the window's run ([`next`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// The window closed normally.
+    Done,
+    /// Start again without the adapters in `skip`, on the [`FALLBACK`] renderer when `software`.
+    Restart { skip: Vec<String>, software: bool },
+    /// End the app with this error.
+    Stop(String),
+}
+
+/// What follows the window's run: `why` it failed (`None` when it closed normally), whether the
+/// graphics failed, the `frames` the UI ran, the adapter `picked`, those left out (`skip`) and
+/// whether the [`FALLBACK`] renderer is still to try. A failure on an adapter while starting up
+/// starts again without it. When no adapter was picked, because none can show the window or no
+/// graphics backend started at all (an old GPU whose driver offers neither Vulkan nor OpenGL 3.3 or
+/// OpenGL ES 3.0, such as Intel's Ironlake graphics, #2654, or a Mac GPU without Metal support,
+/// #11042), the app starts once more on the fallback renderer, and after that the error says what
+/// the window needs.
+fn next(why: Option<String>, graphics_failed: bool, frames: u64, picked: Option<&str>, mut skip: Vec<String>, software: Software) -> Next {
+    let Some(why) = why else { return Next::Done };
+    if let Some(failed) = restart_without(graphics_failed, frames, picked, &skip) {
+        log::error!("the window failed on graphics adapter {failed} ({why}): starting again without it");
+        skip.push(failed.to_string());
+        return Next::Restart { skip, software: false };
+    }
+    if !graphics_failed {
+        return Next::Stop(why);
+    }
+    if picked.is_some() || frames >= STARTUP_FRAMES {
+        return Next::Stop(format!("{why} ({HELP})"));
+    }
+    match software {
+        Software::Possible => {
+            log::error!("no graphics adapter could show the window ({why}): starting again on {FALLBACK}");
+            Next::Restart { skip, software: true }
+        }
+        Software::Tried => {
+            Next::Stop(format!("{why}: no graphics adapter could show the window, not even {FALLBACK} (the graphics driver needs {NEEDS}; {HELP})"))
+        }
+        Software::Unavailable => Next::Stop(format!("{why}: no graphics adapter could show the window (the graphics driver needs {NEEDS}; {HELP})")),
+    }
 }
 
 /// After the window's run: `Ok` when it closed normally or the app started again (see the module
@@ -921,28 +1113,34 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
     // Whatever follows, this start didn't crash; a new app records its own start.
     startup.ended();
     let (why, graphics_failed) = match outcome {
-        Ok(Ok(())) => return Ok(()),
-        Ok(Err(e @ eframe::Error::Wgpu(_))) => (e.to_string(), true),
-        Ok(Err(e)) => (e.to_string(), false),
-        Err(panic) => (panic, GRAPHICS_PANIC.load(Ordering::Relaxed)),
+        Ok(Ok(())) => (None, false),
+        Ok(Err(e)) => (Some(e.to_string()), graphics_error(&e)),
+        Err(panic) => (Some(panic), GRAPHICS_PANIC.load(Ordering::Relaxed)),
     };
     let frames = startup.ui.get().map_or(0, egui::Context::cumulative_frame_nr);
-    let mut skip = skipped();
-    let Some(failed) = restart_without(graphics_failed, frames, startup.adapter.get().map(String::as_str), &skip) else {
-        return Err(if graphics_failed { format!("{why} ({HELP})") } else { why });
-    };
-    log::error!("the window failed on graphics adapter {failed} ({why}): starting again without it");
-    skip.push(failed.to_string());
-    restart(&skip.join(",")).map_err(|e| format!("{why}; starting again failed: {e}"))
+    let picked = startup.adapter.get().map(String::as_str);
+    match next(why.clone(), graphics_failed, frames, picked, skipped(), Software::from_env()) {
+        Next::Done => Ok(()),
+        Next::Stop(e) => Err(e),
+        Next::Restart { skip, software } => {
+            let why = why.unwrap_or_default();
+            restart(&skip.join(","), software).map_err(|e| format!("{why}; starting again failed: {e}"))
+        }
+    }
 }
 
-/// Start the app again with the same arguments, leaving out the adapters in `skip`. On Unix the
-/// new app replaces this process (same process id, so an AppImage keeps its files mounted), and
-/// this returns only on failure; on Windows it starts beside this one, which then exits.
-fn restart(skip: &str) -> std::io::Result<()> {
+/// Start the app again with the same arguments, leaving out the adapters in `skip`, and on the
+/// [`FALLBACK`] renderer when `software` ([`fallback_env`], with [`SOFTWARE_ENV`] so it is tried
+/// once). On Unix the new app replaces this process (same process id, so an AppImage keeps
+/// its files mounted), and this returns only on failure; on Windows it starts beside this one,
+/// which then exits.
+fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     log::logger().flush();
     let mut c = std::process::Command::new(std::env::current_exe()?);
     c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
+    if software {
+        c.envs(fallback_env().iter().copied());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

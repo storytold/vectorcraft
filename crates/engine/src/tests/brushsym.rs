@@ -242,6 +242,70 @@ fn options_of_selected_object_keep_each_paths_largest_width_when_the_width_chang
     assert_eq!((arrow_width_range(&s, a), arrow_width_range(&s, b)), ((40.0, 120.0), (40.0, 120.0)));
 }
 
+/// The scales (%) the first stroke of `id`, painted with Stitches, draws with where the pen reads 0
+/// and 1.
+fn stitches_scale_range(s: &Session, id: NodeId) -> (f64, f64) {
+    let lib = vectorcraft_brush::library(&s.doc().unwrap().doc);
+    let b = lib.iter().find(|b| b.name == "Stitches").unwrap();
+    match b.with_stroke_options(own_options(s, id).as_object().unwrap()).unwrap().kind {
+        vectorcraft_brush::BrushKind::Pattern(p) => p.scale_range(),
+        k => panic!("not a pattern brush: {k:?}"),
+    }
+}
+
+#[test]
+fn options_of_selected_object_keep_each_paths_second_scale_when_the_scale_changes() {
+    let mut s = session();
+    let a = line(&mut s);
+    let b = line(&mut s);
+    s.execute("brush.apply", &json!({"name": "Stitches", "ids": [a.0, b.0]})).unwrap();
+    // Both scales follow the pressure; the first path's second scale is its scale, the second
+    // path's is its own.
+    s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"scale": 100, "scale_mode": "pressure"}})).unwrap();
+    s.execute("brush.objectOptions", &json!({"ids": [b.0], "params": {"scale": 100, "scale_mode": "pressure", "scale_max": 150}})).unwrap();
+    assert_eq!((stitches_scale_range(&s, a), stitches_scale_range(&s, b)), ((100.0, 100.0), (100.0, 150.0)));
+    // The scale the path has already changes nothing.
+    let steps = undo_steps(&s);
+    assert_eq!(s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"scale": 100}})).unwrap()["changed"], json!([]));
+    assert_eq!(own_options(&s, a), json!({"scale_mode": "pressure"}));
+    assert_eq!(undo_steps(&s), steps);
+    // A new first scale leaves each path's second scale as it was.
+    s.execute("brush.objectOptions", &json!({"ids": [a.0, b.0], "params": {"scale": 50}})).unwrap();
+    assert_eq!((stitches_scale_range(&s, a), stitches_scale_range(&s, b)), ((50.0, 100.0), (50.0, 150.0)));
+    // A second scale the params give is set on each path, and the brush keeps its own.
+    s.execute("brush.objectOptions", &json!({"ids": [a.0, b.0], "params": {"scale": 40, "scale_max": 120}})).unwrap();
+    assert_eq!((stitches_scale_range(&s, a), stitches_scale_range(&s, b)), ((40.0, 120.0), (40.0, 120.0)));
+    let def = s.execute("brush.get", &json!({"name": "Stitches"})).unwrap();
+    assert!(def.get("scale_mode").is_none() && def.get("scale_max").is_none(), "{def}");
+    // A mode that is not one is refused, and nothing changes.
+    let steps = undo_steps(&s);
+    assert!(s.execute("brush.objectOptions", &json!({"ids": [a.0], "params": {"scale_mode": "sideways"}})).is_err());
+    assert_eq!(undo_steps(&s), steps);
+}
+
+/// Pattern Brush Options' Scale mode and second scale go through `brush.new`, `brush.options`
+/// and `brush.get`; a partial edit keeps the other fields, and Fixed leaves both out.
+#[test]
+fn pattern_brush_scale_mode_goes_through_the_brush_commands() {
+    let mut s = session();
+    let side = rect(&mut s, 0.0, 0.0, 40.0, 8.0);
+    let params = json!({"scale": 50, "scale_mode": "tilt", "scale_max": 300});
+    s.execute("brush.new", &json!({"type": "pattern", "name": "Rail", "params": params, "ids": [side.0]})).unwrap();
+    let get = |s: &mut Session| s.execute("brush.get", &json!({"name": "Rail"})).unwrap();
+    let def = get(&mut s);
+    assert_eq!((&def["scale"], &def["scale_mode"], &def["scale_max"]), (&json!(50.0), &json!("tilt"), &json!(300.0)));
+    s.execute("brush.options", &json!({"name": "Rail", "params": {"scale_max": 200, "spacing": 10}})).unwrap();
+    let def = get(&mut s);
+    assert_eq!((&def["scale"], &def["scale_mode"], &def["scale_max"]), (&json!(50.0), &json!("tilt"), &json!(200.0)));
+    s.execute("brush.options", &json!({"name": "Rail", "params": {"scale_mode": "stylusWheel", "scale_max": 1e9}})).unwrap();
+    let def = get(&mut s);
+    assert_eq!((&def["scale_mode"], &def["scale_max"]), (&json!("stylusWheel"), &json!(10000.0)));
+    s.execute("brush.options", &json!({"name": "Rail", "params": {"scale_mode": null, "scale_max": null}})).unwrap();
+    let def = get(&mut s);
+    assert!(def.get("scale_mode").is_none() && def.get("scale_max").is_none(), "{def}");
+    assert!(s.execute("brush.options", &json!({"name": "Rail", "params": {"scale_mode": "sideways"}})).is_err());
+}
+
 #[test]
 fn options_of_selected_object_go_when_a_freehand_stroke_changes_the_brush() {
     let mut s = session();
@@ -849,6 +913,77 @@ fn brush_options_rename_duplicate_and_delete_update_strokes() {
     assert!(s.execute("brush.delete", &json!({"name": "5 pt. Round"})).is_err());
 }
 
+/// `brush.options` that leaves the brush as it is changes neither the document nor its revision,
+/// and records no undo step, whether the library is stored or still the defaults.
+#[test]
+fn brush_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {}})).unwrap();
+    assert_eq!(state(&s), before, "unchanged options of a default library change nothing");
+    s.execute("brush.options", &json!({"name": "Arrow", "params": {"width": 110.25}})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a changed option is one undo step");
+    let before = state(&s);
+    for p in [
+        json!({"name": "Arrow"}),
+        json!({"name": "Arrow", "params": {}}),
+        json!({"name": "Arrow", "params": {"width": 110.25}}),
+        json!({"name": "Arrow", "newName": " Arrow "}),
+        json!({"name": "Arrow", "newName": ""}),
+    ] {
+        assert_eq!(s.execute("brush.options", &p).unwrap()["name"], "Arrow");
+        assert_eq!(state(&s), before, "{p} changes nothing");
+    }
+    s.execute("brush.options", &json!({"name": "Arrow", "newName": "Arrow 2"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// `brush.apply` of the brush that the strokes and the current brush already have changes neither
+/// the document nor its revision, and records no undo step.
+#[test]
+fn brush_apply_that_changes_nothing_records_no_undo_step() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1);
+    let before = state(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(state(&s), before, "applying the brush again changes nothing");
+    s.execute("brush.setCurrent", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0]})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "making the brush current again is one undo step");
+    assert_eq!(s.execute("brush.list", &json!({})).unwrap()["current"], "Charcoal");
+    let b = rect(&mut s, 80.0, 10.0, 50.0, 50.0);
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Charcoal", "ids": [a.0, b.0]})).unwrap();
+    assert_eq!((brush_of(&s, a).as_deref(), brush_of(&s, b).as_deref()), (Some("Charcoal"), Some("Charcoal")));
+    assert_eq!(undo_steps(&s), steps + 1, "a new stroke to paint is one undo step");
+}
+
+/// Applying the current brush again to a stroke with settings of its own clears them as one undo step.
+#[test]
+fn brush_apply_clears_object_options_as_one_undo_step() {
+    let mut s = session();
+    let a = line(&mut s);
+    select(&mut s, &[a]);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"params": {"width": 50}})).unwrap();
+    assert_eq!(own_options(&s, a), json!({"width": 50.0}));
+    let steps = undo_steps(&s);
+    s.execute("brush.apply", &json!({"name": "Arrow"})).unwrap();
+    assert_eq!(own_options(&s, a), json!({}), "applying the brush clears the stroke's own settings");
+    assert_eq!(undo_steps(&s), steps + 1, "clearing the settings is one undo step");
+}
+
 /// A document whose brushes repeat a name opens with the later brush numbered: strokes of the name
 /// keep the first brush, and renaming or deleting one brush leaves the other and its strokes alone.
 #[test]
@@ -1357,7 +1492,7 @@ fn brush_freehand_refuses_unknown_keys() {
     let spec = crate::cmd::find_command("brush.freehand").unwrap();
     let mut keys = crate::cmd::params::accepted_keys(spec.params).expect("the description names every key");
     keys.sort_unstable();
-    assert_eq!(keys, ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "redraw", "style"]);
+    assert_eq!(keys, ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "style"]);
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     select(&mut s, &[a]);
@@ -1810,6 +1945,82 @@ fn scatter_hue_jitter_saves_and_exports() {
     assert_eq!(piece_fills(&s.doc().unwrap().doc, id), plain);
 }
 
+/// Scatter Brush Options' `saturation_jitter`: shown by `brush.get`, set by `brush.options` (a value
+/// past 100 clamped), saved with the document, and the moved colors drawn the same after Open and
+/// written by SVG export.
+#[test]
+fn scatter_saturation_jitter_saves_and_exports() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0, 200.0, 8.0, 8.0);
+    s.execute("paint.setFill", &json!({"color": "#cc6666"})).unwrap();
+    let name = s.execute("brush.new", &json!({"type": "scatter", "name": "Confetti", "ids": [r.0]})).unwrap()["name"].as_str().unwrap().to_string();
+    let id = line(&mut s);
+    select(&mut s, &[id]);
+    s.execute("brush.apply", &json!({ "name": name })).unwrap();
+    let plain = piece_fills(&s.doc().unwrap().doc, id);
+    assert!(plain.len() > 10 && plain.iter().all(|c| c == "#cc6666"), "{plain:?}");
+    let get = |s: &mut Session| s.execute("brush.get", &json!({ "name": name })).unwrap()["saturation_jitter"].clone();
+    assert_eq!(get(&mut s), json!(0.0), "brush.get shows the option at 0");
+    s.execute("brush.options", &json!({"name": name, "params": {"saturation_jitter": 250}})).unwrap();
+    assert_eq!(get(&mut s), json!(100.0), "a value past 100 is clamped");
+    s.execute("brush.options", &json!({"name": name, "params": {"saturation_jitter": 40}})).unwrap();
+    assert_eq!(get(&mut s), json!(40.0));
+    let doc = s.doc().unwrap().doc.clone();
+    let moved = piece_fills(&doc, id);
+    assert_eq!(moved.len(), plain.len());
+    let distinct: std::collections::HashSet<&String> = moved.iter().collect();
+    assert!(distinct.len() > 5, "{moved:?}");
+    // Saved and opened again, the stroke draws the same colors.
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&doc, false)).unwrap();
+    assert_eq!(piece_fills(&back, id), moved);
+    // SVG export writes each copy's moved color.
+    let svg = vectorcraft_svg::export(&doc, &Default::default());
+    for c in &distinct {
+        assert!(svg.contains(&format!("fill=\"{c}\"")), "{c} missing from the SVG");
+    }
+    // Back to 0, the copies draw the art's own color.
+    s.execute("brush.options", &json!({"name": name, "params": {"saturation_jitter": 0}})).unwrap();
+    assert_eq!(piece_fills(&s.doc().unwrap().doc, id), plain);
+}
+
+/// Scatter Brush Options' `brightness_jitter`: shown by `brush.get`, set by `brush.options` (a value
+/// past 100 clamped), saved with the document, and the moved colors drawn the same after Open and
+/// written by SVG export.
+#[test]
+fn scatter_brightness_jitter_saves_and_exports() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0, 200.0, 8.0, 8.0);
+    s.execute("paint.setFill", &json!({"color": "#cc6666"})).unwrap();
+    let name = s.execute("brush.new", &json!({"type": "scatter", "name": "Confetti", "ids": [r.0]})).unwrap()["name"].as_str().unwrap().to_string();
+    let id = line(&mut s);
+    select(&mut s, &[id]);
+    s.execute("brush.apply", &json!({ "name": name })).unwrap();
+    let plain = piece_fills(&s.doc().unwrap().doc, id);
+    assert!(plain.len() > 10 && plain.iter().all(|c| c == "#cc6666"), "{plain:?}");
+    let get = |s: &mut Session| s.execute("brush.get", &json!({ "name": name })).unwrap()["brightness_jitter"].clone();
+    assert_eq!(get(&mut s), json!(0.0), "brush.get shows the option at 0");
+    s.execute("brush.options", &json!({"name": name, "params": {"brightness_jitter": 250}})).unwrap();
+    assert_eq!(get(&mut s), json!(100.0), "a value past 100 is clamped");
+    s.execute("brush.options", &json!({"name": name, "params": {"brightness_jitter": 15}})).unwrap();
+    assert_eq!(get(&mut s), json!(15.0));
+    let doc = s.doc().unwrap().doc.clone();
+    let moved = piece_fills(&doc, id);
+    assert_eq!(moved.len(), plain.len());
+    let distinct: std::collections::HashSet<&String> = moved.iter().collect();
+    assert!(distinct.len() > 5, "{moved:?}");
+    // Saved and opened again, the stroke draws the same colors.
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&doc, false)).unwrap();
+    assert_eq!(piece_fills(&back, id), moved);
+    // SVG export writes each copy's moved color.
+    let svg = vectorcraft_svg::export(&doc, &Default::default());
+    for c in &distinct {
+        assert!(svg.contains(&format!("fill=\"{c}\"")), "{c} missing from the SVG");
+    }
+    // Back to 0, the copies draw the art's own color.
+    s.execute("brush.options", &json!({"name": name, "params": {"brightness_jitter": 0}})).unwrap();
+    assert_eq!(piece_fills(&s.doc().unwrap().doc, id), plain);
+}
+
 /// The bounds of the brush art `id`'s strokes draw.
 fn brushed_bounds(s: &Session, id: NodeId) -> Rect {
     let st = s.doc().unwrap();
@@ -2226,6 +2437,73 @@ fn place_and_break_link_round_trip_geometry() {
     assert!(matches!(n.kind, NodeKind::Path { .. }));
     assert!(close(n.geometric_bounds().unwrap(), Rect::new(260.0, 180.0, 340.0, 220.0), 1e-6));
     assert_eq!(n.appearance.stroke_width(), 1.0, "strokes are not scaled by normalisation");
+}
+
+/// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
+/// object (beside the compound path that holds a selected path, above a clipping path), or at the
+/// bottom of the current layer with nothing selected, selected and in one undo step. Draw Normal
+/// and Draw Inside keep it on top, and a locked layer refuses it with no edit.
+#[test]
+fn placed_instances_go_below_the_selection_in_draw_behind() {
+    let mut s = session();
+    let (inst, name, _) = make_symbol(&mut s);
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 20.0, 0.0, 10.0, 10.0));
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let kids = |s: &Session, id: NodeId| node(s, id).children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+    let place = |s: &mut Session| NodeId(s.execute("symbol.place", &json!({"name": name, "x": 300, "y": 200})).unwrap()["id"].as_u64().unwrap());
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    select(&mut s, &[b]);
+    let before = undo_len(&s);
+    let p = place(&mut s);
+    assert_eq!(kids(&s, layer), vec![inst, a, p, b], "directly below the selected object");
+    assert_eq!(undo_len(&s), before + 1);
+    assert_eq!(s.doc().unwrap().selection.objects, [p]);
+    assert!(close(bounds(&s, p), Rect::new(260.0, 180.0, 340.0, 220.0), 1e-9), "{:?}", bounds(&s, p));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(kids(&s, layer), vec![inst, a, b]);
+    // Below the bottommost of several selected objects.
+    select(&mut s, &[b, a]);
+    let p = place(&mut s);
+    assert_eq!(kids(&s, layer), vec![inst, p, a, b]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // With nothing selected, at the bottom of the current layer.
+    select(&mut s, &[]);
+    let p = place(&mut s);
+    assert_eq!(kids(&s, layer), vec![p, inst, a, b]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // A path selected in a compound path: beside the compound path, not inside it.
+    select(&mut s, &[a, b]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    let compound = kids(&s, layer)[1];
+    let member = kids(&s, compound)[1];
+    select(&mut s, &[member]);
+    let p = place(&mut s);
+    assert_eq!(kids(&s, layer), vec![inst, p, compound]);
+    assert_eq!(kids(&s, compound).len(), 2);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Draw Normal and Draw Inside put it on top of the layer.
+    for mode in ["normal", "inside"] {
+        select(&mut s, &[compound]);
+        s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+        let p = place(&mut s);
+        assert_eq!(kids(&s, layer), vec![inst, compound, p], "{mode}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // In a clipping layer the clipping path stays at the bottom, the selected clipping path too.
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert_eq!(kids(&s, layer), vec![compound, inst]);
+    for picked in [&[][..], &[compound]] {
+        select(&mut s, picked);
+        let p = place(&mut s);
+        assert_eq!(kids(&s, layer), vec![compound, p, inst], "{picked:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // A locked layer takes nothing.
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    let before = (undo_len(&s), s.doc().unwrap().doc.clone());
+    assert!(s.execute("symbol.place", &json!({"name": name})).is_err());
+    assert_eq!((undo_len(&s), &s.doc().unwrap().doc), (before.0, &before.1));
 }
 
 #[test]
@@ -2839,6 +3117,61 @@ fn symbol_export_type_defaults_to_movie_clip_and_round_trips() {
     assert_eq!(r["exportType"], "graphic");
     assert!(s.execute("symbol.new", &json!({"exportType": "bogus"})).is_err());
     assert!(s.execute("symbol.options", &json!({"name": "Renamed"})).is_err());
+}
+
+/// `symbol.options` whose values are the ones the symbol already has changes neither the document
+/// nor its revision, and records no undo step.
+#[test]
+fn symbol_options_that_change_nothing_record_no_undo_step() {
+    let mut s = session();
+    make_symbol(&mut s);
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let unchanged = [
+        json!({"name": "Box", "newName": "Box"}),
+        json!({"name": "Box", "newName": " Box "}),
+        json!({"name": "Box", "registration": 4}),
+        json!({"name": "Box", "exportType": "movieClip"}),
+        json!({"name": "Box", "nineSlice": false}),
+        json!({"name": "Box", "type": "static"}),
+        json!({"name": "Box", "alignToPixelGrid": false}),
+        json!({"name": "Box", "newName": "Box", "registration": 4, "exportType": "movieClip", "type": "static", "alignToPixelGrid": false}),
+    ];
+    let before = state(&s);
+    for p in &unchanged {
+        assert_eq!(s.execute("symbol.options", p).unwrap()["name"], "Box");
+        assert_eq!(state(&s), before, "{p} changes nothing");
+    }
+    s.execute("symbol.options", &json!({"name": "Box", "registration": 0, "exportType": "graphic", "type": "dynamic"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "changed options are one undo step");
+    let before = state(&s);
+    let r = s.execute("symbol.options", &json!({"name": "Box", "registration": 0, "exportType": "graphic", "type": "dynamic"})).unwrap();
+    assert_eq!((r["registration"].clone(), r["exportType"].clone(), r["type"].clone()), (json!(0), json!("graphic"), json!("dynamic")));
+    assert_eq!(state(&s), before, "setting the options again changes nothing");
+    s.execute("symbol.options", &json!({"name": "Box", "newName": "Logo"})).unwrap();
+    assert_eq!(undo_steps(&s), before.2 + 1, "a rename is one undo step");
+}
+
+/// `symbol.replace` with the symbol the instances already show changes neither the document nor
+/// its revision, and records no undo step.
+#[test]
+fn symbol_replace_with_the_same_symbol_records_no_undo_step() {
+    let mut s = session();
+    let (inst, _, _) = make_symbol(&mut s);
+    rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    s.execute("symbol.new", &json!({"name": "Small"})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.revision, st.history.undo.len())
+    };
+    let before = state(&s);
+    assert_eq!(s.execute("symbol.replace", &json!({"name": "Box", "ids": [inst.0]})).unwrap()["ids"], json!([inst.0]));
+    assert_eq!(state(&s), before, "replacing an instance with its own symbol changes nothing");
+    s.execute("symbol.replace", &json!({"name": "Small", "ids": [inst.0]})).unwrap();
+    assert!(matches!(&node(&s, inst).kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Small"));
+    assert_eq!(undo_steps(&s), before.2 + 1, "replacing it with another symbol is one undo step");
 }
 
 #[test]

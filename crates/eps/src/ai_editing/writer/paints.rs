@@ -3,17 +3,16 @@
 
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::hash::{Hash, Hasher};
 
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, FillLayer, PatternDef, StrokeLayer, TileType};
-use vectorcraft_effects::stroke;
 use vectorcraft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
+use crate::gradient_key::gradient_key;
 use crate::ps;
 
 pub(in crate::ai_editing) const GRADIENTS: &str =
@@ -62,27 +61,6 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     #[cfg(test)]
     GRADIENT_COMPARISONS.with(|c| c.set(c.get() + 1));
     a == b
-}
-
-/// A key of `g` for [`GradientDefs`]: the same gradients have the same key (each number by its
-/// bits, with -0 as 0); different gradients may share one.
-fn gradient_key(g: &Gradient) -> u64 {
-    let bits = |x: f32| if x == 0.0 { 0 } else { x.to_bits() };
-    let mut h = std::hash::DefaultHasher::new();
-    std::mem::discriminant(&g.kind).hash(&mut h);
-    std::mem::discriminant(&g.method).hash(&mut h);
-    (g.dither, g.spread, g.repeats, g.stops.len()).hash(&mut h);
-    for s in &g.stops {
-        let (model, c) = match s.color {
-            Color::Rgb { r, g, b } => (0u8, [r, g, b, 0.0]),
-            Color::Cmyk { c, m, y, k } => (1, [c, m, y, k]),
-            Color::Gray { k } => (2, [k, 0.0, 0.0, 0.0]),
-            Color::Lab { l, a, b } => (3, [l, a, b, 0.0]),
-        };
-        (model, c.map(bits), [s.offset, s.opacity, s.midpoint, s.tint].map(bits)).hash(&mut h);
-        (&s.swatch, s.plates.map(|p| p.map(bits))).hash(&mut h);
-    }
-    h.finish()
 }
 
 /// The gradient definitions, in the order they are first used, found by name and by gradient
@@ -388,7 +366,12 @@ impl Writer<'_> {
     /// Does a plain line of `s`'s paint draw it ([`Self::direct`], and the line style operators can
     /// write it)?
     pub(super) fn direct_stroke(&self, s: &StrokeLayer) -> bool {
-        self.direct(&s.paint) && stroke::is_plain(s)
+        let [a, b, c, d, ..] = self.to_art.as_coeffs();
+        // Operators receive transformed path coordinates, but their width is in art units.
+        // A non-isometric map needs the stroke's outline transformed too (including in masks,
+        // whose dictionary temporarily clears the clipping region of a pattern fallback).
+        let isometry = (a * a + b * b - 1.0).abs() < 1e-9 && (c * c + d * d - 1.0).abs() < 1e-9 && (a * c + b * d).abs() < 1e-9;
+        isometry && self.direct(&s.paint) && crate::ai_ops::plain_stroke(s)
     }
 
     /// `n`'s paint `items` as one path object paints: no paint, a fill, a plain line, or both, the
@@ -597,10 +580,10 @@ impl Writer<'_> {
 
     /// Can pattern `name` be written as a definition and painted with from here: the document has
     /// it, its tiles make a grid, its art is within its tile and holds something, and it isn't used
-    /// in another pattern's tile or a symbol's art (the reader keeps no symbol whose art paints with
-    /// a pattern) or nested more than [`MAX_NEST`] deep?
+    /// in another pattern's tile or nested more than [`MAX_NEST`] deep? A large canvas's symbol
+    /// art uses the original document, whose same-name tiles can differ from the reduced page's.
     pub(super) fn pattern_writable(&self, name: &str) -> bool {
-        if !self.defining.is_empty() || self.nest >= MAX_NEST || self.in_symbol {
+        if !self.defining.is_empty() || self.nest >= MAX_NEST || (self.in_symbol && !self.symbols_live) {
             return false;
         }
         if self.patterns.find(name).is_some() {
@@ -626,7 +609,14 @@ impl Writer<'_> {
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound) = (self.charges(), self.bound.len());
-        let Some(def) = doc.pattern(name).filter(|_| self.take_objects(1)) else { return false };
+        let Some(def) = doc.pattern(name) else { return false };
+        // A pattern is a separate global resource, even when first discovered in symbol art.
+        // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
+        let in_symbol = std::mem::take(&mut self.in_symbol);
+        if !self.take_objects(1) {
+            self.in_symbol = in_symbol;
+            return false;
+        }
         self.defining.push(name.to_string());
         // The art is written in the pattern's space, y up, from the state a definition starts in.
         let saved = (
@@ -638,6 +628,7 @@ impl Writer<'_> {
             self.block_end,
             // The tile's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.pattern_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
+            (in_symbol, self.root_entries.take(), self.instance_entries.take(), self.block_start),
         );
         // `Bg` places a gradient in a pattern's tile as on the canvas, mirrored top to bottom: its
         // placement is worked out in the tile's space turned y up.
@@ -668,6 +659,7 @@ impl Writer<'_> {
             (self.clip, self.shown),
             self.block_end,
             (self.styled, self.mask_level),
+            (self.in_symbol, self.root_entries, self.instance_entries, self.block_start),
         ) = saved;
         let art = std::mem::replace(&mut self.body, art);
         self.defining.pop();
@@ -700,7 +692,18 @@ impl Writer<'_> {
             return self.plain_color(Color::gray(0.5), stroke);
         };
         let m = self.to_art * xf * Affine::translate((0.0, h)) * Affine::FLIP_Y;
-        let _ = writeln!(self.body, "{} 0 0 1 1 0 0 0 0 0 {} {}", ps::bytes(name.as_bytes()), ps::matrix(m), if stroke { 'P' } else { 'p' });
+        let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
+        // Keep a definition's reference readable after serialization; a singular or rounded-flat
+        // paint must not make the reader discard the entire symbol that contains it.
+        if !written.as_coeffs().iter().all(|v| v.is_finite()) || !written.determinant().is_finite() || written.determinant().abs() < 1e-12 {
+            self.warn(super::PATTERN_PLACEMENT);
+            return self.plain_color(Color::gray(0.5), stroke);
+        }
+        // Indirect pattern paint (for example in brush art) also prevents a live symbol
+        // instance: the canvas keeps its pattern phase fixed when placing that instance.
+        self.wrote_pattern = true;
+        let _ =
+            writeln!(self.body, "{} 0 0 1 1 0 0 0 0 0 {} {}", ps::bytes(name.as_bytes()), super::images::matrix(m), if stroke { 'P' } else { 'p' });
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then

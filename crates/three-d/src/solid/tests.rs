@@ -232,7 +232,7 @@ fn a_face_reaching_past_the_eye_has_no_plane() {
     for (far, has_plane) in [(eye / 2.0, true), (2.0 * eye, false)] {
         let mut builder = Builder::new(&camera, false, false, Keep::Facets);
         let corners = vec![V3(-10.0, -10.0, 0.0), V3(10.0, -10.0, 0.0), V3(0.0, 10.0, far)];
-        builder.face(vec![corners], V3(0.0, -far, 20.0), Order::Depth).unwrap();
+        builder.face(vec![corners], V3(0.0, -far, 20.0), Order::Depth, crate::MeshPart::Front, |_| super::Attrs::Corners(vec![])).unwrap();
         assert_eq!(builder.facets.len(), 1, "{far}");
         assert_eq!(builder.facets[0].plane.is_some(), has_plane, "{far}");
     }
@@ -880,7 +880,7 @@ fn inflate_cells_across_a_hole_edge_are_cut_to_the_shape() {
     let (p, r) = shape(&b);
     let v = View { rotation_x: -21.88, rotation_y: -23.4, rotation_z: 9.06, ..front() };
     let f = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), v).unwrap();
-    assert!(f.iter().all(|f| f.contours.len() == 1), "every facet is one piece of the surface");
+    assert!(!f.is_empty() && f.iter().all(|f| f.contours.len() == 1), "every facet is one piece of the surface");
     // Straight on, the facets still cover exactly the shape.
     let flat = inflate(&p, FillRule::EvenOdd, r, Inflate::default(), front()).unwrap();
     assert!(close(area(&flat), 220.0 * 220.0 - 100.0 * 90.0, 1e-3), "{}", area(&flat));

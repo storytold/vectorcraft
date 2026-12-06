@@ -692,7 +692,19 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
             }
         }
     }
-    let png = img.to_png().map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
+    // The PNG is written with fast compression: the exports that flatten (EPS, PDF 1.3) decode it
+    // again right away.
+    let raw = craft_image_codecs::Image::from_raw(
+        img.width,
+        img.height,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        img.to_straight(),
+    )
+    .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
+    let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
+        .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
     Ok(Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip })
 }
 
@@ -1154,11 +1166,16 @@ fn drop_own_overprints(n: &mut Node) {
                 (r.style.overprint_fill, r.style.overprint_stroke) = (false, false);
             }
         }
+        // An image keeps the flag after its color is removed, and a later color would overprint.
+        if n.extras().colorize_overprint {
+            n.extras_mut().colorize_overprint = false;
+        }
     }
 }
 
 fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
+        || n.extras().colorize_overprint
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
 }
 

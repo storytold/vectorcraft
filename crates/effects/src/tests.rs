@@ -6,6 +6,7 @@ use super::*;
 
 mod clipfx;
 mod imageoutline;
+mod loneanchor;
 mod painted;
 mod rasterfollow;
 mod scale;
@@ -148,6 +149,14 @@ fn nine_slice_painted_effects_are_raster_effects() {
     }
 }
 
+/// The effects that leave a colorized image overprinting as a whole are the geometry effects.
+#[test]
+fn image_overprint_reshaping_effects_are_the_geometry_effects() {
+    for id in crate::catalog::catalog_index().keys() {
+        assert_eq!(vectorcraft_doc::overprint::reshapes_only(id), is_geometry(id), "{id}");
+    }
+}
+
 #[test]
 fn open_paths_stay_open() {
     let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(50.0, 20.0), Point::new(100.0, 0.0)], false));
@@ -238,15 +247,14 @@ fn a_warp_draws_with_the_map_its_version_names() {
 fn a_warp_bends_a_flat_box_as_the_middle_of_its_patch() {
     let anchors = |p: &PathData| p.subpaths.iter().flat_map(|s| s.anchors.clone()).collect::<Vec<_>>();
     let vertical = shapes::line(Point::new(100.0, 0.0), Point::new(100.0, 100.0));
-    let out = run("warp.arc", json!({"bend": 50, "version": 1}), &vertical);
-    assert!(anchors(&out).iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
+    let out = anchors(&run("warp.arc", json!({"bend": 50, "version": 1}), &vertical));
+    assert!(out.len() >= 2, "{out:?}");
+    assert!(out.iter().all(|a| close(a.p.x, 100.0, 1e-9) && close(a.h_in.x, 100.0, 1e-9) && close(a.h_out.x, 100.0, 1e-9)), "{out:?}");
     let horizontal = shapes::line(Point::new(0.0, 50.0), Point::new(200.0, 50.0));
     for style in ["bulge", "fisheye", "inflate", "squeeze"] {
-        let out = run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal);
-        assert!(
-            anchors(&out).iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)),
-            "{style}: {out:?}"
-        );
+        let out = anchors(&run(&format!("warp.{style}"), json!({"bend": 50, "version": 1}), &horizontal));
+        assert!(out.len() >= 2, "{style}: {out:?}");
+        assert!(out.iter().all(|a| close(a.p.y, 50.0, 1e-9) && close(a.h_in.y, 50.0, 1e-9) && close(a.h_out.y, 50.0, 1e-9)), "{style}: {out:?}");
     }
 }
 
@@ -701,21 +709,22 @@ fn a_nested_groups_gradient_follows_its_warped_image() {
 }
 
 /// An image under a geometry effect other than a Warp draws as the image does: colorized by
-/// a grayscale image's fill color, and smoothed or not.
+/// a grayscale image's fill color, overprinting as it does, and smoothed or not.
 #[test]
 fn an_image_under_a_geometry_effect_keeps_its_color_and_smoothing() {
     let mut n = (*warp_test_image(1)).clone();
     n.appearance.effects = vec![fx("distort.roughen", json!({"size": 5, "detail": 10}))];
     n.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))));
+    n.extras_mut().colorize_overprint = true;
     n.extras_mut().pixelated = true;
     let art = crate::reshape::reshape(None, &n, None).unwrap();
     let mut seen = vec![];
     art.walk(&mut |c| {
         if matches!(c.kind, NodeKind::Image(_)) {
-            seen.push((c.extras().colorize.clone(), c.extras().pixelated));
+            seen.push((c.extras().colorize.clone(), c.colorize_overprints(), c.extras().pixelated));
         }
     });
-    assert_eq!(seen, vec![(n.extras().colorize.clone(), true)]);
+    assert_eq!(seen, vec![(n.extras().colorize.clone(), true, true)]);
 }
 
 /// What `effects` make of `path` within `budget`.
@@ -1108,10 +1117,10 @@ fn transform_copies_before_offset_path_evaluates_without_ram_spike() {
         fx("path.offsetPath", json!({"offset": 10.0, "joins": "round"})),
     ];
     let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
-    let start = std::time::Instant::now();
+    crate::geometry::OFFSET_SUBPATHS.with(|n| n.set(0));
     let out = apply_geometry(&effects, &path, path.bounds().unwrap());
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2), "elapsed: {:?}", elapsed);
+    // Offset Path offsets the one rectangle, not the 31 overlapping copies.
+    assert_eq!(crate::geometry::OFFSET_SUBPATHS.with(|n| n.get()), path.subpaths.len());
     assert_eq!(out.subpaths.len(), 31);
 }
 
@@ -1126,10 +1135,10 @@ fn reshape_leaves_within_optimizes_transform_before_terminal_offset_path() {
     let transform = fx("distort.transform", json!({"moveH": 2.0, "moveV": 2.0, "copies": 10}));
     let offset = fx("path.offsetPath", json!({"offset": 4.0, "joins": "round"}));
 
-    let start = std::time::Instant::now();
+    crate::geometry::OFFSET_SUBPATHS.with(|n| n.set(0));
     crate::reshape::reshape_leaves_within(&mut art, &[&transform, &offset], Budget::EFFECTS, None);
-    let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_secs(2));
+    // Offset Path offsets each leaf's one rectangle, not its 11 copies.
+    assert_eq!(crate::geometry::OFFSET_SUBPATHS.with(|n| n.get()), 5);
 
     let children = art.children().unwrap();
     assert_eq!(children.len(), 5);
@@ -1333,10 +1342,11 @@ fn transform_copies_of_images_stop_at_the_reach_limit() {
 fn pucker_bloat_moves_anchors_in_opposite_directions() {
     let bloat = run("distort.puckerBloat", json!({"amount": 50}), &square());
     let a = bloat.subpaths[0].anchors[0].p;
-    assert!(a.x > 0.0 && a.y > 0.0, "bloat pulls corners in: {a:?}");
+    // Half the amount of the way to the centre (50, 50): 25% of 50 pt.
+    assert!((a.x - 12.5).abs() < 1e-9 && (a.y - 12.5).abs() < 1e-9, "bloat pulls corners in: {a:?}");
     let pucker = run("distort.puckerBloat", json!({"amount": -50}), &square());
     let a = pucker.subpaths[0].anchors[0].p;
-    assert!(a.x < 0.0 && a.y < 0.0, "pucker pushes corners out: {a:?}");
+    assert!((a.x + 12.5).abs() < 1e-9 && (a.y + 12.5).abs() < 1e-9, "pucker pushes corners out: {a:?}");
     assert_eq!(run("distort.puckerBloat", json!({"amount": 0}), &square()), square());
 }
 
@@ -2074,18 +2084,6 @@ fn bad_params_fall_back_to_defaults() {
 }
 
 #[test]
-#[ignore]
-fn bench_catalog_lookup() {
-    let t = std::time::Instant::now();
-    let mut n = 0;
-    for _ in 0..10_000 {
-        n += crate::is_geometry("distort.roughen") as usize;
-        n += crate::merged_params("stylize.dropShadow", &serde_json::Value::Null).as_object().unwrap().len();
-    }
-    eprintln!("10k lookups: {:?} ({n})", t.elapsed());
-}
-
-#[test]
 fn a_repeat_of_a_symbol_whose_art_is_a_repeat_shares_the_instance_budget() {
     use std::sync::Arc;
     use vectorcraft_doc::{Document, NodeId, RepeatKind, RepeatSpec, Symbol};
@@ -2175,5 +2173,25 @@ fn a_pathfinder_effects_precision_is_a_distance_that_scales_with_the_object() {
         crate::scale_effect(&mut e, 2.0);
         crate::scale_effect(&mut e, 0.5);
         assert_eq!(e.params["precision"].as_f64(), Some(8.0), "{id}");
+    }
+}
+
+#[test]
+fn a_pathfinder_effects_stored_precision_that_is_not_a_number_is_the_default() {
+    let d = PathfinderEffectOptions::default().precision;
+    for v in [json!(true), json!(false), json!("1abc"), json!("5 pt"), json!(null), json!([2.0])] {
+        assert_eq!(PathfinderEffectOptions::from_params(&json!({ "precision": v })).precision, d, "{v}");
+    }
+    // A number out of range takes its nearest bound.
+    assert_eq!(PathfinderEffectOptions::from_params(&json!({"precision": 50.0})).precision, *PATHFINDER_EFFECT_PRECISION.end());
+    assert_eq!(PathfinderEffectOptions::from_params(&json!({"precision": 0})).precision, *PATHFINDER_EFFECT_PRECISION.start());
+    // Scale Strokes & Effects scales the precision such an effect evaluates with.
+    for (id, _, _) in PATHFINDER_EFFECTS {
+        for v in [json!(true), json!("1abc")] {
+            let mut e = crate::new_effect(id, &json!({ "precision": v })).unwrap();
+            crate::scale_effect(&mut e, 3.0);
+            let scaled = e.params["precision"].as_f64().unwrap_or(f64::NAN);
+            assert!((scaled - d * 3.0).abs() < 1e-12, "{id} {v}: {scaled}");
+        }
     }
 }
