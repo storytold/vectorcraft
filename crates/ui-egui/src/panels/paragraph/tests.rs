@@ -1391,6 +1391,55 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_of_unapplied_typing_
     assert_eq!(para_values(&p.app(), id, before), [0.0, 1.0], "the new paragraph takes 1, not 3+1");
 }
 
+/// In a frame of threaded text, applying the typing can reflow it to other frames, so during
+/// unapplied typing the Type tool's offsets are part of the paragraph target: moving the caret
+/// within a paragraph of the typing changes the target.
+#[test]
+fn a_paragraph_target_follows_the_caret_during_unapplied_typing_in_threaded_text() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "A", "size": 12, "area": {"width": 150, "height": 20}});
+    let id = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let second = app.run("text.thread.add", json!({"from": id, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [id, second], "spaceBefore": 0})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    app.session.tool_text("\nB\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    let before = |s: &ParaStyle| s.space_before;
+    assert_eq!(para_values(&app, id, before), [0.0], "the typing is not applied yet");
+    app.session.set_tool_option("select", &json!({"start": 5, "end": 5}));
+    let target = super::super::character::paragraph_target(&app);
+    app.session.set_tool_option("select", &json!({"start": 6, "end": 6}));
+    assert_ne!(super::super::character::paragraph_target(&app), target, "the caret moved in threaded typing is another target");
+}
+
+/// When the typing's preview is not a text edit the panel can read, the stored text does not hold
+/// the typing, so the Type tool's offsets are part of the paragraph target: moving the caret into
+/// the typing changes the target, though the offsets fall in the same stored paragraph.
+#[test]
+fn a_paragraph_target_follows_the_caret_when_the_typing_preview_cannot_be_read() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": false})).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 40, "text": "Ab", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.select_tool("type");
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+    app.session.tool_text("\nCd", vectorcraft_engine::ViewInfo::default()).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    let unreadable = json!({"id": id, "start": 0, "end": 99, "runs": []});
+    app.session.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("text.editRange".into(), unreadable));
+    app.session.set_tool_option("select", &json!({"start": 1, "end": 1}));
+    let target = super::super::character::paragraph_target(&app);
+    app.session.set_tool_option("select", &json!({"start": 4, "end": 4}));
+    assert_ne!(super::super::character::paragraph_target(&app), target, "the caret in the typing is another target");
+}
+
 /// Reflow that brings another paragraph to the same caret in threaded text drops the unfinished
 /// value, though both paragraphs have the same space before.
 #[test]
@@ -1421,6 +1470,38 @@ fn an_unfinished_paragraph_value_does_not_reach_another_paragraph_after_reflow()
     assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(b), 0, 0)), "the caret stays at the start of the second frame");
     finish_typing(&mut p);
     assert_eq!(story_frame(&p.app(), b).para_at(0).space_before, 1.0, "the paragraph now at the caret takes 1, not 3+1");
+}
+
+/// Reflow that brings an earlier paragraph with identical text to the same caret drops the
+/// unfinished value, though the frame-local paragraph index, text hash and space before stay the same.
+#[test]
+fn an_unfinished_paragraph_value_does_not_reach_an_identical_paragraph_after_reflow() {
+    use crate::tests::panel_harness::Panel;
+    fn story_frame(app: &VectorcraftApp, id: u64) -> vectorcraft_doc::TextObject {
+        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
+            NodeKind::Text(t) => (**t).clone(),
+            _ => panic!("not text"),
+        }
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "X\nX\nX\nZ", "size": 12, "area": {"width": 150, "height": 35}});
+    let first = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let second = app.run("text.thread.add", json!({"from": first, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [first, second], "spaceBefore": 0})).unwrap();
+    assert_eq!(story_frame(&app, first).plain_text(), "X\nX\n");
+    assert_eq!(story_frame(&app, second).plain_text(), "X\nZ");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": second, "anchor": 0, "caret": 0}));
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Add space before paragraph");
+    p.app().run("text.setFormat", json!({"id": first, "start": 0, "end": 0, "spaceAfter": 30})).unwrap();
+    assert_eq!(story_frame(&p.app(), first).plain_text(), "X\n");
+    assert_eq!(story_frame(&p.app(), second).plain_text(), "X\nX\nZ");
+    assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(second), 0, 0)), "the caret stays at the start of the second frame");
+    finish_typing(&mut p);
+    assert_eq!(story_frame(&p.app(), second).para_at(0).space_before, 1.0, "the paragraph now at the caret takes 1, not 3+1");
 }
 
 /// Deleting text that brings another paragraph to the same caret drops the unfinished value,

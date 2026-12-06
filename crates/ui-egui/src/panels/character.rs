@@ -1427,11 +1427,12 @@ fn unapplied_typing(app: &VectorcraftApp, st: &DocState) -> bool {
 }
 
 /// The document's uid, revert, history restore and rollback counts, the Type tool's offsets during
-/// unapplied typing in threaded text or when its preview cannot be read, the count of `\n` in
-/// frames before the edited frame (0 for unthreaded text or the whole story), the hash of the
-/// edited frame's text from its start through the last paragraph the change goes to, including
-/// its terminating `\n` when present and unapplied typing (0 when no frame is edited or for the
-/// whole story), and the paragraphs a change goes to ([`paragraph_target`]).
+/// unapplied typing in a frame of threaded text or when the typing's preview cannot be read, the
+/// count of `\n` in frames before the edited frame (0 for unthreaded text or the whole story), the
+/// hash of the edited frame's text from its
+/// start through the last paragraph the change goes to, including its terminating `\n` when
+/// present and unapplied typing (0 when no frame is edited or for the whole story), and the
+/// paragraphs a change goes to ([`paragraph_target`]).
 pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, usize, u64, FormatTarget);
 
 /// What the Paragraph panel's number fields edit, as their edit target: the document, counts of
@@ -1440,16 +1441,17 @@ pub(crate) type ParagraphTarget = (u64, u64, u64, u64, Option<(usize, usize)>, u
 /// ([`format_target`]): the first and last paragraph the Type tool's selection or caret touches,
 /// counted from the start of the frame, the story after Select All, else the selected stories.
 /// The count of `\n` in frames before the edited frame is a separate part of the target, 0 for
-/// unthreaded text or when the change goes to the whole story. While Real-time Drawing off leaves
+/// unthreaded text or when the change goes to the whole story. Reflow that brings an earlier
+/// paragraph with the same text to the caret changes it. While Real-time Drawing off leaves
 /// typing unapplied, the paragraphs are read in the frame's text with that typing ([`preview_parts`]).
 /// A hash of the frame's text bytes from its start through the last paragraph the change goes to,
 /// in order, is a separate part of the target. It includes the `\n` that ends that paragraph, or
 /// reaches the end of the frame's text when that paragraph has no `\n` in the frame. It is 0 when
 /// no frame is edited or when the change goes to the whole story. Text after the last targeted
-/// paragraph does not change the hash. It stays the same when the typing is applied.
-/// In a frame of threaded text, whose text can reflow from other frames, and when the preview
-/// cannot be read (the stored text is read then), the Type tool's offsets are part of the target
-/// as well.
+/// paragraph does not change the hash. It stays the same when unthreaded typing is applied.
+/// During unapplied typing in a frame of threaded text, whose text can reflow to other frames when
+/// the typing is applied, the Type tool's offsets are part of the target as well. When the preview
+/// cannot be read, the stored text is read, and the offsets are also part of the target.
 /// A field drops a value typed and not yet committed when this changes, even where the new
 /// paragraphs have the same value.
 pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> {
