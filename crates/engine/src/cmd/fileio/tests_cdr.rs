@@ -682,6 +682,23 @@ fn a_bitmap_past_the_document_range_is_left_out() {
     let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None)], vec![far])).unwrap();
     assert!(images(&doc).is_empty());
     assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
+}
+
+/// A container that clips one bitmap in range and one past it keeps the first as an image, and
+/// the warnings do not say that its contents were left out.
+#[test]
+fn a_container_that_keeps_one_of_its_bitmaps_is_not_named_empty() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0; 3], vec![0; 3]);
+    let near = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), None);
+    let far = synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]));
+    let clipped = synth::clpt(vec![(0x77, vec![near, far])]);
+    let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+    let (doc, warnings) = super::cdr::import(&bitmap_drawing(vec![synth::bmp(v, 1, &gray, None), clipped], vec![container])).unwrap();
+    assert_eq!(images(&doc).len(), 1);
+    assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("opened empty")), "{warnings:?}");
 }
 
 /// A container whose only bitmap is left out opens as a plain shape, and the warnings say that

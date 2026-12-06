@@ -44,8 +44,11 @@ pub(super) struct Builder {
     spot_index: HashMap<String, usize>,
     /// The bitmaps already stored in the document.
     pub(super) bitmaps: super::bitmaps::Stored,
-    /// A bitmap was left out because it lay past the document's range or could not be stored.
-    pub(super) bitmaps_left_out: bool,
+    /// How many bitmaps were left out because they lay past the document's range or could not be
+    /// stored.
+    pub(super) bitmaps_left_out: usize,
+    /// A container was left clipping nothing because the bitmaps it clips were left out.
+    pub(super) frames_emptied: bool,
 }
 
 impl Builder {
@@ -64,7 +67,8 @@ impl Builder {
             spots: Vec::new(),
             spot_index: HashMap::new(),
             bitmaps: HashMap::new(),
-            bitmaps_left_out: false,
+            bitmaps_left_out: 0,
+            frames_emptied: false,
         }
     }
 
@@ -154,7 +158,11 @@ impl Builder {
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
+                    let dropped = self.bitmaps_left_out;
                     children.extend(self.objects_at(objects, to_doc, depth + 1));
+                    if children.len() == 1 && self.bitmaps_left_out > dropped {
+                        self.frames_emptied = true;
+                    }
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
                     // A see-through container's fill knocks out the outline behind it, so the two
                     // parts do not add up their transparency where they overlap; the clipped

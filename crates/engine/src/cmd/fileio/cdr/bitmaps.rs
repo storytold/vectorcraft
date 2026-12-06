@@ -1,6 +1,7 @@
-//! A drawing's bitmaps as embedded images: RGB and gray pixels as PNG, CMYK pixels as a CMYK TIFF
-//! that keeps their inks, Lab pixels as sRGB, and 1-bit pixels as a two-color PNG in the colors
-//! the object gives them, with clear pixels where it gives none.
+//! A drawing's bitmaps as embedded images: RGB and gray pixels as PNG, opaque CMYK pixels of at
+//! most [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] as a CMYK TIFF that keeps their inks and other
+//! CMYK pixels as sRGB, Lab pixels as sRGB, and 1-bit pixels as a two-color PNG in the colors the
+//! object gives them, with clear pixels where it gives none.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,7 +35,7 @@ impl Builder {
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| xf * Point::new(x, y));
         if !corners.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD) {
             self.note(Warning::TooDeep);
-            self.bitmaps_left_out = true;
+            self.bitmaps_left_out += 1;
             return None;
         }
         let colors: MonoColors = match (&r.pixels, &img.mono) {
@@ -63,7 +64,7 @@ impl Builder {
         };
         let Some((key, width, height)) = found else {
             self.note(Warning::TooDeep);
-            self.bitmaps_left_out = true;
+            self.bitmaps_left_out += 1;
             return None;
         };
         let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: None };

@@ -112,10 +112,10 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings, bitmaps_left_out) = build(&d, note, PAGES_CUT);
-    // Objects the reader or the mapping left out, bitmaps the mapping could not place or store,
-    // or content past the reader's limits.
-    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || bitmaps_left_out || d.warnings.contains(&Warning::TooDeep);
+    let (doc, mut warnings, frames_emptied) = build(&d, note, PAGES_CUT);
+    // Objects the reader or the mapping left out, a container left clipping nothing because the
+    // mapping could not place or store its bitmaps, or content past the reader's limits.
+    let left_out = warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS) || frames_emptied || d.warnings.contains(&Warning::TooDeep);
     if d.version >= FRAMES_FROM && left_out {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -136,7 +136,7 @@ pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
 }
 
 /// The document of `d`, one warning for each kind of content left out or changed, and whether a
-/// bitmap was left out.
+/// container was left clipping nothing because its bitmaps were left out.
 fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) -> (Document, Vec<String>, bool) {
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);
@@ -150,7 +150,7 @@ fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) ->
         warnings.push(pages_cut.to_string());
     }
     doc.limit_depth_noting(&mut warnings);
-    (doc, warnings, b.bitmaps_left_out)
+    (doc, warnings, b.frames_emptied)
 }
 
 /// Where each page lies in the document: its artboard, and the map from its own space (points
