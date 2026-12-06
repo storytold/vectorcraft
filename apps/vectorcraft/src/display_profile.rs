@@ -514,8 +514,20 @@ mod x11 {
         let devices: Vec<OwnedObjectPath> =
             manager.call("GetDevicesByKind", &("display",)).map_err(|e| format!("colord couldn't list the displays: {e}"))?;
         for path in devices {
-            let Ok(device) = Proxy::new(&connection, COLORD, &path, COLORD_DEVICE) else { continue };
-            let Ok(metadata) = device.get_property::<HashMap<String, String>>("Metadata") else { continue };
+            let device = match Proxy::new(&connection, COLORD, &path, COLORD_DEVICE) {
+                Ok(device) => device,
+                Err(e) => {
+                    log::debug!("colord device {path}: {e}");
+                    continue;
+                }
+            };
+            let metadata = match device.get_property::<HashMap<String, String>>("Metadata") {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    log::debug!("colord device {path} has no readable metadata: {e}");
+                    continue;
+                }
+            };
             if metadata.get("XRANDR_name").map(String::as_str) != Some(output) {
                 continue;
             }
@@ -547,7 +559,20 @@ mod x11 {
             .map_err(|e| format!("couldn't list the X11 outputs: {e}"))?;
         let (mut active, mut shown) = (0usize, None);
         for o in resources.outputs {
-            let Ok(Ok(info)) = randr::get_output_info(&conn, o, resources.config_timestamp).map(|c| c.reply()) else { continue };
+            let cookie = match randr::get_output_info(&conn, o, resources.config_timestamp) {
+                Ok(cookie) => cookie,
+                Err(e) => {
+                    log::debug!("X11 output {o}: {e}");
+                    continue;
+                }
+            };
+            let info = match cookie.reply() {
+                Ok(info) => info,
+                Err(e) => {
+                    log::debug!("X11 output {o}: {e}");
+                    continue;
+                }
+            };
             if info.connection != randr::Connection::CONNECTED || info.crtc == 0 {
                 continue;
             }

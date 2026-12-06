@@ -456,10 +456,21 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
             None => return None,
         }
         // A device or pipe may never end: only a regular file is read whole.
-        if !std::fs::metadata(&path).ok()?.is_file() {
-            return None;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return None,
+            Err(e) => {
+                log::debug!("clipboard file {}: {e}", path.display());
+                return None;
+            }
         }
-        let mut file = std::fs::File::open(&path).ok()?;
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                log::debug!("clipboard file {}: {e}", path.display());
+                return None;
+            }
+        };
         // The file opened may not be the one looked at: its size is checked before any read.
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.len() > limit as u64 {
@@ -1201,7 +1212,10 @@ mod loads {
                 drop(load);
                 drop(alive);
             };
-            std::thread::Builder::new().name(name.into()).spawn(work).ok()?;
+            if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the {name} worker: {e}");
+                return None;
+            }
             Some(Self { line: Arc::new(Line { requests, open, sent: Mutex::default() }), done, finish, waits })
         }
 
@@ -3691,7 +3705,9 @@ mod wayland {
             }
             let (count, idle) = (self.running.clone(), self.idle);
             let work = move || {
-                let _ = send(to, &data, idle);
+                if let Err(e) = send(to, &data, idle) {
+                    log::debug!("clipboard: a paste target went away before its data was sent: {e}");
+                }
                 count.fetch_sub(1, Ordering::SeqCst);
             };
             if std::thread::Builder::new().name("wayland-clipboard-send".into()).spawn(work).is_err() {
@@ -4166,7 +4182,10 @@ mod wayland {
                 let _ = queue.flush();
                 drop(held);
             };
-            std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work).ok()?;
+            if let Err(e) = std::thread::Builder::new().name("wayland-clipboard".into()).spawn(work) {
+                log::warn!("clipboard: couldn't start the wayland worker: {e}");
+                return None;
+            }
             Some(Self { reads: Reads::new(loads, seen), objects, manager, conn, qh, stop, _window: window })
         }
 
