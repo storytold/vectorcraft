@@ -169,15 +169,21 @@ pub(crate) fn top_dialog(app: &VectorcraftApp) -> Option<DialogId> {
     app.dialogs()?.with(|h| h.open_dialogs().last().map(|d| d.id))
 }
 
+/// The top dialog Reset acts on: the top one that is still open to automation, past a dialog whose held OK the app
+/// accepted, which closes at the next pass.
+fn reset_target(app: &VectorcraftApp) -> Option<DialogId> {
+    app.dialogs()?.with(|h| craft::automation::dialogs::open_ids(h).last().copied())
+}
+
 /// Whether the top dialog has a Reset to run.
 pub(crate) fn can_reset_top(app: &VectorcraftApp) -> bool {
-    let (Some(host), Some(top)) = (app.dialogs(), top_dialog(app)) else { return false };
+    let (Some(host), Some(top)) = (app.dialogs(), reset_target(app)) else { return false };
     host.with(|h| h.can_reset_by_id(top))
 }
 
 /// `ui.dialogReset`: resets the top dialog.
 pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), top_dialog(app)) else {
+    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), reset_target(app)) else {
         return Err("no dialog open".into());
     };
     if host.with(|h| h.reset_by_id(&ctx, top)) { Ok(Value::Null) } else { Err("the dialog has no Reset".into()) }
