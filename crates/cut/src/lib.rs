@@ -341,7 +341,10 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
 /// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
 /// edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces a cutting
 /// region of the media's size, or of the cut's reach where the plan has no media size.
+///
+/// An error when a coordinate, rounded to the language's units, falls outside the media.
 pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
+    check_rounded(plan)?;
     match plan.language {
         Language::Hpgl => Ok(hpgl(plan)),
         Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
@@ -361,6 +364,25 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
 /// The bytes of [`program`], and its warnings.
 pub fn encode(plan: &Plan) -> Result<(Vec<u8>, Vec<String>), Error> {
     program(plan).map(|(program, warnings)| (program.to_stream(), warnings))
+}
+
+/// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
+/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses.
+fn check_rounded(plan: &Plan) -> Result<(), Error> {
+    let step = plan.language.step_mm();
+    let q = |mm: f64| (mm / step).round() * step;
+    let [x0, y0, x1, y1] = plan.bounds_mm;
+    let (top, bottom) = match plan.language {
+        // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
+        // the width is checked.
+        Language::Hpgl => match plan.media_length_mm {
+            Some(from) => (from - q(from - y0), from - q(from - y1)),
+            None => (y0, y1),
+        },
+        Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
+    };
+    let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
+    check_media(&[q(x0), top, q(x1), bottom], &limits)
 }
 
 /// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and

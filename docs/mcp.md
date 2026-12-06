@@ -13933,7 +13933,8 @@ dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silh
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
 it). An HP-GL job with a coordinate outside -32,768 to 32,767
-units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. Without
+units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
+with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. Without
 `path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
 ranges, layout and order rules above are VectorCraft's own.
 

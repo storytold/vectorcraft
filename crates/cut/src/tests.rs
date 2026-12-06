@@ -390,3 +390,30 @@ fn a_layout_past_the_machine_limits_is_refused() {
     let passes = Options { passes: 3, limits: Limits { max_passes: Some(2), ..Limits::default() }, ..Options::default() };
     assert!(matches!(plan(&[&sq], &passes), Err(Error::PastLimits(_))));
 }
+
+#[test]
+fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
+    let pt = |mm: f64| mm / MM_PER_PT;
+    let across = |mm: f64| poly(1, &[(0.0, 0.0), (pt(mm), 0.0)], false);
+    let along = |mm: f64| poly(1, &[(0.0, 0.0), (0.0, pt(mm))], false);
+    let export = |line: &Node, limits: Limits, language: Language| {
+        let plan = plan(&[line], &Options { limits, language, ..Options::default() }).unwrap();
+        encode(&plan).map(|_| ())
+    };
+    let width = |w: f64| Limits { media_width_mm: Some(w), ..Limits::default() };
+    let length = |l: f64| Limits { media_length_mm: Some(l), ..Limits::default() };
+    // GP-GL rounds 1.06 mm to 1.1 mm and 1.04 mm to 1.0 mm.
+    assert!(matches!(export(&across(1.06), width(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.04), width(1.04), Language::Gpgl).is_ok());
+    assert!(matches!(export(&along(1.06), length(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
+    assert!(export(&along(1.04), length(1.04), Language::Gpgl).is_ok());
+    // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
+    assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
+    // The Silhouette dialect rounds 1.08 mm to 1.1 mm and 1.06 mm to 1.05 mm.
+    let silhouette = Language::Silhouette(Generation::Cameo4);
+    assert!(matches!(export(&along(1.08), length(1.08), silhouette), Err(Error::PastLimits(_))));
+    assert!(export(&along(1.06), length(1.06), silhouette).is_ok());
+    // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
+    assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
+}
