@@ -117,8 +117,13 @@ fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     let gpgl = s.execute("cut.preview", &json!({"ids": [l], "speed": 10, "language": "gpgl"})).unwrap();
     let hpgl_travel = hpgl["travel"].as_array().unwrap();
     let gpgl_travel = gpgl["travel"].as_array().unwrap();
-    assert_eq!(&gpgl_travel[..hpgl_travel.len()], hpgl_travel.as_slice());
+    assert_eq!(&gpgl_travel[1..hpgl_travel.len()], &hpgl_travel[1..]);
     assert_eq!(gpgl_travel.len(), hpgl_travel.len() + 1, "{gpgl}");
+    // Each starts at its program's origin: GP-GL's at the media's top-left corner, where the cut
+    // starts, and HP-GL's at the bottom-left, 25.4 mm (72 pt) below it.
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() < 1e-3 && (p.1 - q.1).abs() < 1e-3;
+    assert!(near(point(&gpgl_travel[0][0]), (10.0, 10.0)), "{gpgl}");
+    assert!(near(point(&hpgl_travel[0][0]), (10.0, 82.0)), "{hpgl}");
     // The closing move starts where the cut ends and goes to the media's left edge, which the art's
     // left edge lies on.
     let [from, to] = [point(&gpgl_travel.last().unwrap()[0]), point(&gpgl_travel.last().unwrap()[1])];
@@ -126,7 +131,8 @@ fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     assert_eq!(from, end);
     assert!((to.0 - 10.0).abs() < 1e-3 && (to.1 - end.1).abs() < 1e-3, "{gpgl}");
     let length = |v: &Value| v["travelLength"].as_f64().unwrap();
-    assert!((length(&gpgl) - length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {gpgl}");
+    // GP-GL's 25.4 mm is the closing move; HP-GL's is the rise from its origin to the cut's start.
+    assert!((length(&gpgl) - 25.4).abs() < 1e-3 && (length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {gpgl}");
     for out in [&hpgl, &gpgl] {
         assert!((out["seconds"].as_f64().unwrap() - (out["cutLength"].as_f64().unwrap() + length(out)) / 10.0).abs() < 1e-3, "{out}");
     }
