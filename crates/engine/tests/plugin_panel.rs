@@ -356,7 +356,8 @@ fn a_panel_steps_through_data_sets_it_adds() {
 const DOT_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 /// A panel's commands touch no file: a data set it applies leaves an image variable's image as it
-/// was, not reading the file it names. Outside a panel the same command reads it.
+/// was, not reading the file it names. Replaying the batch it journaled on the same starting
+/// document skips the image too. Outside a panel the same command reads it.
 #[test]
 fn a_panel_reads_no_file() {
     let dir = std::env::temp_dir().join(format!("vc-panel-files-{}", std::process::id()));
@@ -364,10 +365,13 @@ fn a_panel_reads_no_file() {
     std::fs::create_dir_all(&dir).unwrap();
     let other = dir.join("other.png").to_string_lossy().into_owned();
     std::fs::write(&other, vectorcraft_format::base64_decode(DOT_PNG).unwrap()).unwrap();
+    let start = |s: &mut Session| {
+        s.execute("file.place", &json!({"name": "dot.png", "dataBase64": DOT_PNG})).unwrap();
+        s.execute("variable.define", &json!({"name": "Picture", "kind": "image"})).unwrap();
+        assert_eq!(s.execute("variable.bind", &json!({"variable": "Picture"})).unwrap()["bound"], 1);
+    };
     let mut s = session();
-    s.execute("file.place", &json!({"name": "dot.png", "dataBase64": DOT_PNG})).unwrap();
-    s.execute("variable.define", &json!({"name": "Picture", "kind": "image"})).unwrap();
-    assert_eq!(s.execute("variable.bind", &json!({"variable": "Picture"})).unwrap()["bound"], 1);
+    start(&mut s);
     let commands = json!([
         {"command": "dataset.new", "params": {"name": "Other", "values": {"Picture": other}}},
         {"command": "dataset.select", "params": {"name": "Other"}},
@@ -375,6 +379,12 @@ fn a_panel_reads_no_file() {
     answering(&mut s, "test.files", &json!({"panel": {}, "commands": commands}));
     let r = click(&mut s, "test.files").unwrap();
     assert_eq!((&r["results"][1]["applied"], &r["results"][1]["skipped"]), (&json!(0), &json!(1)), "{r}");
+    let (id, entry) = s.journal.iter().last().cloned().unwrap();
+    assert_eq!(id, "command.batch");
+    let mut replayed = session();
+    start(&mut replayed);
+    let r = replayed.replay(&id, &entry).unwrap();
+    assert_eq!((&r["results"][1]["applied"], &r["results"][1]["skipped"]), (&json!(0), &json!(1)), "the replay reads no file either: {r}");
     let r = s.execute("dataset.select", &json!({"name": "Other"})).unwrap();
     assert_eq!((&r["applied"], &r["skipped"]), (&json!(1), &json!(0)), "{r}");
     let _ = std::fs::remove_dir_all(dir);

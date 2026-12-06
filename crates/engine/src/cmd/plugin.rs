@@ -724,9 +724,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         let commands: Vec<Value> = answer.commands.iter().map(|c| json!({"command": c.command, "params": c.params})).collect();
         let label = m.name.trim_end_matches('…');
         // A plug-in never has the host touch a file: not by a path it names, nor by one it put in
-        // the document (an image variable's value in a data set).
-        let none = crate::file_access::AutomationRoots::none();
-        crate::file_access::confine(Some(&none), || s.execute("command.batch", &json!({"label": label, "commands": commands})))?
+        // the document (an image variable's value in a data set). The batch's journal entry keeps
+        // `fileAccess: false`, so a replay reads no file either.
+        s.execute("command.batch", &json!({"label": label, "commands": commands, "fileAccess": false}))?
             .get("results")
             .cloned()
             .unwrap_or(Value::Array(vec![]))

@@ -339,9 +339,9 @@ own.
   preferences (such as `object.blend.options` with nothing selected), uses the clipboard, opens or switches documents,
   runs a plug-in, a script or an action, or undoes. A manifest that names one is refused when it is installed. An
   answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
-  none of them. The commands run as one `command.batch` with no file access: one undo step, and when one fails all of
-  them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
-  journal needs no plug-in. A command can't refer to the results of the ones before it; those that make art select
+  none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
+  all of them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
+  journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. A command can't refer to the results of the ones before it; those that make art select
   it, so the next one acts on it. `plugin.panelEvent` runs on its own: as a step of a `command.batch` or an action it
   is refused, and so is an answer with commands while a filter's run holds the documents.
 - **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
