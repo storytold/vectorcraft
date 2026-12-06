@@ -326,6 +326,9 @@ pub struct Session {
     /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
     /// the index of the document it left active when it changed the active document.
     pub(crate) batch_steps: Option<Vec<(Vec<u64>, Option<usize>)>>,
+    /// After a `command.batch` preview ran its steps, until the preview records its entry: the
+    /// steps as the batch journals them, with the artboards and the values each took.
+    pub(crate) batch_commands: Option<Vec<Value>>,
     /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
     /// the new-art paints it changed, until the top-level command has inherited the selection's
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the

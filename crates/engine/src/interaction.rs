@@ -73,6 +73,47 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// The journal entries of the top-level commands that ran inside the interaction since its
+    /// latest preview (a selection an automation client made while a panel previews), the latest
+    /// first. A commit journals them after the preview, as they acted on what it showed. The next
+    /// preview and a cancel take back what they did, and drop them.
+    pub(crate) inside_steps: Option<Arc<InsideStep>>,
+    /// The new-art paints before the first command in `inside_steps`: a commit after a batch
+    /// preview keeps the paints those commands changed.
+    pub(crate) inside_paint: Option<vectorcraft_tools::PaintDefaults>,
+}
+
+/// A command that ran inside an interaction, linked to the ones that ran before it, so a copy of
+/// the interaction shares them ([`Interaction::inside_steps`]).
+#[derive(Debug)]
+pub(crate) struct InsideStep {
+    pub(crate) id: String,
+    pub(crate) params: Value,
+    pub(crate) before: Option<Arc<InsideStep>>,
+}
+
+impl InsideStep {
+    /// The steps from the first to `last`.
+    pub(crate) fn in_order(last: Option<&Arc<InsideStep>>) -> Vec<(String, Value)> {
+        let mut steps = Vec::new();
+        let mut at = last;
+        while let Some(step) = at {
+            steps.push((step.id.clone(), step.params.clone()));
+            at = step.before.as_ref();
+        }
+        steps.reverse();
+        steps
+    }
+}
+
+impl Drop for InsideStep {
+    /// Drops the steps before this one one at a time, so a long list does not use the stack.
+    fn drop(&mut self) {
+        let mut next = self.before.take();
+        while let Some(step) = next {
+            next = Arc::try_unwrap(step).ok().and_then(|mut s| s.before.take());
+        }
+    }
 }
 
 impl Interaction {

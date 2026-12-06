@@ -47,6 +47,20 @@ fn batch_rolls_back_on_error() {
     assert!(!s.in_interaction());
 }
 
+/// A batch refuses malformed or out-of-range inside markers before running any step.
+#[test]
+fn batch_refuses_invalid_inside_before_running_steps() {
+    let mut s = session();
+    let journal = s.journal.len();
+    for inside in [json!("1"), json!(false), json!(-1), json!(0.5), json!(null), json!(2), json!(u64::MAX)] {
+        let r = s.execute("command.batch", &json!({"inside": inside, "commands": [{"command": "no.such.command", "params": {}}]}));
+        assert!(matches!(&r, Err(EngineError::BadParams { cmd, msg }) if cmd == "command.batch" && msg.contains("`inside`")), "{inside}: {r:?}");
+        assert_eq!(s.journal.len(), journal);
+        assert!(s.doc().unwrap().history.undo.is_empty());
+        assert!(!s.in_interaction());
+    }
+}
+
 #[test]
 fn serialize_and_reopen() {
     let mut s = session();

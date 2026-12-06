@@ -191,6 +191,8 @@ impl Session {
             return None;
         }
         let (mut rewritten, mut numbers) = (Vec::with_capacity(commands.len()), Vec::with_capacity(commands.len()));
+        let inside = entry.get("inside").and_then(Value::as_u64);
+        let mut first_inside = 0;
         for (i, c) in commands.iter().enumerate() {
             if kept(i) {
                 numbers.push(Some(rewritten.len()));
@@ -201,10 +203,16 @@ impl Session {
                     rewritten.push(serde_json::json!({ "command": "document.activate", "params": { "index": index } }));
                 }
             }
+            if inside.is_some_and(|first| (i as u64) < first) {
+                first_inside = rewritten.len();
+            }
         }
         let (id, mut entry) = (id.clone(), entry.clone());
         if let Some(o) = entry.as_object_mut() {
             o.insert("commands".into(), Value::Array(rewritten));
+            if inside.is_some() {
+                o.insert("inside".into(), serde_json::json!(first_inside));
+            }
         }
         self.journal.replace(n, (id, entry));
         Some(numbers)

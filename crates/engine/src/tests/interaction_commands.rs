@@ -847,6 +847,804 @@ fn a_command_during_a_quick_pen_press_runs_inside_it() {
     }
 }
 
+/// How a panel's live preview ends: OK, Cancel, or a pass that begins and previews again before OK.
+#[derive(Clone, Copy, Debug)]
+enum PanelEnd {
+    Commit,
+    Cancel,
+    PreviewAgain,
+}
+
+/// A panel's live preview of a rotation of the larger square of [`two_squares`], with `mid` run from
+/// outside it after the first preview (given the larger and the smaller square), ended by `end`,
+/// then a move of the selection by 50 pt when anything is selected → the session and the journal
+/// entry the preview began at.
+fn panel_rotate_with(end: PanelEnd, mid: impl FnOnce(&mut Session, NodeId, NodeId)) -> (Session, usize) {
+    let (mut s, target, other) = two_squares(true);
+    let start = s.journal.len();
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    mid(&mut s, target, other);
+    match end {
+        PanelEnd::Commit => s.commit_interaction().unwrap(),
+        PanelEnd::Cancel => s.cancel_interaction().unwrap(),
+        PanelEnd::PreviewAgain => {
+            s.begin_interaction("Rotate").unwrap();
+            s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+            s.commit_interaction().unwrap();
+        }
+    }
+    if !s.doc().unwrap().selection.is_empty() {
+        s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    }
+    (s, start)
+}
+
+/// The journal of `s` from `start` replayed on a new [`two_squares`] leaves the same art,
+/// artboards and selection as `s` has.
+fn assert_replays_the_same(s: &Session, start: usize, at: &str) -> Session {
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(s, start, &mut replayed);
+    let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+    let art = |d: &DocState| (d.doc.layers.clone(), d.doc.artboards.clone());
+    assert!(art(again) == art(live), "{at}: the replay leaves other art; journal {:?}", journaled(s, start));
+    assert_eq!(again.selection, live.selection, "{at}: journal {:?}", journaled(s, start));
+    assert_eq!(again.active_layer, live.active_layer, "{at}");
+    replayed
+}
+
+/// A committed preview replays the same document state, repeats, and new-art paints.
+fn assert_replays_with_repeats(s: &Session, start: usize, at: &str) {
+    let replayed = assert_replays_the_same(s, start, at);
+    let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+    assert_eq!(again.last_transform, live.last_transform, "{at}");
+    assert_eq!(again.last_perspective, live.last_perspective, "{at}");
+    assert_eq!(replayed.paint, s.paint, "{at}");
+}
+
+/// A selection command run from outside a panel's live preview (an automation client's `select.set`)
+/// runs inside the preview. The commit journals it after the preview, so a replay and a later move
+/// act on the object it selected, as the live session does; the next preview and a cancel take it
+/// back, and the journal leaves it out.
+#[test]
+fn a_selection_command_during_a_panel_preview_replays_as_the_preview_ends() {
+    for end in [PanelEnd::Commit, PanelEnd::Cancel, PanelEnd::PreviewAgain] {
+        let at = format!("{end:?}");
+        let (s, start) = panel_rotate_with(end, |s, _, other| {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            assert!(s.in_interaction(), "{end:?}: the preview goes on");
+            assert_eq!(s.doc().unwrap().selection.objects, [other], "{end:?}: the command's selection shows");
+        });
+        assert_replays_the_same(&s, start, &at);
+        if let PanelEnd::Commit = end {
+            assert_eq!(journaled(&s, start), ["command.batch", "object.move"], "{at}");
+            let steps = &s.journal.get(start).expect("the commit's entry").1["commands"];
+            assert_eq!((&steps[0]["command"], &steps[1]["command"]), (&json!("object.rotate"), &json!("select.set")), "{at}: {steps}");
+        }
+    }
+}
+
+/// A marked preview records its own transform after inside commands and replays the same art, selection, repeats, and paints.
+#[test]
+fn a_transform_preview_with_inside_commands_replays_the_same() {
+    for (command, params) in [
+        ("object.transform", json!({"matrix": [1, 0, 0, 1, 30, 15], "drawBehind": false})),
+        ("object.transformEach", json!({"moveH": 30, "moveV": 15})),
+        ("path.moveAnchors", json!({"dx": 30, "dy": 15, "patterns": false, "interpolate": false})),
+        ("object.rotate", json!({"angle": 30})),
+    ] {
+        for edit_inside in [false, true] {
+            let (mut s, _, other) = two_squares(true);
+            let start = s.journal.len();
+            s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+            let before = s.doc().unwrap().last_transform.clone();
+            s.begin_interaction("Transform").unwrap();
+            s.preview(command, &params).unwrap();
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            if edit_inside {
+                s.execute("appearance.setItem", &json!({"index": 1, "weight": 3})).unwrap();
+            }
+            assert_eq!(s.doc().unwrap().last_transform, before);
+            s.commit_interaction().unwrap();
+            let entry = &s.journal.get(start + 1).unwrap().1;
+            assert_eq!(entry["inside"], true);
+            assert_eq!(s.journal_for_action(start + 1)[0].1["inside"], true);
+            if command == "object.rotate" {
+                assert_eq!(s.doc().unwrap().last_transform, before);
+            } else {
+                assert_ne!(s.doc().unwrap().last_transform, before);
+            }
+            assert_replays_with_repeats(&s, start, command);
+            s.execute("object.transformAgain", &json!({})).unwrap();
+            assert_replays_with_repeats(&s, start, command);
+        }
+    }
+}
+
+/// A kept batch preview preserves file restrictions on preview steps while inside steps keep ordinary file access.
+#[test]
+fn a_kept_batch_preview_confines_only_its_preview_steps_on_replay() {
+    let dir = vectorcraft_testkit::TempDir::new("interaction-batch-nofiles");
+    let path = dir.join("inside.vectorcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.begin_interaction("Batch").unwrap();
+    s.preview(
+        "command.batch",
+        &json!({"fileAccess": false, "commands": [
+            {"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}}
+        ]}),
+    )
+    .unwrap();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    s.commit_interaction().unwrap();
+    let (id, mut params) = s.journal.last().unwrap().clone();
+    assert_eq!(id, "command.batch");
+    assert_eq!(params["previewFileAccess"], false);
+    assert!(params.get("fileAccess").is_none());
+    assert_eq!(params["inside"], 1);
+    assert_eq!(params["commands"][1]["command"], "document.save");
+    std::fs::remove_file(&path).unwrap();
+
+    let mut replayed = Session::new();
+    replayed.execute("file.new", &json!({})).unwrap();
+    replayed.replay(&id, &params).unwrap();
+    assert!(dir.join("inside.vectorcraft").exists());
+    assert_eq!(replayed.doc().unwrap().doc.node_count(), s.doc().unwrap().doc.node_count());
+
+    let denied = dir.join("preview.vectorcraft").to_string_lossy().into_owned();
+    params["commands"][0] = json!({"command": "document.save", "params": {"path": denied}});
+    let e = replayed.replay(&id, &params).unwrap_err().to_string();
+    assert!(e.contains("batch step 0") && e.contains("write authority is absent"), "{e}");
+    assert!(!dir.join("preview.vectorcraft").exists());
+}
+
+/// A batch with file access disabled refuses a save even when its inside index is zero.
+#[test]
+fn a_confined_batch_with_inside_zero_refuses_a_save() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-inside-nofiles");
+    let path = dir.join("denied.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    for preview_file_access in [json!(true), json!(false)] {
+        let e = s
+            .execute(
+                "command.batch",
+                &json!({"fileAccess": false, "previewFileAccess": preview_file_access, "inside": 0, "commands": [
+                    {"command": "document.save", "params": {"path": path.to_string_lossy()}}
+                ]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("batch step 0") && e.contains("write authority is absent"), "{e}");
+        assert!(!path.exists());
+    }
+}
+
+/// A marked batch records its first transform only in the document where that transform ran.
+#[test]
+fn a_marked_batch_keeps_each_documents_own_repeat() {
+    let mut s = Session::new();
+    let mut before = Vec::new();
+    for dx in [10, 20] {
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("object.move", &json!({"dx": dx, "dy": 5})).unwrap();
+        before.push(s.doc().unwrap().last_transform.clone());
+    }
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute(
+        "command.batch",
+        &json!({"inside": true, "commands": [
+            {"command": "object.transform", "params": {"matrix": [1, 0, 0, 1, 30, 15]}},
+            {"command": "document.activate", "params": {"index": 1}},
+            {"command": "object.transform", "params": {"matrix": [1, 0, 0, 1, 50, 25]}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.doc().unwrap().last_transform, before[1]);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_ne!(s.doc().unwrap().last_transform, before[0]);
+    assert!(matches!(&s.doc().unwrap().last_transform, Some(LastTransform::Matrix(matrix, _))
+        if *matrix == vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(30.0, 15.0))));
+}
+
+/// A batch preview rejects any inside marker without keeping edits or journal entries.
+#[test]
+fn a_batch_preview_rejects_inside() {
+    for inside in [json!(true), json!(0), json!(1), json!(false), json!(null)] {
+        let (mut s, _, _) = two_squares(true);
+        let start = s.journal.len();
+        let before = s.doc().unwrap().doc.clone();
+        s.begin_interaction("Transform").unwrap();
+        let result = s.preview(
+            "command.batch",
+            &json!({"inside": inside, "commands": [
+                {"command": "object.transform", "params": {"matrix": [1, 0, 0, 1, 30, 15]}}
+            ]}),
+        );
+        assert!(matches!(result, Err(EngineError::BadParams { cmd, msg })
+            if cmd == "command.batch" && msg == "`inside` is not accepted in a preview"));
+        assert!(s.doc().unwrap().doc.layers == before.layers);
+        assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none());
+        s.commit_interaction().unwrap();
+        assert_eq!(s.journal.len(), start);
+    }
+}
+
+/// An empty batch preview is rejected without refreshing paints or leaving a preview to journal.
+#[test]
+fn an_empty_batch_preview_is_rejected() {
+    let (mut s, _, _) = two_squares(true);
+    s.prefs.new_art_basic = false;
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let paint = s.paint.clone();
+    let start = s.journal.len();
+    s.begin_interaction("Batch").unwrap();
+    let result = s.preview("command.batch", &json!({"commands": []}));
+    assert!(matches!(result, Err(EngineError::BadParams { cmd, msg })
+        if cmd == "command.batch" && msg == "an empty batch is not accepted in a preview"));
+    assert_eq!(s.paint, paint);
+    assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_none());
+    s.commit_interaction().unwrap();
+    assert_eq!(s.journal.len(), start);
+}
+
+/// An action keeps the preview marker and repeats the move from before the preview during playback.
+#[test]
+fn an_action_keeps_transform_again_inside_a_committed_preview() {
+    let (mut s, _, _) = two_squares(true);
+    let (mut played, _, _) = two_squares(true);
+    for session in [&mut s, &mut played] {
+        session.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+    }
+    let start = s.journal.len();
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    s.commit_interaction().unwrap();
+    let action = s.journal_for_action(start);
+    assert_eq!(action.len(), 1);
+    assert_eq!(action[0].0, "command.batch");
+    assert_eq!(action[0].1["inside"], true);
+    played.execute(&action[0].0, &action[0].1).unwrap();
+    assert!(played.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+    assert_eq!(played.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert_eq!(played.doc().unwrap().last_transform, s.doc().unwrap().last_transform);
+    assert_eq!(played.doc().unwrap().last_perspective, s.doc().unwrap().last_perspective);
+    assert_eq!(played.paint, s.paint);
+}
+
+/// A plain batch preserves the earlier repeat during its steps and after it ends.
+#[test]
+fn a_plain_batch_preserves_the_previous_transform_again() {
+    for command in ["object.transform", "object.transformEach", "path.moveAnchors"] {
+        let (mut s, _, _) = two_squares(true);
+        let start = s.journal.len();
+        s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+        let before = s.doc().unwrap().last_transform.clone();
+        let params = match command {
+            "object.transform" => json!({"matrix": [1, 0, 0, 1, 30, 15]}),
+            "object.transformEach" => json!({"moveH": 30, "moveV": 15}),
+            _ => json!({"dx": 30, "dy": 15}),
+        };
+        s.execute(
+            "command.batch",
+            &json!({"commands": [
+                {"command": command, "params": params},
+                {"command": "object.transformAgain"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(s.doc().unwrap().last_transform, before);
+        assert_replays_with_repeats(&s, start, command);
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_replays_with_repeats(&s, start, command);
+    }
+}
+
+/// Transform Again inside a single-command or batch preview reads the earlier repeat live and on replay.
+#[test]
+fn transform_again_inside_a_panel_preview_repeats_the_committed_move_on_replay() {
+    for batch in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        let start = s.journal.len();
+        s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+        let before = s.doc().unwrap().last_transform.clone();
+        s.begin_interaction("Transform").unwrap();
+        let transform = json!({"matrix": [1, 0, 0, 1, 30, 15]});
+        if batch {
+            s.preview("command.batch", &json!({"commands": [{"command": "object.transform", "params": transform}]})).unwrap();
+        } else {
+            s.preview("object.transform", &transform).unwrap();
+        }
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().last_transform, before);
+        s.commit_interaction().unwrap();
+        if batch {
+            assert_eq!(s.doc().unwrap().last_transform, before);
+        } else {
+            assert_ne!(s.doc().unwrap().last_transform, before);
+        }
+        assert_replays_with_repeats(&s, start, &format!("batch preview {batch}"));
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_replays_with_repeats(&s, start, &format!("after batch preview {batch}"));
+    }
+}
+
+/// An identity transform preview with an inside edit installs the identity repeat when the interaction changed.
+#[test]
+fn an_identity_transform_preview_with_inside_commands_replays_the_same() {
+    for edit_inside in [false, true] {
+        let (mut s, _, other) = two_squares(true);
+        let start = s.journal.len();
+        s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+        let before = s.doc().unwrap().last_transform.clone();
+        s.begin_interaction("Transform").unwrap();
+        s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        if edit_inside {
+            s.execute("appearance.setItem", &json!({"index": 1, "weight": 3})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        if edit_inside {
+            assert_ne!(s.doc().unwrap().last_transform, before);
+            let Some(LastTransform::Matrix(matrix, _)) = &s.doc().unwrap().last_transform else { panic!("the preview records a matrix") };
+            assert_eq!(*matrix, vectorcraft_geom::Affine::IDENTITY);
+        } else {
+            assert_eq!(s.doc().unwrap().last_transform, before);
+        }
+        assert_replays_with_repeats(&s, start, "identity preview");
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_replays_with_repeats(&s, start, "after identity preview");
+    }
+}
+
+/// Identity perspective previews install their repeat even without a document change, live and on replay.
+#[test]
+fn an_identity_perspective_preview_records_its_repeat_on_replay() {
+    for edit_inside in [false, true] {
+        let (mut s, target, other) = two_squares(true);
+        let start = s.journal.len();
+        s.execute("perspective.attach", &json!({"ids": [target.0, other.0], "plane": "right"})).unwrap();
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        s.execute("perspective.move", &json!({"from": [100, 100], "to": [110, 105], "snap": false})).unwrap();
+        let before = s.doc().unwrap().last_perspective.clone();
+        s.begin_interaction("Transform in Perspective").unwrap();
+        s.preview("perspective.transform", &json!({"matrix": [1, 0, 0, 1, 0, 0]})).unwrap();
+        let expected = s.doc().unwrap().interaction.as_ref().unwrap().perspective_again.clone();
+        assert!(expected.is_some());
+        assert_ne!(expected, before);
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        if edit_inside {
+            s.execute("appearance.setItem", &json!({"index": 1, "weight": 3})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().last_perspective, expected);
+        assert_replays_with_repeats(&s, start, "perspective identity preview");
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_replays_with_repeats(&s, start, "after perspective identity preview");
+    }
+}
+
+/// A perspective batch preview applies the interaction's perspective repeat with or without inside steps.
+#[test]
+fn a_perspective_move_batch_preview_preserves_the_repeat_on_replay() {
+    for inside in [false, true] {
+        let (mut s, target, other) = two_squares(true);
+        let start = s.journal.len();
+        s.execute("perspective.attach", &json!({"ids": [target.0, other.0], "plane": "right"})).unwrap();
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        s.begin_interaction("Transform in Perspective").unwrap();
+        s.preview(
+            "command.batch",
+            &json!({"commands": [{"command": "perspective.move", "params": {
+                "from": [100, 100], "to": [110, 105], "snap": false
+            }}]}),
+        )
+        .unwrap();
+        if inside {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        }
+        s.commit_interaction().unwrap();
+        assert!(s.doc().unwrap().last_perspective.is_some());
+        assert_replays_with_repeats(&s, start, "perspective batch preview");
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_replays_with_repeats(&s, start, "after perspective batch preview");
+    }
+}
+
+/// A perspective move inside a panel interaction without a preview commits the same Transform Again live and on replay.
+#[test]
+fn a_perspective_move_without_a_preview_preserves_the_repeat_on_replay() {
+    let (mut s, target, other) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("perspective.attach", &json!({"ids": [target.0, other.0], "plane": "right"})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.begin_interaction("Transform in Perspective").unwrap();
+    s.execute("perspective.move", &json!({"from": [100, 100], "to": [110, 105], "snap": false})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(s.doc().unwrap().last_perspective.is_some());
+    assert_replays_with_repeats(&s, start, "no perspective preview");
+    let before = s.doc().unwrap().doc.layers.clone();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.layers != before);
+    assert_replays_with_repeats(&s, start, "after no perspective preview");
+}
+
+/// Plain batch previews preserve the earlier transform and replay the same paints and inside edits.
+#[test]
+fn plain_transform_batch_previews_preserve_transform_again_on_replay() {
+    for params in [json!({"matrix": [1, 0, 0, 1, 0, 0]}), json!({"matrix": [1, 0, 0, 1, 30, 15]})] {
+        for inside in [false, true] {
+            let (mut s, _, _) = two_squares(true);
+            let start = s.journal.len();
+            s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+            let before = s.doc().unwrap().last_transform.clone();
+            s.begin_interaction("Transform").unwrap();
+            s.preview("command.batch", &json!({"commands": [{"command": "object.transform", "params": params}]})).unwrap();
+            if inside {
+                s.execute("appearance.setItem", &json!({"index": 1, "weight": 3})).unwrap();
+            }
+            s.commit_interaction().unwrap();
+            assert_eq!(s.doc().unwrap().last_transform, before);
+            assert_eq!(s.journal.get(start + 1).unwrap().1["inside"], 1);
+            assert_replays_with_repeats(&s, start, "batch preview");
+            s.execute("object.transformAgain", &json!({})).unwrap();
+            assert_replays_with_repeats(&s, start, "after batch preview");
+        }
+    }
+}
+
+/// Commands in an interaction without a preview preserve the earlier repeat live and on replay.
+#[test]
+fn inside_transforms_without_a_preview_preserve_the_repeat_on_replay() {
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("object.move", &json!({"dx": 10, "dy": 5})).unwrap();
+    let before = s.doc().unwrap().last_transform.clone();
+    s.begin_interaction("Transform").unwrap();
+    s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 30, 15]})).unwrap();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().last_transform, before);
+    assert_eq!(s.journal.get(start + 1).unwrap().1["inside"], 0);
+    assert_replays_with_repeats(&s, start, "no preview");
+}
+
+/// A plain batch draws with its starting paints even after a selection step, live and on replay.
+#[test]
+fn a_plain_batch_selection_keeps_the_starting_paints_for_the_next_shape() {
+    for preview in [false, true] {
+        let (mut replayed, _, other) = two_squares(true);
+        let (mut batched, _, _) = two_squares(true);
+        for s in [&mut replayed, &mut batched] {
+            s.prefs.new_art_basic = true;
+            s.execute("paint.setFill", &json!({"ids": [other.0], "color": "#ff0000", "objectOnly": true})).unwrap();
+        }
+        let selection = json!({"ids": [other.0]});
+        let rectangle = json!({"x": 200, "y": 200, "width": 30, "height": 30});
+        let before = batched.paint.fill.clone();
+        let red = batched.doc().unwrap().doc.node(other).unwrap().appearance.fill_paint();
+        assert_ne!(before, red);
+        let start = batched.journal.len();
+        let steps = json!({"commands": [{"command": "select.set", "params": selection}, {"command": "shape.rectangle", "params": rectangle}]});
+        if preview {
+            batched.begin_interaction("Batch").unwrap();
+            batched.preview("command.batch", &steps).unwrap();
+            batched.execute("appearance.setItem", &json!({"index": 1, "weight": 3})).unwrap();
+            batched.commit_interaction().unwrap();
+        } else {
+            batched.execute("command.batch", &steps).unwrap();
+        }
+        replay_from(&batched, start, &mut replayed);
+        for s in [&batched, &replayed] {
+            let st = s.doc().unwrap();
+            let drawn = st.selection.objects[0];
+            assert_eq!(st.doc.node(drawn).unwrap().appearance.fill_paint(), before);
+        }
+        assert_eq!(batched.paint, replayed.paint);
+    }
+}
+
+/// The commit of a panel's preview with an edit made inside it is one undo step, and its journal
+/// entries replay as one too: Undo after it takes back the same edits live and on replay, also for
+/// a preview that is itself a batch.
+#[test]
+fn undo_after_a_panel_preview_with_an_inside_edit_replays_the_same() {
+    for batch in [false, true] {
+        let at = format!("batch preview {batch}");
+        let (mut s, _, other) = two_squares(true);
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        let rotate = json!({"angle": 30});
+        if batch {
+            s.preview("command.batch", &json!({"commands": [{"command": "object.rotate", "params": rotate}]})).unwrap();
+        } else {
+            s.preview("object.rotate", &rotate).unwrap();
+        }
+        s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+        s.commit_interaction().unwrap();
+        assert_replays_the_same(&s, start, &at);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_replays_the_same(&s, start, &format!("{at}, undo"));
+    }
+}
+
+/// An appearance preview supplies the same inherited paints to an inside rectangle live and on replay, including undo and redo.
+#[test]
+fn an_appearance_preview_with_an_inside_rectangle_replays_with_the_same_paints() {
+    for batch in [false, true] {
+        let (mut s, target, _) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        s.prefs.new_art_basic = false;
+        replayed.prefs.new_art_basic = false;
+        let start = s.journal.len();
+        let before = s.paint.clone();
+        s.begin_interaction("Appearance").unwrap();
+        let appearance = json!({"index": 0, "color": "#ff0000"});
+        if batch {
+            s.preview("command.batch", &json!({"commands": [{"command": "appearance.setItem", "params": appearance}]})).unwrap();
+        } else {
+            s.preview("appearance.setItem", &appearance).unwrap();
+        }
+        let fill = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+        assert_ne!(fill, before.fill);
+        assert_eq!(s.paint.fill, fill);
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+        let drawn = s.doc().unwrap().selection.objects[0];
+        assert_eq!(s.doc().unwrap().doc.node(drawn).unwrap().appearance.fill_paint(), fill);
+        s.commit_interaction().unwrap();
+        assert_eq!(journaled(&s, start), ["command.batch"]);
+        replay_from(&s, start, &mut replayed);
+        for command in [None, Some("edit.undo"), Some("edit.redo")] {
+            if let Some(command) = command {
+                s.execute(command, &json!({})).unwrap();
+                replayed.execute(command, &json!({})).unwrap();
+            }
+            let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+            assert!(again.doc.layers == live.doc.layers, "batch preview {batch}, {command:?}");
+            assert_eq!(again.selection, live.selection);
+            assert_eq!(again.history.undo.len(), live.history.undo.len());
+            assert_eq!(again.history.redo.len(), live.history.redo.len());
+            assert_eq!(replayed.paint, s.paint);
+        }
+    }
+}
+
+/// The first rectangle inside an interaction without a preview uses the same defaults-only fill live and on replay.
+#[test]
+fn a_rectangle_without_a_preview_replays_with_the_defaults_only_fill() {
+    let (mut s, target, _) = two_squares(true);
+    let (mut replayed, _, _) = two_squares(true);
+    s.prefs.new_art_basic = false;
+    replayed.prefs.new_art_basic = false;
+    let start = s.journal.len();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let fill = s.paint.fill.clone();
+    assert_ne!(fill, s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint());
+    s.begin_interaction("Rectangle").unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.journal.last().unwrap().1["inside"], 0);
+    replay_from(&s, start, &mut replayed);
+    for session in [&s, &replayed] {
+        let st = session.doc().unwrap();
+        assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().appearance.fill_paint(), fill);
+    }
+    assert!(s.doc().unwrap().doc.layers == replayed.doc().unwrap().doc.layers);
+    assert_eq!(replayed.paint, s.paint);
+}
+
+/// A defaults-only fill after a failed preview supplies the same paints and new rectangle live and on replay.
+#[test]
+fn a_defaults_only_fill_after_a_failed_preview_replays_with_the_same_paints() {
+    let (mut s, _) = session(true);
+    let (mut replayed, _) = session(true);
+    s.prefs.new_art_basic = false;
+    replayed.prefs.new_art_basic = false;
+    let start = s.journal.len();
+    let rectangle = json!({"x": 200, "y": 200, "width": 30, "height": 30});
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("shape.rectangle", &rectangle).unwrap();
+    assert!(s.preview("shape.rectangle", &json!({"x": "left"})).is_err());
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let paint = s.paint.clone();
+    s.commit_interaction().unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(s.paint, paint);
+    assert_eq!(replayed.paint, s.paint);
+    for session in [&mut s, &mut replayed] {
+        session.execute("shape.rectangle", &rectangle).unwrap();
+        assert!(red(session, session.doc().unwrap().selection.objects[0]));
+    }
+    assert!(s.doc().unwrap().doc.layers == replayed.doc().unwrap().doc.layers);
+    assert_eq!(replayed.paint, s.paint);
+}
+
+/// A command after a defaults-only paint inside a preview refreshes new-art paints independently live and on replay.
+#[test]
+fn a_command_after_an_inside_defaults_only_paint_refreshes_paints_on_replay() {
+    let (mut s, target, _) = two_squares(true);
+    let (mut replayed, _, _) = two_squares(true);
+    s.prefs.new_art_basic = false;
+    replayed.prefs.new_art_basic = false;
+    let start = s.journal.len();
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    let fill = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    assert_ne!(s.paint.fill, fill);
+    s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 0]})).unwrap();
+    assert_eq!(s.paint.fill, fill);
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    s.commit_interaction().unwrap();
+    replay_from(&s, start, &mut replayed);
+    let drawn = |session: &Session| {
+        let st = session.doc().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().appearance.fill_paint()
+    };
+    assert_eq!(drawn(&s), fill);
+    assert_eq!(drawn(&replayed), fill);
+    assert!(s.doc().unwrap().doc.layers == replayed.doc().unwrap().doc.layers);
+    assert_eq!(replayed.paint, s.paint);
+}
+
+/// With New Art Has Basic Appearance on, a selection command run inside a panel's preview leaves
+/// the new-art paints as its journal entry leaves them on replay: a rectangle drawn after the
+/// commit takes the same paints live and on replay, also after a batch preview.
+#[test]
+fn new_art_after_a_selection_inside_a_panel_preview_replays_with_the_same_paints() {
+    for batch in [false, true] {
+        let at = format!("batch preview {batch}");
+        let (mut s, target, other) = two_squares(true);
+        s.prefs.new_art_basic = true;
+        let red_params = json!({"ids": [other.0], "color": "#ff0000", "objectOnly": true});
+        let before = s.paint.clone();
+        s.execute("paint.setFill", &red_params).unwrap();
+        assert_eq!(s.paint, before, "{at}: objectOnly keeps the defaults");
+        let red = s.doc().unwrap().doc.node(other).unwrap().appearance.fill_paint();
+        assert_ne!(red, before.fill, "{at}: the other square has a different fill");
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        let command = if batch { "command.batch" } else { "object.rotate" };
+        let params = if batch { json!({"commands": [{"command": "object.rotate", "params": {"angle": 30}}]}) } else { json!({"angle": 30}) };
+        s.preview(command, &params).unwrap();
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        assert_eq!(s.paint.fill, red, "{at}: selection loads the red fill");
+        s.commit_interaction().unwrap();
+        assert_eq!(s.paint.fill, red, "{at}: commit keeps the selected fill");
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+        let (mut replayed, _, _) = two_squares(true);
+        replayed.prefs.new_art_basic = true;
+        replayed.execute("paint.setFill", &red_params).unwrap();
+        replayed.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        replay_from(&s, start, &mut replayed);
+        let drawn =
+            |s: &Session| s.doc().unwrap().selection.objects.first().and_then(|&id| s.doc().unwrap().doc.node(id)).map(|n| n.appearance.clone());
+        assert!(drawn(&s).is_some(), "{at}: the rectangle is selected");
+        assert!(drawn(&replayed) == drawn(&s), "{at}: journal {:?}", journaled(&s, start));
+        assert_eq!(replayed.paint, s.paint, "{at}");
+    }
+}
+
+/// With New Art Has Basic Appearance off, selecting an object and then nothing inside a panel's
+/// preview leaves new art with the object's appearance, live and on replay.
+#[test]
+fn new_art_after_selecting_and_deselecting_inside_a_panel_preview_inherits_the_same_appearance() {
+    for batch in [false, true] {
+        let (mut s, target, other) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        let red = json!({"ids": [other.0], "color": "#ff0000", "objectOnly": true});
+        for session in [&mut s, &mut replayed] {
+            session.prefs.new_art_basic = false;
+            session.execute("paint.setFill", &red).unwrap();
+            session.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        }
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        if batch {
+            s.preview("command.batch", &json!({"commands": [{"command": "object.rotate", "params": {"angle": 30}}]})).unwrap();
+        } else {
+            s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        }
+        let appearance = s.doc().unwrap().doc.node(other).unwrap().appearance.clone();
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        s.commit_interaction().unwrap();
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+        replay_from(&s, start, &mut replayed);
+        let drawn = |s: &Session| {
+            let st = s.doc().unwrap();
+            st.doc.node(st.selection.objects[0]).unwrap().appearance.clone()
+        };
+        assert!(drawn(&s) == appearance, "batch preview {batch}: new art inherits the red square's appearance");
+        assert!(drawn(&replayed) == drawn(&s), "batch preview {batch}: journal {:?}", journaled(&s, start));
+    }
+}
+
+/// A panel's interaction that ends with no preview to keep still journals the commands that ran
+/// inside it, as their selection and edits stay, and keeps their edits as one undo step, as a
+/// batch of them is: Undo takes back the same edits live and on replay.
+#[test]
+fn commands_in_a_panel_interaction_without_a_preview_are_journaled() {
+    let (mut s, _, other) = two_squares(true);
+    let start = s.journal.len();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Rotate").unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the edit is an undo step");
+    s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    assert_eq!(journaled(&s, start), ["command.batch", "object.move"]);
+    assert_replays_the_same(&s, start, "no preview");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_replays_the_same(&s, start, "no preview, undo");
+}
+
+/// An undo group begun from outside a panel's live preview takes in the preview's commit and the
+/// edits after it, live and on replay: its entry keeps its place in the journal.
+#[test]
+fn an_undo_group_begun_during_a_panel_preview_replays_the_same() {
+    let (mut s, _, other) = two_squares(true);
+    let start = s.journal.len();
+    s.begin_interaction("Rotate").unwrap();
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("edit.undoGroup.begin", &json!({"label": "Both"})).unwrap();
+    s.commit_interaction().unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    assert_eq!(journaled(&s, start), ["edit.undoGroup.begin", "object.rotate", "appearance.setItem", "edit.undoGroup.end"]);
+    assert_replays_the_same(&s, start, "group");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_replays_the_same(&s, start, "group, undo");
+}
+
+/// A batch preview that gives its steps the active artboard, committed with a selection made
+/// inside it, replays its steps on that artboard.
+#[test]
+fn a_batch_preview_with_a_selection_inside_replays_on_its_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 610, "height": 30})).unwrap();
+    let drawn: Vec<u64> = s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect();
+    let boards = |s: &Session| s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
+    let was = boards(&s);
+    s.begin_interaction("Fit").unwrap();
+    let fit = json!({"commands": [{"command": "artboard.fitToSelection", "params": {}}], "artboard": 1});
+    s.preview("command.batch", &fit).unwrap();
+    s.execute("select.set", &json!({"ids": drawn})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!((boards(&s)[0], boards(&s)[2]), (was[0], was[2]), "the batch fits the second artboard");
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(boards(&replayed), boards(&s), "journal {:?}", journaled(&s, 0));
+}
+
+/// An edit run from outside a panel's live preview, on another object or on the previewed one, is
+/// journaled after the preview when the commit keeps it, so a replay makes it too, however the
+/// preview ends.
+#[test]
+fn an_edit_during_a_panel_preview_replays_however_the_preview_ends() {
+    for end in [PanelEnd::Commit, PanelEnd::Cancel, PanelEnd::PreviewAgain] {
+        let at = format!("{end:?}");
+        let (s, start) = panel_rotate_with(end, |s, _, other| {
+            s.execute("appearance.setItem", &json!({"ids": [other.0], "index": 1, "weight": 3})).unwrap();
+        });
+        assert_replays_the_same(&s, start, &at);
+    }
+    for end in [PanelEnd::Commit, PanelEnd::Cancel] {
+        let at = format!("{end:?}, clear");
+        let (s, start) = panel_rotate_with(end, |s, target, _| {
+            s.execute("edit.clear", &json!({"ids": [target.0]})).unwrap();
+        });
+        assert_replays_the_same(&s, start, &at);
+    }
+}
+
 #[test]
 fn a_rebased_drag_advances_its_baseline_revision() {
     for real_time in [true, false] {

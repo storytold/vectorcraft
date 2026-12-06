@@ -9,16 +9,42 @@ use super::super::{Result, Session, bad, str_param};
 use crate::{DocState, EngineError};
 
 pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.previewing && p.get("inside").is_some() {
+        return Err(bad("command.batch", "`inside` is not accepted in a preview"));
+    }
+    if s.previewing && p.get("previewFileAccess").is_some() {
+        return Err(bad("command.batch", "`previewFileAccess` is not accepted in a preview"));
+    }
     let mut cmds = p.get("commands").and_then(Value::as_array).ok_or_else(|| bad("command.batch", "missing commands"))?.clone();
+    if s.previewing && cmds.is_empty() {
+        return Err(bad("command.batch", "an empty batch is not accepted in a preview"));
+    }
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
     let artboard = p.get("artboard").and_then(Value::as_u64);
-    // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
-    // journal entry keeps it, so a replay skips the same files.
+    // `fileAccess: false` confines every step, regardless of the inside index.
     let no_files = match p.get("fileAccess") {
         None | Some(Value::Null | Value::Bool(true)) => None,
         Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
         Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
+    };
+    let inside = match p.get("inside") {
+        None => None,
+        Some(Value::Bool(true)) => Some(0),
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&index| index <= cmds.len() as u64)
+                .ok_or_else(|| bad("command.batch", "`inside` must be true or an integer from 0 to the number of commands"))?,
+        ),
+    };
+    let preview_confined_steps = match p.get("previewFileAccess") {
+        None | Some(Value::Null | Value::Bool(true)) => None,
+        Some(Value::Bool(false)) => Some(
+            p.get("inside")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| bad("command.batch", "`previewFileAccess: false` requires an integer `inside` index"))?,
+        ),
+        Some(_) => return Err(bad("command.batch", "`previewFileAccess` must be true or false")),
     };
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
@@ -37,6 +63,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
     let active = s.active;
+    // Commands that record a preview transform act in the document active at the start.
+    let preview_uid = s.active().map(|st| st.uid);
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
@@ -45,7 +73,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, &mut cmds, &mut grouped));
+    let confined_steps = if no_files.is_some() { cmds.len() as u64 } else { preview_confined_steps.unwrap_or(0) };
+    let no_files = no_files.or_else(|| preview_confined_steps.map(|_| crate::file_access::AutomationRoots::none()));
+    let r = run_steps(s, &label, artboard, inside, no_files.as_ref().map(|roots| (roots, confined_steps)), &mut cmds, &mut grouped);
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -76,8 +106,21 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
         s.remember_pending_paint();
+        let empty_params = json!({});
         for st in &mut s.docs {
             if let Some(mut it) = st.interaction.take() {
+                if inside.is_some() {
+                    let preview = (preview_uid == Some(st.uid) && p.get("inside") == Some(&Value::Bool(true)))
+                        .then(|| cmds.first())
+                        .flatten()
+                        .and_then(|step| {
+                            let command = step.get("command")?.as_str()?;
+                            let params = step.get("params").filter(|v| !v.is_null()).unwrap_or(&empty_params);
+                            Some((command, params))
+                        });
+                    let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                    st.record_preview_repeat(preview, changed, it.perspective_again.take());
+                }
                 // Redo restores the new-art colors the whole batch left, not the ones right after a
                 // color-mode step.
                 if let Some((_, after)) = &mut it.color_mode_paints {
@@ -87,6 +130,10 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 st.keep_interaction(it);
             }
         }
+    }
+    // A preview keeps the steps as the batch would journal them ([`Session::preview`]).
+    if s.previewing {
+        s.batch_commands = Some(cmds.clone());
     }
     // The batch journals itself, whichever document it ends in.
     let mut entry = p.clone();
@@ -118,11 +165,14 @@ fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
+    inside: Option<u64>,
+    no_files: Option<(&Arc<crate::file_access::AutomationRoots>, u64)>,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
 ) -> Result<Vec<Value>> {
     let mut results = Vec::with_capacity(cmds.len());
-    for c in cmds {
+    for (index, c) in cmds.iter_mut().enumerate() {
+        let per_step = inside.is_some_and(|first| index as u64 >= first);
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
             return Err(bad("command.batch", "batches cannot nest"));
@@ -148,6 +198,7 @@ fn run_steps(
         // tool is chosen with two or more artboards selected, fits those.
         let fit_unnamed = id == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none();
         let fit_picks = if fit_unnamed { crate::cmd::edit::artboard_tool_picks(s) } else { Vec::new() };
+        let mut gave = false;
         if !fit_picks.is_empty()
             && let Some(o) = params.as_object_mut()
         {
@@ -162,6 +213,7 @@ fn run_steps(
             && let Some(o) = params.as_object_mut()
         {
             o.insert(key.into(), json!(usize::try_from(a).map_or(last, |a| a.min(last))));
+            gave = true;
         }
         // With neither, the step fits the command's default, the first artboard, named here so the
         // journal records it.
@@ -175,17 +227,29 @@ fn run_steps(
         // The documents with an undo group open, held so that the step's first edit in one copies it.
         let start = s.active().map(|d| d.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let (v, noted) =
-            s.execute_step(&id, &params).map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
+        let selection = (id.starts_with("select.") || id == "layer.target").then(|| s.active().map(|d| d.selection.clone())).flatten();
+        if per_step {
+            s.defaults_only_ran = None;
+        }
+        let roots = no_files.filter(|(_, end)| (index as u64) < *end).map(|(roots, _)| roots);
+        let (v, noted) = crate::file_access::confine(roots, || s.execute_step(&id, &params))
+            .map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
+        }
+        if per_step {
+            s.command_paints(&id, selection);
+        } else if inside == Some(index as u64 + 1) {
+            // A flattened plain batch preview inherits paints once after all its steps.
+            s.command_paints("command.batch", None);
         }
         grouped.push(step_groups(s, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
         // save's date, a new document's), as a command of its own would, and the artboards a Fit to
         // Artwork Bounds step took from the Artboard tool, the batch or the command's default, so a
-        // replay does not fit the artboards the Artboard tool has selected then.
-        if (noted != params || fit_unnamed)
+        // replay does not fit the artboards the Artboard tool has selected then. A step the batch
+        // gave its artboard names it, so the step replays on that artboard on its own as well.
+        if (noted != params || fit_unnamed || gave)
             && let Some(c) = c.as_object_mut()
         {
             c.insert("params".into(), noted);

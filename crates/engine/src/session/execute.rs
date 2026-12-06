@@ -253,9 +253,13 @@ impl Session {
             })
             .flatten();
         let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
-        // Only a selection command that changes the selection loads its paints for new art: other
-        // commands, and clicking what is already selected, keep a sampled paint in the proxies.
+        // Paint changes from commands inside a panel preview are discarded with those commands.
+        let inside_paint = (self.depth == 0 && !self.previewing && !self.in_tool_actions && self.in_interaction()).then(|| self.paint.clone());
+        // Selection commands load paints only when their selection changes.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
+        // The interaction the command runs inside, known by its snapshot: one the command itself
+        // begins is not one it ran inside.
+        let inside_of = self.open_interaction();
         let run = |s: &mut Session| {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
@@ -293,19 +297,7 @@ impl Session {
         }
         let r = r?;
         if self.depth == 0 {
-            // A color-mode history step restores exact new-art colors; selection inheritance
-            // must not immediately replace that restoration.
-            let restored = self.active().is_some_and(|d| match id {
-                "edit.undo" => d.history.redo.last().is_some_and(|e| e.color_mode_paints.is_some()),
-                "edit.redo" => d.history.undo.last().is_some_and(|e| e.color_mode_paints.is_some()),
-                _ => false,
-            });
-            if !restored {
-                self.inherit_new_art();
-                if selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
-                    self.load_selection_paints();
-                }
-            }
+            self.command_paints(id, selection_was);
             for uid in std::mem::take(&mut self.batch_paint_docs) {
                 if let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid)
                     && let Some(e) = st.history.undo.last_mut()
@@ -324,10 +316,26 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
-            let p = self.noted(params);
-            self.note_shape_drawn(id, &p);
-            self.journal.push((id.to_string(), p));
+        if journaled && self.depth == 0 {
+            // A command from outside that ran inside the interaction is journaled when the
+            // interaction ends keeping what it did ([`crate::Interaction::inside_steps`]). A
+            // preview's own command leaves what it noted to the preview.
+            let open = self.open_interaction();
+            // An undo group begins or ends as the command runs, so its entry keeps its place.
+            if open.is_none() || id.starts_with("edit.undoGroup.") {
+                let p = self.noted(params);
+                self.note_shape_drawn(id, &p);
+                self.journal.push((id.to_string(), p));
+            } else if open == inside_of && !self.previewing && !self.in_tool_actions {
+                let p = self.noted(params);
+                if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()) {
+                    if it.inside_paint.is_none() {
+                        it.inside_paint = inside_paint;
+                    }
+                    let before = it.inside_steps.take();
+                    it.inside_steps = Some(std::sync::Arc::new(crate::interaction::InsideStep { id: id.to_string(), params: p, before }));
+                }
+            }
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
@@ -338,6 +346,27 @@ impl Session {
             self.notify_text_tool(id);
         }
         Ok(r)
+    }
+
+    /// Refresh new-art paints after a command or a batch step, keeping colors restored by history.
+    pub(crate) fn command_paints(&mut self, id: &str, selection_was: Option<Selection>) {
+        let restored = self.active().is_some_and(|d| match id {
+            "edit.undo" => d.history.redo.last().is_some_and(|e| e.color_mode_paints.is_some()),
+            "edit.redo" => d.history.undo.last().is_some_and(|e| e.color_mode_paints.is_some()),
+            _ => false,
+        });
+        if !restored {
+            self.inherit_new_art();
+            if selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
+                self.load_selection_paints();
+            }
+        }
+    }
+
+    /// The active document's interaction, known by the snapshot its previews start from.
+    fn open_interaction(&self) -> Option<(*const vectorcraft_doc::Document, *const Selection)> {
+        let it = self.active()?.interaction.as_ref()?;
+        Some((std::sync::Arc::as_ptr(&it.doc), std::sync::Arc::as_ptr(&it.selection)))
     }
 
     /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em
