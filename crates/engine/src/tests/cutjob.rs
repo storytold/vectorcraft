@@ -138,8 +138,13 @@ fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     let gpgl = s.execute("cut.preview", &json!({"ids": [l], "speed": 10, "language": "gpgl"})).unwrap();
     let hpgl_travel = hpgl["travel"].as_array().unwrap();
     let gpgl_travel = gpgl["travel"].as_array().unwrap();
-    assert_eq!(&gpgl_travel[..hpgl_travel.len()], hpgl_travel.as_slice());
+    assert_eq!(&gpgl_travel[1..hpgl_travel.len()], &hpgl_travel[1..]);
     assert_eq!(gpgl_travel.len(), hpgl_travel.len() + 1, "{gpgl}");
+    // Each starts at its program's origin: GP-GL's at the media's top-left corner, where the cut
+    // starts, and HP-GL's at the bottom-left, 25.4 mm (72 pt) below it.
+    let near = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() < 1e-3 && (p.1 - q.1).abs() < 1e-3;
+    assert!(near(point(&gpgl_travel[0][0]), (10.0, 10.0)), "{gpgl}");
+    assert!(near(point(&hpgl_travel[0][0]), (10.0, 82.0)), "{hpgl}");
     // The closing move starts where the cut ends and goes to the media's left edge, which the art's
     // left edge lies on.
     let [from, to] = [point(&gpgl_travel.last().unwrap()[0]), point(&gpgl_travel.last().unwrap()[1])];
@@ -147,7 +152,8 @@ fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     assert_eq!(from, end);
     assert!((to.0 - 10.0).abs() < 1e-3 && (to.1 - end.1).abs() < 1e-3, "{gpgl}");
     let length = |v: &Value| v["travelLength"].as_f64().unwrap();
-    assert!((length(&gpgl) - length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {gpgl}");
+    // GP-GL's 25.4 mm is the closing move; HP-GL's is the rise from its origin to the cut's start.
+    assert!((length(&gpgl) - 25.4).abs() < 1e-3 && (length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {gpgl}");
     for out in [&hpgl, &gpgl] {
         assert!((out["seconds"].as_f64().unwrap() - (out["cutLength"].as_f64().unwrap() + length(out)) / 10.0).abs() < 1e-3, "{out}");
     }
@@ -164,13 +170,21 @@ fn silhouette_previews_and_times_its_closing_move_in_every_command() {
     let run = |s: &mut Session, cmd: &str, language: &str| s.execute(cmd, &json!({"ids": [l], "speed": 10, "language": language})).unwrap();
     let hpgl = run(&mut s, "cut.preview", "hpgl");
     let cameo = run(&mut s, "cut.preview", "silhouetteCameo4");
-    // The Silhouette dialect parks the head 25.4 mm left of where the cut ends, as GP-GL does.
+    // Both start with a head-up move from their origin: HP-GL's is 25.4 mm below the cut's start,
+    // and the Silhouette dialect's is the media's top-left corner, where the cut starts. The
+    // Silhouette dialect also parks the head 25.4 mm left of where the cut ends, as GP-GL does.
     for key in ["travel", "mediaTravel"] {
         assert_eq!(cameo[key].as_array().unwrap().len(), hpgl[key].as_array().unwrap().len() + 1, "{key} {cameo}");
     }
     let length = |v: &Value| v["travelLength"].as_f64().unwrap();
-    assert!((length(&cameo) - length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl} {cameo}");
-    assert!((cameo["seconds"].as_f64().unwrap() - hpgl["seconds"].as_f64().unwrap() - 2.54).abs() < 1e-3, "{hpgl} {cameo}");
+    assert!((length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl}");
+    assert!((length(&cameo) - 25.4).abs() < 1e-3, "{cameo}");
+    let closing = &cameo["mediaTravel"].as_array().unwrap().last().unwrap();
+    let flat: Vec<f64> = (0..2).flat_map(|i| (0..2).map(move |j| closing[i][j].as_f64().unwrap())).collect();
+    for (got, want) in flat.iter().zip([25.4, 25.4, 0.0, 25.4]) {
+        assert!((got - want).abs() < 1e-3, "{cameo}");
+    }
+    assert!((cameo["seconds"].as_f64().unwrap() - hpgl["seconds"].as_f64().unwrap()).abs() < 1e-3, "{hpgl} {cameo}");
     // Dry Run and Export give the same estimate as the preview.
     assert_eq!(run(&mut s, "cut.dryRun", "silhouetteCameo4")["seconds"], cameo["seconds"]);
     assert_eq!(run(&mut s, "cut.export", "silhouetteCameo4")["seconds"], cameo["seconds"]);
