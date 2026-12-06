@@ -812,7 +812,7 @@ fn main() -> std::process::ExitCode {
         let mut options = options;
         // wgpu, except on macOS when Metal listed no adapter that could show the window and the
         // app started again on the OpenGL renderer (#11042).
-        options.renderer = gpu::renderer(gpu::software_start());
+        options.renderer = gpu::start_renderer();
         if options.renderer != eframe::Renderer::Wgpu {
             log::warn!("Metal listed no graphics adapter that could show the window: drawing with OpenGL");
         }
@@ -995,7 +995,9 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    if gpu::software_start() {
+                    // On macOS wgpu draws a fallback start only when `WGPU_BACKEND` or
+                    // `WGPU_ADAPTER_NAME` names the graphics, and then it draws on the GPU (#11042).
+                    if gpu::software_start() && !cfg!(target_os = "macos") {
                         // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
                         app.status(format!(
                             "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",

@@ -4,6 +4,21 @@ fn gpu(name: &str, backend: Backend, device_type: DeviceType) -> Candidate {
     Candidate { key: format!("{backend:?}:{name}"), name: name.into(), backend, device_type, pci: (0, 0), presents: true }
 }
 
+/// #11042: `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` keeps the renderer it names on a start the app
+/// made on the fallback renderer.
+#[test]
+fn an_explicit_graphics_choice_keeps_its_renderer_on_a_fallback_start() {
+    assert!(uses_fallback(true, false));
+    assert!(!uses_fallback(true, true));
+    assert!(!uses_fallback(false, false));
+    assert!(!uses_fallback(false, true));
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(renderer(uses_fallback(true, false)), eframe::Renderer::Glow);
+        assert_eq!(renderer(uses_fallback(true, true)), eframe::Renderer::Wgpu);
+    }
+}
+
 /// #1459: a 9048 px wide window (two display scales' ratio past 8192) fits an adapter that
 /// takes 16384 px textures.
 #[test]

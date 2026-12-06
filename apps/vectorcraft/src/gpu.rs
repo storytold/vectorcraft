@@ -1010,6 +1010,19 @@ pub fn software_start() -> bool {
     std::env::var_os(SOFTWARE_ENV).is_some()
 }
 
+/// The [`renderer`] this start draws the window with: the [`FALLBACK`] renderer on a start the
+/// app made on it ([`software_start`]), unless `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` names the
+/// graphics ([`explicit_choice`]).
+pub fn start_renderer() -> eframe::Renderer {
+    renderer(uses_fallback(software_start(), explicit_choice()))
+}
+
+/// Whether a start draws with the [`FALLBACK`] renderer: one the app made on it (`software`)
+/// with no graphics named in the environment (`explicit`).
+fn uses_fallback(software: bool, explicit: bool) -> bool {
+    software && !explicit
+}
+
 /// The environment of a start on the [`FALLBACK`] renderer: [`SOFTWARE_ENV`], and on Linux and
 /// the BSDs `LIBGL_ALWAYS_SOFTWARE`, which puts Mesa's OpenGL on llvmpipe.
 fn fallback_env() -> &'static [(&'static str, &'static str)] {
