@@ -320,3 +320,264 @@ fn arrowhead_select_lists_the_notched_arrow_after_arrow() {
     panel.click("Notched Arrow");
     assert_eq!(current_stroke(&panel.app()).and_then(|s| s.end_arrow), Some(vectorcraft_doc::Arrowhead::NotchedArrow));
 }
+
+#[test]
+fn dropdown_footer_manages_profiles_and_confirms_reset() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::StackDialog as _;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0, "profile": "taperStart"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    assert!(panel.rect("Profile").width() <= 165.0, "closed dropdown shrinks to compact width: {:?}", panel.rect("Profile"));
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(!panel.shows("Flip Along"), "Flip Along button is not shown inside the dropdown");
+    assert!(!panel.shows("Flip Across"), "Flip Across button is not shown inside the dropdown");
+    assert!(panel.shows("Add to Profiles"), "dropdown shows Add to Profiles footer button");
+    assert!(panel.shows("Delete Profile"), "dropdown shows Delete Profile footer button");
+    assert!(panel.shows("Reset Profiles"), "dropdown shows Reset Profiles footer button");
+    assert!(!panel.enabled("Delete Profile"), "a built-in profile can't be deleted");
+    assert!(
+        panel.rect("Reset Profiles").left() >= panel.rect("Delete Profile").right() - 0.5
+            && panel.rect("Delete Profile").left() >= panel.rect("Add to Profiles").right() - 0.5,
+        "Reset Profiles sits rightmost in the footer"
+    );
+    assert!(panel.rect("Wave").width() <= 165.0, "dropdown shrinks to fit its items: {:?}", panel.rect("Wave"));
+
+    // Selecting Uniform disables Delete Profile; Uniform cannot be deleted.
+    panel.click("Uniform");
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
+
+    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and user-added rows hide
+    // their text captions in the dropdown.
+    panel.app().session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Custom"));
+    panel.click("Add to Profiles");
+    assert!(panel.app().session.prefs.width_profiles.is_empty(), "Add to Profiles saves nothing before the name is given");
+    {
+        let mut app = panel.app();
+        let dialog = crate::tests::picks::open_dialogs(&app).first().map(|d| d.id).expect("Add to Profiles asks for a name");
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("name", serde_json::json!("Ribbon"))], true);
+    }
+    panel.frame();
+    let saved_label = panel.app().session.profile_entries().find(|e| !e.built_in).map(|e| e.label.to_owned()).unwrap();
+    assert_eq!(saved_label, "Ribbon", "the profile is saved under the name given");
+    // The name dialog may have closed the list on taking focus; the checks below read the open list.
+    if !panel.shows("Reset Profiles") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    assert!(panel.enabled("Delete Profile"), "the saved profile the stroke uses can be deleted");
+    let face_rect = panel.rect("Profile");
+    let popup_captions: Vec<_> = panel.painted(&saved_label).into_iter().filter(|r| !face_rect.contains(r.center())).collect();
+    assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");
+    assert!(!panel.painted("Wave").is_empty(), "built-in profile still shows its caption text");
+
+    // No three-dot menu buttons appear next to any profile row.
+    assert!(!panel.shows("More (Uniform)"));
+    assert!(!panel.shows("More (Wave)"));
+    assert!(!panel.shows(&format!("More ({saved_label})")));
+
+    // Clicking Reset Profiles closes the dropdown and opens the confirmation prompt ("Do you want to reset profiles?").
+    panel.click("Reset Profiles");
+    assert!(!panel.shows("Add to Profiles"), "dropdown closes when confirmation prompt opens");
+    let ctx = panel.ctx().clone();
+    {
+        let mut app = panel.app();
+        let (message, _, command) = crate::dialogs::confirm::open_question(&app).expect("reset confirmation is open");
+        assert_eq!(message, "Do you want to reset profiles?");
+        assert_eq!(command, "stroke.widthProfile.reset");
+        app.dialogs().unwrap().with(|host| {
+            let qid = host.get::<crate::dialogs::confirm::Question>().expect("reset confirmation is open").id();
+            assert!(host.cancel_by_id(&ctx, qid));
+        });
+        crate::dialogs::confirm::pump(&mut app, &ctx);
+        assert!(app.session.profile_entries().any(|e| !e.built_in), "cancelling reset preserves profiles");
+    }
+
+    // Confirming OK executes the reset.
+    panel.click_role("Profile", Role::COMBO_BOX);
+    panel.click("Reset Profiles");
+    let mut app = panel.app();
+    app.dialogs().unwrap().with(|host| {
+        let qid = host.get::<crate::dialogs::confirm::Question>().expect("reset confirmation is open").id();
+        host.set_json_field(&ctx, qid, "choice", serde_json::json!("proceed")).unwrap();
+        assert!(host.confirm_by_id(&ctx, qid));
+    });
+    crate::dialogs::confirm::pump(&mut app, &ctx);
+    assert!(app.session.profile_entries().all(|e| e.built_in), "Reset Profiles clears saved presets");
+}
+
+#[test]
+fn dropdown_row_menu_deletes_saved_profiles_only() {
+    use craft::ui::contract::Role;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Mine"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+    panel.click_role("Profile", Role::COMBO_BOX);
+
+    // A built-in row offers no Delete Profile.
+    for built_in in ["Uniform", "Wave"] {
+        panel.secondary_click(built_in);
+        assert!(!panel.shows_role("Delete Profile", Role::MENU_ITEM), "{built_in} can't be deleted");
+    }
+
+    // A saved row's menu deletes it.
+    panel.secondary_click("Mine");
+    assert!(panel.shows_role("Delete Profile", Role::MENU_ITEM), "a saved profile offers Delete Profile");
+    panel.click_menu_item("Delete Profile");
+    assert!(!panel.app().session.profile_entries().any(|e| e.id == "Mine"), "the saved profile is deleted");
+    assert!(panel.app().session.profile_entries().any(|e| e.id == "wave"), "the built-ins stay");
+}
+
+#[test]
+fn dropdown_rows_drag_to_a_new_place_below_uniform() {
+    use craft::ui::contract::Role;
+    use egui::{Modifiers, pos2};
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Mine"})).unwrap();
+    let order = |panel: &mut crate::tests::panel_harness::Panel| panel.app().session.profile_entries().map(|e| e.id.to_owned()).collect::<Vec<_>>();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+    let open = |panel: &mut crate::tests::panel_harness::Panel| {
+        if !panel.shows("Lens") {
+            panel.click_role("Profile", Role::COMBO_BOX);
+        }
+    };
+
+    // Uniform's row does not drag, and nothing lands above it.
+    open(&mut panel);
+    let first = order(&mut panel);
+    panel.drag("Uniform", "Wave", Modifiers::NONE);
+    open(&mut panel);
+    let uniform = panel.rect("Uniform");
+    panel.drag_to("Wave", pos2(uniform.center().x, uniform.top() + 1.0), Modifiers::NONE);
+    assert_eq!(order(&mut panel), first, "Uniform stays first");
+
+    // A saved row dropped on the top edge of Lens's row goes right after Uniform.
+    open(&mut panel);
+    let lens = panel.rect("Lens");
+    panel.drag_to("Mine", pos2(lens.center().x, lens.top() + 1.0), Modifiers::NONE);
+    let moved = order(&mut panel);
+    assert_eq!(&moved[..3], ["uniform", "Mine", "lens"], "{moved:?}");
+    assert_eq!(panel.app().session.prefs.width_profile_order.first().map(String::as_str), Some("Mine"));
+
+    // A built-in moves past the saved profile the same way.
+    open(&mut panel);
+    let mine = panel.rect("Mine");
+    panel.drag_to("Wave", pos2(mine.center().x, mine.top() + 1.0), Modifiers::NONE);
+    let moved = order(&mut panel);
+    assert_eq!(&moved[..3], ["uniform", "wave", "Mine"], "{moved:?}");
+}
+
+#[test]
+fn dropdown_expands_into_available_vertical_space() {
+    use craft::ui::contract::Role;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    for i in 0..10 {
+        session
+            .execute(
+                "stroke.widthPoint.set",
+                &serde_json::json!({"id": id, "t": 0.25 + 0.05 * f64::from(i), "left": 8.0 + f64::from(i), "right": 4.0}),
+            )
+            .unwrap();
+        session.execute("stroke.widthProfile.add", &serde_json::json!({"name": format!("Saved {i}")})).unwrap();
+    }
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    assert!(panel.rect("Profile").width() <= 165.0, "closed dropdown stays compact even with custom profiles: {:?}", panel.rect("Profile"));
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(panel.shows("Saved 9"), "dropdown expands past 12 rows when space is available");
+    assert!(
+        panel.rect("Saved 9").bottom() - panel.rect("Uniform").top() > 350.0,
+        "dropdown opens taller when vertical space allows: uniform={:?}, last={:?}",
+        panel.rect("Uniform"),
+        panel.rect("Saved 9")
+    );
+    assert!(panel.shows("Reset Profiles"), "footer remains visible with expanded list");
+}
+
+#[test]
+fn dropdown_keeps_sentinel_named_profile_interactive_and_commits_tab_preview() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "__profile_separator__"})).unwrap();
+    session.execute("stroke.set", &serde_json::json!({"profile": "uniform"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+
+    // A saved profile literally named "__profile_separator__" stays selectable and applies.
+    panel.click_role("Profile", Role::COMBO_BOX);
+    assert!(panel.shows("__profile_separator__"));
+    panel.click("__profile_separator__");
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("__profile_separator__"));
+
+    // Keyboard preview followed by Tab commits the previewed profile instead of cancelling it.
+    panel.click_role("Profile", Role::COMBO_BOX);
+    panel.click("Uniform");
+    panel.click_role("Profile", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
+
+    // A fractional scroll-wheel delta steps the closed profile control cleanly.
+    let face_center = panel.rect("Profile").center();
+    panel.scroll_at(face_center, -0.5);
+    assert_ne!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Lens"));
+}
+
+#[test]
+fn a_screen_reader_sets_and_steps_the_profile() {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let mut panel = Panel::new(app_with_line(), stroke::profile_select);
+    let picked = |panel: &Panel| current_stroke(&panel.app()).and_then(|s| s.profile);
+    let preset = |id: &str| WidthProfile::PRESETS.iter().find(|p| p.id == id).map(|p| p.points.to_vec());
+
+    // The value is the row's place in the list: Uniform, Lens, Taper Start, ...
+    let numeric = panel.numeric_role("Profile", Role::COMBO_BOX).expect("the drop-down reports a numeric value");
+    assert_eq!(numeric.value, Some(0.0), "Uniform is the first row");
+    assert_eq!(*numeric.range.end(), (WidthProfile::PRESETS.len() - 1) as f64, "the range ends at the last row");
+    assert_eq!(numeric.text.as_deref(), Some("Uniform"), "the value reads as the row's label");
+    panel.access_role("Profile", Role::COMBO_BOX, AccessActionKind::SetValue(2.0));
+    assert_eq!(picked(&panel).map(|p| p.points), preset("taperStart"), "SetValue picks the third row");
+    assert_eq!(panel.numeric_role("Profile", Role::COMBO_BOX).and_then(|n| n.value), Some(2.0), "the value follows the pick");
+    panel.access_role("Profile", Role::COMBO_BOX, AccessActionKind::Decrement);
+    assert_eq!(picked(&panel).map(|p| p.points), preset("lens"), "Decrement picks the row above");
+    panel.access_role("Profile", Role::COMBO_BOX, AccessActionKind::Increment);
+    assert_eq!(picked(&panel).map(|p| p.points), preset("taperStart"), "Increment picks the row below");
+}

@@ -34,6 +34,7 @@
 //! - `ai_graph`: the records of a live graph those two write around its group.
 //! - `gradient_key`: the key those two find gradient definitions by.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
+#![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
 mod ai_graph;

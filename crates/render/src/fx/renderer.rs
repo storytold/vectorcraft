@@ -715,7 +715,7 @@ impl Renderer {
         let art = match effects::crop_marks_art(a)
             .or_else(|| crate::addons::halftone::art(doc, a))
             .or_else(|| {
-                let art = effects::revolve_art_in(Some(doc), a).or_else(|| effects::solid_art_in(Some(doc), a));
+                let art = effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a));
                 self.stats.three_d_built += usize::from(art.is_some());
                 three_d |= art.is_some();
                 art
@@ -1142,6 +1142,7 @@ mod tests {
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
             opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
             ink: Ink::Display,
             output: Affine::IDENTITY,
             plates: None,

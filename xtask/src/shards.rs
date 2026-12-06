@@ -2,10 +2,12 @@
 //! gate workflow): which workspace crates each shard tests, and the checks that keep the split
 //! complete.
 //!
-//! Each test shard builds and runs the tests of its own crates and what they depend on. The last
-//! shard runs the `cargo xtask ci` steps that are not tests. [`GROUPS`] names the crates of the
-//! first shards; every other workspace member goes to the [`Group::Rest`] shard, so a new crate is
-//! tested without a change here. [`check`] fails when a named crate is not a workspace member or
+//! In CI the gate's `build` job builds every shard's tests once and writes one nextest archive per
+//! shard (`cargo xtask ci archive`), and each shard runs its tests from its archive. Without an archive a shard builds and runs the tests of its own crates and what they
+//! depend on. The `cargo xtask ci` steps that are not tests run in the gate's `lint` leg
+//! (`cargo xtask ci checks`). [`GROUPS`] names the crates of the first shards; every other
+//! workspace member goes to the [`Group::Rest`] shard, so a new crate is tested without a change
+//! here. [`check`] fails when a named crate is not a workspace member or
 //! is named twice, when a group is empty, and when a crate's features in its shard differ from
 //! its features in `cargo test --workspace`. Cargo resolves features over the packages a command
 //! selects, so a feature that only another crate's dev-dependencies turn on is off in a shard
@@ -17,6 +19,11 @@
 //! with the pinned tests filtered out, so each of them runs once). The doctests and the i18n
 //! report run on part 1. A part runs its counted share and then its pinned tests, each with
 //! nextest's default thread count, and runs both even when the first fails.
+//!
+//! A [`Group::Targets`] shard can run a crate's library and binary tests ([`Targets::Units`]) while
+//! another shard runs its integration tests ([`Targets::Integration`]), so a shard that already
+//! builds that crate's library takes those tests without building the library's test harness. Each
+//! list of a shard is its own cargo command, and its doctests run with its library tests.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,14 +32,45 @@ use serde_json::Value;
 /// What one shard runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
-    /// The tests of these workspace crates (package names).
-    Crates(&'static [&'static str]),
     /// Part `k` (1-based) of a split's tests. Parts 1 to n of a split are consecutive shards.
     Part(&'static Split, usize),
+    /// The given test targets of each list of workspace crates (package names). A crate whose
+    /// [`Targets::Units`] run on one shard has its [`Targets::Integration`] run on another.
+    Targets(&'static [(Targets, &'static [&'static str])]),
     /// The tests of every workspace member no other group names.
     Rest,
-    /// The `cargo xtask ci` steps that are not tests.
-    Checks,
+}
+
+/// The test targets a shard builds and runs for a crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Targets {
+    /// The library, binary and integration tests.
+    All,
+    /// The library and binary tests.
+    Units,
+    /// The integration tests (`tests/`).
+    Integration,
+}
+
+impl Targets {
+    /// The target selection `cargo test` and `cargo nextest run` take.
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            Targets::All => &["--lib", "--bins", "--tests"],
+            Targets::Units => &["--lib", "--bins"],
+            // `--tests` would also take the library's and binaries' test harnesses (every target with `test = true`).
+            Targets::Integration => &["--test", "*"],
+        }
+    }
+
+    /// [`Targets::args`] as a shell would take them, for messages.
+    pub fn shown(self) -> &'static str {
+        match self {
+            Targets::All => "--lib --bins --tests",
+            Targets::Units => "--lib --bins",
+            Targets::Integration => "--test '*'",
+        }
+    }
 }
 
 /// Crates whose tests run on several shards, one [`Group::Part`] each.
@@ -70,14 +108,15 @@ pub static UI_EGUI: Split = Split {
     ],
 };
 
-/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length.
+/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
+/// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
+/// writes a shard's archive with the run's package and target selection.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
-    Group::Crates(&["vectorcraft-engine"]),
-    Group::Crates(&["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"]),
+    Group::Targets(&[(Targets::All, &["vectorcraft-engine"])]),
+    Group::Targets(&[(Targets::All, &["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"])]),
     Group::Rest,
-    Group::Checks,
 ];
 
 /// A workspace member, as `cargo metadata` gives it.
@@ -96,9 +135,28 @@ pub struct Member {
 
 /// What one shard runs, with its crates resolved; a shard of a [`Split`] carries its part.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Shard {
-    Tests(Vec<Member>, Option<Part>),
-    Checks,
+pub struct Shard {
+    pub runs: Vec<Run>,
+    pub part: Option<Part>,
+}
+
+/// One test run of a shard: the given targets of these crates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub targets: Targets,
+    pub crates: Vec<Member>,
+}
+
+impl Run {
+    /// A run of every test target of `crates`.
+    pub fn all(crates: Vec<Member>) -> Run {
+        Run { targets: Targets::All, crates }
+    }
+}
+
+/// The crates of `runs` whose library is tested there, which run their doctests on that shard.
+pub fn unit_crates(runs: &[Run]) -> Vec<Member> {
+    runs.iter().filter(|r| r.targets != Targets::Integration).flat_map(|r| r.crates.iter().cloned()).collect()
 }
 
 /// Part `index` (1-based) of `split`.
@@ -191,14 +249,15 @@ pub fn with_doctests(crates: &[Member]) -> Vec<Member> {
 }
 
 /// Each group of `groups` with its crates: a named crate must be a workspace member and named
-/// once, there must be exactly one [`Group::Rest`], and no test shard may be empty. A split's
-/// parts 1 to n must be consecutive shards, with at least two parts, and no test pinned twice.
+/// once, or with its [`Targets::Units`] on one shard and its [`Targets::Integration`] on another;
+/// there must be exactly one [`Group::Rest`], and no test shard may be empty. A split's parts 1
+/// to n must be consecutive shards, with at least two parts, and no test pinned twice.
 pub fn assign(groups: &[Group], members: &[Member]) -> Result<Vec<Shard>, String> {
     const WHERE: &str = "xtask/src/shards.rs › GROUPS";
-    let mut named: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut named: BTreeMap<&str, Vec<(usize, Targets)>> = BTreeMap::new();
     for (i, g) in groups.iter().enumerate() {
-        let names = match g {
-            Group::Crates(names) => *names,
+        let lists: Vec<(Targets, &[&str])> = match g {
+            Group::Targets(lists) => lists.to_vec(),
             Group::Part(split, k) => {
                 let n = split.parts();
                 if n < 2 {
@@ -221,20 +280,37 @@ pub fn assign(groups: &[Group], members: &[Member]) -> Result<Vec<Shard>, String
                         return Err(format!("`{name}` is pinned to two parts of shard {}'s split ({WHERE})", i + 1));
                     }
                 }
-                split.crates
+                vec![(Targets::All, split.crates)]
             }
-            Group::Rest | Group::Checks => continue,
+            Group::Rest => continue,
         };
-        if names.is_empty() {
+        if lists.iter().all(|(_, names)| names.is_empty()) {
             return Err(format!("shard {} names no crates ({WHERE})", i + 1));
         }
-        for name in names {
-            if !members.iter().any(|m| m.name == *name) {
-                return Err(format!("shard {} names `{name}`, which is not a workspace member ({WHERE})", i + 1));
+        for (targets, names) in lists {
+            for name in names {
+                if !members.iter().any(|m| m.name == *name) {
+                    return Err(format!("shard {} names `{name}`, which is not a workspace member ({WHERE})", i + 1));
+                }
+                let entries = named.entry(name).or_default();
+                // The one allowed second entry: the other half of a crate split into units and integration tests.
+                let halves =
+                    |a: Targets, b: Targets| matches!((a, b), (Targets::Units, Targets::Integration) | (Targets::Integration, Targets::Units));
+                match entries.as_slice() {
+                    [] => {}
+                    [(first, t)] if halves(*t, targets) && *first != i => {}
+                    [(first, _), ..] => return Err(format!("`{name}` is in shard {} and shard {} ({WHERE})", first + 1, i + 1)),
+                }
+                entries.push((i, targets));
             }
-            if let Some(first) = named.insert(name, i) {
-                return Err(format!("`{name}` is in shard {} and shard {} ({WHERE})", first + 1, i + 1));
-            }
+        }
+    }
+    for (name, entries) in &named {
+        if let [(i, t)] = entries.as_slice()
+            && *t != Targets::All
+        {
+            let other = if *t == Targets::Units { "integration" } else { "library and binary" };
+            return Err(format!("shard {} runs part of `{name}`'s tests, and no shard runs its {other} tests ({WHERE})", i + 1));
         }
     }
     let rests = groups.iter().filter(|g| **g == Group::Rest).count();
@@ -246,16 +322,24 @@ pub fn assign(groups: &[Group], members: &[Member]) -> Result<Vec<Shard>, String
         .iter()
         .enumerate()
         .map(|(i, g)| match g {
-            Group::Crates(names) => Ok(Shard::Tests(pick(&|m| names.contains(&m.name.as_str())), None)),
-            Group::Part(split, index) => Ok(Shard::Tests(pick(&|m| split.crates.contains(&m.name.as_str())), Some(Part { split, index: *index }))),
+            Group::Targets(lists) => Ok(Shard {
+                runs: lists
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .map(|(targets, names)| Run { targets: *targets, crates: pick(&|m| names.contains(&m.name.as_str())) })
+                    .collect(),
+                part: None,
+            }),
+            Group::Part(split, index) => {
+                Ok(Shard { runs: vec![Run::all(pick(&|m| split.crates.contains(&m.name.as_str())))], part: Some(Part { split, index: *index }) })
+            }
             Group::Rest => {
                 let rest = pick(&|m| !named.contains_key(m.name.as_str()));
                 if rest.is_empty() {
                     return Err(format!("shard {} takes the remaining crates, and there are none ({WHERE})", i + 1));
                 }
-                Ok(Shard::Tests(rest, None))
+                Ok(Shard { runs: vec![Run::all(rest)], part: None })
             }
-            Group::Checks => Ok(Shard::Checks),
         })
         .collect()
 }
@@ -324,16 +408,38 @@ pub fn names(crates: &[Member]) -> String {
     crates.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
+/// The crates of `runs` for messages, each run's targets after its crates unless it runs all of them.
+pub fn describe(runs: &[Run]) -> String {
+    runs.iter()
+        .map(|r| match r.targets {
+            Targets::All => names(&r.crates),
+            t => format!("{} ({})", names(&r.crates), t.shown()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The shards of this workspace after the checks in [`assign`] alone. A shard that runs its tests
+/// from an archive uses it: the archive's build already ran [`check`], and `cargo tree` would
+/// first download every dependency.
+pub fn assigned() -> Result<Vec<Shard>, String> {
+    assign(GROUPS, &members(&crate::metadata()?)?)
+}
+
 /// The shards of this workspace, after the checks in [`assign`] and [`feature_differences`].
 pub fn check() -> Result<Vec<Shard>, String> {
+    // The shared gate runs only the shards that test a crate a pull request reaches, by these
+    // lines, so a mismatch fails every shard instead of one test that selection may skip.
+    workflow_members(include_str!("../../.github/workflows/ci.yml"))?;
     let members = members(&crate::metadata()?)?;
     let shards = assign(GROUPS, &members)?;
     let workspace = tree_features(&tree(&["--workspace".to_owned()])?, &members);
     let mut differences = Vec::new();
     for (i, shard) in shards.iter().enumerate() {
-        if let Shard::Tests(crates, _) = shard {
-            let alone = tree_features(&tree(&select(crates))?, &members);
-            differences.extend(feature_differences(i + 1, crates, &workspace, &alone));
+        // Each run is its own cargo command, so cargo resolves features over that run's crates.
+        for r in &shard.runs {
+            let alone = tree_features(&tree(&select(&r.crates))?, &members);
+            differences.extend(feature_differences(i + 1, &r.crates, &workspace, &alone));
         }
     }
     if !differences.is_empty() {
@@ -348,122 +454,52 @@ pub fn check() -> Result<Vec<Shard>, String> {
     Ok(shards)
 }
 
+/// The lines of the `shard-members: |` block in `workflow`, trimmed.
+fn shard_members(workflow: &str) -> Vec<&str> {
+    let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
+    let Some(key) = lines.next() else { return Vec::new() };
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    lines.take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(str::trim).collect()
+}
+
+/// Checks that `workflow`'s `shard-members` block names each shard's crates as [`GROUPS`] does.
+fn workflow_members(workflow: &str) -> Result<(), String> {
+    let expected: Vec<String> = GROUPS
+        .iter()
+        .map(|g| match g {
+            Group::Part(split, _) => split.crates.join(" "),
+            // The selection names each crate on one line only, so a shard that runs a crate's
+            // integration tests leaves it off its line and relies on a crate there that
+            // depends on it (checked in the tests).
+            Group::Targets(lists) => {
+                lists.iter().filter(|(t, _)| *t != Targets::Integration).flat_map(|(_, c)| c.iter().copied()).collect::<Vec<_>>().join(" ")
+            }
+            Group::Rest => "(rest)".to_owned(),
+        })
+        .collect();
+    let found = shard_members(workflow);
+    if found != expected {
+        return Err(format!(
+            "shard-members in .github/workflows/ci.yml does not match xtask/src/shards.rs › GROUPS:\n  found:    {found:?}\n  expected: {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// `cargo xtask shards`: prints each shard's crates after [`check`], and returns the shards.
 pub fn run() -> Result<Vec<Shard>, String> {
     let shards = check()?;
     for (i, shard) in shards.iter().enumerate() {
-        match shard {
-            Shard::Tests(crates, part) => {
-                let share = part.map(|p| format!(", part {} of {}", p.index, p.split.parts())).unwrap_or_default();
-                println!("shard {}/{}: tests of {} crate(s): {}{share}", i + 1, shards.len(), crates.len(), names(crates))
-            }
-            Shard::Checks => println!("shard {}/{}: the other ci steps", i + 1, shards.len()),
-        }
+        let share = shard.part.map(|p| format!(", part {} of {}", p.index, p.split.parts())).unwrap_or_default();
+        println!("shard {}/{}: tests of {}{share}", i + 1, shards.len(), describe(&shard.runs))
     }
     println!("OK: every workspace member is tested on one shard, with the features `cargo test --workspace` gives it.");
     Ok(shards)
 }
 
-/// The shard `cargo xtask ci warm` builds alone, as an index into [`GROUPS`], from the gate's
-/// `GATE_SHARD` and `GATE_SHARDS`: `None` (every shard) when neither is set. Setting only one,
-/// a value that is not a number, a count other than the number of shards, or a shard out of range
-/// is an error.
-pub fn warm_only(shard: Option<&str>, count: Option<&str>) -> Result<Option<usize>, String> {
-    let (shard, count) = match (shard, count) {
-        (None, None) => return Ok(None),
-        (Some(shard), Some(count)) => (shard, count),
-        _ => return Err("ci warm: GATE_SHARD and GATE_SHARDS are set together or not at all".into()),
-    };
-    let number =
-        |key: &str, value: &str| -> Result<usize, String> { value.trim().parse().map_err(|_| format!("ci warm: {key} is `{value}`, not a number")) };
-    let (shard, count) = (number("GATE_SHARD", shard)?, number("GATE_SHARDS", count)?);
-    if count != GROUPS.len() {
-        return Err(format!(
-            "ci warm: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
-            GROUPS.len()
-        ));
-    }
-    if !(1..=count).contains(&shard) {
-        return Err(format!("ci warm: GATE_SHARD is {shard}, not 1 to {count}"));
-    }
-    Ok(Some(shard - 1))
-}
-
-/// What `cargo xtask ci warm` builds of `shards`: the indices of the test shards whose tests it
-/// builds, and whether it runs the checks shard's builds. With `only` (from [`warm_only`]) it
-/// builds that shard alone, and without it every shard. A split's later parts build nothing: they
-/// build the same tests as part 1, whose leg puts them in the cache.
-pub fn warm_plan(shards: &[Shard], only: Option<usize>) -> (Vec<usize>, bool) {
-    let mut tests = Vec::new();
-    let mut checks = false;
-    for (i, shard) in shards.iter().enumerate() {
-        if only.is_some_and(|k| k != i) {
-            continue;
-        }
-        match shard {
-            Shard::Checks => checks = true,
-            Shard::Tests(_, part) if part.is_some_and(|p| !p.is_first()) => {}
-            Shard::Tests(..) => tests.push(i),
-        }
-    }
-    (tests, checks)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn warm_builds_every_shard_unless_the_gate_names_one() {
-        let n = GROUPS.len().to_string();
-        assert_eq!(warm_only(None, None), Ok(None));
-        assert_eq!(warm_only(Some("1"), Some(&n)), Ok(Some(0)));
-        assert_eq!(warm_only(Some(&n), Some(&n)), Ok(Some(GROUPS.len() - 1)));
-        for (shard, count) in [(Some("1"), None), (None, Some(n.as_str())), (Some("0"), Some(n.as_str())), (Some("x"), Some(n.as_str()))] {
-            assert!(warm_only(shard, count).is_err(), "{shard:?} of {count:?}");
-        }
-        let past = (GROUPS.len() + 1).to_string();
-        assert!(warm_only(Some(&past), Some(&n)).is_err());
-        assert!(warm_only(Some("1"), Some(&past)).is_err());
-    }
-
-    #[test]
-    fn warm_builds_each_shard_of_the_plan() {
-        let ws = [m("a"), m("b")];
-        let shards = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), Group::Rest, Group::Checks], &ws).unwrap();
-        assert_eq!(warm_plan(&shards, None), (vec![0, 2], true));
-        assert_eq!(warm_plan(&shards, Some(0)), (vec![0], false));
-        assert_eq!(warm_plan(&shards, Some(1)), (vec![], false));
-        assert_eq!(warm_plan(&shards, Some(2)), (vec![2], false));
-        assert_eq!(warm_plan(&shards, Some(3)), (vec![], true));
-        // The real plan: every leg the gate names builds its own shard (a split's later part
-        // builds nothing), and the legs together, like a full warm, build every crate's tests
-        // once and the checks.
-        let real = assign(GROUPS, &members(&crate::metadata().unwrap()).unwrap()).unwrap();
-        let mut owned: Vec<&str> = real.iter().flat_map(owners).collect();
-        owned.sort_unstable();
-        let (mut legs, mut leg_checks) = (Vec::new(), 0);
-        for i in 0..GROUPS.len() {
-            let n = GROUPS.len().to_string();
-            let only = warm_only(Some(&(i + 1).to_string()), Some(&n)).unwrap();
-            let (tests, checks) = warm_plan(&real, only);
-            let want = match &real[i] {
-                Shard::Checks => (vec![], true),
-                Shard::Tests(_, Some(p)) if !p.is_first() => (vec![], false),
-                Shard::Tests(..) => (vec![i], false),
-            };
-            assert_eq!((tests.clone(), checks), want, "shard {}", i + 1);
-            legs.extend(tests);
-            leg_checks += usize::from(checks);
-        }
-        let (tests, checks) = warm_plan(&real, None);
-        assert!(checks);
-        assert_eq!(leg_checks, 1);
-        assert_eq!(tests, legs);
-        let mut built: Vec<&str> = tests.iter().flat_map(|&i| crates(&real[i])).collect();
-        built.sort_unstable();
-        assert_eq!(built, owned);
-    }
 
     fn m(name: &str) -> Member {
         Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
@@ -487,19 +523,16 @@ mod tests {
     }
 
     fn crates(shard: &Shard) -> Vec<&str> {
-        match shard {
-            Shard::Tests(c, _) => c.iter().map(|m| m.name.as_str()).collect(),
-            Shard::Checks => Vec::new(),
-        }
+        shard.runs.iter().flat_map(|r| r.crates.iter().map(|m| m.name.as_str())).collect()
     }
 
-    /// The crates of each shard that runs a crate's tests from the start: a part after the first
+    /// Each crate a shard tests from the start, with the targets it runs: a part after the first
     /// runs a share of the same tests, so it is counted with part 1.
-    fn owners(shard: &Shard) -> Vec<&str> {
-        match shard {
-            Shard::Tests(_, Some(p)) if !p.is_first() => Vec::new(),
-            _ => crates(shard),
+    fn owners(shard: &Shard) -> Vec<(&str, Targets)> {
+        if shard.part.is_some_and(|p| !p.is_first()) {
+            return Vec::new();
         }
+        shard.runs.iter().flat_map(|r| r.crates.iter().map(|m| (m.name.as_str(), r.targets))).collect()
     }
 
     /// The tests (binary ids and full names, in the order nextest lists them) that one `cargo nextest run` with
@@ -545,14 +578,14 @@ mod tests {
     #[test]
     fn a_split_runs_on_its_parts_in_a_row() {
         let ws = [m("a"), m("b")];
-        let shards = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), Group::Rest, Group::Checks], &ws).unwrap();
-        assert_eq!(shards.iter().map(crates).collect::<Vec<_>>(), [vec!["a"], vec!["a"], vec!["b"], vec![]]);
-        assert_eq!(shards[1], Shard::Tests(vec![m("a")], Some(Part { split: &SPLIT, index: 2 })));
+        let shards = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), Group::Rest], &ws).unwrap();
+        assert_eq!(shards.iter().map(crates).collect::<Vec<_>>(), [vec!["a"], vec!["a"], vec!["b"]]);
+        assert_eq!(shards[1], Shard { runs: vec![Run::all(vec![m("a")])], part: Some(Part { split: &SPLIT, index: 2 }) });
         let apart = assign(&[Group::Part(&SPLIT, 1), Group::Rest, Group::Part(&SPLIT, 2)], &ws).unwrap_err();
         assert!(apart.contains("not shards 1 to 2 in a row"), "{apart}");
         let missing = assign(&[Group::Part(&SPLIT, 2), Group::Rest], &ws).unwrap_err();
         assert!(missing.contains("shard 1 is part 2"), "{missing}");
-        let twice = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), Group::Crates(&["a"]), Group::Rest], &ws).unwrap_err();
+        let twice = assign(&[Group::Part(&SPLIT, 1), Group::Part(&SPLIT, 2), ALL_A, Group::Rest], &ws).unwrap_err();
         assert!(twice.contains("`a` is in shard 1 and shard 3"), "{twice}");
         const ONE: Split = Split { crates: &["a"], pinned: &[&[]] };
         assert!(assign(&[Group::Part(&ONE, 1), Group::Rest], &ws).unwrap_err().contains("not 2 or more"));
@@ -615,26 +648,53 @@ mod tests {
     #[test]
     fn the_rest_shard_takes_every_crate_no_group_names() {
         let ws = [m("a"), m("b"), m("c"), m("d")];
-        let shards = assign(&[Group::Crates(&["c"]), Group::Rest, Group::Checks], &ws).unwrap();
-        assert_eq!(shards.iter().map(crates).collect::<Vec<_>>(), [vec!["c"], vec!["a", "b", "d"], vec![]]);
-        assert_eq!(shards[2], Shard::Checks);
+        let shards = assign(&[Group::Targets(&[(Targets::All, &["c"])]), Group::Rest], &ws).unwrap();
+        assert_eq!(shards.iter().map(crates).collect::<Vec<_>>(), [vec!["c"], vec!["a", "b", "d"]]);
+    }
+
+    /// Every test target of `a`.
+    const ALL_A: Group = Group::Targets(&[(Targets::All, &["a"])]);
+    const UNITS: (Targets, &[&str]) = (Targets::Units, &["a"]);
+    const INTEGRATION: (Targets, &[&str]) = (Targets::Integration, &["a"]);
+
+    #[test]
+    fn a_crate_s_units_and_integration_tests_run_on_two_shards() {
+        let ws = [m("a"), m("b"), m("c")];
+        let shards = assign(&[Group::Targets(&[UNITS]), Group::Targets(&[(Targets::All, &["b"]), INTEGRATION]), Group::Rest], &ws).unwrap();
+        assert_eq!(shards[0], Shard { runs: vec![Run { targets: Targets::Units, crates: vec![m("a")] }], part: None });
+        assert_eq!(shards[1], Shard { runs: vec![Run::all(vec![m("b")]), Run { targets: Targets::Integration, crates: vec![m("a")] }], part: None });
+        assert_eq!(crates(&shards[2]), ["c"]);
+        assert_eq!(unit_crates(&shards[1].runs), [m("b")]);
+        let half = assign(&[Group::Targets(&[UNITS]), Group::Rest], &ws).unwrap_err();
+        assert!(half.contains("no shard runs its integration tests"), "{half}");
+        let other_half = assign(&[Group::Targets(&[INTEGRATION]), Group::Rest], &ws).unwrap_err();
+        assert!(other_half.contains("no shard runs its library and binary tests"), "{other_half}");
+        let with_all = assign(&[ALL_A, Group::Targets(&[INTEGRATION]), Group::Rest], &ws).unwrap_err();
+        assert!(with_all.contains("`a` is in shard 1 and shard 2"), "{with_all}");
+        let same_shard = assign(&[Group::Targets(&[UNITS, INTEGRATION]), Group::Rest], &ws).unwrap_err();
+        assert!(same_shard.contains("`a` is in shard 1 and shard 1"), "{same_shard}");
+        let units_twice = assign(&[Group::Targets(&[UNITS]), Group::Targets(&[UNITS]), Group::Rest], &ws).unwrap_err();
+        assert!(units_twice.contains("`a` is in shard 1 and shard 2"), "{units_twice}");
+        let third =
+            assign(&[Group::Targets(&[UNITS]), Group::Targets(&[INTEGRATION]), Group::Targets(&[INTEGRATION]), Group::Rest], &ws).unwrap_err();
+        assert!(third.contains("`a` is in shard 1 and shard 3"), "{third}");
     }
 
     #[test]
     fn a_crate_named_twice_or_unknown_fails() {
         let ws = [m("a"), m("b")];
-        let twice = assign(&[Group::Crates(&["a"]), Group::Crates(&["a"]), Group::Rest], &ws).unwrap_err();
+        let twice = assign(&[ALL_A, ALL_A, Group::Rest], &ws).unwrap_err();
         assert!(twice.contains("`a` is in shard 1 and shard 2"), "{twice}");
-        let unknown = assign(&[Group::Crates(&["z"]), Group::Rest], &ws).unwrap_err();
+        let unknown = assign(&[Group::Targets(&[(Targets::All, &["z"])]), Group::Rest], &ws).unwrap_err();
         assert!(unknown.contains("`z`, which is not a workspace member"), "{unknown}");
     }
 
     #[test]
     fn empty_groups_and_a_missing_or_second_rest_fail() {
         let ws = [m("a"), m("b")];
-        assert!(assign(&[Group::Crates(&[]), Group::Rest], &ws).unwrap_err().contains("names no crates"));
-        assert!(assign(&[Group::Crates(&["a", "b"]), Group::Rest], &ws).unwrap_err().contains("there are none"));
-        assert!(assign(&[Group::Crates(&["a"])], &ws).unwrap_err().contains("0 shards take the remaining crates"));
+        assert!(assign(&[Group::Targets(&[(Targets::All, &[])]), Group::Rest], &ws).unwrap_err().contains("names no crates"));
+        assert!(assign(&[Group::Targets(&[(Targets::All, &["a", "b"])]), Group::Rest], &ws).unwrap_err().contains("there are none"));
+        assert!(assign(&[ALL_A], &ws).unwrap_err().contains("0 shards take the remaining crates"));
         assert!(assign(&[Group::Rest, Group::Rest], &ws).unwrap_err().contains("2 shards take the remaining crates"));
     }
 
@@ -642,12 +702,22 @@ mod tests {
     fn every_workspace_member_is_tested_on_exactly_one_shard() {
         let ws = members(&crate::metadata().unwrap()).unwrap();
         let shards = assign(GROUPS, &ws).unwrap();
-        let mut tested: Vec<&str> = shards.iter().flat_map(owners).collect();
-        tested.sort_unstable();
+        let mut tested: BTreeMap<&str, Vec<Targets>> = BTreeMap::new();
+        for (name, targets) in shards.iter().flat_map(owners) {
+            tested.entry(name).or_default().push(targets);
+        }
+        for targets in tested.values_mut() {
+            targets.sort_unstable();
+        }
         let mut all: Vec<&str> = ws.iter().map(|m| m.name.as_str()).collect();
         all.sort_unstable();
-        assert_eq!(tested, all);
-        assert_eq!(shards.iter().filter(|s| **s == Shard::Checks).count(), 1);
+        assert_eq!(tested.keys().copied().collect::<Vec<_>>(), all);
+        for (name, targets) in &tested {
+            assert!(
+                *targets == [Targets::All] || *targets == [Targets::Units, Targets::Integration],
+                "`{name}` runs {targets:?}, not each test target once"
+            );
+        }
     }
 
     #[test]
@@ -682,5 +752,39 @@ geom v0.1.0 (/w/geom)|
             feature_differences(4, &[m("lib")], &workspace, &BTreeMap::new()),
             ["lib: features absent in shard 4, [default,synth] with the whole workspace"]
         );
+    }
+
+    #[test]
+    fn ci_names_the_crates_of_every_shard_for_test_selection() {
+        assert_eq!(workflow_members(include_str!("../../.github/workflows/ci.yml")), Ok(()));
+        assert!(workflow_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n").is_err());
+        let meta = crate::metadata().unwrap();
+        let deps: BTreeMap<&str, Vec<&str>> = meta["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap(), p["dependencies"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect()))
+            .collect();
+        let reaches = |from: &str, to: &str| {
+            let (mut seen, mut stack) = (BTreeSet::new(), vec![from]);
+            while let Some(c) = stack.pop() {
+                if c == to {
+                    return true;
+                }
+                if seen.insert(c) {
+                    stack.extend(deps.get(c).into_iter().flatten().copied());
+                }
+            }
+            false
+        };
+        for g in GROUPS {
+            let Group::Targets(lists) = g else { continue };
+            let named: Vec<&str> = lists.iter().filter(|(t, _)| *t != Targets::Integration).flat_map(|(_, c)| c.iter().copied()).collect();
+            for crate_ in lists.iter().filter(|(t, _)| *t == Targets::Integration).flat_map(|(_, c)| c.iter().copied()) {
+                assert!(named.iter().any(|n| reaches(n, crate_)), "no crate on the shard of `{crate_}`'s integration tests depends on it");
+            }
+        }
+        assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), ["a b", "(rest)"]);
+        assert!(shard_members("test-shards: 6\n").is_empty());
     }
 }

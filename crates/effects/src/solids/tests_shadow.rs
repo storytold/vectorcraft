@@ -356,7 +356,7 @@ fn the_shadow_cast_from_the_solids_drawn_is_the_shadow_of_solids_built_for_it() 
                     let (path, rule) = profile(&n).unwrap();
                     vec![Profile { path, rule, items: solid_paint_sources(&n).1, opacity: 1.0, scopes: vec![] }]
                 };
-                let (drawn, _) = art_for(None, &n, fx, &shapes).unwrap();
+                let (drawn, _) = art_for(None, &n, std::slice::from_ref(fx), &shapes, Build::Vector, &mut None).unwrap();
                 let p = crate::merged_params(&fx.id, &fx.params);
                 let (caster, settings, cast) = cast_shadow(&fx.id, &p, &shapes).unwrap().unwrap();
                 let alone = shadow::scoped_art(n.id, &caster, settings, cast, has_masks(&shapes));

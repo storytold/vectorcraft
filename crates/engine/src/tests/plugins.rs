@@ -1916,19 +1916,6 @@ fn refresh_takes_objects_in_definition_art() {
     assert_eq!(listed(&mut s), [kept.0]);
 }
 
-/// `CRAFT_PLUGIN_PAINTS_WASM=<folder>` saves a test live effect to try in the app
-/// (`stroke-width-test-effect.wasm`): it draws a triangle over the area 100,80–300,230 while its
-/// object's stroke is 5 pt wide, and hands the geometry back otherwise.
-#[test]
-fn stroke_width_test_effect() {
-    let Some(dir) = std::env::var_os("CRAFT_PLUGIN_PAINTS_WASM") else { return };
-    let triangle = PathData::single(SubPath::polyline(&[Point::new(100.0, 230.0), Point::new(300.0, 230.0), Point::new(200.0, 80.0)], true));
-    let manifest = r#"{"id":"org.example.strokewidth","name":"Stroke Width (test plug-in)","version":"1","kind":"effect",
-        "description":"Draws a triangle while the object's stroke is 5 pt wide.","params":{}}"#;
-    let src = tpl::when_given(manifest, tpl::Given::Input, r#""width":5.0"#, &json!({"objects": [{"path": triangle}]}).to_string());
-    std::fs::write(std::path::Path::new(&dir).join("stroke-width-test-effect.wasm"), wat::parse_str(src).unwrap()).unwrap();
-}
-
 /// A filter is given its objects' effect records and their strokes' join, cap and miter limit, and
 /// may return them. The records are admitted as effect.apply would admit them; one that isn't
 /// refuses the whole output, and nothing changes.
@@ -1976,26 +1963,6 @@ fn filters_set_effects_and_stroke_styles() {
         assert!(e.contains("objects[0].effects") && e.contains(why), "{name}: {e}");
         assert_eq!(s.doc().unwrap().doc, before, "{name}");
     }
-}
-
-/// `CRAFT_PLUGIN_FRAME_WASM=<folder>` saves a test filter to try in the app
-/// (`rough-frame-test-filter.wasm`): it adds a frame around 60,40–340,260 with a 6 pt stroke with
-/// round joins and caps, roughened by the Roughen effect.
-#[test]
-fn rough_frame_test_filter() {
-    let Some(dir) = std::env::var_os("CRAFT_PLUGIN_FRAME_WASM") else { return };
-    let frame = PathData::single(SubPath::polyline(
-        &[Point::new(60.0, 40.0), Point::new(340.0, 40.0), Point::new(340.0, 260.0), Point::new(60.0, 260.0)],
-        true,
-    ));
-    let ink = json!({"type": "solid", "color": {"model": "rgb", "r": 0.15, "g": 0.2, "b": 0.45}});
-    let out = json!({"objects": [{"name": "Frame", "path": frame, "fills": [],
-        "strokes": [{"paint": ink, "width": 6, "join": "round", "cap": "round"}],
-        "effects": [{"id": "distort.roughen", "params": {"size": 2, "detail": 8, "points": "smooth"}}]}]});
-    let manifest = r#"{"id":"org.example.frame","name":"Rough Frame (test plug-in)","version":"1","kind":"filter",
-        "description":"Adds a frame whose stroke is roughened by the Roughen effect.","params":{}}"#;
-    let src = tpl::returning(manifest, &out.to_string());
-    std::fs::write(std::path::Path::new(&dir).join("rough-frame-test-filter.wasm"), wat::parse_str(src).unwrap()).unwrap();
 }
 
 /// A filter keeps data with the document: it writes it with `documentData` in the same undo step as
@@ -2177,11 +2144,13 @@ fn plugins_folder_set_again_after_clearing_installs_its_plugins() {
     let mut s = session();
     let folder = json!({"key": "pluginsFolder", "value": dir.0.display().to_string()});
     run(&mut s, "prefs.set", folder.clone());
-    assert!(vectorcraft_plugins::registry::get(id).is_some(), "installed from the folder");
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed from the folder");
     run(&mut s, "plugin.remove", json!({"id": id}));
+    assert!(vectorcraft_plugins::registry::get(id).is_none());
     run(&mut s, "prefs.set", json!({"key": "pluginsFolder", "value": ""}));
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!(null), "a cleared folder loads nothing");
     run(&mut s, "prefs.set", folder);
-    assert!(vectorcraft_plugins::registry::get(id).is_some(), "installed again when the folder is set again");
+    assert_eq!(run(&mut s, "plugin.list", json!({}))["folder"]["loaded"], json!([id]), "installed again when the folder is set again");
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
@@ -2768,6 +2737,78 @@ fn stored_files_whose_reads_fail_leave_the_store_budget_to_the_others() {
     crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(crate::store::MAX_PLUGIN_STORE));
     assert!(installed, "the files whose reads failed used up the store's bytes");
     assert!(vectorcraft_plugins::registry::remove(id));
+}
+
+/// Sets the bytes the stored plug-ins of this thread's stores may read together, and puts the
+/// usual budget back when dropped, a failed assertion included.
+struct StoreBudget;
+
+impl StoreBudget {
+    fn set(bytes: u64) -> Self {
+        crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(bytes));
+        StoreBudget
+    }
+}
+
+impl Drop for StoreBudget {
+    fn drop(&mut self) {
+        crate::store::PLUGIN_STORE_BUDGET.with(|b| b.set(crate::store::MAX_PLUGIN_STORE));
+    }
+}
+
+/// The failure listed for each stored file of `folder`, as (file name, reason), sorted.
+fn stored_failures_in(folder: &std::path::Path) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = crate::store::failed_stored_plugins(folder)
+        .into_iter()
+        .map(|(p, why)| (p.file_name().unwrap().to_string_lossy().into_owned(), why))
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Once the stored plug-ins have used up the bytes a store may read, the stored files after them
+/// are listed as failed and are not installed.
+#[test]
+fn stored_plugins_past_the_store_budget_are_listed_as_failed() {
+    let (folder, first) = store_with("plugin-budget-used-up", "test.engine.budgetused.a");
+    for id in ["test.engine.budgetused.b", "test.engine.budgetused.c"] {
+        let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+        std::fs::write(folder.0.join(format!("{id}.wasm")), module).unwrap();
+    }
+    let len = std::fs::metadata(&first).unwrap().len();
+    let mut s = session();
+    {
+        let _budget = StoreBudget::set(len);
+        s.attach_plugin_store(folder.0.clone());
+    }
+    let installed: Vec<bool> =
+        ["a", "b", "c"].iter().map(|n| vectorcraft_plugins::registry::get(&format!("test.engine.budgetused.{n}")).is_some()).collect();
+    let failed = stored_failures_in(&folder.0);
+    for n in ["a", "b", "c"] {
+        vectorcraft_plugins::registry::remove(&format!("test.engine.budgetused.{n}"));
+    }
+    assert_eq!(installed, [true, false, false], "only the first file fits the budget");
+    let why = format!("the stored plug-ins hold more than {} bytes together", crate::store::MAX_PLUGIN_STORE);
+    let expected: Vec<(String, String)> = ["b", "c"].iter().map(|n| (format!("test.engine.budgetused.{n}.wasm"), why.clone())).collect();
+    assert_eq!(failed, expected);
+}
+
+/// A stored file longer than the bytes the store may still read is skipped and listed as failed.
+#[test]
+fn a_stored_plugin_larger_than_the_store_budget_is_skipped() {
+    let id = "test.engine.budgetsmall";
+    let (folder, module) = store_with("plugin-budget-small", id);
+    let len = std::fs::metadata(&module).unwrap().len();
+    let mut s = session();
+    {
+        let _budget = StoreBudget::set(len - 1);
+        s.attach_plugin_store(folder.0.clone());
+    }
+    let installed = vectorcraft_plugins::registry::remove(id);
+    assert!(!installed, "a file over the budget is not read");
+    let failed = stored_failures_in(&folder.0);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].1.contains(&format!("larger than {} bytes", len - 1)), "{failed:?}");
 }
 
 /// A stored file replaced after its module loaded, by one of the same length with the same modified
@@ -8090,6 +8131,19 @@ fn install_select_all_then_remove(s: &mut Session, id: &str) {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
 }
 
+/// Installs a filter `id` that calls `shape.rectangle` and then returns no objects.
+fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["shape.rectangle"]}}"#);
+    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "shape.rectangle")
+  (data (i32.const 0x2100) "{\22x\22:0,\22y\22:0,\22width\22:5,\22height\22:5}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 15) (i32.const 0x2100) (i32.const 34)))";
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
+    run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+}
+
 /// Runs the job of a run that [`FilterRun::begin_calls`] started as the web build's plug-in worker
 /// does, making each command call in `s` → its output.
 fn run_job_away(s: &mut Session, job: &cmd::plugin::FilterJob) -> Vec<u8> {
@@ -8157,6 +8211,40 @@ fn a_calling_run_made_away_from_the_session_that_ends_changes_nothing() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
     assert!(s.plugin_call("select.all", &json!({})).is_err(), "no run waits for a call");
     run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run made away from the session that ends after its calls changed the document advances `rollbacks`.
+/// A run whose calls only changed the selection or that ends before any call keeps the rollback count.
+#[test]
+fn an_ended_calling_run_advances_rollbacks_only_when_its_calls_changed_the_document() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.callsawayrollback";
+    let draw_id = "test.engine.callsawayrollbackdraw";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    install_draw_rectangle_then_remove(&mut s, draw_id);
+    let (a, _) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    for (plugin_id, called, changed_document) in [(draw_id, true, true), (id, true, false), (id, false, false)] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        let rollbacks = s.doc().unwrap().rollbacks;
+        let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": plugin_id})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        if called {
+            run_job_away(&mut s, &job);
+            assert_eq!(!std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc), changed_document, "the calls change only the intended state");
+            assert_ne!(s.doc().unwrap().selection.objects, vec![a], "the calls change the selection");
+        }
+        s.end_plugin_calls();
+        if changed_document {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "an ended run whose calls changed the document advances the rollback count");
+        } else if called {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "an ended run whose calls only changed the selection keeps the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "an ended run with no calls keeps the rollback count");
+        }
+    }
+    run(&mut s, "plugin.remove", json!({"id": draw_id}));
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 

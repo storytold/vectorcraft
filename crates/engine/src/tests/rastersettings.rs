@@ -99,6 +99,7 @@ fn a_white_background_makes_effect_images_opaque() {
     assert_eq!(clear.get_pixel(0, 0)[3], 0, "transparent by default");
     s.execute(C, &json!({"background": "white"})).unwrap();
     let white = effect_image(&s.doc().unwrap().doc);
+    assert_eq!(white.dimensions(), clear.dimensions(), "the same image, on white");
     assert!(white.pixels().all(|p| p[3] == 255), "every pixel is opaque");
     assert_eq!(white.get_pixel(0, 0).0, [255, 255, 255, 255]);
     // With a clipping mask, the white stays under the art only.
