@@ -84,13 +84,13 @@ fn reveal(path: &str) -> Result<(), String> {
 }
 
 /// The thread that waits for a process [`spawn_detached`] started; it returns the exit status.
-type Reaper = std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>;
+pub(crate) type Reaper = std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>;
 
 /// Starts `c` without the caller waiting for it. On Windows dropping the `Child` closes its handle,
 /// so there is no reaper. Elsewhere a thread waits for the process, so it is reaped when it ends
 /// instead of staying a zombie until the app exits. The thread starts first, so a process is never
 /// started without a waiter.
-fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<Option<Reaper>> {
+pub(crate) fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<Option<Reaper>> {
     #[cfg(windows)]
     let started = c.spawn().map(|_| None);
     #[cfg(not(windows))]
