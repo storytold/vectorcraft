@@ -510,11 +510,12 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                 Entry::new(Tab::Swatches, tl!("Swatches").to_owned()).icon(IconId::new("swatch-book")),
             ];
             Segmented::new("View", Bind::bound(&mut *tab), &tabs).show(ui);
-            // A stop's colour can come from the art, as from the Gradient panel's eyedropper.
-            if !feed.point {
-                let tip = tl!("Eyedropper: click the art to sample the stop's colour").to_owned();
-                filed.eyedropper |= DropperButton::new(tip, Bind::given(false)).show(ui).edit.value() == Some(&true);
-            }
+            let tip = if feed.point {
+                tl!("Eyedropper: click the art to sample the point's colour")
+            } else {
+                tl!("Eyedropper: click the art to sample the stop's colour")
+            };
+            filed.eyedropper |= DropperButton::new(tip.to_owned(), Bind::given(false)).show(ui).edit.value() == Some(&true);
             if *tab == Tab::Color {
                 let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode);
                 outside |= closed;
@@ -834,7 +835,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     if filed.eyedropper {
         dialogs.with(|host| host.cancel_by_id(ctx, id));
-        crate::panels::gradient::stop_eyedropper(app);
+        match target {
+            Target::Stop(..) => crate::panels::gradient::stop_eyedropper(app),
+            Target::Point(..) => crate::panels::gradient::point_eyedropper(app),
+        }
         return;
     }
     let updated = selected(app).filter(|target| owner.key.matches(app, target)).zip(app.session.gradient_edit_paints(!owner.key.fill).ok());
@@ -1720,6 +1724,91 @@ mod tests {
         let (p, _) = point(&app);
         assert_eq!((p.color.to_hex(), p.opacity, p.spread), ("#ff0000".to_string(), 0.4, 0.25));
         assert!(!is_open(&app));
+    }
+
+    fn point_sampling_panel() -> (crate::tests::panel_harness::Panel, NodeId, NodeId, usize) {
+        let mut app = app();
+        let target = app.session.active().unwrap().selection.objects[0];
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+        let index = app.session.selected_freeform_point().unwrap();
+        let source = app.run("shape.rectangle", json!({"x": 230, "y": 80, "width": 60, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"color": "#00aa5a", "keepModel": true})).unwrap();
+        app.run("select.set", json!({"ids": [target.0]})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+        let panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        (panel, target, NodeId(source), index)
+    }
+
+    fn arm_point_sample(panel: &mut crate::tests::panel_harness::Panel, index: usize) {
+        open_at(&mut panel.app(), index, Anchor::Screen(egui::pos2(200.0, 200.0)));
+        panel.frame();
+        panel.click("Eyedropper: click the art to sample the point's colour");
+        assert!(!is_open(&panel.app()));
+        assert_eq!(panel.app().session.tool_id(), "eyedropper");
+    }
+
+    fn click_sample_source(app: &mut VectorcraftApp) {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let view = app.view_info();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            let requests = app.session.pointer(&PointerEvent::new(kind, 250.0, 115.0), view).unwrap();
+            crate::canvas::apply_requests(app, Ok(requests));
+        }
+    }
+
+    fn node_fill(app: &VectorcraftApp, id: NodeId) -> Paint {
+        app.session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint()
+    }
+
+    #[test]
+    fn freeform_point_eyedropper_preserves_the_sample_model_and_undoes_once() {
+        let (mut panel, target, source, index) = point_sampling_panel();
+        let initial = node_fill(&panel.app(), target);
+        let source_fill = node_fill(&panel.app(), source);
+        let color = source_fill.color().unwrap();
+        assert!(matches!(color, Color::Rgb { .. }), "the source stores RGB in a CMYK document");
+        let points = |app: &VectorcraftApp| app.session.proxy_freeform(false).unwrap().0.points;
+        let mut expected = points(&panel.app());
+        assert_ne!(expected[index].color, color);
+
+        arm_point_sample(&mut panel, index);
+        click_sample_source(&mut panel.app());
+        assert_eq!(panel.app().session.tool_id(), "gradient");
+        expected[index].color = color;
+        assert_eq!(points(&panel.app()), expected, "only the point's color changes");
+        assert_eq!(node_fill(&panel.app(), source), source_fill);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(node_fill(&panel.app(), target), initial);
+    }
+
+    #[test]
+    fn freeform_point_eyedropper_cancels_and_skips_a_replaced_point() {
+        let (mut panel, target, source, index) = point_sampling_panel();
+        let initial = node_fill(&panel.app(), target);
+        let source_fill = node_fill(&panel.app(), source);
+
+        arm_point_sample(&mut panel, index);
+        let escape = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let ctx = ctx(&panel.app());
+        crate::tests::synthetic::key_frame(&mut panel.app(), &ctx, vec![escape]);
+        assert_eq!(panel.app().session.tool_id(), "gradient");
+        assert_eq!(node_fill(&panel.app(), target), initial);
+
+        arm_point_sample(&mut panel, index);
+        panel.app().run("paint.freeform.deletePoint", json!({"index": index})).unwrap();
+        let replacement = panel.app().run("paint.freeform.addPoint", json!({"at": [155, 150], "color": "#ffa000"})).unwrap();
+        assert_eq!(replacement["index"].as_u64(), Some(index as u64), "the replacement uses the old index");
+        let before_pick = node_fill(&panel.app(), target);
+        assert_eq!(panel.app().session.tool_id(), "eyedropper");
+        click_sample_source(&mut panel.app());
+        assert_eq!(panel.app().session.tool_id(), "gradient");
+        assert_eq!(node_fill(&panel.app(), target), before_pick);
+        assert_eq!(node_fill(&panel.app(), source), source_fill);
     }
 
     #[test]

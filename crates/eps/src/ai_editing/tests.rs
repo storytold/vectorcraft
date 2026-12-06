@@ -6682,12 +6682,12 @@ fn instances_the_data_cant_hold_are_written_as_their_art() {
 }
 
 /// Symbols whose art paints with a pattern, directly, through a nested symbol, in an opacity mask
-/// and through an inline graphic: their definitions hold the pattern fills as tiles cut to the shape (the reader keeps no
-/// symbol whose art paints with a pattern), and their instances are written as their art, whose
+/// and through an inline graphic: their definitions retain native pattern resources, and their
+/// instances are written as their art, whose
 /// pattern fills keep the document's placement as the canvas draws them, each with a warning. An
 /// instance of a symbol without pattern paint stays an instance.
 #[test]
-fn symbols_with_pattern_fills_are_defined_with_tiles_and_placed_as_art() {
+fn symbols_with_pattern_fills_keep_resources_and_place_as_art() {
     let mut doc = Document::new(200.0, 100.0);
     // Tiles that cover the shape, so its tiles cut to it draw its box.
     let dot = Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 8.0, 8.0), Color::BLACK));
@@ -6722,12 +6722,17 @@ fn symbols_with_pattern_fills_are_defined_with_tiles_and_placed_as_art() {
     let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(150.0, 10.0, 182.0, 42.0)), fill());
     doc.insert(Some(layer), usize::MAX, filled).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART) && out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERNS), "grid resources must not become tiles: {:?}", out.warnings);
     let back = read_back(&doc);
     let names: Vec<&str> = back.symbols.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Patch", "Outer", "Masked", "Plain", "Typed"]);
     let patch = &back.symbols[0].art;
-    assert!(matches!(patch.kind, NodeKind::Group { .. }), "the symbol's art is its tiles: {:?}", patch.kind);
+    assert!(
+        matches!(patch.kind, NodeKind::Path { .. }) && vectorcraft_doc::pattern::uses_pattern(patch, Some("Dots")),
+        "the symbol must retain its original pattern-filled path: {:?}",
+        patch.kind
+    );
     assert_eq!(instances(&back.symbols[1].art), 0, "the nested instance is its art");
     let kids = back.layers[0].children().unwrap();
     let kinds: Vec<bool> = kids.iter().map(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).collect();
@@ -6757,8 +6762,164 @@ fn symbols_with_pattern_fills_are_defined_with_tiles_and_placed_as_art() {
     same_lines(&boxes(&back), &boxes(&doc));
 }
 
+/// Original ruled tile shared by symbol art and an ordinary canvas object. The symbol's pattern
+/// and geometry are scaled together, as editing its art with Transform Pattern Tiles does.
+fn ruled_pattern_symbol(strokes: bool, tile_type: vectorcraft_doc::TileType, extent: f64) -> Document {
+    let mut doc = Document::new(240.0, 140.0);
+    let line =
+        Node::path(doc.alloc_id(), shapes::line((1.0, 5.0).into(), (9.0, 5.0).into()), Appearance::basic(Paint::None, solid(Color::BLACK), 2.0));
+    let mut tile = vectorcraft_doc::PatternDef::new("Rules", vec![Arc::new(line)]);
+    tile.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    tile.tile_type = tile_type;
+    doc.patterns.push(tile);
+    let fill = || Appearance::basic(Paint::Pattern { pattern: "Rules".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+    let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, extent, extent)), fill());
+    art.transform(Affine::scale(0.2), vectorcraft_doc::Scaling { strokes, patterns: true, ..Default::default() });
+    doc.symbols.push(Symbol { name: "Scaled".into(), art: Arc::new(art), dynamic: false });
+    let layer = doc.layers[0].id;
+    let one = instance(&mut doc, "Scaled", Affine::translate((20.0, 20.0)));
+    doc.insert(Some(layer), usize::MAX, one).unwrap();
+    let shared = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(125.0, 5.0, 225.0, 105.0)), fill());
+    doc.insert(Some(layer), usize::MAX, shared).unwrap();
+    doc
+}
+
+#[test]
+fn scaled_pattern_symbol_keeps_native_pattern_resources_in_editing_data() {
+    let small = ruled_pattern_symbol(true, vectorcraft_doc::TileType::Grid, 100.0);
+    let large = ruled_pattern_symbol(true, vectorcraft_doc::TileType::Grid, 200.0);
+    let (a, b) = (program(&small), program(&large));
+    eprintln!("pattern symbol editing bytes: {} -> {} for four times the tile area", a.len(), b.len());
+    let back = read_back(&small);
+    let art = &back.symbols.iter().find(|s| s.name == "Scaled").unwrap().art;
+    assert!(vectorcraft_doc::pattern::uses_pattern(art, Some("Rules")), "the symbol must retain pattern paint rather than one object per tile");
+    assert_eq!(a.matches("%AI3_BeginPattern: (Rules)").count(), 1);
+    assert!(b.len() < a.len() * 2, "editing data must not grow with every covered tile: {} -> {}", a.len(), b.len());
+    let tile = back.pattern("Rules").unwrap();
+    assert_eq!(tile.tile, small.patterns[0].tile);
+    assert_eq!(tile.art[0].geometric_bounds().unwrap().width(), 8.0);
+    let strokes: Vec<_> =
+        tile.art[0].appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(stroke) = i { Some(stroke.width) } else { None }).collect();
+    assert_eq!(strokes, [2.0], "the shared tile keeps its original stroke");
+}
+
+// Four editing-stream round trips and native raster probes cover the flag and fallback cases.
+#[test]
+fn scaled_pattern_symbol_new_instances_match_native_tile_stroke_weight() {
+    for strokes in [true, false] {
+        for tile_type in [vectorcraft_doc::TileType::Grid, vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }] {
+            let doc = ruled_pattern_symbol(strokes, tile_type, 100.0);
+            // Native rendering scales a 2pt pattern stroke to 0.4pt with its pattern affine,
+            // under either flag. The flag controls the selected object's own stroke separately.
+            let native = vectorcraft_testkit::raster::render_region(&doc, Rect::new(20.0, 20.0, 22.0, 22.0), 20.0);
+            let native_weight = (0..native.height).filter(|y| native.pixel(20, *y)[0] < 64).count();
+            assert!((6..=10).contains(&native_weight), "native weight={native_weight}, strokes={strokes}, {tile_type:?}");
+            let mut back = read_back(&doc);
+            // Place afresh from the editing stream's symbol definition, rather than measuring
+            // the already-expanded canvas instance or the file's native payload.
+            back.layers.clear();
+            let layer = back.add_layer(Some("New instance"));
+            let one = instance(&mut back, "Scaled", Affine::translate((20.0, 20.0)));
+            back.insert(Some(layer), usize::MAX, one).unwrap();
+            let placed = vectorcraft_testkit::raster::render_region(&back, Rect::new(20.0, 20.0, 22.0, 22.0), 20.0);
+            let weight = (0..placed.height).filter(|y| placed.pixel(20, *y)[0] < 64).count();
+            assert!((6..=10).contains(&weight), "editing symbol weight={weight}, native={native_weight}, strokes={strokes}, {tile_type:?}");
+        }
+    }
+}
+
+// Each case goes through the real editing stream and renderer: the mask stroke has to be
+// transformed as geometry even when writing its dictionary temporarily clears the tile clip.
+#[test]
+fn pattern_tile_fallback_preserves_affine_mask_stroke_weight() {
+    for matrix in
+        [Affine::scale(0.2), Affine::scale_non_uniform(0.2, 0.4), Affine::new([0.2, 0.0, 0.1, 0.2, 0.0, 0.0]), Affine::scale_non_uniform(-0.2, 0.2)]
+    {
+        let mut doc = ruled_pattern_symbol(true, vectorcraft_doc::TileType::BrickByRow { offset: 0.5 }, 100.0);
+        let white_line =
+            Node::path(doc.alloc_id(), shapes::line((1.0, 5.0).into(), (9.0, 5.0).into()), Appearance::basic(Paint::None, solid(Color::WHITE), 2.0));
+        let mut tile = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        tile.extras_mut().mask = Some(Box::new(OpacityMask { art: Arc::new(white_line), clip: true, invert: false, disabled: false, linked: true }));
+        doc.patterns[0].art = vec![Arc::new(tile)];
+        Arc::make_mut(&mut doc.symbols[0].art)
+            .transform(matrix * Affine::scale(5.0), vectorcraft_doc::Scaling { patterns: true, ..Default::default() });
+        // This fallback bakes the unsupported brick phase. Place on whole super-tile periods
+        // so the probe isolates stroke geometry, rather than that existing placement limitation.
+        doc.layers.clear();
+        let native_layer = doc.add_layer(Some("Native instance"));
+        let native_one = instance(&mut doc, "Scaled", Affine::translate((60.0, 40.0)));
+        doc.insert(Some(native_layer), usize::MAX, native_one).unwrap();
+        let bounds = doc.symbols[0].art.geometric_bounds().unwrap() + vectorcraft_geom::Vec2::new(60.0, 40.0);
+        let period_y = 10.0 * matrix.as_coeffs()[3].abs();
+        let region = Rect::new(bounds.x0, bounds.y0, bounds.x0 + 2.0, bounds.y0 + period_y);
+        let native = vectorcraft_testkit::raster::render_region(&doc, region, 20.0);
+        // Brick rows shift the line horizontally; select a visible native column and compare
+        // that same column after the editing-stream round trip.
+        let (column, native_weight) = (0..native.width)
+            .map(|x| (x, (0..native.height).filter(|y| native.pixel(x, *y)[0] < 64).count()))
+            .max_by_key(|(_, weight)| *weight)
+            .unwrap();
+        assert!(native_weight > 0 && native_weight < native.height as usize, "native mask stroke: {matrix:?}, {native_weight}");
+        let mut back = read_back(&doc);
+        back.layers.clear();
+        let layer = back.add_layer(Some("New instance"));
+        let one = instance(&mut back, "Scaled", Affine::translate((60.0, 40.0)));
+        back.insert(Some(layer), usize::MAX, one).unwrap();
+        let placed = vectorcraft_testkit::raster::render_region(&back, region, 20.0);
+        let weight = (0..placed.height).filter(|y| placed.pixel(column, *y)[0] < 64).count();
+        assert!(weight.abs_diff(native_weight) <= 2, "mask stroke {matrix:?}: editing={weight}, native={native_weight}");
+    }
+}
+
+#[test]
+fn pattern_definition_dictionary_is_scoped_away_from_its_symbol() {
+    let mut doc = ruled_pattern_symbol(true, vectorcraft_doc::TileType::Grid, 100.0);
+    // Definitions can hold freshly generated id-less art. Its dictionary must not consume the
+    // surrounding symbol's root entries just because these independent art scopes share id 0.
+    Arc::make_mut(&mut doc.patterns[0].art[0]).id = vectorcraft_doc::NodeId(0);
+    let art = (*doc.symbols[0].art).clone();
+    let other = square(&mut doc, Rect::new(25.0, 0.0, 30.0, 5.0), Color::BLACK);
+    let mut root = group(&mut doc, vec![art, other], false);
+    root.id = vectorcraft_doc::NodeId(0);
+    doc.symbols[0].art = Arc::new(root);
+    let back = read_back(&doc);
+    let symbol = back.symbols.iter().find(|s| s.name == "Scaled").expect("pattern art must not steal its symbol's declaration");
+    let mut uses = false;
+    vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |n| uses |= vectorcraft_doc::pattern::uses_pattern(n, Some("Rules")));
+    assert!(uses);
+}
+
+#[test]
+fn symbol_pattern_matrices_stay_readable_or_use_the_bounded_fallback() {
+    for scale in [0.00001, 0.0, 1e-9] {
+        let mut doc = ruled_pattern_symbol(true, vectorcraft_doc::TileType::Grid, 100.0);
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        for item in art.appearance.items.iter_mut() {
+            if let Paint::Pattern { xf, .. } = item.paint_mut() {
+                *xf = Affine::scale(scale);
+            }
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let back = read_back(&doc);
+        let symbol = back.symbols.iter().find(|s| s.name == "Scaled").expect("a bad paint matrix must not discard its symbol");
+        let mut paints = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |n| {
+            for item in &n.appearance.items {
+                if let Paint::Pattern { xf, .. } = item.paint() {
+                    paints.push(*xf);
+                }
+            }
+        });
+        if scale == 0.00001 {
+            assert_eq!(paints, [Affine::scale(scale)], "a small invertible affine must survive serialization");
+        } else {
+            assert!(paints.is_empty() && out.warnings.iter().any(|w| w == writer::PATTERN_PLACEMENT), "{:?}", out.warnings);
+        }
+    }
+}
+
 /// A symbol whose art paints with a pattern only through a brushed stroke, whose brush's art is
-/// filled with a pattern: the definition holds the tiles, and its instance is written as its art.
+/// filled with a pattern: the definition keeps that resource, and its instance is written as art.
 #[test]
 fn symbols_painting_patterns_through_brush_art_are_placed_as_art() {
     let mut doc = Document::new(200.0, 100.0);
@@ -6786,9 +6947,13 @@ fn symbols_painting_patterns_through_brush_art_are_placed_as_art() {
     doc.insert(Some(layer), usize::MAX, one).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::SYMBOL_ART), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
     let back = read_back(&doc);
     assert_eq!(back.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Brushed"]);
     assert_eq!(instances(&back.layers[0]), 0, "the instance is its art");
+    let mut pattern = false;
+    vectorcraft_doc::swatches::walk_with_masks(&back.symbols[0].art, &mut |n| pattern |= vectorcraft_doc::pattern::uses_pattern(n, Some("Dots")));
+    assert!(pattern, "indirect brush paint retains its pattern resource in the definition");
 }
 
 /// A symbol first defined from the drawn look of a group with a style, through a member's scatter
