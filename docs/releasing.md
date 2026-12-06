@@ -170,10 +170,14 @@ to the target triple, so host build scripts aren't affected.
 AppStream metainfo, the MIME type for VectorCraft documents, the icons and the licence files.
 
 **Document types.** The desktop entry's `MimeType` lists every format File › Open reads but PSD,
-PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF and HP-GL, so file managers list VectorCraft under Open With for them.
+PSB, `.ps` PostScript, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, CDR, CMX, PICT and
+`.pcraft`, so file managers list VectorCraft under Open With for them. DWG drawings and HP-GL plot
+files are listed too.
 `ai.storyteller.vectorcraft.mime.xml` declares the types that shared-mime-info lacks: VectorCraft
-documents and templates, `.ait` templates and Affinity files (`application/x-affinity`). An `.af`
-file gets the Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
+documents and templates, `.ait` templates, Affinity files (`application/x-affinity`), `.dws` and
+`.dwt` DWG files (subtypes of `image/vnd.dwg`), and `.plt`, `.hgl` and `.hpg` HP-GL plot files
+(`application/x-hpgl-plot`, a subtype of `application/vnd.hp-hpgl`). An `.af` file gets the
+Affinity type by its content, and `.afdesign` and `.afpub` files by their extension.
 A test keeps both files in step with the engine's `OPEN_EXTS`.
 
 The jobs run on `ubuntu-22.04`, the oldest GitHub-hosted image, so the binaries only need

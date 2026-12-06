@@ -689,11 +689,11 @@ pub const OPEN_EXTS: &[&str] = &[
 /// names of PNG, BMP and JPEG files (File › Open and Place still read them all). On Linux the desktop
 /// entry's EPS and JPEG types (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers
 /// offer VectorCraft for them.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
-/// `.pcraft` documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
+/// The packaging declares no type for PICT pictures, CGM files or layered raster `.pcraft` documents
+/// either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
     "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c",
-    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft", "dwg", "dws", "dwt",
+    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
