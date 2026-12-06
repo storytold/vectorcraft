@@ -648,11 +648,7 @@ fn paint_toolpaths(cx: &ContentPainterCx, rect: Rect, p: &Value) {
         p["mediaPaths"].as_array().into_iter().flatten().map(|path| path.as_array().into_iter().flatten().filter_map(point).collect()).collect();
     let travel: Vec<[(f64, f64); 2]> =
         p["mediaTravel"].as_array().into_iter().flatten().filter_map(|m| Some([point(m.get(0)?)?, point(m.get(1)?)?])).collect();
-    let bounds = p["bounds"].as_array().map(|b| b.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
-    let (right, bottom) = (bounds.get(2).copied().unwrap_or(1.0), bounds.get(3).copied().unwrap_or(1.0));
-    // Across, the whole media's width; along the feed, the cut's reach with a margin, up to the media's length.
-    let width = p["mediaWidth"].as_f64().unwrap_or(right).max(right).max(1.0);
-    let length = (bottom * 1.1).max(1.0).min(p["mediaLength"].as_f64().unwrap_or(f64::INFINITY).max(bottom));
+    let (width, length) = media_extent_mm(p, &travel);
     let scale = (f64::from(rect.width()) / width).min(f64::from(rect.height()) / length);
     let (w, h) = ((width * scale) as f32, (length * scale) as f32);
     let paper = Rect::from_min_size(pos2(rect.center().x - w / 2.0, rect.center().y - h / 2.0), egui::vec2(w, h));
@@ -672,6 +668,18 @@ fn paint_toolpaths(cx: &ContentPainterCx, rect: Rect, p: &Value) {
         shapes.push(egui::Shape::line(path.iter().copied().map(at).collect(), Stroke::new(medium, ink)));
     }
     cx.data_shapes(shapes);
+}
+
+/// The media the preview draws, mm: across, the whole media's width; along the feed, the farthest
+/// the cut or the head's travel reaches (HP-GL's travel starts at the media's bottom), with a
+/// margin, up to the media's length.
+fn media_extent_mm(p: &Value, travel: &[[(f64, f64); 2]]) -> (f64, f64) {
+    let bounds = p["bounds"].as_array().map(|b| b.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
+    let (right, bottom) = (bounds.get(2).copied().unwrap_or(1.0), bounds.get(3).copied().unwrap_or(1.0));
+    let reach = travel.iter().flatten().map(|&(_, y)| y).fold(bottom, f64::max);
+    let width = p["mediaWidth"].as_f64().unwrap_or(right).max(right).max(1.0);
+    let length = (reach * 1.1).max(1.0).min(p["mediaLength"].as_f64().unwrap_or(f64::INFINITY).max(reach));
+    (width, length)
 }
 
 #[cfg(test)]

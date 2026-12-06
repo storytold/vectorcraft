@@ -277,3 +277,14 @@ fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
     assert!(fields(&app.borrow()).get(TRANSCRIPT).is_none());
 }
+
+#[test]
+fn the_preview_media_reaches_the_travel_from_hp_gl_s_origin() {
+    // A 25 mm cut near the top of 1,000 mm media: HP-GL's travel starts at the media's bottom.
+    let preview = json!({"bounds": [0.0, 0.0, 25.0, 25.0], "mediaWidth": 300.0, "mediaLength": 1000.0});
+    let travel = [[(0.0, 1000.0), (0.0, 0.0)]];
+    assert_eq!(media_extent_mm(&preview, &travel), (300.0, 1000.0));
+    // Without travel past the cut, the media ends a margin below it.
+    let (_, length) = media_extent_mm(&preview, &[]);
+    assert!((length - 27.5).abs() < 1e-9, "{length}");
+}
