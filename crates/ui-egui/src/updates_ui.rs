@@ -30,6 +30,8 @@ pub(crate) struct Runtime {
     /// The passes left before the check at start begins: `None` while it is off (tests) or once it
     /// has begun. The desktop app turns it on.
     startup_wait: Option<u8>,
+    /// The egui pass number of the last frame the window laid out while the startup wait runs.
+    drawn_frame: Option<u64>,
     /// The egui pass number of the last frame the startup wait counted.
     counted_frame: Option<u64>,
     /// Whether a modal update dialog was open in the last pass.
@@ -41,7 +43,14 @@ impl Runtime {
     /// The runtime `identity` uses: a nightly keeps no updater at all, so no check, download,
     /// install or record can start from it.
     fn for_identity(identity: crate::os_window::LaunchIdentity) -> Self {
-        Self { updater: None, allowed: app_updates_allowed_for(identity), startup_wait: None, counted_frame: None, was_modal: false }
+        Self {
+            updater: None,
+            allowed: app_updates_allowed_for(identity),
+            startup_wait: None,
+            drawn_frame: None,
+            counted_frame: None,
+            was_modal: false,
+        }
     }
 
     /// The updater, built on the first call in a build that allows one; `None` in a nightly.
@@ -130,6 +139,18 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
+/// The window laid out a frame: while the check at start waits, the first pass of the frame is
+/// noted for the next [`tick`] to count, and another pass is asked for.
+pub(crate) fn frame_drawn(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.updates_rt.startup_wait.is_some() && ctx.current_pass_index() == 0 {
+        app.updates_rt.drawn_frame = Some(ctx.cumulative_pass_nr());
+        ctx.request_repaint();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx);
+}
+
 /// Before the shell pass: the updater works, and puts its startup prompt on the host, which must
 /// happen before `DialogHost::run`.
 pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -140,10 +161,12 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
             return;
         }
         if let Some(left) = app.updates_rt.startup_wait {
-            // Only the first pass of each new frame counts: a discarded layout pass, and another
-            // call in a frame already counted, leave the wait as it is.
-            let frame = ctx.cumulative_pass_nr();
-            if ctx.current_pass_index() == 0 && app.updates_rt.counted_frame != Some(frame) {
+            // Only a frame the window laid out counts ([`frame_drawn`]), each one once: a logic
+            // pass of a hidden window, and another call after a frame was counted, leave the wait
+            // as it is.
+            if let Some(frame) = app.updates_rt.drawn_frame
+                && app.updates_rt.counted_frame != Some(frame)
+            {
                 app.updates_rt.counted_frame = Some(frame);
                 if left == 0 {
                     app.updates_rt.startup_wait = None;
@@ -152,8 +175,6 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     }
                 } else {
                     app.updates_rt.startup_wait = Some(left - 1);
-                    // Each counted frame asks for another pass while startup waits.
-                    ctx.request_repaint();
                 }
             }
         }
@@ -375,16 +396,18 @@ mod tests {
             }
         }
         assert!(warmed, "empty passes kept asking for more");
-        for pass in 0..STARTUP_CHECK_PASSES {
-            // A second call in the same frame, as a logic-only update makes, does not count.
+        // Each pass ticks, as the window's logic does, and then lays out the frame. A tick counts
+        // the frame laid out before it; a second tick in the same pass does not count it again.
+        for pass in 0..=STARTUP_CHECK_PASSES {
             assert!(
                 wants_next_pass(&mut |ctx| {
                     tick(&mut app, ctx);
                     tick(&mut app, ctx);
+                    frame_drawn(&mut app, ctx);
                 }),
                 "pass {pass} asked for no further pass"
             );
-            assert_eq!(app.updates_rt.startup_wait, Some(STARTUP_CHECK_PASSES - pass - 1), "pass {pass} counted wrongly");
+            assert_eq!(app.updates_rt.startup_wait, Some(STARTUP_CHECK_PASSES - pass), "pass {pass} counted wrongly");
         }
         // Nothing started a thread yet, so no answer can be on its way.
         assert!(matches!(signal.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the check asked early");
@@ -410,7 +433,11 @@ mod tests {
         assert!(app.updates_rt.startup_wait.is_some(), "the first frame ended the wait");
         let paths = craft::update::Paths::under(&update_root("early"));
         std::fs::create_dir_all(paths.logs()).unwrap();
-        std::fs::write(paths.logs().join("self-update-error.txt"), "installation failed").unwrap();
+        let record = paths.logs().join("self-update-error.txt");
+        std::fs::write(&record, "installation failed").unwrap();
+        // A record older than the running program counts as stale; date it after the program.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&record).unwrap().set_modified(later).unwrap();
         check(&mut app).unwrap();
         assert!(app.updates_rt.startup_wait.is_none(), "the check left the wait running");
         // A requested check reports `Checking` over the recorded failure, and the dialog shows
@@ -419,7 +446,16 @@ mod tests {
         for _ in 0..(STARTUP_CHECK_PASSES * 2) {
             tick(&mut app, &ctx);
         }
-        app.updates_rt.updater = None;
+        // The check read the recorded failure, and kept its reason for the next offer's prompt.
+        assert!(!record.exists(), "the check left the recorded failure unread");
+        let mut updater = app.updates_rt.updater.take().unwrap();
+        offer_and_wait(&mut updater, release_99());
+        assert!(
+            updater.status_message().is_some_and(|m| m.contains("installation failed")),
+            "the offer's prompt does not say why the last update failed: {:?}",
+            updater.status_message()
+        );
+        drop(updater);
         assert!(signal.iter().count() >= 1, "the check asked for no release");
     }
 
@@ -446,6 +482,30 @@ mod tests {
         assert_eq!(app.updates_rt.startup_wait, left);
         assert!(matches!(repaints.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "logic ticks requested a repaint");
         assert!(app.updates_rt.updater.is_none(), "logic ticks started the updater");
+    }
+
+    /// Passes of a hidden window, which run the logic and lay out no frame, leave the startup
+    /// wait as it is.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hidden_window_passes_do_not_count_toward_the_startup_wait() {
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt = Runtime::for_identity(crate::os_window::LaunchIdentity::Stable);
+        app.set_startup_update_check(true);
+        let ctx = crate::testing::ui_context();
+        let pass = |work: &mut dyn FnMut(&egui::Context)| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| work(ui.ctx()));
+            out.textures_delta.clear();
+        };
+        pass(&mut |ctx| {
+            tick(&mut app, ctx);
+            frame_drawn(&mut app, ctx);
+        });
+        for _ in 0..(STARTUP_CHECK_PASSES * 4) {
+            pass(&mut |ctx| tick(&mut app, ctx));
+        }
+        assert_eq!(app.updates_rt.startup_wait, Some(STARTUP_CHECK_PASSES - 1), "hidden passes counted as drawn frames");
+        assert!(app.updates_rt.updater.is_none(), "hidden passes started the check at start");
     }
 
     /// With the check at start off, no number of passes starts one.
