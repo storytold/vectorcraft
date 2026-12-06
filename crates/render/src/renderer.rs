@@ -163,9 +163,6 @@ impl Renderer {
     ) -> Rendered<P> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        if !opts.three_d_draft {
-            crate::placed_document::draft_ended();
-        }
         self.render_as(doc, width, height, view, opts, false, 1, patch)
     }
 

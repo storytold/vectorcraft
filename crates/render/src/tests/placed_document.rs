@@ -260,9 +260,14 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
     let second = r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
     assert_eq!(reads(), before + 1, "a later frame of the draft does not read it again");
     assert!(first == second, "both frames draw the preview");
-    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
+    Renderer::new().render(&preview_only_doc("draft-3d-other"), 100, 100, Affine::IDENTITY, &draft_opts(false, false));
     r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
-    assert_eq!(reads(), before + 2, "the next draft tries the file again");
+    assert_eq!(reads(), before + 1, "a frame of another document does not end this draft");
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    assert_eq!(reads(), before + 1, "another renderer drawing the same draft does not read it again");
+    Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(false, false));
+    r.render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true));
+    assert_eq!(reads(), before + 2, "the next draft tries the file again, after another renderer drew the end");
 }
 
 /// How many times the draft tests tried to read `draft-3d-missing` again.

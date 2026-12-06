@@ -603,19 +603,12 @@ fn draft_sensitive(key: &str, e: &vectorcraft_doc::placed_document::ReadDocument
     can
 }
 
-/// The files a draft could not read again, by key and linked path: tried once a draft, and again
-/// after a frame that is not a draft ([`draft_ended`]) or when the link changes. A draft adds at
-/// most one entry for each placed link it draws.
+/// The files a draft could not read again, by key and linked path, shared by every renderer so
+/// that a draft drawn by several (a canvas worker, the UI thread, a sampler) tries each once. An
+/// entry is forgotten when a frame that is not a draft draws that placed file, or when the link
+/// changes; a frame that does not draw it leaves it in place. A draft adds at most one entry for
+/// each placed link it draws.
 static DRAFT_UNREAD: LazyLock<Mutex<HashSet<(String, String)>>> = LazyLock::new(Default::default);
-
-/// Forget every file a draft could not read: called for each frame that is not a draft, so that
-/// the next draft tries them again, also the links that frame does not draw.
-pub(crate) fn draft_ended() {
-    let mut unread = lock(&DRAFT_UNREAD);
-    if !unread.is_empty() {
-        unread.clear();
-    }
-}
 
 /// The [`DRAFT_UNREAD`] entry of placed document `p`.
 fn unread_key(p: &PlacedDocument) -> (String, String) {
