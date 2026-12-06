@@ -200,7 +200,8 @@ fn send(app: &mut VectorcraftApp, id: &str, event: Value) {
         Ok(v) => {
             view.panel = v.get("panel").cloned().unwrap_or(Value::Null);
             let before = std::mem::take(&mut view.values);
-            given_values(&view.panel, &before, &mut view.values, 0);
+            let mut budget = MAX_ITEMS;
+            given_values(&view.panel, &before, &mut view.values, 0, &mut budget);
             view.error = None;
         }
         Err(e) => view.error = Some(e),
@@ -263,10 +264,15 @@ fn selection_event(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str) {
 /// another type, a choice it doesn't offer, any value for an `int` whose bounds hold no whole
 /// number) is passed over. A field the answer no longer has keeps no value. Only the fields the
 /// panel draws have values: those of the five field types, in rows and groups (folded or not), and
-/// none inside an item of a type it doesn't draw.
-fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize) {
+/// none inside an item of a type it doesn't draw, nor past the [`MAX_ITEMS`] the panel takes
+/// (`budget`, counted as [`Fields::items`] counts them).
+fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<String, Value>, depth: usize, budget: &mut usize) {
     let Some(items) = panel.get("items").and_then(Value::as_array) else { return };
-    for item in items.iter().take(MAX_ITEMS) {
+    for item in items {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
         let shown = |v: &&Value| shows(item, v);
         let field = matches!(item.get("type").and_then(Value::as_str), Some("bool" | "string" | "number" | "int" | "choice"));
         if field
@@ -276,7 +282,25 @@ fn given_values(panel: &Value, before: &Map<String, Value>, values: &mut Map<Str
             values.insert(id.to_string(), v);
         }
         if depth < MAX_DEPTH && matches!(item.get("type").and_then(Value::as_str), Some("row" | "group")) {
-            given_values(item, before, values, depth + 1);
+            given_values(item, before, values, depth + 1, budget);
+        }
+    }
+}
+
+/// Counts against `budget` the items of `items` and of the rows and groups in them, as
+/// [`Fields::items`] would draw them: for a folded group, whose items the panel takes but doesn't
+/// draw.
+fn skip_items(items: &[Value], depth: usize, budget: &mut usize) {
+    for item in items {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        if depth < MAX_DEPTH
+            && matches!(item.get("type").and_then(Value::as_str), Some("row" | "group"))
+            && let Some(inner) = item.get("items").and_then(Value::as_array)
+        {
+            skip_items(inner, depth + 1, budget);
         }
     }
 }
@@ -599,9 +623,16 @@ impl Fields<'_> {
                 let items = it.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
                 let group = if id.is_empty() { label.clone() } else { id.to_string() };
                 let mut open = self.groups.get(&group).copied().unwrap_or_else(|| it.get("open").and_then(Value::as_bool).unwrap_or(true));
+                let mut drawn = false;
                 Section::new(label).id_salt((self.panel.to_string(), "group", group.clone())).open(Bind::bound(&mut open)).show(ui, |ui, _| {
+                    drawn = true;
                     self.items(ui, &items, depth + 1);
                 });
+                // Folded, its items still count, so the items after it are the ones the panel
+                // takes values from ([`given_values`]).
+                if !drawn {
+                    skip_items(&items, depth + 1, self.budget);
+                }
                 self.groups.insert(group, open);
             }
             _ => {}

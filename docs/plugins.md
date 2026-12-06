@@ -340,10 +340,12 @@ own.
   runs a plug-in, a script or an action, or undoes. A manifest that names one is refused when it is installed. An
   answer whose commands include one its list doesn't name, or whose arguments name a file, a folder or a plug-in, runs
   none of them. The commands run as one `command.batch` with `fileAccess: false`: one undo step, and when one fails
-  all of them are rolled back and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
+  all of them are rolled back, with what they changed outside the documents (paint defaults, a command's options for
+  its next run), and the panel keeps what it kept. The batch is journaled, not the event, so replaying the
   journal needs no plug-in, and its entry keeps `fileAccess: false`, so the replay reads no file either. The app passes the view's active artboard with each event, so a command that
-  acts on the active artboard (`select.allOnArtboard`, for one) acts on that artboard. A command can't refer to the results of the ones before it; those that make art select
-  it, so the next one acts on it. `plugin.panelEvent` runs on its own: as a step of a `command.batch` or an action it
+  acts on the active artboard (`select.allOnArtboard`, for one) acts on that artboard. A command can't refer to the results of the ones before it; most commands that make art
+  select it, so the next one acts on it, but not all (`brush.freehand` leaves its shape unselected unless
+  `keepSelected` is true), so what a command acts on depends on what the one before it left selected. `plugin.panelEvent` runs on its own: as a step of a `command.batch` or an action it
   is refused, and so is an answer with commands while a filter's run holds the documents.
 - **Window › Plug-ins** lists the installed panels as panel `plugin:<id>`. Its items work as the Window menu's other
   panel items do (`window.panel {"panel": "plugin:<id>", "toggle": true}`): checked while the panel shows, an item
@@ -1683,8 +1685,10 @@ functions.
 
 [`crates/plugins/example-panel`](../crates/plugins/example-panel) is a complete [panel](#panels), **CSV Rows**: its file
 field hands it a CSV file, and its Place Text button makes a text variable and a text frame bound to it for each of
-the file's columns and a data set for each of its rows (`variable.define`, `text.create`, `variable.bind`,
-`dataset.new`, `dataset.select`); Previous Row and Next Row step the document through the rows (`dataset.prev`,
+the file's text columns and a data set for each of its rows (`variable.define`, `text.create`, `variable.bind`,
+`dataset.new`, `dataset.select`). A first column headed `Name` names the rows and is no text column, and neither is
+a column with an empty header or one starting with `#`, `@` or `%` (visibility, image and graph variables); Place
+Text makes no frame for them. Previous Row and Next Row step the document through the rows (`dataset.prev`,
 `dataset.next`), one undo step per click. Its manifest names those commands in `commandAllowlist`, so installing it
 asks for `ui.panel` and `commands` and lists them. It reads nothing of the document, so Place Text always makes new
 variables and data sets: in a document that already has one with the same name, the click runs nothing and the panel

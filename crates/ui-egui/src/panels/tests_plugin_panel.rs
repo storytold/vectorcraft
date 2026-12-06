@@ -559,6 +559,33 @@ fn a_value_a_field_cannot_show_is_not_sent() {
     assert_eq!(values(&app), json!({}));
 }
 
+const CROWDED: &str = "test.ui.crowded";
+
+fn draw_crowded(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(CROWDED));
+}
+
+/// A field past the 500 items a panel takes, counted through rows and groups, folded ones included,
+/// is not sent.
+#[test]
+fn a_field_past_the_items_a_panel_takes_is_not_sent() {
+    let mut app = app_with_rect();
+    // The button, the folded group, its field, the row and its 496 lines are the 500.
+    let texts: Vec<Value> = (0..496).map(|i| json!({"type": "text", "text": format!("Line {i}")})).collect();
+    let items = json!([
+        {"type": "button", "id": "go", "label": "Go"},
+        {"type": "group", "label": "Folded", "open": false, "items": [{"type": "string", "id": "note", "label": "Note", "value": "x"}]},
+        {"type": "row", "items": texts},
+        {"type": "bool", "id": "hidden", "label": "Hidden", "value": true},
+    ]);
+    install(&mut app, CROWDED, &json!({"panel": {"items": items}}));
+    app.run("window.pluginPanel", json!({"id": CROWDED})).unwrap();
+    let panel = Panel::new(app, draw_crowded);
+    assert_eq!(panel.app().ui.plugin_panels[CROWDED].error, None);
+    let values = Value::Object(panel.app().ui.plugin_panels[CROWDED].values.clone());
+    assert_eq!(values, json!({"note": "x"}), "the folded group's field is sent, the one past the limit is not");
+}
+
 const SHOWN: &str = "test.ui.shown";
 
 fn draw_shown(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
