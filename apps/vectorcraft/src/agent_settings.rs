@@ -24,14 +24,7 @@ const MAX_SETTINGS_FILE: u64 = 64 * 1024;
 /// saved as true: off by default, for a file from before the setting and for a value that isn't
 /// true or false.
 pub fn read_agents(dir: &Path) -> (AgentSettings, bool) {
-    parse_agents(read_text(dir).as_deref())
-}
-
-/// [`read_agents`] of the file's text (`None`: no file, or one that can't be read).
-fn parse_agents(text: Option<&str>) -> (AgentSettings, bool) {
-    let Some(Value::Object(saved)) = text.and_then(|text| serde_json::from_str::<Value>(text).ok()) else {
-        return (AgentSettings::default(), false);
-    };
+    let Some(saved) = read_saved(dir) else { return (AgentSettings::default(), false) };
     let connect_agents = saved.get(CONNECT_AGENTS).and_then(Value::as_bool).unwrap_or(false);
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
@@ -49,32 +42,35 @@ fn parse_agents(text: Option<&str>) -> (AgentSettings, bool) {
 /// The key of “Let AI agents use this window”: without the suite's `AI-MCP` flag, agents may use the open window.
 const CONNECT_AGENTS: &str = "connectAgents";
 
-/// The settings file's text in `dir`; `None` when there is none or it can't be read.
-fn read_text(dir: &Path) -> Option<String> {
+/// The saved JSON object in `dir`; `None` when there is none or it can't be read.
+fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
     let file = std::fs::File::open(dir.join(SETTINGS_FILE)).ok()?;
     let mut text = String::new();
     if file.take(MAX_SETTINGS_FILE + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MAX_SETTINGS_FILE {
         return None;
     }
-    Some(text)
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(saved)) => Some(saved),
+        _ => None,
+    }
 }
 
-/// The agent settings in `dir` now ([`read_agents`]), and a reader that reads them again only when
-/// the file's text changed since the last read (another window saved them), `None` otherwise. The
-/// time stamp is taken before the text is read, so a save in between is read on the next call.
+/// The agent settings in `dir` now ([`read_agents`]), and a reader that returns them again only when
+/// they changed since the last read (another window saved them), `None` otherwise. The time stamp is
+/// taken before the file is read, so a save in between is read on the next call.
 // The desktop follows saves of other windows; `vectorcraft-cli` reads the file on every call.
 #[allow(dead_code)]
 pub fn read_and_follow(dir: &Path) -> ((AgentSettings, bool), impl Fn() -> Option<(AgentSettings, bool)> + use<>) {
-    // A save shows as a new time stamp, so the text is read only then, not on every pass. On a file
+    // A save shows as a new time stamp, so the file is read only then, not on every pass. On a file
     // system with coarse time stamps (1 s or 2 s), a second save within the same tick keeps the
     // stamp, also with the same length (a revoke that shortens a folder): while the file is younger
-    // than a few such ticks, its text is read and compared on every call too.
+    // than a few such ticks, it is read and its settings compared on every call too.
     const COARSE_TICKS: std::time::Duration = std::time::Duration::from_secs(5);
     fn modified(dir: &Path) -> Option<std::time::SystemTime> {
         std::fs::metadata(dir.join(SETTINGS_FILE)).and_then(|m| m.modified()).ok()
     }
-    let seen = std::cell::RefCell::new((modified(dir), read_text(dir)));
-    let now = parse_agents(seen.borrow().1.as_deref());
+    let seen = std::cell::RefCell::new((modified(dir), read_agents(dir)));
+    let now = seen.borrow().1.clone();
     let dir = dir.to_path_buf();
     let reload = move || {
         let stamp = modified(&dir);
@@ -85,12 +81,12 @@ pub fn read_and_follow(dir: &Path) -> ((AgentSettings, bool), impl Fn() -> Optio
             return None;
         }
         seen.0 = stamp;
-        let text = read_text(&dir);
-        if text == seen.1 {
+        let read = read_agents(&dir);
+        if read == seen.1 {
             return None;
         }
-        seen.1 = text;
-        Some(parse_agents(seen.1.as_deref()))
+        seen.1 = read.clone();
+        Some(read)
     };
     (now, reload)
 }
