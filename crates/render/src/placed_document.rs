@@ -181,6 +181,12 @@ pub(crate) fn mark_unkept(key: &str, step: f64) {
     }
 }
 
+/// Record that a draft can change the art of file `key`, as when a read of it found so.
+#[cfg(test)]
+pub(crate) fn mark_draft_sensitive(key: &str) {
+    lock(&DRAFT_SENSITIVE).insert(key.to_string(), true);
+}
+
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point, made here and now.
 #[cfg(test)]
 pub(crate) fn bitmap(object: &PlacedDocument, blob: &ImageBlob, step: f64, mark_undecoded_images: bool) -> Option<Pixmap> {
@@ -609,7 +615,13 @@ impl Renderer {
             return;
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
-        let Some(e) = read_placed(p, blob) else {
+        // A draft draws the file exactly, read again now when it is no longer kept read, rather
+        // than from its bitmap or its preview.
+        let read_again = || {
+            let bytes = (f.opts.three_d_draft && depth() == 0).then(|| vectorcraft_doc::placed_document::full_bytes(p, blob)).flatten();
+            bytes.and_then(|b| vectorcraft_doc::placed_document::read(p, &b))
+        };
+        let Some(e) = read_placed(p, blob).or_else(read_again) else {
             // Only the preview: drawn scaled into the box.
             if blob.is_proxy()
                 && let Some(im) = p.preview_image(&blob.bytes)
@@ -654,7 +666,8 @@ impl Renderer {
 
     /// Draw `p` from its bitmap at this zoom step, or (while that is made, or when it can't be)
     /// another step's, or a placeholder. False when bitmaps don't suit (too large, or not kept
-    /// past [`MAX_BYTES`]).
+    /// past [`MAX_BYTES`]), and in a draft whose file a draft can change or whose answer is no
+    /// longer kept.
     fn draw_placed_bitmap(&mut self, ctx: &mut RenderContext, f: &Frame, p: &PlacedDocument) -> bool {
         let m = f.view * p.xf;
         let Some(step) = step(mean_scale(m)) else { return false };
@@ -688,8 +701,9 @@ impl Renderer {
             }
         };
         // A draft of a file first read by the job just scheduled draws it exactly once that read
-        // finds that a draft can change its art ([`draft_changes`]).
-        if f.opts.three_d_draft && lock(&DRAFT_SENSITIVE).get(&p.key).copied().unwrap_or(false) {
+        // finds that a draft can change its art ([`draft_changes`]), or when that answer is no
+        // longer kept.
+        if f.opts.three_d_draft && lock(&DRAFT_SENSITIVE).get(&p.key).copied().unwrap_or(true) {
             return false;
         }
         let rect = Rect::new(0.0, 0.0, p.width, p.height);

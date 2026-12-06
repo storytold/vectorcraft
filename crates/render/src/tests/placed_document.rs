@@ -222,28 +222,48 @@ fn a_draft_draws_a_placed_documents_3d_at_low_quality() {
 #[test]
 fn a_draft_draws_low_quality_when_its_bitmap_first_reads_the_file() {
     let _serial = serial();
-    fn read_again(p: &PlacedDocument) -> Option<Vec<u8>> {
-        (p.key == "draft-3d-cold").then(|| b"extrude-high".to_vec())
-    }
-    vectorcraft_doc::placed_document::set_file_reader(read_again);
-    let opts = |progressive: bool, three_d_draft: bool| RenderOptions {
-        background: Some([255, 255, 255, 255]),
-        progressive_placed: progressive,
-        three_d_draft,
-        ..Default::default()
-    };
-    let low = Renderer::new().render(&doc_with("draft-3d-cold-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &opts(false, false)).pixels;
-    let mut d = doc_with("draft-3d-cold", b"extrude-high");
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let low = Renderer::new().render(&doc_with("draft-3d-cold-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &draft_opts(false, false)).pixels;
+    let d = preview_only_doc("draft-3d-cold");
+    placed_document::make_here_for("draft-3d-cold");
+    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert_eq!(placed_document::scheduled("draft-3d-cold"), 1, "the frame asks for the bitmap");
+    assert!(drawn == low, "the draft draws Low");
+}
+
+/// A draft of a placed document known to change in drafts, whose file is no longer kept read,
+/// reads the file again and draws it at Low quality instead of drawing only the preview.
+#[test]
+fn a_draft_reads_a_file_no_longer_kept_again() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let low = Renderer::new().render(&doc_with("draft-3d-evicted-low", b"extrude-low"), 100, 100, Affine::IDENTITY, &draft_opts(false, false)).pixels;
+    let d = preview_only_doc("draft-3d-evicted");
+    placed_document::mark_draft_sensitive("draft-3d-evicted");
+    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &draft_opts(true, true)).pixels;
+    assert!(drawn == low, "the draft draws Low");
+}
+
+/// The files the draft tests read again.
+fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    matches!(p.key.as_str(), "draft-3d-cold" | "draft-3d-evicted").then(|| b"extrude-high".to_vec())
+}
+
+/// Options with a white background, progressive placed documents and a 3D draft as given.
+fn draft_opts(progressive: bool, three_d_draft: bool) -> RenderOptions {
+    RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: progressive, three_d_draft, ..Default::default() }
+}
+
+/// A document showing the placed document under `key` with only a white preview of its file.
+fn preview_only_doc(key: &str) -> Document {
+    let mut d = doc_with(key, b"extrude-high");
     let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
         .expect("a 1×1 image");
     let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
     let mut blob = ImageBlob::new("image/png", png.to_vec());
     blob.proxy = Some(blob.bytes.clone());
-    d.images.insert("draft-3d-cold".into(), blob);
-    placed_document::make_here_for("draft-3d-cold");
-    let drawn = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts(true, true)).pixels;
-    assert_eq!(placed_document::scheduled("draft-3d-cold"), 1, "the frame asks for the bitmap");
-    assert!(drawn == low, "the draft draws Low");
+    d.images.insert(key.into(), blob);
+    d
 }
 
 #[test]
