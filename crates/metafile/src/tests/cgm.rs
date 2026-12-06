@@ -313,6 +313,17 @@ fn what_the_reader_left_out_or_set_differently_is_warned_about() {
     assert!(p.warnings.iter().any(|w| w == "character spacing was not applied"), "{:?}", p.warnings);
     assert!(p.warnings.iter().any(|w| w == "2 drawing elements cut short or describing no shape were left out"), "{:?}", p.warnings);
     assert_eq!(paths(&p.document).len(), 1);
+
+    // Continuous horizontal alignment before a text, and a marker type past cross before a marker.
+    let bytes = cgm(
+        &[],
+        &[extent()],
+        &[el(5, 18, &be(&[4, 0, 0, 0, 0, 0])), el(4, 4, &[be(&[100, 100, 1]), s("x")].concat()), el(5, 6, &be(&[6])), el(4, 3, &be(&[100, 100]))],
+    );
+    let p = import_cgm(&bytes).unwrap();
+    assert!(p.warnings.iter().any(|w| w == "text with continuous alignment was aligned left or on its baseline"), "{:?}", p.warnings);
+    let markers = "markers of types other than dot, plus, asterisk, circle and cross were drawn as plus signs";
+    assert!(p.warnings.iter().any(|w| w == markers), "{:?}", p.warnings);
 }
 
 #[test]

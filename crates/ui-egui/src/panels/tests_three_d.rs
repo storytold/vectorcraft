@@ -2169,3 +2169,72 @@ fn raster_settings_sets_resolution_and_background() {
         assert_eq!(render_of(&panel.app(), id)["resolution"], Value::Null, "{id}");
     }
 }
+
+/// Raster Settings… shows Color as RGB (in a CMYK document too, since the image is made in RGB),
+/// Grayscale or Bitmap. OK sets the picked model on every object in one undo step; a model the
+/// objects hold differently opens blank and stays as each object has it.
+#[test]
+fn raster_settings_sets_the_color_model() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::dialog_id;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    let (id, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let is_open = |panel: &Panel| panel.app().dialogs().is_some_and(|d| d.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).is_some()));
+    let set = |panel: &Panel, key: &str, value: Value| panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value)).unwrap();
+    let ok = |panel: &mut Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        panel.frame();
+        panel.frame();
+    };
+    let open = |panel: &mut Panel| {
+        panel.click("Render Settings");
+        panel.click("Raster Settings…");
+        panel.frame();
+        assert!(is_open(panel));
+    };
+    open(&mut panel);
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("RGB"), "both objects take the document's color mode");
+    let history = undo_len(&panel.app());
+    set(&panel, "colorModel", json!("grayscale"));
+    ok(&mut panel);
+    assert!(!is_open(&panel));
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK is one undo step for the selection");
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["colorModel"], "grayscale", "{id}");
+    }
+    open(&mut panel);
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("Grayscale"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK with what every object holds records no undo step");
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    let mut bitmap = render_of(&panel.app(), b);
+    bitmap["colorModel"] = json!("bitmap");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": bitmap}})).unwrap();
+    panel.app().run("select.set", json!({"ids": [b, a]})).unwrap();
+    panel.frame();
+    open(&mut panel);
+    let shown = panel.value_role("Color", Role::COMBO_BOX).unwrap_or_default();
+    assert!(!["RGB", "Grayscale", "Bitmap"].contains(&shown.as_str()), "a mixed color model shows {shown:?}");
+    let history = undo_len(&panel.app());
+    set(&panel, "background", json!("transparent"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(render_of(&panel.app(), a)["colorModel"], "grayscale", "a blank color model stays as each object has it");
+    assert_eq!(render_of(&panel.app(), b)["colorModel"], "bitmap");
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.frame();
+    open(&mut panel);
+    set(&panel, "colorModel", json!("document"));
+    panel.frame();
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("RGB"), "the image is made in RGB in a CMYK document");
+    ok(&mut panel);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["colorModel"], "document", "{id}");
+    }
+}

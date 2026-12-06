@@ -109,36 +109,38 @@ fn percent_slider(app: &mut VectorcraftApp, ui: &mut Ui, target: &EditTarget, sl
     });
 }
 
-/// The Steps, Distance, Ramp and Shift draft key: the document uid, its File › Revert count, and
-/// each selected object id paired with its nearest blend id, or None when it resolves to no blend.
-/// Symbol-part selections resolve to no blend, as the Blend commands require. A field drops an
-/// unfinished value when this key changes, even when the new target shows the same value.
-/// [`settings`] reuses this key until the document or selection changes and shares it with its fields.
-pub(super) type EditTarget = Option<(u64, u64, Arc<Vec<(NodeId, Option<NodeId>)>>)>;
+/// The Steps, Distance, Ramp and Shift draft key: the document uid, how many times File › Revert,
+/// Undo or Redo and other rollbacks replaced its content (after which a node id can name another
+/// object), as [`crate::panels::SelectionTarget`] counts them, and each selected object id paired
+/// with its nearest blend id, or None when it resolves to no blend. Symbol-part selections resolve
+/// to no blend, as the Blend commands require. A field drops an unfinished value when this key
+/// changes, even when the new target shows the same value. [`settings`] reuses this key until the
+/// document or selection changes and shares it with its fields.
+pub(super) type EditTarget = Option<((u64, u64, u64, u64), Arc<Vec<(NodeId, Option<NodeId>)>>)>;
 
 /// The resolved objects also hold the selection's ids, so checking the cache copies no selection.
 struct TargetCache {
-    uid: u64,
+    document: (u64, u64, u64, u64),
     revision: u64,
-    reverts: u64,
     symbol_part: Option<SymbolPart>,
     objects: Arc<Vec<(NodeId, Option<NodeId>)>>,
 }
 
-/// The active document's uid and revert count, with each selected id and its resolved blend id.
-/// Resolution uses the same nearest-node finder and symbol-part guard as the Blend commands.
-/// Unchanged document revisions and selections reuse the resolved objects between passes.
+/// The active document's uid with its revert, history restore and rollback counts, and each
+/// selected id with its resolved blend id. Resolution uses the same nearest-node finder and
+/// symbol-part guard as the Blend commands. Unchanged document revisions and selections reuse the
+/// resolved objects between passes.
 pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarget {
     let st = app.session.active()?;
+    let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
     let key = egui::Id::unique("blend-edit-target");
     if let Some(held) = ctx.data(|d| d.get_temp::<Arc<TargetCache>>(key))
-        && held.uid == st.uid
+        && held.document == document
         && held.revision == st.revision
-        && held.reverts == st.reverts
         && held.symbol_part == st.selection.symbol_part
         && held.objects.iter().map(|(id, _)| id).eq(st.selection.objects.iter())
     {
-        return Some((st.uid, st.reverts, held.objects.clone()));
+        return Some((document, held.objects.clone()));
     }
     let mut find = st.doc.nearest_finder();
     let objects: Vec<(NodeId, Option<NodeId>)> = st
@@ -155,16 +157,10 @@ pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarg
     ctx.data_mut(|d| {
         d.insert_temp(
             key,
-            Arc::new(TargetCache {
-                uid: st.uid,
-                revision: st.revision,
-                reverts: st.reverts,
-                symbol_part: st.selection.symbol_part.clone(),
-                objects: objects.clone(),
-            }),
+            Arc::new(TargetCache { document, revision: st.revision, symbol_part: st.selection.symbol_part.clone(), objects: objects.clone() }),
         );
     });
-    Some((st.uid, st.reverts, objects))
+    Some((document, objects))
 }
 
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs

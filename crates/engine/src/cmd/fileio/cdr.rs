@@ -425,8 +425,8 @@ fn copy_cost(objects: &[cd::Object]) -> usize {
         match o {
             cd::Object::Group { objects: kids, .. } => stack.extend(kids),
             cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
-            // A bitmap is not placed, so it takes nothing past the object itself.
-            cd::Object::Image(_) => {}
+            // A bitmap or text is not placed, so it takes nothing past the object itself.
+            cd::Object::Image(_) | cd::Object::Text(_) => {}
             cd::Object::Clip { container, objects } => {
                 // A container whose outline is behind its fill is built twice, as that outline
                 // and as the clipping path, inside a group of their own.

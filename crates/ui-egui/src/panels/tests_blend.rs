@@ -92,7 +92,7 @@ fn the_edit_target_is_reused_until_the_document_or_selection_changes() {
         app.run("select.set", json!({"ids": [ids[0].0, blend.0, ids[1].0]})).unwrap();
         (ids, blend)
     };
-    let resolved = |app: &VectorcraftApp| edit_target(app, &ctx).unwrap().2;
+    let resolved = |app: &VectorcraftApp| edit_target(app, &ctx).unwrap().1;
     let (ids, blend) = art(&mut app);
     let first = resolved(&app);
     assert_eq!(*first, vec![(ids[0], Some(blend)), (blend, Some(blend)), (ids[1], Some(blend))]);
@@ -149,14 +149,17 @@ fn the_edit_target_is_reused_until_the_document_or_selection_changes() {
     assert!(!Arc::ptr_eq(&whole, &reverted), "the key is resolved for the new document state after reverting");
     assert!(Arc::ptr_eq(&reverted, &resolved(&app)));
 
-    // Another document uses the same ids, revision, revert count and selection.
+    // Another document uses the same ids, revision, revert, history restore and rollback counts and selection.
     let st = app.session.active().unwrap();
-    let (revision, reverts, selection) = (st.revision, st.reverts, st.selection.objects.clone());
+    let (revision, reverts, restores, rollbacks, selection) =
+        (st.revision, st.reverts, st.history_restores, st.rollbacks, st.selection.objects.clone());
     let (other_ids, other_blend) = art(&mut app);
     assert_eq!((other_ids, other_blend), (ids, blend));
     let st = app.session.active_mut().unwrap();
     st.revision = revision;
     st.reverts = reverts;
+    st.history_restores = restores;
+    st.rollbacks = rollbacks;
     st.selection.objects = selection;
     let other_document = resolved(&app);
     assert!(!Arc::ptr_eq(&reverted, &other_document), "the key is resolved for the new document state in another document");
@@ -805,4 +808,109 @@ fn an_unfinished_steps_value_is_dropped_by_file_revert() {
     p.type_text("1");
     p.key(Key::Enter, Modifiers::NONE);
     assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Steps(1), "Revert drops the unfinished value");
+}
+
+#[test]
+fn an_unfinished_steps_value_does_not_reach_a_blend_that_takes_a_canceled_groups_blend_id() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let blend = |app: &mut VectorcraftApp| {
+        let ids: Vec<Value> =
+            [0, 200].map(|x| app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone()).into();
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let id = app.run("object.blend.make", json!({"spacing": "steps", "steps": 5})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        NodeId(id.as_u64().unwrap())
+    };
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    let first = blend(&mut app);
+    let mut p = Panel::new(app, show);
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("3+");
+
+    // Canceling the group removes the blend; the same art made again gives a blend with its id and steps.
+    p.app().run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+    let second = blend(&mut p.app());
+    assert_eq!(second, first, "the new blend takes the canceled group's blend's node ID");
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), second).spacing, BlendSpacing::Steps(1), "the new blend takes 1 step, not 3+1");
+}
+
+#[test]
+fn an_unfinished_steps_value_does_not_reach_a_blend_that_takes_a_canceled_previews_blend_id() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut app = app();
+    let params = json!({"spacing": "steps", "steps": 5});
+    app.session.begin_interaction("Blend").unwrap();
+    let first = NodeId(app.session.preview("object.blend.make", &params).unwrap()["id"].as_u64().unwrap());
+    let mut p = Panel::new(app, show);
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("3+");
+
+    // Canceling the preview restores the selected rectangles and frees the blend's node ID without a history restore.
+    {
+        let mut app = p.app();
+        let st = app.session.active().unwrap();
+        let (rollbacks, restores) = (st.rollbacks, st.history_restores);
+        app.session.cancel_interaction().unwrap();
+        let st = app.session.active().unwrap();
+        assert!(st.rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        assert_eq!(st.history_restores, restores, "canceling the preview leaves the history restore count unchanged");
+    }
+    let second = NodeId(p.app().run("object.blend.make", params).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(second, first, "the new blend takes the canceled preview's blend's node ID");
+    p.app().run("select.set", json!({"ids": [second.0]})).unwrap();
+    p.frame();
+    p.type_text("1");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), second).spacing, BlendSpacing::Steps(1), "the new blend takes 1 step, not 3+1");
+}
+
+#[test]
+fn an_unfinished_steps_ramp_or_shift_value_is_dropped_by_undo_and_redo() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, id) = pathed();
+    let reset = json!({"spacing": "steps", "steps": 5, "ramp": 30, "colorShift": 30});
+    app.run("object.blend.options", reset.clone()).unwrap();
+    let mut p = Panel::new(app, show);
+    for name in ["Steps:", "Ramp:", "Shift:"] {
+        let value = |s: &BlendSpec| match name {
+            "Steps:" => match s.spacing {
+                BlendSpacing::Steps(n) => f64::from(n),
+                _ => f64::NAN,
+            },
+            "Ramp:" => s.ease.ramp * 100.0,
+            _ => s.color_shift,
+        };
+        for cmd in ["edit.undo", "edit.redo"] {
+            // A change elsewhere for Undo or Redo to replace, leaving the blend as it is.
+            p.app().run("shape.rectangle", json!({"x": 100, "y": 200, "width": 20, "height": 20})).unwrap();
+            if cmd == "edit.redo" {
+                p.app().run("edit.undo", json!({})).unwrap();
+            }
+            p.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+            p.frame();
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(Key::A, Modifiers::COMMAND);
+            p.type_text("3+");
+
+            // The restored document has the same blend and, selected again, the same selection.
+            p.app().run(cmd, json!({})).unwrap();
+            p.app().run("select.set", json!({"ids": [id.0]})).unwrap();
+            p.frame();
+            p.type_text("1");
+            p.key(Key::Enter, Modifiers::NONE);
+            let at = value(&spec(&p.app(), id));
+            assert!((at - 1.0).abs() < 1e-9, "{name}: {cmd} drops the unfinished value, so the blend takes 1, not 3+1: {at}");
+            p.app().run("object.blend.options", reset.clone()).unwrap();
+        }
+    }
 }
