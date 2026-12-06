@@ -119,6 +119,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let full = ui.available_rect_before_wrap();
     if crate::menus::home_showing(app) {
+        // A hidden canvas cannot receive the release of its momentary shortcut.
+        app.canvas.momentary = None;
         // No type editor shows to lose the keys: the marked text stays as typed.
         crate::type_editing::keep_marked_text(app);
         home(app, ui, full);
@@ -127,6 +129,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A document opened straight through the session has no view yet.
     app.sync_views();
     let Some(win) = doc_windows::current(app).filter(|_| app.session.active().is_some()) else {
+        app.canvas.momentary = None;
         crate::type_editing::keep_marked_text(app);
         // No document and Show The Home Screen When No Documents Are Open off: an empty window.
         let env = Env::of(ui);
@@ -155,6 +158,10 @@ struct Body {
 /// Window `win`'s document in the framework canvas, filling the rest of `ui`. True when the canvas
 /// background got a press this pass, which asks for a pane's window to become the current one.
 pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: BodyKind) -> bool {
+    if kind == BodyKind::Live && app.canvas.momentary.as_ref().is_some_and(|(owner, _)| *owner != canvas_id(win)) {
+        // The shortcut board sends key-up to the canvas that received key-down.
+        app.canvas.momentary = None;
+    }
     let area = ui.available_rect_before_wrap();
     let presenting = app.ui.screen_mode == 3;
     let scaling = app.ui_scaling();

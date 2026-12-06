@@ -655,11 +655,11 @@ impl CanvasTool for SessionTool<'_> {
 /// has been seen, only navigates (palm rejection).
 fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn CanvasTool) -> ToolHostResponse {
     let options = crate::app::view::navigation(&app.session.prefs);
-    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
+    let mut momentary = app.canvas.momentary.take().map(|(_, m)| m).unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    app.canvas.momentary = Some(momentary);
+    app.canvas.momentary = Some((pass.id, momentary));
     response
 }
 
@@ -789,12 +789,12 @@ fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> Too
     let mut app = tool.app();
     // The host borrows the tool and the app both through the cell, one call at a time.
     let options = crate::app::view::navigation(&app.session.prefs);
-    let mut momentary = app.canvas.momentary.take().unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
+    let mut momentary = app.canvas.momentary.take().map(|(_, m)| m).unwrap_or_else(|| Momentary::new(options).shift(MomentaryShift::RotateView));
     momentary.set_options(options);
     momentary.hand_selected(app.session.tool_id() == "hand");
     drop(app);
     let response = ToolHost::new().momentary(&mut momentary).navigates(crate::touch::finger_navigates_only()).run(ui, pass, tool);
-    tool.app().canvas.momentary = Some(momentary);
+    tool.app().canvas.momentary = Some((pass.id, momentary));
     response
 }
 
@@ -847,7 +847,7 @@ pub(crate) fn in_gesture(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
 
 /// Whether a momentary view tool (Space, Cmd+Space, ...) is in effect.
 pub(crate) fn view_tool_held(app: &VectorcraftApp) -> bool {
-    app.canvas.momentary.as_ref().is_some_and(|m| m.held().is_some())
+    app.canvas.momentary.as_ref().is_some_and(|(_, m)| m.held().is_some())
 }
 
 /// Send a pointer event to the active tool and act on UI requests (dialogs, tool switches).
