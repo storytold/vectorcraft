@@ -610,12 +610,21 @@ impl<'a> Builder<'a> {
                 last.text.push('\n');
             }
             let Some(Rec::Paragraph(p)) = self.raw.get(para) else { continue };
+            let first_visible = out.is_empty();
             let block = self.raw.text(p.block);
             let complete = if p.runs.is_empty() {
                 block.is_empty() || self.push_run(&mut out, defaults, block.len(), || normalize_text(block.chars()))
             } else {
                 self.styled_runs(&mut out, block, &p.runs, defaults)
             };
+            // Earlier empty paragraphs have no run to carry their separators.
+            // Their newline bytes were already charged at the start of the loop.
+            if first_visible
+                && i > 0
+                && let Some(first) = out.first_mut()
+            {
+                first.text.insert_str(0, &"\n".repeat(i));
+            }
             if !complete {
                 self.note_once("text expansion exceeded the safety limit");
                 break;
@@ -627,13 +636,19 @@ impl<'a> Builder<'a> {
     fn styled_runs(&mut self, out: &mut Vec<TextRun>, block: &str, runs: &[(u16, u32)], defaults: u32) -> bool {
         // UTF-16 offsets are measured in the original paragraph. Encode it only once,
         // and allow for both the copied run table and the stable sort's scratch space.
-        let scratch = block.len().saturating_mul(size_of::<u16>()).saturating_add(runs.len().saturating_mul(2 * size_of::<(u16, u32)>()));
+        let count = runs.len().saturating_add(1);
+        let scratch = block.len().saturating_mul(size_of::<u16>()).saturating_add(count.saturating_mul(2 * size_of::<(u16, u32)>()));
         if !self.spend_text(scratch) {
             return false;
         }
         let units: Vec<u16> = block.encode_utf16().collect();
-        let mut runs = runs.to_vec();
-        runs.sort_by_key(|(start, _)| *start);
+        // Before the first explicit style the column defaults apply. A real run
+        // starting at zero supersedes this empty range in the stable sort.
+        let mut ordered = Vec::with_capacity(count);
+        ordered.push((0, defaults));
+        ordered.extend_from_slice(runs);
+        ordered.sort_by_key(|(start, _)| *start);
+        let runs = ordered;
         for (i, &(start, style)) in runs.iter().enumerate() {
             let from = usize::from(start).min(units.len());
             let to = runs.get(i + 1).map_or(units.len(), |(s, _)| usize::from(*s).min(units.len()));
@@ -1538,5 +1553,28 @@ mod tests {
         assert_eq!(builder.styles(4).unwrap(), (8, 7, 0));
         assert_eq!(builder.styles(5).unwrap(), (6, 9, 0));
         assert_eq!(builder.style_parts.len(), 3);
+    }
+    #[test]
+    fn leading_blank_paragraphs_and_unstyled_prefixes_keep_their_positions() {
+        use crate::records::ParaRec;
+        let file = RawFile {
+            version: 11,
+            names: vec![],
+            block_id: 0,
+            props_id: 0,
+            fallback: None,
+            recs: vec![
+                Rec::Str(String::new()),
+                Rec::Paragraph(ParaRec { block: 1, runs: vec![] }),
+                Rec::Str("ABC".into()),
+                Rec::Paragraph(ParaRec { block: 3, runs: vec![(2, 6)] }),
+                Rec::Story { paras: vec![2, 2, 4, 2, 4] },
+                Rec::Props(vec![Prop { kind: 0, id: 0x1734, num: 20 << 16 }]),
+            ],
+        };
+        let mut builder = Builder::new(&file, &Limits::default());
+        let runs = builder.runs(5, 0);
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<String>(), "\n\nABC\n\nABC");
+        assert!(runs.first().unwrap().size < runs.last().unwrap().size);
     }
 }

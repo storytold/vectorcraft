@@ -569,3 +569,11 @@ fn write_fuzz_seeds() {
     std::fs::write(format!("{dir}/many-paths.fh"), synth::many_paths(32, 4)).expect("write");
     std::fs::write(format!("{dir}/compound-children.fh"), synth::compound_children(32, 4)).expect("write");
 }
+
+#[test]
+fn an_unlimited_string_cap_still_respects_the_file_boundary() {
+    let bytes = synth::demo();
+    let normal = read(&bytes, Limits::default()).unwrap();
+    let unlimited = Limits { max_string: usize::MAX, ..Limits::default() };
+    assert_eq!(read(&bytes, unlimited).unwrap(), normal);
+}

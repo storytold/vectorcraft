@@ -125,7 +125,7 @@ impl<'a> Cur<'a> {
     /// NUL-terminated bytes, the NUL consumed, capped so a missing NUL cannot run away.
     pub(crate) fn cstr(&mut self, cap: usize) -> Result<&'a [u8], Error> {
         let start = self.pos;
-        let end = (start + cap).min(self.data.len());
+        let end = start.saturating_add(cap).min(self.data.len());
         let window = self.data.get(start..end).ok_or_else(|| self.fail())?;
         let Some(rel) = window.iter().position(|b| *b == 0) else {
             return Err(self.fail());
