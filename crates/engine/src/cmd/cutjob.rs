@@ -1,14 +1,27 @@
 //! Cutter output: `cut.preview` and `cut.export` lay the selected paths out on a cutter's media
 //! ([`vectorcraft_cut`]), and give the toolpaths with their length and time, or the program in a
 //! cutter language. Neither changes the document.
+//!
+//! `cut.marks` adds registration marks for print and cut on a locked top-level layer named
+//! [`MARKS_LAYER`]. While that layer is visible and holds marks, the cut commands read the marks
+//! from where they lie: the cut follows the printed page and the program searches for the marks.
+//! The layer's objects are never cut.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_cut::{Language, Layout, Limits, Options, Origin, Plan};
-use vectorcraft_doc::Node;
+use vectorcraft_color::Paint;
+use vectorcraft_cut::marks::{self, Mark};
+use vectorcraft_cut::{Generation, Language, Layout, Limits, MM_PER_PT, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
+use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 
+use super::panelcmds::artboard_at;
 use super::{CommandSpec, Result, Session, bad, checked_ids_or_selection, cmd, finite_numbers, has_doc, index_opt, number_or, switch_or, text_param};
+
+/// The top-level layer that holds the registration marks.
+pub(crate) const MARKS_LAYER: &str = "Registration Marks";
 
 /// The time estimate's speed by default, mm per second.
 const DEFAULT_SPEED: f64 = 100.0;
@@ -31,11 +44,292 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), language?: \"hpgl\"|\"gpgl\" (hpgl), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program; changes nothing in the document → {path?, dataBase64?, language, bytes, pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, the only one with a mark search), generation?: \"legacy\"|\"cameo3\"|\"cameo4\" (cameo4; the Silhouette machine generation, silhouette only), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
+        cmd!(
+            "cut.marks",
+            "Add Registration Marks",
+            ["Object", "Cutting"],
+            None,
+            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on a locked top-level layer named Registration Marks, made above the others when there is none; the marks already on it are replaced, as one undo step, and identical marks make no step. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard, measured from the first mark, never cut the marks, and refuse the layout keys and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
+            has_doc,
+            add_marks
+        ),
     ]
+}
+
+/// The topmost top-level layer named [`MARKS_LAYER`].
+fn marks_layer(d: &Document) -> Option<NodeId> {
+    d.layers.iter().rev().find(|l| matches!(l.kind, NodeKind::Layer { .. }) && l.name.as_deref() == Some(MARKS_LAYER)).map(|l| l.id)
+}
+
+/// The index of the view's active artboard: when the document no longer has it, the artboard the
+/// document opened on, else the first.
+fn active_artboard(st: &crate::DocState) -> usize {
+    let d = &st.doc;
+    let at = |id: Option<u32>| id.and_then(|id| d.artboards.iter().position(|a| a.id == id));
+    at(st.active_artboard).or_else(|| at(d.opened_artboard)).unwrap_or(0)
+}
+
+/// Page millimeters on the page at `origin` (points) to document points.
+fn page_point(origin: Point, (x, y): (f64, f64)) -> Point {
+    Point::new(origin.x + x / MM_PER_PT, origin.y + y / MM_PER_PT)
+}
+
+/// `mark` as a path on the page at `origin`: a square filled in Registration, a corner stroked in
+/// it, so that the marks print on every plate.
+fn mark_node(id: NodeId, origin: Point, mark: &Mark) -> Node {
+    let mut n = match mark {
+        Mark::Square([x0, y0, x1, y1]) => Node::path(
+            id,
+            shapes::rectangle(Rect::from_points(page_point(origin, (*x0, *y0)), page_point(origin, (*x1, *y1)))),
+            Appearance::basic(Paint::registration(), Paint::None, 0.0),
+        ),
+        Mark::Corner(pts) => {
+            let anchors = pts.iter().map(|&p| Anchor::corner(page_point(origin, p))).collect();
+            Node::path(
+                id,
+                PathData::single(SubPath::new(anchors, false)),
+                Appearance::basic(Paint::None, Paint::registration(), marks::STROKE_MM / MM_PER_PT),
+            )
+        }
+    };
+    n.name = Some("Registration Mark".into());
+    n
+}
+
+fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "cut.marks";
+    let system = match text_param(p, "system", C)? {
+        None => MarkSystem::default(),
+        Some(id) => MarkSystem::from_id(id).ok_or_else(|| bad(C, format!("`system` must be \"silhouette\" or \"silhouette-4\", not {id:?}")))?,
+    };
+    let margin = number_or(p, "margin", marks::DEFAULT_MARGIN_MM, C)?;
+    let st = s.doc()?;
+    if st.doc.artboards.is_empty() {
+        return Err(bad(C, "the document has no artboards"));
+    }
+    let given = artboard_at(&st.doc, p, "artboard", C)?;
+    let index = given.unwrap_or_else(|| active_artboard(st));
+    let Some(board) = st.doc.artboards.get(index).map(|a| a.rect) else { return Err(bad(C, "no such artboard")) };
+    let wanted = Marks::on_page(system, board.width() * MM_PER_PT, board.height() * MM_PER_PT, margin).map_err(|e| bad(C, e.to_string()))?;
+    if given.is_none() {
+        s.note_journal("artboard", json!(index));
+    }
+    let reply = |layer: NodeId, ids: &[NodeId], changed: bool| {
+        json!({
+            "layer": layer.0,
+            "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(),
+            "system": system.id(),
+            "origin": [wanted.origin_mm.0, wanted.origin_mm.1],
+            "width": wanted.width_mm,
+            "length": wanted.length_mm,
+            "changed": changed,
+        })
+    };
+    let origin = board.origin();
+    let d = &s.doc()?.doc;
+    // The same marks already on a locked layer without clipping: nothing to do.
+    if let Some(layer) = marks_layer(d).and_then(|id| d.node(id)).filter(|l| l.locked && matches!(l.kind, NodeKind::Layer { clip: false, .. })) {
+        // Every part of each mark but its id: a mark altered in any way is put back.
+        let current = layer.children().map(|c| c.iter().map(|n| Node { id: NodeId(0), ..(**n).clone() }).collect::<Vec<_>>());
+        let new: Vec<_> = wanted.marks().iter().map(|m| mark_node(NodeId(0), origin, m)).collect();
+        if current.as_ref() == Some(&new) {
+            let ids: Vec<NodeId> = layer.children().into_iter().flatten().map(|n| n.id).collect();
+            return Ok(reply(layer.id, &ids, false));
+        }
+    }
+    let (layer, ids) = s.edit("Add Registration Marks", |d, _| {
+        let layer = marks_layer(d).unwrap_or_else(|| d.add_layer(Some(MARKS_LAYER)));
+        let nodes: Vec<Arc<Node>> = wanted.marks().iter().map(|m| Arc::new(mark_node(d.alloc_id(), origin, m))).collect();
+        let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        let Some(n) = d.node_mut(layer) else { return Err(bad(C, "the registration marks layer is gone")) };
+        n.locked = true;
+        n.set_clips(false);
+        if let Some(children) = n.children_mut() {
+            *children = nodes;
+        }
+        Ok((layer, ids))
+    })?;
+    Ok(reply(layer, &ids, true))
+}
+
+/// Whether `appearance` or any of its fills and strokes has an effect.
+fn has_effects(appearance: &Appearance) -> bool {
+    !appearance.effects.is_empty()
+        || appearance.items.iter().any(|i| match i {
+            AppearanceItem::Fill(f) => !f.effects.is_empty(),
+            AppearanceItem::Stroke(s) => !s.effects.is_empty(),
+        })
+}
+
+/// The registration marks the document's marks layer holds, with the page they lie on, when the
+/// layer is visible and holds any. An error when it holds anything but 3 or 4 marks on one
+/// artboard.
+fn print_and_cut(d: &Document, cmd: &str) -> Result<Option<PrintAndCut>> {
+    let Some(layer) = marks_layer(d).filter(|&id| d.is_visible(id)).and_then(|id| d.node(id)) else { return Ok(None) };
+    let children = layer.children().map(Vec::as_slice).unwrap_or_default();
+    if children.is_empty() {
+        return Ok(None);
+    }
+    // Print leaves out a non-printing or template layer: the sheet would have no marks to find.
+    if matches!(layer.kind, NodeKind::Layer { printable: false, .. } | NodeKind::Layer { template: true, .. }) {
+        return Err(bad(cmd, "the Registration Marks layer does not print: make it printable and not a template, or hide it to cut without marks"));
+    }
+    if matches!(layer.kind, NodeKind::Layer { clip: true, .. }) {
+        return Err(bad(cmd, "the Registration Marks layer has a clipping mask, which changes the printed marks"));
+    }
+    if layer.opacity == 0.0 {
+        return Err(bad(cmd, "the Registration Marks layer has zero opacity"));
+    }
+    if layer.opacity != 1.0 {
+        return Err(bad(cmd, "the Registration Marks layer must be at full opacity"));
+    }
+    if layer.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+        return Err(bad(cmd, "the Registration Marks layer has an opacity mask, which changes the printed marks"));
+    }
+    if has_effects(&layer.appearance) {
+        return Err(bad(cmd, "the Registration Marks layer has an effect, which changes the printed marks"));
+    }
+    let mut found = Vec::with_capacity(children.len());
+    for child in children {
+        match &child.kind {
+            NodeKind::Path { path, guide: false, .. } if child.visible => {
+                if child.opacity == 0.0 {
+                    return Err(bad(cmd, "a registration mark has zero opacity"));
+                }
+                if child.opacity != 1.0 {
+                    return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
+                }
+                if child.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+                    return Err(bad(cmd, "a registration mark has an opacity mask, which changes the printed mark"));
+                }
+                let [sp] = path.subpaths.as_slice() else {
+                    return Err(bad(cmd, "a registration mark must have a single subpath"));
+                };
+                if sp
+                    .anchors
+                    .iter()
+                    .any(|a| a.kind != AnchorKind::Corner || a.h_in != a.p || a.h_out != a.p || !a.p.x.is_finite() || !a.p.y.is_finite())
+                {
+                    return Err(bad(cmd, "a registration mark must have finite corner anchors without handles"));
+                }
+                if has_effects(&child.appearance) {
+                    return Err(bad(cmd, "a registration mark has an effect, which changes the printed mark"));
+                }
+                let contiguous = sp.anchors.contiguous();
+                let mut anchors = contiguous.as_ref();
+                if sp.closed && anchors.len() == 5 && anchors[4].p == anchors[0].p {
+                    anchors = &anchors[..4];
+                }
+                let mark = if sp.closed && anchors.len() == 4 {
+                    if !child.appearance.has_drawn_fill() {
+                        return Err(bad(cmd, "a registration square has no visible fill"));
+                    }
+                    if child.appearance.items.iter().any(|i| {
+                        matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && (!matches!(f.paint, Paint::Solid { .. }) || f.opacity != 1.0))
+                    }) {
+                        return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
+                    }
+                    if child.appearance.has_drawn_stroke() {
+                        return Err(bad(cmd, "a registration square has a visible stroke, which changes its printed size"));
+                    }
+                    let Some(b) = path.bounds() else { return Err(bad(cmd, "a registration mark has no outline")) };
+                    let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
+                    let near = |a: Point, b: Point| (a.x - b.x).abs() * MM_PER_PT <= 0.01 && (a.y - b.y).abs() * MM_PER_PT <= 0.01;
+                    if !corners.iter().all(|&p| anchors.iter().filter(|a| near(a.p, p)).count() == 1)
+                        || !(0..4).all(|i| {
+                            let (a, b) = (anchors[i].p, anchors[(i + 1) % 4].p);
+                            (a.x - b.x).abs() * MM_PER_PT <= 0.01 || (a.y - b.y).abs() * MM_PER_PT <= 0.01
+                        })
+                    {
+                        return Err(bad(cmd, "a registration square must have four axis-aligned sides"));
+                    }
+                    Mark::Square([b.x0, b.y0, b.x1, b.y1])
+                } else if !sp.closed && anchors.len() == 3 {
+                    if child.appearance.has_drawn_fill() {
+                        return Err(bad(cmd, "a registration corner has a visible fill, which changes its printed shape"));
+                    }
+                    if !child.appearance.has_drawn_stroke() {
+                        return Err(bad(cmd, "a registration corner has no visible stroke with positive width"));
+                    }
+                    if child.appearance.painted_strokes().any(|s| !matches!(s.paint, Paint::Solid { .. }) || s.opacity != 1.0) {
+                        return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
+                    }
+                    if child.appearance.painted_strokes().any(|s| s.start_arrow.is_some() || s.end_arrow.is_some()) {
+                        return Err(bad(cmd, "a registration corner has a stroke with arrowheads, which change its printed shape"));
+                    }
+                    if child.appearance.painted_strokes().any(|s| s.cap != LineCap::Butt) {
+                        return Err(bad(cmd, "a registration corner must have a stroke with butt caps"));
+                    }
+                    if child.appearance.painted_strokes().any(|s| s.align != StrokeAlign::Center) {
+                        return Err(bad(cmd, "a registration corner must have a centered stroke"));
+                    }
+                    if child
+                        .appearance
+                        .painted_strokes()
+                        .filter(|s| s.width > 0.0 && s.opacity > 0.0)
+                        .any(|s| !s.width.is_finite() || (s.width - marks::STROKE_MM / MM_PER_PT).abs() * MM_PER_PT > 0.01)
+                    {
+                        return Err(bad(cmd, "a registration corner must have a 0.5 mm stroke width"));
+                    }
+                    if child
+                        .appearance
+                        .painted_strokes()
+                        .any(|s| s.dash.as_ref().is_some_and(|d| d.is_dashed()) || s.profile.is_some() || s.brush.is_some())
+                    {
+                        return Err(bad(cmd, "a registration corner must have a solid stroke: no dashes, width profile or brush"));
+                    }
+                    Mark::Corner([(anchors[0].p.x, anchors[0].p.y), (anchors[1].p.x, anchors[1].p.y), (anchors[2].p.x, anchors[2].p.y)])
+                } else {
+                    return Err(bad(cmd, "a registration mark must be a closed four-anchor square or an open three-anchor corner"));
+                };
+                found.push(mark);
+            }
+            NodeKind::Path { guide: true, .. } => return Err(bad(cmd, "a registration mark is a guide, which does not print")),
+            _ => return Err(bad(cmd, "the registration marks layer may hold only visible paths: the marks")),
+        }
+    }
+    let all = found
+        .iter()
+        .map(|mark| {
+            let b = mark.bounds();
+            let r = Rect::new(b[0], b[1], b[2], b[3]);
+            match mark {
+                Mark::Square(_) => r,
+                Mark::Corner(_) => {
+                    let half_stroke = marks::STROKE_MM / MM_PER_PT / 2.0;
+                    r.inflate(half_stroke, half_stroke)
+                }
+            }
+        })
+        .reduce(|a, b| a.union(b))
+        .unwrap_or_default();
+    // A mark on an artboard's edge is on it: `Rect::contains` leaves out the right and bottom edges.
+    let on = |r: &Rect| {
+        let r = r.inflate(1e-6, 1e-6);
+        r.contains(Point::new(all.x0, all.y0)) && r.contains(Point::new(all.x1, all.y1))
+    };
+    // Of nested artboards that hold the marks, the smallest is the page they were put on.
+    let Some(page) = d.artboards.iter().map(|a| a.rect).filter(on).min_by(|a, b| a.area().total_cmp(&b.area())) else {
+        return Err(bad(cmd, "the registration marks do not lie on one artboard: move them onto the artboard that is printed"));
+    };
+    let mm = |(x, y): (f64, f64)| ((x - page.x0) * MM_PER_PT, (y - page.y0) * MM_PER_PT);
+    let found: Vec<Mark> = found
+        .iter()
+        .map(|mark| match mark {
+            Mark::Square([x0, y0, x1, y1]) => {
+                let (x0, y0) = mm((*x0, *y0));
+                let (x1, y1) = mm((*x1, *y1));
+                Mark::Square([x0, y0, x1, y1])
+            }
+            Mark::Corner(pts) => Mark::Corner(pts.map(mm)),
+        })
+        .collect();
+    let marks = Marks::from_marks(&found).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(Some(PrintAndCut { page_origin_pt: (page.x0, page.y0), marks }))
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
@@ -55,6 +349,12 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
         "travelLength": round(plan.travel_length_mm),
         "seconds": round(plan.estimated_seconds(speed)),
         "bounds": plan.bounds_mm.map(round),
+        "registration": plan.marks.map(|m| json!({
+            "system": m.system.id(),
+            "origin": [round(m.origin_mm.0), round(m.origin_mm.1)],
+            "width": round(m.width_mm),
+            "length": round(m.length_mm),
+        })),
         "warnings": plan.warnings,
     }))
 }
@@ -63,14 +363,27 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.export";
     let language = match text_param(p, "language", C)? {
         None => Language::default(),
-        Some(id) => Language::from_id(id).ok_or_else(|| bad(C, format!("`language` must be \"hpgl\" or \"gpgl\", not {id:?}")))?,
+        Some(id) => Language::from_id(id).ok_or_else(|| bad(C, format!("`language` must be \"hpgl\", \"gpgl\" or \"silhouette\", not {id:?}")))?,
+    };
+    let generation = match text_param(p, "generation", C)? {
+        None => Generation::Cameo4,
+        Some(_) if language != Language::Silhouette => return Err(bad(C, "`generation` applies only to the \"silhouette\" language")),
+        Some("legacy") => Generation::Legacy,
+        Some("cameo3") => Generation::Cameo3,
+        Some("cameo4") => Generation::Cameo4,
+        Some(id) => return Err(bad(C, format!("`generation` must be \"legacy\", \"cameo3\" or \"cameo4\", not {id:?}"))),
     };
     let path = text_param(p, "path", C)?;
     if path.is_some_and(str::is_empty) {
         return Err(bad(C, "`path` is empty"));
     }
     let (mut plan, speed) = planned(s, p, C)?;
-    let (bytes, warnings) = vectorcraft_cut::encode(&plan, language).map_err(|e| bad(C, e.to_string()))?;
+    let encoded = match language {
+        Language::Silhouette => vectorcraft_cut::encode_silhouette(&plan, generation),
+        _ => vectorcraft_cut::encode(&plan, language),
+    }
+    .map_err(|e| bad(C, e.to_string()))?;
+    let vectorcraft_cut::Encoded { bytes, warnings, wait_at_byte } = encoded;
     for warning in warnings {
         if !plan.warnings.contains(&warning) {
             plan.warnings.push(warning);
@@ -84,6 +397,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         "seconds": round(plan.estimated_seconds(speed)),
         "warnings": plan.warnings,
     });
+    if let Some(at) = wait_at_byte {
+        out["waitAtByte"] = json!(at);
+    }
     match path {
         Some(path) => {
             super::fileio::write_file_with(path, &mut |w| w.write_all(&bytes))?;
@@ -97,18 +413,21 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// The cut plan `p` asks for, of the objects it names or the selection, and the speed of its time
 /// estimate. Every value `p` gives is checked: a malformed or out-of-range one is an error.
 fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
-    let options = options(p, cmd)?;
+    let mut options = options(p, cmd)?;
     let speed = number_or(p, "speed", DEFAULT_SPEED, cmd)?;
     if !SPEED.contains(&speed) {
         return Err(bad(cmd, "`speed` must be from 1 to 10000 mm per second"));
     }
     let mut ids = checked_ids_or_selection(s, p, cmd)?;
+    let doc = &s.doc()?.doc;
+    // The registration marks are printed, never cut: nothing on a layer of that name is.
+    let on_marks_layer = |id: NodeId| doc.layer_of(id).and_then(|l| doc.node(l)).is_some_and(|l| l.name.as_deref() == Some(MARKS_LAYER));
     let mut seen = HashSet::new();
-    ids.retain(|id| seen.insert(*id));
+    ids.retain(|&id| seen.insert(id) && !on_marks_layer(id));
     if ids.is_empty() {
         return Err(bad(cmd, "nothing to cut: select paths or give `ids`"));
     }
-    let doc = &s.doc()?.doc;
+    options.print_and_cut = print_and_cut(doc, cmd)?;
     // An object inside a hidden group or layer is hidden too.
     let nodes: Vec<&Node> = ids.iter().filter(|&&id| doc.is_visible(id)).filter_map(|&id| doc.node(id)).collect();
     let mut plan = vectorcraft_cut::plan(&nodes, &options).map_err(|e| bad(cmd, e.to_string()))?;
@@ -172,6 +491,8 @@ fn options(p: &Value, cmd: &str) -> Result<Options> {
             max_passes: small("maxPasses")?,
             max_overcut_mm: optional("maxOvercut")?,
         },
+        // `planned` reads the document's registration marks.
+        print_and_cut: None,
     };
     Ok(options)
 }

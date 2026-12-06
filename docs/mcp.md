@@ -13916,6 +13916,64 @@ ranges, layout and order rules above are VectorCraft's own.
 {"name":"run_command","arguments":{"command":"cut.export","params":{"path":"/tmp/decal.plt","rotation":90,"mirrorHorizontal":true,"passes":2,"overcut":0.5,"position":[5,5]}}}
 ```
 
+### Registration marks for print and cut
+
+`cut.marks` (Object › Cutting › Add Registration Marks) adds the marks a cutter's optical sensor finds on a printed
+page, so that the cut lands on the print. They go around the artboard `artboard` (default the active one),
+`margin` mm in from each of its edges (default 10, from 0.25 to 100), on a locked top-level layer named Registration
+Marks, made above the other layers when there is none. The marks are filled or stroked in [Registration], so they
+print on every plate. `system` picks the marks:
+
+- `"silhouette"` (the default): a 5 mm filled square at the top-left corner, and corner marks with 20 mm arms at the
+  top-right and bottom-left corners, the arms pointing inward and stroked 0.5 mm. The machine searches for three
+  marks.
+- `"silhouette-4"`: corner marks at all four corners. The machine searches for four marks, which only some machines
+  can.
+
+The shapes follow the published layout of these marks in the
+[inkscape-silhouette mark renderer](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/render_silhouette_regmarks.py),
+and the arm length and stroke are the ones the program announces to the machine. Running `cut.marks` again replaces
+the marks on that layer as one undo step; the same marks again make no step. An artboard too small to keep the
+marks 41 mm apart on each side with the margin is an error. The reply gives `layer`, `ids`, `system`, `origin` (the
+first mark's top-left corner, mm from the artboard's top-left corner), `width` and `length` (mm from that corner to
+the corners of the top-right and bottom-left marks) and `changed`.
+
+While the Registration Marks layer is visible and holds marks, `cut.preview` and `cut.export` make a print-and-cut
+job. They read the marks from where they lie, so moving a mark (unlock the layer first) moves the registration with
+it, and deleting the marks or hiding the layer turns it off. The layer must hold visible paths on one artboard
+(the smallest, when artboards nest): three, the top-left one a closed square and the others open corners, or four
+open corners, each painted (the square filled with axis-aligned 5 mm sides, the corners drawn with three
+handle-free corner anchors forming two axis-aligned 20 mm arms pointing inward and a solid 0.5 mm stroke with no
+dashes, width profile or brush, within 0.01 mm), without effects, not a guide, with each painted fill of the square
+and painted stroke of a corner a solid color at full opacity, the mark and layer at full opacity and neither with
+an enabled opacity mask. The top-right mark must stay level with the first mark, the bottom-left mark under it,
+and a fourth mark at the corner they make, which is where the machine searches for them. Anything else is an
+error, and so is a layer that does not print (Print off, or a template layer), a clipping layer, a square with a
+drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke that is not centered.
+`cut.marks` clears the layer's clipping when it writes the marks. The marks, with the corners' strokes, and the
+art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it lies on that
+artboard, not laid out, so the layout keys (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
+`columns`, `spacing`) are refused. The toolpaths and `bounds` are measured from the first mark, as the machine
+measures once it has found the marks, and art that reaches outside the marks is refused. Nothing on the
+Registration Marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null
+without marks.
+
+A print-and-cut job exports only as `language: "silhouette"`: HP-GL and plain GP-GL have no command that makes the
+machine search for the marks. The `"silhouette"` language writes the GP-GL dialect of Silhouette cutters through
+craft-plotter, in 0.05 mm steps, for the machine generation `generation` (`"legacy"`, `"cameo3"` or `"cameo4"`, the
+default; refused with another language). Without `mediaWidth` and `mediaLength`, the cutting region the program
+announces reaches the cut and the marks on the page. With marks, the setup is followed by the mark settings and the
+search
+(`TB123` for three marks, `TB124` for four, with the marks' span and the first mark's position, as the
+[inkscape-silhouette driver](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/silhouette/Graphtec.py)
+sends them), and the reply adds `waitAtByte`: a sender writes that many bytes, waits until the machine reports the
+marks found, then writes the rest. The mark systems, defaults and ranges above are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"cut.marks","params":{"system":"silhouette","margin":10}}}
+{"name":"run_command","arguments":{"command":"cut.export","params":{"path":"/tmp/sticker.gpgl","language":"silhouette","generation":"cameo4"}}}
+```
+
 ## TIFF, BMP and Targa export
 
 `document.export` (and `export`) writes them like the other raster formats: one artboard (or `useArtboards`, one
