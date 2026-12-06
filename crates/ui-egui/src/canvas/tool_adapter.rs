@@ -313,6 +313,31 @@ fn engine_key(chord: Chord) -> Option<(EngineKey, bool)> {
 }
 
 impl CanvasTool for SessionTool<'_> {
+    fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
+        let frame = craft::ui::runtime::pointer::frame(&self.ctx);
+        let stamp = {
+            let app = self.app();
+            (app.session.active().map(|s| s.uid), self.view.outline, self.view.pixel_preview, super::split::enabled(&app))
+        };
+        let id = egui::Id::unique("split-hover-mode");
+        let changed = self.ctx.data_mut(|d| {
+            let old = d.get_temp::<(Option<u64>, bool, bool, bool)>(id);
+            d.insert_temp(id, stamp);
+            old.is_some_and(|old| old != stamp && (old.3 || stamp.3))
+        });
+        let busy = {
+            let app = self.app();
+            super::in_gesture(&app, &self.ctx)
+        };
+        if changed
+            && !craft::ui::runtime::pointer::with_pass_pointer(&self.ctx, |p| p.stirred)
+            && !busy
+            && let Some(pos) = frame.pos
+        {
+            let pointer = ToolPointer::new(pos, craft::behavior::PointerButton::Primary, frame.time).mods(frame.mods);
+            self.send(PointerKind::Move, &pointer, cx);
+        }
+    }
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
         self.send_samples();
         let mut app = self.app();
@@ -703,7 +728,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     if ui.ctx().memory(|m| m.focused()).is_none_or(|id| id == pass.id) {
         app.canvas.keys_at = Some(ui.input(|i| i.time));
     }
-    let view_info = app.view_info();
+    let view_info = super::split::input_view(app, ui.ctx(), pass);
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
         picked
@@ -768,7 +793,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     // The view scrolled under the held pointer: the drag goes on where the pointer now is in the document.
     if let (true, Some(view), Some((at, mut ev))) = (scrolled && app.session.in_interaction(), view, app.canvas.last_drag) {
         ev.pos = view.to_doc(at);
-        let info = app.view_info();
+        let info = super::split::view_at(app, ui.ctx(), Some(at));
         dispatch(app, &ev, info);
     }
     // The press phase says whether the canvas has the pointer: a dialog, floating panel or menu over it hides the
@@ -782,6 +807,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         crate::dialogs::rearrange_artboards::arm(app);
     }
     show_overlays(app, ui, pass, view_info);
+    super::split::end_pass(ui.ctx(), pass);
     response
 }
 

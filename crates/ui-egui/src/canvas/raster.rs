@@ -411,18 +411,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         let opts = frame_options(app, &key, mask_view, smooth_images);
         draw_frame(app, ui, Frame { key: &key, doc: &doc, effects: &effects, size: (fw, fh), view: frame, opts, pixel });
     }
-    report_deferred(app, &effects);
-    // The status bar reports each image that a renderer (this thread's or the worker's) could not
-    // decode, once per image in the process.
-    let undecoded = vectorcraft_render::newly_undecodable(doc.images.values());
-    if undecoded > 0 {
-        app.status(crate::i18n::msg_n(
-            undecoded as u64,
-            "{n} image couldn't be decoded and shows as a crossed box",
-            "{n} images couldn't be decoded and show as crossed boxes",
-            &[],
-        ));
-    }
+    report_rendered(app, &doc, &effects);
     // The pages carry the transparency grid, so the display draws no checkerboard of its own.
     // PLAN: assumed the display's document space is the frame's pixels (Pixel Preview's region
     // size, else the canvas's frame size), as `RasterDisplay::painted` takes a `PixelSize`.
@@ -434,6 +423,22 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
         reproject_frame(app, &cx.painter, &at, at.rect, (key.doc, at.rotation));
     });
     RasterDisplay::painted(tl!("Artwork"), size, paint).picture().show_at(ui, rect);
+}
+
+/// The render paths share deferred-effect and image-decode status reporting.
+pub(super) fn report_rendered(app: &mut VectorcraftApp, doc: &vectorcraft_doc::Document, effects: &vectorcraft_plugins::deferred::Deferrals) {
+    report_deferred(app, effects);
+    // The status bar reports each image that a renderer (this thread's or the worker's) could not
+    // decode, once per image in the process.
+    let undecoded = vectorcraft_render::newly_undecodable(doc.images.values());
+    if undecoded > 0 {
+        app.status(crate::i18n::msg_n(
+            undecoded as u64,
+            "{n} image couldn't be decoded and shows as a crossed box",
+            "{n} images couldn't be decoded and show as crossed boxes",
+            &[],
+        ));
+    }
 }
 
 /// What the cached frame depends on.
@@ -487,7 +492,7 @@ pub(super) fn cache_key(
 
 /// [`CacheKey::color`] now: the active color settings, the working color settings and the loaded
 /// profiles' generation.
-fn color_key() -> (vectorcraft_color::cms::ColorSettings, vectorcraft_color::cms::ColorSettings, u64) {
+pub(super) fn color_key() -> (vectorcraft_color::cms::ColorSettings, vectorcraft_color::cms::ColorSettings, u64) {
     (vectorcraft_color::cms::active_settings(), vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation())
 }
 
@@ -968,6 +973,16 @@ pub(super) fn backdrop(
     st: &vectorcraft_engine::DocState,
     outline: bool,
 ) -> Option<std::sync::Arc<crate::display_profile::Backdrop>> {
+    backdrop_mode(app, st, outline, vectorcraft_render::proof::overprint_preview_on())
+}
+
+/// The comparison overrides Overprint Preview without changing the ordinary view's global state.
+pub(super) fn backdrop_mode(
+    app: &VectorcraftApp,
+    st: &vectorcraft_engine::DocState,
+    outline: bool,
+    overprint: bool,
+) -> Option<std::sync::Arc<crate::display_profile::Backdrop>> {
     if outline || app.display_profile.transform(app.session.prefs.monitor_profile_display).is_none() {
         return None;
     }
@@ -977,7 +992,7 @@ pub(super) fn backdrop(
     let b = if shows_artboards(app) {
         crate::display_profile::Backdrop {
             // In Overprint Preview the canvas around the artboards is white paper.
-            everywhere: vectorcraft_render::proof::overprint_preview_on().then_some([255; 3]),
+            everywhere: overprint.then_some([255; 3]),
             artboards: st.doc.artboards.iter().map(|ab| (ab.rect, rgb(artboard_paper(ab, paper)))).collect(),
             grid: shows_transparency_grid(st).then(|| (setup.grid_colors.map(|c| rgb(crate::panels::c32(&c))), setup.grid_size.cell())),
         }
@@ -992,44 +1007,56 @@ fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasV
     if let (Some(tex), Some(k)) = (&app.canvas.texture, &app.canvas.key)
         && k.doc == key_doc
     {
-        // The frame being shown covers the canvas rect it was rendered for. While a panel is
-        // dragged that rect is a different size, so reprojecting the frame through the *current*
-        // rect stretches the art to the new size until the worker's frame arrives, then it snaps
-        // back. Rebuild the rect it was rendered for from the key's own pixel size instead.
-        let old_rect = {
-            let ppp = if k.ppp > 0.0 { k.ppp } else { 1.0 };
-            egui::Rect::from_center_size(rect.center(), vec2(k.w as f32 / ppp, k.h as f32 / ppp))
-        };
-        match k.pixel {
-            // Document pixels: placed over the document rect they cover, turning with the view.
-            Some([x0, y0, x1, y1]) => {
-                textured_quad(painter, tex.id(), &view.quad(Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64)), (1.0, 1.0));
-            }
-            None if (k.rot - rotation).abs() < 1e-9 => {
-                // Reproject the last frame if it was rendered for a different view.
-                let old = CanvasView::new(old_rect, Point::new(k.cx, k.cy), k.zoom).rotation(rotation);
-                let a = view.to_screen(old.to_doc(old_rect.min));
-                let b = view.to_screen(old.to_doc(old_rect.max));
-                // A frame shown for the view, size and pixel density it was rendered for lands on
-                // whole device pixels so its strokes stay sharp. A cached frame shown while the
-                // canvas is panned, zoomed, resized or moved to another display keeps its exact
-                // document mapping until the replacement arrives.
-                let device_ppp = painter.pixels_per_point();
-                let current = (k.ppp - device_ppp).abs() < 1e-4
-                    && (k.cx, k.cy, k.zoom) == (view.center.x, view.center.y, view.zoom)
-                    && (old_rect.size() - rect.size()).abs().max_elem() < 1.0;
-                let placed = if current { snapped_rect(a, b - a, device_ppp) } else { egui::Rect::from_min_max(a, b) };
-                painter.image(tex.id(), placed, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            // The view turned after the last frame was rendered, and the worker renders the frame at
-            // the new angle. Until it arrives, the last frame is drawn turned into this view: each
-            // corner goes where this view puts the document point that the corner showed.
-            None => {
-                let old = CanvasView::new(old_rect, Point::new(k.cx, k.cy), k.zoom).rotation(k.rot);
-                let q = [old_rect.left_top(), old_rect.right_top(), old_rect.right_bottom(), old_rect.left_bottom()]
-                    .map(|c| view.to_screen(old.to_doc(c)));
-                textured_quad(painter, tex.id(), &q, (1.0, 1.0));
-            }
+        reproject_texture(painter, view, rect, tex, k, rotation);
+    }
+}
+
+/// Place a cached raster through the shared current camera.
+pub(super) fn reproject_texture(
+    painter: &egui::Painter,
+    view: &CanvasView,
+    rect: egui::Rect,
+    tex: &egui::TextureHandle,
+    k: &CacheKey,
+    rotation: f64,
+) {
+    // The frame being shown covers the canvas rect it was rendered for. While a panel is
+    // dragged that rect is a different size, so reprojecting the frame through the *current*
+    // rect stretches the art to the new size until the worker's frame arrives, then it snaps
+    // back. Rebuild the rect it was rendered for from the key's own pixel size instead.
+    let old_rect = {
+        let ppp = if k.ppp > 0.0 { k.ppp } else { 1.0 };
+        egui::Rect::from_center_size(rect.center(), vec2(k.w as f32 / ppp, k.h as f32 / ppp))
+    };
+    match k.pixel {
+        // Document pixels: placed over the document rect they cover, turning with the view.
+        Some([x0, y0, x1, y1]) => {
+            textured_quad(painter, tex.id(), &view.quad(Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64)), (1.0, 1.0));
+        }
+        None if (k.rot - rotation).abs() < 1e-9 => {
+            // Reproject the last frame if it was rendered for a different view.
+            let old = CanvasView::new(old_rect, Point::new(k.cx, k.cy), k.zoom).rotation(rotation);
+            let a = view.to_screen(old.to_doc(old_rect.min));
+            let b = view.to_screen(old.to_doc(old_rect.max));
+            // A frame shown for the view, size and pixel density it was rendered for lands on
+            // whole device pixels so its strokes stay sharp. A cached frame shown while the
+            // canvas is panned, zoomed, resized or moved to another display keeps its exact
+            // document mapping until the replacement arrives.
+            let device_ppp = painter.pixels_per_point();
+            let current = (k.ppp - device_ppp).abs() < 1e-4
+                && (k.cx, k.cy, k.zoom) == (view.center.x, view.center.y, view.zoom)
+                && (old_rect.size() - rect.size()).abs().max_elem() < 1.0;
+            let placed = if current { snapped_rect(a, b - a, device_ppp) } else { egui::Rect::from_min_max(a, b) };
+            painter.image(tex.id(), placed, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        // The view turned after the last frame was rendered, and the worker renders the frame at
+        // the new angle. Until it arrives, the last frame is drawn turned into this view: each
+        // corner goes where this view puts the document point that the corner showed.
+        None => {
+            let old = CanvasView::new(old_rect, Point::new(k.cx, k.cy), k.zoom).rotation(k.rot);
+            let q =
+                [old_rect.left_top(), old_rect.right_top(), old_rect.right_bottom(), old_rect.left_bottom()].map(|c| view.to_screen(old.to_doc(c)));
+            textured_quad(painter, tex.id(), &q, (1.0, 1.0));
         }
     }
 }

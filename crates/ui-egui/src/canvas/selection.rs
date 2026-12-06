@@ -390,7 +390,7 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
+    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || super::split::view_doc(app, at).pixel_preview {
         return None;
     }
     if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
@@ -440,10 +440,16 @@ pub(super) fn hover_target(app: &mut VectorcraftApp, tool: &str, at: Point, held
 /// click on it still acts on it. None under the conditions [`hover`] names.
 pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview || app.session.tool_busy() {
+    if !still
+        || !view.smart_guides
+        || !prefs.object_highlighting
+        || view.snap_to_grid
+        || super::split::view_doc(app, at).pixel_preview
+        || app.session.tool_busy()
+    {
         return None;
     }
-    let info = app.view_info();
+    let info = super::split::view_doc(app, at);
     let id = eyedropper_hover_object(app, at, mods, info)?;
     outline_of(app.session.active()?, id, ViewHides::of(app))
 }
@@ -1208,7 +1214,7 @@ fn tool_draws_points(app: &mut VectorcraftApp) -> bool {
     if app.session.tool_id() != "curvature" {
         return false;
     }
-    let view = app.view_info();
+    let view = app.hover_doc.map_or_else(|| app.view_info(), |at| super::split::view_doc(app, at));
     app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::CurvePoint { .. }))
 }
 

@@ -56,6 +56,52 @@ pub struct RearrangePlacement {
     pub armed: bool,
 }
 
+/// Orientation of the shared-canvas comparison divider.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SplitOrientation {
+    Vertical,
+    Horizontal,
+}
+
+/// The comparison side's render mode, independent of the ordinary view settings.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SplitMode {
+    Preview,
+    Outline,
+    PixelPreview,
+    OverprintPreview,
+    TrimView,
+}
+
+/// Per-view comparison settings; older UI state opens with split view disabled.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitView {
+    pub enabled: bool,
+    pub orientation: SplitOrientation,
+    pub fraction: f32,
+    pub comparison: SplitMode,
+}
+
+impl Default for SplitView {
+    fn default() -> Self {
+        Self { enabled: false, orientation: SplitOrientation::Vertical, fraction: 0.5, comparison: SplitMode::Outline }
+    }
+}
+
+impl SplitView {
+    /// The finite divider position within the canvas, including both endpoints.
+    pub fn ratio(&self) -> f32 {
+        if self.fraction.is_finite() { self.fraction.clamp(0.0, 1.0) } else { 0.5 }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Per-document view (camera).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct View {
@@ -79,6 +125,9 @@ pub struct View {
     /// document opens in Preview.
     #[serde(default)]
     pub outline: bool,
+    /// The optional comparison across this view's shared canvas.
+    #[serde(default, skip_serializing_if = "SplitView::is_default")]
+    pub split: SplitView,
     /// The density of the display the view was last shown on ([`crate::Services::screen_ppi`]),
     /// which its zoom percentage counts from with Display Print Size at 100% Zoom; `None` until
     /// the view was first shown ([`crate::VectorcraftApp::settle_screen_ppi`]).
@@ -120,6 +169,7 @@ impl Default for View {
             rotation: 0.0,
             artboard: 0,
             outline: false,
+            split: SplitView::default(),
             shown_ppi: None,
             fit_zoom: None,
             fit_unread: false,
