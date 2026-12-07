@@ -272,7 +272,8 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 
 /// Bounds of the art an export draws ([`art_bounds`]) that is on artboard rectangle `rect`: each
 /// object of a layer or sublayer whose drawn bounds overlap `rect`, with all of its bounds; a group
-/// or a clipping layer counts as one object. `None` when no object overlaps `rect`.
+/// or a clipping layer counts as one object, as does a layer with both a Pathfinder effect and a
+/// geometry effect. `None` when no object overlaps `rect`.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None)
 }
@@ -292,8 +293,25 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
     let rect = rect.inflate(-1e-6, -1e-6);
     fn on(symbols: &SymbolBoxes, n: &Arc<Node>, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
         match &n.kind {
-            NodeKind::Layer { template: false, clip: false, children, .. } if n.visible => {
-                children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, on(symbols, c, rect, renderer.as_deref_mut())))
+            NodeKind::Layer { template: false, clip: false, children, .. }
+                if n.visible && !(crate::effects::has_pathfinder(n) && crate::effects::has_geometry(&n.appearance.effects)) =>
+            {
+                let members = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, on(symbols, c, rect, renderer.as_deref_mut())));
+                // Without geometry effects, each Pathfinder piece is tested against `rect` on its own, as the members are.
+                if !crate::effects::has_pathfinder(n) {
+                    return members;
+                }
+                let items = match renderer {
+                    Some(r) => r.live_expanded(symbols, n, true),
+                    None => match crate::bounds::container_result_members(symbols.document(), n) {
+                        Some(items) => Arc::new(items),
+                        None => return members,
+                    },
+                };
+                crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(members, |acc, c| {
+                    let b = fx::cull_bounds(symbols, c).filter(|b| b.x0 < rect.x1 && b.x1 > rect.x0 && b.y0 < rect.y1 && b.y1 > rect.y0);
+                    vectorcraft_geom::union_opt(acc, b)
+                })
             }
             _ => drawn_bounds_with(symbols, n, Some(n), renderer).filter(|b| b.x0 < rect.x1 && b.x1 > rect.x0 && b.y0 < rect.y1 && b.y1 > rect.y0),
         }
@@ -318,10 +336,27 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
     }
     match &n.kind {
         NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => None,
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => children
-            .iter()
-            .skip(usize::from(n.extras().shaper.is_some()))
-            .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))),
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => {
+            let members = children
+                .iter()
+                .skip(usize::from(n.extras().shaper.is_some()))
+                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
+            // A Pathfinder result can draw past the visible members.
+            if crate::effects::has_pathfinder(n) {
+                let items = match (renderer.as_deref_mut(), held) {
+                    (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                    _ => match crate::bounds::container_result_members(symbols.document(), n) {
+                        Some(items) => Arc::new(items),
+                        None => return members,
+                    },
+                };
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+            } else {
+                members
+            }
+        }
         _ => match (without_undrawn(n), held, renderer) {
             // A new object, measured once a pass by the one it was made from.
             (Some(kept), Some(a), Some(r)) => {

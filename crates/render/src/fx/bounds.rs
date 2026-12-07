@@ -396,7 +396,20 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             let art = art.as_ref().unwrap_or(n);
             if art.clips() { art.visual_bounds_with(symbols) } else { union(art) }
         }
-        NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => union(n),
+        NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } if !*clip || effects::has_pathfinder(n) => {
+            let members = union(n);
+            // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+            // its members (see [`cull_bounds_in`]).
+            if effects::has_pathfinder(n)
+                && let Some(items) = crate::bounds::container_result_members(symbols.document(), n)
+            {
+                crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, painted_reach(symbols, c)))
+            } else {
+                members
+            }
+        }
         _ if has_fx(n) => {
             let g = effected_path(symbols.document(), n, &node_bezpath(n)?);
             // The path as the fills and strokes without geometry effects of their own paint it
@@ -712,14 +725,9 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
             if effects::has_pathfinder(n)
-                && let Some(art) = effects::evaluate_container(Some(symbols.document()), n)
+                && let Some(items) = crate::bounds::container_result_members(symbols.document(), n)
             {
-                let retained: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
-                art.children()
-                    .into_iter()
-                    .flatten()
-                    .filter(|c| !retained.contains(&Arc::as_ptr(c)))
-                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, member(c)))
+                crate::bounds::container_result_pieces(n, &items).fold(members, |acc, c| vectorcraft_geom::union_opt(acc, member(c)))
             } else {
                 members
             }

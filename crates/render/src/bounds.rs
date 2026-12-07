@@ -66,16 +66,12 @@ pub(crate) fn effect_bounds_with(
             if crate::effects::has_pathfinder(n) {
                 let items = match (renderer.as_deref_mut(), held) {
                     (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
-                    _ => match crate::effects::evaluate_container(Some(symbols.document()), n) {
-                        Some(art) => Arc::new(art.children().cloned().unwrap_or_default()),
+                    _ => match container_result_members(symbols.document(), n) {
+                        Some(items) => Arc::new(items),
                         None => return members,
                     },
                 };
-                let retained: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
-                items
-                    .iter()
-                    .filter(|c| !retained.contains(&Arc::as_ptr(c)))
-                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+                container_result_pieces(n, &items).fold(members, |acc, c| vectorcraft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
             } else {
                 members
             }
@@ -92,6 +88,37 @@ pub(crate) fn effect_bounds_with(
             }
             _ => fx::cull_bounds(symbols, n),
         },
+    }
+}
+
+/// The members [`crate::Renderer::live_expanded`] draws for the group or layer `n` with a Pathfinder
+/// effect, or `None` without one. [`crate::effects::pathfinder_children`] keeps the members it leaves
+/// unchanged, ruler guides included, as the same objects.
+pub(crate) fn container_result_members(doc: &Document, n: &Node) -> Option<Vec<Arc<Node>>> {
+    if crate::effects::has_pathfinder(n) {
+        let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
+        crate::effects::pathfinder_children(Some(doc), n, Some(&hook))
+    } else {
+        None
+    }
+}
+
+/// The visible objects among `items`, the evaluated members of the group or layer `n`
+/// ([`container_result_members`]), that are not members of `n` itself: the pieces its Pathfinder
+/// effect makes.
+pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> impl Iterator<Item = &'a Arc<Node>> + use<'a> {
+    let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
+    items.iter().filter(move |c| c.visible && !retained.contains(&Arc::as_ptr(c)))
+}
+
+/// Does `n`, a piece a Pathfinder effect made, draw anything Rasterize and exports measure: is it a path or
+/// compound path with a fill or stroke that paints or a visible effect, or any other object?
+pub(crate) fn result_piece_paints(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            n.appearance.items.iter().any(crate::effects::paints) || n.appearance.effects.iter().any(|e| e.visible)
+        }
+        _ => true,
     }
 }
 
