@@ -1548,6 +1548,17 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if params.get("dialog").is_none_or(Value::is_null) {
                 params["dialog"] = json!("top");
             }
+            // A confirm or cancel, and a set with an `action` that answers, are refused while a dialog over the one named
+            // closes with the app's accepted answer: a cancel would close that dialog with Cancel instead. The refusal
+            // comes before the ScriptUI dialog and Find and Replace, which answer without the framework's method.
+            let answers = method != "ui.dialog.set" || matches!(params.get("action").and_then(Value::as_str), Some("confirm" | "cancel"));
+            if answers
+                && dialogs.with(|host| {
+                    craft::automation::dialogs::dialog_id(host, &params).is_ok_and(|id| craft::automation::dialogs::closing_over(host, id))
+                })
+            {
+                return err("a dialog over it closes with the app's accepted answer at the next pass");
+            }
             // Save PDF's Custom… options are the app's, not the dialog's settings.
             if method == "ui.dialog.set"
                 && let Some(r) = crate::dialogs::save_pdf::dialog_set(app, &params)
@@ -1581,19 +1592,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     return Some(wrap(Err(reason)));
                 }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
+                // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
                     && params["dialog"] == "top"
                     && let Some(top) = craft::automation::dialogs::open_ids(host).last()
                 {
                     params["dialog"] = json!(top.value().to_string());
-                }
-                // The framework refuses that answer while a dialog over it closes with the app's accepted answer, so
-                // the fields stay as they are too.
-                if answer.is_some()
-                    && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
-                    && craft::automation::dialogs::closing_over(host, id)
-                {
-                    return Some(wrap(Err("a dialog over it closes with the app's accepted answer at the next pass".to_owned())));
                 }
                 if method == "ui.dialog.set"
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)

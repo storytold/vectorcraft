@@ -153,7 +153,7 @@ impl FontDb {
     }
 
     /// [`FontDb::generation`] without a loan's: the database's count and its catalog's.
-    pub(super) fn own_generation(&self) -> u64 {
+    pub(crate) fn own_generation(&self) -> u64 {
         // Both count up from 0, so their sum moves whenever either does.
         self.generation.load(Ordering::Relaxed).wrapping_add(self.catalog.generation())
     }
