@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use vectorcraft_geom::Vec2;
+use craft_geom::Vec2;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
@@ -598,7 +598,7 @@ impl Exporter<'_> {
         let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
         let colors: Vec<krilla::color::Color> =
             page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect();
-        let pt = |p: vectorcraft_geom::Point| (p.x as f32, p.y as f32);
+        let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {
             for c in 0..m.cols as usize {
@@ -820,7 +820,7 @@ impl Exporter<'_> {
             // The area the stroke paints (dashes, caps, joins, profile, arrowheads, alignment), as
             // Outline Stroke makes it, painted with the pattern's tiles or the gradient's image (a
             // gradient along or across the stroke is written as slices below).
-            let region = stroke::outline_region(&vectorcraft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
+            let region = stroke::outline_region(&craft_geom::PathData::from_bezpath(bp), r, st).to_bezpath();
             if let Some(clip) = to_path(s, &region) {
                 let area = region.bounding_box();
                 self.area(s, &clip, krilla::paint::FillRule::NonZero, &st.paint, (st.opacity, st.blend), st.paint_bounds(bounds), area, false);
@@ -1250,8 +1250,8 @@ fn paints_opaque(n: &Node) -> bool {
 mod tests {
     use std::sync::Arc;
 
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
-    use vectorcraft_geom::shapes;
 
     use super::*;
 

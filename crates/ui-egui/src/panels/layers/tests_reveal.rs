@@ -692,8 +692,8 @@ fn a_repeated_locate_reveals_the_row_it_already_highlighted() {
 /// A layer of `n` groups of one path each, with only the layer open, as a document opens → (app, layer, the paths in
 /// stacking order, so the first is in the bottom row). The path in group `i` is named `Path {i}`.
 fn groups_of_one(n: usize) -> (VectorcraftApp, NodeId, Vec<NodeId>) {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::{Rect, shapes};
     let mut d = Document::new(1000.0, 1000.0);
     let mut groups = vec![];
     let mut paths = vec![];

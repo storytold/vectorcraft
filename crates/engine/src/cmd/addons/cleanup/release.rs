@@ -8,9 +8,9 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::PathData;
 use vectorcraft_tools::builder::is_live_paint;
 
 use super::checks::{MAX_OBJECTS, Scope};

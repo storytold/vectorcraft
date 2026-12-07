@@ -27,4 +27,4 @@ rustix = { workspace = true, features = ["std", "fs", "process"] }
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }
 proptest = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }

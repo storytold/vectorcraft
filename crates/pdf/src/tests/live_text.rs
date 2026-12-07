@@ -366,7 +366,7 @@ fn text_in_a_missing_font_stays_live_type() {
 #[test]
 fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyphs() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
-    use vectorcraft_geom::{Point, Vec2};
+    use craft_geom::{Point, Vec2};
     let look = Look {
         font: 1,
         family: "Source Sans 3".into(),
@@ -391,7 +391,7 @@ fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyp
 #[test]
 fn letter_spaced_vertical_type_keeps_its_characters_together() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
-    use vectorcraft_geom::{Point, Vec2};
+    use craft_geom::{Point, Vec2};
     let look = Look {
         font: 1,
         family: "Source Sans 3".into(),
@@ -442,7 +442,7 @@ fn a_tagged_span_inside_a_line_leaves_the_line_whole() {
 /// Advance of `text` in `font` at `size` (from the bundled Source Sans 3, as laid out).
 fn ink_width_of(_font: &Font, size: f32, text: &str) -> f32 {
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: f64::from(size), ..Default::default() };
-    ink_width(&TextObject::point(vectorcraft_geom::Point::ZERO, text, style)) as f32
+    ink_width(&TextObject::point(craft_geom::Point::ZERO, text, style)) as f32
 }
 
 /// Hebrew drawn by a PDF (in visual order, as VectorCraft's own export draws it) comes back as type
@@ -459,10 +459,8 @@ fn hebrew_comes_back_in_logical_order() {
         let style = vectorcraft_doc::CharStyle { font_family: face.family.clone(), size: 24.0, ..Default::default() };
         let mut d = Document::new(300.0, 200.0);
         let l = d.layers[0].id;
-        let n = vectorcraft_doc::Node::new(
-            d.alloc_id(),
-            NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), text, style))),
-        );
+        let n =
+            vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(20.0, 60.0), text, style))));
         d.insert(Some(l), 0, n).unwrap();
         let settings: PdfSettings = serde_json::from_value(serde_json::json!({"advanced": {"outlineText": false}})).unwrap();
         let bytes = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap().bytes;
@@ -473,7 +471,7 @@ fn hebrew_comes_back_in_logical_order() {
             let plain = t.plain_text();
             vectorcraft_text::layout(db, t).glyphs.iter().filter_map(|g| plain.get(g.byte..)?.chars().next()).collect()
         };
-        let original = TextObject::point(vectorcraft_geom::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        let original = TextObject::point(craft_geom::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
         assert_eq!(shown(&t[0]), shown(&original), "{text}");
     }
 }

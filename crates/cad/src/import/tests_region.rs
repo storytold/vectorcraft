@@ -3,9 +3,9 @@
 //! circles, ellipses and spline edges keep their shape, coedge and edge senses are followed, a
 //! body's transform is applied, and damaged data is left out without hanging.
 
+use craft_geom::{FillRule, Point, Rect};
 use kurbo::{BezPath, Shape};
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
-use vectorcraft_geom::{FillRule, Point, Rect};
 
 use super::*;
 

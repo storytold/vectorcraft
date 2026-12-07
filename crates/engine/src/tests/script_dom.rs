@@ -399,7 +399,7 @@ fn ruler_origin_round_trips_without_moving_art() {
     let art = format!("{:?}", s.active().unwrap().doc.layers);
     let out = log(&mut s, "var d = app.activeDocument; vc.log(d.rulerOrigin); d.rulerOrigin = [50, 60]; vc.log(d.rulerOrigin);");
     assert_eq!(out, vec![json!([0, 300]), json!([50, 60])]);
-    assert_eq!(s.active().unwrap().doc.ruler_origin_for(0), vectorcraft_geom::Point::new(50.0, 240.0));
+    assert_eq!(s.active().unwrap().doc.ruler_origin_for(0), craft_geom::Point::new(50.0, 240.0));
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), art);
     assert!(s.active().unwrap().doc.node(a).is_some());
     let steps = undo_steps(&s);
@@ -410,14 +410,7 @@ fn ruler_origin_round_trips_without_moving_art() {
 
 /// A window on the document of [`doc`] that shows 300 × 200 pt around (200, 150) at 200%.
 fn window() -> WindowView {
-    WindowView {
-        center: vectorcraft_geom::Point::new(200.0, 150.0),
-        zoom: 2.0,
-        zoom_baseline: 1.0,
-        rotation: 0.0,
-        size: [600.0, 400.0],
-        screen_mode: 0,
-    }
+    WindowView { center: craft_geom::Point::new(200.0, 150.0), zoom: 2.0, zoom_baseline: 1.0, rotation: 0.0, size: [600.0, 400.0], screen_mode: 0 }
 }
 
 /// Shows the active document in the window `v`.
@@ -509,22 +502,22 @@ fn setting_the_zoom_changes_the_view_without_an_undo_step() {
 #[test]
 fn view_centers_stay_inside_the_canvas_after_coordinate_conversion() {
     let (mut s, ..) = doc();
-    let origin = vectorcraft_geom::Point::new(3.0e6, 3.0e6);
+    let origin = craft_geom::Point::new(3.0e6, 3.0e6);
     s.edit("Move Artboard", |d, _| {
-        d.artboards[0].rect = vectorcraft_geom::Rect::from_origin_size(origin, (400.0, 300.0));
+        d.artboards[0].rect = craft_geom::Rect::from_origin_size(origin, (400.0, 300.0));
         Ok(())
     })
     .unwrap();
     show(&mut s, window());
     let steps = undo_steps(&s);
     for coordinates in ["ARTBOARDCOORDINATESYSTEM", "DOCUMENTCOORDINATESYSTEM"] {
-        let script_point = |p: vectorcraft_geom::Point| {
+        let script_point = |p: craft_geom::Point| {
             let y = if coordinates == "ARTBOARDCOORDINATESYSTEM" { p.y - origin.y } else { origin.y + 300.0 - p.y };
             [p.x - origin.x, y]
         };
         for bound in [-MAX_COORD, MAX_COORD] {
             for horizontal in [false, true] {
-                let point = |n| if horizontal { vectorcraft_geom::Point::new(n, 0.0) } else { vectorcraft_geom::Point::new(0.0, n) };
+                let point = |n| if horizontal { craft_geom::Point::new(n, 0.0) } else { craft_geom::Point::new(0.0, n) };
                 let before = shown(&s);
                 let [x, y] = script_point(point(bound + bound.signum()));
                 let source = format!(

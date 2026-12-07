@@ -47,7 +47,7 @@ craft = { workspace = true, features = [
     "tracked",
     "window",
 ] }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-brush = { workspace = true }
