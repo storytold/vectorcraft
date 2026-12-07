@@ -697,6 +697,7 @@ pub(crate) struct Saved {
     prefs: crate::Prefs,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
+    gradient_mid: Option<(usize, super::gradient::StopOwner)>,
     freeform_point: Option<(usize, super::gradient::StopOwner)>,
     active_appearance_item: Option<super::appearance::ActiveItem>,
     eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
@@ -724,6 +725,7 @@ impl Saved {
             prefs: s.prefs.clone(),
             menu: s.menu.clone(),
             gradient_stop: s.gradient_stop,
+            gradient_mid: s.gradient_mid,
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             eyedropper_sample: s.eyedropper_sample.clone(),
@@ -750,6 +752,7 @@ impl Saved {
         s.prefs = self.prefs;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
+        s.gradient_mid = self.gradient_mid;
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.eyedropper_sample = self.eyedropper_sample;

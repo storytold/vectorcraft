@@ -190,6 +190,9 @@ pub struct Session {
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
     /// Successful gradient stop selection commands, including selections of the same index.
     pub(crate) gradient_stop_selections: u64,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,

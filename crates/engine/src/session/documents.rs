@@ -94,6 +94,7 @@ impl Session {
             menu: Default::default(),
             gradient_stop: None,
             gradient_stop_selections: 0,
+            gradient_mid: None,
             active_appearance_item: None,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
