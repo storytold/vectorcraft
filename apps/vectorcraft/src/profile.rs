@@ -80,11 +80,29 @@ fn prefs_dir_with(
     platform_dir(os, legacy, &env)
 }
 
-/// The platform's settings folder of VectorCraft, whether or not this launch uses it.
+/// The platform's settings folder of VectorCraft when [`prefs_dir`] selected it for this launch.
+/// `None` under a nightly profile, a `VECTORCRAFT_CONFIG_DIR` override or a portable copy, even when
+/// that folder is the platform's.
 // The desktop's window placement asks for it; `vectorcraft-cli` includes this file and never does.
 #[allow(dead_code)]
-pub(crate) fn platform_prefs_dir() -> Option<PathBuf> {
-    platform_dir(std::env::consts::OS, false, &|key| std::env::var_os(key))
+pub(crate) fn selected_platform_prefs_dir() -> Option<PathBuf> {
+    selected_platform_dir_with(std::env::consts::OS, |key| std::env::var_os(key), portable_dir, data_root())
+}
+
+/// [`selected_platform_prefs_dir`] with [`prefs_dir_with`]'s inputs.
+fn selected_platform_dir_with(
+    os: &str,
+    env: impl Fn(&str) -> Option<OsString>,
+    portable: impl FnOnce() -> Option<PathBuf>,
+    root: Option<&Path>,
+) -> Option<PathBuf> {
+    if root.is_some() || env("VECTORCRAFT_CONFIG_DIR").is_some() {
+        return None;
+    }
+    if env("VECTORCRAFT_NO_PREFS").is_none() && portable().is_some() {
+        return None;
+    }
+    platform_dir(os, false, &env)
 }
 
 /// The platform's settings folder of VectorCraft, or of DrawCraft (`legacy`).
@@ -275,6 +293,18 @@ mod tests {
             assert_eq!(prefs_dir_with(os, false, env, installed, None), Some("/isolated".into()));
             assert_eq!(prefs_dir_with(os, true, env, installed, None), None);
         }
+    }
+
+    #[test]
+    fn only_a_launch_that_selected_the_platform_folder_reports_it() {
+        let platform = "/user/Library/Application Support/VectorCraft";
+        assert_eq!(selected_platform_dir_with("macos", environment, installed, None), Some(platform.into()));
+        // An override that names the platform's own folder is still an override.
+        let env = |key: &str| if key == "VECTORCRAFT_CONFIG_DIR" { Some(platform.into()) } else { environment(key) };
+        assert_eq!(selected_platform_dir_with("macos", env, installed, None), None);
+        let portable = || Some(PathBuf::from("/usb/VectorCraft/VectorCraftData"));
+        assert_eq!(selected_platform_dir_with("macos", environment, portable, None), None);
+        assert_eq!(selected_platform_dir_with("macos", environment, installed, Some(Path::new(platform))), None);
     }
 
     #[test]

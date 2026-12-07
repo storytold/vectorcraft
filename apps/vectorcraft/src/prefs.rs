@@ -43,13 +43,14 @@ pub(crate) fn prefs_enabled() -> bool {
 /// `VectorCraftData` folder. A run without preferences keeps it in memory.
 pub(crate) fn placement_store() -> Store {
     let dir = prefs_dir::prefs_dir().filter(|_| prefs_enabled());
-    let old = dir.as_deref().and_then(|dir| old_placement_file(dir, prefs_dir::profile::platform_prefs_dir().as_deref()));
+    let old = dir.as_deref().and_then(|dir| old_placement_file(dir, prefs_dir::profile::selected_platform_prefs_dir().as_deref()));
     placement_store_in(dir, old)
 }
 
 /// Where earlier builds kept the window placement of the platform's settings folder `dir`: in a
-/// `vectorcraft` folder in the same parent. `None` for any other folder (portable, `VECTORCRAFT_CONFIG_DIR`),
-/// whose placement was already kept in it, and when the two names are one folder (Linux).
+/// `vectorcraft` folder in the same parent. `platform` is that folder only when this launch selected
+/// it, so `None` for any other folder (portable, `VECTORCRAFT_CONFIG_DIR`, even one naming the same
+/// path), whose placement was already kept in it, and when the two names are one folder (Linux).
 fn old_placement_file(dir: &Path, platform: Option<&Path>) -> Option<PathBuf> {
     let old = dir.with_file_name("vectorcraft");
     (platform == Some(dir) && old != dir).then(|| old.join(PLACEMENT_FILE))
