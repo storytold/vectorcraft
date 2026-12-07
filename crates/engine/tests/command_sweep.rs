@@ -668,6 +668,7 @@ fn structured_junk() {
         ("paint.setFill", json!({"color": [1e308, -1e308, 2]})),
         ("paint.setFill", json!({"color": {"c": 200, "m": -1, "y": 0, "k": 1e9}})),
         ("paint.setGradientGeom", json!({"start": [0, 0], "end": [0, 0]})),
+        ("gradient.selectMidpoint", json!({"index": u64::MAX})),
         ("stroke.set", json!({"weight": -5, "dash": [0, 0, 0], "miterLimit": -1})),
         ("stroke.set", json!({"weight": 1e308, "dash": [-1, -2], "dashOffset": 1e308})),
         ("stroke.set", json!({"dash": [1e-12]})),

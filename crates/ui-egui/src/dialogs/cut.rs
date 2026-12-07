@@ -908,15 +908,14 @@ fn shown(v: &Value, decimals: usize) -> String {
 }
 
 /// The cut order of `cut.preview`'s reply `p` as text: where each of the first [`ORDER_SHOWN`] toolpaths starts on the
-/// media, numbered in cut order, and how many more follow. `None` without toolpaths.
+/// media, mm from the paper's top-left corner as the preview draws it, numbered in cut order, and how many more follow.
+/// `None` without toolpaths.
 fn cut_order(p: &Value) -> Option<String> {
     let paths = p["mediaPaths"].as_array().filter(|a| !a.is_empty())?;
-    let starts: Vec<String> = paths
-        .iter()
-        .take(ORDER_SHOWN)
-        .enumerate()
-        .map(|(i, path)| format!("{} ({}, {})", i + 1, shown(&path[0][0], 1), shown(&path[0][1], 1)))
-        .collect();
+    let (ox, oy) = media_origin_mm(p);
+    let at = |v: &Value, offset: f64| shown(&json!(v.as_f64().unwrap_or(0.0) + offset), 1);
+    let starts: Vec<String> =
+        paths.iter().take(ORDER_SHOWN).enumerate().map(|(i, path)| format!("{} ({}, {})", i + 1, at(&path[0][0], ox), at(&path[0][1], oy))).collect();
     let mut order = crate::i18n::fmt(tl!("Cut order, by start point in mm: {starts}."), &[("starts", &starts.join("; "))]);
     if paths.len() > ORDER_SHOWN {
         order.push(' ');
@@ -1064,11 +1063,7 @@ fn sent_text(s: &Value) -> String {
 /// The toolpaths of `cut.preview`'s reply `p` in `rect`: the media (or the cut's box when the reply has no media
 /// size) as paper with its edges, the head-up moves in gray, and the cuts shading from blue to red in cut order.
 fn paint_toolpaths(cx: &ContentPainterCx, rect: Rect, p: &Value) {
-    let point = |v: &Value| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?));
-    let paths: Vec<Vec<(f64, f64)>> =
-        p["mediaPaths"].as_array().into_iter().flatten().map(|path| path.as_array().into_iter().flatten().filter_map(point).collect()).collect();
-    let travel: Vec<[(f64, f64); 2]> =
-        p["mediaTravel"].as_array().into_iter().flatten().filter_map(|m| Some([point(m.get(0)?)?, point(m.get(1)?)?])).collect();
+    let (paths, travel) = on_paper(p);
     let (width, length) = media_extent_mm(p, &travel);
     let scale = (f64::from(rect.width()) / width).min(f64::from(rect.height()) / length);
     let (w, h) = ((width * scale) as f32, (length * scale) as f32);
@@ -1091,12 +1086,33 @@ fn paint_toolpaths(cx: &ContentPainterCx, rect: Rect, p: &Value) {
     cx.data_shapes(shapes);
 }
 
+/// Where the media coordinates of `cut.preview`'s reply `p` start on the paper, mm from its top-left corner: with
+/// registration marks the reply measures from the first mark, else from the paper's corner.
+fn media_origin_mm(p: &Value) -> (f64, f64) {
+    let origin = &p["registration"]["origin"];
+    (origin[0].as_f64().unwrap_or(0.0), origin[1].as_f64().unwrap_or(0.0))
+}
+
+/// A point on the paper, mm from its top-left corner.
+type PaperMm = (f64, f64);
+
+/// The toolpaths and head-up moves of `cut.preview`'s reply `p`, mm from the paper's top-left corner.
+fn on_paper(p: &Value) -> (Vec<Vec<PaperMm>>, Vec<[PaperMm; 2]>) {
+    let (ox, oy) = media_origin_mm(p);
+    let point = |v: &Value| Some((v.get(0)?.as_f64()? + ox, v.get(1)?.as_f64()? + oy));
+    let paths =
+        p["mediaPaths"].as_array().into_iter().flatten().map(|path| path.as_array().into_iter().flatten().filter_map(point).collect()).collect();
+    let travel = p["mediaTravel"].as_array().into_iter().flatten().filter_map(|m| Some([point(m.get(0)?)?, point(m.get(1)?)?])).collect();
+    (paths, travel)
+}
+
 /// The media the preview draws, mm: across, the whole media's width; along the feed, the farthest
-/// the cut or the head's travel reaches (HP-GL's travel starts at the media's bottom), with a
-/// margin, up to the media's length.
+/// the cut or the head's travel (`travel`, on the paper: [`on_paper`]) reaches (HP-GL's travel starts at the media's
+/// bottom), with a margin, up to the media's length.
 fn media_extent_mm(p: &Value, travel: &[[(f64, f64); 2]]) -> (f64, f64) {
     let bounds = p["bounds"].as_array().map(|b| b.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
-    let (right, bottom) = (bounds.get(2).copied().unwrap_or(1.0), bounds.get(3).copied().unwrap_or(1.0));
+    let (ox, oy) = media_origin_mm(p);
+    let (right, bottom) = (bounds.get(2).copied().unwrap_or(1.0) + ox, bounds.get(3).copied().unwrap_or(1.0) + oy);
     let reach = travel.iter().flatten().map(|&(_, y)| y).fold(bottom, f64::max);
     let width = p["mediaWidth"].as_f64().unwrap_or(right).max(right).max(1.0);
     let length = (reach * 1.1).max(1.0).min(p["mediaLength"].as_f64().unwrap_or(f64::INFINITY).max(reach));

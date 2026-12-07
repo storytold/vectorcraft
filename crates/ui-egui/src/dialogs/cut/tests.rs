@@ -704,6 +704,30 @@ fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
 }
 
 #[test]
+fn a_marked_preview_is_drawn_and_listed_where_it_lies_on_the_paper() {
+    // A cut 50 mm across and 60 mm down the paper, measured from the first mark 10 mm in from its corner; the
+    // Silhouette travel starts at the mark.
+    let preview = json!({
+        "mediaPaths": [[[40.0, 50.0], [50.0, 50.0]]],
+        "mediaTravel": [[[0.0, 0.0], [40.0, 50.0]]],
+        "bounds": [40.0, 50.0, 50.0, 60.0],
+        "mediaWidth": 300.0,
+        "mediaLength": 1000.0,
+        "registration": {"system": "silhouette", "origin": [10.0, 10.0], "width": 190.0, "length": 200.0},
+    });
+    let (paths, travel) = on_paper(&preview);
+    assert_eq!(paths[0][0], (50.0, 60.0));
+    assert_eq!(travel[0], [(10.0, 10.0), (50.0, 60.0)]);
+    // The paper reaches past the cut's bottom edge on the paper.
+    let (_, length) = media_extent_mm(&preview, &travel);
+    assert!(length > 70.0, "{length}");
+    assert_eq!(cut_order(&preview).as_deref(), Some("Cut order, by start point in mm: 1 (50, 60)."));
+    // Without marks the reply already measures from the paper's corner.
+    let plain = json!({"mediaPaths": [[[40.0, 50.0], [50.0, 50.0]]], "mediaTravel": [], "bounds": [40.0, 50.0, 50.0, 60.0]});
+    assert_eq!(on_paper(&plain).0[0][0], (40.0, 50.0));
+}
+
+#[test]
 fn the_preview_media_reaches_the_travel_from_hp_gl_s_origin() {
     // A 25 mm cut near the top of 1,000 mm media: HP-GL's travel starts at the media's bottom.
     let preview = json!({"bounds": [0.0, 0.0, 25.0, 25.0], "mediaWidth": 300.0, "mediaLength": 1000.0});
