@@ -83,6 +83,8 @@ impl FontDb {
             instances: Mutex::new(Instances::default()),
             composites: RwLock::new(HashMap::new()),
             custom_classes: Mutex::new(HashMap::new()),
+            host: Default::default(),
+            host_families_given: Default::default(),
         }
     }
 
@@ -144,7 +146,8 @@ impl FontDb {
     }
 
     /// A number that changes whenever the available fonts do (fonts added, system fonts
-    /// rescanned, here or by the catalog's own watch): lists built from [`FontDb::family_list`] are
+    /// rescanned, here or by the catalog's own watch), and when a host gives its font indexes, so
+    /// type set in their families is laid out again ([`FontDb::set_host_indexes`]): lists built from [`FontDb::family_list`] are
     /// current while it doesn't. While a guard of this thread lends composite fonts other than the
     /// ones the database holds ([`FontDb::lend_composite_fonts`]), it is a number of its own for
     /// those definitions.
@@ -401,6 +404,8 @@ impl FontDb {
         if !dropped.is_empty() {
             log::debug!("dropped {} font faces whose files are no longer installed", dropped.len());
             self.outlines.lock().unwrap_or_else(|e| e.into_inner()).retain(|(id, _), _| !dropped.contains(id));
+            // A face of a host's index that arrived while an installed file drew it may be gone.
+            self.forget_host_faces_loaded();
         }
         // A font installed since may cover the characters no font did: they are looked for again.
         {
