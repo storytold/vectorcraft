@@ -26,15 +26,20 @@
 //! laying it out, and measures from the page's [registration marks](marks): the job carries the
 //! marks, and the Silhouette program has the machine search for them before it cuts.
 //!
-//! Nothing here reads or writes files or talks to a device.
+//! [`send`] sends a program to a connected cutter through a [`send::Port`]; `device` (the
+//! `device` feature, desktop only) opens the USB, serial, network and file ports. Nothing else here
+//! reads or writes files or talks to a device.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod collect;
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+pub mod device;
 mod layout;
 mod machines;
 pub mod marks;
 mod order;
+pub mod send;
 
 #[cfg(test)]
 mod tests;
@@ -48,7 +53,7 @@ pub use order::order;
 
 use std::ops::RangeInclusive;
 
-use craft_plotter::Program;
+pub use craft_plotter::Program;
 use craft_plotter::gpgl::silhouette;
 use kurbo::Affine;
 use vectorcraft_doc::Node;
@@ -108,6 +113,9 @@ pub struct Limits {
     pub media_width_mm: Option<f64>,
     /// Length of the media along the feed, mm ([`MEDIA_MM`]).
     pub media_length_mm: Option<f64>,
+    /// The widest the machine cuts across, mm, when that is narrower than the media it loads: the
+    /// cut is checked against it as well as against the media's width. Set from the machine.
+    pub cut_width_mm: Option<f64>,
     /// The most passes the machine takes ([`PASSES`]).
     pub max_passes: Option<u8>,
     /// The largest overcut the machine takes, mm ([`OVERCUT_MM`]).
@@ -304,6 +312,8 @@ pub struct Plan {
     /// The media's length when the job was given one, or its machine has one: HP-GL measures `y`
     /// up from it.
     pub media_length_mm: Option<f64>,
+    /// The widest the machine cuts across, when narrower than the media it loads ([`Limits::cut_width_mm`]).
+    pub cut_width_mm: Option<f64>,
     /// The registration marks of a print-and-cut job. Its toolpaths and bounds are measured from
     /// the first mark, as the machine measures them once it has found the marks.
     pub marks: Option<Marks>,
@@ -474,6 +484,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         bounds_mm,
         media_width_mm: limits.media_width_mm,
         media_length_mm: limits.media_length_mm,
+        cut_width_mm: limits.cut_width_mm,
         marks,
         warnings,
     })
@@ -509,7 +520,8 @@ fn on_page(paths: &[Vec<kurbo::Point>], page: &PrintAndCut) -> Result<layout::Pl
 /// HP-GL and DMPL are `y` up: their `y` is measured up from the media's bottom edge when the plan
 /// has the media's length, else from the lowest point the cut reaches, and their `x` from the
 /// media's left edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces
-/// a cutting region of the media's size, or of the cut's reach where the plan has no media size.
+/// a cutting region of the media's size, or of the cut's reach with the job's origin offsets added
+/// where the plan has no media size.
 ///
 /// With registration marks, the region also reaches the printed marks, and the program searches for
 /// them after the setup ([`wait_at_byte`]).
@@ -623,7 +635,8 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
     let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm());
-    let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
+    let limits =
+        Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, cut_width_mm: plan.cut_width_mm, ..Limits::default() };
     check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
 }
 
@@ -741,14 +754,23 @@ fn check_tooling(o: &Options) -> Result<(), Error> {
 fn machine_limits(o: &Options) -> Result<Limits, Error> {
     let mut limits = o.limits;
     let Some(m) = o.machine else { return Ok(limits) };
-    for (given, most, what) in [(&mut limits.media_width_mm, m.media_width_mm, "width"), (&mut limits.media_length_mm, m.media_length_mm, "length")] {
+    // A machine that loads wider media than it cuts takes that media, and its cut is checked
+    // against the narrower width.
+    let widths = [
+        (&mut limits.media_width_mm, m.media_load_mm.or(m.media_width_mm), m.media_width_mm, "width"),
+        (&mut limits.media_length_mm, m.media_length_mm, m.media_length_mm, "length"),
+    ];
+    for (given, most, default, what) in widths {
         match (*given, most) {
             (Some(v), Some(most)) if v > most + EDGE_SLACK_MM => {
                 return Err(Error::PastLimits(format!("a media {what} of {v} mm is more than the {} takes ({most} mm)", m.name)));
             }
-            (None, most) => *given = most,
+            (None, _) => *given = default,
             _ => {}
         }
+    }
+    if m.media_load_mm.is_some() {
+        limits.cut_width_mm = m.media_width_mm;
     }
     Ok(limits)
 }
@@ -762,6 +784,9 @@ fn check_media(b: &[f64; 4], limits: &Limits) -> Result<(), Error> {
     }
     if let Some(w) = limits.media_width_mm.filter(|&w| b[2] > w + EDGE_SLACK_MM) {
         return Err(Error::PastLimits(format!("the layout reaches {:.2} mm across, past the media's width of {w} mm", b[2])));
+    }
+    if let Some(w) = limits.cut_width_mm.filter(|&w| b[2] > w + EDGE_SLACK_MM) {
+        return Err(Error::PastLimits(format!("the layout reaches {:.2} mm across, past the {w} mm the machine cuts across", b[2])));
     }
     if let Some(l) = limits.media_length_mm.filter(|&l| b[3] > l + EDGE_SLACK_MM) {
         return Err(Error::PastLimits(format!("the layout reaches {:.2} mm along the feed, past the media's length of {l} mm", b[3])));

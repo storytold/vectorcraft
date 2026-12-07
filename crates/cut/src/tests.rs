@@ -725,6 +725,20 @@ fn the_silhouette_dialect_sets_the_tool_and_announces_the_media() {
 }
 
 #[test]
+fn without_a_media_size_the_silhouette_region_reaches_the_offset_cut() {
+    // A 25.4 mm square with no media size, moved 2 mm right and 3 mm down by the job's origin: the
+    // region the program announces reaches the square's far corner, 28.4 mm down and 27.4 mm right.
+    let square = square(1, 0.0, 0.0, 72.0);
+    let options = Options { language: Language::Silhouette(Generation::Cameo4), ..Options::default() };
+    let mut plan = plan(&[&square], &options).unwrap();
+    assert_eq!((plan.media_width_mm, plan.media_length_mm), (None, None));
+    assert!(near((plan.bounds_mm[2], plan.bounds_mm[3]), (25.4, 25.4)), "{:?}", plan.bounds_mm);
+    (plan.job.origin_right_mm, plan.job.origin_down_mm) = (2.0, 3.0);
+    let lines = program(&plan).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l == "Z568,548"), "{lines:?}");
+}
+
+#[test]
 fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     let sq = square(1, 0.0, 0.0, 10.0);
     let with = |machine: &str, language: Language, tooling: Tooling| {
@@ -1011,6 +1025,24 @@ fn the_silhouette_program_searches_for_the_marks_and_waits_before_the_cut() {
     for language in [Language::Hpgl, Language::Dmpl, Language::Gpgl] {
         assert!(matches!(encode(&Plan { language, ..plan.clone() }), Err(Error::Invalid(_))), "{language:?}");
     }
+}
+
+#[test]
+fn a_graphtec_job_is_limited_to_its_cutting_width_not_its_media_width() {
+    // The CE7000-40 loads media up to 484 mm wide and cuts at most 375 mm across.
+    let ce = machine("graphtec-ce7000-40").unwrap();
+    let options = Options { language: ce.default_language(), machine: Some(ce), ..Options::default() };
+    let across = |mm: f64| poly(1, &[(0.0, 0.0), (mm / MM_PER_PT, 0.0)], false);
+    assert!(plan(&[&across(370.0)], &options).is_ok());
+    assert!(matches!(plan(&[&across(400.0)], &options), Err(Error::PastLimits(_))));
+    // 484 mm media is taken, and the cut on it is still held to 375 mm.
+    let loaded = Options { limits: Limits { media_width_mm: Some(484.0), ..Limits::default() }, ..options.clone() };
+    let fits = plan(&[&across(100.0)], &loaded).unwrap();
+    assert_eq!(fits.media_width_mm, Some(484.0));
+    assert!(encode(&fits).is_ok());
+    assert!(matches!(plan(&[&across(400.0)], &loaded), Err(Error::PastLimits(m)) if m.contains("375 mm the machine cuts across")));
+    let wider = Options { limits: Limits { media_width_mm: Some(500.0), ..Limits::default() }, ..options };
+    assert!(matches!(plan(&[&across(100.0)], &wider), Err(Error::PastLimits(m)) if m.contains("(484 mm)")));
 }
 
 #[test]

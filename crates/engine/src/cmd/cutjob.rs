@@ -1,7 +1,8 @@
 //! Cutter output: `cut.preview`, `cut.dryRun` and `cut.export` lay the selected paths out on a
 //! cutter's media ([`vectorcraft_cut`]), and give the toolpaths with their length and time, the
 //! program as text, or the program in a cutter language; `cut.machines` lists the machines a job
-//! can be set up for. None of them changes the document or talks to a device.
+//! can be set up for. None of them changes the document or talks to a device. [`program`] gives the
+//! Cut dialog the program it sends.
 //!
 //! `cut.marks` adds registration marks for print and cut on a locked top-level layer named
 //! [`MARKS_LAYER`] that carries [`MARKS_KEY`]. While that layer is visible and holds marks, the cut
@@ -16,7 +17,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_cut::marks::{self, Mark};
 use vectorcraft_cut::{
-    Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Tool, Tooling,
+    Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Program, Tool, Tooling,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
 
@@ -611,6 +612,27 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The program `cut.export` writes for `p` (the keys of cut.preview), and its plan with the
+/// encoding's warnings added: what the Cut dialog's Send sends. Not a command, so automation can
+/// preview and export a cut job but not send one to a machine. When the job goes to `file`, an
+/// error if that is the file the document was read from and reading it left things out.
+pub fn program(s: &Session, p: &Value, file: Option<&str>) -> Result<(Plan, Program)> {
+    const C: &str = "cut.export";
+    if let Some(losses) = file.and_then(|file| super::fileio::overwrite_losses(s.doc().ok()?, file, &json!({}))) {
+        let what = super::fileio::losses_summary(losses);
+        return Err(bad(
+            C,
+            format!(
+                "this is the file the document was read from, and reading it left things out ({what}): sending the job there would lose them for good. Choose another file"
+            ),
+        ));
+    }
+    let (mut plan, _) = planned(s, p, C)?;
+    let (program, warnings) = vectorcraft_cut::program(&plan).map_err(|e| bad(C, e.to_string()))?;
+    add_warnings(&mut plan, warnings);
+    Ok((plan, program))
+}
+
 /// Adds the encoding's warnings that the plan does not already have.
 fn add_warnings(plan: &mut Plan, warnings: Vec<String>) {
     for warning in warnings {
@@ -740,6 +762,7 @@ fn options(p: &Value, cmd: &str) -> Result<Options> {
         limits: Limits {
             media_width_mm: optional("mediaWidth")?,
             media_length_mm: optional("mediaLength")?,
+            cut_width_mm: None,
             max_passes: small("maxPasses")?,
             max_overcut_mm: optional("maxOvercut")?,
         },
