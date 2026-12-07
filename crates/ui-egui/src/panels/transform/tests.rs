@@ -550,6 +550,61 @@ fn menu_flips_keep_the_reference_point() {
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, -20.0, 220.0, 30.0));
 }
 
+/// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
+/// `flip-vertical-2` when it mirrored the path left to right, `flip-horizontal-2` top to bottom. The
+/// flip is undone afterwards.
+fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
+    let anchors = |app: &VectorcraftApp| -> Vec<Point> {
+        let n = first_selected(app).unwrap();
+        let Some(path) = n.path_data() else { panic!("a path") };
+        path.subpaths[0].anchors.iter().map(|a| a.p).collect()
+    };
+    let before = anchors(app);
+    app.run(cmd, json!({})).unwrap();
+    let after = anchors(app);
+    app.run("edit.undo", json!({})).unwrap();
+    let (xs, ys) = (before.iter().map(|p| p.x), before.iter().map(|p| p.y));
+    let (x2, y2) = (
+        xs.clone().fold(f64::INFINITY, f64::min) + xs.fold(f64::NEG_INFINITY, f64::max),
+        ys.clone().fold(f64::INFINITY, f64::min) + ys.fold(f64::NEG_INFINITY, f64::max),
+    );
+    let same = |mirrored: Vec<Point>| mirrored.iter().all(|m| after.iter().any(|a| (*a - *m).hypot() < 1e-6));
+    if same(before.iter().map(|p| Point::new(x2 - p.x, p.y)).collect()) {
+        IconId::new("flip-vertical-2")
+    } else if same(before.iter().map(|p| Point::new(p.x, y2 - p.y)).collect()) {
+        IconId::new("flip-horizontal-2")
+    } else {
+        panic!("{cmd} mirrored {before:?} to {after:?}, neither left-right nor top-bottom")
+    }
+}
+
+/// A triangle turned by `angle` degrees, selected, and the flip buttons' icons for it.
+fn turned_triangle(angle: f64) -> (VectorcraftApp, [IconId; 2]) {
+    let mut app = new_app();
+    app.run("path.create", json!({"d": "M100 40 L200 40 L100 90 Z"})).unwrap();
+    app.run("object.rotate", json!({"angle": angle})).unwrap();
+    let icons = flip_icons(&mut app);
+    (app, icons)
+}
+
+/// #11207: the flips mirror along the selection's turned box, so each flip button shows the icon of
+/// the mirror it makes on the page, upright, a half turn and a quarter turn either way. A box turned
+/// in between shows the icons of the nearer of those. The Properties panel's flip buttons read the
+/// same [`flip_icons`].
+#[test]
+fn flip_icons_show_the_mirror_on_the_page() {
+    for angle in [0.0, -90.0, 90.0, 180.0] {
+        let (mut app, icons) = turned_triangle(angle);
+        for (i, cmd) in [FLIP_HORIZONTAL, FLIP_VERTICAL].into_iter().enumerate() {
+            assert_eq!(icons[i], mirror_icon(&mut app, cmd), "{cmd} at {angle}°");
+        }
+    }
+    let (upright, quarter) = (turned_triangle(0.0).1, turned_triangle(-90.0).1);
+    assert_ne!(upright, quarter);
+    assert_eq!(turned_triangle(30.0).1, upright, "30°");
+    assert_eq!(turned_triangle(-60.0).1, quarter, "-60°");
+}
+
 /// A rectangle filled with a pattern, selected, in a new document.
 fn pattern_app() -> (VectorcraftApp, u64) {
     let mut app = new_app();
