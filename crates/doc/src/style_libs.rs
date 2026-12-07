@@ -112,6 +112,10 @@ struct NativeFile {
 }
 
 /// `lib` as a `.vcstyles` file.
+pub fn write(lib: &StyleLibrary) -> String {
+    let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
+    serde_json::to_string_pretty(&file).unwrap_or_default()
+}
 
 /// Rarity Tiers: loot-grade fills and glows for RPG/gamedev art (original, catalogue stylize effects only).
 fn rarity_tiers() -> Vec<GraphicStyle> {
@@ -143,11 +147,6 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
             vec![fx("stylize.dropShadow", json!({"mode": "multiply", "opacity": 45.0, "x": 2.0, "y": 3.0, "blur": 4.0, "color": "#1d1b2a"}))],
         ),
     ]
-}
-
-pub fn write(lib: &StyleLibrary) -> String {
-    let file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
-    serde_json::to_string_pretty(&file).unwrap_or_default()
 }
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
