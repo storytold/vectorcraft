@@ -3773,3 +3773,75 @@ fn hovers_past_many_paths_read_their_anchors_once() {
     assert_eq!(measured_control_anchors() - before, first, "later hovers read no anchor");
     assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
 }
+
+#[test]
+fn touched_by_path_hits_outlines_filled_interiors_and_group_leaves() {
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let unfilled = stroked(&mut d, &[(10.0, 10.0), (90.0, 10.0), (90.0, 90.0), (10.0, 90.0)], true);
+    let filled = d.alloc_id();
+    d.insert(Some(l), 99, Node::path(filled, shapes::rectangle(Rect::new(110.0, 10.0, 190.0, 90.0)), Appearance::default_art())).unwrap();
+    let leaf_a = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(210.0, 10.0, 250.0, 50.0)), Appearance::default_art());
+    let leaf_b = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(260.0, 10.0, 300.0, 50.0)), Appearance::default_art());
+    let (leaf_a_id, leaf_b_id) = (leaf_a.id, leaf_b.id);
+    let grp = Node::group(d.alloc_id(), vec![Arc::new(leaf_a), Arc::new(leaf_b)]);
+    d.insert(Some(l), 99, grp).unwrap();
+
+    // Drag strictly inside unfilled misses; inside filled hits (except in Outline view).
+    let inside_unfilled = [Point::new(30.0, 40.0), Point::new(70.0, 60.0)];
+    assert!(touched_by_path_in_view(&d, &inside_unfilled, None, false, false).is_empty());
+
+    let inside_filled = [Point::new(130.0, 40.0), Point::new(170.0, 60.0)];
+    assert_eq!(touched_by_path_in_view(&d, &inside_filled, None, false, false), [filled]);
+    assert!(touched_by_path_in_view(&d, &inside_filled, None, true, false).is_empty(), "outline ignores fill");
+
+    // Drag across unfilled edge, filled box, and only the first leaf in the group.
+    let cross = [Point::new(0.0, 30.0), Point::new(230.0, 30.0)];
+    assert_eq!(touched_by_path_in_view(&d, &cross, None, false, false), [unfilled, filled, leaf_a_id]);
+    assert_ne!(leaf_a_id, leaf_b_id);
+}
+
+#[test]
+fn touched_by_path_keeps_compounds_whole_and_respects_guides_and_clips() {
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+
+    // Donut compound path: outer 0..100, hole 30..70 (EvenOdd).
+    let outer = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let hole = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), Appearance::default_art());
+    let donut = d.alloc_id();
+    d.insert(Some(l), 99, Node::new(donut, NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd })).unwrap();
+
+    // Guide path at x=120..160.
+    let guide = d.alloc_id();
+    let mut gnode = Node::path(guide, shapes::rectangle(Rect::new(120.0, 10.0, 160.0, 90.0)), Appearance::default_art());
+    if let NodeKind::Path { guide: g, .. } = &mut gnode.kind {
+        *g = true;
+    }
+    d.insert(Some(l), 99, gnode).unwrap();
+
+    // Clipped child extending beyond mask (mask 200..250, child 200..320).
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 0.0, 250.0, 100.0)), Appearance::default_art());
+    let child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 20.0, 320.0, 80.0)), Appearance::default_art());
+    let child_id = child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 99, clip).unwrap();
+
+    // Inside the donut hole misses; crossing the outer edge picks the compound node id.
+    let in_hole = [Point::new(40.0, 40.0), Point::new(60.0, 60.0)];
+    assert!(touched_by_path_in_view(&d, &in_hole, None, false, false).is_empty());
+    let cross_donut = [Point::new(10.0, 50.0), Point::new(50.0, 50.0)];
+    assert_eq!(touched_by_path_in_view(&d, &cross_donut, None, false, false), [donut]);
+
+    // Guide skipped when skip_guides is true, hit when false.
+    let cross_guide = [Point::new(110.0, 50.0), Point::new(170.0, 50.0)];
+    assert!(touched_by_path_in_view(&d, &cross_guide, None, false, true).is_empty());
+    assert_eq!(touched_by_path_in_view(&d, &cross_guide, None, false, false), [guide]);
+
+    // Outside the clip mask misses clipped portion; crossing inside the clip mask hits child_id.
+    let outside_clip = [Point::new(280.0, 10.0), Point::new(310.0, 90.0)];
+    assert!(touched_by_path_in_view(&d, &outside_clip, None, false, false).is_empty());
+    let inside_clip = [Point::new(220.0, 50.0), Point::new(240.0, 50.0)];
+    assert_eq!(touched_by_path_in_view(&d, &inside_clip, None, false, false), [child_id]);
+}

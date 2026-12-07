@@ -87,6 +87,15 @@ hotspot = "The arrow's tip."
 look = "ArrowHollow with a plus badge."
 
 [[cursor]]
+id = "SelectByPath"
+group = "Selection"
+shown_when = [
+    "The Select by Path tool at rest and while dragging a selection path across objects.",
+]
+hotspot = "The pointer's tip."
+look = "A hollow notched pointer with a dashed wavy path trailing from it."
+
+[[cursor]]
 id = "SelectionCopy"
 group = "Selection"
 shown_when = [

@@ -42,6 +42,7 @@ pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod rulerguide;
 pub mod select;
+pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
@@ -82,6 +83,8 @@ pub enum Overlay {
     SelectionMarquee { rect: Rect, enclosed: bool, pointer: Point },
     /// A path preview (e.g. pen rubber band) in a colour (RGB).
     Path { path: BezPath, color: [u8; 3], width: f32, dashed: bool },
+    /// A dashed path preview with explicit screen-point dash and gap lengths.
+    DashedPath { path: BezPath, color: [u8; 3], width: f32, dash: f32, gap: f32 },
     /// A path preview that later calls return again, as the same shared `path`, for as long as it
     /// does not change (the settled outline of a long Blob Brush or Eraser drag, the pieces of a long
     /// drag's line). The host can keep what it built to draw it while `path` is the same allocation.
@@ -379,6 +382,7 @@ pub trait Tool: Send {
 pub fn create(id: &str) -> Box<dyn Tool> {
     match id {
         "selection" => Box::new(select::SelectionTool::default()),
+        select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),

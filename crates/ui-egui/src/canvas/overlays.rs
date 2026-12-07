@@ -56,6 +56,7 @@ fn is_control(o: &Overlay) -> bool {
             true
         }
         Overlay::Path { .. }
+        | Overlay::DashedPath { .. }
         | Overlay::Line { .. }
         | Overlay::Anchor { .. }
         | Overlay::CurvePoint { .. }
@@ -214,7 +215,13 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
         match o {
             Overlay::Path { path, color, width, dashed } => {
                 for (points, closed) in path_runs(view, path) {
-                    stroke_run(draw, points, closed, *dashed, DataWidth::points(*width), data(*color));
+                    stroke_run(draw, points, closed, dashed.then(|| draw.dashes()), DataWidth::points(*width), data(*color));
+                }
+            }
+            Overlay::DashedPath { path, color, width, dash, gap } => {
+                let pattern = Dashes::new(*dash, *gap);
+                for (points, closed) in path_runs(view, path) {
+                    stroke_run(draw, points, closed, Some(pattern), DataWidth::points(*width), data(*color));
                 }
             }
             Overlay::Line { a, b, color, dashed: true } => {
@@ -225,10 +232,10 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                 }
             }
             Overlay::Line { a, b, color, dashed: false } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
+                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, None, StrokeWidth::Thin, data(*color));
             }
             Overlay::GridLine { a, b, color } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
+                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, None, StrokeWidth::Thin, data_rgba(*color));
             }
             Overlay::Anchor { p, color, filled, size } => {
                 let size = options.anchor_size.unwrap_or(*size);
@@ -277,20 +284,20 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
     }
 }
 
-/// Strokes `points`, closed back to the first when `closed`, solid or in the theme's dashes.
+/// Strokes `points`, closed back to the first when `closed`, solid or with `dashes`.
 fn stroke_run(
     draw: &Draw<'_>,
     mut points: Vec<Pos2>,
     closed: bool,
-    dashed: bool,
+    dashes: Option<Dashes>,
     width: impl Into<craft::ui::primitives::DataStrokeWidth>,
     color: DataColor,
 ) {
     if closed {
         points.extend(points.first().copied());
     }
-    if dashed {
-        draw.dashed(&points, draw.dashes(), width, color);
+    if let Some(pattern) = dashes {
+        draw.dashed(&points, pattern, width, color);
     } else {
         draw.stroke(&PaintShape::Path(points), width, color);
     }

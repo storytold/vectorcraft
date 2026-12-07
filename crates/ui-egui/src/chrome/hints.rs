@@ -48,6 +48,15 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Shift+Click", true),
             (" to add", false),
         ],
+        vectorcraft_tools::select_by_path::ID => &[
+            ("Press ", false),
+            ("Shift", true),
+            (" to toggle selection.  |  Press ", false),
+            ("Alt", true),
+            (" to only remove from selection.  |  Press ", false),
+            ("Alt+Shift", true),
+            (" to only add to selection.", false),
+        ],
         "pen" => &[
             ("Click", true),
             (" to add a corner point  |  ", false),

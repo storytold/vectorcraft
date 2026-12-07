@@ -200,6 +200,36 @@ fn tools_open_their_options() {
     }
 }
 
+#[test]
+fn select_by_path_opens_help_dialog_on_options_and_enter_and_has_help_bar_hint() {
+    let mut app = app_with(600, 400);
+    let ctx = crate::testing::ui_context();
+    settled(&mut app, &ctx, 0.1, 400.0);
+    app.select_tool(vectorcraft_tools::select_by_path::ID);
+
+    open_options(&mut app, vectorcraft_tools::select_by_path::ID).unwrap();
+    assert_eq!(app.told.0.len(), 1);
+    assert_eq!(app.told.0[0].0, "Select by Path Tool");
+    assert!(app.told.0[0].1.contains("Press shift to toggle selection."));
+    assert!(app.told.0[0].1.contains("Press alt to only remove from selection."));
+
+    // Closing the dialog and pressing Enter while Select by Path Tool is active opens it again.
+    let id = app.dialogs().unwrap().with(|h| h.open_dialogs().last().map(|d| d.id)).unwrap();
+    app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, id));
+    settled(&mut app, &ctx, 0.3, 400.0);
+    assert!(app.told.0.is_empty(), "closing the dialog clears it");
+    let view = app.view_info();
+    assert!(crate::canvas::tool_enter(&mut app, Mods::default(), view));
+    assert_eq!(
+        crate::dialogs::confirm::open_message(&app).map(|(title, _)| title).as_deref(),
+        Some("Select by Path Tool"),
+        "Enter while Select by Path Tool is active opens its panel"
+    );
+
+    let hint: String = crate::chrome::tool_hint(vectorcraft_tools::select_by_path::ID, false).unwrap().into_iter().map(|(s, _)| s).collect();
+    assert!(hint.contains("toggle selection") && hint.contains("only remove from selection") && hint.contains("only add to selection"), "{hint}");
+}
+
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
 #[test]
 fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {

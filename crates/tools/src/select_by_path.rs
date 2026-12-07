@@ -1,0 +1,321 @@
+//! Select by Path tool: drags a freehand path and selects every leaf object it touches.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+use vectorcraft_doc::hit::{leaves_at, touched_by_path_in_view};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_geom::kurbo::Shape;
+use vectorcraft_geom::{BezPath, Point};
+
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+
+/// Catalog identifier for [`SelectByPathTool`].
+pub const ID: &str = "selectByPath";
+
+/// Maximum sampled points stored in a single drag stroke.
+const MAX_POINTS: usize = 65_536;
+
+/// Drag trail stroke and live highlight colour (high-contrast orange).
+const TRAIL_COLOR: [u8; 3] = [0xff, 0x7a, 0x00];
+
+/// Monotonic revision counter for cached [`Overlay::Outlines`] geometry.
+static NEXT_PREVIEW_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Freehand drag-across selection tool: dragging draws a temporary path, marks touched objects
+/// live, and on release applies the selection change.
+#[derive(Default)]
+pub struct SelectByPathTool {
+    points: Vec<Point>,
+    active: bool,
+    live_ids: Vec<NodeId>,
+    live_alt_only: bool,
+    live_outlines: Arc<[BezPath]>,
+    live_revision: u64,
+}
+
+impl SelectByPathTool {
+    fn clear_drag(&mut self) {
+        self.active = false;
+        self.points.clear();
+        self.live_ids.clear();
+        self.live_alt_only = false;
+        self.live_outlines = Arc::from([]);
+    }
+
+    fn refresh_outlines(&mut self, cx: &ToolContext) {
+        let ids: Vec<NodeId> =
+            if self.live_alt_only { self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)).collect() } else { self.live_ids.clone() };
+        if ids.is_empty() {
+            self.live_outlines = Arc::from([]);
+            return;
+        }
+        let symbols = cx.doc.symbol_boxes();
+        let outlines: Vec<BezPath> =
+            ids.into_iter().filter_map(|id| cx.doc.node(id).and_then(|n| node_preview_outline(cx.doc, n, &symbols))).collect();
+        self.live_outlines = Arc::from(outlines);
+        self.live_revision = NEXT_PREVIEW_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Tool for SelectByPathTool {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn busy(&self) -> bool {
+        self.active
+    }
+
+    fn wants_samples(&self) -> bool {
+        true
+    }
+
+    fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        match ev.kind {
+            PointerKind::Down => {
+                self.clear_drag();
+                self.points.push(ev.pos);
+                self.active = true;
+                self.live_alt_only = ev.mods.alt && !ev.mods.shift;
+                Vec::new()
+            }
+            PointerKind::Drag if self.active => {
+                let alt_only = ev.mods.alt && !ev.mods.shift;
+                let mut changed = alt_only != self.live_alt_only;
+                self.live_alt_only = alt_only;
+                if self.points.len() < MAX_POINTS && self.points.last().is_none_or(|&last| last.distance(ev.pos) >= cx.tol(1.0)) {
+                    let prev = self.points.last().copied();
+                    self.points.push(ev.pos);
+                    if let Some(prev) = prev {
+                        for id in touched_by_path_in_view(cx.doc, &[prev, ev.pos], cx.isolation, cx.outline, !cx.guides) {
+                            if !self.live_ids.contains(&id) {
+                                self.live_ids.push(id);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.refresh_outlines(cx);
+                }
+                Vec::new()
+            }
+            PointerKind::Up if self.active => {
+                let points = std::mem::take(&mut self.points);
+                self.clear_drag();
+                let Some(&start) = points.first() else {
+                    return Vec::new();
+                };
+                let max_span = points.iter().map(|&p| p.distance(start)).fold(0.0_f64, f64::max).max(ev.pos.distance(start));
+                if max_span < cx.tol(2.0) {
+                    let hit = leaves_at(cx.doc, ev.pos, cx.selection_hit_options()).into_iter().next().map(|h| h.leaf);
+                    return selection_action(cx, hit.into_iter().collect(), ev.mods);
+                }
+                let mut path = points;
+                if path.len() < MAX_POINTS && path.last().is_none_or(|&last| last != ev.pos) {
+                    path.push(ev.pos);
+                }
+                let ids = touched_by_path_in_view(cx.doc, &path, cx.isolation, cx.outline, !cx.guides);
+                selection_action(cx, ids, ev.mods)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
+        if key == ToolKey::Escape && self.active {
+            self.clear_drag();
+        }
+        Vec::new()
+    }
+
+    fn ends_on_escape(&self, _cx: &ToolContext) -> bool {
+        self.active
+    }
+
+    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.clear_drag();
+        Vec::new()
+    }
+
+    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
+        if !self.active {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if !self.live_outlines.is_empty() {
+            out.push(Overlay::Outlines { paths: self.live_outlines.clone(), color: TRAIL_COLOR, revision: self.live_revision });
+        }
+        if self.points.len() >= 2 {
+            out.push(Overlay::DashedPath { path: open_path(&self.points), color: TRAIL_COLOR, width: 2.25, dash: 12.0, gap: 6.0 });
+        }
+        out
+    }
+
+    fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
+        Cursor::SelectByPath
+    }
+}
+
+fn node_preview_outline(_doc: &Document, n: &Node, symbols: &SymbolBoxes) -> Option<BezPath> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => Some(path.to_bezpath()),
+        NodeKind::Compound { children, .. } => {
+            let mut bp = BezPath::new();
+            for path in children.iter().filter_map(|c| c.path_data()) {
+                bp.extend(path.to_bezpath().elements().iter().copied());
+            }
+            (!bp.elements().is_empty()).then_some(bp)
+        }
+        NodeKind::Text(t) => {
+            t.area_frame().or_else(|| t.type_path()).map(|p| p.to_bezpath()).or_else(|| n.geometric_bounds_with(symbols).map(|r| r.to_path(0.1)))
+        }
+        _ => n.geometric_bounds_with(symbols).map(|r| r.to_path(0.1)),
+    }
+}
+
+fn open_path(points: &[Point]) -> BezPath {
+    let mut path = BezPath::new();
+    let Some((&first, rest)) = points.split_first() else {
+        return path;
+    };
+    path.move_to(first);
+    for &p in rest {
+        path.line_to(p);
+    }
+    path
+}
+
+fn selection_action(cx: &ToolContext, mut ids: Vec<NodeId>, mods: Mods) -> Vec<Action> {
+    if mods.alt && mods.shift {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let raw: Vec<u64> = ids.into_iter().map(|id| id.0).collect();
+        return vec![Action::Exec("select.add".into(), json!({ "ids": raw }))];
+    }
+    if mods.alt {
+        ids.retain(|id| cx.selection.contains(*id));
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let raw: Vec<u64> = ids.into_iter().map(|id| id.0).collect();
+        return vec![Action::Exec("select.toggle".into(), json!({ "ids": raw }))];
+    }
+    if mods.shift {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let raw: Vec<u64> = ids.into_iter().map(|id| id.0).collect();
+        return vec![Action::Exec("select.toggle".into(), json!({ "ids": raw }))];
+    }
+    if ids.is_empty() {
+        return vec![Action::Exec("select.none".into(), json!({}))];
+    }
+    let raw: Vec<u64> = ids.into_iter().map(|id| id.0).collect();
+    vec![Action::Exec("select.set".into(), json!({ "ids": raw }))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PaintDefaults;
+    use crate::testutil::{cx, doc_with_rect};
+    use vectorcraft_doc::{Appearance, Node, Selection};
+    use vectorcraft_geom::{Rect, shapes};
+
+    fn ev(kind: PointerKind, x: f64, y: f64, mods: Mods) -> PointerEvent {
+        PointerEvent { kind, pos: Point::new(x, y), mods, backquote: false, pressure: 1.0, pen: None }
+    }
+
+    #[test]
+    fn drag_selects_crossed_objects_and_supports_shift_and_alt_modifiers() {
+        let (mut d, a) = doc_with_rect(); // Rect at 100..200 x 100..200
+        let layer = d.layers[0].id;
+        let b = d.alloc_id();
+        d.insert(Some(layer), 99, Node::path(b, shapes::rectangle(Rect::new(250.0, 100.0, 350.0, 200.0)), Appearance::default_art())).unwrap();
+
+        let p = PaintDefaults::default();
+        let mut s = Selection::default();
+        let mut tool = SelectByPathTool::default();
+
+        // Plain drag across `a` and `b` marks touched objects live and replaces selection on release.
+        let c = cx(&d, &s, &p);
+        assert_eq!(tool.cursor(&c, Point::ZERO, Mods::default()), Cursor::SelectByPath);
+        assert!(tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, Mods::default())).is_empty());
+        assert!(tool.pointer(&c, &ev(PointerKind::Drag, 150.0, 150.0, Mods::default())).is_empty());
+        assert!(matches!(
+            tool.overlays(&c).as_slice(),
+            [
+                Overlay::Outlines { paths, .. },
+                Overlay::DashedPath { width, dash, gap, .. },
+            ] if paths.len() == 1 && (*width - 2.25).abs() < f32::EPSILON && *dash > 8.0 && *gap > 4.0
+        ));
+        let actions = tool.pointer(&c, &ev(PointerKind::Up, 300.0, 150.0, Mods::default()));
+        assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0, b.0] }))]);
+        assert!(tool.overlays(&c).is_empty());
+
+        // Shift drag across `a` and `b` while `a` is selected toggles both via select.toggle.
+        s.add(a);
+        let c = cx(&d, &s, &p);
+        let shift = Mods { shift: true, ..Mods::default() };
+        tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, shift));
+        tool.pointer(&c, &ev(PointerKind::Drag, 280.0, 150.0, shift));
+        let actions = tool.pointer(&c, &ev(PointerKind::Up, 280.0, 150.0, shift));
+        assert_eq!(actions, vec![Action::Exec("select.toggle".into(), json!({ "ids": [a.0, b.0] }))]);
+
+        // Alt drag across `a` and `b` when only `a` is selected only removes `[a]`.
+        let alt = Mods { alt: true, ..Mods::default() };
+        let actions = {
+            tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, alt));
+            tool.pointer(&c, &ev(PointerKind::Drag, 280.0, 150.0, alt));
+            tool.pointer(&c, &ev(PointerKind::Up, 280.0, 150.0, alt))
+        };
+        assert_eq!(actions, vec![Action::Exec("select.toggle".into(), json!({ "ids": [a.0] }))]);
+
+        // Alt+Shift drag across `a` and `b` only adds via select.add.
+        let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+        let actions = {
+            tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, alt_shift));
+            tool.pointer(&c, &ev(PointerKind::Drag, 280.0, 150.0, alt_shift));
+            tool.pointer(&c, &ev(PointerKind::Up, 280.0, 150.0, alt_shift))
+        };
+        assert_eq!(actions, vec![Action::Exec("select.add".into(), json!({ "ids": [a.0, b.0] }))]);
+    }
+
+    #[test]
+    fn click_selects_leaf_or_clears_and_escape_cancels_drag() {
+        let (d, a) = doc_with_rect();
+        let p = PaintDefaults::default();
+        let s = Selection::default();
+        let c = cx(&d, &s, &p);
+        let mut tool = SelectByPathTool::default();
+
+        // Single click inside rect selects it; click in empty space clears.
+        tool.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0, Mods::default()));
+        let hit = tool.pointer(&c, &ev(PointerKind::Up, 150.0, 150.0, Mods::default()));
+        assert_eq!(hit, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0] }))]);
+
+        tool.pointer(&c, &ev(PointerKind::Down, 10.0, 10.0, Mods::default()));
+        let empty = tool.pointer(&c, &ev(PointerKind::Up, 10.0, 10.0, Mods::default()));
+        assert_eq!(empty, vec![Action::Exec("select.none".into(), json!({}))]);
+
+        // Escape mid-drag cancels without emitting a selection action on release.
+        tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, Mods::default()));
+        tool.pointer(&c, &ev(PointerKind::Drag, 150.0, 150.0, Mods::default()));
+        assert!(tool.busy());
+        assert!(tool.ends_on_escape(&c));
+        assert!(tool.key(&c, ToolKey::Escape, Mods::default()).is_empty());
+        assert!(!tool.busy() && !tool.ends_on_escape(&c));
+        assert!(tool.pointer(&c, &ev(PointerKind::Up, 150.0, 150.0, Mods::default())).is_empty());
+
+        // Switching tools mid-drag via deactivate clears pending path and overlay cleanly.
+        tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, Mods::default()));
+        tool.pointer(&c, &ev(PointerKind::Drag, 150.0, 150.0, Mods::default()));
+        assert!(tool.busy());
+        assert!(tool.deactivate(&c).is_empty());
+        assert!(!tool.busy() && tool.overlays(&c).is_empty());
+    }
+}

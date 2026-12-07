@@ -127,7 +127,10 @@ pub(crate) fn strips_follow(app: &mut VectorcraftApp, owner: &Owner, shown: bool
 
 /// The Basic toolbar: (category, slots); each slot is a flyout group (first = default).
 pub const BASIC: &[(&str, &[&[&str]])] = &[
-    ("Select", &[&["selection"], &["directSelection", "groupSelection"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]]),
+    (
+        "Select",
+        &[&["selection"], &["directSelection", "groupSelection", "selectByPath"], &["lasso", "enclosingLasso", "polygonalLasso", "magicWand"]],
+    ),
     (
         "Shapes",
         &[
@@ -566,6 +569,14 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
             }
             crate::menus::invoke(app, &id, json!({}));
             Ok(json!({ "dialog": dialog }))
+        }
+        vectorcraft_tools::select_by_path::ID => {
+            crate::dialogs::confirm::tell(
+                app,
+                tl!("Select by Path Tool"),
+                tl!("Press shift to toggle selection.\nPress alt to only remove from selection.\nPress alt+shift to only add to selection."),
+            );
+            Ok(json!({ "dialog": crate::dialogs::confirm::MESSAGE }))
         }
         // The Gradient and Magic Wand tools: their panels.
         "gradient" | "magicWand" => crate::panel_docking::reveal_panel(app, tool),
