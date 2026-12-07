@@ -5,12 +5,14 @@ use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
-use craft::ui::choice::ChoiceLook;
+use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
-use craft::ui::docking::IconGroupSeparator;
+use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
 use craft::ui::patterns::form_dialogs::PresetCardLook;
+use craft::ui::primitives::DrawingCursorLook;
+use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{AltCodeKeys, RootEnv, Scale, ScrubDrags, WindowKey, WordsOverride, with_env};
 use craft::ui::runtime::frame::{FrameInput, FrameOutput};
 use craft::ui::runtime::toast::{self, Toast};
@@ -149,9 +151,9 @@ impl VectorcraftApp {
                 spelling: Default::default(),
                 text_nodes: Default::default(),
                 momentary: None,
-                momentary_keys: vec![],
                 hand: None,
                 zoom_tool: None,
+                rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
                 selection_marks: None,
@@ -161,6 +163,7 @@ impl VectorcraftApp {
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),
+                font_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 hover_cursor: None,
@@ -180,6 +183,7 @@ impl VectorcraftApp {
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
+                shape_edit_target: None,
                 radius_corners: None,
                 selected_rectangles: None,
                 trace_presets: None,
@@ -250,7 +254,10 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
+            concept_runs: Default::default(),
             retype_runs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            language_packs: Default::default(),
             recovery: Default::default(),
             closing: None,
             prefs: None,
@@ -268,6 +275,7 @@ impl VectorcraftApp {
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
+            cut_dialog: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
@@ -291,6 +299,7 @@ impl VectorcraftApp {
             prefs_changed: false,
             touch_screen: false,
             automation_roots: None,
+            confined_drop: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             pending_plugin_install: None,
@@ -365,9 +374,27 @@ impl VectorcraftApp {
     }
 
     /// The folders this pass may read and write: the automation roots while the pass carries
-    /// input the control channel injected, anywhere otherwise.
+    /// input the control channel injected, or while the drag session still holds files the OS
+    /// dropped in such a pass; anywhere otherwise.
     fn automation_scope(&self, ctx: &egui::Context) -> Option<Arc<AutomationRoots>> {
-        WindowHost::of(ctx).injected_pass().then(|| self.automation_roots.clone()).flatten()
+        (WindowHost::of(ctx).injected_pass() || self.confined_drop.is_some()).then(|| self.automation_roots.clone()).flatten()
+    }
+
+    /// Keeps the files the OS dropped in a pass that carries injected input until the drag session
+    /// lets them go: it delivers them in a later pass, after their target is resolved, and
+    /// [`Self::automation_scope`] confines every pass until then.
+    fn note_confined_drop(&mut self, ctx: &egui::Context) {
+        if self.automation_roots.is_none() {
+            return;
+        }
+        let held = || drag::active::<OsFiles>(ctx);
+        if WindowHost::of(ctx).injected_pass() && ctx.input(|i| !i.raw.dropped_files.is_empty()) {
+            self.confined_drop = held();
+        } else if let Some(dropped) = &self.confined_drop
+            && !held().is_some_and(|now| Arc::ptr_eq(&now, dropped))
+        {
+            self.confined_drop = None;
+        }
     }
 }
 
@@ -407,6 +434,7 @@ impl VectorcraftApp {
         opening::poll(self);
         plugin_runs::poll(self);
         trace_runs::poll(self);
+        crate::panels::concept_vector::poll(self);
         placing::poll(self);
         retype_runs::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
@@ -473,7 +501,8 @@ impl VectorcraftApp {
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
-        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() {
+        // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
+        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
             self.system_paste = self.session.clipboard.is_empty() && self.session.active().is_some() && self.system_clipboard_pasteable();
         }
         // The output collects every pass of the last frame, so each fired command runs once here
@@ -489,6 +518,7 @@ impl VectorcraftApp {
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
+        crate::panels::three_d::end_removed(self, &out.removed_gestures);
         dialogs::three_d::sync_graphics_source(self);
         let lang = self.ui_language();
         if self.host.lang() != lang {
@@ -646,10 +676,12 @@ impl VectorcraftApp {
         if !self.background.jobs.is_empty()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
+            || io::save::checks_pending(self)
             || plugin_runs::any_pending(self)
             || !self.placing.pending.is_empty()
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
+            || self.concept_runs.busy()
         {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -673,6 +705,7 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -685,7 +718,7 @@ impl VectorcraftApp {
         if ctx.current_pass_index() == 0
             && let Some(u) = self.pending_url.take()
         {
-            ctx.open_url(egui::OpenUrl::new_tab(u));
+            self.open_pending_url(ctx, u);
         }
         self.flush_clipboard_out();
         self.drain_inbox();
@@ -722,10 +755,6 @@ impl VectorcraftApp {
                 let Ok(mut app) = app.try_borrow_mut() else { return };
                 let app: &mut VectorcraftApp = &mut app;
                 app.canvas.windows.area = Some(ui.available_rect_before_wrap());
-                // Only the shown pass starts the frame's panes: a measuring run before it would drop the last frame's.
-                if !craft::ui::runtime::measure::active(ui.ctx()) {
-                    app.canvas.windows.last_noted = std::mem::take(&mut app.canvas.windows.noted);
-                }
                 let floats = crate::doc_windows::current_floats(app);
                 // The current window's body is in its floating window, drawn after this pane: the pane's drop catcher
                 // waits for it ([`crate::doc_windows::show`]).
@@ -749,6 +778,7 @@ impl VectorcraftApp {
                     && let Some(view) = app.canvas_view()
                 {
                     chrome::isolation_bar(app, ui, view.rect);
+                    crate::language_packs::bar(app, ui, view.rect);
                 }
             });
     }
@@ -761,12 +791,15 @@ impl VectorcraftApp {
             self.perf.early_events_ms = 0.0;
         }
         self.adopt_context(&ctx);
+        updates_ui::frame_drawn(self, &ctx);
+        self.note_confined_drop(&ctx);
         let confined = self.automation_scope(&ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
             vectorcraft_engine::guard::catch_panic(|| {
                 self.handle_input(&ctx);
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
+                io::save::after_ui(self, &ctx);
                 // What the canvas, a panel, a dialog or a window key changed in this pass reaches
                 // the plug-ins that react to it now, since an idle app draws no further frame; a
                 // line a handler wrote shows in the next one. The handlers' time counts toward the
@@ -801,6 +834,7 @@ impl VectorcraftApp {
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
+        panels::plugin_panel::tidy(self);
         let given = self.ui.screen_mode();
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
@@ -914,6 +948,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     let mut root = RootEnv::new().theme(theme).mode(mode).accent(accent).scale(Scale::new(scaling)).tooltips(prefs.show_tool_tips);
     // Painted tool cursors grow with UI Scaling only when Scale Cursor Proportional to UI is on.
     root = root.cursor_follows_zoom(prefs.scale_cursor_with_ui);
+    // The Selection, Direct Selection and Hand pointers, the drawing crosshairs and the tool cursors draw in black and
+    // white over the artwork in either interface theme.
+    root.values.set(DrawingCursorLook::Monochrome);
     root.sizes = theme::app_sizes();
     root.values.set(view::zoom_scheme(print, native_ppp));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
@@ -942,6 +979,10 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // Check boxes, radio buttons and switches that are on take the strong accent with a white mark, sliders fill their
     // track to the value in the accent, and a dialog's Cancel is a filled button beside its accent answer.
     root.values.set(ChoiceLook::Strong);
+    // Color swatches and the Fill and Stroke wells keep square corners, so a small sample shows its whole color.
+    root.values.set(SwatchCorners::Square);
+    // Floating panel groups and tool palettes are square palettes with a small shadow.
+    root.values.set(FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
     // Sections stand apart with production's room around their dividers.

@@ -501,6 +501,9 @@ struct World {
     pending_paint: Option<crate::Paint>,
     choices: Choices,
     journal: Journal,
+    /// The Concept to Vector jobs, and the number of the first job made after the run started.
+    concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,
+    concept_from: u64,
     /// The preferences when the run started.
     start_prefs: crate::Prefs,
     /// The Caps Lock state when the run started.
@@ -521,6 +524,7 @@ struct Choices {
     select_similar: &'static str,
     recent_urls: Vec<String>,
     gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     active_appearance_item: Option<cmd::appearance::ActiveItem>,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
@@ -537,6 +541,7 @@ impl Choices {
             select_similar: s.select_similar,
             recent_urls: s.recent_urls.clone(),
             gradient_stop: s.gradient_stop,
+            gradient_mid: s.gradient_mid,
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             envelope_defaults: s.envelope_defaults,
@@ -552,6 +557,7 @@ impl Choices {
         s.select_similar = self.select_similar;
         s.recent_urls = self.recent_urls;
         s.gradient_stop = self.gradient_stop;
+        s.gradient_mid = self.gradient_mid;
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.envelope_defaults = self.envelope_defaults;
@@ -567,6 +573,7 @@ impl Choices {
         swap(&mut self.select_similar, &mut s.select_similar);
         swap(&mut self.recent_urls, &mut s.recent_urls);
         swap(&mut self.gradient_stop, &mut s.gradient_stop);
+        swap(&mut self.gradient_mid, &mut s.gradient_mid);
         swap(&mut self.freeform_point, &mut s.freeform_point);
         swap(&mut self.active_appearance_item, &mut s.active_appearance_item);
         swap(&mut self.envelope_defaults, &mut s.envelope_defaults);
@@ -631,6 +638,8 @@ impl World {
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
             journal: Journal::default(),
+            concept_jobs: s.concept_jobs_snapshot(),
+            concept_from: s.next_concept_job(),
             start_prefs: s.prefs.clone(),
             start_caps_lock: s.caps_lock,
         }
@@ -655,6 +664,7 @@ impl World {
         swap(&mut self.pending_paint, &mut s.pending_paint);
         self.choices.swap(s);
         swap(&mut self.journal, &mut s.journal);
+        s.swap_concept_jobs(&mut self.concept_jobs);
     }
 }
 
@@ -696,6 +706,7 @@ pub(crate) struct Savepoint {
     pending_paint: Option<crate::Paint>,
     choices: Choices,
     journal: usize,
+    concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,
     /// The plug-in events queued before the command ([`Session::plugin_events_mark`]).
     plugin_events: u64,
 }
@@ -732,6 +743,7 @@ impl Savepoint {
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
             journal: s.journal.len(),
+            concept_jobs: s.concept_jobs_snapshot(),
             plugin_events: s.plugin_events_mark(),
         }
     }
@@ -787,6 +799,7 @@ impl Savepoint {
         s.pending_paint = self.pending_paint;
         self.choices.put(s);
         s.journal.truncate(self.journal);
+        s.restore_concept_jobs(self.concept_jobs);
         // The documents the command opened are closed again: plug-ins are not told of them.
         s.forget_plugin_opens_since(self.plugin_events);
         s.sync_front_profiles();
@@ -2807,6 +2820,9 @@ impl Session {
         }
         note_ids(self);
         raise_ids(self);
+        // The selected gradient stop, midpoint and freeform point before the run: Undo of the run's step puts them back.
+        let c = &job.world.choices;
+        let gradient_marks = cmd::gradient::GradientMarks::new(c.gradient_stop, c.gradient_mid, c.freeform_point);
         let mut start = std::mem::take(&mut job.world.docs);
         for st in &self.docs {
             let changed = start.iter().find(|b| b.uid == st.uid).is_none_or(|b| !st.same_content(&b.doc));
@@ -2826,11 +2842,16 @@ impl Session {
                 changed_names.push(st.title());
                 continue;
             };
-            let changed = !st.same_content(&b.doc);
+            // The perspective grid's view state changes without an undo step, as it does outside a
+            // run, when no command in the run recorded an undo step of its own on the working copy.
+            // The working copy starts with no undo steps (`World::working`), so any step it holds now
+            // was recorded in the run.
+            let recorded = !st.history.undo.is_empty();
+            let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()));
+                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()), Some(gradient_marks));
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {
@@ -2842,6 +2863,9 @@ impl Session {
         for st in start.iter().filter(|b| !job.start_uids.contains(&b.uid)) {
             self.docs.push(st.clone());
         }
+        // So do the Concept to Vector jobs the app made while the run went on.
+        let others = std::mem::take(&mut job.world.concept_jobs);
+        self.merge_concept_jobs(others, job.world.concept_from);
         // A document the script closed is gone now, with its recovery copy.
         for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !self.docs.iter().any(|d| d.uid == b.uid)) {
             cmd::recovery::forget_closed(self, b);

@@ -323,7 +323,7 @@ fn option_rows(f: &Format, o: &FormatOption, menus: &Arc<Menus>, legacy: bool) -
                 let all = ParamKind::radio(vec![("true".into(), tl!("All").into()), ("false".into(), tl!("Range:").into())], None);
                 // Right under the check box, with no caption over the options.
                 rows.push(Param::new("all", "", all).stacked_options().enabled_when(o.name, true));
-                rows.push(Param::new("range", "", ParamKind::text("")).hint("1-3, 5").enabled_when("all", "false"));
+                rows.push(Param::new("range", tl!("Range:"), ParamKind::text("")).hide_caption().hint("1-3, 5").enabled_when("all", "false"));
             }
             rows
         }
@@ -482,8 +482,9 @@ impl craft::behavior::ItemSource<usize> for Boards {
 }
 
 /// The native versions VectorCraft writes, newest first, each with the first release that reads
-/// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8).
-const NATIVE_VERSIONS: [(u32, &str); 4] = [(4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
+/// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8, 5 from the
+/// release after 0.25.2).
+const NATIVE_VERSIONS: [(u32, &str); 5] = [(5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
 
 /// The native version the dialog will write (the current one unless chosen).
 fn native_version_of(fields: &DialogFields) -> u32 {

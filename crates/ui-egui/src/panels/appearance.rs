@@ -52,8 +52,10 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
+use crate::dialogs::effect::{params_of_rows, take_warp_style};
 use crate::dialogs::effect_params::{EffectCx, effect_params, stored_params};
-use crate::dialogs::form::{fields_of, json_of};
+use crate::dialogs::form::fields_of;
+use crate::dialogs::raster_effects;
 use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, paint_preview};
 
@@ -198,6 +200,26 @@ pub(crate) struct AppearancePanel {
     pub(crate) swatches_for: Option<RowKey>,
     /// The row whose context menu the list last asked for.
     pub(crate) menu: Option<RowKey>,
+    /// The Rasterize effect whose inline editor has Other picked as its Resolution.
+    pub(crate) other_resolution: Option<OtherResolution>,
+}
+
+/// A Rasterize effect whose inline editor has Other picked as its Resolution. The effect stores a
+/// resolution, not that choice, and a resolution a preset names would show as the preset again. This
+/// is panel state, not saved, and one slot. Other lasts while each list the panel builds includes
+/// that row's editor for the same document, selected objects and effect id and values; an edit made
+/// in the editor renews it. A list built without it (the editor closed, other objects selected,
+/// another effect or other values in the row) ends it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OtherResolution {
+    /// The document's `uid`.
+    doc: u64,
+    /// The selected objects whose rows the panel lists.
+    subjects: Vec<NodeId>,
+    /// The effect's row.
+    row: RowKey,
+    /// The effect's id and values when Other was picked or the editor last edited it.
+    effect: (String, Value),
 }
 
 /// The selected row of `node` (the first selected object): a selected effect row while that
@@ -452,9 +474,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let copy = craft::ui::runtime::pointer::frame(ui.ctx()).mods.alt;
     let pass = RefCell::new(Pass::default());
     let footer = RefCell::new(None);
+    let shown_target = stroke::target_key(&stroke::edit_target(app, ui.ctx()));
     let shared: &VectorcraftApp = app;
     let cx = RowCx {
         app: shared,
+        shown_target,
         node: node.as_deref(),
         new_art: &new_art,
         mix,
@@ -473,6 +497,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     );
     let pass = pass.into_inner();
     if let Some(list) = shown.inner {
+        // Other lasts only while the list includes its editor: this list was built without it. (A pass
+        // that only sizes the panel builds no list.)
+        if !pass.other_shown {
+            app.ui.appearance_panel.other_resolution = None;
+        }
         let opener = list.response.clone();
         apply_list(app, node.as_deref(), &order, mix, selection, list);
         if let (Some(key), Some(n)) = (app.ui.appearance_panel.menu, node.as_deref()) {
@@ -714,8 +743,20 @@ fn apply_parts(app: &mut VectorcraftApp, node: Option<&Node>, acts: Vec<Act>) {
             Act::Link(key) => follow_link(app, node, key),
             Act::Swatch(key, painted, shift) => swatch_pressed(app, key, painted, shift),
             Act::Weight(target, out) => stroke::apply_weight(app, &out, target),
-            Act::Params(item, k, params) => {
-                app.run("effect.setParams", aligned(app, json!({"item": item, "index": k, "params": params}))).ok();
+            Act::Params(item, k, params, style) => {
+                let mut p = json!({"item": item, "index": k, "params": params});
+                if let Some(style) = style {
+                    p["warpStyle"] = json!(style);
+                }
+                app.run("effect.setParams", aligned(app, p)).ok();
+            }
+            Act::OtherResolution(row, other) => {
+                // The effect as the edit of this pass left it; another choice ends only this row's Other.
+                if other {
+                    app.ui.appearance_panel.other_resolution = other_resolution(app, row);
+                } else if app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|held| held.row == row) {
+                    app.ui.appearance_panel.other_resolution = None;
+                }
             }
             Act::Dialog(item, k, effect) => {
                 app.run("effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item}))).ok();
@@ -732,8 +773,12 @@ enum Act {
     Swatch(RowKey, Painted, bool),
     /// The stroke weight field's output.
     Weight(WeightTarget, Box<NumberOutput>),
-    /// The inline editor of effect `k` of list `item` changed these parameters.
-    Params(Option<usize>, usize, serde_json::Map<String, Value>),
+    /// The inline editor of effect `k` of list `item` changed these parameters, and chose this Warp
+    /// style.
+    Params(Option<usize>, usize, serde_json::Map<String, Value>, Option<String>),
+    /// An edit in the inline editor of this row's Rasterize effect left Other as its Resolution, or
+    /// another choice.
+    OtherResolution(RowKey, bool),
     /// The inline editor of effect `k` of list `item` asks for the effect's dialog.
     Dialog(Option<usize>, usize, String),
 }
@@ -746,11 +791,14 @@ struct Pass {
     links: Vec<(RowKey, egui::Response)>,
     /// The swatches shown, by row, with what they paint: the swatch popover hangs from its swatch.
     swatches: Vec<(RowKey, Painted, egui::Response)>,
+    /// The list built the editor [`AppearancePanel::other_resolution`] names, with Other.
+    other_shown: bool,
 }
 
 /// What a row reads to build itself.
 struct RowCx<'a> {
     app: &'a VectorcraftApp,
+    shown_target: u64,
     node: Option<&'a Node>,
     new_art: &'a Appearance,
     mix: Option<&'a Mixed>,
@@ -860,10 +908,12 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
     }
     if let Some(st) = stroke_layer {
         let target = if new_art { WeightTarget::Shown } else { WeightTarget::Item(i) };
+        let field =
+            if new_art { row_weight(cx.app, Some(st.width), &cx.shown_target) } else { row_weight(cx.app, Some(st.width), &(cx.shown_target, i)) };
         let pass = cx.pass;
-        row = row.trailing_field(row_weight(cx.app, Some(st.width)), move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
+        row = row.trailing_field(field, move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
     } else {
-        row = row.trailing_space(row_weight(cx.app, None));
+        row = row.trailing_space(row_weight(cx.app, None, &()));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
     let pass = cx.pass;
@@ -894,8 +944,8 @@ fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
 /// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
 /// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
 /// whole in the narrowest group.
-fn row_weight(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
-    stroke::steps_weight(app, weight).size(ControlSize::Sm)
+fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
+    stroke::steps_weight(app, weight, target).size(ControlSize::Sm)
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".
@@ -988,31 +1038,31 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
         .trailing_icon(fx_icon(), Label::Empty)
         .tooltip(tl!("Double-click to edit"));
     if cx.open.contains(&key) {
-        item.detail(effect_editor(cx.app, cx.pass, list, k, e));
+        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e));
     }
     row
 }
 
-/// The inline editor of effect `k` of list `item`: the rows of the effect's dialog over its
-/// current values ([`editor_params`]), or "No options". Each edit sends the parameters it changed
-/// through `effect.setParams`; Free Distort's Edit… opens its dialog, where its corners are
-/// dragged.
-fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option<usize>, k: usize, e: &Effect) -> impl FnOnce(&mut Ui) + 'r {
-    let values = editor_params(e);
+/// The inline editor of effect `k` of list `item`, in row `key`: the rows of the effect's dialog
+/// over its current values ([`editor_params`]), or "No options". Each edit sends the parameters it
+/// changed ([`editor_edit`]) through `effect.setParams`; Free Distort's Edit… opens its dialog,
+/// where its corners are dragged.
+fn effect_editor<'r>(
+    app: &VectorcraftApp,
+    pass: &'r RefCell<Pass>,
+    key: RowKey,
+    item: Option<usize>,
+    k: usize,
+    e: &Effect,
+) -> impl FnOnce(&mut Ui) + 'r {
+    let mut values = editor_params(e);
+    let rasterize = e.id == vectorcraft_effects::RASTERIZE;
+    // Other stays picked for the effect it was picked for.
+    if rasterize && app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|other| other_resolution(app, key).as_ref() == Some(other)) {
+        pass.borrow_mut().other_shown = raster_effects::keep_other(&mut values);
+    }
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
-    let params: Vec<Param> = if free_distort || values.is_empty() {
-        vec![]
-    } else {
-        // The rows a plug-in shows depend on its values: the first list reads them, the second
-        // shows them.
-        let effect = EffectCx::new(app, &e.id, true);
-        let opening = fields_of(&effect_params(&effect, &DialogFields::new()), &values);
-        let mut rows = effect_params(&effect, &opening);
-        // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
-        rows.retain(|row| row.key != "texturePath");
-        // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
-        if rows.is_empty() { stored_params(&effect, &values) } else { rows }
-    };
+    let params = editor_rows(app, e, &values);
     let fields = fields_of(&params, &values);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
@@ -1034,15 +1084,60 @@ fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option
             return;
         }
         let out = ParamRows::new(name, &params, Bind::given(fields.clone())).show(ui);
-        let before = json_of(&params, &fields);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
-            let changed: serde_json::Map<String, Value> = json_of(&params, after).into_iter().filter(|(key, v)| before.get(key) != Some(v)).collect();
-            if !changed.is_empty() {
-                pass.borrow_mut().acts.push(Act::Params(item, k, changed));
+            let (changed, style) = editor_edit(&id, &params, &fields, after);
+            if !changed.is_empty() || style.is_some() {
+                pass.borrow_mut().acts.push(Act::Params(item, k, changed, style));
+            }
+            if rasterize {
+                pass.borrow_mut().acts.push(Act::OtherResolution(key, raster_effects::is_other(after)));
             }
         }
     }
+}
+
+/// The rows of the inline editor of effect `e` over `values` ([`editor_params`]): those of its dialog,
+/// and none for Free Distort or an effect without values.
+fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String, Value>) -> Vec<Param> {
+    if e.id == crate::dialogs::free_distort::FREE_DISTORT || values.is_empty() {
+        return vec![];
+    }
+    // The rows a plug-in shows depend on its values: the first list reads them, the second
+    // shows them.
+    let effect = EffectCx::new(app, &e.id, true);
+    let opening = fields_of(&effect_params(&effect, &DialogFields::new()), values);
+    let mut rows = effect_params(&effect, &opening);
+    // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
+    rows.retain(|row| row.key != "texturePath");
+    // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
+    if rows.is_empty() { stored_params(&effect, values) } else { rows }
+}
+
+/// What the inline editor of effect `id` sends for `rows` edited from `before` to `after`: the
+/// parameters whose value changed, as the effect takes them, and the Warp style the user chose. A
+/// field of a dialog's rows that the effect does not store goes the way its dialog sends it:
+/// Rasterize's resolution preset as its resolution ([`params_of_rows`]), where a preset and the
+/// Resolution field write one resolution as different numbers, which is no change; a Warp's Style as
+/// `warpStyle` ([`take_warp_style`]).
+fn editor_edit(id: &str, rows: &[Param], before: &DialogFields, after: &DialogFields) -> (serde_json::Map<String, Value>, Option<String>) {
+    let rasterize = id == vectorcraft_effects::RASTERIZE;
+    let same = |a: &Value, b: &Value| a == b || (rasterize && a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y));
+    let held = params_of_rows(id, rows, before);
+    let mut changed: serde_json::Map<String, Value> =
+        params_of_rows(id, rows, after).into_iter().filter(|(key, v)| !held.get(key).is_some_and(|h| same(h, v))).collect();
+    let style = take_warp_style(id, after, &mut changed);
+    (changed, style)
+}
+
+/// The Rasterize effect in effect row `row` of the selection (of its first object, whose rows the
+/// panel lists), as [`AppearancePanel::other_resolution`] holds it.
+fn other_resolution(app: &VectorcraftApp, row: RowKey) -> Option<OtherResolution> {
+    let (item, k) = row.effect()?;
+    let n = first_subject(app)?;
+    let e = n.appearance.effects_at(item)?.get(k)?;
+    let st = app.session.active()?;
+    Some(OtherResolution { doc: st.uid, subjects: st.selection.subjects().to_vec(), row, effect: (e.id.clone(), e.params.clone()) })
 }
 
 /// The rows of the list, in order: the object row, the note of a mixed selection, then the stack
@@ -1424,7 +1519,8 @@ fn has_options(id: &str) -> bool {
 }
 
 /// The values the inline editor lists: the effect's own values over its defaults, with earlier keys
-/// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations).
+/// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations)
+/// and, as its dialog shows it, Rasterize's resolution as its preset.
 fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
     let mut values = match vectorcraft_effects::merged_params(&e.id, &e.params) {
         Value::Object(m) => m,
@@ -1432,6 +1528,8 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
     };
     if e.id == vectorcraft_effects::addons::halftone::HALFTONE {
         crate::dialogs::halftone::canonical_style(&mut values);
+    } else if e.id == vectorcraft_effects::RASTERIZE {
+        raster_effects::preset_of(&mut values);
     }
     values
 }

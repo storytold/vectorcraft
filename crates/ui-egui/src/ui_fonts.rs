@@ -111,6 +111,45 @@ mod tests {
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("gu", "gu.tsv", &gujarati)]);
     }
 
+    /// Noto Sans Arabic, which craft-fonts embeds on the desktop and the web loads at startup (a
+    /// `startup` line of `crates/text/web-fonts.txt`), draws every Arabic-script character of the
+    /// Persian catalog on its own, and the Persian interface's stack draws them without installed fonts.
+    #[test]
+    fn persian_ui_draws_the_persian_catalog_with_noto_sans_arabic() {
+        if !embeds("Arab") {
+            eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
+            return;
+        }
+        let arabic: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| f.family == "Noto Sans Arabic").copied().collect();
+        assert!(!arabic.is_empty(), "craft-fonts has Noto Sans Arabic");
+        assert!(vectorcraft_text::WEB_FONTS.iter().any(|w| w.startup && w.family == "Noto Sans Arabic"), "the web loads it at startup");
+        let persian: std::collections::BTreeSet<char> =
+            include_str!("i18n/fa.tsv").chars().filter(|c| ('\u{0600}'..='\u{06FF}').contains(c)).collect();
+        let persian: String = persian.into_iter().collect();
+        assert!(persian.contains('پ') && persian.contains('ی') && persian.contains('ک'), "{persian}");
+        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&arabic).stack(), [Sample::new("fa", "fa.tsv", &persian)]);
+        assert_covers(&ui_fonts().ui_language("fa").stack(), [Sample::new("fa", "fa.tsv", &persian)]);
+    }
+
+    /// The web serves a Lao face on demand (a `demand` line of `crates/text/web-fonts.txt`), and it
+    /// draws Lao letters, vowels and tone marks on its own.
+    #[test]
+    fn web_lao_face_draws_lao_text() {
+        if !embeds("Laoo") {
+            eprintln!("skipped: built without craft-fonts, or one without a Lao face");
+            return;
+        }
+        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Laoo") && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        assert!(!served.is_empty(), "the web serves a Lao face (a `demand` line of web-fonts.txt)");
+        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("lo", "Lao", "ພາສາລາວ ເປີດ ບັນທຶກ ໄຟລ໌")]);
+    }
+
     #[test]
     fn japanese_renders_with_the_craft_fonts_without_installed_fonts() {
         if !embeds("Jpan") {

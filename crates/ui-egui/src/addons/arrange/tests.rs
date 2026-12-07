@@ -299,6 +299,28 @@ fn add_artboard_guides_does_not_replace_a_deleted_artboard_with_its_neighbor() {
 }
 
 #[test]
+fn add_artboard_guides_preview_keeps_an_artboard_deleted_while_it_shows() {
+    let (mut app, _, _) = app();
+    app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+    app.view_mut().unwrap().artboard = 0;
+    click(&mut app, "Add Artboard Guides…");
+    let id = host::dialog_id(&app);
+    host::set(&app, id, "preview", json!(true));
+    host::frame(&mut app);
+    assert_eq!(artboard_guides(&app).len(), 1);
+    app.run("artboard.delete", json!({"index": 0})).unwrap();
+    assert!(artboard_guides(&app).is_empty(), "the remaining artboard gets no guide");
+    host::frame(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 1);
+    assert!(artboard_guides(&app).is_empty());
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(app.session.doc().unwrap().doc.artboards.len(), 1);
+    assert!(artboard_guides(&app).is_empty());
+    assert_eq!(app.ui.status, "The artboard no longer exists.");
+}
+
+#[test]
 fn artboard_guides_menu_dialog_is_available_without_a_selection() {
     let (mut app, _, _) = app();
     app.run("select.none", json!({})).unwrap();
@@ -463,6 +485,21 @@ fn set_size_of_each_sets_the_sides_ticked() {
     host::frame(&mut app);
     assert_eq!((bounds(&app, a).width(), bounds(&app, a).height()), (30.0, 10.0));
     assert_eq!((bounds(&app, b).width(), bounds(&app, b).height()), (30.0, 40.0));
+}
+
+/// Set Size of Each's number fields are named Width and Height for assistive technology, and the words stay drawn once,
+/// beside their check boxes.
+#[test]
+fn set_size_of_each_names_its_number_fields() {
+    let (app, _, _) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Set Size of Each…");
+    panel.frame();
+    for side in ["Width", "Height"] {
+        assert!(panel.shows_role(side, Role::SPIN_BUTTON), "no number field named {side}");
+        let drawn = panel.texts().iter().filter(|(t, _)| t.trim_end_matches(':') == side).count();
+        assert_eq!(drawn, 1, "{side} drawn once");
+    }
 }
 
 fn layer_order(app: &VectorcraftApp) -> Vec<NodeId> {

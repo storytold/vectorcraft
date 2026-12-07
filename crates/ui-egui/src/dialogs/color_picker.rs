@@ -34,7 +34,7 @@ use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
 
 use super::preview::LivePreview;
-use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values};
+use crate::panels::color::{WorkingRgb, color_of_values, gamut, gamut_of, model_values};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
 use crate::panels::{color_json, srgba};
 use crate::{VectorcraftApp, screen_color};
@@ -51,8 +51,9 @@ pub(crate) enum Target {
     /// A colour row `key` of the open dialog `parent`.
     Answer { parent: DialogId, key: String },
     /// The answer to a running script's `app.showColorPicker`, which opened it on `color`; `cmyk`:
-    /// the run's active document is in CMYK.
-    Script { color: Color, cmyk: bool },
+    /// the run's active document is in CMYK; `profiles`: the RGB and CMYK profiles that document is
+    /// assigned, which the pick converts through.
+    Script { color: Color, cmyk: bool, profiles: (Option<String>, Option<String>) },
 }
 
 impl Target {
@@ -235,11 +236,33 @@ fn library_index(app: &VectorcraftApp, limit: &str) -> Option<usize> {
     colour_libraries(app).iter().position(|lib| lib.id == limit).map(|i| i + 1)
 }
 
-/// The working CMYK profile as the picker's CMYK converter, so its CMYK fields follow the document's
+/// The CMYK profile of `inks` as the picker's CMYK converter, so its CMYK fields follow the document's
 /// inks; `None` (the picker's built-in coated CMYK) when the profile can't link to sRGB.
-fn working_cmyk() -> Option<CmykConverter> {
-    let bytes = cms::icc_bytes(&cms::active().settings().cmyk).ok()?;
+fn working_cmyk(inks: &cms::Cms) -> Option<CmykConverter> {
+    let bytes = cms::icc_bytes(&inks.settings().cmyk).ok()?;
     CmykConverter::new(Arc::new(Profile::parse(&bytes).ok()?)).ok()
+}
+
+/// The color a script's picker gives for `picked` in the script's document assigned `profiles`
+/// (`cmyk`: a CMYK document), which separates through that document's CMYK profile. A pick in
+/// display sRGB (a hex value, a sample, HSB) is that sRGB color in the document's RGB space; RGB
+/// values typed into the picker are in the active RGB space, and convert from it to the document's
+/// RGB space when the two differ. CMYK, gray and Lab values stay as they are.
+fn script_pick(picked: &PickedColor, cmyk: bool, profiles: &(Option<String>, Option<String>)) -> Color {
+    let shown = cms::active();
+    let own = cms::for_document(profiles.0.as_deref(), profiles.1.as_deref());
+    let c = match picked.model.as_ref().map(|v| v.model) {
+        None | Some("hsb") => screen_color::sampled(&own, [picked.color.r, picked.color.g, picked.color.b]),
+        Some(_) => {
+            let c = color_of(picked);
+            if matches!(c, Color::Rgb { .. }) && shown.settings().rgb != own.settings().rgb {
+                shown.convert_into(&own, &c, own.settings().intent)
+            } else {
+                c
+            }
+        }
+    };
+    cms::with_active(own, || in_model(cmyk, c))
 }
 
 /// `ui.colorPicker {stroke?, artboard?, color?}`: open the picker for the fill (or stroke) proxy,
@@ -272,7 +295,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         (None, false) => "fill",
     };
     let cmyk = app.session.active().is_some_and(|s| s.doc.color_mode == ColorMode::Cmyk);
-    let mut dialog = picker(app, key, &color, cmyk);
+    let mut dialog = picker(app, key, &color, cmyk, None);
     // The host replaces a picker only for the same document and artboard.
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
@@ -304,15 +327,19 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 }
 
 /// The Color Picker with `key` on `color`, with the eyedropper, the gamut warning, the document's
-/// swatches and libraries, and with `cmyk` (a CMYK document) the working CMYK inks.
-fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool) -> ColorPickerDialog {
-    let mut dialog = ColorPickerDialog::new(key, tl!("Color Picker"), srgba(color))
+/// swatches and libraries, and with `cmyk` (a CMYK document) the CMYK inks. `inks`: the profiles of the
+/// document the picker edits when that is not the front document; it shows a CMYK color, tests the
+/// gamut and fills the CMYK fields through them. `None`: the active profiles.
+fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
+    let mut dialog = ColorPickerDialog::new(key, tl!("Color Picker"), srgba_in(color, inks))
         .eyedropper(true)
         .add_to_swatches(false)
-        .gamut(gamut(app))
+        .gamut(inks.map_or_else(|| gamut(app), |i| gamut_of(i.clone())))
         .working_rgb(WorkingRgb)
         .swatch_view(swatch_view(app));
-    if cmyk && let Some(converter) = working_cmyk() {
+    if let Some(cms) = picker_cmyk(cmyk, inks)
+        && let Some(converter) = working_cmyk(&cms)
+    {
         dialog = dialog.cmyk(&converter);
     }
     if matches!(color, Color::Cmyk { .. } | Color::Lab { .. }) {
@@ -321,26 +348,54 @@ fn picker(app: &VectorcraftApp, key: &str, color: &Color, cmyk: bool) -> ColorPi
     dialog
 }
 
+/// The color-management context whose CMYK profile the picker's CMYK fields convert through: `inks`
+/// whenever given, in an RGB document too, else the active profiles in a CMYK document (`cmyk`).
+/// `None`: the picker's built-in coated CMYK.
+fn picker_cmyk(cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> Option<Arc<cms::Cms>> {
+    inks.cloned().or_else(|| cmyk.then(cms::active))
+}
+
 /// Opens the Color Picker a running script's `app.showColorPicker` waits at, on `color`; `cmyk`:
-/// the run's own active document is in CMYK, which the session does not show between slices. It
+/// the run's own active document is in CMYK, which the session does not show between slices;
+/// `profiles`: the RGB and CMYK profiles that document is assigned, which OK converts the pick through. It
 /// previews nothing; its OK and Cancel answer the run ([`finish`]).
-pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool) {
+pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool, profiles: (Option<String>, Option<String>)) {
     let Some(dialogs) = app.dialogs() else { return };
     // The given colour's own values, so that OK can tell an untouched pick from another model's.
     // The Only Web Colors setting of earlier pickers is not recalled, so the colour opens as given.
-    let dialog = picker(app, SCRIPT_KEY, &color, cmyk).kept(model_values(&color)).web_colors_remembered(false);
+    let inks = script_inks(&profiles);
+    let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).kept(model_values(&color)).web_colors_remembered(false);
     let id = dialogs.with(|h| h.open(dialog));
     app.color_dialogs.pickers.retain(|o| o.id != id);
-    let target = Target::Script { color, cmyk };
+    let target = Target::Script { color, cmyk, profiles };
     app.color_dialogs.pickers.push(Open {
         id,
         target,
-        start: srgba(&color),
+        start: srgba_in(&color, Some(&inks)),
         keep: false,
         preview: LivePreview::default(),
         view: Vec::new(),
         row: None,
     });
+}
+
+/// The color-management context whose CMYK profile a script's picker shows its CMYK fields in: the
+/// script's document assigned `profiles`, which may not be the window's front document.
+fn script_inks(profiles: &(Option<String>, Option<String>)) -> Arc<cms::Cms> {
+    cms::for_document(profiles.0.as_deref(), profiles.1.as_deref())
+}
+
+/// `color` as display sRGB: a CMYK color through the CMYK profile of `inks`, anything else as
+/// [`srgba`] shows it. An RGB color keeps the active RGB profile, which the picker's RGB fields
+/// ([`WorkingRgb`]) read its channel values in.
+fn srgba_in(color: &Color, inks: Option<&Arc<cms::Cms>>) -> Srgba {
+    match (inks, color) {
+        (Some(inks), Color::Cmyk { .. }) => {
+            let [r, g, b] = inks.display_rgb(color);
+            Srgba::rgb(r, g, b)
+        }
+        _ => srgba(color),
+    }
 }
 
 /// The key of the Color Picker a script opens.
@@ -400,12 +455,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
             .and_then(|(name, lib, to)| view_place(app, &view, &name, &lib, &to))
             .filter(|p| picked_row_swatch(app, &view, *p).flatten().is_some());
-        let child = ColorPickerDialog::from_request(request)
+        let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
+        // As for the picker opened on its own, the canvas stays undimmed, so the parent's live preview shows the true
+        // color; presses on it stay blocked.
+        if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
+            child = child.canvas(canvas).canvas_samples(false);
+        }
         let row = super::recolor::row_identity(&dialogs, parent, &key);
         let id = dialogs.with(|h| h.open_child(child, parent));
         // Over Recolor Artwork, the swatches view shows the library that Limit to Library limits to.
@@ -503,9 +563,11 @@ fn finish(
             }
         }
         // OK on the colour it opened with, in the model it opened with, gives that colour back.
-        (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk }) => {
+        // Between slices the window's front document sets the active profiles; the pick converts
+        // through the profiles of the script's document instead.
+        (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk, profiles }) => {
             let untouched = r.picked.color == open.start && r.picked.model == Some(model_values(given));
-            let picked = if untouched { *given } else { in_model(*cmyk, color_of(&r.picked)) };
+            let picked = if untouched { *given } else { script_pick(&r.picked, *cmyk, profiles) };
             app.session.script_answer(DialogAnswer::ColorPicker(Some(picked)));
         }
         (_, Target::Script { .. }) => {

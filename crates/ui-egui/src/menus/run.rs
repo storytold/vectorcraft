@@ -12,14 +12,15 @@ use crate::UiState;
 use crate::i18n::LangExt as _;
 
 /// Canonical panel id for `window.panel`: a dock tab's or an icon panel's id or display label,
-/// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library panel's id
-/// as it is (`library:swatches:pastels`).
+/// matched case-insensitively (`"Layers"`, `"swatches"`, `"Color Guide"`), or a library or plug-in
+/// panel's id as it is (`library:swatches:pastels`, `plugin:org.example.shapes`).
 pub(crate) fn normalize_panel(input: &str) -> Option<&str> {
     let name = input.trim();
     crate::state::all_panels()
         .find(|(id, label)| name.eq_ignore_ascii_case(id) || name.eq_ignore_ascii_case(label))
         .map(|(id, _)| id)
         .or_else(|| crate::panels::library_panel::parse(input).map(|_| input))
+        .or_else(|| crate::panels::plugin_panel::parse(input).map(|_| input))
 }
 
 /// The dock panel of the `toolbar` param: a toolbar made with New Toolbar, or the Tools panel.
@@ -838,6 +839,9 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.setOption" => app.session.set_tool_option_cmd(p),
         "effect.dialog" => crate::dialogs::open_effect_dialog(app, p),
         "ui.recolorDialog" => crate::dialogs::recolor::open(app, p),
+        crate::panels::concept_vector::OPEN => crate::panels::concept_vector::open(app),
+        crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::generate_run(app),
+        crate::panels::concept_vector::CANCEL => Ok(crate::panels::concept_vector::cancel_run(app)),
         "ui.cropImage" if !selected_image(app, |_| true) => Err("select an image".into()),
         "ui.cropImage" => app.try_select_tool(vectorcraft_tools::cropimage::ID).map(|()| json!({"tool": app.session.tool_id()})),
         "ui.paramDialog" => param_dialog(app, p),
@@ -1014,6 +1018,7 @@ fn run_ui_part8(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "window.swatchLibrary" => crate::panels::swatches::open_library(app, p),
+        "window.pluginPanel" => crate::panels::plugin_panel::open_command(app, p),
         "window.swatchLibrary.other" => crate::panels::swatches::other_library(app, s("path")),
         "ui.saveSwatchLibrary" => {
             let names = p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
@@ -1184,6 +1189,8 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
             crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids").and_then(Value::as_array).cloned())
         }
         "ui.packageDialog" => crate::dialogs::package::open(app),
+        "ui.cutDialog" => crate::dialogs::cut::open(app),
+        "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
         crate::panels::actions::RENAME_ACTION => crate::panels::actions::rename_action(app, p),
         crate::panels::actions::INCLUDE_STEPS => crate::panels::actions::include_steps(app, p),
         crate::panels::actions::NEW_ACTION => crate::panels::actions::new_action(app, p),

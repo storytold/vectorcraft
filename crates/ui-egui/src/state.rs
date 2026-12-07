@@ -104,6 +104,10 @@ pub struct View {
     /// How the canvas reaches the view the app last set ([`Self::set_canvas`] callers).
     #[serde(skip)]
     pub moved: Option<ViewMove>,
+    /// What the canvas's last pan left to move ([`crate::canvas::PanRest`]). Temporary, removed with the craft-libs pin
+    /// bump that brings in storytold/craft-libs#5411.
+    #[serde(skip)]
+    pub(crate) pan_rest: Option<crate::canvas::PanRest>,
 }
 
 impl Default for View {
@@ -122,6 +126,7 @@ impl Default for View {
             rect: egui::Rect::NOTHING,
             request: None,
             moved: None,
+            pan_rest: None,
         }
     }
 }
@@ -303,6 +308,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
+    (crate::panels::swatch_strip::ID, "Swatch Strip", "swatch-book"),
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", "spray-can"),
     ("patternOptions", "Pattern Options", "grid-3x3"),
@@ -330,6 +336,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("navigator", "Navigator", "map"),
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
+    (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
@@ -912,6 +919,10 @@ pub struct UiState {
     /// ([`crate::panels::library_panel`], `ui.libraryPanel`).
     #[serde(default)]
     pub library_panels: Vec<crate::panels::library_panel::LibraryPanel>,
+    /// What each open plug-in panel shows, by plug-in id: its plug-in's last answer and its fields'
+    /// values ([`crate::panels::plugin_panel`]). Not saved: a panel asks its plug-in again.
+    #[serde(skip)]
+    pub plugin_panels: std::collections::BTreeMap<String, crate::panels::plugin_panel::PluginPanel>,
     /// Flattener Preview panel: highlight, overprints, preset and options (`ui.flattenerPreview`).
     #[serde(default)]
     pub flattener_preview: crate::panels::flattener_preview::Settings,
@@ -991,6 +1002,10 @@ pub struct UiState {
     /// The Text Import Options confirmed last (`file.place`'s `text` options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text_import: Value,
+    /// The text files File › Open opened while Text Import Options was already open, each asked
+    /// about once it closes, the next one first.
+    #[serde(skip)]
+    pub(crate) text_opens: Vec<crate::dialogs::text_import::TextOpen>,
     /// The documents (uids) whose Missing Fonts dialog waits until no dialog is open, the next one to
     /// show first.
     #[serde(skip)]
@@ -1021,6 +1036,10 @@ pub struct UiState {
     /// The HP-GL Options chosen last (`document.export` HP-GL options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub hpgl_options: Value,
+    /// The Cut dialog's settings from its last Export Cut File or Dry Run (null: never used):
+    /// `machine`, the layout fields, and `presets`, each machine's tool settings by machine id.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub cut: Value,
     /// The Recolor Artwork Preserve checkboxes confirmed last (`preserveWhite`, `preserveBlack`,
     /// `preserveGrays`; null: never used): its dialog opens with them (#2960).
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -1608,6 +1627,7 @@ impl Default for UiState {
             original_editor: Default::default(),
             color_guide: Default::default(),
             library_panels: vec![],
+            plugin_panels: Default::default(),
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
@@ -1629,6 +1649,7 @@ impl Default for UiState {
             place_link: true,
             place_import_options: true,
             text_import: Value::Null,
+            text_opens: vec![],
             pending_fonts: vec![],
             stopped_plugin: None,
             proof_setup: None,
@@ -1637,6 +1658,7 @@ impl Default for UiState {
             dxf_options: Value::Null,
             eps_options: Value::Null,
             hpgl_options: Value::Null,
+            cut: Value::Null,
             recolor_preserve: Value::Null,
             rearrange_artboards_spacing: Value::Null,
             dxf_import: Value::Null,

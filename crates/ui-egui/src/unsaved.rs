@@ -3,13 +3,13 @@
 //! question per document); Cancel stops the whole operation and a cancelled Save As keeps the
 //! document open.
 //!
-//! The question is the framework's `UnsavedChangesDialog` on the dialog host, and a `CloseGuard`
+//! The question is the framework's `HostedUnsavedChangesDialog` on the dialog host, and a `CloseGuard`
 //! (`VectorcraftApp::closing`) decides what comes next. Agents answer it like any other dialog:
 //! `ui.dialog.set {field: "choice", value: "dontSave"}` then `ui.dialog.confirm`, or
 //! `ui.dialog.cancel`. [`pump`] reads the answer each frame.
 
 use craft::quit::{CloseAnswer, CloseGuard, CloseScope, GuardStep};
-use craft::ui::dialog::UnsavedChangesDialog;
+use craft::ui::dialog::{HostedUnsavedChangesDialog, UnsavedChangesDialog};
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::SaveMode;
 
@@ -137,7 +137,7 @@ fn show_question(app: &mut VectorcraftApp, guard: &CloseGuard<u64>, uid: u64) ->
     // PLAN: assumed `VectorcraftApp::dialogs() -> Option<handle>` whose `with(|host: &mut DialogHost| ..)` runs on the host (wg.S1).
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|h| {
-        h.open(UnsavedChangesDialog::new(scope, name).remaining(remaining));
+        h.open(HostedUnsavedChangesDialog::new(UnsavedChangesDialog::new(scope, name).remaining(remaining)));
     });
     Ok(())
 }
@@ -190,7 +190,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
         return;
     }
-    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<UnsavedChangesDialog>())) else { return };
+    let Some(result) = app.dialogs().and_then(|d| d.with(|h| h.take::<HostedUnsavedChangesDialog>())) else { return };
     let Some(mut closing) = app.closing.take() else { return };
     // Closed from outside: the same as Cancel.
     let (answer, all) = result.ok().map_or((CloseAnswer::Cancel, false), |a| (a.answer, a.apply_to_all));
@@ -200,13 +200,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// The save of document `uid` that a Save answer started and that waited on a later frame: once the
-/// document is saved it closes and the operation goes on; while its dialog or write is still running
-/// it waits; given up (its Save As cancelled) the document stays open and the operation stops.
+/// document is saved it closes and the operation goes on; while its dialog, the comparison of its
+/// file or its write is still running it waits; given up (its Save As cancelled) the document stays
+/// open and the operation stops.
 fn finish_save(app: &mut VectorcraftApp, uid: u64) {
     let doc = app.session.documents().iter().find(|d| d.uid == uid);
     let saved = doc.is_none_or(|d| !d.is_dirty());
     let asking = app.dialogs().is_some_and(|d| d.with(|h| !h.open_dialogs().is_empty()));
-    if !saved && (app.file_dialog_open() || asking || app.background.busy_with(uid)) {
+    if !saved && (app.file_dialog_open() || asking || app.background.busy_with(uid) || io::save::checking(app, uid)) {
         return;
     }
     let title = doc.map(|d| d.title()).unwrap_or_default();
@@ -291,6 +292,15 @@ pub(crate) fn ready_for_test(app: &mut VectorcraftApp) -> egui::Context {
     ctx
 }
 
+/// Close of document `uid` answered with Save, and the save already started on its own (as the OK
+/// of the import-loss question starts it): the operation waits for that save.
+#[cfg(test)]
+pub(crate) fn saving_for_test(app: &mut VectorcraftApp, uid: u64) {
+    let mut guard = CloseGuard::new(Then::Close.scope(), vec![uid]);
+    let _ = guard.answer(CloseAnswer::Save);
+    app.closing = Some(Closing { guard, front: None, then: Then::Close, saving: Some(uid) });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,14 +344,14 @@ mod tests {
     }
 
     fn question_open(app: &VectorcraftApp) -> bool {
-        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<UnsavedChangesDialog>()))
+        app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<HostedUnsavedChangesDialog>()))
     }
 
     /// Answers the open question on the host as its button would, then runs the pump.
     fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, answer: CloseAnswer) {
         app.dialogs().unwrap().with(|h| {
-            h.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(answer);
-            assert!(h.confirm::<UnsavedChangesDialog>(ctx), "a question is open");
+            h.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(answer);
+            assert!(h.confirm::<HostedUnsavedChangesDialog>(ctx), "a question is open");
         });
         pump(app, ctx);
     }

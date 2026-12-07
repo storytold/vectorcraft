@@ -12,7 +12,7 @@ use vectorcraft_tools::builder::is_live_paint;
 
 use super::appearance::{ItemTarget, edit_items, item_target};
 use super::paint::{live_paint_parts_skipped, painted};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, ok, str_param};
+use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, ok, str_param};
 use crate::DocState;
 use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer};
 
@@ -73,13 +73,31 @@ pub fn specs() -> Vec<CommandSpec> {
             profile_delete
         ),
         cmd!(
+            "stroke.widthProfile.rename",
+            "Rename Profile",
+            [],
+            None,
+            "{name: a saved profile's name, to: its new name (trimmed; unique, not a built-in's, and not its current name; a change of case alone is allowed)} rename a saved profile in its place in the Profile list (kept with the preferences, no undo step); built-in profiles can't be renamed, and strokes keep their widths → {name}",
+            has_saved_profiles,
+            profile_rename
+        ),
+        cmd!(
             "stroke.widthProfile.reset",
             "Reset Profiles",
             [],
             None,
-            "{} remove every saved profile, leaving the built-ins → {removed: count}",
-            has_saved_profiles,
+            "{} remove every saved profile, leaving the built-ins in their first order → {removed: count}",
+            can_reset_profiles,
             profile_reset
+        ),
+        cmd!(
+            "stroke.widthProfile.move",
+            "Move Width Profile",
+            [],
+            None,
+            "{name: a profile's id or label (stroke.widthProfile.list; not Uniform, which stays first), to: its new place among the profiles after Uniform (0 = right after Uniform)} reorder the Profile list (kept with the preferences) → {order: the ids after Uniform}",
+            always,
+            profile_move
         ),
         cmd!(
             query "stroke.widthProfile.list",
@@ -710,12 +728,23 @@ impl ProfileEntry<'_> {
 }
 
 impl Session {
-    /// The Profile list: the built-in profiles, then the saved ones.
+    /// The Profile list: Uniform, then the other built-in profiles and the saved ones in
+    /// [`Prefs::width_profile_order`](crate::Prefs::width_profile_order) (by default the built-ins, then the saved
+    /// ones). A profile the order doesn't name follows the ones it does, in the default order.
     pub fn profile_entries(&self) -> impl Iterator<Item = ProfileEntry<'_>> {
-        let built_in = WidthProfile::PRESETS.iter().map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true });
-        let saved =
-            self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false });
-        built_in.chain(saved)
+        let uniform = std::iter::once(WidthProfile::PRESETS[0]).map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true });
+        let mut rest: Vec<ProfileEntry<'_>> = WidthProfile::PRESETS[1..]
+            .iter()
+            .map(|p| ProfileEntry { id: p.id, label: p.label, points: p.points, built_in: true })
+            .chain(self.prefs.width_profiles.iter().map(|p| ProfileEntry { id: &p.name, label: &p.name, points: &p.profile.points, built_in: false }))
+            .collect();
+        let order = &self.prefs.width_profile_order;
+        if !order.is_empty() {
+            let place: std::collections::HashMap<&str, usize> = order.iter().enumerate().rev().map(|(at, id)| (id.as_str(), at)).collect();
+            // A stable sort keeps the default order among the profiles the order doesn't name.
+            rest.sort_by_key(|e| place.get(e.id).copied().unwrap_or(usize::MAX));
+        }
+        uniform.chain(rest)
     }
 
     /// The Profile list row showing `p` (`None`: the plain stroke), if it is listed.
@@ -737,7 +766,7 @@ impl Session {
 
     /// Does a listed profile have `name` as its id or label (ignoring case)?
     fn profile_name_taken(&self, name: &str) -> bool {
-        self.profile_entries().any(|e| e.id.eq_ignore_ascii_case(name) || e.label.eq_ignore_ascii_case(name))
+        self.profile_entries().any(|e| same_profile_name(e.id, name) || same_profile_name(e.label, name))
     }
 
     /// The variable width Add to Profiles saves: the shown stroke's profile, when it isn't listed.
@@ -750,6 +779,11 @@ impl Session {
     }
 }
 
+/// Are `a` and `b` the same profile name apart from the case of their letters, non-ASCII letters included?
+fn same_profile_name(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
 fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     s.profile_to_add().map(|_| ())
@@ -757,6 +791,21 @@ fn can_add_profile(s: &Session) -> std::result::Result<(), String> {
 
 fn has_saved_profiles(s: &Session) -> std::result::Result<(), String> {
     if s.prefs.width_profiles.is_empty() { Err("no saved profiles".into()) } else { Ok(()) }
+}
+
+fn can_reset_profiles(s: &Session) -> std::result::Result<(), String> {
+    if s.prefs.width_profiles.is_empty() && s.prefs.width_profile_order.is_empty() {
+        Err("no saved profiles, and the list is in its first order".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Keeps `order` (the ids after Uniform) as the Profile list's order, storing none when it is the default one.
+fn set_profile_order(s: &mut Session, order: Vec<String>) {
+    let default: Vec<&str> = WidthProfile::PRESETS[1..].iter().map(|p| p.id).chain(s.prefs.width_profiles.iter().map(|p| p.name.as_str())).collect();
+    let is_default = order.len() == default.len() && order.iter().zip(&default).all(|(a, b)| a == b);
+    s.prefs.width_profile_order = if is_default { vec![] } else { order };
 }
 
 fn profile_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -787,12 +836,79 @@ fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
     s.prefs.width_profiles.remove(i);
+    // A profile saved later under the same name goes to the end of the list, not to this one's place.
+    if !s.prefs.width_profile_order.is_empty() {
+        // The whole list as it now shows, so an order that matches the default is no longer stored.
+        let order = s.profile_entries().skip(1).map(|e| e.id.to_string()).collect();
+        set_profile_order(s, order);
+    }
     Ok(json!({ "deleted": name }))
+}
+
+fn profile_rename(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.rename";
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?;
+    let to = str_param(p, "to").map(str::trim).ok_or_else(|| bad(C, "missing `to`"))?;
+    if WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, name) || same_profile_name(b.label, name)) {
+        return Err(bad(C, format!("{name} is built in and can't be renamed")));
+    }
+    let i = s.prefs.width_profiles.iter().position(|sp| sp.name == name).ok_or_else(|| bad(C, format!("no saved profile called {name}")))?;
+    if to.is_empty() {
+        return Err(bad(C, "the name is empty"));
+    }
+    if to == name {
+        return Err(bad(C, format!("{name} already has that name")));
+    }
+    // Every listed profile but the renamed one counts, so a change of case alone is allowed unless another profile
+    // (one saved before names were compared without case) already has the name in some case.
+    let taken = WidthProfile::PRESETS.iter().any(|b| same_profile_name(b.id, to) || same_profile_name(b.label, to))
+        || s.prefs.width_profiles.iter().enumerate().any(|(j, sp)| j != i && same_profile_name(&sp.name, to));
+    if taken {
+        return Err(bad(C, format!("a profile is already called {to}")));
+    }
+    s.prefs.width_profiles[i].name = to.to_string();
+    // The order names saved profiles by name, so the renamed one keeps its place under its new name.
+    let order = &mut s.prefs.width_profile_order;
+    order.retain(|id| id != to);
+    for id in order.iter_mut().filter(|id| *id == name) {
+        *id = to.to_string();
+    }
+    Ok(json!({ "name": to }))
 }
 
 fn profile_reset(s: &mut Session, _: &Value) -> Result<Value> {
     let removed = std::mem::take(&mut s.prefs.width_profiles).len();
+    s.prefs.width_profile_order.clear();
     Ok(json!({ "removed": removed }))
+}
+
+fn profile_move(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "stroke.widthProfile.move";
+    let name = match p.get("name") {
+        None | Some(Value::Null) => return Err(bad(C, "missing `name`")),
+        Some(v) => v.as_str().ok_or_else(|| bad(C, "`name` must be a profile's id or label"))?,
+    };
+    let to = index_opt(p, "to", C)?.ok_or_else(|| bad(C, "missing `to`"))?;
+    let mut entries = s.profile_entries();
+    let uniform = entries.next().map(|e| (e.id, e.label));
+    if uniform.is_some_and(|(id, label)| id == name || label == name) {
+        return Err(bad(C, "Uniform stays first in the Profile list"));
+    }
+    let mut order: Vec<String> = entries.map(|e| e.id.to_string()).collect();
+    let from = s
+        .profile_entries()
+        .skip(1)
+        .position(|e| e.id == name || e.label == name)
+        .ok_or_else(|| bad(C, format!("no width profile called {name} (see stroke.widthProfile.list)")))?;
+    if to >= order.len() {
+        return Err(bad(C, format!("`to` must be less than {}, the number of profiles after Uniform", order.len())));
+    }
+    if from != to {
+        let id = order.remove(from);
+        order.insert(to, id);
+        set_profile_order(s, order.clone());
+    }
+    Ok(json!({ "order": order }))
 }
 
 fn profile_list(s: &mut Session, _: &Value) -> Result<Value> {

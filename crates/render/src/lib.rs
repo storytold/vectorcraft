@@ -47,7 +47,7 @@ pub use effects::stroke::width_outline;
 pub use fx::pinned_appearance_for_geometry_edit;
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
-pub use pattern::render_pattern_swatch;
+pub use pattern::{render_pattern_swatch, render_pattern_swatch_words};
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
@@ -63,6 +63,21 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
 /// was last drawn in.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64);
+
+/// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
+/// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
+/// (`fractional`) and whether they made its lower-resolution whole-object raster again (`rebuilt`).
+struct InkPanReuse {
+    fractional: [bool; 2],
+    rebuilt: [bool; 2],
+}
+
+impl InkPanReuse {
+    /// Whether one plane drew the kept raster resampled while the other made it again.
+    fn splits_planes(&self) -> bool {
+        (self.fractional[0] && self.rebuilt[1]) || (self.fractional[1] && self.rebuilt[0])
+    }
+}
 
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
@@ -157,6 +172,14 @@ pub struct Renderer {
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<(usize, usize, Ink), fx::PixelEntry>,
+    /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
+    /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
+    /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and
+    /// the other rebuilds it, both passes draw again at the current sampling phase (`Self::ink_retry`).
+    ink_pan_reuse: Option<PtrMap<(usize, usize), InkPanReuse>>,
+    /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
+    /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
+    ink_retry: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink), TypeEdgeEntry>,
@@ -174,6 +197,9 @@ pub struct Renderer {
     shape_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
+    /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
+    /// the 3D effects' art there is let go when the option changes ([`Renderer::draft_three_d`]).
+    three_d_draft: bool,
     /// The art of objects with object effects made to measure them ([`Renderer::bounds_of`]) and
     /// not drawn yet, by the object's address, with the object and the key of what it read from
     /// outside the object when it was made (`None`: nothing): drawing one keeps it in `fx_arts`
@@ -309,10 +335,11 @@ use frame::{
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
+pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
-use node_checks::holds_plugin_effect;
 #[cfg(test)]
 use node_checks::painted_items;
+use node_checks::{holds_placed_document, holds_plugin_effect};
 pub use options::{AntiAlias, ISOLATION_DIM, MAX_RASTER_PIXELS, MAX_RASTER_SIDE, RenderOptions, Rendered, raster_size, supersample_factor};
 pub(crate) use paint::blend_mode;
 use paint::fill_rule;

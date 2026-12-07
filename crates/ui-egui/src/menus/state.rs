@@ -172,7 +172,7 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
 /// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), an item
 /// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
-/// ([`east_asian_hidden`]).
+/// ([`east_asian_hidden`]), or a disabled type conversion.
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
     shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
@@ -194,7 +194,9 @@ pub(crate) fn shown_state_with(
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
-    if (!en && hidden_when_disabled(id)) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
+    // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
+    let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
+    if (!en && hide_disabled) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
@@ -300,6 +302,9 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
+            Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
+                (!vectorcraft_engine::has_graph_selection(&app.session)).then(|| Some("select a graph".into()))
+            }
             Ok(()) => None,
             // The system clipboard's contents can be pasted into an open document with an empty
             // internal clipboard.
@@ -385,6 +390,9 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         id if saved_view_slot(id).is_some() => saved_view(app, id).is_some(),
         "effect.dialog" | "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.cropImage" => selected_image(app, |_| true),
+        crate::panels::concept_vector::OPEN => crate::panels::concept_vector::eligible(app).is_ok(),
+        crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::eligible(app).is_ok(),
+        crate::panels::concept_vector::CANCEL => app.concept_runs.busy(),
         "effect.applyLast" | "effect.last" => app.last_effect.is_some() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "pathfinder.repeat" => app.last_pathfinder.as_ref().is_some_and(|op| {
             let min = crate::panels::pathfinder::minimum_operands(op);
@@ -434,7 +442,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "ui.relinkDialog" => crate::file_asks::can(app, craft::host::PickKind::Open) && (selected_image(app, |_| true) || selected_placed(app)),
         "ui.findLinksInFolder" => app.session.active().is_some(),
-        "ui.packageDialog" | "docInfo.save" => app.session.active().is_some(),
+        "ui.packageDialog" | "docInfo.save" | "ui.cutDialog" => app.session.active().is_some(),
+        "ui.cutDryRun" => crate::dialogs::cut::is_open(app),
         "ui.batchDialog" => !app.ui.actions.actions().is_empty(),
         "ui.epsOptionsDialog" | "ui.hpglOptionsDialog" => app.session.active().is_some(),
         "file.saveForWeb" => app.session.active().is_some(),

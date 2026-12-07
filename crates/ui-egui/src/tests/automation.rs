@@ -608,6 +608,35 @@ fn control_render_draws_the_trace_view_with_trace_views() {
 /// file the person drops outside them is refused in it, and opened in the passes after.
 #[test]
 fn a_pass_with_injected_input_runs_inside_the_roots() {
+    // A key is injected as a press and, in the next pass, its release.
+    drop_in_an_injected_pass_is_confined("ui.key", json!({"key": "Escape"}));
+}
+
+/// Text is injected in one pass: the drag session delivers a drop of files made in that pass in the
+/// next one, which carries no injected input, and the drop is still refused.
+#[test]
+fn a_drop_in_a_pass_with_one_step_of_injected_input_is_confined_when_delivered() {
+    drop_in_an_injected_pass_is_confined("ui.text", json!({"text": "a"}));
+}
+
+/// The OS held the file under the pointer and drops it in a pass with no pointer position: the drag
+/// session holds the drop until a later pass resolves its target, and the drop is still refused when
+/// it is delivered there.
+#[test]
+fn a_drop_that_waits_for_its_target_is_confined_when_delivered() {
+    drop_is_confined("ui.text", json!({"text": "a"}), true);
+}
+
+/// Injects `method` with `params`, has the person drop a file outside the automation roots in the
+/// same pass, and checks that the drop opens nothing, then that a later drop of the person's opens
+/// the file.
+fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
+    drop_is_confined(method, params, false);
+}
+
+/// [`drop_in_an_injected_pass_is_confined`]; `pointer`: the pass that hovers the file carries a
+/// pointer position and the drop's pass none, so the drag session delivers the drop a pass later.
+fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     #[derive(Debug)]
     struct Dropped(PathBuf);
     impl egui::DroppedFile for Dropped {
@@ -618,7 +647,8 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
             std::fs::read(&self.0).map_err(|e| e.to_string())
         }
     }
-    let (mut app, tx, base) = confined("synthetic");
+    // Each scenario has its own directory, so tests running in parallel do not remove each other's files.
+    let (mut app, tx, base) = confined(&format!("synthetic-{method}-{}", if pointer { "pointer" } else { "nopointer" }));
     let ctx = crate::testing::ui_context();
     let outside = base.join("outside/b.svg");
     // The OS holds the file over the window in the pass before it drops it (`hovered`), as a desktop drag does.
@@ -626,6 +656,12 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
         let mut raw = egui::RawInput::default();
         if hovered {
             raw.hovered_files.push(egui::HoveredFile { path: Some(outside.clone()), mime: String::new() });
+            if pointer {
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 300.0)));
+            }
+        }
+        if dropped && pointer {
+            raw.events.push(egui::Event::PointerGone);
         }
         if dropped {
             raw.dropped_files.push(std::sync::Arc::new(Dropped(outside.clone())));
@@ -634,15 +670,18 @@ fn a_pass_with_injected_input_runs_inside_the_roots() {
         app.session.documents().len()
     };
     pass(&mut app, true, false);
-    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "Escape"}));
+    let (req, _reply) = ControlRequest::new(method, params);
     tx.send(req).unwrap();
     app.run_control(&ctx);
-    assert_eq!(pass(&mut app, false, true), 0, "the pass carrying the key is confined");
-    for _ in 0..4 {
-        pass(&mut app, false, false);
+    pass(&mut app, false, true);
+    // The drag session delivers a drop of files in a pass after the one the OS dropped them in.
+    for _ in 0..5 {
+        assert_eq!(pass(&mut app, false, false), 0, "{method}: the drop of the pass carrying the input is confined");
     }
     pass(&mut app, true, false);
-    assert_eq!(pass(&mut app, false, true), 1, "the person's pass is not");
+    pass(&mut app, false, true);
+    pass(&mut app, false, false);
+    assert_eq!(pass(&mut app, false, false), 1, "{method}: the person's pass is not");
     let _ = std::fs::remove_dir_all(base);
 }
 

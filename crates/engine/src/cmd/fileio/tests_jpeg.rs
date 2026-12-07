@@ -1,4 +1,5 @@
-//! JPEG Options: colour model, coding method, scans, profile and image maps.
+//! JPEG Options: colour model, coding method, scans, profile and image maps; JPEG files named
+//! `.jpe` open and place.
 
 use serde_json::{Value, json};
 
@@ -86,4 +87,29 @@ fn image_maps_list_the_objects_with_a_url() {
     let _ = std::fs::remove_dir_all(dir);
     // One file only: Export for Screens can't add the map.
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
+}
+
+/// JPEG files named `.jpe` open and place as JPEG, in any case; the dialogs and a drop on the
+/// window take them by their extension, the desktop packaging doesn't associate them, and exports
+/// still write `.jpg`.
+#[test]
+fn jpe_files_open_and_place() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    let jpg = b64(&s.execute("document.export", &json!({"format": "jpg"})).unwrap());
+    let data = vectorcraft_format::base64_encode(&jpg);
+    for name in ["art.jpe", "ART.JPE"] {
+        assert_eq!(readable_format_for_name(name).map(|f| f.id), Some("jpg"), "{name}");
+        let r = s.execute("document.open", &json!({"name": name, "dataBase64": data})).unwrap();
+        assert_eq!((&r["format"], &r["warnings"]), (&json!("jpg"), &json!([])), "{name}: {r}");
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let r = s.execute("file.place", &json!({"name": name, "dataBase64": data})).unwrap();
+        assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!("jpg"), Some(1)), "{name}: {r}");
+    }
+    assert!(OPEN_EXTS.contains(&"jpe") && PLACE_EXTS.contains(&"jpe") && UNASSOCIATED_EXTS.contains(&"jpe"));
+    let jpeg = ("JPEG", &["jpg", "jpeg", "jpe"][..]);
+    assert!(open_filters().any(|f| f == jpeg) && place_filters().any(|f| f == jpeg));
+    assert!(!export_extensions().contains(&"jpe"));
+    assert!(format_for_name("x.jpe").is_none() && writable_format(None, Some("x.jpe")).is_err());
+    assert!(s.execute("document.export", &json!({"path": "x.jpe"})).is_err());
 }

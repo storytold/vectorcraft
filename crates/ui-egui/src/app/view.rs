@@ -13,7 +13,8 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.zoom_at_pointer_off_document = true;
     options.ctrl_wheel_sideways = p.ctrl_wheel_scrolls_sideways && !p.zoom_with_mouse_wheel;
     options.animated_zoom = crate::canvas::animated_zoom(p);
-    options.scrubby_zoom = crate::canvas::animated_zoom(p);
+    options.eased_wheel_zoom = p.zoom_with_mouse_wheel && options.animated_zoom;
+    options.scrubby_zoom = options.animated_zoom;
     options.trackpad_rotate = p.trackpad_rotate_view;
     options.touch_gestures = p.touch_gestures;
     options.overscroll = true;
@@ -359,10 +360,10 @@ impl VectorcraftApp {
         let (Some(ctx), Some(win), Some(_)) = (self.ui_ctx.clone(), crate::doc_windows::current(self), self.canvas_view()) else {
             return self.request_view(ViewRequest::Command(command), bounds);
         };
-        let target = crate::canvas::view_target(self, win);
         let (scaling, ppp) = (self.ui_scaling(), ctx.pixels_per_point());
         self.before_view_command(win, command);
         let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor());
+        let target = crate::canvas::view_target(self, win, &scheme);
         let Some(v) = self.view_mut() else { return };
         let before = *v;
         let mut cv = v.canvas(scaling, v.rect);

@@ -9,6 +9,7 @@ use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 mod context_menu;
+mod lookups;
 
 fn app() -> VectorcraftApp {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
@@ -55,7 +56,7 @@ fn key_of(app: &VectorcraftApp, name: &str) -> SwatchKey {
 
 /// The rows in panel order, as the browser shows every swatch.
 fn shown_rows(app: &VectorcraftApp) -> Vec<SwatchKey> {
-    shown_keys(&groups(app, Kind::All, ""))
+    shown_keys(&groups(app, &index_of(app), Kind::All, ""))
 }
 
 /// Feeds the browser event `event` to the panel's handler.
@@ -96,7 +97,7 @@ fn dropped_below(app: &mut VectorcraftApp, drag: PanelDrag, mods: Mods) {
 
 /// The drag the row `name` starts in the active document, carrying rows `names`.
 fn rows_drag(app: &VectorcraftApp, name: &str, names: &[&str]) -> PanelDrag {
-    let start = dnd::DragStart::of(app.session.active().expect("a document"));
+    let start = dnd::DragStart::of(app.session.active().expect("a document"), index_of(app));
     dnd::drag_of(&start, &key_of(app, name), names.iter().map(|n| n.to_string()).collect())
 }
 
@@ -660,6 +661,50 @@ fn swatches_made_from_an_rgb_fill_stay_rgb_in_a_cmyk_document() {
     dropped(&mut app, PanelDrag::paint(grad), "Ocean", alt());
     let ocean = doc(&app).swatch("Ocean").map(|w| w.paint.clone()).expect("Ocean");
     assert_eq!(stop_colors(&ocean), rgb_stops, "Alt-dropped on Ocean");
+}
+
+/// A gradient with a stop linked to a swatch, or a linked solid, dragged from another document onto the panel makes
+/// a swatch of the colors it showed there, without taking this document's swatch of the same name.
+#[test]
+fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
+    let mut app = app();
+    let ink = |app: &mut VectorcraftApp, hex: &str| app.run("swatch.new", json!({"name": "Ink", "color": hex, "global": true})).unwrap();
+    let red = Color::from_hex("#ff0000").unwrap();
+    ink(&mut app, "#ff0000");
+    let stops = json!([{"offset": 0, "color": "#ff0000", "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    let grad = crate::panels::current_paints(&app).0;
+    let Paint::Gradient(g) = &grad else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
+    let source = Some(app.session.active().unwrap().uid);
+    let gradient = PanelDrag::paint_from(grad.clone(), source);
+    let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+
+    // In its own document the stop stays linked to Ink.
+    dropped_below(&mut app, gradient.clone(), none());
+    let Paint::Gradient(own) = newest_swatch(&app).paint else { panic!("a gradient swatch: {}", app.ui.status) };
+    assert_eq!(own.gradient.stops[0].swatch.as_deref(), Some("Ink"), "a drop in its own document keeps the link");
+
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    ink(&mut app, "#0000ff");
+    let first_stop = |p: Paint| match p {
+        Paint::Gradient(g) => g.gradient.stops[0].clone(),
+        other => panic!("a gradient: {other:?}"),
+    };
+    dropped_below(&mut app, gradient.clone(), none());
+    let stop = first_stop(newest_swatch(&app).paint);
+    assert_eq!((stop.color.to_hex(), stop.swatch), (red.to_hex(), None), "the new swatch keeps red, unlinked: {}", app.ui.status);
+
+    dropped(&mut app, gradient, "Ocean", alt());
+    let stop = first_stop(doc(&app).swatch("Ocean").map(|w| w.paint.clone()).expect("Ocean"));
+    assert_eq!((stop.color.to_hex(), stop.swatch), (red.to_hex(), None), "Alt-dropped on Ocean");
+
+    dropped_below(&mut app, solid, none());
+    let made = newest_swatch(&app);
+    assert_ne!(made.name, "Ink", "a new swatch, not this document's Ink");
+    assert_eq!(made.paint.color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps red");
+    assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
 }
 
 #[test]
@@ -1388,7 +1433,7 @@ fn the_active_tint_or_gradient_swatch_is_highlighted_and_a_tint_edits_its_base()
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink"), "no tint swatch yet: its base");
     app.run("swatch.new", json!({})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink 40%"));
-    let tint = groups(&app, Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
+    let tint = groups(&app, &index_of(&app), Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
     assert_eq!(tint.kind, SwatchKind::Spot, "a tint swatch shows its base's kind");
     app.run("paint.setFill", json!({"swatch": "Sunset"})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Sunset"), "the applied gradient swatch");
@@ -1517,7 +1562,7 @@ fn lab_spot_tiles_show_the_colour_the_spot_colors_options_pick() {
     app.run("swatch.new", json!({"name": "Ink", "color": lab, "spot": true})).unwrap();
     let tile = |app: &VectorcraftApp| {
         let d = doc(app);
-        shown(&d, d.swatch("Ink").expect("the Ink swatch")).0.color().unwrap()
+        shown(&d, &index_of(app), d.swatch("Ink").expect("the Ink swatch")).0.color().unwrap()
     };
     assert_eq!(tile(&app), lab);
     app.run("swatch.spotOptions", json!({"useLab": false})).unwrap();
@@ -1714,4 +1759,19 @@ fn idle_frames_replay_the_swatch_rows() {
     assert!(runs(&panel) > 0, "an undo runs the rows");
     assert!(panel.shows(red), "and they show the swatch again");
     idle(&mut panel, "after an undo");
+}
+
+/// A pattern swatch's image holds the pixels the swatch was rendered into; a pattern the document
+/// lacks has no image.
+#[test]
+fn a_pattern_swatch_image_is_handed_over_without_a_copy() {
+    let mut app = app();
+    let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
+    let doc = doc(&app);
+    crate::canvas::clear_handed_over();
+    let image = pattern_image(&doc, "Dots", 24).expect("the pattern draws");
+    assert_eq!(image.size, [24, 24], "the swatch's size");
+    crate::canvas::assert_handed_over(&image, "the pattern swatch");
+    assert!(pattern_image(&doc, "Missing", 24).is_none(), "no image for a pattern the document lacks");
 }

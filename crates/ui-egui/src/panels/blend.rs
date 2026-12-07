@@ -20,7 +20,6 @@ use craft::ui::form::{Field, FieldGroup};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -97,130 +96,51 @@ fn percent_slider(app: &mut VectorcraftApp, ui: &mut Ui, target: &EditTarget, sl
     let PercentSlider { label, key, range } = slider;
     Field::new(label).enabled(on).show(ui, |ui, _| {
         let shown = value.unwrap_or(0.0).clamp(*range.start(), *range.end());
-        // Until the craft-libs pin includes storytold/craft-libs#5024 (`SliderField::edit_target`),
-        // which then replaces this: when the edit target changes, the slider field gets a new id salt
-        // only if its number field held focus in the last pass or holds it now, so an unfinished
-        // value is dropped and never committed to the new target. Otherwise its id stays the same,
-        // including during a drag. When the id changes, the focus moves to the new track if the old
-        // track holds it now, or to the new number field if the old number field holds it now.
-        // Other focus moves keep their destination.
-        let held = ui.scope_id().with(("blend-percent-target", key));
-        let mut kept = ui.ctx().data(|d| d.get_temp::<PercentField>(held)).unwrap_or_default();
-        let previous_round = kept.round;
-        if &kept.target != target {
-            kept.target = target.clone();
-            let ctx = ui.ctx();
-            let track_focused = kept.track.is_some_and(|id| focus::has(ctx, id));
-            let typed_focused = kept.typed.is_some_and(|id| focus::has(ctx, id));
-            if kept.typed_focused || typed_focused {
-                kept.round = kept.round.wrapping_add(1);
-                kept.hand_off = if track_focused {
-                    Some("slider")
-                } else if typed_focused {
-                    Some("field")
-                } else {
-                    None
-                };
-            }
-        }
         let out = SliderField::new(label, Bind::given(shown), range.clone())
             .layout(SliderFieldLayout::Inline)
             .unit("%")
             .step(1.0)
             .enabled(on)
-            .id_salt(("blend-percent", key, kept.round))
+            .edit_target(target)
             .show(ui);
-        // The slider field's children are keyed "slider" (the track) and "field" (the number field
-        // that takes typing). A measuring pass moves no focus, so the hand-off waits for a pass that
-        // does.
-        let typed = out.edit.response.id.with("field");
-        // Disabled children have no focus stop. A request for one can outlive this target.
-        if !on {
-            kept.hand_off = None;
-        } else if ui.input(|i| i.pointer.any_pressed()) {
-            // Pointer focus moves settle at the end of the pass against the old ids. When these
-            // children are replaced, a primary press on the visible part of the row, on this layer,
-            // focuses the new child under it, even if released in this frame. Other button presses
-            // cancel the hand-off. SliderField exposes only the whole response; response_of supplies
-            // its child rects. A track press gets focus, but its drag cannot start on the replacement
-            // this frame.
-            let pressed = ui.input(|i| {
-                i.events.iter().find_map(|event| match event {
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
-                    _ => None,
-                })
-            });
-            kept.hand_off = if previous_round != kept.round || kept.hand_off.is_some() {
-                let on_row = |at: &egui::Pos2| {
-                    out.edit.response.rect.contains(*at) && ui.clip_rect().contains(*at) && ui.ctx().layer_id_at(*at) == Some(ui.layer_id())
-                };
-                pressed.filter(on_row).and_then(|at| {
-                    ["field", "slider"].into_iter().find(|child| {
-                        craft::ui::contract::response_of(ui, out.edit.response.id.with(child)).is_some_and(|response| response.rect.contains(at))
-                    })
-                })
-            } else {
-                None
-            };
-        }
-        if let Some(child) = kept.hand_off
-            && focus::request(ui.ctx(), FocusTarget::Id(out.edit.response.id.with(child)))
-        {
-            kept.hand_off = None;
-        }
-        kept.typed_focused = focus::has(ui.ctx(), typed);
-        kept.typed = Some(typed);
-        kept.track = Some(out.edit.response.id.with("slider"));
-        ui.ctx().data_mut(|d| d.insert_temp(held, kept));
         apply_edits(app, &out.edit, EditPath::Preview, |app, v, phase| {
             crate::panels::live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
         });
     });
 }
 
-/// The Steps, Distance, Ramp and Shift draft key: the document uid, its File › Revert count, and
-/// each selected object id paired with its nearest blend id, or None when it resolves to no blend.
-/// Symbol-part selections resolve to no blend, as the Blend commands require. A field drops an
-/// unfinished value when this key changes, even when the new target shows the same value.
-/// [`settings`] reuses this key until the document or selection changes and shares it with its fields.
-pub(super) type EditTarget = Option<(u64, u64, Arc<Vec<(NodeId, Option<NodeId>)>>)>;
+/// The Steps, Distance, Ramp and Shift draft key: the document uid, how many times File › Revert,
+/// Undo or Redo and other rollbacks replaced its content (after which a node id can name another
+/// object), as [`crate::panels::SelectionTarget`] counts them, and each selected object id paired
+/// with its nearest blend id, or None when it resolves to no blend. Symbol-part selections resolve
+/// to no blend, as the Blend commands require. A field drops an unfinished value when this key
+/// changes, even when the new target shows the same value. [`settings`] reuses this key until the
+/// document or selection changes and shares it with its fields.
+pub(super) type EditTarget = Option<((u64, u64, u64, u64), Arc<Vec<(NodeId, Option<NodeId>)>>)>;
 
 /// The resolved objects also hold the selection's ids, so checking the cache copies no selection.
 struct TargetCache {
-    uid: u64,
+    document: (u64, u64, u64, u64),
     revision: u64,
-    reverts: u64,
     symbol_part: Option<SymbolPart>,
     objects: Arc<Vec<(NodeId, Option<NodeId>)>>,
 }
 
-/// What the Ramp or Shift slider field keeps between passes: the [`EditTarget`] it last showed, the
-/// round its id salt is on, the ids of its number field and its track, whether its number field
-/// held focus in the last pass, and the child that still needs focus in a new round.
-#[derive(Clone, Default)]
-struct PercentField {
-    target: EditTarget,
-    round: u64,
-    typed: Option<egui::Id>,
-    track: Option<egui::Id>,
-    typed_focused: bool,
-    hand_off: Option<&'static str>,
-}
-
-/// The active document's uid and revert count, with each selected id and its resolved blend id.
-/// Resolution uses the same nearest-node finder and symbol-part guard as the Blend commands.
-/// Unchanged document revisions and selections reuse the resolved objects between passes.
+/// The active document's uid with its revert, history restore and rollback counts, and each
+/// selected id with its resolved blend id. Resolution uses the same nearest-node finder and
+/// symbol-part guard as the Blend commands. Unchanged document revisions and selections reuse the
+/// resolved objects between passes.
 pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarget {
     let st = app.session.active()?;
+    let document = (st.uid, st.reverts, st.history_restores, st.rollbacks);
     let key = egui::Id::unique("blend-edit-target");
     if let Some(held) = ctx.data(|d| d.get_temp::<Arc<TargetCache>>(key))
-        && held.uid == st.uid
+        && held.document == document
         && held.revision == st.revision
-        && held.reverts == st.reverts
         && held.symbol_part == st.selection.symbol_part
         && held.objects.iter().map(|(id, _)| id).eq(st.selection.objects.iter())
     {
-        return Some((st.uid, st.reverts, held.objects.clone()));
+        return Some((document, held.objects.clone()));
     }
     let mut find = st.doc.nearest_finder();
     let objects: Vec<(NodeId, Option<NodeId>)> = st
@@ -237,16 +157,10 @@ pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarg
     ctx.data_mut(|d| {
         d.insert_temp(
             key,
-            Arc::new(TargetCache {
-                uid: st.uid,
-                revision: st.revision,
-                reverts: st.reverts,
-                symbol_part: st.selection.symbol_part.clone(),
-                objects: objects.clone(),
-            }),
+            Arc::new(TargetCache { document, revision: st.revision, symbol_part: st.selection.symbol_part.clone(), objects: objects.clone() }),
         );
     });
-    Some((st.uid, st.reverts, objects))
+    Some((document, objects))
 }
 
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs

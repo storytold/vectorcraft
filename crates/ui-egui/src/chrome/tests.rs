@@ -528,7 +528,7 @@ fn the_title_bars_close_button_closes_the_window() {
     .textures_delta
     .clear();
     assert_eq!(decision, Some(craft::ui::shell::embed::CloseDecision::Hold), "the modified document keeps the window open");
-    let asks = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<craft::ui::dialog::UnsavedChangesDialog>().is_some()));
+    let asks = app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.get::<craft::ui::dialog::HostedUnsavedChangesDialog>().is_some()));
     assert!(asks, "the close asks about the modified document");
 }
 
@@ -3194,6 +3194,30 @@ fn the_control_bar_opacity_drops_an_unfinished_value_when_the_selection_changes(
     assert_eq!((opacity(&bar, &a), opacity(&bar, &b)), (0.5, 0.01), "the typing gives the other object 1%, not 20+1");
 }
 
+/// The arrow keys step the Control bar's Opacity by one percent at every press: 51% reads back from its f32 as
+/// 50.999999%, and the next Up still goes to 52%, as 99% going Down goes to 98%.
+#[test]
+fn the_control_bar_opacity_steps_at_every_arrow_press() {
+    use egui::{Key, Modifiers};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 20, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let node = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    for (start, key, steps) in [(50, Key::ArrowUp, [51.0, 52.0, 53.0]), (100, Key::ArrowDown, [99.0, 98.0, 97.0])] {
+        bar.app().run("transparency.set", json!({"ids": [id], "opacity": start})).unwrap();
+        bar.frame();
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        for percent in steps {
+            bar.key(key, Modifiers::NONE);
+            let opacity = bar.app().session.active().unwrap().doc.node(node).unwrap().opacity;
+            assert_eq!(opacity, (percent / 100.0) as f32, "{key:?} from {start}% reaches {percent}%");
+        }
+    }
+}
+
 /// File › Revert drops an unfinished Opacity expression in the Control bar, though the reverted document has the same
 /// object, with the same opacity, selected again before the next frame.
 #[test]
@@ -3604,4 +3628,61 @@ fn the_control_bar_selects_similar_objects() {
     assert!(bar.settle().find("Select Similar Objects").is_none(), "Object Options off");
     bar.app().run("window.control.options", json!({"group": "objectOptions"})).unwrap();
     assert!(bar.settle().find("Select Similar Objects").is_some(), "Object Options on again");
+}
+
+/// Clicking Stroke:, Opacity: or Style: on the Control bar opens its panel in a popover anchored to that link rather
+/// than at the window's left edge or in the dock flyout; Stroke: in the Control bar stays independent of Properties'
+/// Stroke row.
+#[test]
+fn control_bar_panel_links_open_anchored_popovers() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = Shown::new(app, egui::vec2(2400.0, 700.0), |app, ui| {
+        super::control_bar(app, ui);
+        crate::panels::properties::show(app, ui);
+    });
+    bar.room(egui::vec2(2400.0, 700.0)).settle();
+
+    let assert_anchored = |bar: &Shown, link: &Target, content: &Target, label: &str| {
+        assert!(link.rect.left() > 80.0, "{label}: link {:?} sits past the left edge", link.rect);
+        assert!(content.rect.top() >= link.rect.bottom() - 2.0, "{label}: popover {:?} opens below {:?}", content.rect, link.rect);
+        assert!(
+            (content.rect.center().x - link.rect.center().x).abs() < 220.0 && content.rect.left() > 40.0,
+            "{label}: popover {:?} anchors horizontally near {:?}, not on the left side",
+            content.rect,
+            link.rect
+        );
+        assert!(bar.app().ui.open_panel.is_none(), "{label}: opens as a popover rather than a dock flyout");
+    };
+
+    // Stroke: opens its popover under the Control bar's link and leaves Properties' Stroke row closed.
+    let stroke_link = caption(&bar, "Stroke:").expect("Stroke: link");
+    assert!(bar.find("Dashed line").is_none(), "Stroke popover starts closed");
+    bar.click_on(&stroke_link).settle();
+    let dashed: Vec<_> = bar.fixture.by_role(Role::CHECK_BOX).into_iter().filter(|t| bar.tree().name_of(t.node) == Some("Dashed line")).collect();
+    assert_eq!(dashed.len(), 1, "Control bar and Properties keep separate Stroke popovers: {dashed:?}, names: {:?}", bar.names());
+    assert_anchored(&bar, &stroke_link, &dashed[0], "Stroke:");
+    bar.click_on(&stroke_link).settle();
+    assert!(bar.find("Dashed line").is_none(), "a second click closes the Stroke popover");
+
+    // Opacity: opens Transparency in an anchored popover.
+    let opacity_link = caption(&bar, "Opacity:").expect("Opacity: link");
+    assert!(bar.find("Isolate Blending").is_none(), "Transparency popover starts closed");
+    bar.click_on(&opacity_link).settle();
+    let isolate = bar.find("Isolate Blending").unwrap_or_else(|| panic!("Transparency popover opens: {:?}", bar.names()));
+    assert_anchored(&bar, &opacity_link, &isolate, "Opacity:");
+    bar.click_on(&opacity_link).settle();
+    assert!(bar.find("Isolate Blending").is_none(), "a second click closes Transparency");
+
+    // Style: opens Graphic Styles in an anchored popover.
+    let style_link = caption(&bar, "Style:").expect("Style: link");
+    assert!(bar.find("Break Link to Graphic Style").is_none(), "Graphic Styles popover starts closed");
+    bar.click_on(&style_link).settle();
+    let break_link = bar.find("Break Link to Graphic Style").unwrap_or_else(|| panic!("Graphic Styles popover opens: {:?}", bar.names()));
+    assert_anchored(&bar, &style_link, &break_link, "Style:");
+    bar.click_on(&style_link).settle();
+    assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
 }
