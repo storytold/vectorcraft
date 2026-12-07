@@ -91,6 +91,7 @@ fn rasters_of_type_follow_image_smoothing() {
         let opts = RenderOptions { smooth_images, ..Default::default() };
         let f = Frame {
             mt: false,
+            exact_pans: true,
             patch: None,
             doc: &d,
             symbols: &symbols,

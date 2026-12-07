@@ -792,7 +792,7 @@ impl DocState {
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
-            self.push_undo(it.label, it.doc, selection);
+            self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
             self.effect_step = effect;
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
@@ -810,8 +810,16 @@ impl DocState {
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
     /// the one after it). In an undo group only the group's first edit records one: the edits
     /// after it extend that step. A new step named after the effect in [`DocState::effect_step`]
-    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none.
-    pub(crate) fn push_undo(&mut self, mut label: String, doc: Arc<Document>, selection: Arc<Selection>) {
+    /// keeps that effect ([`HistoryEntry::effect`]); a step an undo group names keeps none. The step keeps
+    /// `gradient_marks`, the selected gradient stop, midpoint and freeform point from before the edit,
+    /// with default-paint marks taken from the start of the undo group when one is open.
+    pub(crate) fn push_undo(
+        &mut self,
+        mut label: String,
+        doc: Arc<Document>,
+        selection: Arc<Selection>,
+        mut gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
+    ) {
         let mut effect = self.effect_step;
         if let Some(g) = &mut self.undo_group {
             let recorded = |first: &Arc<Document>| self.history.undo.last().is_some_and(|l| Arc::ptr_eq(&l.doc, first));
@@ -821,6 +829,8 @@ impl DocState {
                 return;
             }
             g.first = Some(doc.clone());
+            let edit_marks = gradient_marks.unwrap_or(crate::cmd::gradient::GradientMarks::new(None, None, None));
+            gradient_marks = Some(edit_marks.with_group_defaults(g.gradient_marks));
             if let Some(l) = &g.label {
                 label = l.clone();
                 effect = None;
@@ -828,6 +838,7 @@ impl DocState {
         }
         let mut e = HistoryEntry::kept(label, doc, selection, &self.doc);
         e.effect = effect.filter(|id| crate::history::effect_step_label(id) == Some(e.label.as_str()));
+        e.gradient_marks = gradient_marks;
         self.history.undo.push(e);
         self.history.clear_redo();
         self.history.trim();
