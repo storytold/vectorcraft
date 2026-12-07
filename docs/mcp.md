@@ -13995,10 +13995,16 @@ the media: for a Graphtec machine this is its cutting width, which is narrower t
 for one may give the loaded media's width, up to the widest it loads (484 mm for a CE7000-40 that cuts 375 mm), and
 its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
-the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
+the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
-and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
+and none of its rows has been checked on the machine itself. The Roland GX-24, GX-300, GX-400, GX-500 and GX-640
+(`roland-gx-24` to `roland-gx-640`) cut 584, 737, 1,000, 1,195 and 1,575 mm across and up to 24,998 mm along the feed,
+and load media up to 700, 915, 1,178, 1,372 and 1,842 mm wide, as the
+[GX-24 Reference Guide](https://files.rolanddga.com/Files/GX-24_Guides/Reference_Guide/referenceguide_027.htm), the
+[GX-640/500/400/300 User's Manual](https://downloadcenter.rolanddg.com/contents/manuals/GX-640_USE_EN_R2.pdf) and the
+[CAMM-1 series brochure](https://jorlink.com/pdf/GX-24.pdf) give them; their speed, force and blade offset are set on
+the machine's panel, and they take no registration marks. The reply also lists the `tools` and `languages` with
 what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
 `tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
 past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
@@ -14015,15 +14021,16 @@ Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
 same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` the bottom-left corner its `y`
-is measured up from, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
+is measured up from, for `"cammGx24"` and `"cammGxPro"` the media's left edge level with the lowest point the cut
+reaches, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
 language with registration marks the first mark, which the machine measures from once it has found the marks. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
-`cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+`cut.export` writes; with `"hpgl"` or a CAMM-GL III language the head lifts where the last path ends. It also returns `pathCount` (the paths
 cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
 (default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
 `mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
 
 `cut.dryRun` takes the same keys and returns the program `cut.export` would write as `transcript`, one command per
-line (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
+line without its line ending (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
 and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
 travel the same way as `cut.preview`.
 
@@ -14039,7 +14046,12 @@ describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` 
 dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
-it). An HP-GL job with a coordinate outside -32,768 to 32,767
+it), or CAMM-GL III for the Roland GX cutters, `"cammGx24"` for the GX-24 and `"cammGxPro"` for the GX-300 to GX-640
+(`IN;` and `PA;`, then `PUx,y;` to each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each
+command on its own CR LF line, 40 units to the millimeter, `x` from the media's left edge and `y` up from the lowest
+point the cut reaches, so that the cut starts at the origin set on the machine and `position`'s `y` does not move it;
+the `"cammGxPro"` program starts with 64 semicolons; no speed, force or blade offset is written). The CAMM-GL III
+framing is VectorCraft's own, and it has not been tried on a machine. An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
 with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. A
 `path` naming the file the document was opened from, when opening it left things out, is refused unless
@@ -14073,7 +14085,8 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
+`first`, or one of the USB cutters with vendor id 0B4D or 0B75 connected when the dialog opened, each named by the
+product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
 progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine

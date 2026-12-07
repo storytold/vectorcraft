@@ -19,6 +19,18 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
 }
 
 #[test]
+fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
+    assert!(is_cutter_vendor(0x0b75));
+    assert!(is_cutter_vendor(0x0b4d));
+    assert!(!is_cutter_vendor(0x05ac));
+    // A device that reports no product name takes the name of the machine with its ids.
+    assert_eq!(usb_name(0x0b75, 0x017d, None), "Roland GX-24");
+    assert_eq!(usb_name(0x0b75, 0x0163, Some("  ")), "Roland GX-640");
+    assert_eq!(usb_name(0x0b75, 0x017d, Some("CAMM-1 GX-24")), "CAMM-1 GX-24");
+    assert_eq!(usb_name(0x0b75, 0x0001, None), "0b75:0001");
+}
+
+#[test]
 fn connecting_tries_each_address_in_turn() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1,6 +1,6 @@
 //! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of the
-//! Graphtec and Silhouette vendor id, a serial port, a raw network socket (port 9100 by default),
-//! or a file such as a printer device.
+//! Graphtec and Silhouette vendor id or of Roland DG's, a serial port, a raw network socket (port
+//! 9100 by default), or a file such as a printer device.
 //!
 //! A stopgap, as [`crate::send`] is: the craft-libs pin bump that brings the shared machine layer
 //! (<https://github.com/storytold/stencilcraft/issues/216>) replaces this module.
@@ -24,6 +24,8 @@ use crate::send::Port;
 
 /// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
 pub const USB_VENDOR: u16 = 0x0B4D;
+/// The USB vendor ids a USB cutter is looked for under.
+pub const USB_VENDORS: [u16; 2] = [USB_VENDOR, crate::ROLAND_USB_VENDOR];
 /// The network port when an address gives none: the raw printing port.
 pub const NETWORK_PORT: u16 = 9100;
 /// The serial speeds taken, bits per second.
@@ -273,17 +275,34 @@ fn bracketed(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
 }
 
-/// The USB cutters connected, of [`USB_VENDOR`].
+/// The USB cutters connected, of the [`USB_VENDORS`].
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
     Ok(devices
-        .filter(|d| d.vendor_id() == USB_VENDOR)
+        .filter(|d| is_cutter_vendor(d.vendor_id()))
         .map(|d| {
             let location = location(&d);
-            let product = d.product_string().map_or_else(|| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), str::to_string);
+            let product = usb_name(d.vendor_id(), d.product_id(), d.product_string());
             Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
         })
         .collect())
+}
+
+/// Whether a USB device of vendor id `vendor` is looked at as a cutter.
+fn is_cutter_vendor(vendor: u16) -> bool {
+    USB_VENDORS.contains(&vendor)
+}
+
+/// The name a USB cutter is listed by: the product name it reports, else the name of the machine
+/// with its vendor and product ids, else the ids in hexadecimal.
+pub fn usb_name(vendor: u16, product: u16, reported: Option<&str>) -> String {
+    if let Some(name) = reported.map(str::trim).filter(|n| !n.is_empty()) {
+        return name.to_string();
+    }
+    match crate::MACHINES.iter().find(|m| m.usb == Some((vendor, product))) {
+        Some(machine) => machine.name.to_string(),
+        None => format!("{vendor:04x}:{product:04x}"),
+    }
 }
 
 /// The serial ports on this computer, at `baud`.
@@ -306,7 +325,7 @@ impl UsbPort {
         let info = nusb::list_devices()
             .wait()
             .map_err(io::Error::from)?
-            .filter(|d| d.vendor_id() == USB_VENDOR)
+            .filter(|d| is_cutter_vendor(d.vendor_id()))
             .find(|d| at.is_none_or(|l| location(d) == l))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
         let device = info.open().wait().map_err(io::Error::from)?;
