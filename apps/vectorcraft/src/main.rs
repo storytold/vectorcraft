@@ -931,10 +931,8 @@ fn main() -> std::process::ExitCode {
                     restore_main_window(window, &windows.monitors(), &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
                 let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
-                let spec = match start_pen(&winit_window) {
-                    Some(pen) => spec.pen(pen),
-                    None => spec,
-                };
+                let mut services = services(winit_window.clone());
+                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, start_pen(&winit_window));
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -974,7 +972,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
-                let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
