@@ -11,10 +11,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};

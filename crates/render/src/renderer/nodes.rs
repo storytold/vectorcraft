@@ -71,7 +71,7 @@ impl Renderer {
                 for c in children {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let _mode = enter_layer(c);
-                        acc = vectorcraft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                        acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
                         if patch.is_some_and(Frame::patch_rejected) {
                             return None;
                         }
@@ -155,7 +155,7 @@ impl Renderer {
             let _mode = enter_layer(c);
             // Members use cached bounds; generated pieces stay outside the geometry cache.
             let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
-            acc = vectorcraft_geom::union_opt(acc, b);
+            acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
                 return None;
             }

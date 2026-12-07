@@ -1,11 +1,11 @@
 //! The Gradient panel and the Gradient tool: in-place gradient edits and the gradient vector.
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::MAX_REPEATS;
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
 use vectorcraft_doc::{Document, Node, NodeKind, StrokeGradientMode};
-use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_tools::params::color_json;
 
 use super::appearance::{ItemTarget, edit_items, edits_stroke, item_target};
@@ -821,7 +821,7 @@ pub(crate) fn apply_gradient_edit_in(
 }
 
 /// New implicit stops use the document's model; existing gradients retain their own colors.
-fn gradient_for_edit(paint: &Paint, model: Option<vectorcraft_color::cms::Model>) -> GradientPaint {
+fn gradient_for_edit(paint: &Paint, model: Option<&super::paint::StoreIn>) -> GradientPaint {
     match paint {
         Paint::Gradient(g) => (**g).clone(),
         _ => {
@@ -839,7 +839,7 @@ fn apply_gradient_edit_in_model(
     p: &Value,
     bounds: Option<Rect>,
     inside: &dyn Fn(Point) -> bool,
-    model: Option<vectorcraft_color::cms::Model>,
+    model: Option<&super::paint::StoreIn>,
 ) -> std::result::Result<Paint, String> {
     let mut gp = gradient_for_edit(paint, model);
     let mut switched = false;
@@ -889,7 +889,7 @@ fn apply_gradient_edit_in_model(
         gp.angle = a;
         if let Some(g) = &mut gp.geom {
             let r = a.to_radians();
-            let dir = vectorcraft_geom::Vec2::new(r.cos(), -r.sin());
+            let dir = craft_geom::Vec2::new(r.cos(), -r.sin());
             if gp.gradient.kind.is_centered() {
                 g.end = g.start + dir * g.length();
             } else {
@@ -1003,8 +1003,9 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         }
         q => q,
     };
-    let new_default = apply_gradient_edit_in_model(&default_paint, &with_stored_stops(&for_default, &default_paint, &stored), None, &|_| true, model)
-        .map_err(|e| bad(C, e))?;
+    let new_default =
+        apply_gradient_edit_in_model(&default_paint, &with_stored_stops(&for_default, &default_paint, &stored), None, &|_| true, model.as_ref())
+            .map_err(|e| bad(C, e))?;
     let of = super::appearance::reference_of(s, p, item, C)?;
     // Only design art was given or selected: nothing changes, the defaults and the remembered paint included.
     if selected && ids.is_empty() {
@@ -1022,7 +1023,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             let lb = t.local_bounds();
             for r in &mut t.runs {
                 let (cur, b) = run_paint_mut(r, stroke, lb);
-                *cur = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model).map_err(|e| bad(C, e))?;
+                *cur = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref())
+                    .map_err(|e| bad(C, e))?;
             }
             return Ok(());
         }
@@ -1034,7 +1036,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             None => &|_| true,
         };
         let old = n.appearance.paint_at(index, !stroke).unwrap_or(&Paint::None);
-        let np = apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model).map_err(|e| bad(C, e))?;
+        let np = apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model.as_ref()).map_err(|e| bad(C, e))?;
         n.appearance.set_paint_at(index, !stroke, np);
         if let Some(m) = mode
             && let Some(st) = n.appearance.stroke_at_mut(index)
@@ -1145,13 +1147,7 @@ impl GeomEdit {
 /// an unplaced gradient, so what the document shows carries over where `e` keeps it. An error
 /// when `e` gives what the gradient's kind can't take (a negative aspect other than a conic's, or
 /// a conic's or diamond's focal point).
-fn vector_paint(
-    cur: &Paint,
-    e: &GeomEdit,
-    to_doc: Affine,
-    bounds: Option<Rect>,
-    model: Option<vectorcraft_color::cms::Model>,
-) -> Parsed<Option<Paint>> {
+fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>, model: Option<&super::paint::StoreIn>) -> Parsed<Option<Paint>> {
     let mut gp = gradient_for_edit(cur, model);
     let kind = gp.gradient.kind;
     let edit_aspect = e.aspect.map(|a| aspect_for(kind, a)).transpose()?;
@@ -1219,7 +1215,7 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
                     run_stroke_weight(&mut r.style);
                 }
                 let (paint, b) = run_paint_mut(r, stroke, lb);
-                if let Some(np) = vector_paint(paint, &edit, xf, Some(b), model).map_err(|e| bad(C, e))? {
+                if let Some(np) = vector_paint(paint, &edit, xf, Some(b), model.as_ref()).map_err(|e| bad(C, e))? {
                     *paint = np;
                 }
             }
@@ -1227,7 +1223,7 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let b = item_paint_bounds(n, index, !stroke);
         let cur = n.appearance.paint_at(index, !stroke).unwrap_or(&Paint::None);
-        if let Some(np) = vector_paint(cur, &edit, Affine::IDENTITY, b, model).map_err(|e| bad(C, e))? {
+        if let Some(np) = vector_paint(cur, &edit, Affine::IDENTITY, b, model.as_ref()).map_err(|e| bad(C, e))? {
             n.appearance.set_paint_at(index, !stroke, np);
         }
         Ok(())

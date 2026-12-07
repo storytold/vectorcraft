@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, SubPath};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, PathData, Point, SubPath};
 
 use crate::{RenderOptions, Renderer};
 
@@ -217,7 +217,7 @@ fn a_pathfinder_result_is_culled_by_its_brush_art_and_its_effect_bounds_leave_no
     // The clipping path covers the left half of the brushed path and hides the right half.
     let mut clip = Node::path(
         d.alloc_id(),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
         Appearance::basic(Paint::None, Paint::None, 0.0),
     );
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {
@@ -247,7 +247,7 @@ fn a_shadow_groups_effect_bounds_leave_no_brush_room_for_a_nested_pathfinder_res
     // The clipping path covers the left half of the brushed path and hides the right half.
     let mut clip = Node::path(
         d.alloc_id(),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
         Appearance::basic(Paint::None, Paint::None, 0.0),
     );
     if let NodeKind::Path { clipping, .. } = &mut clip.kind {

@@ -18,8 +18,8 @@ pub mod web;
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, Node, NodeKind, SymbolBoxes};
-use vectorcraft_geom::Rect;
 
 use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
 
@@ -251,7 +251,7 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// without effects of its own by the art it shows. `None` when nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
     let symbols = doc.symbol_boxes();
-    doc.layers.iter().fold(None, |acc, l| vectorcraft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
+    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
 
 /// The first artboard (else the art, [`art_bounds`]) rendered with a transparent background, its
@@ -317,7 +317,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } if !fx::has_object_fx(c) => children
                 .iter()
                 .skip(usize::from(c.extras().shaper.is_some()))
-                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, painting_bounds(symbols, c))),
+                .fold(None, |acc, c| craft_geom::union_opt(acc, painting_bounds(symbols, c))),
             _ => drawn_bounds_with(symbols, c, Some(c), None),
         }
     }
@@ -335,7 +335,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 NodeKind::Group { clip: false, .. } if !fx::has_object_fx(c) => painting_bounds(symbols, c).and_then(&mut *keep),
                 _ => on(symbols, c, keep, None),
             };
-            vectorcraft_geom::union_opt(acc, bounds)
+            craft_geom::union_opt(acc, bounds)
         })
     }
     fn on(
@@ -353,7 +353,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         && let Some((node, pieces)) = r.pass_pieces.get(&key)
                         && Arc::ptr_eq(node, n)
                     {
-                        return pieces.iter().fold(None, |acc, b| vectorcraft_geom::union_opt(acc, keep(*b)));
+                        return pieces.iter().fold(None, |acc, b| craft_geom::union_opt(acc, keep(*b)));
                     }
                     if let Some(art) = crate::effects::evaluate_container(Some(symbols.document()), n) {
                         if let Some(r) = renderer.as_deref_mut() {
@@ -364,14 +364,14 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                                 None
                             });
                             let pieces: Arc<[Rect]> = pieces.into();
-                            let bounds = pieces.iter().fold(None, |acc, b| vectorcraft_geom::union_opt(acc, keep(*b)));
+                            let bounds = pieces.iter().fold(None, |acc, b| craft_geom::union_opt(acc, keep(*b)));
                             r.pass_pieces.insert(key, (n.clone(), pieces));
                             return bounds;
                         }
                         return on_pieces(symbols, &art, keep);
                     }
                 }
-                let members = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, on(symbols, c, keep, renderer.as_deref_mut())));
+                let members = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, on(symbols, c, keep, renderer.as_deref_mut())));
                 // Each Pathfinder piece is tested against `rect` on its own, as the members are.
                 if !crate::effects::has_pathfinder(n) {
                     return members;
@@ -385,7 +385,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 };
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(members, |acc, c| {
                     let b = fx::cull_bounds(symbols, c).and_then(&mut *keep);
-                    vectorcraft_geom::union_opt(acc, b)
+                    craft_geom::union_opt(acc, b)
                 })
             }
             _ => drawn_bounds_with(symbols, n, Some(n), renderer).and_then(keep),
@@ -393,7 +393,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
     }
     let symbols = doc.symbol_boxes();
     let mut keep = |b: Rect| (b.x0 < rect.x1 && b.x1 > rect.x0 && b.y0 < rect.y1 && b.y1 > rect.y0).then_some(b);
-    doc.layers.iter().fold(None, |acc, l| vectorcraft_geom::union_opt(acc, on(&symbols, l, &mut keep, renderer.as_deref_mut())))
+    doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, on(&symbols, l, &mut keep, renderer.as_deref_mut())))
 }
 
 /// Bounds of what an export draws of object `n` ([`art_bounds`]): `None` when `n` is hidden, a
@@ -416,7 +416,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
             let members = children
                 .iter()
                 .skip(usize::from(n.extras().shaper.is_some()))
-                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
+                .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
             // A Pathfinder result can draw past the visible members.
             if crate::effects::has_pathfinder(n) {
                 let items = match (renderer.as_deref_mut(), held) {
@@ -428,7 +428,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                 };
                 crate::bounds::container_result_pieces(n, &items)
                     .filter(|c| crate::bounds::result_piece_paints(c))
-                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
             } else {
                 members
             }

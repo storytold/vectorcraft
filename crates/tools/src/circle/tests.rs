@@ -31,7 +31,7 @@ fn circle(points: &[(f64, f64)]) -> Vec<Action> {
 /// The dashed circle the tool shows: its bounding box.
 fn preview(o: &[Overlay]) -> Option<Rect> {
     o.iter().find_map(|o| match o {
-        Overlay::Path { path, dashed: true, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
+        Overlay::Path { path, dashed: true, .. } => Some(craft_geom::Shape::bounding_box(path)),
         _ => None,
     })
 }
@@ -732,7 +732,7 @@ fn from_center_the_outline_passes_through_the_opposite_corner() {
     let shown = o
         .iter()
         .find_map(|o| match o {
-            Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
+            Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
             _ => None,
         })
         .expect("the circle is shown");

@@ -58,7 +58,7 @@ pub(crate) fn effect_bounds_with(
             let members = children
                 .iter()
                 .skip(usize::from(n.extras().shaper.is_some()))
-                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
+                .fold(None, |acc, c| craft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
@@ -70,7 +70,7 @@ pub(crate) fn effect_bounds_with(
                         None => return members,
                     },
                 };
-                container_result_pieces(n, &items).fold(members, |acc, c| vectorcraft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+                container_result_pieces(n, &items).fold(members, |acc, c| craft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
             } else {
                 members
             }
@@ -118,7 +118,7 @@ pub(crate) fn clipping_result_bounds_with(
         } else {
             None
         };
-        vectorcraft_geom::union_opt(acc, bounds)
+        craft_geom::union_opt(acc, bounds)
     })
 }
 
@@ -173,7 +173,7 @@ pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// hidden, which the image is made of, and the maps they place the image by, the lowest first
 /// (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.
-pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<vectorcraft_geom::Affine>)> {
+pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom::Affine>)> {
     fx::rasterize_stage(doc, n)
 }
 

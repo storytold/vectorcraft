@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::PathData;
 use vectorcraft_doc::{Appearance, Document, Node, Selection};
-use vectorcraft_geom::PathData;
 
 fn ev(kind: PointerKind, (x, y): (f64, f64), mods: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(mods)
@@ -41,7 +41,7 @@ fn params(acts: &[Action]) -> serde_json::Value {
 /// The dashed circle the tool shows: its bounding box.
 fn preview(o: &[Overlay]) -> Option<Rect> {
     o.iter().find_map(|o| match o {
-        Overlay::Path { path, dashed: true, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
+        Overlay::Path { path, dashed: true, .. } => Some(craft_geom::Shape::bounding_box(path)),
         _ => None,
     })
 }
@@ -80,7 +80,7 @@ fn a_click_on_a_circle_draws_the_circle_that_matches_it() {
     assert_eq!(v["id"], json!(id.0));
     let sp = &d.node(id).unwrap().path_data().unwrap().subpaths[0];
     let seg = sp.segment(v["segment"].as_u64().unwrap() as usize);
-    let at = vectorcraft_geom::ParamCurve::eval(&seg, v["t"].as_f64().unwrap());
+    let at = craft_geom::ParamCurve::eval(&seg, v["t"].as_f64().unwrap());
     assert!(at.distance(Point::new(300.0, 200.0)) < 1e-6, "{v}");
 }
 
@@ -103,12 +103,12 @@ fn shift_puts_the_circle_on_the_other_side() {
 /// there draws nothing.
 #[test]
 fn straight_segments_cusps_and_huge_circles_are_refused() {
-    let line = PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M0 400 L400 400").unwrap());
+    let line = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M0 400 L400 400").unwrap());
     // A handle drawn back onto its anchor at (0, 0).
-    let cusp = PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M0 0 C0 0 60 40 100 0").unwrap());
-    let gentle = PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M0 450 C100 450.0000001 200 450.0000001 300 450").unwrap());
+    let cusp = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M0 0 C0 0 60 40 100 0").unwrap());
+    let gentle = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M0 450 C100 450.0000001 200 450.0000001 300 450").unwrap());
     // A curve that meets a line at a corner anchor (150, 250).
-    let corner = PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M0 250 C50 200 100 200 150 250 L300 250").unwrap());
+    let corner = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M0 250 C50 200 100 200 150 250 L300 250").unwrap());
     let d = doc_with(&[line, cusp, gentle, corner]);
     let (s, p) = (Selection::default(), paint());
     let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
@@ -202,7 +202,7 @@ fn the_next_click_passes_over_the_circle_just_drawn() {
 /// object), the pointer reaches them again.
 #[test]
 fn a_selection_without_the_drawn_circles_makes_them_reachable() {
-    let line = PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M0 450 L400 450").unwrap());
+    let line = PathData::from_bezpath(&craft_geom::BezPath::from_svg("M0 450 L400 450").unwrap());
     let d = doc_with(&[circle(), circle(), line]);
     let ids: Vec<NodeId> = d.layers[0].children().unwrap().iter().rev().map(|n| n.id).collect();
     let (drawn, under, other) = (ids[0], ids[1], ids[2]);
