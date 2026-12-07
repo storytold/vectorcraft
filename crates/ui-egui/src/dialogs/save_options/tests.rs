@@ -543,13 +543,16 @@ fn last_frame(app: &mut VectorcraftApp) -> egui::FullOutput {
 }
 
 /// The bounds of the control labelled `label` in `controls`, with or without a final colon. A check box and the text of
-/// its label are two nodes with the same name side by side, so the bounds take in every node so named on the first
-/// one's line.
+/// its label are two nodes with the same name side by side, so the bounds take in every node so named on the topmost
+/// one's line. The Range choice and the Range field under it share a name, and the nodes come in no fixed order, so the
+/// topmost is the choice.
 fn control(controls: &[(String, egui::Rect)], label: &str) -> egui::Rect {
     let bare = |l: &str| l.trim_end_matches(':').to_string();
     let named: Vec<egui::Rect> = controls.iter().filter(|(l, _)| bare(l) == bare(label)).map(|(_, r)| *r).collect();
-    let first =
-        *named.first().unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()));
+    let first = *named
+        .iter()
+        .min_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())))
+        .unwrap_or_else(|| panic!("no control labelled {label:?} in {:?}", controls.iter().map(|(l, _)| l).collect::<Vec<_>>()));
     named.iter().filter(|r| r.top() < first.bottom() && first.top() < r.bottom()).fold(first, |all, r| all.union(*r))
 }
 
@@ -564,6 +567,8 @@ fn save_options_radios_have_no_empty_caption_over_them() {
         let (check, all, range) = (control(&controls, check), control(&controls, "All"), control(&controls, "Range:"));
         assert!(all.top() - check.bottom() <= check.height() / 2.0, "{picked}: All at {all:?}, the check box at {check:?}");
         assert!(range.top() - all.bottom() <= all.height() / 2.0, "{picked}: Range at {range:?}, All at {all:?}");
+        let reversed: Vec<(String, egui::Rect)> = controls.iter().rev().cloned().collect();
+        assert_eq!(control(&reversed, "Range:"), range, "{picked}: the Range choice, whatever order the nodes come in");
         if picked == "art.eps" {
             let transparent = control(&controls, "Transparent");
             // The Preview menu: the nearest control so named above the radios (the window has other Preview controls).

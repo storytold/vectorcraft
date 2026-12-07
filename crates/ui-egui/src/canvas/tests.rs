@@ -1374,7 +1374,10 @@ fn keeping_color_settings(test: fn()) {
 }
 
 /// A placed document's bitmap made in the background renders the canvas again only where the
-/// objects showing its file are: both copies of the file are in the part rendered again.
+/// objects showing its file are: both copies of the file are in the part rendered again. A change
+/// of the fonts renders all of the canvas of a document that shows a placed document, so the fonts
+/// are held steady from before the first frame: the app's background scan of the installed fonts
+/// has finished, and no test running alongside changes them.
 #[test]
 fn a_ready_placed_document_bitmap_renders_only_its_part_of_the_canvas() {
     keeping_color_settings(a_ready_placed_bitmap);
@@ -1386,6 +1389,7 @@ fn a_ready_placed_bitmap() {
     app.ui.task_bar = false;
     app.ui.view.rulers = false;
     app.canvas.worker_started = true; // every frame on this thread, however long it takes
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     // A document of one 60 × 30 artboard with a rectangle, placed linked twice.
     let mut src = Session::new();
     src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();

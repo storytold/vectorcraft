@@ -75,7 +75,7 @@ pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) ->
     let held = Arc::new(start.rows(&names));
     let groups = matches!(key, SwatchKey::Group(_));
     let rows = SwatchRows { document: start.uid, reverts: start.reverts, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
-    PanelDrag::Paint { paint, params, rows: Some(rows), library: None }
+    PanelDrag::Paint { paint, params, rows: Some(rows), library: None, source: None }
 }
 
 /// A row dragged from the list as it was when the drag started: its swatch or its colour group.
