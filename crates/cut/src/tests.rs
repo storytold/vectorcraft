@@ -216,6 +216,44 @@ fn a_straight_curve_that_never_turns_back_stays_one_line_at_large_coordinates() 
 }
 
 #[test]
+fn a_straight_curve_that_never_turns_back_stays_one_line_with_a_single_rounded_root() {
+    // Rounding gives this curve's speed one root, whose point lands 16 pt past its end.
+    let mut cubic = BezPath::new();
+    cubic.move_to((-1e21, 0.0));
+    cubic.curve_to((1.0008470874856786e17, 0.0), (9.999999999275982e16, 0.0), (1e17, 0.0));
+    assert_eq!(collect::flatten(&cubic, 1.0, 2), Ok(vec![vec![Point::new(-1e21, 0.0), Point::new(1e17, 0.0)]]));
+}
+
+#[test]
+fn a_straight_curve_keeps_turns_when_its_steps_square_out_of_range() {
+    // The fourth case of a_straight_curve_keeps_turns_at_large_coordinates, scaled by powers of
+    // two with its tolerance: the squares of its steps overflow at the first scale and underflow
+    // at the second.
+    for scale in [2.0_f64.powi(560), 2.0_f64.powi(-600)] {
+        let mut cubic = BezPath::new();
+        cubic.move_to((-1e21 * scale, 0.0));
+        cubic.curve_to((1.00165e17 * scale, 0.0), (9.99999999964e16 * scale, 0.0), (1e17 * scale, 0.0));
+        let lines = collect::flatten(&cubic, scale, 4).unwrap();
+        assert_eq!(lines.len(), 1, "{scale} {lines:?}");
+        assert!(lines[0].iter().any(|p| p.x > 1e17 * scale), "{scale} {lines:?}");
+        assert_eq!(lines[0].last(), Some(&Point::new(1e17 * scale, 0.0)));
+    }
+}
+
+#[test]
+fn a_straight_curve_keeps_a_turn_back_that_barely_clears_a_pause() {
+    // Its steps give b² just over ac, an excess that a scale with more digits than a power of two
+    // would round away: it runs back about 101 pt before going on to its end.
+    let k = 2.0_f64.powi(86);
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((k, 0.0), (-9.0 * k, 0.0), (91.0 * k - 2.0_f64.powi(41), 0.0));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].windows(2).any(|w| w[0].x - w[1].x > 1.0), "{lines:?}");
+}
+
+#[test]
 fn a_single_point_left_out_does_not_count_against_the_budget() {
     let mut open = BezPath::new();
     open.move_to((0.0, 0.0));
