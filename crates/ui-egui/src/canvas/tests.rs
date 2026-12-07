@@ -7682,7 +7682,8 @@ fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference
     app.session.prefs.zoom_with_mouse_wheel = true;
     app.session.prefs.ctrl_wheel_scrolls_sideways = true;
     let view = app.view_mut().unwrap();
-    view.center = Point::new(-800.0, -600.0);
+    // Inside the scroll bars' range, which a wheel pan keeps the view in.
+    view.center = Point::new(-150.0, -120.0);
     view.zoom = 1.0;
     view.fitted = true;
     app_step(&mut app, &ctx, vec![]);
@@ -7704,6 +7705,17 @@ fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference
     assert!(zoomed.to_doc(at).distance(anchor) < 0.01);
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    // Animated Zoom eases a wheel zoom over the passes after its notch: let it finish before the sideways pan.
+    let mut passes = 0;
+    loop {
+        let zoom = app.canvas_view().unwrap().zoom;
+        app_step(&mut app, &ctx, vec![]);
+        if app.canvas_view().unwrap().zoom == zoom {
+            break;
+        }
+        passes += 1;
+        assert!(passes < 120, "the eased wheel zoom finishes");
+    }
     let ctrl_zoomed = app.canvas_view().unwrap();
     assert!(ctrl_zoomed.zoom > zoomed.zoom, "Ctrl-wheel zooms when Zoom with Mouse Wheel is on");
 
