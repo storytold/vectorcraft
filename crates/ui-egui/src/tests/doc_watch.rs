@@ -38,6 +38,7 @@ fn app_with(file: &str) -> VectorcraftApp {
         ..Default::default()
     };
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.saves.watch_inline();
     crate::io::open_reporting(&mut app, file).unwrap();
     frames(&mut app);
     app

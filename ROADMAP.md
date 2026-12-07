@@ -99,7 +99,7 @@ Weights, evidence and the missing items per area: [target-app-parity.md](docs/ta
 | Spanish | `es` | full | 100% |
 | Hindi | `hi` | catalog complete; machine-assisted draft, native review pending | complete under the scanner |
 | Gujarati | `gu` | 4,673 contributor-reviewed catalog rows; 11 corrections applied to the 387 additions | menus, dialogs, status and error messages (messages machine-assisted, review pending) |
-| Arabic | `ar` | none (no right-to-left interface) | 0% |
+| Arabic | `ar` | 12,865 catalog rows, not reviewed by a native speaker; the window layout stays left to right | menus, dialogs, tooltips, status and error messages |
 | French | `fr` | full | 100% |
 | Portuguese (Brazil) | `pt-br` | full | 100% |
 | Indonesian | `id` | 6,947 catalog rows; status and error messages partial | most dialogs and tooltips |
@@ -126,6 +126,7 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 
 - 2026-12-05: Window › Swatch Strip shows a None chip and the document's color swatches as a strip of chips that wraps to the panel's room: docked on the window's bottom edge it runs across in one line, and in a dock column or a narrow floating window it runs down. A click sets the fill and a right-click or Alt-click sets the stroke (#10951). A VectorCraft addition: headline numbers unchanged.
 - 2026-12-05: Cut jobs for vinyl cutters and pen plotters: `cut.preview` gives the toolpaths of the selected paths laid out on the media (position, scale, rotation, mirror, copies), cut inner paths first and then the nearest path next, with their length, the head-up moves and a time estimate, and `cut.export` writes the job as an HP-GL or GP-GL file. Both check the layout against the media size, passes and overcut a machine takes, and neither changes the document. A VectorCraft addition: headline numbers unchanged.
+- 2026-12-06: File › Cut… sets up a cut job for the selected paths: a machine from a list of generic HP-GL and GP-GL cutters and Graphtec and Silhouette models, its language and tool, speed, force and blade offset where the machine's language sets them, passes, overcut, the layout and the media size. The dialog draws the toolpaths on the media as the settings change, with lengths, time, warnings and the reason a setting is refused; Export Cut File writes the program, Dry Run shows it as text (`cut.dryRun`), and each machine's tool settings are remembered. Silhouette cutters get their own GP-GL dialect, and `cut.machines` lists the machines. A VectorCraft addition: headline numbers unchanged.
 - 2026-12-04: Raster Settings OK edits the objects selected when the dialog opened. It keeps the dialog open with the reason if its document is not active, was reverted or had an Undo, a Redo or a canceled edit that put back an earlier state, if a target was changed, deleted, locked or hidden, if another edit is in progress, or if the change is refused. Headline numbers unchanged.
 - 2026-12-04: Paste from CAD apps: on Windows, Paste reads the enhanced metafile CAD and office apps copy as vector art, and a `.dxf`, `.dwg` or HP-GL plot file copied in a file manager pastes as its drawing through the new command `clipboard.importCad` (#10819). Headline numbers unchanged.
 

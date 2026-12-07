@@ -301,6 +301,32 @@ fn the_row_answers_as_color_contrast_does_inside_a_translucent_group() {
     assert!(shows(&p, &want), "the row shows {want}, not {given}");
 }
 
+/// The row measures the gradient stop a preview shows as selected, and measures again when a preview shows another
+/// stop without changing the document.
+#[test]
+fn the_row_measures_the_stop_a_preview_shows() {
+    let mut app = app("#000000");
+    let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let mut p = Panel::new(app);
+    let ratio = |p: &Panel| {
+        let app = p.app();
+        app.ui.color_wheel_panel.ratio.as_ref().and_then(|(_, r)| r.as_ref()).and_then(|r| r["ratio"].as_f64())
+    };
+    p.app_mut().session.begin_interaction("Gradient").unwrap();
+    p.fx.idle(2);
+    assert!(ratio(&p).is_some_and(|r| (r - 21.0).abs() < 1e-3), "the black stop: {:?}", ratio(&p));
+    let black = wcag::ratio_text(21.0);
+    let white = wcag::ratio_text(1.0);
+    assert!(shows(&p, &black), "the row shows the black stop's ratio");
+    assert!(p.app_mut().session.preview_stop(Some(1)));
+    p.fx.idle(2);
+    assert!(ratio(&p).is_some_and(|r| (r - 1.0).abs() < 1e-3), "the white stop the preview shows: {:?}", ratio(&p));
+    assert!(shows(&p, &white), "the row shows the white stop's ratio");
+    assert!(!shows(&p, &black), "the row no longer shows the black stop's ratio");
+}
+
 /// Clicks the point of the selected gradient mesh at (`x`, `y`) with the Mesh tool, which picks it
 /// alone.
 fn pick_point(s: &mut Session, x: f64, y: f64) {
