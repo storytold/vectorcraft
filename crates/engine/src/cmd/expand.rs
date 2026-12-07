@@ -12,7 +12,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
@@ -596,7 +595,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
 /// fill's opacity, blend mode and effects other than geometry effects ([`fill_effects`]).
 fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &FillLayer, g: &GradientPaint, to: GradientTo) -> Option<Node> {
     let content = if g.gradient.kind == GradientKind::Freeform {
-        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d.color_mode.model()))?;
+        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d))?;
         vec![Node::new(d.alloc_id(), NodeKind::Mesh(m))]
     } else {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
@@ -1367,17 +1366,27 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
 /// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
 /// color model their stops share; display RGB where models differ. Freeform points mix in the
 /// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored in `doc_model` (the document's model) the way `paint.setFill`
-/// stores an RGB color ([`super::paint::stored_color`]).
-pub(crate) fn gradient_sampler(g: &GradientPaint, bounds: Rect, doc_model: Model) -> Box<dyn Fn(Point) -> (Color, f32) + '_> {
+/// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
+/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
+/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
+/// space before it is stored.
+pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let field = g.freeform_on(b).model_field(spread_scale(b));
-        let store_in = (field.model().is_none() && doc_model != Model::Rgb).then_some(doc_model);
-        return Box::new(move |p| {
-            let (c, a) = field.sample(p);
-            (super::paint::stored_color(store_in, c), a)
-        });
+        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        if freeform.shared_model().is_none()
+            && let Some(to) = super::paint::StoreIn::document(doc)
+        {
+            let cms = to.cms().clone();
+            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
+            return Box::new(move |p| {
+                let (srgb, a) = mixed.sample(p);
+                let [r, g, b] = cms.srgb_to_rgb(srgb);
+                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
+            });
+        }
+        let field = freeform.model_field(scale);
+        return Box::new(move |p| field.sample(p));
     }
     let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
     Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))
