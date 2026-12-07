@@ -148,8 +148,9 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners
 /// where the sets give pills, the Home title is 24-point on a 29-point line (its nominal 26 points on 32 at the 92%
 /// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
-/// points beside their labels and 24-point link rows. Home's margin and the gaps between its title, actions, sections,
-/// headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
+/// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
+/// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
+/// gaps between its title, actions, sections, headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
 /// takes the reference app's metrics:
 /// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 5 between rows, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
@@ -160,6 +161,7 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 const SIZES: &[u8] = br#"{
     "all": {
         "radius.button": 4,
+        "stroke.icon": 0.0625,
         "typography.display.size": 24,
         "typography.display.line_height": 29,
         "size.page.action": 36,
@@ -235,6 +237,44 @@ mod tests {
     #[test]
     fn the_app_sizes_are_read_whole() {
         assert!(AppSizes::parse(SIZES).is_ok_and(|sizes| !sizes.is_empty()));
+    }
+
+    /// Icons draw lighter lines than the framework's in both size sets, and the compact set's 16-point icon-button
+    /// glyph gets lines of a whole point, so they cover whole pixels at 1x and 2x. No line gets thinner than half a
+    /// point at the smallest glyph.
+    #[test]
+    fn icon_lines_are_lighter_and_whole_points_at_the_compact_glyph() {
+        use craft::theme::Size;
+        use craft::ui::runtime::env::{Env, RootEnv};
+        use craft::ui::testing::Fixture;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let icons = |sizes: Arc<AppSizes>, density: Size| {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                let env = Env::of(ui);
+                let t = env.tokens.tokens();
+                seen_in.set(Some((t.stroke.icon, t.size.icon.glyph_md, t.size.icon.glyph_sm)));
+            });
+            let mut root = RootEnv::new().density(density);
+            root.sizes = sizes;
+            fixture.root(root);
+            fixture.frame(vec![]);
+            seen.get().expect("the fixture drew a frame")
+        };
+        for density in [Size::Compact, Size::Comfortable] {
+            let (app, _, smallest) = icons(app_sizes(), density);
+            let (framework, _, _) = icons(Arc::new(AppSizes::default()), density);
+            assert!(app < framework, "{density:?}: icon lines {app} of the side, the framework's {framework}");
+            assert!(app * smallest >= 0.5, "{density:?}: a {smallest}-point glyph draws {}-point lines", app * smallest);
+        }
+        let (stroke, glyph, _) = icons(app_sizes(), Size::Compact);
+        let line = stroke * glyph;
+        for ppp in [1.0_f32, 2.0] {
+            let pixels = line * ppp;
+            assert!((pixels - pixels.round()).abs() < 1e-3 && pixels >= 1.0, "a {glyph}-point glyph draws {pixels}-pixel lines at {ppp}x");
+        }
     }
 
     /// The Home title (the display type) is set at the same scale as the compact body type, so it keeps the nominal

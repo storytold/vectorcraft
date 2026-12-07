@@ -37,8 +37,8 @@ const CLASSIC: &[(&str, &[u8])] = &[
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
 ];
 
-/// The Classic tool icons the app's set does not hold, for `register_app_icons`.
-pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1.6), CLASSIC);
+/// The Classic tool icons the app's set does not hold, for `register_app_icons`, with Lucide's own stroke width.
+pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2.0), CLASSIC);
 
 /// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -256,14 +256,15 @@ mod tests {
     }
 
     // Regression test: the tool rail's icons drew uneven outlines. The app set declared a 1.6-unit stroke while its own icons drew 1.5 and
-    // its Lucide copies drew 2, so the framework drew them 6% thinner and 25% heavier than the catalog's icons.
+    // its Lucide copies drew 2, so the framework drew them 6% thinner and 25% heavier than the catalog's icons. The
+    // Classic set (the default tool icons) declared 1.6 over documents that draw 2, so its tools drew 25% heavier.
     /// The framework scales every stroke in a set by the drawn width over the set's declared width, so an icon's
     /// outline matches the catalog's only when its root stroke width equals its set's declared width. Details with
     /// a width of their own keep their ratio to the outline.
     #[test]
     fn every_app_icon_draws_its_outline_at_the_catalog_width() {
         let mut off = Vec::new();
-        for set in [&APP_ICONS, &LUCIDE_APP_ICONS] {
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS] {
             let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
             for (name, bytes) in set.icons {
                 let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
