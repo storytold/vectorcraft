@@ -31,6 +31,17 @@ pub(crate) use paint::{CROP_STROKES, crop_line};
 #[cfg(test)]
 pub(crate) use text::{edge_coverage, edge_grid, type_reach};
 
+#[cfg(test)]
+thread_local! {
+    /// Paired ink passes retried at the current sampling phase on this thread.
+    static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn ink_retries() -> u64 {
+    INK_RETRIES.get()
+}
+
 impl Renderer {
     pub fn new() -> Self {
         // Envelopes map type from its glyphs here too, without an engine session.
@@ -66,6 +77,8 @@ impl Renderer {
             brushes: Default::default(),
             shadows: PtrMap::default(),
             pixel_fx: PtrMap::default(),
+            ink_pan_reuse: None,
+            ink_retry: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
             transparency: None,
@@ -268,9 +281,26 @@ impl Renderer {
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
-            let cmy: Vec<u8> = self.draw_frame(&Frame { exact_pans: true, ink: Ink::Cmy, plates: planes, ..frame }, w, h);
-            let stats = self.stats;
-            let k: Vec<u8> = self.draw_frame(&Frame { exact_pans: true, ink: Ink::K, plates: planes, ..frame }, w, h);
+            let before = self.stats;
+            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget);
+            self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
+            let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+            let mut stats = self.stats;
+            let mut k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
+                // One plane drew a content's kept raster resampled and the other made it again:
+                // both passes draw again at the current sampling phase.
+                #[cfg(test)]
+                INK_RETRIES.set(INK_RETRIES.get().saturating_add(1));
+                self.stats = before;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = budgets;
+                self.ink_retry = true;
+                drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
+                cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+                stats = self.stats;
+                k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+                self.ink_retry = false;
+            }
             self.stats = stats;
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
@@ -299,6 +329,7 @@ impl Renderer {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
+        self.ink_retry = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;

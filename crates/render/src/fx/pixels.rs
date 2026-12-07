@@ -61,6 +61,27 @@ fn holds(outer: Rect, inner: Rect) -> bool {
 }
 
 impl Renderer {
+    /// Whether kept pixel rasters and view copies draw in frame `f` only at the current sampling
+    /// phase: in an exact frame and while the ink passes are drawn again ([`Renderer::ink_retry`]).
+    fn exact_pixel_pans(&self, f: &Frame) -> bool {
+        f.exact_pans || self.ink_retry
+    }
+
+    /// Records fractional reuse and lower-resolution whole-object rebuilds per cached content
+    /// and ink plane during paired passes of a frame that is not exact.
+    fn note_ink_pan_reuse(&mut self, f: &Frame, key: Option<(usize, usize, Ink)>, fractional: bool, rebuilt: bool) {
+        let Some(seen) = self.ink_pan_reuse.as_mut().filter(|_| !f.exact_pans && (fractional || rebuilt)) else { return };
+        let Some((node, slot, ink)) = key else { return };
+        let plane = match ink.base() {
+            Ink::Cmy => 0,
+            Ink::K => 1,
+            _ => return,
+        };
+        let entry = seen.entry((node, slot)).or_insert(crate::InkPanReuse { fractional: [false; 2], rebuilt: [false; 2] });
+        entry.fractional[plane] |= fractional;
+        entry.rebuilt[plane] |= rebuilt;
+    }
+
     /// Paint `content` through the content-changing effects of `rfx` (Gaussian Blur, Feather, the
     /// Photoshop-style filters and Rasterize) in stack order on its pixels: rendered offscreen over
     /// all it can reach, filtered on the CPU and drawn back. A Rasterize first in the chain draws the
@@ -72,7 +93,7 @@ impl Renderer {
     /// resolution. A raster of the whole content is cached while the object, the zoom and what the
     /// content reads ([`Inputs`]) stay the same (panning only moves it; at a lower resolution, with
     /// the same output linear coefficients, onto whole pixels after a pan by whole view and output
-    /// pixels with the same raster origin, scale and size as a fresh render, and in top-level
+    /// pixels with the same raster origin, scale and size as a fresh render, and in
     /// screen views resampled at the pan's offset after a pan by part of a pixel,
     /// [`PixelEntry::pan`]), and at full resolution while interacting
     /// after the content only moved ([`Self::move_pixel_content`]). One at a
@@ -211,16 +232,17 @@ impl Renderer {
             self.raster_inputs(f, content.node, reads).with((std::mem::discriminant(&channels), interlaced.then_some(ppi.to_bits())))
         });
         let interacting = f.opts.interacting;
-        let in_place = |e: &PixelEntry| match e.view {
-            None => e.pan.map_or(whole, |_| entire && e.draws_after_pan(f, k, (w, h), (x0, y0))),
+        let exact_pans = self.exact_pixel_pans(f);
+        let in_place = |e: &PixelEntry, exact_pans: bool| match e.view {
+            None => e.pan.map_or(whole, |_| entire && e.draws_after_pan(&Frame { exact_pans, ..*f }, k, (w, h), (x0, y0))),
             // Trimming can replace the source with a view copy sampled at a fractional offset.
-            Some(v) => !whole && (!f.exact_pans || v.allows_exact_pans()) && (e.valid.is_some() || v.serves(f.view, screen)),
+            Some(v) => !whole && (!exact_pans || v.allows_exact_pans()) && (e.valid.is_some() || v.serves(f.view, screen)),
         };
         // A raster a drag kept draws during a drag, while what the frame shows of the content lies
         // where its pixels are right ([`PixelEntry::valid`]).
         let exact = |e: &PixelEntry| {
             e.linear == linear
-                && in_place(e)
+                && in_place(e, exact_pans)
                 && e.valid.is_none_or(|v| f.opts.dragging && holds(v, shown(full, screen, f.view * e.anchor, e.k)))
                 && e.node.is(content.node)
                 && Some(&e.inputs) == inputs.as_ref()
@@ -237,6 +259,7 @@ impl Renderer {
             self.move_pixel_content(f, content, key, &chain, channels, inputs, crop, paint);
         }
         if let Some(e) = key.and_then(|key| self.pixel_fx.get_mut(&key)).filter(|e| exact(e)) {
+            let fractional = !in_place(e, true);
             e.stamp = stamp;
             self.stats.moved += usize::from(e.moved);
             let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
@@ -244,9 +267,11 @@ impl Renderer {
             if e.image_left_out {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
+            self.note_ink_pan_reuse(f, key, fractional, false);
             self.draw_kept(ctx, f, key, screen, (image, at, k));
             return;
         }
+        self.note_ink_pan_reuse(f, key, false, entire && k < 1.0);
         // During a drag, content without a raster to draw renders within the drag's budget (#2558).
         // Its raster is kept, marked moved, only when it is cropped to the view and can move.
         let (k, w, h, key) = match (keep_k, drag_scale(f.opts.dragging, (rw, rh), k)) {
@@ -460,7 +485,8 @@ impl Renderer {
     /// pixel. When it is the raster kept for `key` of the whole content at a lower resolution
     /// ([`PixelEntry::pan`]), in the frame `f` onto `screen`, its copy resampled to the device
     /// pixels of a frame through the same view ([`PixelEntry::shown`]) is drawn instead, made again
-    /// for a frame it does not serve or whose source placement has a different subpixel phase.
+    /// for a frame it does not serve, which includes every frame panned by part of a pixel from
+    /// the one it was made for ([`ViewCrop::serves`]).
     /// A copy that alone exceeds [`FX_RASTER_BUDGET`] is not made; the raster draws scaled. When
     /// the cache exceeds its budget, [`Self::trim_fx_rasters`] replaces a frame's whole rasters
     /// with their view copies before it evicts that frame's entries, least recently drawn frames
@@ -478,7 +504,7 @@ impl Renderer {
             return draw_scaled(ctx, image, at, k);
         };
         let p = f.view * e.anchor;
-        if let Some((_, copy, rel)) = e.shown.as_ref().filter(|(v, ..)| v.serves_sampled(f.view, screen, at)) {
+        if let Some((_, copy, rel)) = e.shown.as_ref().filter(|(v, ..)| v.serves(f.view, screen)) {
             draw_scaled(ctx, copy.clone(), ((p.x + rel.0).round(), (p.y + rel.1).round()), 1.0);
             return;
         }
@@ -771,12 +797,21 @@ impl Renderer {
     /// Trim the shadow and filtered-content entries to `budget` bytes ([`FX_RASTER_BUDGET`]), one
     /// frame stamp at a time from the least recently drawn: replace that stamp's whole rasters that
     /// have view copies with those copies, then, while the entries still exceed the budget, evict
-    /// that stamp's entries, reduced ones included.
+    /// that stamp's entries, reduced ones included. The CMY and K entries of one content are paired
+    /// for reduction and eviction, whatever their stamps, only if both start this call as
+    /// lower-resolution whole-object rasters (`pan.is_some()`, `k < 1.0`) made without exact pans.
     pub(super) fn trim_fx_rasters(&mut self, budget: usize) {
         let mut total: usize = self.shadows.values().map(|e| e.bytes()).sum::<usize>() + self.pixel_fx.values().map(|e| e.bytes()).sum::<usize>();
         if total <= budget {
             return;
         }
+        let mut planes = std::collections::HashMap::<_, Vec<_>>::new();
+        for (&key, e) in &self.pixel_fx {
+            if matches!(key.2.base(), Ink::Cmy | Ink::K) && e.pan.is_some() && e.k < 1.0 && !e.exact_pans {
+                planes.entry((key.0, key.1)).or_default().push(key);
+            }
+        }
+        planes.retain(|_, keys| keys.iter().any(|key| key.2.base() == Ink::Cmy) && keys.iter().any(|key| key.2.base() == Ink::K));
         let shadows = self.shadows.iter().map(|(k, e)| (e.stamp, false, *k));
         let pixels = self.pixel_fx.iter().map(|(k, e)| (e.stamp, true, *k));
         let mut all: Vec<_> = shadows.chain(pixels).collect();
@@ -786,16 +821,21 @@ impl Renderer {
                 if total <= budget {
                     return;
                 }
-                if pixel
-                    && let Some(e) = self.pixel_fx.get_mut(&key).filter(|e| e.pan.is_some())
-                    && let Some((view, copy, rel)) = e.shown.take()
-                {
-                    total -= raster_bytes(&e.image);
-                    e.image = copy;
-                    e.k = 1.0;
-                    e.rel = rel;
-                    e.view = Some(view);
-                    e.pan = None;
+                if !pixel {
+                    continue;
+                }
+                let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                for key in keys {
+                    if let Some(e) = self.pixel_fx.get_mut(key).filter(|e| e.pan.is_some())
+                        && let Some((view, copy, rel)) = e.shown.take()
+                    {
+                        total -= raster_bytes(&e.image);
+                        e.image = copy;
+                        e.k = 1.0;
+                        e.rel = rel;
+                        e.view = Some(view);
+                        e.pan = None;
+                    }
                 }
             }
             for &(_, pixel, key) in group {
@@ -803,7 +843,10 @@ impl Renderer {
                     return;
                 }
                 if pixel {
-                    total -= self.pixel_fx.remove(&key).map_or(0, |e| e.bytes());
+                    let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                    for key in keys {
+                        total -= self.pixel_fx.remove(key).map_or(0, |e| e.bytes());
+                    }
                 } else {
                     total -= self.shadows.remove(&key).map_or(0, |e| e.bytes());
                 }
@@ -897,8 +940,7 @@ impl Renderer {
             }
         }
         if !f.mt {
-            let frame = Frame { exact_pans: true, ..*f };
-            return self.inside_layer(|r| draw(r, ctx, &frame, composite));
+            return self.inside_layer(|r| draw(r, ctx, f, composite));
         }
         let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
         self.stats.view_sized += usize::from(k < 1.0);

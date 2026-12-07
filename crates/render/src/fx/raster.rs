@@ -247,11 +247,6 @@ impl ViewCrop {
         Self { phase: Some((at.0.rem_euclid(1.0), at.1.rem_euclid(1.0))), ..Self::of(view, screen) }
     }
 
-    /// Whether the crop serves this frame and its source has the same subpixel placement.
-    pub(super) fn serves_sampled(&self, view: Affine, screen: Rect, at: (f64, f64)) -> bool {
-        self.serves(view, screen) && self.phase == Some((at.0.rem_euclid(1.0), at.1.rem_euclid(1.0)))
-    }
-
     /// Whether an exact-pan frame can draw this crop: an unsampled crop or a copy sampled with
     /// its source on whole pixels, including copies kept alone after trimming.
     pub(super) fn allows_exact_pans(&self) -> bool {
@@ -261,8 +256,9 @@ impl ViewCrop {
     /// Does the raster draw in a frame through `view` (of the same zoom and rotation) onto
     /// `screen`? When the view is panned by whole pixels and the frame's rect, panned back, lies
     /// within the one the raster was made for: the same pixels in the same places, as when a frame
-    /// is drawn again only in a part of it. Resampled copies require an exact whole-pixel delta
-    /// so the rounding tolerance cannot move their sampling phase after cache trimming.
+    /// is drawn again only in a part of it. Resampled copies require an exact whole-pixel delta:
+    /// a frame draws a copy only at the sampling phase it was made at, before and after cache
+    /// trimming.
     pub(super) fn serves(&self, view: Affine, screen: Rect) -> bool {
         let d = view.translation() - self.pan;
         let whole = Vec2::new(d.x.round(), d.y.round());

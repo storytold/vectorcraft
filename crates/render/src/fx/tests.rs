@@ -2457,7 +2457,7 @@ fn a_pan_by_part_of_a_pixel_draws_kept_rasters_of_detailed_and_thresholded_conte
             }
         }
     }
-    assert!(outside.is_empty(), "channel values outside a fresh render's nearby range: {outside:#?}");
+    assert!(outside.is_empty(), "channel values outside the nearby range of the whole-pixel pans: {outside:#?}");
 }
 
 /// Returning from a fractional pan samples the kept raster at the original phase, including
@@ -2484,19 +2484,21 @@ fn returning_from_a_fractional_pan_rebuilds_the_view_copy_at_the_original_phase(
     }
 }
 
-/// On a CMYK canvas with transparency, a pan by half a pixel filters both ink planes again and
-/// matches a fresh renderer exactly. A whole-pixel pan reuses both planes' whole-object rasters.
+/// On a CMYK canvas with transparency, the CMY and K planes each keep a whole-object raster. A pan
+/// by half a pixel draws both kept rasters resampled at the same offset, and each channel value
+/// lies within 2 of the range the frames of the whole-pixel pans around it show within one device
+/// pixel. A whole-pixel pan draws both kept rasters and matches a fresh renderer exactly.
 #[test]
-fn cmyk_pans_filter_both_planes_at_fractional_offsets_and_reuse_both_at_whole_offsets() {
+fn cmyk_pans_draw_both_planes_kept_rasters_at_fractional_and_whole_offsets() {
     let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     let root = d.layers[0].children().unwrap()[0].id;
     d.node_mut(root).unwrap().opacity = 0.6;
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
-    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
-    for (pan, reuse) in [((0.5, 0.5), false), ((40.0, 0.0), true)] {
+    let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    for (dx, dy) in [(0.5, 0.5), (40.0, 0.0)] {
         let mut r = Renderer::new();
-        let _ = r.render(&d, 1280, 800, view, &opts);
+        let _ = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
         assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
         let images: Vec<_> = r
             .pixel_fx
@@ -2506,14 +2508,206 @@ fn cmyk_pans_filter_both_planes_at_fractional_offsets_and_reuse_both_at_whole_of
                 e.image.clone()
             })
             .collect();
-        let panned = Affine::translate(pan) * view;
-        let pixels = r.render(&d, 1280, 800, panned, &opts).pixels;
+        let pixels = r.render(&d, 1280, 800, view(dx, dy), &opts).pixels;
         assert_eq!(r.pixel_fx.len(), 2, "both ink planes keep a raster after the pan");
         for image in &images {
-            assert_eq!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), reuse, "both planes reuse or both filter after a pan of {pan:?}");
+            assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "both planes draw their kept rasters after a pan of ({dx}, {dy}) px");
         }
-        let fresh = Renderer::new().render(&d, 1280, 800, panned, &opts).pixels;
-        assert!(pixels == fresh, "a pan of {pan:?} matches fresh filtering exactly");
+        if dx.fract() == 0.0 && dy.fract() == 0.0 {
+            let fresh = Renderer::new().render(&d, 1280, 800, view(dx, dy), &opts).pixels;
+            assert!(pixels == fresh, "a pan of ({dx}, {dy}) px matches a fresh renderer exactly");
+        } else {
+            let whole = whole_pans_around(&mut r, &d, (1280, 800), view, (dx, dy), &opts);
+            let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
+            assert_eq!(over, 0, "a pan of ({dx}, {dy}) px: {over} channel values lie up to {most} outside the whole-pixel pans' nearby range");
+        }
+    }
+}
+
+/// Fractional CMYK pans reuse both cached ink planes without retrying when a symbol's Torn Edges effect filters on every frame.
+#[test]
+fn cmyk_pans_reuse_cached_planes_without_retrying_for_uncached_symbol_effects() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let bounds = Rect::new(100.0, 100.0, 300.0, 250.0);
+    let color = Color::cmyk(0.1, 0.6, 0.9, 0.3);
+    let mut d = doc_with(bounds, color, vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let root = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(root).unwrap().opacity = 0.6;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Rectangle".into(), art: Arc::new(art) });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Rectangle".into(), xf: Affine::IDENTITY });
+    instance.appearance.effects.push(Effect { id: "sketch.tornEdges".into(), params: json!({}), visible: true });
+    instance.opacity = 0.6;
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view(0.0, 0.0), &opts);
+    assert_eq!(r.pixel_fx.len(), 2, "only the rectangle's CMY and K rasters are cached");
+    let node_key = d.node(root).unwrap() as *const Node as usize;
+    let images: Vec<_> = r
+        .pixel_fx
+        .iter()
+        .map(|(key, e)| {
+            assert_eq!(key.0, node_key, "the symbol effect has no pixel cache entry");
+            assert!(e.k < 1.0 && e.pan.is_some() && e.view.is_none(), "each plane keeps a lower-resolution whole-object raster");
+            (*key, e.image.clone())
+        })
+        .collect();
+    for (dx, dy) in [(0.5, 0.5), (0.75, 0.25)] {
+        let retries = crate::renderer::ink_retries();
+        let pixels = r.render(&d, 1280, 800, view(dx, dy), &opts).pixels;
+        assert_eq!(crate::renderer::ink_retries(), retries, "the uncached symbol effect does not cause a retry");
+        assert!(r.ink_pan_reuse.is_none() && !r.ink_retry, "paired-pass tracking ends before the next frame");
+        assert_eq!(r.pixel_fx.len(), 2, "the symbol effect remains uncached");
+        for (key, image) in &images {
+            assert!(Arc::ptr_eq(&r.pixel_fx[key].image, image), "both planes draw the rectangle's kept rasters");
+        }
+        let whole = whole_pans_around(&mut Renderer::new(), &d, (1280, 800), view, (dx, dy), &opts);
+        let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
+        assert_eq!(over, 0, "a pan of ({dx}, {dy}) px: {over} channel values lie up to {most} outside the whole-pixel pans' nearby range");
+    }
+}
+
+/// Cache trimming reduces and evicts the CMY and K whole-object rasters that can draw resampled together, even when their stamps differ, and trims other entries one at a time.
+#[test]
+fn cmyk_cache_trimming_reduces_and_evicts_both_planes_together() {
+    use super::entries::raster_bytes;
+    use crate::ink::Ink;
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let root = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(root).unwrap().opacity = 0.6;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let _ = r.render(&d, 1280, 800, view, &opts);
+    assert!(r.shadows.is_empty(), "the budget covers only the pixel rasters");
+    assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+    let copies: Vec<_> = r
+        .pixel_fx
+        .iter_mut()
+        .map(|(key, e)| {
+            assert!(e.k < 1.0 && e.pan.is_some() && e.view.is_none(), "each plane keeps a lower-resolution whole-object raster");
+            e.stamp = u64::from(key.2 == Ink::K);
+            let copy = e.shown.as_ref().unwrap().1.clone();
+            let reduced = raster_bytes(&copy) + e.made.bytes();
+            (*key, copy, e.bytes(), reduced)
+        })
+        .collect();
+    let total: usize = copies.iter().map(|(_, _, bytes, _)| bytes).sum();
+    let reduction = copies.iter().map(|(_, _, bytes, reduced)| bytes - reduced).min().unwrap();
+    assert!(reduction > 0, "reducing either plane alone meets the budget");
+    r.trim_fx_rasters(total - reduction);
+    assert_eq!(r.pixel_fx.len(), 2, "both planes retain their view copies");
+    for (key, copy, _, reduced) in &copies {
+        let e = &r.pixel_fx[key];
+        assert!(e.pan.is_none() && e.view.is_some() && e.shown.is_none(), "both planes are reduced in the same step");
+        assert!(Arc::ptr_eq(&e.image, copy), "each plane retains its own view copy");
+        assert_eq!(e.bytes(), *reduced, "the entry accounts for only the view copy and effect data");
+    }
+    let total: usize = r.pixel_fx.values().map(|e| e.bytes()).sum();
+    let eviction = r.pixel_fx.values().map(|e| e.bytes()).min().unwrap();
+    assert!(eviction > 0, "evicting either plane alone meets the budget");
+    r.trim_fx_rasters(total - eviction);
+    assert_eq!(r.pixel_fx.len(), 1, "view copies are evicted independently on a later trimming call");
+    assert!(r.pixel_fx.keys().all(|key| key.2 == Ink::K), "the newer view copy stays cached");
+
+    for (exact_pans, evict) in [(false, true), (true, false), (true, true)] {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view, &opts);
+        for (key, e) in &mut r.pixel_fx {
+            assert!(e.pan.is_some() && e.k < 1.0 && !e.exact_pans, "both planes start eligible for resampling");
+            e.stamp = u64::from(key.2 == Ink::K);
+            e.exact_pans = exact_pans && key.2 == Ink::K;
+            if evict && exact_pans {
+                e.shown = None;
+            }
+        }
+        if !evict {
+            let total: usize = r.pixel_fx.values().map(|e| e.bytes()).sum();
+            r.trim_fx_rasters(total - reduction);
+            assert!(r.pixel_fx.iter().all(|(key, e)| e.pan.is_some() == (key.2 == Ink::K)), "only the older plane is reduced");
+        } else if exact_pans {
+            let total: usize = r.pixel_fx.values().map(|e| e.bytes()).sum();
+            let eviction = r.pixel_fx.values().map(|e| e.bytes()).min().unwrap();
+            r.trim_fx_rasters(total - eviction);
+            assert_eq!(r.pixel_fx.len(), 1, "an exact-frame partner allows independent eviction");
+            assert!(r.pixel_fx.keys().all(|key| key.2 == Ink::K), "the newer exact-frame raster stays cached");
+        } else {
+            let reduced: usize = copies.iter().map(|(_, _, _, reduced)| reduced).sum();
+            let eviction = copies.iter().map(|(_, _, _, reduced)| *reduced).min().unwrap();
+            r.trim_fx_rasters(reduced - eviction);
+            assert!(r.pixel_fx.is_empty(), "pairing survives reduction before eviction in the same call");
+        }
+    }
+}
+
+/// Reducing either ink plane to its view copy keeps both planes at the same sampling phase across fractional, whole, and return pans.
+#[test]
+fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
+    use crate::ink::Ink;
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let root = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(root).unwrap().opacity = 0.6;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    for plane in [Ink::Cmy, Ink::K] {
+        let mut r = Renderer::new();
+        let initial = r.render(&d, 1280, 800, view(0.0, 0.0), &opts).pixels;
+        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        let images: Vec<_> = r
+            .pixel_fx
+            .values()
+            .map(|e| {
+                assert!(e.k < 1.0 && e.pan.is_some() && e.view.is_none(), "each plane keeps a lower-resolution whole-object raster");
+                e.image.clone()
+            })
+            .collect();
+        assert!(r.render(&d, 1280, 800, view(0.0, 0.0), &opts).pixels == initial, "a stationary frame preserves the pixels");
+        for image in &images {
+            assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
+        }
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == plane).unwrap().1;
+        let (crop, copy, rel) = e.shown.take().unwrap();
+        e.image = copy;
+        e.k = 1.0;
+        e.rel = rel;
+        e.view = Some(crop);
+        e.pan = None;
+        assert_eq!(r.pixel_fx.values().filter(|e| e.pan.is_some()).count(), 1, "only one plane retains its whole raster");
+        for (i, (dx, dy)) in [(0.5, 0.5), (0.75, 0.25), (1.5, 0.5), (0.0, 0.0), (0.5, 0.5)].into_iter().enumerate() {
+            let kept: Vec<_> = r.pixel_fx.iter().map(|(key, e)| (*key, e.image.clone(), e.shown.as_ref().map(|(_, copy, _)| copy.clone()))).collect();
+            let retries = crate::renderer::ink_retries();
+            let pixels = r.render(&d, 1280, 800, view(dx, dy), &opts).pixels;
+            assert_eq!(crate::renderer::ink_retries() - retries, u64::from(i == 0), "only the first pan retries the paired ink passes");
+            assert!(!r.ink_retry, "the retry ends before the next frame");
+            assert_eq!(r.pixel_fx.len(), 2, "both planes keep a raster after the pan");
+            assert!(r.pixel_fx.values().all(|e| !e.exact_pans), "screen rasters remain eligible for fractional reuse");
+            if i == 0 {
+                for image in &images {
+                    assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "both planes filter again after asymmetric trimming");
+                }
+                let fresh = Renderer::new().render(&d, 1280, 800, view(dx, dy), &opts).pixels;
+                assert!(pixels == fresh, "the retry after trimming {plane:?} matches a fresh renderer exactly");
+            } else {
+                for (key, image, copy) in &kept {
+                    let e = &r.pixel_fx[key];
+                    assert!(Arc::ptr_eq(&e.image, image), "{plane:?}, pan ({dx}, {dy}): each plane draws its kept raster");
+                    let resampled = &e.shown.as_ref().unwrap().1;
+                    assert!(!Arc::ptr_eq(resampled, copy.as_ref().unwrap()), "each plane resamples its view copy at the new offset");
+                }
+                let whole = whole_pans_around(&mut Renderer::new(), &d, (1280, 800), view, (dx, dy), &opts);
+                let (over, most) = outside_nearby_range(&pixels, &whole.iter().map(Vec::as_slice).collect::<Vec<_>>(), 1280, 1, 2);
+                assert_eq!(over, 0, "{plane:?}, pan ({dx}, {dy}): {over} channel values lie up to {most} outside the whole-pixel pans' nearby range");
+            }
+        }
     }
 }
 
