@@ -188,6 +188,36 @@ fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
 }
 
 #[test]
+fn a_machine_chosen_before_the_first_frame_loads_its_own_settings() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "silhouette-cameo-4", "presets": {
+        "silhouette-cameo-4": {"toolForce": 12},
+        "silhouette-cameo-4-plus": {"toolForce": 3},
+    }});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    // Cut opened on the CAMEO 4 with force 12; the Plus is chosen before any frame.
+    put(&mut app, "machine", json!("silhouette-cameo-4-plus"));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "FX3,1"), "{dry}");
+    assert_eq!(app.ui.cut["presets"]["silhouette-cameo-4-plus"]["toolForce"], 3);
+}
+
+#[test]
+fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
+    let mut app = opened();
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).get(PREVIEW).is_some());
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).get(PREVIEW).is_none());
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
 fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
     let mut app = opened();
     assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
@@ -223,6 +253,23 @@ fn ok_does_not_write_over_the_file_a_lossy_open_read() {
     confirm(&mut app);
     assert!(!is_open(&app));
     assert!(other.exists());
+}
+
+#[test]
+fn ok_does_not_write_over_a_lossy_source_picked_in_the_save_panel() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-picked");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(file.to_string_lossy().to_string());
+    st.import_losses = vec!["hidden type".into()];
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::answering([craft::host::Picked::Saved { path: file.clone(), file_type: None }]));
+    crate::tests_picks::install_files(&mut app, files);
+    // No path: OK asks for one in the save panel, which picks the file the document was read from.
+    confirm(&mut app);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
 }
 
 #[test]
