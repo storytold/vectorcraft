@@ -26,6 +26,9 @@
 //! laying it out, and measures from the page's [registration marks](marks): the job carries the
 //! marks, and the Silhouette program has the machine search for them before it cuts.
 //!
+//! [`gcc`] has the commands that write a GCC cutter's panel settings and the queries that read
+//! them, its model name and its media size back, with the parsers of the replies.
+//!
 //! [`send`] sends a program to a connected cutter through a [`send::Port`]; `device` (the
 //! `device` feature, desktop only) opens the USB, serial, network and file ports. Nothing else here
 //! reads or writes files or talks to a device.
@@ -35,6 +38,7 @@
 mod collect;
 #[cfg(all(feature = "device", not(target_arch = "wasm32")))]
 pub mod device;
+pub mod gcc;
 mod layout;
 mod machines;
 pub mod marks;
