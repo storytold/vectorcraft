@@ -10609,6 +10609,18 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   hiding and showing an odd stroke returns the path to where it was. A placed gradient and the art of a linked opacity
   mask move with the snapped anchors, and so do pattern tiles when the move transforms patterns. A pixel-aligned member
   of an Objects on Path group snaps again after the group places it on its path.
+- When the snap would leave a width or height given to `object.setBounds` (the Transform fields) more than half a
+  point off, `object.setBounds` tries the whole size nearest it and keeps that result only when its snapped size is
+  nearer the size given. Without `proportional`, the misses of the width and height given are added together. 2 mm
+  (5.67 pt) on a rectangle whose sides both snap gives 6 pt. A side not given is not rounded on its own and does not
+  count toward how near a size is, though the snap can still change its size. With `proportional`, the width leads
+  when it is given and the height otherwise; the other side follows it in proportion, and only the leading side counts
+  toward how near a size is (3 × 20 pt given a width of 5.67 pt becomes 6 × 40 pt). The size measured includes the snap
+  of pixel-aligned symbols' instances left at their natural size. When a width and height given are in the proportion
+  the objects have, the second size keeps that proportion and only the side the snap leaves further off counts; the
+  snap after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
+  snapped itself, but a curve there moves with an anchor it shares with a snapped segment, so its size can differ from
+  the size given.
 - A live rectangle, polygon, line or pie is moved and scaled as a whole to the snapped bounds, and stays live. A full
   ellipse has only curves and is left as it is. A path with Live Corners snaps the outline its corners are cut from and keeps
   its Live Corners. A compound path snaps each of its paths with the compound path's stroke.
