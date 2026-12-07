@@ -239,8 +239,8 @@ impl egui::DroppedFile for MockDrop {
     }
 }
 
-/// `window.panel.float` with a rect moves an OS window the panel already has, in each of the modes
-/// (a panel, its group, its column); a missing `x`/`y` or size keeps the window's own.
+/// A floating palette's OS window asks for the tool-window style and stays resizable, at the rect it was floated at,
+/// until it docks again.
 #[test]
 fn floating_palettes_request_tool_window_style_and_keep_their_geometry() {
     let mut h = Harness::new();
@@ -262,6 +262,8 @@ fn floating_palettes_request_tool_window_style_and_keep_their_geometry() {
     assert!(layout_of(&h.app.ui).floating.iter().all(|window| !window.panels().any(|panel| panel == "swatches")));
 }
 
+/// `window.panel.float` with a rect moves an OS window the panel already has, in each of the modes
+/// (a panel, its group, its column); a missing `x`/`y` or size keeps the window's own.
 #[test]
 fn an_explicit_float_command_updates_an_existing_native_windows_geometry() {
     for mode in [json!({}), json!({"group": true}), json!({"column": true})] {
