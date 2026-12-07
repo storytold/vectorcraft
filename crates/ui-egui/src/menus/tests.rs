@@ -1166,7 +1166,7 @@ fn saved_views_store_and_restore_the_view() {
     {
         let v = app.view_mut().unwrap();
         v.zoom = 3.0;
-        v.center = vectorcraft_geom::Point::new(120.0, 80.0);
+        v.center = craft_geom::Point::new(120.0, 80.0);
     }
     app.run("view.saved.new", json!({"name": "Detail"})).unwrap();
     assert!(enabled(&app, "view.goto1") && !enabled(&app, "view.goto2"));
@@ -1236,7 +1236,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     for i in 1..=25 {
         {
             let v = app.view_mut().unwrap();
-            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, vectorcraft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
+            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, craft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
         }
         invoke(&mut app, "view.saved.new", json!({}));
         answer_open(&mut app, json!({}), true);
@@ -1255,7 +1255,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     answer_open(&mut app, json!({}), false);
     {
         let v = app.view_mut().unwrap();
-        (v.zoom, v.center, v.rotation) = (1.0, vectorcraft_geom::Point::new(0.0, 0.0), 0.0);
+        (v.zoom, v.center, v.rotation) = (1.0, craft_geom::Point::new(0.0, 0.0), 0.0);
     }
     assert_eq!(app.run("view.goto25", json!({})).unwrap()["name"], "View 25");
     let v = app.view().unwrap();
@@ -1609,7 +1609,7 @@ fn zoom_to_selection_centres_the_selection() {
     assert_eq!(center(&app), start, "off: the view's centre stays");
     app.run("prefs.set", json!({"key": "zoomToSelection", "value": true})).unwrap();
     app.run("view.zoomOut", json!({})).unwrap();
-    assert_eq!(center(&app), vectorcraft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
+    assert_eq!(center(&app), craft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
 }
 
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.

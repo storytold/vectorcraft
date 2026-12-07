@@ -1550,8 +1550,8 @@ fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {
 /// Up steps the corner kind only while a corner widget is pressed; otherwise the window nudges.
 #[test]
 fn a_plain_up_nudges_unless_a_corner_widget_is_pressed() {
+    use craft_geom::shapes::CornerKind;
     use vectorcraft_doc::{LiveShape, NodeKind};
-    use vectorcraft_geom::shapes::CornerKind;
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut app = new_app();
     let id =
@@ -1606,7 +1606,7 @@ fn shift_arrows_step_a_pressed_blend_widget_by_ten() {
     let view = app.view_info();
     let ctx = ready(&mut app);
     let st = app.session.active().unwrap();
-    let at = BlendWidget::of(&st.doc, &st.selection, view.zoom, vectorcraft_geom::Vec2::new(0.0, -1.0))[0].at;
+    let at = BlendWidget::of(&st.doc, &st.selection, view.zoom, craft_geom::Vec2::new(0.0, -1.0))[0].at;
     app.session.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), view).unwrap();
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::SHIFT));
     assert_eq!(shift(&app), 10.0, "Shift+Up steps by ten");

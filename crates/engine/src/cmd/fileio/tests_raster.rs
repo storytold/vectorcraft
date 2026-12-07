@@ -325,7 +325,7 @@ fn a_raster_export_says_nothing_of_images_another_thread_could_not_decode() {
         key: "broken".into(),
         width: 2,
         height: 1,
-        xf: vectorcraft_geom::Affine::scale(20.0),
+        xf: craft_geom::Affine::scale(20.0),
         link: None,
         placement: Default::default(),
         pixels: None,

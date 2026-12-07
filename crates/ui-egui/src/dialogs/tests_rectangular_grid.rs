@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use craft::ui::dialog::{HeldOk, OpenDialog, dialog_id};
 use craft::ui::shell::WindowDialogs;
+use craft_geom::{PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{PathData, Point, Rect};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 

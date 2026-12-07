@@ -6,10 +6,10 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_three_d::{Light, MeshProjection};
 
 use super::SolidMesh;
@@ -773,7 +773,7 @@ fn parts(
     let mut out = Parts::default();
     if let Some(m) = white {
         let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
-        out.front.push(Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(m.rect), white)));
+        out.front.push(Arc::new(Node::path(id, craft_geom::shapes::rectangle(m.rect), white)));
     }
     for (layer, ink) in &layers {
         let key = image_key(meshes, lighting, each, ppi, (*layer, layers.len()));

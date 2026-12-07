@@ -1,8 +1,8 @@
 use super::*;
 use crate::{Appearance, Node};
+use craft_geom::shapes;
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::shapes;
 
 #[test]
 fn hits_topmost() {
@@ -46,7 +46,7 @@ fn stroked(d: &mut Document, points: &[(f64, f64)], closed: bool) -> NodeId {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     let pts: Vec<Point> = points.iter().map(|&(x, y)| Point::new(x, y)).collect();
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, closed));
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, closed));
     d.insert(Some(l), 99, Node::path(id, path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))).unwrap();
     id
 }
@@ -192,7 +192,7 @@ fn symbol_art_parts_are_picked_inside_unfilled_frames_after_what_paints() {
     let root = Node::group(d.alloc_id(), vec![Arc::new(dot), Arc::new(frame), Arc::new(clip)]);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Framed".into(), art: Arc::new(root) });
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Framed".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Framed".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     let n = d.node(inst).unwrap();
     let at = |x: f64| symbol_part_at(&d, n, Point::new(x, 50.0), INTERIORS);
     assert_eq!(at(50.0), Some(vec![0]), "the dot under the frame");
@@ -204,7 +204,7 @@ fn symbol_art_parts_are_picked_inside_unfilled_frames_after_what_paints() {
 /// holds (50, 50), and it is drawn nowhere near that point.
 fn open_corner(d: &mut Document, o: f64) -> Node {
     let pts = [Point::new(o, 0.0), Point::new(100.0, o), Point::new(100.0, 100.0)];
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, false));
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, false));
     Node::path(d.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
 }
 
@@ -271,7 +271,7 @@ fn a_symbol_part_pick_that_hits_nothing_walks_the_art_once() {
     d.symbols.push(crate::Symbol { dynamic: true, name: "Corners".into(), art: Arc::new(root) });
     let l = d.layers[0].id;
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Corners".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Corners".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     let n = d.node(inst).unwrap();
     let p = Point::new(50.0, 50.0);
     let (part, without) = leaves_tested(|| symbol_part_at(&d, n, p, SELECTING));
@@ -287,12 +287,12 @@ fn long_plain_stroke_hits_its_middle_and_curved_end() {
     let mut d = Document::new(200.0, 200.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let mut sp = vectorcraft_geom::SubPath::polyline(&(0..=4097).map(|i| Point::new(i as f64 * 10.0, 0.0)).collect::<Vec<_>>(), false);
+    let mut sp = craft_geom::SubPath::polyline(&(0..=4097).map(|i| Point::new(i as f64 * 10.0, 0.0)).collect::<Vec<_>>(), false);
     sp.anchors[4096].h_out = Point::new(40960.0, 100.0);
     sp.anchors[4097].h_in = Point::new(40970.0, 100.0);
-    sp.anchors.push(vectorcraft_geom::Anchor::corner(Point::new(40970.0, 100.0)));
-    sp.anchors.push(vectorcraft_geom::Anchor::corner(Point::new(0.0, 100.0)));
-    let path = vectorcraft_geom::PathData::single(sp);
+    sp.anchors.push(craft_geom::Anchor::corner(Point::new(40970.0, 100.0)));
+    sp.anchors.push(craft_geom::Anchor::corner(Point::new(0.0, 100.0)));
+    let path = craft_geom::PathData::single(sp);
     let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     d.insert(Some(l), 0, Node::path(id, path, look)).unwrap();
     let outline = HitOptions { outline: true, ..Default::default() };
@@ -307,7 +307,7 @@ fn long_plain_stroke_hits_its_middle_and_curved_end() {
 fn coincident_anchors_remain_hittable_as_an_outline() {
     let mut d = Document::new(200.0, 200.0);
     let id = d.alloc_id();
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(50.0, 50.0); 2], false));
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(50.0, 50.0); 2], false));
     let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     d.insert(d.layers.first().map(|l| l.id), 0, Node::path(id, path, look)).unwrap();
     let at = Point::new(50.0, 50.0);
@@ -370,7 +370,7 @@ fn moved_clip_region(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
         return None;
     }
     Some(clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
-        bp.apply_affine(vectorcraft_geom::Affine::translate((100.0, 0.0)));
+        bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
         (bp, rule)
     }))
 }
@@ -583,7 +583,7 @@ fn shifted_art(s: &SymbolBoxes<'_>, n: &Node) -> Option<Node> {
         let (shift, copy) = (has("test.shift"), has("test.copy"));
         m.appearance.effects.retain(|e| e.id != "test.shift" && e.id != "test.copy");
         *found |= shift || copy;
-        let shifted = |m: &Node| moved(m, vectorcraft_geom::Affine::translate((100.0, 0.0)));
+        let shifted = |m: &Node| moved(m, craft_geom::Affine::translate((100.0, 0.0)));
         if shift {
             shifted(&m)
         } else if copy {
@@ -837,7 +837,7 @@ fn a_painted_group_around_an_effected_symbols_instance_is_hit_where_its_art_is_d
     art.appearance.effects.push(effect("test.raster"));
     d.symbols.push(crate::Symbol { dynamic: false, name: "Effected".into(), art: Arc::new(art) });
     let (g, inst) = (d.alloc_id(), d.alloc_id());
-    let instance = Node::new(inst, NodeKind::SymbolInstance { symbol: "Effected".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = Node::new(inst, NodeKind::SymbolInstance { symbol: "Effected".into(), xf: craft_geom::Affine::IDENTITY });
     let mut group = Node::group(g, vec![Arc::new(instance)]);
     group.appearance = Appearance::default_art().into();
     d.insert(Some(l), 0, group).unwrap();
@@ -1319,7 +1319,7 @@ fn a_marquee_must_meet_the_clipping_path_itself() {
     let clipped = |pts: &[(f64, f64)], closed: bool, art: Rect| {
         let mut d = Document::new(200.0, 200.0);
         let l = d.layers[0].id;
-        let mut mask = vectorcraft_geom::BezPath::new();
+        let mut mask = craft_geom::BezPath::new();
         mask.move_to(pts[0]);
         for &p in &pts[1..] {
             mask.line_to(p);
@@ -1327,7 +1327,7 @@ fn a_marquee_must_meet_the_clipping_path_itself() {
         if closed {
             mask.close_path();
         }
-        let mask = Node::path(d.alloc_id(), vectorcraft_geom::PathData::from_bezpath(&mask), Appearance::default());
+        let mask = Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&mask), Appearance::default());
         let art = Node::path(d.alloc_id(), shapes::rectangle(art), Appearance::default_art());
         let g = d.alloc_id();
         let mut clip = Node::group(g, vec![Arc::new(mask), Arc::new(art)]);
@@ -1480,7 +1480,7 @@ fn a_marquee_meets_blends_and_envelopes_by_their_box() {
             fidelity: 100.0,
             editing: false,
             options: Default::default(),
-            frame: Box::new(vectorcraft_geom::Affine::IDENTITY),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
         },
     );
     d.insert(Some(l), 1, e).unwrap();
@@ -1578,7 +1578,7 @@ fn evaluated_art_past_the_kept_size_is_not_kept() {
                 Point::new(x + 5.0 + 5.0 * a.cos(), 300.0 + 5.0 * a.sin())
             })
             .collect();
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
         Arc::new(Node::path(id, path, stroked.clone()))
     };
     let blend = d.alloc_id();
@@ -1612,7 +1612,7 @@ fn evaluated_art_is_not_kept_while_a_placed_document_may_show_in_it() {
         page_box: crate::PageBox::Crop,
         width: 80.0,
         height: 40.0,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         placement: Default::default(),
     };
     let art = Arc::new(Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed))));
@@ -1647,7 +1647,7 @@ fn clicks_measure_a_symbol_instances_painted_shapes_once_until_it_changes() {
     let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
     d.symbols.push(crate::Symbol { dynamic: false, name: "Painted".into(), art: Arc::new(art) });
     let inst = d.alloc_id();
-    let mut n = Node::new(inst, NodeKind::SymbolInstance { symbol: "Painted".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut n = Node::new(inst, NodeKind::SymbolInstance { symbol: "Painted".into(), xf: craft_geom::Affine::IDENTITY });
     n.appearance = Appearance::default_art().into();
     let offset = crate::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10}), visible: true };
     n.appearance.items[0].effects_mut().push(offset);
@@ -1670,7 +1670,7 @@ fn clicks_measure_a_symbol_instances_painted_shapes_once_until_it_changes() {
     assert_eq!(measured(), before + 3);
     // An image's pixels change when its file is read again, so with one in a symbol's art every
     // click measures the instance.
-    let xf = vectorcraft_geom::Affine::IDENTITY;
+    let xf = craft_geom::Affine::IDENTITY;
     let im = crate::ImageObject { key: "k".into(), width: 10, height: 10, xf, link: None, placement: Default::default(), pixels: None };
     let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
     d.symbols.push(crate::Symbol { dynamic: false, name: "Photo".into(), art: Arc::new(image) });
@@ -1950,7 +1950,7 @@ fn path_only_leaves_out_fills() {
     let (a, c) = (d.alloc_id(), d.alloc_id());
     d.insert(Some(l), 0, Node::path(a, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art())).unwrap();
     let inner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 0.0, 150.0, 50.0)), Appearance::default());
-    let mut compound = Node::new(c, NodeKind::Compound { children: vec![Arc::new(inner)], rule: vectorcraft_geom::FillRule::NonZero });
+    let mut compound = Node::new(c, NodeKind::Compound { children: vec![Arc::new(inner)], rule: craft_geom::FillRule::NonZero });
     compound.appearance = Appearance::default_art().into();
     d.insert(Some(l), 9, compound).unwrap();
     let path_only = HitOptions { path_only: true, ..Default::default() };
@@ -1970,7 +1970,7 @@ fn path_only_picks_paths_through_images() {
     let (path, image) = (d.alloc_id(), d.alloc_id());
     d.insert(Some(l), 0, Node::path(path, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::default_art())).unwrap();
     // 100×50 pixels, scaled to 100×100 and moved to (10, 10): over the whole path.
-    let xf = vectorcraft_geom::Affine::translate((10.0, 10.0)) * vectorcraft_geom::Affine::scale_non_uniform(1.0, 2.0);
+    let xf = craft_geom::Affine::translate((10.0, 10.0)) * craft_geom::Affine::scale_non_uniform(1.0, 2.0);
     let im = crate::ImageObject { key: "k".into(), width: 100, height: 50, xf, link: None, placement: Default::default(), pixels: None };
     d.insert(Some(l), 1, Node::new(image, NodeKind::Image(Box::new(im)))).unwrap();
     let path_only = HitOptions { path_only: true, ..Default::default() };
@@ -1993,7 +1993,7 @@ fn outline_mode_picks_paths_through_images_and_meshes() {
     let l = d.layers[0].id;
     let (path, image, under, mesh) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
     d.insert(Some(l), 0, Node::path(path, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::default_art())).unwrap();
-    let xf = vectorcraft_geom::Affine::translate((10.0, 10.0));
+    let xf = craft_geom::Affine::translate((10.0, 10.0));
     let im = crate::ImageObject { key: "k".into(), width: 80, height: 80, xf, link: None, placement: Default::default(), pixels: None };
     d.insert(Some(l), 1, Node::new(image, NodeKind::Image(Box::new(im)))).unwrap();
     d.insert(Some(l), 2, Node::path(under, shapes::rectangle(Rect::new(120.0, 120.0, 160.0, 160.0)), Appearance::default_art())).unwrap();
@@ -2102,7 +2102,7 @@ fn area_type_passes_clicks_through_its_empty_frame() {
 #[test]
 fn type_path_only_picks_every_baseline() {
     use crate::{CharStyle, PerspectiveAttachment, TextKind, TextObject};
-    use vectorcraft_geom::{Affine, Homography};
+    use craft_geom::{Affine, Homography};
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let mut add = |t: TextObject, perspective: Option<Affine>| {
@@ -2454,7 +2454,7 @@ fn select_behind_in_isolation_matches_the_list_lookup_on_random_documents() {
                             fidelity: 100.0,
                             editing: next(2) == 0,
                             options: Default::default(),
-                            frame: Box::new(vectorcraft_geom::Affine::IDENTITY),
+                            frame: Box::new(craft_geom::Affine::IDENTITY),
                         },
                     )
                 }
@@ -2565,7 +2565,7 @@ fn objects_at_finds_symbol_instances_by_their_art() {
     let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 60.0, 140.0, 80.0)), Appearance::default_art());
     d.symbols.push(crate::Symbol { dynamic: false, name: "Far".into(), art: Arc::new(art) });
     let (layer, top, inner, group) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
-    let instance = |id, dy: f64| Node::new(id, NodeKind::SymbolInstance { symbol: "Far".into(), xf: vectorcraft_geom::Affine::translate((0.0, dy)) });
+    let instance = |id, dy: f64| Node::new(id, NodeKind::SymbolInstance { symbol: "Far".into(), xf: craft_geom::Affine::translate((0.0, dy)) });
     d.insert(Some(layer), 0, instance(top, 0.0)).unwrap();
     d.insert(Some(layer), 1, Node::group(group, vec![Arc::new(instance(inner, 100.0))])).unwrap();
     let opt = HitOptions::default();
@@ -2592,7 +2592,7 @@ fn objects_at_edit_contents_uses_general_order() {
             fidelity: 100.0,
             editing: true,
             options: Default::default(),
-            frame: Box::new(vectorcraft_geom::Affine::IDENTITY),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
         },
     );
     d.insert(Some(layer), usize::MAX, e).unwrap();
@@ -2628,7 +2628,7 @@ fn select_behind_keeps_one_art_limit_when_it_falls_back() {
                 fidelity: 100.0,
                 editing: true,
                 options: Default::default(),
-                frame: Box::new(vectorcraft_geom::Affine::IDENTITY),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
             },
         );
         let l = d.layers[0].id;
@@ -2815,8 +2815,8 @@ impl Rng {
 
 /// A closed blob of `n` smooth anchors round `c` (radius about `r`), turning either way, with
 /// handles long enough that its control points reach past its curves.
-fn blob(rng: &mut Rng, c: Point, r: f64, n: usize, clockwise: bool) -> vectorcraft_geom::SubPath {
-    use vectorcraft_geom::{Anchor, Vec2};
+fn blob(rng: &mut Rng, c: Point, r: f64, n: usize, clockwise: bool) -> craft_geom::SubPath {
+    use craft_geom::{Anchor, Vec2};
     let anchors = (0..n)
         .map(|i| {
             let k = if clockwise { i as f64 } else { (n - i) as f64 };
@@ -2827,12 +2827,12 @@ fn blob(rng: &mut Rng, c: Point, r: f64, n: usize, clockwise: bool) -> vectorcra
             Anchor::smooth(p, p + t)
         })
         .collect();
-    vectorcraft_geom::SubPath::new(anchors, true)
+    craft_geom::SubPath::new(anchors, true)
 }
 
 /// A document with one compound path of `members` blobs (some of them holes), its id and the
 /// members' paths.
-fn compound_doc(members: usize, rule: vectorcraft_geom::FillRule, appearance: Appearance) -> (Document, NodeId, Vec<vectorcraft_geom::PathData>) {
+fn compound_doc(members: usize, rule: craft_geom::FillRule, appearance: Appearance) -> (Document, NodeId, Vec<craft_geom::PathData>) {
     let mut d = Document::new(800.0, 800.0);
     let l = d.layers[0].id;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -2841,7 +2841,7 @@ fn compound_doc(members: usize, rule: vectorcraft_geom::FillRule, appearance: Ap
     for i in 0..members {
         let c = Point::new(20.0 + rng.next() * 600.0, 20.0 + rng.next() * 600.0);
         let r = 3.0 + rng.next() * 9.0;
-        let pd = vectorcraft_geom::PathData::single(blob(&mut rng, c, r, 3 + i % 4, i % 3 != 0));
+        let pd = craft_geom::PathData::single(blob(&mut rng, c, r, 3 + i % 4, i % 3 != 0));
         children.push(Arc::new(Node::path(d.alloc_id(), pd.clone(), Appearance::default())));
         paths.push(pd);
     }
@@ -2855,7 +2855,7 @@ fn compound_doc(members: usize, rule: vectorcraft_geom::FillRule, appearance: Ap
 /// What a click on compound path `n` gave before compound paths were culled by their control
 /// points and their members near the click: the whole path assembled (`full`), culled by its
 /// reach measured along the curves.
-fn compound_hit_before(n: &Node, full: &vectorcraft_geom::BezPath, p: Point, opt: HitOptions) -> Option<HitKind> {
+fn compound_hit_before(n: &Node, full: &craft_geom::BezPath, p: Point, opt: HitOptions) -> Option<HitKind> {
     let NodeKind::Compound { rule, .. } = &n.kind else { return None };
     if !n.reach_bounds().is_none_or(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
         return None;
@@ -2872,8 +2872,8 @@ fn compound_hit_before(n: &Node, full: &vectorcraft_geom::BezPath, p: Point, opt
 /// The points a test clicks for `paths`: random ones over them and past them, and, for some
 /// members, their anchors, points just over the tolerance from them, and the corners and edge
 /// midpoints of their control and curve boxes, on them and grown by the tolerance.
-fn probe_points(paths: &[vectorcraft_geom::PathData], tol: f64, random: usize, every: usize) -> Vec<Point> {
-    let all = paths.iter().filter_map(vectorcraft_geom::PathData::control_bounds).reduce(|a, b| a.union(b)).unwrap().inflate(30.0, 30.0);
+fn probe_points(paths: &[craft_geom::PathData], tol: f64, random: usize, every: usize) -> Vec<Point> {
+    let all = paths.iter().filter_map(craft_geom::PathData::control_bounds).reduce(|a, b| a.union(b)).unwrap().inflate(30.0, 30.0);
     let mut rng = Rng(7);
     let mut pts: Vec<Point> = (0..random).map(|_| Point::new(all.x0 + rng.next() * all.width(), all.y0 + rng.next() * all.height())).collect();
     for pd in paths.iter().step_by(every) {
@@ -2899,7 +2899,7 @@ fn probe_points(paths: &[vectorcraft_geom::PathData], tol: f64, random: usize, e
 /// rules, in outline mode and with Object Selection by Path Only.
 #[test]
 fn culled_compound_hits_as_the_whole_path() {
-    use vectorcraft_geom::FillRule;
+    use craft_geom::FillRule;
     for (rule, opt) in [
         (FillRule::NonZero, HitOptions::default()),
         (FillRule::EvenOdd, HitOptions { tol: 0.5, ..Default::default() }),
@@ -2913,16 +2913,16 @@ fn culled_compound_hits_as_the_whole_path() {
         // and bottom: `Rect::contains` leaves them out) never hit, even exactly `tol` from the
         // outline; now it hits there as on the near edges. Those points are clicked too, and
         // checked against the distance alone.
-        let far = vectorcraft_geom::Shape::bounding_box(&full).inflate(opt.tol, opt.tol);
+        let far = craft_geom::Shape::bounding_box(&full).inflate(opt.tol, opt.tol);
         let mut pts = probe_points(&paths, opt.tol, 200, 120);
-        let rightmost = paths.iter().filter_map(vectorcraft_geom::PathData::bounds).max_by(|a, b| a.x1.total_cmp(&b.x1)).unwrap();
+        let rightmost = paths.iter().filter_map(craft_geom::PathData::bounds).max_by(|a, b| a.x1.total_cmp(&b.x1)).unwrap();
         pts.push(Point::new(far.x1, rightmost.center().y));
         let (mut hits, mut kinds) = (0, HashSet::new());
         for p in pts {
             let before = compound_hit_before(n, &full, p, opt);
             let now = hit_test(&d, p, opt);
             if p.x == far.x1 || p.y == far.y1 {
-                let outline = vectorcraft_geom::hit::distance_to_outline(&full, p) <= opt.tol;
+                let outline = craft_geom::hit::distance_to_outline(&full, p) <= opt.tol;
                 assert_eq!(now.is_some(), outline || before.is_some(), "{rule:?} {opt:?} on the far edge at {p:?}");
                 continue;
             }
@@ -2941,7 +2941,7 @@ fn culled_compound_hits_as_the_whole_path() {
 /// they were culled by their reach measured along the curves.
 #[test]
 fn wide_strokes_hit_past_the_control_points() {
-    use vectorcraft_geom::{Anchor, PathData, SubPath};
+    use craft_geom::{Anchor, PathData, SubPath};
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0);
@@ -2959,7 +2959,7 @@ fn wide_strokes_hit_past_the_control_points() {
         .map(|c| Arc::new(Node::path(d.alloc_id(), PathData::single(blob(&mut rng, c, 4.0, 4, true)), Appearance::default())))
         .collect();
     let compound = d.alloc_id();
-    let mut node = Node::new(compound, NodeKind::Compound { children: members, rule: vectorcraft_geom::FillRule::NonZero });
+    let mut node = Node::new(compound, NodeKind::Compound { children: members, rule: craft_geom::FillRule::NonZero });
     node.appearance = stroke.into();
     d.insert(Some(l), 9, node).unwrap();
     let symbols = d.symbol_boxes();
@@ -3004,7 +3004,7 @@ fn cull_box_holds_the_reach_of_paths_and_compound_paths() {
     let holds =
         |outer: Rect, inner: Rect| outer.x0 - E <= inner.x0 && outer.y0 - E <= inner.y0 && inner.x1 <= outer.x1 + E && inner.y1 <= outer.y1 + E;
     let stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 12.0);
-    let (mut d, id, _) = compound_doc(200, vectorcraft_geom::FillRule::NonZero, stroke.clone());
+    let (mut d, id, _) = compound_doc(200, craft_geom::FillRule::NonZero, stroke.clone());
     let path_id = d.alloc_id();
     let symbols = d.symbol_boxes();
     let n = d.node(id).unwrap();
@@ -3016,7 +3016,7 @@ fn cull_box_holds_the_reach_of_paths_and_compound_paths() {
     }
     // A stroked plain path, its handles reaching past its curves.
     let mut rng = Rng(11);
-    let path = Node::path(path_id, vectorcraft_geom::PathData::single(blob(&mut rng, Point::new(50.0, 50.0), 20.0, 5, true)), stroke);
+    let path = Node::path(path_id, craft_geom::PathData::single(blob(&mut rng, Point::new(50.0, 50.0), 20.0, 5, true)), stroke);
     let (cull, reach) = (cull_reach(&path, &symbols).unwrap(), path.reach_bounds_with(&symbols).unwrap());
     assert!(holds(cull, reach), "{cull:?} does not hold {reach:?}");
     assert_eq!(checked, 201);
@@ -3037,15 +3037,15 @@ fn an_object_a_clipping_layer_in_symbol_art_hides_is_not_picked_there() {
     let root = Node::group(d.alloc_id(), vec![Arc::new(layer)]);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Clipped".into(), art: Arc::new(root) });
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     let n = d.node(inst).unwrap();
     let opt = HitOptions::default();
     assert_eq!(symbol_part_at(&d, n, Point::new(50.0, 50.0), opt), Some(vec![0, 1]), "where the mask shows the art");
     assert_eq!(symbol_part_at(&d, n, Point::new(150.0, 50.0), opt), None, "where the mask hides it");
-    let b = vectorcraft_geom::kurbo::Shape::bounding_box(&symbol_part_outline(&d, n, &[0, 1]).unwrap());
+    let b = craft_geom::kurbo::Shape::bounding_box(&symbol_part_outline(&d, n, &[0, 1]).unwrap());
     assert!((b.x1 - 100.0).abs() < 1e-6, "the outline is cut to the mask: {b:?}");
     // Its outline inside the group around the layer is cut too.
-    let b = vectorcraft_geom::kurbo::Shape::bounding_box(&symbol_part_outline(&d, n, &[0]).unwrap());
+    let b = craft_geom::kurbo::Shape::bounding_box(&symbol_part_outline(&d, n, &[0]).unwrap());
     assert!((b.x1 - 100.0).abs() < 1e-6, "the layer's outline is cut to the mask: {b:?}");
 }
 
@@ -3074,12 +3074,12 @@ fn a_symbol_part_follows_the_region_its_clipping_layers_effects_give_it() {
         let root = Node::group(d.alloc_id(), vec![Arc::new(layer)]);
         d.symbols.push(crate::Symbol { dynamic: true, name: "Clipped".into(), art: Arc::new(root) });
         let inst = d.alloc_id();
-        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
         (d, inst)
     };
     let outline_box = |d: &Document, inst: NodeId, opt: HitOptions| {
         let o = symbol_part_outline_in_view(d, d.node(inst).unwrap(), &[0, 1], opt).unwrap();
-        vectorcraft_geom::kurbo::Shape::bounding_box(&o)
+        craft_geom::kurbo::Shape::bounding_box(&o)
     };
     let opt = HitOptions::default();
     let (d, inst) = instance("test.move", [true, true]);
@@ -3113,7 +3113,7 @@ fn a_symbol_part_follows_the_region_its_clipping_layers_effects_give_it() {
 /// box counts.
 #[test]
 fn a_symbol_instance_is_hit_where_a_moved_clipping_path_in_its_art_shows_the_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     set_clip_region(moved_clip_region);
     // `effect` on the clipping path of a clip group (a clipping layer with `layer`), whose art is
     // shown when `shown`; `xf` places the instance, which with `nest` shows a symbol whose art holds
@@ -3206,7 +3206,7 @@ fn a_symbol_instance_is_hit_on_the_stroke_of_its_art_past_its_box() {
     let art = Node::group(d.alloc_id(), vec![Arc::new(square)]);
     d.symbols.push(crate::Symbol { dynamic: false, name: "Stroked".into(), art: Arc::new(art) });
     let inst = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::IDENTITY;
+    let xf = craft_geom::Affine::IDENTITY;
     d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Stroked".into(), xf })).unwrap();
     let at = |x: f64, opt: HitOptions| hit_test(&d, Point::new(x, 50.0), opt).map(|h| h.leaf);
     assert_eq!(at(108.0, HitOptions::default()), Some(inst), "on the stroke past the box");
@@ -3232,7 +3232,7 @@ fn ignore_layer_preview_reaches_symbol_art_on_a_preview_off_layer() {
     let art = Node::group(d.alloc_id(), vec![Arc::new(layer)]);
     d.symbols.push(crate::Symbol { dynamic: false, name: "Stroked".into(), art: Arc::new(art) });
     let inst = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::IDENTITY;
+    let xf = craft_geom::Affine::IDENTITY;
     d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Stroked".into(), xf })).unwrap();
     let at = |x: f64, opt: HitOptions| hit_test(&d, Point::new(x, 50.0), opt).map(|h| h.leaf);
     let painted = HitOptions { ignore_layer_preview: true, ..HitOptions::default() };
@@ -3267,7 +3267,7 @@ fn a_nested_symbol_instances_box_past_the_outer_box_is_not_a_hit() {
         clip.set_clips(true);
         group_symbol(&mut d, "Outer", vec![Arc::new(clip)]);
         let inst = d.alloc_id();
-        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Outer".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
         (d, inst)
     };
     let at = |d: &Document, x: f64, y: f64| hit_test(d, Point::new(x, y), HitOptions::default()).map(|h| h.leaf);
@@ -3306,7 +3306,7 @@ fn group_symbol(d: &mut Document, name: &str, members: Vec<Arc<Node>>) {
 
 /// An instance of the symbol named `symbol`, not moved.
 fn instance_of(d: &mut Document, symbol: &str) -> Arc<Node> {
-    Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: vectorcraft_geom::Affine::IDENTITY }))
+    Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY }))
 }
 
 /// 30 small squares at the origin, which a click at (150, 50) passes by.
@@ -3461,7 +3461,7 @@ fn reshapes_when_painted(n: &Node) -> bool {
 /// [`reshapes_when_painted`] holds for it when the name starts with "Painted", so a part pick and a
 /// part outline walk its art as drawn with its fill's effects ([`InstanceArt::drawn`]).
 fn painted_instance_of(d: &mut Document, symbol: &str) -> Arc<Node> {
-    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
     n.appearance = Appearance::default_art().into();
     let offset = crate::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10}), visible: true };
     n.appearance.items[0].effects_mut().push(offset);
@@ -3495,7 +3495,7 @@ fn a_parts_outline_walks_nested_reshaped_symbol_instances_within_one_limit() {
     let mut d = Document::new(600.0, 400.0);
     let id = painted_chain(&mut d);
     let n = d.node(id).unwrap();
-    let squares = |o: &BezPath| o.elements().iter().filter(|e| matches!(e, vectorcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    let squares = |o: &BezPath| o.elements().iter().filter(|e| matches!(e, craft_geom::kurbo::PathEl::MoveTo(_))).count();
     // Part [0] is an instance of "Painted 3": 8 × 8 × 8 squares.
     assert_eq!(squares(&symbol_part_outline(&d, n, &[0]).unwrap()), 512, "within the limit");
     let (outline, _, arts) = with_art_limit(100, || symbol_part_outline(&d, n, &[0]).unwrap());
@@ -3542,7 +3542,7 @@ fn a_part_pick_walks_nested_reshaped_symbol_instances_within_one_limit() {
 /// an instance nested in the part whose fill's effects reshape it, as a part pick passes over them.
 #[test]
 fn a_parts_outline_leaves_out_hidden_art_of_nested_reshaped_symbol_instances() {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     set_image_paint(painted_far_away);
     set_instance_reshapes(reshapes_when_painted);
     let mut d = Document::new(600.0, 400.0);
@@ -3559,7 +3559,7 @@ fn a_parts_outline_leaves_out_hidden_art_of_nested_reshaped_symbol_instances() {
     let n = d.node(id).unwrap();
     assert_eq!(symbol_part_at(&d, n, Point::new(55.0, 55.0), HitOptions::default()), None, "the hidden square is not picked");
     let outline = symbol_part_outline(&d, n, &[0]).unwrap();
-    let squares = outline.elements().iter().filter(|e| matches!(e, vectorcraft_geom::kurbo::PathEl::MoveTo(_))).count();
+    let squares = outline.elements().iter().filter(|e| matches!(e, craft_geom::kurbo::PathEl::MoveTo(_))).count();
     assert_eq!(squares, 1, "only the shown square is outlined");
     assert!(outline.bounding_box().x1 <= 1.0, "the outline reaches {:?}", outline.bounding_box());
 }
@@ -3586,9 +3586,9 @@ fn symbol_art_past_the_object_limit_picks_nothing() {
     d.set_symbol_nine_slice("Big", Some(crate::SymbolNineSlice::default()));
     let scaled = d.alloc_id();
     let natural = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(2.0, 1.5);
+    let xf = craft_geom::Affine::scale_non_uniform(2.0, 1.5);
     d.insert(Some(l), 0, Node::new(scaled, NodeKind::SymbolInstance { symbol: "Big".into(), xf })).unwrap();
-    d.insert(Some(l), 0, Node::new(natural, NodeKind::SymbolInstance { symbol: "Big".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(natural, NodeKind::SymbolInstance { symbol: "Big".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     assert!(d.place_symbol_art("Big", &d.symbols[0].art, xf).is_none(), "the art is past the limit");
     let opt = HitOptions::default();
     let n = d.node(scaled).unwrap();
@@ -3617,7 +3617,7 @@ fn picking_in_9_slice_art_reads_the_symbol_list_once() {
     };
     let corner: Vec<_> = (0..20).map(|i| square(&mut d, f64::from(i % 5) * 4.0, f64::from(i / 5) * 4.0)).collect();
     let dot = |d: &mut Document, i: u32| {
-        let xf = vectorcraft_geom::Affine::translate((f64::from(i) * 4.5 + 5.0, 48.0)) * vectorcraft_geom::Affine::scale(4.0);
+        let xf = craft_geom::Affine::translate((f64::from(i) * 4.5 + 5.0, 48.0)) * craft_geom::Affine::scale(4.0);
         Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("Dot {i}"), xf }))
     };
     let across: Vec<_> = (0..20).map(|i| dot(&mut d, i)).collect();
@@ -3627,7 +3627,7 @@ fn picking_in_9_slice_art_reads_the_symbol_list_once() {
     let root = Node::group(d.alloc_id(), kids);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Panel".into(), art: Arc::new(root) });
     d.set_symbol_nine_slice("Panel", Some(crate::SymbolNineSlice::default()));
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(2.0, 1.5);
+    let xf = craft_geom::Affine::scale_non_uniform(2.0, 1.5);
     let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
     let art = d.symbols[2_000].art.clone();
     let symbols = d.symbols.len();
@@ -3671,14 +3671,14 @@ fn objects_of_a_clip_group_in_one_cell_are_placed_with_it() {
     d.symbols.push(crate::Symbol { dynamic: true, name: "Corner".into(), art: Arc::new(root) });
     d.set_symbol_nine_slice("Corner", Some(crate::SymbolNineSlice::default()));
     let inst = d.alloc_id();
-    let xf = vectorcraft_geom::Affine::scale_non_uniform(2.0, 1.5);
+    let xf = craft_geom::Affine::scale_non_uniform(2.0, 1.5);
     d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Corner".into(), xf })).unwrap();
     let m = d.symbol_slice_map("Corner", xf).unwrap();
     assert!(m.most_placed(&big, &d) > crate::MAX_SYMBOL_NODES, "the object alone is past the limit");
     assert!(d.place_symbol_art("Corner", &d.symbols[0].art, xf).is_some(), "the art is drawn");
     let n = d.node(inst).unwrap();
     assert_eq!(symbol_part_at(&d, n, Point::new(10.0, 10.0), HitOptions::default()), Some(vec![1, 1]));
-    let b = vectorcraft_geom::kurbo::Shape::bounding_box(&symbol_part_outline(&d, n, &[1, 1]).unwrap());
+    let b = craft_geom::kurbo::Shape::bounding_box(&symbol_part_outline(&d, n, &[1, 1]).unwrap());
     assert!((b.x1 - 20.0).abs() < 1e-6 && (b.y1 - 20.0).abs() < 1e-6, "cut to the clip in its corner: {b:?}");
 }
 
@@ -3702,7 +3702,7 @@ fn a_shaper_groups_original_shapes_in_symbol_art_are_not_picked() {
     let root = Node::group(d.alloc_id(), vec![Arc::new(group)]);
     d.symbols.push(crate::Symbol { dynamic: true, name: "Shaped".into(), art: Arc::new(root) });
     let inst = d.alloc_id();
-    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Shaped".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Shaped".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     let n = d.node(inst).unwrap();
     let opt = HitOptions::default();
     assert_eq!(symbol_part_at(&d, n, Point::new(130.0, 50.0), opt), None, "over the erased original shape");
@@ -3755,7 +3755,7 @@ fn an_effect_on_a_compound_path_is_found_without_reading_its_members() {
 /// boxes on the first hover only: the next hovers use the boxes the paths keep.
 #[test]
 fn hovers_past_many_paths_read_their_anchors_once() {
-    use vectorcraft_geom::anchors::measured_control_anchors;
+    use craft_geom::anchors::measured_control_anchors;
     let mut d = Document::new(1000.0, 1000.0);
     let l = d.layers[0].id;
     for i in 0..100 {

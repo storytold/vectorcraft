@@ -1,9 +1,9 @@
 //! Pen lends Direct Selection for one handle gesture; Space repositions that handle's owner.
 
+use craft_geom::{Anchor, AnchorKind, PathData, Point};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point};
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind, ToolKey};
 
 fn view() -> ViewInfo {
@@ -249,7 +249,7 @@ fn pen_space_after_shift_uses_the_accepted_handle_without_a_release_jump() {
     let accepted = path(&s, id).subpaths[0].anchors[1];
     assert!(accepted.h_out.distance(Point::new(260.0, 320.0)) > 1.0, "Shift accepts a constrained handle, not the raw pointer");
     pointer(&mut s, PointerKind::Drag, (280.0, 330.0), Mods { space: true, ..shift });
-    let delta = vectorcraft_geom::Vec2::new(20.0, 10.0);
+    let delta = craft_geom::Vec2::new(20.0, 10.0);
     let moved = path(&s, id).subpaths[0].anchors[1];
     assert_eq!(moved.kind, accepted.kind);
     for (actual, expected) in [(moved.p, accepted.p + delta), (moved.h_in, accepted.h_in + delta), (moved.h_out, accepted.h_out + delta)] {
@@ -322,7 +322,7 @@ fn assert_noncollinear_space_translation(out: bool) {
     let original = path(&s, id);
     let a = original.subpaths[0].anchors[1];
     let selected = if out { a.h_out } else { a.h_in };
-    let delta = vectorcraft_geom::Vec2::new(10.0, 0.0);
+    let delta = craft_geom::Vec2::new(10.0, 0.0);
     let target = selected + delta;
     let before = history(&s);
     pointer(&mut s, PointerKind::Down, (selected.x, selected.y), command(false));
@@ -362,7 +362,7 @@ fn pen_space_noncollinear_existing_noop_and_independent_corner_controls() {
         assert_eq!(path(&s, id), original);
         assert_eq!(history(&s), before);
     }
-    let delta = vectorcraft_geom::Vec2::new(10.0, 0.0);
+    let delta = craft_geom::Vec2::new(10.0, 0.0);
     let to = a.p + delta;
     let h = a.h_out + delta;
     s.execute("path.setHandle", &json!({"id":id.0,"anchor":1,"which":"out","at":[to.x,to.y],"x":h.x,"y":h.y,"independent":true})).unwrap();
@@ -378,7 +378,7 @@ fn pen_space_noncollinear_decimal_translation_keeps_shape_and_real_edits_work() 
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().path_data_mut().unwrap().subpaths[0].anchors[1] = a;
     let original = path(&s, id);
     let before = history(&s);
-    let delta = vectorcraft_geom::Vec2::new(0.1, 0.0);
+    let delta = craft_geom::Vec2::new(0.1, 0.0);
     let to = a.p + delta;
     let handle = a.h_out + delta;
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 1, "which": "out", "at": [to.x, to.y], "x": handle.x, "y": handle.y})).unwrap();
@@ -392,7 +392,7 @@ fn pen_space_noncollinear_decimal_translation_keeps_shape_and_real_edits_work() 
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id), original);
     // Moving the handle relative to its translated owner is still a Smooth handle edit.
-    let edited = handle + vectorcraft_geom::Vec2::new(3.0, 1.0);
+    let edited = handle + craft_geom::Vec2::new(3.0, 1.0);
     s.execute("path.setHandle", &json!({"id": id.0, "anchor": 1, "which": "out", "at": [to.x, to.y], "x": edited.x, "y": edited.y})).unwrap();
     let moved = path(&s, id).subpaths[0].anchors[1];
     assert_eq!((moved.kind, moved.p, moved.h_out), (AnchorKind::Smooth, to, edited));

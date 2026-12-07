@@ -158,7 +158,7 @@ impl<'a> Reader<'a> {
             }
         };
         let mut art: Vec<Node> = read.document.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
-        let Some(bbox) = art.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.geometric_bounds())) else { return Ok(()) };
+        let Some(bbox) = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds())) else { return Ok(()) };
         if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
             return Ok(());
         }

@@ -91,7 +91,7 @@ impl Split {
 }
 
 /// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 18 to 44 s each in CI
-/// run 46267439238.
+/// run 46267439238; the last five of part 2 took 13 to 22 s each on part 1 in CI run 47726053201.
 pub static UI_EGUI: Split = Split {
     crates: &["vectorcraft-ui-egui"],
     pinned: &[
@@ -104,6 +104,11 @@ pub static UI_EGUI: Split = Split {
         &[
             "palette::tests::the_palette_leaves_out_the_commands_a_pick_cannot_run",
             "chrome::tests::the_control_bar_leaves_members_out_in_its_priority_order",
+            "dialogs::tests::menu_dialog_params_text_lists_every_command_whose_dialog_it_opens",
+            "canvas::tests::a_pan_over_art_the_frame_size_decides_renders_whole",
+            "tests::dialog_layout::dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach",
+            "dock::tests::an_empty_state_that_fits_its_group_does_not_scroll",
+            "dialogs::justification::tests::justification_minimum_input_updates_validation_and_paragraphs",
         ],
     ],
 };
@@ -115,7 +120,19 @@ pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
     Group::Targets(&[(Targets::All, &["vectorcraft-engine"])]),
-    Group::Targets(&[(Targets::All, &["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"])]),
+    Group::Targets(&[(
+        Targets::All,
+        &[
+            "vectorcraft",
+            "vectorcraft-web",
+            "vectorcraft-cli",
+            "vectorcraft-mcp",
+            "xtask",
+            "vectorcraft-eps",
+            "vectorcraft-render",
+            "vectorcraft-three-d",
+        ],
+    )]),
     Group::Rest,
 ];
 
@@ -131,6 +148,10 @@ pub struct Member {
     /// target, or one of `lib`, `rlib` or `proc-macro` kind. Cargo warns for a selected package
     /// whose library is only a `cdylib`, `dylib` or `staticlib`.
     pub doctests: bool,
+    /// Whether the package has a library target, which `cargo test --lib` builds.
+    pub lib: bool,
+    /// Whether the package has a binary target, which `cargo test --bins` builds.
+    pub bins: bool,
 }
 
 /// What one shard runs, with its crates resolved; a shard of a [`Split`] carries its part.
@@ -221,7 +242,9 @@ pub fn members(meta: &Value) -> Result<Vec<Member>, String> {
         .filter(|p| p["id"].as_str().is_some_and(|id| ids.contains(id)))
         .map(|p| {
             let field = |key: &str| p[key].as_str().map(str::to_owned).ok_or_else(|| format!("cargo metadata: a workspace package has no `{key}`"));
-            Ok(Member { name: field("name")?, id: field("id")?, version: field("version")?, doctests: has_doctests(p) })
+            let lib = !libraries(p).is_empty();
+            let bins = p["targets"].as_array().into_iter().flatten().any(|t| t["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "bin")));
+            Ok(Member { name: field("name")?, id: field("id")?, version: field("version")?, doctests: has_doctests(p), lib, bins })
         })
         .collect::<Result<_, String>>()?;
     if members.is_empty() {
@@ -230,16 +253,21 @@ pub fn members(meta: &Value) -> Result<Vec<Member>, String> {
     Ok(members)
 }
 
-/// [`Member::doctests`] for the `cargo metadata` package `p`.
-fn has_doctests(p: &Value) -> bool {
+/// The kinds of each library target of the `cargo metadata` package `p`.
+fn libraries(p: &Value) -> Vec<Vec<String>> {
     let kinds = |t: &Value| t["kind"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
-    let libraries: Vec<Vec<String>> = p["targets"]
+    p["targets"]
         .as_array()
         .into_iter()
         .flatten()
         .map(kinds)
         .filter(|k| k.iter().any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro")))
-        .collect();
+        .collect()
+}
+
+/// [`Member::doctests`] for the `cargo metadata` package `p`.
+fn has_doctests(p: &Value) -> bool {
+    let libraries = libraries(p);
     libraries.is_empty() || libraries.iter().flatten().any(|k| matches!(k.as_str(), "lib" | "rlib" | "proc-macro"))
 }
 
@@ -502,7 +530,7 @@ mod tests {
     use super::*;
 
     fn m(name: &str) -> Member {
-        Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true }
+        Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true, lib: true, bins: false }
     }
 
     #[test]
@@ -725,7 +753,7 @@ mod tests {
         let ws = members(&crate::metadata().unwrap()).unwrap();
         let doctests = |name: &str| ws.iter().find(|m| m.name == name).map(|m| m.doctests);
         assert_eq!(doctests("vectorcraft-thumbnail-handler"), Some(false));
-        assert_eq!(doctests("vectorcraft-geom"), Some(true));
+        assert_eq!(doctests("vectorcraft-color"), Some(true));
         assert_eq!(doctests("vectorcraft-cli"), Some(true));
     }
 

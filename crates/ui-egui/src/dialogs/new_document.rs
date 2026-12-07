@@ -205,6 +205,9 @@ pub(crate) struct Memory {
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
+    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces: None
+    /// before the first frame, when the settings are still in the units of the entry they were filled from.
+    units: Option<Unit>,
 }
 
 impl DocumentSettings for VcNewDocument {
@@ -238,7 +241,15 @@ impl DocumentSettings for VcNewDocument {
     fn note_set(&mut self, field: &str, memory: &mut Memory) {
         if field == "units" {
             memory.units_chosen = true;
+            // The set read the fields back with Align New Objects to Pixel Grid as it was: units changed from pixels
+            // turn it off, as the Units list does.
+            if let Some(before) = memory.units.or(self.entry_units) {
+                let now = self.settings.units;
+                self.settings.units = before;
+                self.settings.set_units(now);
+            }
         }
+        memory.units = Some(self.settings.units);
         if let Some(o) = self.turn.take().filter(|_| field == "orientation") {
             let name = self.settings.name.clone();
             if let Ok(turned) = self.settings.clone().with_params(&json!({ "orientation": o }), "ui.dialog.set") {
@@ -277,14 +288,16 @@ impl DocumentSettings for VcNewDocument {
         DocumentCard::new(text(name), saved.settings.size_label(), saved.clone(), CardSource::Recent)
     }
 
-    /// A card sets everything but the document's name, and keeps the units chosen in Preset Details.
+    /// A card sets everything but the document's name, and keeps the units chosen in Preset Details. A pixel card in
+    /// other units chosen there does not align new objects to the pixel grid ([`DocSettings::set_units`]).
     fn apply_card(&mut self, card: &DocumentCard<Self>, _setup: &Setup, memory: &mut Memory) {
         let units = self.settings.units;
         self.settings = card.settings.settings.clone();
         self.entry_units = Some(self.settings.units);
         if memory.units_chosen {
-            self.settings.units = units;
+            self.settings.set_units(units);
         }
+        memory.units = Some(self.settings.units);
         memory.bleed_split = !self.settings.bleed.iter().all(|b| *b == self.settings.bleed[0]);
     }
 
@@ -315,7 +328,7 @@ impl DocumentSettings for VcNewDocument {
                 size_field(ui, &width, &mut s.width, lengths);
                 let select = Select::new(text(tl!("Units")), Bind::given(unit), &units).sizing(Sizing::Content);
                 if let Some(u) = select.show(ui).events.committed().cloned() {
-                    s.units = u;
+                    s.set_units(u);
                     memory.units_chosen = true;
                 }
             });
@@ -397,8 +410,12 @@ impl DocumentSettings for VcNewDocument {
 
         // Drafts stay in their controls until committed: ending the preset or choosing units cannot be undone by
         // restoring only a scalar value. Units and orientation only change how the page shows; other edits end the preset.
+        // Units changed from pixels also turn Align New Objects to Pixel Grid off, as part of choosing the units.
         let mut after = values.settings.clone();
         after.units = before.units;
+        if values.settings.units != before.units {
+            after.align_new_objects_to_pixel_grid = before.align_new_objects_to_pixel_grid;
+        }
         if !turned && after != before {
             values.settings.name = CUSTOM.into();
             values.entry_units = None;
@@ -410,14 +427,16 @@ impl DocumentSettings for VcNewDocument {
         if let Some(id) = action {
             cx.request_action(id);
         }
+        memory.units = Some(values.settings.units);
         *cx.memory() = memory;
     }
 }
 
 /// The card of the built-in `preset`, in the units chosen in Preset Details and turned to the picked
-/// `orientation` (a square has none).
+/// `orientation` (a square has none). A pixel preset in other units does not align new objects to the pixel grid.
 fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Option<Orientation>) -> DocumentCard<VcNewDocument> {
-    let mut s = DocSettings { units: values.settings.units, ..preset.clone() };
+    let mut s = preset.clone();
+    s.set_units(values.settings.units);
     let landscape = orientation.map(|o| o == Orientation::Landscape);
     if let Some(landscape) = landscape
         && s.width != s.height
@@ -1739,6 +1758,37 @@ mod tests {
         assert!(app.session.prefs.new_doc_presets.iter().find(|p| p.name == "Pixel Letter").expect("saved").align_new_objects_to_pixel_grid);
         create(&mut app);
         assert!(app.session.active().unwrap().doc.setup.align_new_objects_to_pixel_grid);
+    }
+
+    /// A pixel card's Align New Objects to Pixel Grid turns off when its units change to inches, and stays off when the
+    /// card is picked again in those units; the document Create makes takes it (#11134). A built-in pixel card shown in
+    /// inches does not align new objects either; shown in pixels, it does.
+    #[test]
+    fn a_pixel_card_in_chosen_units_does_not_align_new_objects() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        let mut app = app();
+        app.run(
+            "file.newPresets.save",
+            json!({"name": "Screen", "width": 800, "height": 600, "units": "Pixels", "alignNewObjectsToPixelGrid": true}),
+        )
+        .unwrap();
+        open(&mut app);
+        set(&app, "preset", json!("Screen")).unwrap();
+        assert_eq!(fields(&app)[KEY], json!(true));
+        set(&app, "units", json!("Inches")).unwrap();
+        assert_eq!(fields(&app)[KEY], json!(false), "changing the units from pixels");
+        set(&app, "preset", json!("Screen")).unwrap();
+        assert_eq!(fields(&app)[KEY], json!(false), "picking the pixel card in the chosen units");
+        create(&mut app);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!((doc.units, doc.setup.align_new_objects_to_pixel_grid), (Unit::Inches, false));
+        // A built-in pixel card shows in the units chosen.
+        let web = newdoc::find(&app.session, "Web 1920×1080").unwrap();
+        let aligns = |units| {
+            let values = VcNewDocument::of(DocSettings { units, ..DocSettings::default() });
+            built_in_card(&web, &values, None).settings.settings.align_new_objects_to_pixel_grid
+        };
+        assert_eq!((aligns(Unit::Pixels), aligns(Unit::Inches)), (true, false));
     }
 
     /// With Preferences › Units › General in millimeters, New Document opens on the most recent
