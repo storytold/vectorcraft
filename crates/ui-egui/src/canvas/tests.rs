@@ -7728,6 +7728,46 @@ fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference
     assert!(!crate::app::view::navigation(&app.session.prefs).ctrl_wheel_sideways);
 }
 
+/// Alt+wheel notches keep the document point under the pointer still when the pointer is over art above the first
+/// artboard and over the empty pasteboard beside it, as they do over the artboard.
+#[test]
+fn alt_wheel_zoom_off_the_artboard_keeps_the_point_under_the_pointer() {
+    let alt_wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::ALT,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    let cases = [("art above the artboard", -400.0, Point::new(150.0, -350.0)), ("pasteboard", 40.0, Point::new(-200.0, 50.0))];
+    for (case, art_y, pointer_doc) in cases {
+        let (mut app, ctx, _) = rectangle_tool();
+        for i in 0..10 {
+            app.session.execute("shape.rectangle", &json!({"x": f64::from(i) * 30.0, "y": art_y, "width": 20, "height": 20})).unwrap();
+        }
+        app.select_tool("selection");
+        let view = app.view_mut().unwrap();
+        view.center = Point::new(pointer_doc.x + 60.0, pointer_doc.y + 40.0);
+        view.zoom = 1.0;
+        view.fitted = true;
+        app_step(&mut app, &ctx, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(pointer_doc);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let before = app.canvas_view().unwrap();
+        let anchor = before.to_doc(at);
+        assert!(anchor.distance(pointer_doc) < 0.01, "{case}: the pointer starts over {pointer_doc:?}");
+        let mut zoom = before.zoom;
+        for notch in 0..3 {
+            app_step(&mut app, &ctx, vec![alt_wheel()]);
+            let now = app.canvas_view().unwrap();
+            assert!(now.zoom > zoom, "{case}: notch {notch} zooms in");
+            zoom = now.zoom;
+            let drift = now.to_doc(at).distance(anchor);
+            assert!(drift < 0.01, "{case}: notch {notch} moves the point under the pointer by {drift} pt");
+        }
+    }
+}
+
 /// Artboards made with no spacing touch, and the canvas paints every artboard's drop shadow before any artboard's
 /// paper, so the lower artboard's shadow does not darken the upper one along the shared edge.
 #[test]
