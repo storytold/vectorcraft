@@ -2369,6 +2369,33 @@ fn with_swatches(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
+/// The Gradient Fill thumbnail dragged onto the Swatches panel adds the gradient as a new swatch,
+/// without its placement, and leaves the fill as it was.
+#[test]
+fn the_gradient_fill_thumbnail_drags_onto_the_swatches_panel() {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("swatch.new", json!({"name": "Drop Red", "color": "#ff0000"})).unwrap();
+    let gradients = |app: &VectorcraftApp| -> Vec<GradientPaint> {
+        let doc = &app.session.active().unwrap().doc;
+        doc.swatches_iter()
+            .filter_map(|w| match &w.paint {
+                Paint::Gradient(g) => Some((**g).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut rig = Rig::with(app, with_swatches);
+    let before = fill(&rig.app());
+    let count = gradients(&rig.app()).len();
+    rig.drag(rig.at("Gradient Fill"), rig.swatch("Drop Red"));
+    let after = gradients(&rig.app());
+    assert_eq!(after.len(), count + 1, "the drop adds one gradient swatch");
+    let added = after.iter().find(|g| g.gradient == before.gradient).expect("a swatch of the dragged gradient");
+    assert!(added.geom.is_none(), "a gradient swatch carries no placement");
+    assert_eq!(fill(&rig.app()), before);
+}
+
 /// A swatch tile dropped on the slider between two stops adds a stop of its colour; dropped on a
 /// stop it recolours it. A spot swatch dropped on a stop links it: editing the swatch recolours
 /// the stop.
@@ -2388,6 +2415,21 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
     assert_eq!((st.swatch.as_deref(), st.tint, st.color.to_hex()), (Some("Ink"), 1.0, "#cc0066".to_string()));
     rig.app().run("swatch.edit", json!({"name": "Ink", "color": "#0066cc"})).unwrap();
     assert_eq!(hexes(&rig.app())[0], "#0066cc");
+}
+
+/// A color linked to a spot swatch, dragged onto the slider in its own document, links the stop to that swatch. In
+/// another document it links no stop, even where a swatch there has the same name and another color.
+#[test]
+fn a_linked_color_from_another_document_links_no_stop() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
+    let source = Some(app.session.active().unwrap().uid);
+    let red = Color::from_hex("#ff0000").unwrap();
+    let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+    assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+    assert_eq!(drag_link(&app, &drag), None, "another document's Ink is another color");
 }
 
 /// In a CMYK document a colour dropped on the slider of an RGB gradient keeps its model, as the

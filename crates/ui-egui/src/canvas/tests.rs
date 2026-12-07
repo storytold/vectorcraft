@@ -1374,7 +1374,10 @@ fn keeping_color_settings(test: fn()) {
 }
 
 /// A placed document's bitmap made in the background renders the canvas again only where the
-/// objects showing its file are: both copies of the file are in the part rendered again.
+/// objects showing its file are: both copies of the file are in the part rendered again. A change
+/// of the fonts renders all of the canvas of a document that shows a placed document, so the fonts
+/// are held steady from before the first frame: the app's background scan of the installed fonts
+/// has finished, and no test running alongside changes them.
 #[test]
 fn a_ready_placed_document_bitmap_renders_only_its_part_of_the_canvas() {
     keeping_color_settings(a_ready_placed_bitmap);
@@ -1386,6 +1389,7 @@ fn a_ready_placed_bitmap() {
     app.ui.task_bar = false;
     app.ui.view.rulers = false;
     app.canvas.worker_started = true; // every frame on this thread, however long it takes
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     // A document of one 60 × 30 artboard with a rectangle, placed linked twice.
     let mut src = Session::new();
     src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
@@ -7545,14 +7549,15 @@ fn the_canvas_measures_the_document_once_per_revision() {
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
     let win = crate::doc_windows::current(&app).unwrap();
-    let size = super::view_target(&mut app, win).document;
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = super::view_target(&mut app, win, &scheme).document;
     assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
 
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let before = measures();
     for _ in 0..5 {
         for index in 0..2 {
-            let _ = super::view_target(&mut app, (index, 0));
+            let _ = super::view_target(&mut app, (index, 0), &scheme);
         }
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
@@ -7627,6 +7632,78 @@ fn touching_artboards_cast_no_shadow_on_each_other() {
     let shadows: Vec<usize> = all.iter().enumerate().filter(|(_, s)| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).map(|(at, _)| at).collect();
     assert_eq!((papers.len(), shadows.len()), (2, 2), "each artboard paints its paper and casts a shadow");
     assert!(shadows.iter().all(|s| papers.iter().all(|p| s < p)), "every shadow lies under both papers: shadows {shadows:?}, papers {papers:?}");
+}
+
+#[test]
+fn artboard_shadow_preference_changes_only_normal_preview() {
+    let _proof = crate::testing::DefaultProofView::new();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 180, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 20}})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    let names: Vec<_> = app
+        .session
+        .active()
+        .unwrap()
+        .doc
+        .artboards
+        .iter()
+        .enumerate()
+        .map(|(index, artboard)| format!("{:02} - {}", index + 1, artboard.name))
+        .collect();
+    let export = |app: &mut VectorcraftApp| app.run("document.export", json!({"format": "png"})).unwrap();
+    let before_export = export(&mut app);
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 190.0));
+    let paint = |app: &mut VectorcraftApp| {
+        let output = shapes(app, &ctx);
+        let shadow = output.iter().filter(|s| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).count();
+        let paper = output
+            .iter()
+            .filter(|s| {
+                matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default()
+            && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE))
+            })
+            .count();
+        let named = names.iter().all(|name| output.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == name.as_str())));
+        (shadow, paper, named)
+    };
+    assert_eq!(paint(&mut app), (2, 2, true), "normal Preview casts both shadows by default");
+
+    app.run("prefs.set", json!({"key": "showArtboardShadows", "value": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "normal Preview still paints both named boards");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::Line);
+    assert_eq!(export(&mut app), before_export, "the same artwork exports with shadows off");
+
+    app.run("view.proofColors", json!({"on": true})).unwrap();
+    assert!(vectorcraft_render::proof::active_proof().is_some());
+    assert!(!vectorcraft_render::proof::overprint_preview_on());
+    assert_eq!(paint(&mut app).0, 2, "Proof Colors keeps both shadows with the preference off");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow);
+    app.run("view.proofColors", json!({"on": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "turning Proof Colors off restores normal Preview");
+
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(paint(&mut app).0, 0);
+    assert_eq!(super::artboards::border(&app, true), craft::ui::canvas::PageBorder::Line);
+    app.run("view.outline", json!({})).unwrap();
+    for mode in ["view.pixelPreview", "view.trimView"] {
+        app.run(mode, json!({})).unwrap();
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow, "{mode}");
+        app.run(mode, json!({})).unwrap();
+    }
+    for show in [false, true] {
+        app.run("prefs.set", json!({"key": "showArtboardShadows", "value": show})).unwrap();
+        app.run("view.overprintPreview", json!({"on": true})).unwrap();
+        assert_eq!(paint(&mut app).0, 0);
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::None);
+        app.run("view.overprintPreview", json!({"on": false})).unwrap();
+    }
+    assert_eq!(paint(&mut app), (2, 2, true), "turning the preference on restores normal Preview");
 }
 
 #[test]

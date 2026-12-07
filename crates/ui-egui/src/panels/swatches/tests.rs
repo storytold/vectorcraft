@@ -663,6 +663,50 @@ fn swatches_made_from_an_rgb_fill_stay_rgb_in_a_cmyk_document() {
     assert_eq!(stop_colors(&ocean), rgb_stops, "Alt-dropped on Ocean");
 }
 
+/// A gradient with a stop linked to a swatch, or a linked solid, dragged from another document onto the panel makes
+/// a swatch of the colors it showed there, without taking this document's swatch of the same name.
+#[test]
+fn a_linked_paint_dropped_from_another_document_keeps_its_colors() {
+    let mut app = app();
+    let ink = |app: &mut VectorcraftApp, hex: &str| app.run("swatch.new", json!({"name": "Ink", "color": hex, "global": true})).unwrap();
+    let red = Color::from_hex("#ff0000").unwrap();
+    ink(&mut app, "#ff0000");
+    let stops = json!([{"offset": 0, "color": "#ff0000", "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    let grad = crate::panels::current_paints(&app).0;
+    let Paint::Gradient(g) = &grad else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
+    let source = Some(app.session.active().unwrap().uid);
+    let gradient = PanelDrag::paint_from(grad.clone(), source);
+    let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+
+    // In its own document the stop stays linked to Ink.
+    dropped_below(&mut app, gradient.clone(), none());
+    let Paint::Gradient(own) = newest_swatch(&app).paint else { panic!("a gradient swatch: {}", app.ui.status) };
+    assert_eq!(own.gradient.stops[0].swatch.as_deref(), Some("Ink"), "a drop in its own document keeps the link");
+
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    ink(&mut app, "#0000ff");
+    let first_stop = |p: Paint| match p {
+        Paint::Gradient(g) => g.gradient.stops[0].clone(),
+        other => panic!("a gradient: {other:?}"),
+    };
+    dropped_below(&mut app, gradient.clone(), none());
+    let stop = first_stop(newest_swatch(&app).paint);
+    assert_eq!((stop.color.to_hex(), stop.swatch), (red.to_hex(), None), "the new swatch keeps red, unlinked: {}", app.ui.status);
+
+    dropped(&mut app, gradient, "Ocean", alt());
+    let stop = first_stop(doc(&app).swatch("Ocean").map(|w| w.paint.clone()).expect("Ocean"));
+    assert_eq!((stop.color.to_hex(), stop.swatch), (red.to_hex(), None), "Alt-dropped on Ocean");
+
+    dropped_below(&mut app, solid, none());
+    let made = newest_swatch(&app);
+    assert_ne!(made.name, "Ink", "a new swatch, not this document's Ink");
+    assert_eq!(made.paint.color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps red");
+    assert_eq!(doc(&app).swatch("Ink").and_then(|w| w.paint.color()).map(|c| c.to_hex()), Some("#0000ff".to_string()));
+}
+
 #[test]
 fn new_color_group_dialog_makes_a_group_from_swatches_or_artwork() {
     let mut app = app();

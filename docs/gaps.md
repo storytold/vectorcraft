@@ -960,7 +960,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Evidence:** Brazilian Portuguese catalog complete under the tests (menus, literals, messages; one|other plurals; #1914). Vietnamese catalog complete under the tests (menus, literals, messages; one plural form). Czech render-site bypasses reduced in file dialogs, diagnostics, preset names and contributor tooltips; gradient grammar and printer-mark context corrected (see [localization-parity.md](localization-parity.md)). Native review and the remaining missing-language work remain.
 
-- **Missing:** Arabic catalog and right-to-left layout; current gaps in other catalogs and native
+- **Missing:** right-to-left interface layout and native review for Arabic; current gaps in other catalogs and native
   review; Hindi wording/layout review. The web build fetches NanumGothic for Korean and Noto Sans
   Devanagari for Hindi and Noto Sans Gujarati for Gujarati when the interface needs them
   (`crates/text/web-fonts.txt`, `demand`).

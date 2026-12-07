@@ -1,6 +1,7 @@
-//! Gradient panel: the gradient thumbnail (its menu lists the document's gradient swatches and
-//! Save to Swatches), type buttons, the Fill/Stroke proxy, angle and aspect ratio fields with
-//! preset menus, Reverse, the gradient slider and the selected stop's fields.
+//! Gradient panel: the gradient thumbnail (drag it onto art or the Swatches panel; its menu lists
+//! the document's gradient swatches and Save to Swatches), type buttons, the Fill/Stroke proxy,
+//! angle and aspect ratio fields with preset menus, Reverse, the gradient slider and the selected
+//! stop's fields.
 //!
 //! The slider is the framework's gradient editor: click below the ramp to add a stop, drag a stop
 //! to move it (Alt drags a copy; Alt-dropping it on another stop swaps their colours), drag it off
@@ -510,6 +511,13 @@ pub(crate) fn dropped_link(app: &VectorcraftApp, params: &Value) -> Option<(Stri
     let (base, own) = d.swatch_link(name)?;
     let tint = params.get("tint").and_then(Value::as_f64).map_or(own, |t| (t / 100.0).clamp(0.0, 1.0) as f32);
     Some((base, tint))
+}
+
+/// The swatch link `drag` dropped on the slider gives a stop in the active document ([`dropped_link`]): none
+/// for a color linked to a swatch of another document, whose name may stand for another color here.
+fn drag_link(app: &VectorcraftApp, drag: &PanelDrag) -> Option<(String, f32)> {
+    let params = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts)))?;
+    dropped_link(app, &params)
 }
 
 /// Recolor the selected stop of the gradient behind the active proxy with `c`, as dropping the
@@ -1053,10 +1061,16 @@ fn srgba(c: &Color, opacity: f32) -> Srgba {
 }
 
 /// The Gradient Fill box (click: apply a gradient; Cmd/Ctrl-click: reset to the linear White,
-/// Black gradient) and, beside it, the menu of gradient swatches with Save to Swatches.
+/// Black gradient; drag: the gradient onto art or the Swatches panel, without its placement) and,
+/// beside it, the menu of gradient swatches with Save to Swatches.
 fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
     let first = g.gradient.stops.first().map_or(Srgba::BLACK, |s| srgba(&s.color, s.opacity));
-    let thumb = Swatch::new(tl!("Gradient Fill"), first).face(paint_face(g)).tooltip(tl!("Gradient Fill: click to apply")).show(ui);
+    let source = app.session.active().map(|st| st.uid);
+    let thumb = Swatch::new(tl!("Gradient Fill"), first)
+        .face(paint_face(g))
+        .tooltip(tl!("Gradient Fill: click to apply, drag onto art"))
+        .drag(Some(PanelDrag::paint_from(Paint::Gradient(Box::new(g.clone())), source)))
+        .show(ui);
     if thumb.clicked {
         if thumb.activation.is_some_and(|a| a.mods.cmd) {
             reset_to_linear_white_black(app);
@@ -1459,16 +1473,15 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());
         open_popover(app, request.index, at);
     }
-    // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked.
-    // Swatch rows held across File › Revert change no stop.
+    // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked,
+    // except when the color comes from another document. Swatch rows held across File › Revert change
+    // no stop.
+    let current = app.session.active().map(|st| (st.uid, st.reverts));
     if let Some((place, drag)) = &out.dropped
-        && !drag.stale_rows(app.session.active().map(|st| (st.uid, st.reverts)))
+        && !drag.stale_rows(current)
         && let Some(c) = drag.color()
     {
-        let link = match drag {
-            PanelDrag::Paint { params, .. } => dropped_link(app, params),
-            _ => None,
-        };
+        let link = drag_link(app, drag);
         let (on, offset) = match *place {
             StopDrop::OnStop(i) => (Some(i), 0.0),
             StopDrop::At(at) => (None, at),
