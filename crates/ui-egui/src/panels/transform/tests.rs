@@ -809,21 +809,98 @@ fn the_shear_field_takes_angles_from_minus_359_to_359() {
 /// rectangle as it is, record no undo step and put an error in the status bar.
 #[test]
 fn the_shear_field_shows_the_error_for_an_angle_with_no_shear() {
-    for typed in ["90", "-90", "270", "-270", "360", "400", "-400"] {
-        let (before, revision) = (shear_app().selection_box().unwrap(), 0);
-        let _ = revision;
-        let mut p = panel(shear_app());
-        let (rev, undo) = {
-            let app = p.app();
-            (app.session.active().unwrap().revision, app.session.doc().unwrap().history.undo.len())
-        };
-        p.type_into("Shear", typed);
-        let mut app = p.app();
-        assert!(!app.ui.status.is_empty(), "{typed}: an error shows");
-        assert_eq!(app.selection_box().unwrap(), before, "{typed}: nothing moved");
-        assert_eq!(app.session.active().unwrap().revision, rev, "{typed}: unchanged");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{typed}: no undo step");
+    for field in ["Shear", "Vertical Shear"] {
+        for typed in ["90", "-90", "270", "-270", "360", "400", "-400"] {
+            let mut app = shear_app();
+            let before = app.selection_box().unwrap();
+            let (revision, undo) = (app.session.active().unwrap().revision, undo_depth(&app));
+            let mut p = panel(app);
+            p.type_into(field, typed);
+            let mut app = p.app();
+            assert!(!app.ui.status.is_empty(), "{field} {typed}: an error shows");
+            assert_eq!(app.selection_box().unwrap(), before, "{field} {typed}: nothing moved");
+            assert_eq!(app.session.active().unwrap().revision, revision, "{field} {typed}: unchanged");
+            assert_eq!(undo_depth(&app), undo, "{field} {typed}: no undo step");
+        }
     }
+}
+
+/// An asymmetric path selected with the top-left reference point at (30, 40).
+fn vertical_shear_app() -> (VectorcraftApp, vectorcraft_doc::NodeId) {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"anchors": [{"x": 30, "y": 40}, {"x": 90, "y": 60}, {"x": 65, "y": 115}], "closed": true})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    (app, vectorcraft_doc::NodeId(id))
+}
+
+fn shear_vertices(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> Vec<Point> {
+    let node = app.session.doc().unwrap().doc.node(id).unwrap();
+    node.path_data().unwrap().subpaths[0].anchors.iter().map(|anchor| anchor.p).collect()
+}
+
+fn assert_vertical_shear(app: &VectorcraftApp, id: vectorcraft_doc::NodeId, before: &[Point], angle: f64) {
+    let after = shear_vertices(app, id);
+    let tangent = angle.to_radians().tan();
+    assert_eq!(after.len(), before.len());
+    for (got, start) in after.iter().zip(before) {
+        assert!((got.x - start.x).abs() < 1e-9);
+        assert!((got.y - start.y - (start.x - 30.0) * tangent).abs() < 1e-9);
+    }
+}
+
+/// Previews use the original reference even when a negative shear moves the bounding box's top.
+#[test]
+fn vertical_shear_previews_and_commits_about_the_selected_reference_point() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (typed, sign) in [("30", 1.0), ("-30", -1.0)] {
+        let (app, id) = vertical_shear_app();
+        let original = shear_vertices(&app, id);
+        let depth = undo_depth(&app);
+        let mut p = panel(app);
+        p.click_role("Vertical Shear", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text(typed);
+        p.frame();
+        {
+            let app = p.app();
+            assert_vertical_shear(&app, id, &original, 30.0 * sign);
+            assert_eq!(undo_depth(&app), depth);
+        }
+        p.type_text(".5");
+        p.key(Key::Enter, Modifiers::NONE);
+        let mut app = p.app();
+        assert_vertical_shear(&app, id, &original, 30.5 * sign);
+        assert!(!app.session.in_interaction());
+        assert_eq!(undo_depth(&app), depth + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shear_vertices(&app, id), original);
+    }
+}
+
+#[test]
+fn vertical_shear_alt_enter_copies_the_path_once() {
+    let (app, id) = vertical_shear_app();
+    let original = shear_vertices(&app, id);
+    let depth = undo_depth(&app);
+    let mut p = panel(app);
+    p.type_into_with("Vertical Shear", "-30", egui::Modifiers::ALT);
+    let mut app = p.app();
+    let [copy] = app.session.doc().unwrap().selection.objects.as_slice() else { panic!("expected one selected copy") };
+    let copy = *copy;
+    assert_ne!(copy, id);
+    assert_eq!(shear_vertices(&app, id), original);
+    assert_vertical_shear(&app, copy, &original, -30.0);
+    assert_eq!(undo_depth(&app), depth + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    let st = app.session.doc().unwrap();
+    assert!(st.doc.node(copy).is_none());
+    assert_eq!(st.selection.objects, [id]);
+    assert_eq!(shear_vertices(&app, id), original);
 }
 
 /// The Align to Pixel Grid checkbox turns the selected paths' pixel-aligned property on, shows a
