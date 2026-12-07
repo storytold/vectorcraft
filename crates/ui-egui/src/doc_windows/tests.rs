@@ -1451,8 +1451,8 @@ fn a_tab_transfer_whose_target_is_no_longer_current_drops_nothing_in_a_floating_
 /// pixel per point, as the canvas runs a queued one ([`crate::canvas::show_document`]).
 fn run_view(app: &mut VectorcraftApp, win: Win, command: craft::ui::canvas::ViewCommands) {
     app.before_view_command(win, command);
-    let target = crate::canvas::view_target(app, win);
     let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), 1.0);
+    let target = crate::canvas::view_target(app, win, &scheme);
     let scaling = app.ui_scaling();
     let Some(v) = view_mut(app, win) else { return };
     let mut cv = v.canvas(scaling, egui::Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0)));
@@ -1460,6 +1460,31 @@ fn run_view(app: &mut VectorcraftApp, win: Win, command: craft::ui::canvas::View
         v.set_canvas(&cv, scaling);
     }
     app.after_view_command(win, command);
+}
+
+/// Fit All in Window on a document of one artboard and nothing else shows the artboard as large as Fit Artboard
+/// does, also when that takes it past the device's 100 %: a small artboard, and one shown at print size.
+#[test]
+fn fit_all_zooms_a_lone_artboard_as_far_as_fit_artboard() {
+    use craft::ui::canvas::ViewCommands;
+    for print_ppi in [None, Some(150.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 150})).unwrap();
+        if let Some(ppi) = print_ppi {
+            app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": true})).unwrap();
+            app.set_screen_ppi(Some(ppi));
+        }
+        let win = crate::doc_windows::current(&app).unwrap();
+        run_view(&mut app, win, ViewCommands::FitArtboard);
+        let artboard = app.views[0].zoom;
+        run_view(&mut app, win, ViewCommands::ActualPixels);
+        let actual = app.views[0].zoom;
+        assert!(artboard > actual, "the artboard fits past 100 % ({print_ppi:?}): {artboard} against {actual}");
+        run_view(&mut app, win, ViewCommands::FitOnScreen);
+        let all = app.views[0].zoom;
+        assert!(all >= artboard, "Fit All shows the lone artboard as large as Fit Artboard ({print_ppi:?}): {all} against {artboard}");
+        assert!(all * 150.0 <= 400.0, "and all of it fits in the canvas ({print_ppi:?}): {all}");
+    }
 }
 
 /// #9051: an OS window's display is the one at the window's scale factor that covers most of it. A
