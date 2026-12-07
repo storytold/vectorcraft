@@ -198,13 +198,7 @@ impl Exporter<'_> {
                         swatch.map_or(separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source_cmyk(&color, intent))
                     }
                 };
-                let mut samples = vec![0; width as usize * height as usize * 4];
-                for (index, process) in Process::ALL.into_iter().enumerate() {
-                    let channel = separated.coverage_as(process.name(), &own, &equivalent);
-                    for (pixel, amount) in samples.as_chunks_mut::<4>().0.iter_mut().zip(channel) {
-                        pixel[index] = amount;
-                    }
-                }
+                let samples = separated.process_inks(&own, &equivalent).data;
                 // Profile conversion can change the ink endpoints without changing their hard edges.
                 let interpolate = interpolate && !crate::images::bilevel_coverage(&samples);
                 // Existing documents kept fallback values in the document's CMYK space.

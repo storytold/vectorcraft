@@ -202,11 +202,30 @@ impl Separated {
         }
     }
 
+    /// Interleave the four process plates, including spots that are printed as process inks.
+    pub fn process_inks(&self, own: &dyn Fn(&str) -> bool, equivalent: &dyn Fn(&InkPlate) -> [f32; 4]) -> Inks {
+        let mut data = vec![0; self.data_len() * 4];
+        for (index, plate) in PROCESS_PLATES.into_iter().enumerate() {
+            let channel = self.coverage_as(plate, own, equivalent);
+            for (pixel, amount) in data.as_chunks_mut::<4>().0.iter_mut().zip(channel) {
+                pixel[index] = amount;
+            }
+        }
+        Inks { width: self.width, height: self.height, data }
+    }
+
     /// [`Self::coverage_as`] as a grayscale PNG, black for solid ink and white for none, as a plate
     /// prints; `None` when it can't be written.
     pub fn plate_png(&self, plate: &str, own: &dyn Fn(&str) -> bool, equivalent: &dyn Fn(&InkPlate) -> [f32; 4]) -> Option<ImageBlob> {
-        let gray: Vec<u8> = self.coverage_as(plate, own, equivalent).into_iter().map(|v| 255 - v).collect();
-        let img = image::GrayImage::from_raw(self.width, self.height, gray)?;
+        self.coverage_png(self.coverage_as(plate, own, equivalent))
+    }
+
+    /// Encode one plate's coverage as grayscale, with black for solid ink.
+    pub fn coverage_png(&self, mut coverage: Vec<u8>) -> Option<ImageBlob> {
+        for v in &mut coverage {
+            *v = 255 - *v;
+        }
+        let img = image::GrayImage::from_raw(self.width, self.height, coverage)?;
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(ImageBlob::png(png))

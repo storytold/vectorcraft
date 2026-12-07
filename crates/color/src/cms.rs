@@ -853,9 +853,15 @@ impl Cms {
 
     /// A cached 3-D lookup table implementing [`Cms::proof_srgb`] for 8-bit pixels.
     pub fn proof_lut(&self, proof: &ProofSetup) -> Arc<ProofLut> {
+        let profile_id = |s: &Cms| match &s.cmyk {
+            CmykSpace::Icc(profile) => Some(profile.cache_id()),
+            _ => None,
+        };
+        let local_cmyk = profile_id(self);
+        let working_cmyk = profile_id(self.working_cms());
         let working = self.working.as_ref().map(|w| &w.settings);
         let key = format!(
-            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}",
+            "{:?}|{working:?}|{local_cmyk:?}|{working_cmyk:?}|{:?}|{:?}|{}|{}|{}",
             self.settings, proof.target, proof.intent, proof.simulate_paper, proof.preserve_numbers, proof.simulate_black
         );
         let mut cache = PROOF_CACHE.lock().unwrap_or_else(|e| e.into_inner());

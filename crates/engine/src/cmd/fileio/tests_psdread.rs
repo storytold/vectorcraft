@@ -360,6 +360,34 @@ fn a_raster_opacity_mask_on_a_spot_psd_preserves_its_named_inks() {
 }
 
 #[test]
+fn opening_a_spot_psd_uses_working_cmyk_and_placing_uses_document_cmyk() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::opening_a_spot_psd_uses_working_cmyk_and_placing_uses_document_cmyk") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let profile = cms::icc_bytes(cms::GENERIC_CMYK).unwrap();
+    let resources = [spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), resource(1039, b"", &profile)].concat();
+    let bytes = psd(1, 7, (1, 1), 8, 4, &[], &resources, &[], &raw(&[&[255], &[255], &[255], &[255], &[255], &[255], &[0]]));
+    let dir = vectorcraft_testkit::TempDir::new("psd-open-color");
+    let path = write_file(&dir, "profiled.psd", &bytes);
+    let mut s = Session::new();
+    s.execute("edit.colorSettings", &json!({"cmyk":cms::GENERIC_CMYK})).unwrap();
+    s.execute("document.open", &json!({"path":path})).unwrap();
+    let spot_color = |s: &Session| s.doc().unwrap().doc.swatch("TestBlue").unwrap().paint.color().unwrap();
+    let working = spot_color(&s);
+
+    s.execute("file.new", &json!({"width":24,"height":24,"colorMode":"cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk":cms::DEVICE_CMYK})).unwrap();
+    s.execute("file.place", &json!({"path":path,"link":true})).unwrap();
+    assert_ne!(spot_color(&s), working, "placing uses the assigned document profile");
+    s.execute("document.open", &json!({"path":path})).unwrap();
+    assert_eq!(spot_color(&s), working, "opening uses the new document's working space");
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.color_profiles.cmyk.is_none());
+    doc.visit_images(|_, im| assert_eq!(doc.image_blob(im).unwrap().cmyk_icc_profile().as_deref(), Some(&*profile)));
+}
+
+#[test]
 fn process_equivalents_are_mixed_in_the_spot_psds_embedded_profile() {
     use vectorcraft_color::{
         Color,

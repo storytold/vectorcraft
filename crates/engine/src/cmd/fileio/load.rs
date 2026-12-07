@@ -1,6 +1,7 @@
 //! `document.open`: every readable format into a new document.
 
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_geom::Affine;
 use vectorcraft_render::effects::pixel::LoadedTexture;
@@ -612,7 +613,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         // `layers: false`, its merged image opens. Layers that can't be read leave the merged image.
         "psd" | "psb" => {
             let ppi = super::ppi::resolution(bytes);
-            let spot_image = psd_spot_image(bytes, ppi);
+            let spot_image = psd_spot_image(bytes, ppi, &cms::working());
             let mut notes = vec![];
             let spot_image = match spot_image {
                 Ok(image) => image,
@@ -1274,7 +1275,7 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     if psdread::is_psd(bytes) {
-        return match psd_spot_image(bytes, ppi) {
+        return match psd_spot_image(bytes, ppi, &cms::active()) {
             Ok(Some(img)) => Ok(img),
             Ok(None) => psd_composite(bytes, ppi),
             Err(note) => psd_composite(bytes, ppi).map(|mut img| {
@@ -1526,9 +1527,9 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
 }
 
 /// A PSD's merged image with its named printing channels.
-pub(crate) fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>) -> std::result::Result<Option<RasterImage>, String> {
+pub(crate) fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, String> {
     let Some(psdread::SpotImage { plates, icc }) =
-        psdread::decode_spots(bytes, MAX_RASTER_ALLOC).map_err(|e| format!("{PSD_SPOTS_LEFT_OUT}: {e}"))?
+        psdread::decode_spots(bytes, MAX_RASTER_ALLOC, cms).map_err(|e| format!("{PSD_SPOTS_LEFT_OUT}: {e}"))?
     else {
         return Ok(None);
     };

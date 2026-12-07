@@ -670,7 +670,7 @@ pub(super) struct SpotImage<'a> {
 
 /// The process and spot plates of an 8-bit opaque RGB, grayscale or CMYK PSD or PSB. Keep spot
 /// amounts independently of the RGB preview and display solidity. CMYK samples keep their values.
-pub(super) fn decode_spots(bytes: &[u8], max_alloc: u64) -> Result<Option<SpotImage<'_>>, String> {
+pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, String> {
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
     let spots = spot_channels(&h)?;
@@ -689,7 +689,6 @@ pub(super) fn decode_spots(bytes: &[u8], max_alloc: u64) -> Result<Option<SpotIm
     }
     let raw = channel_data(r.rest(), &h, read, h.width as usize, true)?;
     let mut planes = raw.chunks_exact(pixels as usize);
-    let cms = cms::active();
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
     let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_embedded_cmyk(profile));
@@ -740,7 +739,7 @@ pub(super) fn decode_spots(bytes: &[u8], max_alloc: u64) -> Result<Option<SpotIm
             };
             equivalents.push((name.clone(), own));
             // The swatch is defined in the document's space.
-            if matches!(color, Color::Cmyk { .. }) { space.inks_in(&cms, &color, intent) } else { cms.to_cmyk(&color, intent) }
+            if matches!(color, Color::Cmyk { .. }) { space.inks_in(cms, &color, intent) } else { cms.to_cmyk(&color, intent) }
         } else {
             let own = cms.to_cmyk(&color, intent);
             if same_profile {

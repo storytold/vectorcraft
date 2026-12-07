@@ -355,7 +355,7 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
                 return Err(bad(cmd, "layers: a linked PSD file is placed as its flat image; leave link out or give link: false"));
             }
             embed = true;
-            match fileio::psd_spot_image(&src.bytes, fileio::ppi::resolution(&src.bytes)) {
+            match fileio::psd_spot_image(&src.bytes, fileio::ppi::resolution(&src.bytes), &vectorcraft_color::cms::active()) {
                 Ok(Some(img)) => {
                     let (sx, sy) = pt_per_px(img.ppi);
                     let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);

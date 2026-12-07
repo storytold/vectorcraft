@@ -131,6 +131,10 @@ impl IccProfile {
         Ok(Self { source: bytes.to_vec(), ..Self::from_profile(name, p)? })
     }
 
+    pub(super) fn cache_id(&self) -> u64 {
+        self.id
+    }
+
     pub(super) fn has_bytes(&self, bytes: &[u8]) -> bool {
         !self.source.is_empty() && self.source == bytes
     }
