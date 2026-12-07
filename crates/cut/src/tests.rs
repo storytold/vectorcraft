@@ -723,6 +723,24 @@ fn the_silhouette_region_taken_from_the_marks_is_rounded_out_to_reach_them() {
 }
 
 #[test]
+fn a_media_size_that_rounds_short_of_the_marks_is_refused() {
+    // The top-right corner's stroke reaches 200.22 mm across: a 200.22 mm media width fits it, but
+    // the region announced in 0.05 mm steps would end at 200.20 mm.
+    let marks = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.03).unwrap();
+    let sq = square(1, pt(50.0), pt(60.0), pt(10.0));
+    let with = |width: f64, length: f64| {
+        let limits = Limits { media_width_mm: Some(width), media_length_mm: Some(length), ..Limits::default() };
+        let options = Options { print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }), limits, ..Options::default() };
+        encode(&plan(&[&sq], &options).unwrap(), Language::Silhouette)
+    };
+    let [_, _, right, down] = marks.extent();
+    assert!(matches!(with(right, 300.0), Err(Error::PastLimits(e)) if e.contains("across") && e.contains("200.25")));
+    assert!(matches!(with(220.0, down), Err(Error::PastLimits(e)) if e.contains("along the feed")));
+    // A media size on the step that reaches the marks is taken.
+    assert!(with(200.25, 300.0).is_ok());
+}
+
+#[test]
 fn marks_read_back_a_rounding_error_short_of_the_least_span_are_taken() {
     let placed = Marks::on_page(MarkSystem::Silhouette, 61.0, 61.0, 10.0).unwrap();
     let short = |by: f64| {

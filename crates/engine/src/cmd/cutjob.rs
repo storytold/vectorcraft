@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Cut",
             [],
             None,
-            "{ids?: [object ids] (default: the selection), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000; unchecked when left out), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; travel starts at the language's origin, the bottom-left corner for hpgl, the top-left for gpgl and silhouette, and the first registration mark for silhouette with marks, and gpgl and silhouette end with a head-up move below the cut, counted in travel), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, warnings}",
+            "{ids?: [object ids] (default: the selection), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000; unchecked when left out), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, and the others are refused; travel starts at the language's origin, the bottom-left corner for hpgl, the top-left for gpgl and silhouette, and the first registration mark for silhouette with marks, and gpgl and silhouette end with a head-up move below the cut, counted in travel), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, warnings}",
             has_doc,
             preview
         ),
@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Cut File",
             [],
             None,
-            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: false (true to write over the file the document was read from when reading it left things out; refused otherwise), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, the only one with a mark search), generation?: \"legacy\"|\"cameo3\"|\"cameo4\" (cameo4; the Silhouette machine generation, silhouette only), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program, refusing a job whose coordinates, rounded to the language's units, fall outside mediaWidth or mediaLength; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
+            "{path?: the file to write (without it the bytes come back as dataBase64), acknowledgeLoss?: false (true to write over the file the document was read from when reading it left things out; refused otherwise), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, the only one with a mark search, and the others are refused), generation?: \"legacy\"|\"cameo3\"|\"cameo4\" (cameo4; the Silhouette machine generation, silhouette only), …the layout and cutting keys of cut.preview} writes the cut of the visible paths among the objects as a cutter program, refusing a job whose coordinates, rounded to the language's units, fall outside mediaWidth or mediaLength; changes nothing in the document. With registration marks the program searches for them before it cuts → {path?, dataBase64?, language, bytes, waitAtByte?: with registration marks, how many bytes go to the machine before it searches for them (a sender waits for the marks to be found before sending the rest), pathCount, cutLength: mm, seconds, warnings}",
             has_doc,
             export
         ),
@@ -224,6 +224,11 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply(layer, &ids, true))
 }
 
+/// Whether `paint` puts ink on the page: a solid color with some ink in it, at a tint above 0%.
+fn deposits_ink(paint: &Paint) -> bool {
+    matches!(paint, Paint::Solid { color, tint, .. } if *tint > 0.0 && color.to_cmyk().iter().any(|&ink| ink > 0.0))
+}
+
 /// Whether `appearance` or any of its fills and strokes has an effect.
 fn has_effects(appearance: &Appearance) -> bool {
     !appearance.effects.is_empty()
@@ -311,6 +316,14 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                         .appearance
                         .items
                         .iter()
+                        .any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && !deposits_ink(&f.paint)))
+                    {
+                        return Err(bad(cmd, "a registration mark must be painted with a color that prints ink, at a tint above 0%"));
+                    }
+                    if child
+                        .appearance
+                        .items
+                        .iter()
                         .any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.blend != BlendMode::Normal))
                     {
                         return Err(bad(cmd, "a registration mark's fill must use the Normal blending mode"));
@@ -339,6 +352,9 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                     }
                     if child.appearance.painted_strokes().any(|s| !matches!(s.paint, Paint::Solid { .. }) || s.opacity != 1.0) {
                         return Err(bad(cmd, "a registration mark must be painted with a solid color at full opacity"));
+                    }
+                    if child.appearance.painted_strokes().any(|s| !deposits_ink(&s.paint)) {
+                        return Err(bad(cmd, "a registration mark must be painted with a color that prints ink, at a tint above 0%"));
                     }
                     if child.appearance.painted_strokes().any(|s| s.blend != BlendMode::Normal) {
                         return Err(bad(cmd, "a registration mark's stroke must use the Normal blending mode"));
@@ -421,8 +437,9 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
-    let language = language(p, C)?;
+    let asked = language(p, C)?;
     let (plan, speed) = planned(s, p, C)?;
+    let language = job_language(asked, &plan, C)?;
     let to_doc = |&(x, y): &(f64, f64)| {
         let q = plan.to_document * vectorcraft_geom::Point::new(x, y);
         json!([round(q.x), round(q.y)])
@@ -449,13 +466,14 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.export";
-    let language = language(p, C)?;
+    let asked = language(p, C)?;
+    const NOT_SILHOUETTE: &str = "`generation` applies only to the \"silhouette\" language";
     let generation = match text_param(p, "generation", C)? {
-        None => Generation::Cameo4,
-        Some(_) if language != Language::Silhouette => return Err(bad(C, "`generation` applies only to the \"silhouette\" language")),
-        Some("legacy") => Generation::Legacy,
-        Some("cameo3") => Generation::Cameo3,
-        Some("cameo4") => Generation::Cameo4,
+        None => None,
+        Some(_) if asked.is_some_and(|l| l != Language::Silhouette) => return Err(bad(C, NOT_SILHOUETTE)),
+        Some("legacy") => Some(Generation::Legacy),
+        Some("cameo3") => Some(Generation::Cameo3),
+        Some("cameo4") => Some(Generation::Cameo4),
         Some(id) => return Err(bad(C, format!("`generation` must be \"legacy\", \"cameo3\" or \"cameo4\", not {id:?}"))),
     };
     let path = text_param(p, "path", C)?;
@@ -467,8 +485,12 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
     let (mut plan, speed) = planned(s, p, C)?;
+    let language = job_language(asked, &plan, C)?;
+    if generation.is_some() && language != Language::Silhouette {
+        return Err(bad(C, NOT_SILHOUETTE));
+    }
     let encoded = match language {
-        Language::Silhouette => vectorcraft_cut::encode_silhouette(&plan, generation),
+        Language::Silhouette => vectorcraft_cut::encode_silhouette(&plan, generation.unwrap_or(Generation::Cameo4)),
         _ => vectorcraft_cut::encode(&plan, language),
     }
     .map_err(|e| bad(C, e.to_string()))?;
@@ -537,11 +559,28 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
     Ok((plan, speed))
 }
 
-/// The cutter language `p` names, HP-GL when it names none.
-fn language(p: &Value, cmd: &str) -> Result<Language> {
+/// The cutter language `p` names, if any.
+fn language(p: &Value, cmd: &str) -> Result<Option<Language>> {
     match text_param(p, "language", cmd)? {
+        None => Ok(None),
+        Some(id) => {
+            Language::from_id(id).map(Some).ok_or_else(|| bad(cmd, format!("`language` must be \"hpgl\", \"gpgl\" or \"silhouette\", not {id:?}")))
+        }
+    }
+}
+
+/// The language `plan` is cut in: the one asked for, else Silhouette for a job with registration
+/// marks and HP-GL for one without. An error when a job with marks asks for a language that has no
+/// command that searches for them.
+fn job_language(asked: Option<Language>, plan: &Plan, cmd: &str) -> Result<Language> {
+    match asked {
+        None if plan.marks.is_some() => Ok(Language::Silhouette),
         None => Ok(Language::default()),
-        Some(id) => Language::from_id(id).ok_or_else(|| bad(cmd, format!("`language` must be \"hpgl\", \"gpgl\" or \"silhouette\", not {id:?}"))),
+        Some(language) if plan.marks.is_some() && language != Language::Silhouette => Err(bad(
+            cmd,
+            format!("registration marks need the \"silhouette\" language: {} has no command that searches for the marks", language.id()),
+        )),
+        Some(language) => Ok(language),
     }
 }
 

@@ -311,11 +311,35 @@ fn the_exported_program_searches_for_the_marks_before_it_cuts() {
     assert!(last.is_some_and(|c| c.starts_with("TB123,")), "{last:?} in {out}");
     assert!(String::from_utf8_lossy(after).contains("D"), "{out}");
     // HP-GL and plain GP-GL have no mark search.
-    assert!(s.execute("cut.export", &json!({"ids": [r]})).is_err());
+    assert!(s.execute("cut.export", &json!({"ids": [r], "language": "hpgl"})).is_err());
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "gpgl"})).is_err());
     // `generation` is for the Silhouette language only, and takes the generations it names.
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouette", "generation": "cameo9"})).is_err());
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouette", "generation": "legacy"})).is_ok());
+}
+
+#[test]
+fn a_marked_job_without_a_language_is_cut_and_previewed_in_silhouette() {
+    let mut s = session();
+    let (r, _) = marked_page(&mut s);
+    let out = s.execute("cut.export", &json!({"ids": [r], "generation": "cameo3"})).unwrap();
+    assert_eq!(out["language"], "silhouette", "{out}");
+    assert!(out["waitAtByte"].is_u64(), "{out}");
+    // The preview's travel starts at the first mark, as the Silhouette program does.
+    let omitted = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+    let silhouette = s.execute("cut.preview", &json!({"ids": [r], "language": "silhouette"})).unwrap();
+    assert_eq!(omitted, silhouette);
+    let start = point(&omitted["travel"][0][0]);
+    assert!((start.0 - pt(10.0)).abs() < 1e-3 && (start.1 - pt(10.0)).abs() < 1e-3, "{omitted}");
+    for language in ["hpgl", "gpgl"] {
+        let error = s.execute("cut.preview", &json!({"ids": [r], "language": language})).unwrap_err().to_string();
+        assert!(error.contains("need the \"silhouette\" language"), "{language}: {error}");
+    }
+    // A job without marks still defaults to HP-GL, which takes no `generation`.
+    let mut plain = session();
+    let l = id_of(&plain.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap());
+    assert_eq!(plain.execute("cut.export", &json!({"ids": [l]})).unwrap()["language"], "hpgl");
+    assert!(plain.execute("cut.export", &json!({"ids": [l], "generation": "cameo3"})).is_err());
 }
 
 #[test]
@@ -392,6 +416,10 @@ fn registration_marks_that_have_no_printed_appearance_are_refused() {
             json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#000000", "opacity": 0}, {"offset": 1, "color": "#000000", "opacity": 0}]}}),
             "a registration mark must be painted with a solid color at full opacity",
         ),
+        ("paint.setFill", 0, json!({"swatch": "[Registration]", "tint": 0}), "a color that prints ink"),
+        ("paint.setFill", 0, json!({"color": "#ffffff"}), "a color that prints ink"),
+        ("paint.setStroke", 1, json!({"swatch": "[Registration]", "tint": 0}), "a color that prints ink"),
+        ("paint.setStroke", 1, json!({"color": "#ffffff"}), "a color that prints ink"),
         ("layer.clippingMask.toggle", 3, json!({}), "layer has a clipping mask"),
         ("paint.setStroke", 0, json!({"color": "#000000"}), "square has a visible stroke"),
         ("paint.setFill", 1, json!({"color": "#000000"}), "corner has a visible fill"),

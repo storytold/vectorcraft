@@ -442,8 +442,25 @@ pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded,
         None => (plan.bounds_mm[2].max(0.0), plan.bounds_mm[3].max(0.0)),
     };
     // An extent taken from the cut and the marks is rounded out to the next 0.05 mm step, so the
-    // region the encoder announces reaches all of it. A media size given is announced as it is.
+    // region the encoder announces reaches all of it. A media size given is passed on as it is.
     let out = |mm: f64| ((mm * SU_PER_MM - EDGE_SLACK_MM).ceil() / SU_PER_MM).max(0.0);
+    // The encoder rounds a media size given to the nearest 0.05 mm step. When that step ends short
+    // of the printed marks, the machine does not reach them, and no step that reaches them fits on
+    // the media.
+    if let Some(m) = plan.marks {
+        let extent = m.extent();
+        let given = [(plan.media_width_mm, extent[2], "width", "across"), (plan.media_length_mm, extent[3], "length", "along the feed")];
+        for (media, reach, name, way) in given {
+            let Some(media) = media else { continue };
+            let announced = craft_plotter::gpgl::silhouette::su(media) as f64 / SU_PER_MM;
+            if announced < reach - EDGE_SLACK_MM {
+                return Err(Error::PastLimits(format!(
+                    "the registration marks reach {reach:.2} mm {way}, past the cutting region of {announced:.2} mm that the media's {name} of {media} mm rounds to in 0.05 mm steps: give a media {name} of at least {:.2} mm, or move the marks in",
+                    out(reach)
+                )));
+            }
+        }
+    }
     let setup = Setup {
         generation,
         area_down_mm: plan.media_length_mm.unwrap_or_else(|| out(down)),

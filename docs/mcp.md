@@ -13955,7 +13955,7 @@ before they are made. Every value is checked: one of the wrong type or out of ra
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it). The origin is the one `cut.export`
-writes in `language`: for `"hpgl"` (the default) the bottom-left corner its `y` is measured up from, for `"gpgl"` and
+writes in `language`: for `"hpgl"` (the default without registration marks) the bottom-left corner its `y` is measured up from, for `"gpgl"` and
 `"silhouette"` the media's top-left corner, and for `"silhouette"` with registration marks the first mark, which the
 machine measures from once it has found the marks. With `"gpgl"` or `"silhouette"` the travel also holds the closing
 move below the cut that `cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns
@@ -14019,7 +14019,7 @@ it, and deleting the marks or hiding the layer turns it off. The layer must hold
 open corners, each painted (the square filled with axis-aligned 5 mm sides, the corners drawn with three
 handle-free corner anchors forming two axis-aligned 20 mm arms pointing inward and a solid 0.5 mm stroke with no
 dashes, width profile or brush, within 0.01 mm), without effects, not a guide, with each painted fill of the square
-and painted stroke of a corner a solid color at full opacity, the mark and layer at full opacity, all in the Normal
+and painted stroke of a corner a solid color at full opacity that prints ink (not white, and not a 0% tint), the mark and layer at full opacity, all in the Normal
 blending mode, and neither with an enabled opacity mask. The top-right mark must stay level with the first mark,
 the bottom-left mark under it, and a fourth mark at the corner they make, which is where the machine searches for
 them. Anything else is an error, and so is a layer that does not print (Print off, or a template layer), a clipping
@@ -14035,11 +14035,14 @@ that reaches outside the marks is refused. Nothing on the
 marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null
 without marks.
 
-A print-and-cut job exports only as `language: "silhouette"`: HP-GL and plain GP-GL have no command that makes the
-machine search for the marks. The `"silhouette"` language writes the GP-GL dialect of Silhouette cutters through
+A print-and-cut job exports and previews only as `language: "silhouette"`, which is its default when `language` is
+left out: HP-GL and plain GP-GL have no command that makes the machine search for the marks, and are refused. The
+`"silhouette"` language writes the GP-GL dialect of Silhouette cutters through
 craft-plotter, in 0.05 mm steps, for the machine generation `generation` (`"legacy"`, `"cameo3"` or `"cameo4"`, the
 default; refused with another language). Without `mediaWidth` and `mediaLength`, the cutting region the program
-announces reaches the cut and the marks on the page, rounded out to the next 0.05 mm step. With marks, the setup is followed by the mark settings and the
+announces reaches the cut and the marks on the page, rounded out to the next 0.05 mm step. A `mediaWidth` or
+`mediaLength` given is announced rounded to the nearest 0.05 mm step, and a job is refused when that step ends short
+of the marks, naming the media size that reaches them. With marks, the setup is followed by the mark settings and the
 search
 (`TB123` for three marks, `TB124` for four, with the marks' span and the first mark's position, as the
 [inkscape-silhouette driver](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/silhouette/Graphtec.py)
