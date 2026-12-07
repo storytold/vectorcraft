@@ -34,10 +34,10 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_geom::{BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{BezPath, Point, Rect, Shape};
 use vectorcraft_text::{FontDb, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -894,7 +894,7 @@ impl TypeTool {
         // New type is set along General › Constrain Angle's axes (none at 0° or a whole turn): an
         // area's box measured along them, turned about its top-left corner, point type about its
         // first baseline's start.
-        let axes = vectorcraft_geom::constrain_axes(cx.constrain_angle);
+        let axes = craft_geom::constrain_axes(cx.constrain_angle);
         let back = axes.map(|a| a.inverse());
         let area = drag
             .map(|d| match back {
@@ -924,7 +924,7 @@ impl TypeTool {
             }
             None => json!({"x": at.x, "y": at.y, "text": ""}),
         };
-        if let Some(rotation) = vectorcraft_geom::constrain_rotation(cx.constrain_angle) {
+        if let Some(rotation) = craft_geom::constrain_rotation(cx.constrain_angle) {
             params["rotation"] = json!(rotation);
         }
         params["vertical"] = json!(vertical);

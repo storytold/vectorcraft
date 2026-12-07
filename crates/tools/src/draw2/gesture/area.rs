@@ -16,8 +16,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, Line, ParamCurve, PathData, PathEl, PathSeg, Point, SubPath};
 use vectorcraft_brush::Variation;
-use vectorcraft_geom::{Affine, BezPath, Line, ParamCurve, PathData, PathEl, PathSeg, Point, SubPath};
 use vectorcraft_pathops as po;
 use vectorcraft_pathops::{Cap, Join};
 
@@ -620,8 +620,8 @@ fn segments(path: &BezPath) -> Vec<(PathSeg, bool, bool)> {
                 continue;
             }
             PathEl::LineTo(p) => PathSeg::Line(Line::new(pen, p)),
-            PathEl::QuadTo(p1, p2) => PathSeg::Quad(vectorcraft_geom::kurbo::QuadBez::new(pen, p1, p2)),
-            PathEl::CurveTo(p1, p2, p3) => PathSeg::Cubic(vectorcraft_geom::CubicBez::new(pen, p1, p2, p3)),
+            PathEl::QuadTo(p1, p2) => PathSeg::Quad(craft_geom::kurbo::QuadBez::new(pen, p1, p2)),
+            PathEl::CurveTo(p1, p2, p3) => PathSeg::Cubic(craft_geom::CubicBez::new(pen, p1, p2, p3)),
             PathEl::ClosePath => {
                 if pen != start {
                     out.push((PathSeg::Line(Line::new(pen, start)), first, false));
@@ -697,7 +697,7 @@ fn capsule_span(line: Line, a: Point, b: Point, rad: f64) -> Option<(f64, f64)> 
     let len = e.hypot();
     if len > 0.0 {
         let u = e / len;
-        let n = vectorcraft_geom::Vec2::new(-u.y, u.x);
+        let n = craft_geom::Vec2::new(-u.y, u.x);
         let (mut s0, mut s1) = (f64::NEG_INFINITY, f64::INFINITY);
         for (at, rate, min, max) in [((p - a).dot(u), d.dot(u), 0.0, len), ((p - a).dot(n), d.dot(n), -rad, rad)] {
             if rate == 0.0 {

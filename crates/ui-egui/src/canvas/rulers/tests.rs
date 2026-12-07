@@ -3,9 +3,9 @@
 use craft::behavior::{Axis, GesturePhase};
 use craft::ui::canvas::GuideDrag;
 use craft::ui::runtime::env::Env;
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use super::{guide, scales, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;

@@ -581,7 +581,7 @@ fn format_options_list_the_save_options() {
 }
 
 /// The anchors of the first object in the native file at `path`.
-fn saved_anchors(path: &str) -> Vec<vectorcraft_geom::Point> {
+fn saved_anchors(path: &str) -> Vec<craft_geom::Point> {
     let d = vectorcraft_format::load(&std::fs::read(path).unwrap()).unwrap();
     let NodeKind::Path { path, .. } = &d.layers[0].children().unwrap()[0].kind else { panic!("not a path") };
     path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect()
@@ -664,7 +664,7 @@ fn a_ai_file_ignores_precision_as_save_does() {
 }
 
 /// The anchors of every path in `n` and the art it holds.
-fn all_anchors(n: &vectorcraft_doc::Node, out: &mut Vec<vectorcraft_geom::Point>) {
+fn all_anchors(n: &vectorcraft_doc::Node, out: &mut Vec<craft_geom::Point>) {
     if let NodeKind::Path { path, .. } = &n.kind {
         out.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)));
     }

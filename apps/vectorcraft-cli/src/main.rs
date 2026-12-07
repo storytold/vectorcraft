@@ -966,9 +966,9 @@ fn bench(args: &[String]) -> Result<(), String> {
     let doc = hl.session.doc().map_err(|e| e.to_string())?.doc.clone();
     let b = doc.artboards.first().map(|a| a.rect).ok_or("document has no artboard")?;
     let z = (w as f64 / b.width()).min(h as f64 / b.height()) * 0.95;
-    let view = vectorcraft_geom::Affine::translate((w as f64 / 2.0, h as f64 / 2.0))
-        * vectorcraft_geom::Affine::scale(z)
-        * vectorcraft_geom::Affine::translate(-b.center().to_vec2());
+    let view = craft_geom::Affine::translate((w as f64 / 2.0, h as f64 / 2.0))
+        * craft_geom::Affine::scale(z)
+        * craft_geom::Affine::translate(-b.center().to_vec2());
     let opts = vectorcraft_render::RenderOptions::default();
     outln!("{file}: {} nodes, {w}x{h}", doc.layers.iter().map(|l| l.count()).sum::<usize>());
     for threads in [vectorcraft_render::default_threads(), 0] {

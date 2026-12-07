@@ -1,9 +1,9 @@
 //! Trim at Crossings: the stretch at a point, the stretches a rectangle touches or a line crosses,
 //! one undo step, and what takes no part.
 
+use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, Selection};
-use vectorcraft_geom::{PathData, Point};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Stretches};
 
 use crate::Session;
@@ -208,7 +208,7 @@ fn locked_and_hidden_paths_are_not_trimmed_and_do_not_count_as_crossing() {
 fn a_path_of_two_subpaths_loses_the_stretch_on_the_subpath_under_the_point() {
     let mut s = session();
     // Lines of different lengths, so the places on one fall at other parameters than on the other.
-    let line_at = |x0: f64, x1: f64, y: f64| vectorcraft_geom::SubPath::polyline(&[Point::new(x0, y), Point::new(x1, y)], false);
+    let line_at = |x0: f64, x1: f64, y: f64| craft_geom::SubPath::polyline(&[Point::new(x0, y), Point::new(x1, y)], false);
     let two = s
         .edit("two", |d, _| {
             let layer = d.layers[0].id;
@@ -304,7 +304,7 @@ fn a_rectangle_over_too_many_paths_to_check_is_refused() {
         let layer = d.layers[0].id;
         for i in 0..7072 {
             let (x, y) = ((i % 100) as f64 * 3.0, (i / 100) as f64 * 3.0);
-            let sp = vectorcraft_geom::SubPath::polyline(&[Point::new(x, y), Point::new(x + 1.0, y)], false);
+            let sp = craft_geom::SubPath::polyline(&[Point::new(x, y), Point::new(x + 1.0, y)], false);
             let id = d.alloc_id();
             let top = d.node(layer).unwrap().children().unwrap().len();
             d.insert(Some(layer), top, vectorcraft_doc::Node::path(id, PathData::single(sp), Default::default()))?;
@@ -564,7 +564,7 @@ fn many_paths_far_from_the_trimmed_one_cost_no_crossing_search() {
         for i in 0..3000 {
             let x = (i % 100) as f64 * 3.0;
             let y = 1000.0 + (i / 100) as f64 * 3.0;
-            let sp = vectorcraft_geom::SubPath::polyline(
+            let sp = craft_geom::SubPath::polyline(
                 &[Point::new(x, y), Point::new(x + 5.0, y + 5.0), Point::new(x + 5.0, y), Point::new(x, y + 5.0)],
                 false,
             );
@@ -616,7 +616,7 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
 
 /// The ends of each red path the tool shows.
 fn highlighted(s: &mut Session, view: crate::ViewInfo) -> Vec<(Point, Point)> {
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     s.overlays(view)
         .into_iter()
         .filter_map(|o| match o {
@@ -661,7 +661,7 @@ fn hovering_with_the_tool_shows_the_stretch_its_click_removes() {
 }
 
 /// The red paths the tool shows.
-fn red(s: &mut Session, view: crate::ViewInfo) -> Vec<vectorcraft_geom::BezPath> {
+fn red(s: &mut Session, view: crate::ViewInfo) -> Vec<craft_geom::BezPath> {
     s.overlays(view)
         .into_iter()
         .filter_map(|o| match o {
@@ -673,14 +673,14 @@ fn red(s: &mut Session, view: crate::ViewInfo) -> Vec<vectorcraft_geom::BezPath>
 
 /// The length of every path in the first layer.
 fn total_length(s: &Session) -> f64 {
-    use vectorcraft_geom::kurbo::ParamCurveArclen;
+    use craft_geom::kurbo::ParamCurveArclen;
     stack(s).into_iter().flat_map(|id| path(s, id).to_bezpath().segments().collect::<Vec<_>>()).map(|seg| seg.arclen(1e-9)).sum()
 }
 
 /// `act` removes exactly the red paths shown before it: the paths lose their length, and nothing
 /// is left on the middle of any of them.
 fn removes_what_was_shown(s: &mut Session, view: crate::ViewInfo, act: &dyn Fn(&mut Session)) {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveArclen};
     let shown = red(s, view);
     assert!(!shown.is_empty());
     let shown_length: f64 = shown.iter().flat_map(|p| p.segments().collect::<Vec<_>>()).map(|seg| seg.arclen(1e-9)).sum();

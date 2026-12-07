@@ -364,16 +364,16 @@ impl Plan {
         self.media_length_mm.unwrap_or(self.bounds_mm[3])
     }
 
-    /// The DMPL job's `origin_down_mm`: craft-plotter puts the cut's lowest point that far above the
-    /// device origin, which is that far up from the bottom edge HP-GL measures from too.
-    fn dmpl_origin_down_mm(&self) -> f64 {
+    /// The HP-GL and DMPL job's `origin_down_mm`: craft-plotter puts the cut's lowest point that far
+    /// above the device origin, which is that far up from [`Plan::y_up_bottom_mm`].
+    fn y_up_origin_down_mm(&self) -> f64 {
         self.y_up_bottom_mm() - self.bounds_mm[3]
     }
 
-    /// The media `y` of `y` in DMPL device units, computed as craft-plotter's encoder does:
-    /// `(bottom - y) + origin_down_mm`, rounded to the 0.001 in step.
-    fn dmpl_y_units(&self, y: f64) -> f64 {
-        ((self.bounds_mm[3] - y + self.dmpl_origin_down_mm()) * craft_plotter::dmpl::UNITS_PER_MM).round()
+    /// The media `y` of `y` in HP-GL or DMPL device units (`per_mm` to the millimeter), computed as
+    /// craft-plotter's encoders do: `(bottom - y) + origin_down_mm`, then rounded.
+    fn y_up_units(&self, y: f64, per_mm: f64) -> f64 {
+        ((self.bounds_mm[3] - y + self.y_up_origin_down_mm()) * per_mm).round()
     }
 
     /// Seconds to cut the job in `language` when the head cuts and travels at `speed_mm_s`.
@@ -526,11 +526,11 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     }
     check_rounded(plan)?;
     match plan.language {
-        Language::Hpgl => Ok(hpgl(plan)),
+        Language::Hpgl => hpgl(plan),
         Language::Dmpl => {
             // DMPL measures `x` from the media's left edge, as HP-GL does: the job's offset across is
             // not written.
-            let job = craft_plotter::Job { origin_down_mm: plan.dmpl_origin_down_mm(), origin_right_mm: 0.0, ..plan.job.clone() };
+            let job = craft_plotter::Job { origin_down_mm: plan.y_up_origin_down_mm(), origin_right_mm: 0.0, ..plan.job.clone() };
             Ok((craft_plotter::dmpl::encode(&job)?, Vec::new()))
         }
         Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
@@ -621,7 +621,7 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
         // DMPL's `y` is rounded with the encoder's own operation order, which can round one step
         // differently from `from - y`.
         Language::Dmpl => match plan.media_length_mm {
-            Some(from) => (from - plan.dmpl_y_units(y0) / per_mm, from - plan.dmpl_y_units(y1) / per_mm),
+            Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
             None => (y0, y1),
         },
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
@@ -631,31 +631,29 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
     check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
 }
 
-/// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and
-/// `PDx,y,…;` along it, then `PU;` and `SP0;`, one command per line, 40 units to the millimeter.
-fn hpgl(plan: &Plan) -> (Program, Vec<String>) {
-    use craft_plotter::{Command, Framing};
+/// The plan's job as HP-GL, written by [`craft_plotter::hpgl::encode`]: `IN;` and `SP1;`, then
+/// `PUx,y;` to each path's start and `PDx,y,…;` along it, then `PU;` and `SP0;`, one command per
+/// line, 40 units to the millimeter. `y` is measured up from [`Plan::y_up_bottom_mm`]: the cut's
+/// lowest point, [`Plan::bounds_mm`]'s bottom, goes that far above the device origin. The job's
+/// origin offsets are not used. A warning when a written coordinate is past 32,767 units.
+fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
+    use craft_plotter::Command;
     const CLASSIC_RANGE: RangeInclusive<i64> = -32_768..=32_767;
     const PAST_CLASSIC_RANGE: &str =
         "the job has coordinates past 32,767 plotter units (about 819 mm) from the origin, which older HP-GL devices may not read";
-    let bottom = plan.y_up_bottom_mm();
-    let unit = |mm: f64| (mm * craft_plotter::hpgl::UNITS_PER_MM).round() as i64;
-    let mut past_classic_range = false;
-    let mut at = |&(x, y): &(f64, f64)| {
-        let (x, y) = (unit(x), unit(bottom - y));
-        past_classic_range |= !CLASSIC_RANGE.contains(&x) || !CLASSIC_RANGE.contains(&y);
-        format!("{x},{y}")
+    let job = craft_plotter::Job { origin_right_mm: 0.0, origin_down_mm: plan.y_up_origin_down_mm(), ..plan.job.clone() };
+    let program = craft_plotter::hpgl::encode(&job)?;
+    // The coordinates of `PUx,y;` and `PDx,y,…;`, as written.
+    let coordinates = |text: &str| {
+        let list = text.strip_prefix("PU").or_else(|| text.strip_prefix("PD")).and_then(|t| t.strip_suffix(';')).unwrap_or("");
+        list.split(',').filter_map(|n| n.parse::<i64>().ok()).collect::<Vec<_>>()
     };
-    let mut commands = vec![Command::Raw("IN;".into()), Command::Raw("SP1;".into())];
-    for path in &plan.toolpaths {
-        let Some((first, rest)) = path.split_first() else { continue };
-        commands.push(Command::Raw(format!("PU{};", at(first))));
-        commands.push(Command::Raw(format!("PD{};", rest.iter().map(&mut at).collect::<Vec<_>>().join(","))));
-    }
-    commands.push(Command::Raw("PU;".into()));
-    commands.push(Command::Raw("SP0;".into()));
+    let past_classic_range = program.commands.iter().any(|c| match c {
+        Command::Raw(text) => coordinates(text).iter().any(|n| !CLASSIC_RANGE.contains(n)),
+        _ => false,
+    });
     let warnings = if past_classic_range { vec![PAST_CLASSIC_RANGE.to_string()] } else { Vec::new() };
-    (Program { commands, framing: Framing::Newline, ..Program::default() }, warnings)
+    Ok((program, warnings))
 }
 
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {

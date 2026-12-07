@@ -19,10 +19,10 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
+use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 
 use crate::appearance::{AngleProfile, Appearance, AppearanceItem, Dash, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile};
 use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
@@ -405,7 +405,7 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
     let pairs = paired_samples(x.map(|p| p.points.as_slice()), y.map(|p| p.points.as_slice()), |f| read(x, f), |f| read(y, f), clean);
     // Whole turns that bring the two angles within half a turn of each other at the first position.
     let d0 = pairs.first().map_or(0.0, |&(_, a, b)| b - a);
-    let turns = vectorcraft_geom::normalize_deg(d0) - d0;
+    let turns = craft_geom::normalize_deg(d0) - d0;
     let value = |a: f64, b: f64| a + (b - a + turns) * t;
     // Both curves are straight between two positions; samples are added where the steps turn
     // through 90° or more between them, since `AngleProfile::from_samples` joins neighbours the
@@ -1063,11 +1063,11 @@ struct LiveRectParts {
 /// The parts of `s` when it is a live rectangle, with its radii as the lengths it draws.
 fn live_rect(s: &LiveShape) -> Option<LiveRectParts> {
     let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = s else { return None };
-    let base = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+    let base = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
     let resolved = crate::corners::resolve_stored_radii(&base, radii, *radii_relative);
-    let corners = vectorcraft_geom::corners::path_corners(&base);
+    let corners = craft_geom::corners::path_corners(&base);
     let mut drawn = [0.0; 4];
-    for (c, r) in corners.iter().zip(vectorcraft_geom::corners::fitted_radii(&corners, &resolved)) {
+    for (c, r) in corners.iter().zip(craft_geom::corners::fitted_radii(&corners, &resolved)) {
         if let Some(d) = drawn.get_mut(c.index) {
             *d = r;
         }
@@ -1550,8 +1550,8 @@ impl Spine {
             } else {
                 bp.curve_to(c.p1, c.p2, c.p3);
             }
-            vectorcraft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
-                if let vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) = el
+            craft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
+                if let craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) = el
                     && p.x.is_finite()
                     && p.y.is_finite()
                     && pts.last().is_none_or(|q| q.distance(p) > 1e-9)
@@ -1915,8 +1915,8 @@ impl SpreadLengths {
         } else {
             bp.curve_to(c.p1, c.p2, c.p3);
         }
-        vectorcraft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
-            if let vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) = el
+        craft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
+            if let craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) = el
                 && p.x.is_finite()
                 && p.y.is_finite()
             {
@@ -2371,7 +2371,7 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 mod tests {
     use super::*;
     use crate::appearance::Arrowhead;
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     #[test]
     fn clicked_start_points_pair_up() {
@@ -2409,10 +2409,10 @@ mod tests {
         let b = step.path_data().and_then(|p| p.bounds()).unwrap_or_default();
         let centers = [(b.x0 + r, b.y0 + r), (b.x1 - r, b.y0 + r), (b.x1 - r, b.y1 - r), (b.x0 + r, b.y1 - r)].map(|(x, y)| Point::new(x, y));
         let path = step.path_data().map(|p| p.to_bezpath()).unwrap_or_default();
-        let curves = path.segments().filter(|s| matches!(s, vectorcraft_geom::kurbo::PathSeg::Cubic(_))).count();
+        let curves = path.segments().filter(|s| matches!(s, craft_geom::kurbo::PathSeg::Cubic(_))).count();
         assert_eq!(curves, if r > 1e-9 { 4 } else { 0 }, "one arc per corner: {path:?}");
         for seg in path.segments() {
-            if let vectorcraft_geom::kurbo::PathSeg::Cubic(c) = seg {
+            if let craft_geom::kurbo::PathSeg::Cubic(c) = seg {
                 for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     let p = c.eval(u);
                     let d = centers.iter().map(|q| (p - *q).hypot()).fold(f64::INFINITY, f64::min);
@@ -2543,7 +2543,7 @@ mod tests {
     }
 
     fn key(x: f64) -> Arc<Node> {
-        Arc::new(Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()))
+        Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()))
     }
 
     #[test]
@@ -3268,7 +3268,7 @@ mod tests {
             assert!((got - want).abs() < 2e-3, "at {u}: {got} for {want}: {:?}", s.profile);
         }
         let rot = |t: f64, f: f64| stroke(&blend.at(t)).rotation.as_ref().map_or(0.0, |p| p.unwrapped_at(f));
-        assert!((vectorcraft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
+        assert!((craft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
         assert!((rot(0.5, 0.499) - rot(0.5, 0.501)).abs() < 1.0, "no jump where the key started: {:?}", stroke(&blend.at(0.5)).rotation);
     }
 
