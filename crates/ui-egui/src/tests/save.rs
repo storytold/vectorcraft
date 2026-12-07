@@ -843,6 +843,61 @@ fn a_change_after_a_background_save_wrote_the_file_is_asked_about() {
     assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
 }
 
+/// Another app that puts back the same bytes a File › Save wrote, after the write and before the
+/// app takes the save's result, does not make the next File › Save ask: the save records the digest
+/// of the bytes it wrote.
+#[test]
+fn the_same_bytes_put_back_after_a_background_save_are_not_asked_about() {
+    same_bytes_put_back("same-after-save", app_writing_in_line());
+}
+
+/// The same when the save streams the file as it encodes it, as the desktop's native saves do.
+#[test]
+fn the_same_bytes_put_back_after_a_streamed_save_are_not_asked_about() {
+    let mut app = app_writing_in_line();
+    app.services.save_stream = Some(std::sync::Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        let mut file = std::fs::File::create(p).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))?;
+        fill(&mut file).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))
+    }));
+    same_bytes_put_back("same-after-streamed-save", app);
+}
+
+/// Saves the document in place, puts the bytes it wrote back as a new file with a later
+/// modification time before the app takes the save's result, and saves again.
+fn same_bytes_put_back(name: &str, mut app: VectorcraftApp) {
+    let d = dir(name);
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let first = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    let wrote = std::fs::read(&path).unwrap();
+    let stamp = craft::platform::watch::FileStamp::at(std::path::Path::new(&path));
+    // Another app writes the same bytes as a new file.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &wrote).unwrap();
+    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    let restamped = craft::platform::watch::FileStamp::at(std::path::Path::new(&path));
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let saving = objects(&app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let after = objects_in(&path);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first.is_ok(), "the first save starts: {first:?}");
+    assert_ne!(restamped, stamp, "the file put back has another stamp");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(!asked, "no changed-on-disk question for the same bytes");
+    assert_eq!(after, Some(saving), "the save writes the file");
+}
+
 /// The number of objects in the document file at `path`; `None` when it can't be read.
 fn objects_in(path: &str) -> Option<usize> {
     vectorcraft_format::load(&std::fs::read(path).ok()?).ok().map(|d| d.node_count())

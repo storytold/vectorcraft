@@ -11,9 +11,11 @@ use craft::host::{FileFilter, PickRequest, Picked, Wake};
 #[cfg(not(target_arch = "wasm32"))]
 use craft::platform::watch::FileStamp;
 use craft::platform::watch::FileWatch;
+use craft::platform::watch::content_digest;
 use craft::ui::dialog::DialogId;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
+use sha2::{Digest as _, Sha256};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use super::export::file_url;
@@ -286,11 +288,41 @@ fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
     }
 }
 
+/// A written file's stamp, with the digest of the bytes written to it.
+#[cfg(not(target_arch = "wasm32"))]
+type Wrote = (FileStamp, Option<[u8; 32]>);
+
+/// `fill`, writing through a SHA-256 of the bytes it writes into `hash`, started again on each call.
+fn digesting_fill<'a>(
+    fill: &'a mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
+    hash: &'a mut Option<Sha256>,
+) -> impl FnMut(&mut dyn std::io::Write) -> std::io::Result<()> + 'a {
+    move |w| fill(&mut Digesting { inner: w, hash: hash.insert(Sha256::new()) })
+}
+
+/// A writer that hashes the bytes its inner writer takes.
+struct Digesting<'a> {
+    inner: &'a mut dyn std::io::Write,
+    hash: &'a mut Sha256,
+}
+
+impl std::io::Write for Digesting<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hash.update(buf.get(..n).unwrap_or(buf));
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A save's end: the flow is free again (and the watcher knows the new version of a file the
 /// document took), and the caller that waits for it is told, unless a question or a fallback picker
-/// goes on with it. `id` is the flow's write the save ran, if any, and `stamp` the written file's
-/// stamp, taken on the thread that wrote it: the watcher records that version, so a change made
-/// between the write and this call is asked about by the next save in place. When the save's
+/// goes on with it. `id` is the flow's write the save ran, if any, and `wrote` the written file's
+/// stamp, taken on the thread that wrote it, with the digest of the bytes written: the watcher records that version, so a change made between the write and this call is
+/// asked about by the next save in place, and the same bytes put back are not. When the save's
 /// file-access `scope` may not read the file, the stamp alone is recorded, without a digest.
 #[cfg(not(target_arch = "wasm32"))]
 fn finish(
@@ -299,8 +331,9 @@ fn finish(
     retargets: bool,
     scope: ScopeHandle,
     out: &Result<Value, String>,
-    (id, stamp): (Option<WriteId>, Option<FileStamp>),
+    (id, wrote): (Option<WriteId>, Option<Wrote>),
 ) {
+    let stamp = wrote.map(|(stamp, _)| stamp);
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
     let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
@@ -312,8 +345,18 @@ fn finish(
             let path = Path::new(if is_own { own.as_deref().unwrap_or(path) } else { path });
             let compare = if may_read(scope, path) { Compare::Bytes } else { Compare::StampOnly };
             match id {
-                Some(id) => flow.written_id_stamped(&mut app.saves.watch, id, uid, path, compare, stamp),
-                None if compare == Compare::Bytes => app.saves.watch.known_as(uid, path, stamp),
+                // With the digest of the bytes written, another app that puts the same bytes back
+                // before this call does not make the next save ask.
+                Some(id) => match wrote {
+                    Some((stamp, Some(digest))) => {
+                        flow.written_id_stamped_digest(&mut app.saves.watch, id, uid, path, compare, Some((stamp, digest)))
+                    }
+                    _ => flow.written_id_stamped(&mut app.saves.watch, id, uid, path, compare, stamp),
+                },
+                None if compare == Compare::Bytes => match wrote {
+                    Some((stamp, Some(digest))) => app.saves.watch.known_as_digest(uid, path, Some(stamp), digest),
+                    _ => app.saves.watch.known_as(uid, path, stamp),
+                },
                 None => app.saves.watch.known_stamp_only_as(uid, path, stamp),
             }
         }
@@ -1484,10 +1527,11 @@ fn write_plan(
     // The flow's write this save runs, if any: its result is reported by the write's id.
     #[cfg(not(target_arch = "wasm32"))]
     let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write);
-    // The written file's stamp, taken on the thread that wrote it.
+    // The written file's stamp, taken on the thread that wrote it, with the digest of the bytes
+    // written to it.
     #[cfg(not(target_arch = "wasm32"))]
     let (stamp, stamped) = {
-        let stamp = Arc::new(Mutex::new(None::<FileStamp>));
+        let stamp = Arc::new(Mutex::new(None::<Wrote>));
         (Arc::clone(&stamp), stamp)
     };
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
@@ -1541,18 +1585,43 @@ fn write_plan(
             let replaced = replaced_files(exists.as_ref(), path, &known, paths.iter().copied());
             (!replaced.is_empty()).then(|| json!({ "replaces": replaced }))
         };
+        // The digest of the bytes written to the document's file, taken as they are written.
+        let mut digest = None::<[u8; 32]>;
+        let mut note = |p: &str, d: Option<[u8; 32]>| {
+            if own_path.as_deref() == Some(p) {
+                digest = d;
+            }
+        };
         let r = match (save_stream, save_write, stream) {
-            (Some(stream), _, _) => job.write_streamed(&mut |p, fill| observed(p, stream(p, fill))),
-            (_, Some(write), _) => job.write_unless(check, |p, b| observed(p, write(p, b))),
-            (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| stream(p, fill).map_err(writer_error)),
-            _ => job.write_unless(check, |p, b| write(p, b).map_err(writer_error)),
+            (Some(stream), _, _) => job.write_streamed(&mut |p, fill| {
+                let mut hash = None;
+                let r = stream(p, &mut digesting_fill(fill, &mut hash));
+                note(p, hash.map(|h| h.finalize().into()));
+                observed(p, r)
+            }),
+            (_, Some(write), _) => job.write_unless(check, |p, b| {
+                note(p, Some(content_digest(b)));
+                observed(p, write(p, b))
+            }),
+            (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| {
+                let mut hash = None;
+                let r = stream(p, &mut digesting_fill(fill, &mut hash));
+                note(p, hash.map(|h| h.finalize().into()));
+                r.map_err(writer_error)
+            }),
+            _ => job.write_unless(check, |p, b| {
+                note(p, Some(content_digest(b)));
+                write(p, b).map_err(writer_error)
+            }),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let (Ok(v), Some(path)) = (&r, job.plan().path.as_deref())
             && v.get("replaces").is_none()
         {
-            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = FileStamp::at(Path::new(path));
+            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = FileStamp::at(Path::new(path)).map(|s| (s, digest));
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = digest;
         match r {
             // Nothing written: the file is as it was.
             Err(EngineError::Cancelled) => Ok(json!({ "cancelled": true })),
