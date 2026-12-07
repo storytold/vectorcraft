@@ -1152,6 +1152,65 @@ fn a_field_value_typed_before_the_selection_changes_does_not_reach_the_new_text(
     }
 }
 
+/// A value typed in the X, Leader or Align On field and not yet entered is dropped when Undo takes its text away
+/// and new text whose stop holds the same values takes the undone text's id: Enter then leaves the new text's stops
+/// as they were.
+#[test]
+fn a_field_value_typed_before_undo_does_not_reach_text_that_takes_the_undone_texts_id() {
+    use craft::ui::contract::Role;
+    for (label, role, typed) in [("X:", Role::SPIN_BUTTON, "70"), ("Leader:", Role::TEXT_INPUT, "-"), ("Align On:", Role::TEXT_INPUT, ",")] {
+        let (app, ids) = decimal_stops_app(1, &[40.0]);
+        let before = stops_of(&app, ids[0]);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        draft(&mut panel, label, role, typed);
+        let again = {
+            let mut app = panel.app();
+            // Undo the stops, then the text itself.
+            app.run("edit.undo", json!({})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            let id = app.run("text.create", json!({"x": 10, "y": 20, "text": "a\t1.5", "area": {"width": 300, "height": 60}})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("text.tabs.set", json!({"stops": [{"position": 40.0, "align": "decimal"}]})).unwrap();
+            id
+        };
+        assert_eq!(again, ids[0], "the new text takes the undone text's id");
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(stops_of(&panel.app(), again), before, "{label} {typed:?} typed before Undo, entered for the new text");
+    }
+}
+
+/// A value typed in the X, Leader or Align On field for text duplicated in a preview and not yet entered is dropped
+/// when canceling the preview takes the copy away and a new copy takes its id: Enter then leaves the new copy's
+/// stops as they were.
+#[test]
+fn a_field_value_typed_before_a_canceled_preview_does_not_reach_text_that_takes_the_copys_id() {
+    use craft::ui::contract::Role;
+    for (label, role, typed) in [("X:", Role::SPIN_BUTTON, "70"), ("Leader:", Role::TEXT_INPUT, "-"), ("Align On:", Role::TEXT_INPUT, ",")] {
+        let (mut app, ids) = decimal_stops_app(1, &[40.0]);
+        let before = stops_of(&app, ids[0]);
+        app.session.begin_interaction("Duplicate").unwrap();
+        app.session.preview("edit.duplicate", &json!({})).unwrap();
+        let copy = app.session.active().unwrap().selection.objects.clone();
+        assert!(copy.len() == 1 && copy[0].0 != ids[0], "the preview selects the copy");
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        draft(&mut panel, label, role, typed);
+        {
+            let mut app = panel.app();
+            let rollbacks = app.session.active().unwrap().rollbacks;
+            app.session.cancel_interaction().unwrap();
+            assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
+            app.run("edit.duplicate", json!({})).unwrap();
+            assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+        }
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(stops_of(&panel.app(), copy[0].0), before, "{label} {typed:?} typed before the preview was canceled, entered for the new copy");
+    }
+}
+
 /// A Leader value typed with two texts selected and not yet entered is dropped when the selection
 /// changes to the first text and a third one: the panel still shows the first text, but Enter
 /// would set every selected text's stops.

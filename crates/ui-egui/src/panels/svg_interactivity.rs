@@ -51,6 +51,11 @@ pub(crate) struct SvgInteractivityPanel {
     /// The event picked to edit ([`picked`] reads it).
     pub(crate) event: String,
     list_stamp: u64,
+    /// The history restore and rollback counts when the list last drew an open row menu.
+    menu_restores: Option<(u64, u64)>,
+    /// Part of the events list's id: it advances to close a row menu that was open when Undo, Redo
+    /// or a rollback ran.
+    list_epoch: u64,
 }
 
 /// The panel's values: whether there are targets, and their events (`None` where they differ).
@@ -58,7 +63,12 @@ pub(crate) struct SvgInteractivityPanel {
 pub(crate) struct Info {
     has: bool,
     events: Option<Vec<(String, String)>>,
+    /// The JavaScript field's id: the drawing generation, history restores and rollbacks, and the targets.
     script_target: Option<egui::IdSalt>,
+    /// The events list's id: the drawing generation and the targets.
+    events_target: Option<egui::IdSalt>,
+    /// The document's history restore and rollback counts.
+    restores: (u64, u64),
 }
 
 /// What [`info`] was read for: drawing (uid and File Revert count), revision, and selected objects.
@@ -85,6 +95,7 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Info {
     }
     let Some(st) = app.session.active() else { return Info::default() };
     let key = ((st.uid, st.reverts), st.revision, st.selection.objects.clone());
+    let restores = (st.history_restores, st.rollbacks);
     let r = app.session.execute("svgInteractivity.info", &json!({})).unwrap_or_default();
     let events = r["events"]
         .as_array()
@@ -93,8 +104,12 @@ pub(crate) fn info(app: &mut VectorcraftApp) -> Info {
     targets.sort_unstable();
     let has = !targets.is_empty();
     // The editor's draft belongs to this drawing generation and its targets, independent of selection order.
-    let script_target = has.then(|| egui::IdSalt::new((key.0, targets)));
-    let v = Info { has, events, script_target };
+    // Undo, Redo and other rollbacks start a new generation: after one, a node id can name another object.
+    let script_target = has.then(|| egui::IdSalt::new((key.0, restores, &targets)));
+    // The events list holds no typed value, so it keeps its keyboard position across Undo and Redo;
+    // `show` closes a row menu that was open across them.
+    let events_target = has.then(|| egui::IdSalt::new((key.0, &targets)));
+    let v = Info { has, events, script_target, events_target, restores };
     app.canvas.svg_info = Some((key, v.clone()));
     v
 }
@@ -145,6 +160,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let has_doc = document.is_some();
     let can_clear = clearable(&info);
     let listed = events.iter().any(|(e, _)| e == event);
+    let state = &mut app.ui.svg_interactivity_panel;
+    // After Undo, Redo or a rollback a node id can name another object, so a row menu open across one closes.
+    if state.menu_restores.is_some_and(|r| r != info.restores) {
+        state.list_epoch = state.list_epoch.wrapping_add(1);
+    }
+    let epoch = state.list_epoch;
+    // Whether the drawn list has a row menu open; `None` while the list is not drawn.
+    let mut menu_open = None;
     Stack::new()
         .fill()
         .footer(|ui, _| {
@@ -165,7 +188,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let selection = if listed { Selection::single(event.to_string()) } else { Default::default() };
             let mut list = List::<String>::new(tl!("Events"))
                 // Keep each row menu with the drawing and artwork it was opened for.
-                .id(ui.scope_id().with(("svg-events", document, info.script_target)))
+                .id(ui.scope_id().with(("svg-events", document, info.events_target, epoch)))
                 .select(SelectMode::Single)
                 .arrows_select(true)
                 .deletable(true)
@@ -201,6 +224,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             // `list.menu` is `None` once its row leaves the list.
+            menu_open = Some(list.menu.is_some());
             if let Some(request) = list.menu {
                 let key = request.key.clone();
                 Menu::context(request.key, &list.response).show(ui, |ui, _| {
@@ -216,6 +240,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
             }
         });
+    if let Some(open) = menu_open {
+        app.ui.svg_interactivity_panel.menu_restores = open.then_some(info.restores);
+    }
     if let Some(e) = pick {
         let state = &mut app.ui.svg_interactivity_panel;
         state.event = e;
@@ -400,6 +427,70 @@ mod tests {
             assert_eq!(events(&panel), json!([{"event": SVG_EVENTS[0], "script": "fresh();"}]));
             assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1, "a fresh edit still submits normally");
         }
+    }
+
+    /// A script typed and not yet entered is dropped when Undo takes its object away and a new
+    /// object takes the undone object's id: Enter then gives the new object no event.
+    #[test]
+    fn an_unfinished_script_does_not_reach_an_object_that_takes_an_undone_objects_id() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let id = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
+        let mut panel = Panel::new(app, show);
+        let field = caption("JavaScript:");
+        let multiline = craft::ui::contract::Role::MULTILINE_TEXT_INPUT;
+        panel.click_role(field, multiline);
+        panel.type_text("stale();");
+        {
+            let mut app = panel.app();
+            let restores = app.session.active().unwrap().history_restores;
+            app.run("edit.undo", json!({})).unwrap();
+            assert!(app.session.active().unwrap().history_restores > restores, "Undo advances the history restore count");
+            let again = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
+            assert_eq!(again, id, "the new object takes the undone object's id");
+            run(&mut app, "select.set", json!({"ids": [again]}));
+        }
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(
+            run(&mut panel.app(), "svgInteractivity.info", json!({}))["events"],
+            json!([]),
+            "stale(); typed before Undo, entered for the new object"
+        );
+    }
+
+    /// A script typed for an object duplicated in a preview and not yet entered is dropped when
+    /// canceling the preview takes the copy away and a new copy takes its id: Enter then gives the
+    /// new copy no event.
+    #[test]
+    fn an_unfinished_script_does_not_reach_a_copy_that_takes_a_canceled_previews_copy_id() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let id = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
+        app.session.begin_interaction("Duplicate").unwrap();
+        app.session.preview("edit.duplicate", &json!({})).unwrap();
+        let copy = app.session.active().unwrap().selection.objects.clone();
+        assert!(copy.len() == 1 && copy[0].0 != id, "the preview selects the copy");
+        let mut panel = Panel::new(app, show);
+        let field = caption("JavaScript:");
+        let multiline = craft::ui::contract::Role::MULTILINE_TEXT_INPUT;
+        panel.click_role(field, multiline);
+        panel.type_text("stale();");
+        {
+            let mut app = panel.app();
+            let rollbacks = app.session.active().unwrap().rollbacks;
+            app.session.cancel_interaction().unwrap();
+            assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
+            app.run("edit.duplicate", json!({})).unwrap();
+            assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+        }
+        panel.frame();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(
+            run(&mut panel.app(), "svgInteractivity.info", json!({}))["events"],
+            json!([]),
+            "stale(); typed before the preview was canceled, entered for the new copy"
+        );
     }
 
     #[test]
@@ -626,6 +717,64 @@ mod tests {
         run(&mut panel.app(), "select.set", first);
         panel.frame();
         assert!(!panel.shows_role(item, role), "the old menu stays closed on return");
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item), "the row can open a fresh menu");
+    }
+
+    /// A row menu open when Undo takes its object away closes when a new object with the same id
+    /// and the same event takes its place.
+    #[test]
+    fn row_menu_closes_when_a_new_object_takes_an_undone_objects_id() {
+        let item = tl!("Remove Event");
+        let role = craft::ui::contract::Role::MENU_ITEM;
+        let rectangle = json!({"x": 0, "y": 0, "width": 50, "height": 50});
+        let onclick = json!({"event": "onclick", "script": "1;"});
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let id = run(&mut app, "shape.rectangle", rectangle.clone())["id"].clone();
+        run(&mut app, "svgInteractivity.setEvent", onclick.clone());
+        let mut panel = Panel::new(app, show);
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item));
+        {
+            let mut app = panel.app();
+            app.run("edit.undo", json!({})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(run(&mut app, "shape.rectangle", rectangle)["id"], id, "the new object takes the undone object's id");
+            run(&mut app, "svgInteractivity.setEvent", onclick);
+        }
+        panel.frame();
+        assert!(panel.shows("onclick: 1;"));
+        assert!(!panel.shows_role(item, role), "the menu opened for the undone object closes");
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item), "the row can open a fresh menu");
+    }
+
+    /// A row menu open for a copy made in a preview closes when canceling the preview takes the copy
+    /// away and a new copy with the same id and the same event takes its place.
+    #[test]
+    fn row_menu_closes_when_a_new_copy_takes_a_canceled_previews_copy_id() {
+        let item = tl!("Remove Event");
+        let role = craft::ui::contract::Role::MENU_ITEM;
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}));
+        run(&mut app, "svgInteractivity.setEvent", json!({"event": "onclick", "script": "1;"}));
+        app.session.begin_interaction("Duplicate").unwrap();
+        app.session.preview("edit.duplicate", &json!({})).unwrap();
+        let copy = app.session.active().unwrap().selection.objects.clone();
+        let mut panel = Panel::new(app, show);
+        panel.secondary_click("onclick: 1;");
+        assert!(panel.menu_item_enabled(item));
+        {
+            let mut app = panel.app();
+            app.session.cancel_interaction().unwrap();
+            app.run("edit.duplicate", json!({})).unwrap();
+            assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+        }
+        panel.frame();
+        assert!(panel.shows("onclick: 1;"));
+        assert!(!panel.shows_role(item, role), "the menu opened for the canceled copy closes");
         panel.secondary_click("onclick: 1;");
         assert!(panel.menu_item_enabled(item), "the row can open a fresh menu");
     }
