@@ -924,6 +924,1245 @@ fn a_selection_command_during_a_panel_preview_replays_as_the_preview_ends() {
     }
 }
 
+/// A grid view command run from outside a panel's live preview, after a selection command, changes
+/// the snapshot the preview starts from and still runs inside the preview: the journal holds it, so
+/// a replay shows the grid and the active plane the live session shows, and moves the same object,
+/// however the preview ends.
+#[test]
+fn a_grid_view_command_during_a_panel_preview_replays_as_the_preview_ends() {
+    use crate::cmd::distortcmds::grid_of;
+    let view = |s: &Session| {
+        let g = grid_of(&s.doc().unwrap().doc);
+        (g.visible, g.plane.id())
+    };
+    for (command, params) in [("perspective.grid.show", json!({"visible": true})), ("perspective.plane.set", json!({"plane": "ground"}))] {
+        for end in [PanelEnd::Commit, PanelEnd::Cancel, PanelEnd::PreviewAgain] {
+            let at = format!("{command} {end:?}");
+            let mut was = None;
+            let (s, start) = panel_rotate_with(end, |s, _, other| {
+                was = Some(view(s));
+                s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+                s.execute(command, &params).unwrap();
+                assert!(s.in_interaction(), "{at}: the preview goes on");
+            });
+            assert_ne!(Some(view(&s)), was, "{at}: the command changes the grid's view");
+            let replayed = assert_replays_the_same(&s, start, &at);
+            assert_eq!(view(&replayed), view(&s), "{at}: journal {:?}", journaled(&s, start));
+        }
+    }
+}
+
+/// A grid view command in a panel interaction without a preview keeps the grid visible without
+/// adding an undo step, and its journal replays the same view.
+#[test]
+fn a_grid_view_command_in_a_panel_interaction_without_a_preview_adds_no_undo_step() {
+    use crate::cmd::distortcmds::grid_of;
+    let (mut s, _, _) = two_squares(true);
+    let steps = s.doc().unwrap().history.undo.len();
+    let start = s.journal.len();
+    s.begin_interaction("Rotate").unwrap();
+    s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "the commit adds no undo step");
+    assert!(grid_of(&s.doc().unwrap().doc).visible, "the grid shows");
+    let replayed = assert_replays_the_same(&s, start, "grid view without a preview");
+    assert!(grid_of(&replayed.doc().unwrap().doc).visible, "the replay shows the grid; journal {:?}", journaled(&s, start));
+}
+
+/// A stored grid's visibility preview keeps the grid shown without taking an undo step from the artwork,
+/// and its journal replays the same document and history before and after Undo.
+#[test]
+fn a_grid_view_preview_adds_no_undo_step() {
+    assert_grid_view_preview_adds_no_undo_step(false);
+}
+
+/// A kept batch with one stored grid visibility preview keeps the grid shown without an undo step,
+/// and its journal replays the same document and history before and after Undo.
+#[test]
+fn a_kept_batch_with_only_a_grid_view_preview_adds_no_undo_step() {
+    assert_grid_view_preview_adds_no_undo_step(true);
+}
+
+/// Commit a grid visibility preview directly or in a kept batch and compare its journal replay.
+fn assert_grid_view_preview_adds_no_undo_step(batch: bool) {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, target, _) = two_squares(true);
+    s.execute("perspective.grid.set", &json!({})).unwrap();
+    s.doc_mut().unwrap().history.undo.clear();
+    let start = s.journal.len();
+    let before = s.doc().unwrap().doc.bounds_of(&[target], false);
+    assert!(!grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: the grid starts hidden");
+    s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    let moved = s.doc().unwrap().doc.bounds_of(&[target], false);
+    assert_ne!(moved, before, "batch {batch}: the artwork edit moves the square");
+    let steps = s.doc().unwrap().history.undo.len();
+    assert_eq!(steps, 1, "batch {batch}: the artwork edit records one undo step");
+    if batch {
+        s.execute("command.batch", &json!({"inside": 1, "commands": [{"command": "perspective.grid.show", "params": {"visible": true}}]})).unwrap();
+    } else {
+        s.begin_interaction("Show Perspective Grid").unwrap();
+        s.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+        s.commit_interaction().unwrap();
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "batch {batch}: keeping the preview adds no undo step");
+    assert_eq!(s.doc().unwrap().doc.bounds_of(&[target], false), moved, "batch {batch}: keeping the preview preserves the moved square");
+    assert!(grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: keeping the preview shows the grid");
+    for undone in [false, true] {
+        if undone {
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.bounds_of(&[target], false), before, "batch {batch}: Undo restores the square");
+            assert!(grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: Undo keeps the grid shown");
+            assert_eq!(s.doc().unwrap().history.undo.len(), 0, "batch {batch}: Undo consumes the artwork step");
+        }
+        let mut replayed = Session::new();
+        for (id, params) in s.journal.iter().take(start) {
+            replayed.replay(id, params).unwrap();
+        }
+        replayed.doc_mut().unwrap().history.undo.clear();
+        replay_from(&s, start, &mut replayed);
+        let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+        assert!(again.doc == live.doc, "batch {batch}, undone {undone}: replay restores the same document");
+        assert_eq!(grid_of(&again.doc), grid_of(&live.doc), "batch {batch}, undone {undone}: replay restores the same grid");
+        assert_eq!(again.history.undo.len(), live.history.undo.len(), "batch {batch}, undone {undone}: replay keeps the same undo depth");
+    }
+}
+
+/// An unchanged hidden grid preview preserves the artwork undo step and replays with the same history.
+#[test]
+fn an_unchanged_grid_visibility_preview_adds_no_undo_step() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, target, _) = two_squares(true);
+    s.execute("perspective.grid.set", &json!({"visible": false})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    for session in [&mut s, &mut replayed] {
+        session.doc_mut().unwrap().history.undo.clear();
+    }
+    let start = s.journal.len();
+    let before = s.doc().unwrap().doc.bounds_of(&[target], false);
+    s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1);
+    s.begin_interaction("Hide Perspective Grid").unwrap();
+    s.preview("perspective.grid.show", &json!({"visible": false})).unwrap();
+    s.commit_interaction().unwrap();
+    replay_from(&s, start, &mut replayed);
+    for session in [&s, &replayed] {
+        assert_eq!(session.doc().unwrap().history.undo.len(), 1, "the preview preserves the artwork undo step");
+        assert!(!grid_of(&session.doc().unwrap().doc).visible);
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    for session in [&mut s, &mut replayed] {
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.doc().unwrap().doc.bounds_of(&[target], false), before, "Undo restores the artwork");
+        assert_eq!(session.doc().unwrap().history.undo.len(), 0);
+    }
+}
+
+/// A grid definition after preview lock toggles keeps its undo step and replays the same unlocked snapshot.
+#[test]
+fn a_grid_lock_definition_after_preview_toggles_remains_undoable() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, _) = two_squares(true);
+    s.execute("perspective.grid.set", &json!({"locked": false})).unwrap();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    for session in [&mut s, &mut replayed] {
+        session.doc_mut().unwrap().history.undo.clear();
+    }
+    let start = s.journal.len();
+    s.execute(
+        "command.batch",
+        &json!({"inside": 3, "commands": [
+            {"command": "perspective.grid.lock", "params": {"on": true}},
+            {"command": "perspective.grid.lock", "params": {"on": false}},
+            {"command": "perspective.grid.set", "params": {"locked": true}}
+        ]}),
+    )
+    .unwrap();
+    replay_from(&s, start, &mut replayed);
+    for session in [&s, &replayed] {
+        assert_eq!(session.doc().unwrap().history.undo.len(), 1, "the definition records one undo step");
+        assert!(grid_of(&session.doc().unwrap().doc).locked);
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+    for session in [&mut s, &mut replayed] {
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert!(!grid_of(&session.doc().unwrap().doc).locked, "Undo restores the unlocked grid");
+        assert_eq!(session.doc().unwrap().history.undo.len(), 0);
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+}
+
+/// Committing a default grid definition stores a grid and adds one undo step, as journal replay does.
+#[test]
+fn committing_a_default_grid_definition_adds_an_undo_step() {
+    use vectorcraft_tools::distort::perspective;
+
+    let (mut s, _, _) = two_squares(true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    for session in [&mut s, &mut replayed] {
+        Arc::make_mut(&mut session.doc_mut().unwrap().doc).unknown.remove(perspective::DOC_KEY);
+        assert!(session.doc().unwrap().doc.unknown.get(perspective::DOC_KEY).is_none(), "the document starts without a stored grid");
+    }
+    let start = s.journal.len();
+    let steps = s.doc().unwrap().history.undo.len();
+    let replay_steps = replayed.doc().unwrap().history.undo.len();
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(s.doc().unwrap().doc.unknown.get(perspective::DOC_KEY).is_some(), "the commit stores the default grid definition");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "storing the default definition adds one undo step");
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().history.undo.len(), replay_steps + 1, "replay adds one undo step for the definition");
+    assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len(), "live and replay have the same undo depth");
+    assert!(replayed.doc().unwrap().doc == s.doc().unwrap().doc, "live and replay store the same document");
+}
+
+/// A panel grid lock definition adds one undo step and Undo unlocks it, matching journal replay.
+#[test]
+fn committing_a_grid_lock_definition_adds_an_undo_step() {
+    use crate::cmd::distortcmds::grid_of;
+
+    for replace in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        s.execute("perspective.grid.set", &json!({"locked": false})).unwrap();
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        let start = s.journal.len();
+        let steps = s.doc().unwrap().history.undo.len();
+        s.begin_interaction("Define Perspective Grid").unwrap();
+        if replace {
+            s.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+        }
+        s.preview("perspective.grid.set", &json!({"locked": true})).unwrap();
+        s.commit_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        for session in [&s, &replayed] {
+            assert_eq!(session.doc().unwrap().history.undo.len(), steps + 1, "replace {replace}: the lock definition adds one undo step");
+            assert!(grid_of(&session.doc().unwrap().doc).locked, "replace {replace}: the committed grid is locked");
+        }
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "replace {replace}: replay matches the committed definition");
+        let undo_start = s.journal.len();
+        s.execute("edit.undo", &json!({})).unwrap();
+        replay_from(&s, undo_start, &mut replayed);
+        for session in [&s, &replayed] {
+            assert!(!grid_of(&session.doc().unwrap().doc).locked, "replace {replace}: Undo restores the unlocked definition");
+            assert_eq!(session.doc().unwrap().history.undo.len(), steps, "replace {replace}: Undo consumes the definition step");
+        }
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "replace {replace}: replay matches the document after Undo");
+    }
+}
+
+/// Undo restores both spacing and lock from a committed panel definition, matching journal replay.
+#[test]
+fn undoing_a_grid_definition_restores_spacing_and_lock() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, _) = two_squares(true);
+    s.execute("perspective.grid.set", &json!({"locked": false})).unwrap();
+    let before = grid_of(&s.doc().unwrap().doc);
+    let steps = s.doc().unwrap().history.undo.len();
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    let start = s.journal.len();
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"cell": before.cell * 2.0, "locked": true})).unwrap();
+    s.commit_interaction().unwrap();
+    replay_from(&s, start, &mut replayed);
+    for session in [&s, &replayed] {
+        let grid = grid_of(&session.doc().unwrap().doc);
+        assert_ne!(grid.cell, before.cell, "the committed definition changes spacing");
+        assert!(grid.locked, "the committed definition locks the grid");
+        assert_eq!(session.doc().unwrap().history.undo.len(), steps + 1, "the definition adds one undo step");
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "replay matches the committed spacing and lock definition");
+    let undo_start = s.journal.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    replay_from(&s, undo_start, &mut replayed);
+    for session in [&s, &replayed] {
+        let grid = grid_of(&session.doc().unwrap().doc);
+        assert_eq!(grid.cell, before.cell, "Undo restores the original spacing");
+        assert_eq!(grid.locked, before.locked, "Undo restores the original lock");
+        assert_eq!(session.doc().unwrap().history.undo.len(), steps, "Undo consumes the definition step");
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "replay matches the document after Undo");
+}
+
+/// Undoing a committed panel move returns to the saved document, matching journal replay.
+#[test]
+fn undoing_a_panel_move_restores_the_saved_state() {
+    for stored_grid in [false, true] {
+        let (mut s, target, _) = two_squares(true);
+        if stored_grid {
+            s.execute("perspective.grid.set", &json!({})).unwrap();
+        }
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        for session in [&mut s, &mut replayed] {
+            session.doc_mut().unwrap().mark_saved();
+            assert!(!session.doc().unwrap().is_dirty(), "stored grid {stored_grid}: the starting document is saved");
+        }
+        let before = s.doc().unwrap().doc.bounds_of(&[target], false);
+        let steps = s.doc().unwrap().history.undo.len();
+        let start = s.journal.len();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+        s.commit_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        for session in [&s, &replayed] {
+            assert!(session.doc().unwrap().is_dirty(), "stored grid {stored_grid}: the committed move modifies the document");
+            assert_ne!(session.doc().unwrap().doc.bounds_of(&[target], false), before, "stored grid {stored_grid}: the square moves");
+            assert_eq!(session.doc().unwrap().history.undo.len(), steps + 1, "stored grid {stored_grid}: the move adds one undo step");
+        }
+        let undo_start = s.journal.len();
+        s.execute("edit.undo", &json!({})).unwrap();
+        replay_from(&s, undo_start, &mut replayed);
+        for session in [&s, &replayed] {
+            assert!(!session.doc().unwrap().is_dirty(), "stored grid {stored_grid}: Undo restores the saved state");
+            assert_eq!(session.doc().unwrap().doc.bounds_of(&[target], false), before, "stored grid {stored_grid}: Undo restores the square");
+            assert_eq!(session.doc().unwrap().history.undo.len(), steps, "stored grid {stored_grid}: Undo consumes the move step");
+        }
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "stored grid {stored_grid}: replay matches the document after Undo");
+    }
+}
+
+/// Undoing artwork committed with a grid visibility preview keeps the grid shown, matching
+/// separate commands and journal replay for both a kept batch and a panel interaction.
+#[test]
+fn undoing_artwork_keeps_the_committed_grid_visibility_preview() {
+    use crate::cmd::distortcmds::grid_of;
+
+    for batch in [true, false] {
+        let (mut alone, _, _) = two_squares(true);
+        alone.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+        alone.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+        alone.execute("edit.undo", &json!({})).unwrap();
+
+        let (mut s, target, _) = two_squares(true);
+        let steps = s.doc().unwrap().history.undo.len();
+        let before = s.doc().unwrap().doc.bounds_of(&[target], false);
+        assert!(!grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: the grid starts hidden");
+        if batch {
+            s.execute(
+                "command.batch",
+                &json!({"inside": 2, "commands": [
+                    {"command": "perspective.grid.show", "params": {"visible": true}},
+                    {"command": "object.move", "params": {"dx": 50, "dy": 0}}
+                ]}),
+            )
+            .unwrap();
+        } else {
+            s.begin_interaction("Show Grid and Move").unwrap();
+            s.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+            s.execute("object.move", &json!({"dx": 50, "dy": 0})).unwrap();
+            s.commit_interaction().unwrap();
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "batch {batch}: the commit adds one artwork undo step");
+        assert_ne!(s.doc().unwrap().doc.bounds_of(&[target], false), before, "batch {batch}: the commit moves the square");
+        assert!(grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: the commit shows the grid");
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert!(replayed.doc().unwrap().doc == s.doc().unwrap().doc, "batch {batch}: replay matches the committed document");
+        assert_eq!(replayed.doc().unwrap().history.undo.len(), steps + 1, "batch {batch}: replay adds the same undo step");
+        let undo_start = s.journal.len();
+        s.execute("edit.undo", &json!({})).unwrap();
+        replay_from(&s, undo_start, &mut replayed);
+        assert_eq!(s.doc().unwrap().doc.bounds_of(&[target], false), before, "batch {batch}: Undo restores the square");
+        assert!(grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: Undo keeps the grid shown");
+        assert_eq!(
+            s.doc().unwrap().doc.node(target),
+            alone.doc().unwrap().doc.node(target),
+            "batch {batch}: Undo restores the same artwork as separate commands"
+        );
+        assert_eq!(
+            grid_of(&s.doc().unwrap().doc),
+            grid_of(&alone.doc().unwrap().doc),
+            "batch {batch}: Undo keeps the same grid as separate commands"
+        );
+        assert!(replayed.doc().unwrap().doc == s.doc().unwrap().doc, "batch {batch}: replay matches the document after Undo");
+        assert_eq!(replayed.doc().unwrap().history.undo.len(), steps, "batch {batch}: replay consumes only the artwork step");
+    }
+}
+
+/// Canceling a preview of a grid definition restores its spacing and keeps the grid view change,
+/// both in the live session and when its journal replays.
+#[test]
+fn a_canceled_preview_of_a_grid_definition_keeps_only_the_grid_view_change() {
+    use crate::cmd::distortcmds::grid_of;
+    let (mut s, _, _) = two_squares(true);
+    let cell = grid_of(&s.doc().unwrap().doc).cell;
+    let start = s.journal.len();
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"cell": cell * 2.0})).unwrap();
+    assert_ne!(grid_of(&s.doc().unwrap().doc).cell, cell, "the preview changes the spacing");
+    s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid.cell, cell, "the cancel puts the spacing back");
+    assert!(grid.visible, "the grid still shows");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let grid = grid_of(&replayed.doc().unwrap().doc);
+    assert_eq!(grid.cell, cell, "the replay puts the spacing back; journal {:?}", journaled(&s, start));
+    assert!(grid.visible, "the replay shows the grid");
+}
+
+/// An explicit show command during a visibility preview keeps the grid shown after canceling,
+/// both live and after journal replay.
+#[test]
+fn an_explicit_grid_show_during_a_visibility_preview_survives_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    assert!(!grid_of(&s.doc().unwrap().doc).visible, "the grid starts hidden");
+    s.begin_interaction("Show Perspective Grid").unwrap();
+    s.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+    assert!(grid_of(&s.doc().unwrap().doc).visible, "the preview shows the grid");
+    s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    assert!(s.in_interaction(), "the outside show command leaves the preview open");
+    assert!(grid_of(&s.doc().unwrap().doc).visible, "the outside command keeps the shown grid visible");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.visible, "canceling keeps the explicitly shown grid visible");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.visible, "replay keeps the explicitly shown grid visible");
+    assert_eq!(replayed_grid, grid, "replay restores the same grid");
+}
+
+/// Showing a preview-hidden grid with an outside toggle preserves its original held point on
+/// cancel, both live and after journal replay.
+#[test]
+fn a_grid_toggle_during_a_hide_preview_preserves_the_original_hold_on_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, start) = a_square_with_a_held_plane();
+    let before = grid_of(&s.doc().unwrap().doc);
+    assert!(before.visible, "the grid starts visible");
+    assert!(before.inferred.is_some(), "the grid starts with a held point");
+    s.begin_interaction("Hide Perspective Grid").unwrap();
+    s.preview("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert!(!preview.visible, "the preview hides the grid");
+    assert!(preview.inferred.is_none(), "the hidden preview holds no point");
+    let result = s.execute("perspective.grid.show", &json!({})).unwrap();
+    assert_eq!(result["visible"], json!(true), "the command without visibility toggles the hidden grid on");
+    assert!(s.in_interaction(), "the outside toggle leaves the preview open");
+    assert!(grid_of(&s.doc().unwrap().doc).visible, "the toggle shows the previewed grid");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.visible, "canceling keeps the grid visible");
+    assert_eq!(grid.inferred, before.inferred, "canceling restores the original held point");
+    assert_eq!(grid, before, "canceling restores the original grid");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.visible, "replay keeps the grid visible");
+    assert_eq!(replayed_grid.inferred, before.inferred, "replay preserves the original held point");
+    assert_eq!(replayed_grid, grid, "replay restores the same grid");
+}
+
+/// An explicit clear during a hide preview releases the snapshot's held point without an undo
+/// step, both live and after journal replay, while canceling restores the visible grid.
+#[test]
+fn an_explicit_plane_clear_during_a_hide_preview_survives_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, start) = a_square_with_a_held_plane();
+    let before = grid_of(&s.doc().unwrap().doc);
+    let undo_steps = s.doc().unwrap().history.undo.len();
+    assert!(before.visible, "the grid starts visible");
+    assert!(before.inferred.is_some(), "the grid starts with a held point");
+    s.begin_interaction("Hide Perspective Grid").unwrap();
+    s.preview("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert!(!preview.visible, "the preview hides the grid");
+    assert!(preview.inferred.is_none(), "the preview releases the shown point");
+    let expected_result = s.execute("perspective.plane.infer", &json!({})).unwrap();
+    let result = s.execute("perspective.plane.infer", &json!({"clear": true})).unwrap();
+    assert_eq!(result, expected_result, "clearing an empty shown grid returns its current inference state");
+    assert!(s.in_interaction(), "the outside clear leaves the preview open");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_steps, "the clear adds no undo step");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.visible, "canceling restores the visible grid");
+    assert!(grid.inferred.is_none(), "canceling keeps the explicit clear");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_steps, "canceling adds no undo step");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.visible, "replay restores the visible grid");
+    assert!(replayed_grid.inferred.is_none(), "replay preserves the explicit clear");
+    assert_eq!(replayed_grid, grid, "replay restores the same grid");
+    assert_eq!(replayed.doc().unwrap().history.undo.len(), undo_steps, "replay adds no undo step for the clear");
+}
+
+/// Explicitly inferring a preview's held point preserves it after canceling without an undo step,
+/// both live and after journal replay.
+#[test]
+fn an_explicit_plane_inference_of_a_previewed_point_survives_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    let before = grid_of(&s.doc().unwrap().doc);
+    let undo_steps = s.doc().unwrap().history.undo.len();
+    assert!(before.visible, "the grid starts visible");
+    assert!(before.inferred.is_none(), "the grid starts without a held point");
+    let at = before.to_page(before.plane, Point::new(3.0 * before.cell, 2.0 * before.cell)).unwrap();
+    let infer = json!({"at": [at.x, at.y], "tolerance": 1});
+    s.begin_interaction("Position Perspective Plane").unwrap();
+    let preview_result = s.preview("perspective.plane.infer", &infer).unwrap();
+    assert_eq!(preview_result["source"], json!("gridline"), "the preview finds a gridline intersection");
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert!(preview.inferred.is_some(), "the preview holds a point");
+    let snapshot = grid_of(&s.doc().unwrap().interaction.as_ref().unwrap().doc);
+    assert!(snapshot.inferred.is_none(), "the preview leaves the snapshot without a held point");
+    let result = s.execute("perspective.plane.infer", &infer).unwrap();
+    assert_eq!(result, preview_result, "the outside inference explicitly sets the same point");
+    assert!(s.in_interaction(), "the outside inference leaves the preview open");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_steps, "the inference adds no undo step");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.visible, "canceling keeps the grid visible");
+    assert_eq!(grid.inferred, preview.inferred, "canceling preserves the explicitly held point");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_steps, "canceling adds no undo step");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.visible, "replay keeps the grid visible");
+    assert_eq!(replayed_grid.inferred, preview.inferred, "replay preserves the explicitly held point");
+    assert_eq!(replayed_grid, grid, "replay restores the same grid");
+    assert_eq!(replayed.doc().unwrap().history.undo.len(), undo_steps, "replay adds no undo step for the inference");
+}
+
+/// A point inferred during a two-point grid's vertical vanishing point preview survives canceling,
+/// both live and after journal replay.
+#[test]
+fn an_inferred_point_during_a_two_point_vertical_vanishing_point_preview_survives_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    let before = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(before.kind, 2, "the test grid uses two-point perspective");
+    assert!(before.inferred.is_none(), "the grid starts without a held point");
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"vpVertical": [before.vp_vertical[0] + 100.0, before.vp_vertical[1] - 100.0]})).unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert_ne!(preview.vp_vertical, before.vp_vertical, "the preview changes the vertical vanishing point");
+    let at = preview.to_page(preview.plane, Point::new(3.0 * preview.cell, 2.0 * preview.cell)).unwrap();
+    let result = s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+    assert_eq!(result["source"], json!("gridline"), "the outside inference finds a gridline intersection");
+    assert!(s.in_interaction(), "the outside inference leaves the preview open");
+    let held = grid_of(&s.doc().unwrap().doc).inferred;
+    assert!(held.is_some(), "the outside inference holds a point");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid.vp_vertical, before.vp_vertical, "canceling restores the vertical vanishing point");
+    assert_eq!(grid.inferred, held, "canceling preserves the inferred point in the same frame");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert_eq!(replayed_grid.inferred, held, "replay preserves the inferred point");
+    assert_eq!(replayed_grid, grid, "replay restores the same grid");
+}
+
+/// A point inferred during a visibility preview is released when canceling restores the hidden
+/// grid, both live and after journal replay.
+#[test]
+fn an_inferred_point_during_a_visibility_preview_is_cleared_on_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    let before = grid_of(&s.doc().unwrap().doc);
+    assert!(!before.visible, "the grid starts hidden");
+    assert!(before.inferred.is_none(), "the hidden grid starts without a held point");
+    s.begin_interaction("Show Perspective Grid").unwrap();
+    s.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert!(preview.visible, "the preview shows the grid");
+    let at = preview.to_page(preview.plane, Point::new(3.0 * preview.cell, 2.0 * preview.cell)).unwrap();
+    let result = s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+    assert_eq!(result["source"], json!("gridline"), "the preview supplies a gridline intersection");
+    assert!(s.in_interaction(), "the outside inference leaves the preview open");
+    assert!(grid_of(&s.doc().unwrap().doc).inferred.is_some(), "the outside inference holds a point on the shown grid");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(!grid.visible, "canceling restores the hidden grid");
+    assert!(grid.inferred.is_none(), "the restored hidden grid holds no point");
+    assert_eq!(grid, before, "canceling restores the original grid");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(!replayed_grid.visible, "replay restores the hidden grid");
+    assert!(replayed_grid.inferred.is_none(), "the replayed hidden grid holds no point");
+    assert_eq!(replayed_grid, grid, "replay restores the same grid");
+}
+
+/// A toggle hides the shown grid during a definition preview, and canceling keeps that choice
+/// while restoring the spacing, both live and after replay.
+#[test]
+fn a_grid_toggle_during_a_grid_definition_preview_keeps_the_choice_on_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+    let (mut s, _, _) = two_squares(true);
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(!grid.visible, "the grid starts hidden");
+    let cell = grid.cell;
+    let start = s.journal.len();
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"cell": cell * 2.0, "visible": true})).unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.visible, "the preview shows the grid");
+    assert_ne!(grid.cell, cell, "the preview changes the spacing");
+    s.execute("perspective.grid.show", &json!({})).unwrap();
+    assert!(!grid_of(&s.doc().unwrap().doc).visible, "the toggle hides the shown grid");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(!grid.visible, "canceling keeps the grid hidden");
+    assert_eq!(grid.cell, cell, "canceling restores the spacing");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(!grid.visible, "the replay keeps the grid hidden; journal {:?}", journaled(&s, start));
+    assert_eq!(grid.cell, cell, "the replay restores the spacing");
+}
+
+/// An inferred point valid for a preview's viewing distance is cleared when canceling restores
+/// a grid that would put the held plane behind the viewer, both live and after replay.
+#[test]
+fn an_inferred_plane_point_found_on_a_previewed_grid_stays_valid_in_the_snapshot() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let (mut s, _, _) = two_squares(true);
+    let before = grid_of(&s.doc().unwrap().doc);
+    let start = s.journal.len();
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview(
+        "perspective.grid.set",
+        &json!({"distance": before.distance * 10.0, "leftOffset": -before.distance * 2.0, "visible": true, "plane": "left"}),
+    )
+    .unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    let at = preview.to_page(Plane::Left, Point::new(3.0 * preview.cell, 2.0 * preview.cell)).unwrap();
+    let result = s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+    assert_eq!(result["source"], json!("gridline"), "the preview supplies a gridline intersection");
+    let shown = grid_of(&s.doc().unwrap().doc);
+    assert!(shown.inferred.is_some(), "the preview holds an inferred point");
+    assert!(shown.validate().is_ok(), "the point is valid in the previewed grid");
+    let mut restored = before.clone();
+    restored.visible = shown.visible;
+    restored.plane = shown.plane;
+    restored.inferred = shown.inferred;
+    assert!(restored.validate().is_err(), "the preview's inferred point is invalid at the original viewing distance");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid.distance, before.distance, "canceling restores the viewing distance");
+    assert_eq!(grid.left_offset, before.left_offset, "canceling restores the plane's placed offset");
+    assert!(grid.inferred.is_none() || grid.validate().is_ok(), "the restored grid holds no invalid inferred point");
+    assert!(grid.inferred.is_none(), "canceling clears the point that is invalid in the restored grid");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let grid = grid_of(&replayed.doc().unwrap().doc);
+    assert_eq!(grid.distance, before.distance, "the replay restores the viewing distance");
+    assert_eq!(grid.left_offset, before.left_offset, "the replay restores the plane's placed offset");
+    assert!(grid.inferred.is_none() || grid.validate().is_ok(), "the replay holds no invalid inferred point");
+    assert!(grid.inferred.is_none(), "the replay clears the invalid point; journal {:?}", journaled(&s, start));
+}
+
+/// A visible grid holds its ground plane through a gridline intersection, with an unattached
+/// square ready to place on it. The journal start precedes the grid and positioning commands.
+fn a_square_with_a_held_plane() -> (Session, NodeId, usize) {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let (mut s, target, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("object.move", &json!({"ids": [target.0], "dx": 120, "dy": 150})).unwrap();
+    s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    let at = grid.to_page(Plane::Left, Point::new(3.0 * grid.cell, 2.0 * grid.cell)).unwrap();
+    let result = s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+    assert_eq!(result["source"], json!("gridline"), "the grid supplies a positioning point");
+    s.execute("perspective.plane.set", &json!({"plane": "ground"})).unwrap();
+    assert!(grid_of(&s.doc().unwrap().doc).inferred.is_some(), "the ground plane is held before attachment");
+    (s, target, start)
+}
+
+/// Committing an attachment preview with an outside view command releases the held plane.
+/// Undo holds the point again, both live and after journal replay.
+#[test]
+fn an_attachment_preview_with_a_view_command_releases_the_plane_on_replay() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, target, start) = a_square_with_a_held_plane();
+    let held = grid_of(&s.doc().unwrap().doc).inferred;
+    let commit = s.journal.len();
+    s.begin_interaction("Attach to Active Plane").unwrap();
+    s.preview("perspective.attach", &json!({"ids": [target.0], "plane": "ground"})).unwrap();
+    assert!(grid_of(&s.doc().unwrap().doc).inferred.is_some(), "the preview keeps the plane held during attachment");
+    s.execute("perspective.grid.rulers", &json!({"on": true})).unwrap();
+    assert!(s.in_interaction(), "the outside view command leaves the preview open");
+    s.commit_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.inferred.is_none(), "committing the preview releases the plane");
+    assert_eq!(journaled(&s, commit), ["command.batch"], "the commit journals the attachment and view command together");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.inferred.is_none(), "replaying the committed batch releases the plane");
+    assert_eq!(serde_json::to_value(&replayed_grid).unwrap(), serde_json::to_value(&grid).unwrap(), "the replay leaves the same grid");
+    let undo_start = s.journal.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    replay_from(&s, undo_start, &mut replayed);
+    let restored = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(restored.inferred, held, "Undo holds the point released by commit again");
+    assert!(restored.rulers, "Undo keeps the outside ruler change");
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), restored, "replaying Undo restores the same held point and grid view");
+}
+
+/// Committing an inside attachment without a preview releases the held plane, and replaying
+/// the journal leaves the same grid with no inferred point.
+#[test]
+fn an_attachment_inside_an_interaction_without_a_preview_releases_the_plane_on_replay() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, target, start) = a_square_with_a_held_plane();
+    s.begin_interaction("Attach to Active Plane").unwrap();
+    s.execute("perspective.attach", &json!({"ids": [target.0], "plane": "ground"})).unwrap();
+    assert!(s.in_interaction(), "the outside attachment command leaves the interaction open");
+    assert!(grid_of(&s.doc().unwrap().doc).inferred.is_some(), "the inside attachment keeps the plane held until commit");
+    s.commit_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.inferred.is_none(), "committing the inside attachment without a preview releases the plane");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.inferred.is_none(), "replaying the committed inside attachment releases the plane");
+    assert_eq!(serde_json::to_value(&replayed_grid).unwrap(), serde_json::to_value(&grid).unwrap(), "the replay leaves the same grid");
+}
+
+/// A kept batch containing an attachment releases the held plane just as the attachment alone
+/// does, and its journal replays the same grid.
+#[test]
+fn a_kept_attachment_batch_releases_the_plane_without_inside_steps() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut alone, target, _) = a_square_with_a_held_plane();
+    alone.execute("perspective.attach", &json!({"ids": [target.0], "plane": "ground"})).unwrap();
+    let alone_grid = grid_of(&alone.doc().unwrap().doc);
+    assert!(alone_grid.inferred.is_none(), "the attachment alone releases the plane");
+    let (mut s, target, start) = a_square_with_a_held_plane();
+    s.execute("command.batch", &json!({"commands": [{"command": "perspective.attach", "params": {"ids": [target.0], "plane": "ground"}}]})).unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert!(grid.inferred.is_none(), "the kept batch releases the plane without an inside index");
+    assert_eq!(
+        serde_json::to_value(&grid).unwrap(),
+        serde_json::to_value(&alone_grid).unwrap(),
+        "batching leaves the same grid as the attachment alone"
+    );
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+    assert!(replayed_grid.inferred.is_none(), "replaying the kept batch releases the plane");
+    assert_eq!(serde_json::to_value(&replayed_grid).unwrap(), serde_json::to_value(&grid).unwrap(), "the replay leaves the same grid");
+}
+
+/// A kept attachment batch preserves a later inferred point just as the commands run separately
+/// do, and replaying the journal preserves the same hold.
+#[test]
+fn a_kept_attachment_batch_preserves_a_later_inferred_point() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut alone, target, _) = a_square_with_a_held_plane();
+    let before = grid_of(&alone.doc().unwrap().doc);
+    let attach = json!({"ids": [target.0], "plane": "ground"});
+    alone.execute("perspective.attach", &attach).unwrap();
+    assert!(grid_of(&alone.doc().unwrap().doc).inferred.is_none(), "the separate attachment releases the original hold");
+    let at = match &alone.doc().unwrap().doc.node(target).unwrap().kind {
+        vectorcraft_doc::NodeKind::Path { path, .. } => path.subpaths[0].anchors[0].p,
+        _ => panic!("the attached square is a path"),
+    };
+    let infer = json!({"at": [at.x, at.y], "tolerance": 1});
+    let result = alone.execute("perspective.plane.infer", &infer).unwrap();
+    assert_eq!(result["source"], json!("anchor"), "the attached square supplies the new point");
+    let alone_grid = grid_of(&alone.doc().unwrap().doc);
+    assert!(alone_grid.inferred.is_some(), "the separate inference holds a point");
+    assert_ne!(alone_grid.inferred, before.inferred, "the new hold differs from the point used for attachment");
+
+    let (mut s, batch_target, start) = a_square_with_a_held_plane();
+    assert_eq!(batch_target, target, "both sessions attach the same square");
+    s.execute(
+        "command.batch",
+        &json!({"commands": [
+            {"command": "perspective.attach", "params": attach},
+            {"command": "perspective.plane.infer", "params": infer}
+        ]}),
+    )
+    .unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid.inferred, alone_grid.inferred, "the batch preserves the later hold as separate commands do");
+    assert_eq!(grid, alone_grid, "the batch leaves the same grid as separate commands");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), grid, "the replay preserves the same grid and later hold");
+}
+
+/// Clearing and inferring the same point after attachment starts a new hold that survives a
+/// panel commit, matching separate commands both live and after journal replay.
+#[test]
+fn a_panel_commit_preserves_a_new_hold_at_the_same_point() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let (mut alone, target, _) = a_square_with_a_held_plane();
+    let before = grid_of(&alone.doc().unwrap().doc);
+    let mut unheld = before.clone();
+    unheld.inferred = None;
+    let at = unheld.to_page(Plane::Left, Point::new(3.0 * unheld.cell, 2.0 * unheld.cell)).unwrap();
+    let attach = json!({"ids": [target.0], "plane": "ground"});
+    let clear = json!({"clear": true});
+    let infer = json!({"at": [at.x, at.y], "tolerance": 1});
+    alone.execute("perspective.attach", &attach).unwrap();
+    alone.execute("perspective.plane.infer", &clear).unwrap();
+    alone.execute("perspective.plane.infer", &infer).unwrap();
+    let expected = grid_of(&alone.doc().unwrap().doc);
+    assert_eq!(expected.inferred, before.inferred, "separate commands hold the same point again");
+    assert!(expected.inferred.is_some(), "the new hold remains after separate commands");
+
+    let (mut s, panel_target, start) = a_square_with_a_held_plane();
+    assert_eq!(panel_target, target, "both sessions attach the same square");
+    s.begin_interaction("Attach to Active Plane").unwrap();
+    s.execute("perspective.attach", &attach).unwrap();
+    assert!(grid_of(&s.doc().unwrap().doc).inferred.is_some(), "the panel defers releasing the placement hold");
+    s.execute("perspective.plane.infer", &clear).unwrap();
+    assert!(grid_of(&s.doc().unwrap().doc).inferred.is_none(), "the outside clear removes the placement hold");
+    s.execute("perspective.plane.infer", &infer).unwrap();
+    assert_eq!(grid_of(&s.doc().unwrap().doc).inferred, before.inferred, "the outside inference holds the same point again");
+    assert!(s.in_interaction(), "the outside commands keep the panel interaction open");
+    s.commit_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid, expected, "committing preserves the new hold as separate commands do");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), expected, "replay preserves the same new hold and grid");
+}
+
+/// Inferring the same point after attachment starts a new hold that survives a kept batch or
+/// panel commit, matching separate commands both live and after journal replay.
+#[test]
+fn an_attachment_followed_by_same_point_inference_preserves_the_new_hold() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let (mut alone, target, alone_start) = a_square_with_a_held_plane();
+    let before = grid_of(&alone.doc().unwrap().doc);
+    let mut unheld = before.clone();
+    unheld.inferred = None;
+    let at = unheld.to_page(Plane::Left, Point::new(3.0 * unheld.cell, 2.0 * unheld.cell)).unwrap();
+    let attach = json!({"ids": [target.0], "plane": "ground"});
+    let infer = json!({"at": [at.x, at.y], "tolerance": 1});
+    alone.execute("perspective.attach", &attach).unwrap();
+    assert!(grid_of(&alone.doc().unwrap().doc).inferred.is_none(), "the separate attachment releases the original hold");
+    let result = alone.execute("perspective.plane.infer", &infer).unwrap();
+    assert_eq!(result["source"], json!("gridline"), "the separate inference finds the gridline point");
+    let expected = grid_of(&alone.doc().unwrap().doc);
+    assert_eq!(expected.inferred, before.inferred, "separate commands hold the same point again");
+    assert!(expected.inferred.is_some(), "the new hold remains after separate commands");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&alone, alone_start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), expected, "replaying the separate commands preserves the new hold and grid");
+
+    for batch in [true, false] {
+        let (mut s, interaction_target, start) = a_square_with_a_held_plane();
+        assert_eq!(interaction_target, target, "batch {batch}: both sessions attach the same square");
+        if batch {
+            s.execute(
+                "command.batch",
+                &json!({"inside": 0, "commands": [
+                    {"command": "perspective.attach", "params": attach},
+                    {"command": "perspective.plane.infer", "params": infer}
+                ]}),
+            )
+            .unwrap();
+        } else {
+            s.begin_interaction("Attach to Active Plane").unwrap();
+            s.execute("perspective.attach", &attach).unwrap();
+            assert_eq!(grid_of(&s.doc().unwrap().doc).inferred, before.inferred, "the panel defers releasing the original hold");
+            let result = s.execute("perspective.plane.infer", &infer).unwrap();
+            assert_eq!(result["source"], json!("gridline"), "the outside inference finds the same gridline point");
+            assert_eq!(grid_of(&s.doc().unwrap().doc).inferred, before.inferred, "the outside inference holds the same point");
+            assert!(s.in_interaction(), "the outside commands keep the panel interaction open");
+            s.commit_interaction().unwrap();
+        }
+        let grid = grid_of(&s.doc().unwrap().doc);
+        assert!(grid.inferred.is_some(), "batch {batch}: committing preserves the new hold");
+        assert_eq!(grid, expected, "batch {batch}: committing leaves the same grid as separate commands");
+        let (mut replayed, _, _) = two_squares(true);
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(grid_of(&replayed.doc().unwrap().doc), expected, "batch {batch}: replay preserves the same new hold and grid");
+    }
+}
+
+/// A clear, hiding the grid or choosing no plane during a frame preview clears the hold after
+/// canceling too, both live and after replay.
+#[test]
+fn clearing_a_hold_during_a_grid_frame_preview_survives_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+
+    for (command, params) in [
+        ("perspective.plane.infer", json!({"clear": true})),
+        ("perspective.grid.show", json!({"visible": false})),
+        ("perspective.plane.set", json!({"plane": "none"})),
+    ] {
+        let (mut s, _, start) = a_square_with_a_held_plane();
+        let before = grid_of(&s.doc().unwrap().doc);
+        s.begin_interaction("Define Perspective Grid").unwrap();
+        s.preview("perspective.grid.set", &json!({"origin": [before.origin[0] + before.cell, before.origin[1]]})).unwrap();
+        assert!(grid_of(&s.doc().unwrap().doc).inferred.is_some(), "{command}: the frame preview holds a point");
+        s.execute(command, &params).unwrap();
+        assert!(grid_of(&s.doc().unwrap().doc).inferred.is_none(), "{command}: the outside command clears the shown hold");
+        s.cancel_interaction().unwrap();
+        let grid = grid_of(&s.doc().unwrap().doc);
+        assert_eq!(grid.origin, before.origin, "{command}: canceling restores the frame");
+        assert!(grid.inferred.is_none(), "{command}: canceling keeps the hold cleared");
+        let (mut replayed, _, _) = two_squares(true);
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(grid_of(&replayed.doc().unwrap().doc), grid, "{command}: replay keeps the same cleared grid; journal {:?}", journaled(&s, start));
+    }
+}
+
+/// Undoing a kept batch restores the grid origin and artwork while preserving an explicit
+/// hold clear, matching separate commands both live and after journal replay.
+#[test]
+fn undoing_a_grid_frame_batch_preserves_an_explicit_hold_clear() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut alone, target, alone_start) = a_square_with_a_held_plane();
+    let before = grid_of(&alone.doc().unwrap().doc);
+    let bounds = alone.doc().unwrap().doc.bounds_of(&[target], false);
+    let origin = json!({"origin": [before.origin[0] + before.cell, before.origin[1]]});
+    let clear = json!({"clear": true});
+    let movement = json!({"ids": [target.0], "dx": 50, "dy": 0});
+    alone.execute("perspective.grid.set", &origin).unwrap();
+    let shifted = grid_of(&alone.doc().unwrap().doc);
+    assert_ne!(shifted.origin, before.origin, "the origin parameter changes the frame");
+    assert_eq!(shifted.inferred, before.inferred, "the origin change preserves the held point before clearing");
+    assert!(shifted.validate().is_ok(), "the shifted grid keeps the held point valid");
+    alone.execute("perspective.plane.infer", &clear).unwrap();
+    alone.execute("object.move", &movement).unwrap();
+    let committed = alone.doc().unwrap().doc.clone();
+    alone.execute("edit.undo", &json!({})).unwrap();
+    let mut expected = grid_of(&alone.doc().unwrap().doc);
+    assert_eq!(expected.origin, shifted.origin, "undoing the separate move keeps the edited origin");
+    assert!(expected.inferred.is_none(), "undoing the separate move keeps the hold cleared");
+    assert_eq!(alone.doc().unwrap().doc.bounds_of(&[target], false), bounds, "undoing the separate move restores the artwork");
+    expected.origin = before.origin;
+    let (mut replayed_alone, _, _) = two_squares(true);
+    replay_from(&alone, alone_start, &mut replayed_alone);
+    assert_eq!(replayed_alone.doc().unwrap().doc, alone.doc().unwrap().doc, "separate commands replay the same document after Undo");
+
+    let (mut s, batch_target, start) = a_square_with_a_held_plane();
+    assert_eq!(batch_target, target, "both sessions move the same square");
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute(
+        "command.batch",
+        &json!({"inside": 3, "commands": [
+            {"command": "perspective.grid.set", "params": origin},
+            {"command": "perspective.plane.infer", "params": clear},
+            {"command": "object.move", "params": movement}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.doc().unwrap().doc, committed, "the kept preview commits the same grid and artwork as separate commands");
+    assert_ne!(s.doc().unwrap().doc.bounds_of(&[target], false), bounds, "the committed batch moves the square");
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the batch commits one undo step");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, committed, "replay commits the same grid and artwork");
+    let undo_start = s.journal.len();
+    s.execute("edit.undo", &json!({})).unwrap();
+    replay_from(&s, undo_start, &mut replayed);
+    for session in [&s, &replayed] {
+        let grid = grid_of(&session.doc().unwrap().doc);
+        assert_eq!(grid.origin, before.origin, "Undo restores the origin live and on replay");
+        assert!(grid.inferred.is_none(), "Undo keeps the hold cleared live and on replay");
+        assert_eq!(grid, expected, "Undo keeps the same cleared grid as separate commands with the original origin restored");
+        assert_eq!(session.doc().unwrap().doc.bounds_of(&[target], false), bounds, "Undo restores the artwork");
+    }
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "replay matches the document after Undo");
+}
+
+/// An outside inference during an opacity preview keeps its new point when canceling restores
+/// the opacity, both live and after replay.
+#[test]
+fn an_inferred_point_during_an_opacity_preview_survives_cancel() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    let (mut s, _, start) = a_square_with_a_held_plane();
+    let before = grid_of(&s.doc().unwrap().doc);
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"opacity": before.opacity / 2.0})).unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert_ne!(preview.opacity, before.opacity, "the preview changes opacity");
+    let at = preview.to_page(Plane::Ground, Point::new(5.0 * preview.cell, 4.0 * preview.cell)).unwrap();
+    let result = s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+    assert_eq!(result["source"], json!("gridline"), "the shown grid supplies the new point");
+    let held = grid_of(&s.doc().unwrap().doc).inferred;
+    assert!(held.is_some(), "the outside inference holds a point");
+    assert_ne!(held, before.inferred, "the outside inference holds a new point");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid.opacity, before.opacity, "canceling restores opacity");
+    assert_eq!(grid.inferred, held, "canceling preserves the new point in the same frame");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), grid, "replay restores opacity and keeps the new hold; journal {:?}", journaled(&s, start));
+}
+
+/// A panel commit releases the latest hold used for attachment and preserves a later unused
+/// hold, matching separate commands and their journal replay.
+#[test]
+fn a_panel_commit_releases_only_the_latest_hold_used_for_attachment() {
+    use crate::cmd::distortcmds::grid_of;
+
+    for attach_again in [false, true] {
+        let (mut alone, target, _) = a_square_with_a_held_plane();
+        let other = alone.doc().unwrap().doc.layers[0].children().unwrap().iter().find(|n| n.id != target).unwrap().id;
+        // The smaller square lies below the ground plane's horizon for both held points.
+        let place_other = json!({"ids": [other.0], "dx": 220, "dy": 250});
+        alone.execute("object.move", &place_other).unwrap();
+        let before = grid_of(&alone.doc().unwrap().doc);
+        let attach = json!({"ids": [target.0], "plane": "ground"});
+        alone.execute("perspective.attach", &attach).unwrap();
+        let at = match &alone.doc().unwrap().doc.node(target).unwrap().kind {
+            vectorcraft_doc::NodeKind::Path { path, .. } => path.subpaths[0].anchors[0].p,
+            _ => panic!("the attached square is a path"),
+        };
+        let infer = json!({"at": [at.x, at.y], "tolerance": 1});
+        let result = alone.execute("perspective.plane.infer", &infer).unwrap();
+        assert_eq!(result["source"], json!("anchor"), "the first attachment supplies the later point");
+        let held = grid_of(&alone.doc().unwrap().doc).inferred;
+        assert!(held.is_some(), "the separate inference holds the later point");
+        assert_ne!(held, before.inferred, "the later hold differs from the first placement's hold");
+        let second = json!({"ids": [other.0], "plane": "ground"});
+        if attach_again {
+            alone.execute("perspective.attach", &second).unwrap();
+        }
+        let expected = grid_of(&alone.doc().unwrap().doc);
+        assert_eq!(expected.inferred, if attach_again { None } else { held }, "separate commands release only a used hold");
+
+        let (mut s, panel_target, start) = a_square_with_a_held_plane();
+        assert_eq!(panel_target, target, "both sessions place the same first square");
+        s.execute("object.move", &place_other).unwrap();
+        s.begin_interaction("Attach to Active Plane").unwrap();
+        s.execute("perspective.attach", &attach).unwrap();
+        s.execute("perspective.plane.infer", &infer).unwrap();
+        assert_eq!(grid_of(&s.doc().unwrap().doc).inferred, held, "the panel holds the later point before commit");
+        if attach_again {
+            s.execute("perspective.attach", &second).unwrap();
+        }
+        assert!(s.in_interaction(), "the outside commands leave the panel interaction open");
+        s.commit_interaction().unwrap();
+        let grid = grid_of(&s.doc().unwrap().doc);
+        assert_eq!(grid, expected, "attach again {attach_again}: committing matches separate commands");
+        let (mut replayed, _, _) = two_squares(true);
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(
+            grid_of(&replayed.doc().unwrap().doc),
+            grid,
+            "attach again {attach_again}: replay keeps the same hold; journal {:?}",
+            journaled(&s, start)
+        );
+    }
+}
+
+/// Canceling a grid visibility preview hides the grid, while an outside view command stays.
+/// Discarded batches follow the same rule for preview steps and inside steps, live and after replay.
+#[test]
+fn a_discarded_batch_keeps_only_inside_grid_visibility_changes() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut live, _, _) = two_squares(true);
+    let live_start = live.journal.len();
+    assert!(!grid_of(&live.doc().unwrap().doc).visible, "the live grid starts hidden");
+    live.begin_interaction("Show Perspective Grid").unwrap();
+    live.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+    assert!(grid_of(&live.doc().unwrap().doc).visible, "the live preview shows the grid");
+    live.cancel_interaction().unwrap();
+    let expected = grid_of(&live.doc().unwrap().doc);
+    assert!(!expected.visible, "canceling the live preview hides the grid");
+    assert!(journaled(&live, live_start).is_empty(), "the canceled preview journals nothing");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&live, live_start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), expected, "replay keeps the canceled preview's grid hidden");
+
+    let (mut outside, _, _) = two_squares(true);
+    let outside_start = outside.journal.len();
+    outside.begin_interaction("Rotate").unwrap();
+    outside.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    outside.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+    outside.cancel_interaction().unwrap();
+    let shown = grid_of(&outside.doc().unwrap().doc);
+    assert!(shown.visible, "canceling keeps the outside view command's grid shown");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&outside, outside_start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), shown, "replay keeps the outside view command's grid shown");
+
+    for inside in [json!(1), json!(true), json!(0)] {
+        let (mut s, _, _) = two_squares(true);
+        let start = s.journal.len();
+        s.execute(
+            "command.batch",
+            &json!({"discard": true, "inside": inside, "commands": [{"command": "perspective.grid.show", "params": {"visible": true}}]}),
+        )
+        .unwrap();
+        let expected = if inside == json!(0) { &shown } else { &expected };
+        assert_eq!(&grid_of(&s.doc().unwrap().doc), expected, "inside {inside}: only an inside view change stays");
+        let (mut replayed, _, _) = two_squares(true);
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(
+            &grid_of(&replayed.doc().unwrap().doc),
+            expected,
+            "inside {inside}: replay keeps the same visibility; journal {:?}",
+            journaled(&s, start)
+        );
+    }
+}
+
+/// Canceling a grid visibility preview keeps an outside ruler change and restores the hidden
+/// grid. A discarded batch with the same preview boundary does the same, live and after replay.
+#[test]
+fn a_ruler_change_during_a_visibility_preview_keeps_only_the_ruler_change() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, _) = two_squares(true);
+    let start = s.journal.len();
+    let before = grid_of(&s.doc().unwrap().doc);
+    assert!(!before.visible, "the grid starts hidden");
+    let mut expected = before.clone();
+    expected.rulers = !before.rulers;
+    s.begin_interaction("Show Perspective Grid").unwrap();
+    s.preview("perspective.grid.show", &json!({"visible": true})).unwrap();
+    assert!(grid_of(&s.doc().unwrap().doc).visible, "the preview shows the grid");
+    s.execute("perspective.grid.rulers", &json!({"on": expected.rulers})).unwrap();
+    assert!(s.in_interaction(), "the outside ruler change leaves the preview open");
+    s.cancel_interaction().unwrap();
+    assert_eq!(grid_of(&s.doc().unwrap().doc), expected, "canceling hides the grid and keeps only the ruler change");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), expected, "replay hides the grid and keeps only the ruler change");
+
+    let (mut batch, _, _) = two_squares(true);
+    let batch_start = batch.journal.len();
+    batch
+        .execute(
+            "command.batch",
+            &json!({"discard": true, "inside": 1, "commands": [
+                {"command": "perspective.grid.show", "params": {"visible": true}},
+                {"command": "perspective.grid.rulers", "params": {"on": expected.rulers}}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(grid_of(&batch.doc().unwrap().doc), expected, "discarding the batch keeps the same hidden grid and ruler change");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&batch, batch_start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), expected, "replaying the discarded batch keeps the same grid");
+}
+
+/// Canceling a cosmetic grid preview restores its appearance and original held point while
+/// retaining an outside ruler change, both live and after replay.
+#[test]
+fn canceling_a_cosmetic_grid_preview_preserves_the_held_point_and_view_change() {
+    use crate::cmd::distortcmds::grid_of;
+
+    let (mut s, _, start) = a_square_with_a_held_plane();
+    let before = grid_of(&s.doc().unwrap().doc);
+    s.begin_interaction("Define Perspective Grid").unwrap();
+    s.preview("perspective.grid.set", &json!({"opacity": before.opacity / 2.0})).unwrap();
+    let preview = grid_of(&s.doc().unwrap().doc);
+    assert_ne!(preview.opacity, before.opacity, "the preview changes gridline opacity");
+    assert_eq!(preview.inferred, before.inferred, "the cosmetic preview keeps the held point");
+    s.execute("perspective.grid.rulers", &json!({"on": !before.rulers})).unwrap();
+    assert!(s.in_interaction(), "the outside ruler change leaves the panel interaction open");
+    s.cancel_interaction().unwrap();
+    let grid = grid_of(&s.doc().unwrap().doc);
+    assert_eq!(grid.opacity, before.opacity, "canceling restores gridline opacity");
+    assert_ne!(grid.rulers, before.rulers, "canceling keeps the outside ruler change");
+    assert_eq!(grid.inferred, before.inferred, "canceling keeps the point held before the preview");
+    let mut expected = before;
+    expected.rulers = !expected.rulers;
+    assert_eq!(grid, expected, "only the ruler setting changes after canceling");
+    let (mut replayed, _, _) = two_squares(true);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(grid_of(&replayed.doc().unwrap().doc), grid, "the replay restores appearance and hold while keeping rulers changed");
+}
+
+/// Canceling a one-point grid preview restores the two-point definition and its own earlier hold,
+/// or no hold if it had none. A point from the preview's frame stays out, live and after replay.
+#[test]
+fn canceling_a_different_grid_model_restores_only_the_original_frames_held_point() {
+    use crate::cmd::distortcmds::grid_of;
+    use vectorcraft_geom::Point;
+    use vectorcraft_tools::distort::perspective::Plane;
+
+    for held_before in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        let start = s.journal.len();
+        s.execute("perspective.grid.preset", &json!({"kind": 2})).unwrap();
+        if held_before {
+            let grid = grid_of(&s.doc().unwrap().doc);
+            let at = grid.to_page(Plane::Left, Point::new(3.0 * grid.cell, 2.0 * grid.cell)).unwrap();
+            s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+        }
+        let before = grid_of(&s.doc().unwrap().doc);
+        assert_eq!(before.inferred.is_some(), held_before, "the original grid has the requested hold state");
+        s.begin_interaction("Define Perspective Grid").unwrap();
+        s.preview("perspective.grid.preset", &json!({"kind": 1})).unwrap();
+        let preview = grid_of(&s.doc().unwrap().doc);
+        assert_ne!(preview.kind, before.kind, "the preview uses a different perspective model");
+        let at = preview.to_page(Plane::Left, Point::new(5.0 * preview.cell, 4.0 * preview.cell)).unwrap();
+        let result = s.execute("perspective.plane.infer", &json!({"at": [at.x, at.y], "tolerance": 1})).unwrap();
+        assert_eq!(result["source"], json!("gridline"), "the preview supplies a positioning point");
+        let shown = grid_of(&s.doc().unwrap().doc);
+        assert!(shown.inferred.is_some(), "the preview holds the inferred point");
+        assert_ne!(shown.inferred, before.inferred, "the preview holds a different point from the original grid");
+        let mut transplanted = before.clone();
+        transplanted.inferred = shown.inferred;
+        assert!(transplanted.validate().is_ok(), "validation alone accepts the point in the other grid frame");
+        s.cancel_interaction().unwrap();
+        let grid = grid_of(&s.doc().unwrap().doc);
+        assert_eq!(grid.inferred, before.inferred, "canceling restores the original grid's own hold state");
+        assert_ne!(grid.inferred, shown.inferred, "canceling keeps the point from the preview's frame out");
+        assert_eq!(grid, before, "canceling restores the original grid");
+        let (mut replayed, _, _) = two_squares(true);
+        replay_from(&s, start, &mut replayed);
+        let replayed_grid = grid_of(&replayed.doc().unwrap().doc);
+        assert_eq!(replayed_grid.inferred, before.inferred, "the replay restores the original grid's own hold state");
+        assert_ne!(replayed_grid.inferred, shown.inferred, "the replay keeps the point from the preview's frame out");
+        assert_eq!(replayed_grid, grid, "the replay restores the same grid");
+    }
+}
+
 /// A marked preview records its own transform after inside commands and replays the same art, selection, repeats, and paints.
 #[test]
 fn a_transform_preview_with_inside_commands_replays_the_same() {

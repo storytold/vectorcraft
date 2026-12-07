@@ -164,6 +164,8 @@ impl Session {
             plugin_event_frames: false,
             settled_warnings: None,
             held_interaction: None,
+            interactions_begun: 0,
+            batch_previewing: false,
             previewing: false,
             decoded_images: Default::default(),
             envelope_defaults: None,

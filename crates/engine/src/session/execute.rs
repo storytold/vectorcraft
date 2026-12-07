@@ -257,8 +257,8 @@ impl Session {
         let inside_paint = (self.depth == 0 && !self.previewing && !self.in_tool_actions && self.in_interaction()).then(|| self.paint.clone());
         // Selection commands load paints only when their selection changes.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
-        // The interaction the command runs inside, known by its snapshot: one the command itself
-        // begins is not one it ran inside.
+        // The interaction the command runs inside: one the command itself begins is not one it ran
+        // inside.
         let inside_of = self.open_interaction();
         let run = |s: &mut Session| {
             if let Some(ids) = &select_first {
@@ -365,10 +365,10 @@ impl Session {
         }
     }
 
-    /// The active document's interaction, known by the snapshot its previews start from.
-    fn open_interaction(&self) -> Option<(*const vectorcraft_doc::Document, *const Selection)> {
-        let it = self.active()?.interaction.as_ref()?;
-        Some((std::sync::Arc::as_ptr(&it.doc), std::sync::Arc::as_ptr(&it.selection)))
+    /// The active document's interaction, known by its [`crate::Interaction::serial`], which a
+    /// command that changes the snapshot its previews start from (a grid view change) keeps.
+    fn open_interaction(&self) -> Option<u64> {
+        Some(self.active()?.interaction.as_ref()?.serial)
     }
 
     /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em

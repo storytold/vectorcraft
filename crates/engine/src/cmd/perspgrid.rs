@@ -549,12 +549,23 @@ fn plane_infer(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
-    if next == g.inferred {
+    let update_snapshot = (clear || source.is_some()) && s.doc()?.interaction.as_ref().is_some_and(|it| !std::sync::Arc::ptr_eq(doc, &it.doc));
+    if next == g.inferred && !update_snapshot {
+        if source.is_some()
+            && let Some(it) = &mut s.doc_mut()?.interaction
+        {
+            it.plane_placed = None;
+        }
         return Ok(infer_info(&g, source));
     }
     // A plane through the point stays in front of the viewer.
     if next.is_some() {
         PerspectiveGrid { inferred: next, ..g }.validate().map_err(|e| bad(C, e))?;
+    }
+    if source.is_some()
+        && let Some(it) = &mut s.doc_mut()?.interaction
+    {
+        it.plane_placed = None;
     }
     let g = silent(s, |g| g.inferred = next)?;
     Ok(infer_info(&g, source))
@@ -571,7 +582,7 @@ pub(crate) fn plane_positioning_used(s: &mut Session, plane: Plane) -> Result<()
         return Ok(());
     }
     if let Some(it) = &mut st.interaction {
-        it.plane_placed = true;
+        it.plane_placed = g.inferred;
         return Ok(());
     }
     silent(s, |g| g.inferred = None)?;

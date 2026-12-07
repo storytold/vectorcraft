@@ -784,8 +784,15 @@ impl DocState {
             self.mark_saved();
         }
     }
-    /// Keep what interaction `it` (taken from this document) changed, as one undo step.
-    pub(crate) fn keep_interaction(&mut self, it: Interaction) {
+    /// Keep what interaction `it` changed as one undo step, carrying preview grid view changes into
+    /// the snapshot and leaving history and revision alone when no edit remains.
+    pub(crate) fn keep_interaction(&mut self, mut it: Interaction) {
+        if !it.grid_view.is_empty() {
+            crate::cmd::distortcmds::carry_grid_view(&self.doc, &mut it.doc, it.grid_view);
+            if Arc::ptr_eq(&it.doc, &self.doc) || *it.doc == *self.doc {
+                return;
+            }
+        }
         if !Arc::ptr_eq(&it.doc, &self.doc) {
             let selection = match self.history.undo.last() {
                 Some(l) if l.selection == it.selection => l.selection.clone(),

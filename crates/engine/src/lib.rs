@@ -463,6 +463,10 @@ pub struct Session {
     /// The interaction a command from outside the tool set aside while it runs
     /// ([`Session::outside_interaction`]).
     held_interaction: Option<HeldInteraction>,
+    /// How many interactions began in the session: the [`Interaction::serial`] of the next one.
+    pub(crate) interactions_begun: u64,
+    /// While a marked batch runs a preview step, its grid view changes belong to the preview.
+    pub(crate) batch_previewing: bool,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when

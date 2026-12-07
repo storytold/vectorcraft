@@ -125,15 +125,22 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let no_files = no_files.or_else(|| preview_confined_steps.map(|_| crate::file_access::AutomationRoots::none()));
     let mut preview_state = None;
     let confined = no_files.as_ref().map(|roots| (roots, confined_steps));
+    // The first step begins the interaction the steps run inside.
+    let first_interaction = s.interactions_begun;
     let r = run_steps(s, &label, artboard, (inside, kept_paint_step, &mut preview_state), confined, &mut cmds, &mut grouped);
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) if discard => {
             s.swatch_renames = swatch_renames;
             // A preview reset restores only its own document, if it is still open, and keeps its save metadata.
+            // An inside step's grid view change stays in the interaction's snapshot, as when an
+            // outside command changes the view during a live preview that is canceled.
             if let Some(mut before) = start.into_iter().find(|st| Some(st.uid) == preview_uid)
                 && let Some(after) = s.docs.iter_mut().find(|st| st.uid == before.uid)
             {
+                if let Some(it) = after.interaction.as_ref().filter(|it| it.serial == first_interaction) {
+                    before.doc = it.doc.clone();
+                }
                 before.path.clone_from(&after.path);
                 before.format = after.format;
                 before.save_options.clone_from(&after.save_options);
@@ -209,6 +216,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         let empty_params = json!({});
         for st in &mut s.docs {
             if let Some(mut it) = st.interaction.take() {
+                let plane_placed = it.plane_placed;
+                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
                 if inside.is_some() {
                     let preview = (preview_uid == Some(st.uid) && p.get("inside") == Some(&Value::Bool(true)))
                         .then(|| cmds.first())
@@ -218,7 +227,6 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                             let params = step.get("params").filter(|v| !v.is_null()).unwrap_or(&empty_params);
                             Some((command, params))
                         });
-                    let changed = !Arc::ptr_eq(&it.doc, &st.doc);
                     st.record_preview_repeat(preview, changed, it.perspective_again.take());
                 }
                 // Redo restores the new-art colors the whole batch left, not the ones right after a
@@ -228,6 +236,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.batch_paint_docs.push(st.uid);
                 }
                 st.keep_interaction(it);
+                crate::session::release_placed_plane(st, plane_placed, changed);
             }
         }
     }
@@ -340,8 +349,14 @@ fn run_steps(
             s.defaults_only_ran = None;
         }
         let roots = no_files.filter(|(_, end)| (index as u64) < *end).map(|(roots, _)| roots);
-        let (v, noted) = crate::file_access::confine(roots, || s.execute_step(&id, &params))
-            .map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
+        // The preview steps precede the integer inside index; with `inside: true`, step 0 is the preview.
+        let batch_previewing = s.batch_previewing;
+        s.batch_previewing = kept_paint_step.is_some_and(|first| (index as u64) < first);
+        // Restore the enclosing preview mode before a step's panic reaches command recovery.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::file_access::confine(roots, || s.execute_step(&id, &params))));
+        s.batch_previewing = batch_previewing;
+        let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        let (v, noted) = result.map_err(|e| EngineError::Other(format!("batch step {} (`{id}`) failed: {e}", results.len())))?;
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }

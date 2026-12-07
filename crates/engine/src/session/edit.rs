@@ -9,6 +9,19 @@ struct DroppedInside {
     journal: usize,
 }
 
+/// Release the point used by a kept interaction as view state if it is still held and the
+/// document changed. Undoing the step holds it again.
+pub(crate) fn release_placed_plane(st: &mut crate::DocState, plane_placed: Option<[f64; 3]>, changed: bool) {
+    if plane_placed.is_some()
+        && changed
+        && vectorcraft_tools::distort::perspective::PerspectiveGrid::positioning(&st.doc)
+        && vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&st.doc).inferred == plane_placed
+    {
+        vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
+        st.revision += 1;
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`Session::preview`] ran on this thread.
@@ -689,12 +702,14 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
+        let serial = self.interactions_begun;
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
             return Ok(());
         }
         st.interaction = Some(Interaction {
             label: label.to_string(),
+            serial,
             effect: None,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
@@ -719,7 +734,8 @@ impl Session {
             variables_highlight: st.variables_highlight.clone(),
             isolation: st.isolation,
             perspective_again: None,
-            plane_placed: false,
+            plane_placed: None,
+            grid_view: Default::default(),
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
@@ -727,6 +743,7 @@ impl Session {
             inside_steps: None,
             inside_paint: None,
         });
+        self.interactions_begun += 1;
         Ok(())
     }
 
@@ -786,7 +803,8 @@ impl Session {
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
-            it.plane_placed = false;
+            it.plane_placed = None;
+            it.grid_view = Default::default();
             // The effect the preview below applies or edits marks the step, not an earlier one's.
             it.effect = None;
             if selection_changed {
@@ -946,8 +964,10 @@ impl Session {
             if !inside.is_empty() {
                 let label = it.label.clone();
                 let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let plane_placed = it.plane_placed;
                 st.record_preview_repeat(None, changed, it.perspective_again.take());
                 st.keep_interaction(it);
+                release_placed_plane(st, plane_placed, changed);
                 self.journal_kept(&label, None, inside, false);
             }
             if self.depth == 0 {
@@ -971,12 +991,7 @@ impl Session {
         let label = it.label.clone();
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
         st.keep_interaction(it);
-        // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
-        // held: the plane is back in its place now, as view state (undoing the drag holds it again).
-        if plane_placed && changed && vectorcraft_tools::distort::perspective::PerspectiveGrid::positioning(&st.doc) {
-            vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
-            st.revision += 1;
-        }
+        release_placed_plane(st, plane_placed, changed);
         st.record_preview_repeat(Some((&preview.0, &preview.1)), changed, perspective_again);
         self.journal_kept(&label, Some(preview), inside, false);
         if self.depth == 0 {
