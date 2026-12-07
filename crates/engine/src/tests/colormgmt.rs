@@ -3,11 +3,11 @@
 
 use std::sync::Mutex;
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Lab, delta_e2000};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ColorMode, Document};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::proof::{ProofSetup, ProofTarget};
 use vectorcraft_render::{RenderOptions, Renderer};
 

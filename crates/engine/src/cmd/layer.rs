@@ -9,9 +9,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, ArtboardSide, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, Scaling};
-use vectorcraft_geom::{Affine, Rect};
 
 use super::buildcmds::LivePaintMove;
 use super::{
@@ -1341,7 +1341,7 @@ struct ArtboardEdit<'a> {
     cross_hairs: Option<bool>,
     safe_areas: Option<bool>,
     pixel_aspect: Option<f64>,
-    delta: vectorcraft_geom::Vec2,
+    delta: craft_geom::Vec2,
     resized: bool,
     fit: Option<Affine>,
     transform: Option<Affine>,
@@ -1416,7 +1416,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         // Position fields honor Move Artwork independently of Scale Artwork. A resize still
         // leaves the art alone unless scaling was requested. Fit-to-art callers keep the default.
         let delta = now.origin() - was.origin();
-        let moving = !resized && bool_or(p, "moveArt", false) && delta != vectorcraft_geom::Vec2::ZERO;
+        let moving = !resized && bool_or(p, "moveArt", false) && delta != craft_geom::Vec2::ZERO;
         let transform = fit.or_else(|| moving.then(|| Affine::translate(delta)));
         edits.push(ArtboardEdit {
             index,

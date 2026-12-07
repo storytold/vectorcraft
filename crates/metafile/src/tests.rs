@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, PatternDef, TextObject,
 };
-use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -708,7 +708,7 @@ fn stripes(name: &str, extra: Option<Node>) -> PatternDef {
     let cell = Rect::new(0.0, 0.0, 24.0, 24.0);
     let clip = Node::new(
         NodeId(0),
-        NodeKind::Path { path: shapes::rectangle(cell), rule: vectorcraft_geom::FillRule::NonZero, live: None, clipping: true, guide: false },
+        NodeKind::Path { path: shapes::rectangle(cell), rule: craft_geom::FillRule::NonZero, live: None, clipping: true, guide: false },
     );
     let mut children = vec![
         Arc::new(clip),
@@ -730,7 +730,7 @@ fn striped_doc(def: PatternDef) -> Document {
     d
 }
 
-fn fills(ops: &[crate::scene::Op]) -> Vec<(&vectorcraft_geom::BezPath, [u8; 3])> {
+fn fills(ops: &[crate::scene::Op]) -> Vec<(&craft_geom::BezPath, [u8; 3])> {
     ops.iter()
         .filter_map(|op| match op {
             crate::scene::Op::Fill { path, rgb, .. } => Some((path, *rgb)),
@@ -753,7 +753,7 @@ fn pattern_tiles_that_stay_apart_are_one_shape_for_each_part() {
     assert_eq!(f.iter().map(|(_, rgb)| *rgb).collect::<Vec<_>>(), [[255, 0, 0], [255, 255, 255]], "red, then white");
     assert_eq!(clips(&ops), 2, "the page's clip and one to the filled rectangle");
     // Every tile's half is in the merged shape: one figure for each tile, red and white alike.
-    let figures = |bp: &vectorcraft_geom::BezPath| bp.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+    let figures = |bp: &craft_geom::BezPath| bp.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
     let tiles = d.pattern("stripes").unwrap().instances_in(Affine::rotate(std::f64::consts::FRAC_PI_4), Rect::new(20.0, 20.0, 380.0, 280.0)).len();
     assert!(tiles > 200, "{tiles} tiles");
     assert_eq!((figures(f[0].0), figures(f[1].0)), (tiles, tiles));

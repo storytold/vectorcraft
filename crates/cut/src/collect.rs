@@ -1,9 +1,9 @@
 //! The paths a cut traces: every visible path's line among the objects, flattened.
 
+use craft_geom::BezPath;
 use kurbo::common::solve_quadratic;
 use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::BezPath;
 
 use crate::Error;
 

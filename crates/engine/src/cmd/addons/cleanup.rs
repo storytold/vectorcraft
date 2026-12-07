@@ -9,9 +9,9 @@ mod release;
 mod tests;
 mod text;
 
+use craft_geom::{PathData, SubPath};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, SubPath};
 use vectorcraft_pathops::addons as po;
 
 use self::checks::{Kind, MAX_OBJECTS, Outcome, Scope, set_path};

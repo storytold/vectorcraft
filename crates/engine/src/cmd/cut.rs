@@ -6,9 +6,9 @@
 //! Knife and Path Eraser helpers). Each command is one undo step; the tools in
 //! `vectorcraft_tools::cut` preview it live while dragging.
 
+use craft_geom::{Affine, Anchor, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Anchor, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_pathops as po;
 use vectorcraft_pathops::BoolOp;
 

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use craft_geom::{Anchor, FillRule, PathData, SubPath, shapes};
 use kurbo::{Affine, BezPath, Point, Rect};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_geom::{Anchor, FillRule, PathData, SubPath, shapes};
 
 use super::*;
 

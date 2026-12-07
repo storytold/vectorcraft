@@ -1,10 +1,10 @@
 //! Rich text editing commands: range edits and range styling (what the Type tool and the
 //! Character panel use while editing), creating area / on-path type from a path, and Fit Headline.
 
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Vec2};
 use vectorcraft_text::edit;
 
 use super::menucmds::whole_or;
@@ -1309,7 +1309,7 @@ pub fn effective_kerning(db: &vectorcraft_text::FontDb, t: &TextObject, lay: &ve
         if first.line != following.line {
             return None;
         }
-        let axis = vectorcraft_geom::Vec2::new(first.angle.cos(), first.angle.sin());
+        let axis = craft_geom::Vec2::new(first.angle.cos(), first.angle.sin());
         let along = if rtl { -axis } else { axis };
         let drawn = |g: &vectorcraft_text::PositionedGlyph| {
             let [_, _, _, _, tx, ty] = g.xf.as_coeffs();
@@ -1830,7 +1830,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(finite_numbers::<2>(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be a point: [x, y]"))?),
     };
     let start = match at {
-        Some(at) if on_path => vectorcraft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
+        Some(at) if on_path => craft_geom::ArcPath::new(path).fraction_at(at).unwrap_or(0.0),
         _ => 0.0,
     };
     let kind = if on_path { TextKind::OnPath { path: path.clone(), start, end: None } } else { TextKind::Area { frame: path.clone() } };
