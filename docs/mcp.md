@@ -14014,8 +14014,8 @@ only in the Silhouette ones: given in another language, or for a
 machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
 255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
 Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
-the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10, `deepCut` 1 to
-20 and `kraft` 1 to 30. It is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
+the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
+`deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
 for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up

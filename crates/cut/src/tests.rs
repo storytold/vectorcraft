@@ -775,16 +775,16 @@ fn the_blade_depth_goes_out_for_a_blade_the_machine_adjusts() {
     // Left out, the machine keeps its own depth.
     let lines = program(&with(language, Tool::AutoBlade, None).unwrap()).unwrap().0.transcript();
     assert!(!lines.iter().any(|l| l.starts_with("TF")), "{lines:?}");
-    // Each blade takes its own range: a deep-cut blade goes deeper than an AutoBlade.
-    assert!(with(language, Tool::DeepCut, Some(20)).is_ok());
     let refused = |r: Result<Plan, Error>| match r {
         Err(Error::Invalid(m)) => m,
         other => panic!("{other:?}"),
     };
     assert_eq!(refused(with(language, Tool::AutoBlade, Some(11))), "the depth of the autoblade must be from 1 to 10");
     assert_eq!(refused(with(language, Tool::AutoBlade, Some(0))), "the depth of the autoblade must be from 1 to 10");
-    // A blade set by hand, or a pen, has no depth the machine sets.
+    // A blade set by hand, or a pen, has no depth the machine sets: only the AutoBlade has one.
     assert!(refused(with(language, Tool::Ratchet, Some(5))).contains("does not set the depth"));
+    assert!(refused(with(language, Tool::DeepCut, Some(5))).contains("does not set the depth"));
+    assert_eq!(Tool::ALL.into_iter().filter(|t| t.depth().is_some()).collect::<Vec<_>>(), [Tool::AutoBlade]);
     assert!(refused(with(language, Tool::Pen, Some(5))).contains("does not set the depth"));
     // Older Silhouette machines and other languages send no depth.
     let legacy = Options {

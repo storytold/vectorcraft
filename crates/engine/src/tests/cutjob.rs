@@ -928,18 +928,22 @@ fn tool_depth_is_sent_within_the_range_cut_machines_lists_for_the_tool() {
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
     let listed = s.execute("cut.machines", &json!({})).unwrap();
     let tool = |id: &str| listed["tools"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
-    let deep = tool("deepCut")["depth"].clone();
-    assert!(tool("ratchet").get("depth").is_none());
+    let auto = tool("autoblade")["depth"].clone();
+    // The ratchet, deep-cut and Kraft blades are adjusted by hand.
+    for manual in ["ratchet", "deepCut", "kraft"] {
+        assert!(tool(manual).get("depth").is_none(), "{manual}");
+    }
     let language = |id: &str| listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == id).unwrap()["setsDepth"].clone();
     assert_eq!((language("silhouetteCameo4"), language("silhouetteLegacy")), (json!(true), json!(false)));
-    let most = deep[1].as_u64().unwrap();
-    let dry = s.execute("cut.dryRun", &json!({"ids": [l], "machine": "silhouette-cameo-4", "tool": "deepCut", "toolDepth": most})).unwrap();
+    let most = auto[1].as_u64().unwrap();
+    let dry = s.execute("cut.dryRun", &json!({"ids": [l], "machine": "silhouette-cameo-4", "tool": "autoblade", "toolDepth": most})).unwrap();
     assert!(dry["transcript"].as_array().unwrap().iter().any(|c| c == &json!(format!("TF{most},1"))), "{dry}");
     // Past the tool's range, for a tool the machine does not set, and on a machine that sets no depth.
     for bad in [
-        json!({"machine": "silhouette-cameo-4", "tool": "deepCut", "toolDepth": most + 1}),
-        json!({"machine": "silhouette-cameo-4", "tool": "deepCut", "toolDepth": 1000}),
+        json!({"machine": "silhouette-cameo-4", "tool": "autoblade", "toolDepth": most + 1}),
+        json!({"machine": "silhouette-cameo-4", "tool": "autoblade", "toolDepth": 1000}),
         json!({"machine": "silhouette-cameo-4", "tool": "ratchet", "toolDepth": 1}),
+        json!({"machine": "silhouette-cameo-4", "tool": "deepCut", "toolDepth": 1}),
         json!({"machine": "silhouette-cameo-2", "tool": "ratchet", "toolDepth": 1}),
         json!({"machine": "silhouette-curio-2"}),
     ] {

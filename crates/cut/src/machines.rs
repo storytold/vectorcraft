@@ -77,13 +77,13 @@ impl Tool {
     }
 
     /// The blade depths a program may set for the tool, in the machine's own steps; `None`: the
-    /// machine does not set its depth.
+    /// machine does not set its depth. Only the AutoBlade's depth is set by the machine; the
+    /// deep-cut and Kraft blades, like the ratchet blade, are adjusted by hand
+    /// (<https://silhouetteamerica.freshdesk.com/support/solutions/articles/35000206321-blade-maintenance>).
     pub fn depth(self) -> Option<RangeInclusive<u8>> {
         match self {
             Self::AutoBlade => Some(1..=10),
-            Self::DeepCut => Some(1..=20),
-            Self::Kraft => Some(1..=30),
-            Self::Blade | Self::Ratchet | Self::Rotary | Self::Punch | Self::Pen => None,
+            Self::Blade | Self::Ratchet | Self::DeepCut | Self::Kraft | Self::Rotary | Self::Punch | Self::Pen => None,
         }
     }
 }
