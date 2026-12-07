@@ -1734,6 +1734,38 @@ fn plugin_lists_show_a_disabled_row_when_nothing_is_installed() {
     assert!(row(&empty, crate::dialogs::plugin::NO_FILTERS), "{empty:?}");
 }
 
+/// #11179: Object › Plug-ins has no Enclosing Lasso or Polygonal Lasso submenu, and no menu item
+/// selects either tool. Both tools stay in the Lasso tool's group, in the command palette and
+/// selectable with `tool.select`. Smart Pen keeps its submenu.
+#[test]
+fn plugins_menu_has_no_lasso_tool_submenus() {
+    fn selects(nodes: &[Node], tool: &str) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Item(it) => it.command.id == "tool.select" && it.command.params["tool"] == tool,
+            Node::Submenu { children, .. } => selects(children, tool),
+            _ => false,
+        })
+    }
+    let object = menu_nodes("Object");
+    let plugins = submenu_nodes(&object, "Plug-ins").expect("Object › Plug-ins is in the bar");
+    for label in ["Enclosing Lasso", "Polygonal Lasso"] {
+        assert!(submenu_nodes(plugins, label).is_none(), "{label} has no submenu");
+    }
+    assert!(submenu_nodes(plugins, "Smart Pen").is_some(), "Smart Pen keeps its submenu");
+
+    let all: Vec<Node> = menu_tree().into_iter().flat_map(|(_, children)| children).collect();
+    let palette = crate::palette::items();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for id in [vectorcraft_tools::addons::enclosing_lasso::ID, vectorcraft_tools::addons::polygonal_lasso::ID] {
+        assert!(!selects(&all, id), "no menu item selects {id}");
+        assert_eq!(vectorcraft_tools::catalog::group_of(id), vectorcraft_tools::catalog::group_of("lasso"), "{id} is in the Lasso group");
+        assert!(palette.iter().any(|(_, p)| *p == format!("tool:{id}")), "the palette lists {id}");
+        app.run("tool.select", json!({"tool": id})).unwrap();
+        assert_eq!(app.session.tool_id(), id);
+    }
+}
+
 /// #543: Object › Image Trace › Make and Make and Expand trace with the Default preset at once,
 /// with no form asking for a preset's name.
 #[test]
