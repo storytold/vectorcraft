@@ -537,9 +537,12 @@ fn the_transform_popover_shows_its_fields_whole_beside_their_labels() {
         let rects = fields.map(|(name, _)| p.rect_role(name, Role::SPIN_BUTTON));
         for ((name, label), field) in fields.into_iter().zip(rects) {
             assert!(popover.contains_rect(field), "{view}: {name} {field:?} shows whole inside the popover {popover:?}");
-            let labels = p.painted(label);
+            let seen = p.seen_rect_role(name, Role::SPIN_BUTTON);
+            assert_eq!(seen, Some(field), "{view}: no clip cuts {name} {field:?}");
+            let labels: Vec<_> =
+                p.painted(label).into_iter().zip(p.painted_clips(label)).filter(|(l, clip)| clip.contains_rect(*l)).map(|(l, _)| l).collect();
             assert!(
-                labels.iter().any(|l| field.y_range().contains(l.center().y) && l.right() <= field.left()),
+                labels.iter().any(|l| popover.contains_rect(*l) && field.y_range().contains(l.center().y) && l.right() <= field.left()),
                 "{view}: the label {label} {labels:?} stands beside {name} {field:?}"
             );
         }
