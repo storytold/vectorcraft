@@ -885,6 +885,18 @@ fn main() -> std::process::ExitCode {
     // Files opened from Finder and the Dock arrive as events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
+    // Those an earlier start was asked to open before it started this one on another renderer.
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    let handoff_error = match gpu::take_open_handoff() {
+        Ok(paths) => {
+            open_documents::queue(paths);
+            None
+        }
+        Err(e) => {
+            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
+            Some(e)
+        }
+    };
     #[cfg(feature = "wgpu")]
     let created = startup.clone();
     // For the hang report (`hang_watch`).
@@ -1150,6 +1162,13 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
+                // The files Finder or the Dock asked the earlier start to open were lost on the way.
+                // This is set after the renderer notice and the command line's opens, so their
+                // status messages do not replace it.
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                if let Some(e) = &handoff_error {
+                    app.status(format!("VectorCraft started again, and the files it was asked to open could not be read ({e}). Open them again"));
+                }
                 // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
                 // now, as the person's own; in Safe Mode they wait for the choice that ends it.
                 file_access::unconfined(|| vectorcraft_ui_egui::script_runs::run_at_launch(&mut app));
