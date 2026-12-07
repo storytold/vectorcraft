@@ -1229,18 +1229,26 @@ fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path
 }
 
 /// The files a [`restart`] handed this start in the file `OPEN_HANDOFF_ENV` names, removing the
-/// file; none when it is unset or can't be read.
+/// file. None when it is unset or the file no longer exists; an error naming the file when it
+/// exists but can't be read.
 #[cfg(target_os = "macos")]
-pub fn take_open_handoff() -> Vec<String> {
-    std::env::var_os(OPEN_HANDOFF_ENV).map_or_else(Vec::new, |f| read_open_handoff(Path::new(&f)))
+pub fn take_open_handoff() -> Result<Vec<String>, String> {
+    let Some(f) = std::env::var_os(OPEN_HANDOFF_ENV) else { return Ok(Vec::new()) };
+    let file = Path::new(&f);
+    read_open_handoff(file).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// The paths [`write_open_handoff`] wrote to `file`, which is then removed.
+/// The paths [`write_open_handoff`] wrote to `file`, which is then removed. None when `file`
+/// does not exist; any other read error is returned.
 #[cfg(any(target_os = "macos", test))]
-fn read_open_handoff(file: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
+fn read_open_handoff(file: &Path) -> std::io::Result<Vec<String>> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     let _ = std::fs::remove_file(file);
-    bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
+    Ok(bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
 }
 
 #[cfg(test)]

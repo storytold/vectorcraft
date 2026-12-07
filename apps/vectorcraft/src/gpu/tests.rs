@@ -34,10 +34,21 @@ fn a_restart_hands_on_the_files_it_was_asked_to_open() {
         use std::os::unix::fs::PermissionsExt as _;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
-    assert_eq!(read_open_handoff(&second), paths);
-    assert_eq!(read_open_handoff(&file), paths);
+    assert_eq!(read_open_handoff(&second).unwrap(), paths);
+    assert_eq!(read_open_handoff(&file).unwrap(), paths);
     assert!(!file.exists());
-    assert!(read_open_handoff(&file).is_empty());
+    assert!(read_open_handoff(&file).unwrap().is_empty());
+}
+
+/// A handoff file that exists but can't be read (here a folder in its place) is an error, not
+/// an empty list, so the start can say the files it was asked to open were lost.
+#[test]
+fn an_unreadable_handoff_file_is_an_error() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let file = dir.path().join("vectorcraft-open-folder");
+    std::fs::create_dir(&file).unwrap();
+    assert!(read_open_handoff(&file).is_err());
+    assert!(file.exists());
 }
 
 /// A restart keeps requests the first UI frame took before presentation and requests still queued.
