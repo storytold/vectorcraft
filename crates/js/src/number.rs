@@ -18,8 +18,7 @@ pub fn to_string(x: f64) -> String {
     if x < 0.0 {
         return format!("-{}", to_string(-x));
     }
-    // Rust's `{:e}` writes the shortest digits that round-trip: `d.ddde±x`.
-    let sci = format!("{x:e}");
+    let sci = shortest_scientific(x);
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
     let k = digits.len() as i64;
@@ -54,9 +53,35 @@ fn exact_digits(x: f64) -> (Vec<u8>, i64) {
     (digits, exp.parse::<i64>().unwrap_or(0) + 1)
 }
 
+/// Shortest round-trip decimal, choosing even on an exact midpoint (ECMA-262).
+fn shortest_scientific(x: f64) -> String {
+    let sci = format!("{x:e}");
+    let Some((mantissa, exp)) = sci.split_once('e') else { return sci };
+    if !mantissa.as_bytes().last().is_some_and(|d| d % 2 == 1) {
+        return sci;
+    }
+    // At a decimal midpoint, x = (odd / 2) * 10^scale. Its binary exponent
+    // after stripping powers of two must therefore be scale - 1. Most values
+    // need no second formatting, and an even last digit already wins the tie.
+    let precision = mantissa.len().saturating_sub(2); // digits after the leading digit and dot
+    let scale = exp.parse::<i64>().unwrap_or(0) - precision as i64;
+    let bits = x.to_bits();
+    let exp2 = (bits >> 52) as i64;
+    let significand = (bits & ((1 << 52) - 1)) | (u64::from(exp2 != 0) << 52);
+    if exp2.max(1) - 1075 + i64::from(significand.trailing_zeros()) == scale - 1 {
+        // Explicit precision rounds to nearest-even. A power of two has an
+        // asymmetric round-trip interval, so keep the old spelling if needed.
+        let even = format!("{x:.precision$e}");
+        if even.parse::<f64>() == Ok(x) {
+            return even;
+        }
+    }
+    sci
+}
+
 /// The shortest digits that read back as a positive finite `x`, and the decimal point's position.
 fn shortest_digits(x: f64) -> (Vec<u8>, i64) {
-    let sci = format!("{x:e}");
+    let sci = shortest_scientific(x);
     let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
     (mantissa.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect(), exp.parse::<i64>().unwrap_or(0) + 1)
 }
@@ -303,6 +328,8 @@ mod tests {
             (123456.0, None, "1.23456e+5"),
             (0.00015, Some(1), "1.5e-4"),
             (1.25, Some(1), "1.3e+0"),
+            (1.0 + 1.0 / 131072.0, None, "1.0000076293945312e+0"),
+            (1.0 + 1.0 / 131072.0, Some(16), "1.0000076293945313e+0"),
             (0.0, Some(2), "0.00e+0"),
             (0.0, None, "0e+0"),
             (-6.9e-11, Some(1), "-6.9e-11"),
@@ -360,6 +387,9 @@ mod tests {
             (1e-7, "1e-7"),
             (1.5e-7, "1.5e-7"),
             (0.1 + 0.2, "0.30000000000000004"),
+            (1.0 + 1.0 / 131072.0, "1.0000076293945312"),
+            (1.0 + 3.0 / 131072.0, "1.0000228881835938"),
+            (-(1.0 + 1.0 / 131072.0), "-1.0000076293945312"),
             (f64::NAN, "NaN"),
             (f64::INFINITY, "Infinity"),
             (f64::NEG_INFINITY, "-Infinity"),
