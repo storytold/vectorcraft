@@ -211,7 +211,7 @@ pub struct Carry(Vec<CarryStep>, Vec<usize>);
 /// would not reproduce the map (a turn, a reflection or an uneven scale) and `m` keeps area: a map
 /// that flattens the geometry to a line (a scale of 0) leaves the gradient fitted, since mapping it
 /// would flatten it to one color ([`vectorcraft_doc::node::flattens`]).
-pub(crate) fn fixes_fit(m: vectorcraft_geom::Affine) -> bool {
+pub(crate) fn fixes_fit(m: craft_geom::Affine) -> bool {
     !vectorcraft_doc::node::flattens(m) && !vectorcraft_doc::node::keeps_gradient_fit(m)
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn fixes_fit(m: vectorcraft_geom::Affine) -> bool {
 enum CarryStep {
     /// Map `m`; `from` is the geometric bounds of the geometry it takes, which a fitted gradient
     /// fits before `m` moves it (none: fitted gradients stay fitted).
-    Affine { m: vectorcraft_geom::Affine, from: Option<Rect> },
+    Affine { m: craft_geom::Affine, from: Option<Rect> },
     /// From box `from` to box `to` (strokes: their stroke-inflated boxes).
     Boxes { from: Rect, to: Rect },
 }
@@ -234,7 +234,7 @@ impl Carry {
         match id {
             "distort.transform" => {
                 let (m, copies) = distort::transform_map(b, p, seed);
-                copies == 0 && m != vectorcraft_geom::Affine::IDENTITY && m.is_finite()
+                copies == 0 && m != craft_geom::Affine::IDENTITY && m.is_finite()
             }
             "distort.freeDistort" => {
                 let corners = distort::free_distort_corners(b, p);

@@ -1,9 +1,9 @@
 //! Temporary Cmd/Control symmetry while Direct Selection drags an existing handle.
 
+use craft_geom::{Anchor, AnchorKind, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::{Anchor, AnchorKind, Point};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -192,7 +192,7 @@ fn reflected(a: Point, q: Point) -> Point {
 }
 
 fn constrained(a: Point, q: Point) -> Point {
-    a + vectorcraft_geom::constrain_angle_from(q - a, 45.0, 0.0)
+    a + craft_geom::constrain_angle_from(q - a, 45.0, 0.0)
 }
 
 fn assert_mirrored(a: Anchor, q: Point, kind: AnchorKind) {
@@ -474,7 +474,7 @@ fn direct_handle_affine_path_text_mirrors_in_drawn_space_and_keeps_brackets() {
     near(a.h_out, Point::new(545.0, 242.0));
     assert!((a.h_in.distance(a.p) - a.h_out.distance(a.p)).abs() > 40.0);
     press_handle(&mut s, a.h_out);
-    let raw = a.p + vectorcraft_geom::Vec2::new(80.0, 60.0);
+    let raw = a.p + craft_geom::Vec2::new(80.0, 60.0);
     pointer(&mut s, PointerKind::Drag, raw, cmd());
     assert_mirrored(text_anchor(&s, id), raw, AnchorKind::Smooth);
     assert_eq!(text_properties(&s, id), properties);
@@ -696,7 +696,7 @@ fn direct_handle_cmd_that_lends_direct_selection_from_the_pen_does_not_mirror_ty
     s.select_tool("pen", view()).unwrap();
     pointer(&mut s, PointerKind::Down, a.h_out, cmd());
     assert_eq!(s.tool_id(), "directSelection");
-    let q = a.p + vectorcraft_geom::Vec2::new(80.0, 60.0);
+    let q = a.p + craft_geom::Vec2::new(80.0, 60.0);
     pointer(&mut s, PointerKind::Drag, q, cmd());
     let held = text_anchor(&s, id);
     near(held.h_out, q);

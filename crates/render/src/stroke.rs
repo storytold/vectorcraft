@@ -3,8 +3,8 @@
 
 use crate::effects;
 use crate::kurbo::{Affine, CubicBez, Line, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Point, QuadBez, Vec2};
+use craft_geom::BezPath;
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_geom::BezPath;
 
 /// Vello flattens the two sides of a filled stroke independently at 0.25 device pixels.
 /// For strokes narrower than four times the raster tolerance, fit and preflatten the
@@ -25,7 +25,7 @@ pub(crate) fn outline(line: &BezPath, st: &StrokeLayer, width: f64, tol: f64) ->
     let outline = effects::stroke::line_outline(line, st, width, fine);
     let mut flat = BezPath::new();
     // Keep upstream's per-curve work cap for untrusted or extreme coordinates.
-    vectorcraft_geom::flatten(outline.iter(), fine, |el| flat.push(el));
+    craft_geom::flatten(outline.iter(), fine, |el| flat.push(el));
     flat
 }
 

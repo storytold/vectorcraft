@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use super::picks::{self, answer_dialog, answer_replace, cancel_dialog, open_dialogs, scripted};
 use crate::dialogs::confirm;

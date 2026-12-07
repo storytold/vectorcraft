@@ -30,10 +30,10 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use craft_geom::{Point, Vec2};
 use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Point, Vec2};
 
 use super::pathutil::{eval_fraction, left_normal, nearest_fraction};
 use super::{BLUE, diamond};
@@ -464,7 +464,7 @@ impl Tool for WidthTool {
                     Mode::Move | Mode::Copy => {
                         let Some(NodeKind::Path { path, .. }) = cx.doc.node(d.spot.id).map(|n| &n.kind) else { return vec![] };
                         let Some(sp) = path.subpaths.get(d.spot.sub) else { return vec![] };
-                        let Some((_, t, q, tan, _)) = nearest_fraction(&vectorcraft_geom::PathData::single(sp.clone()), p) else { return vec![] };
+                        let Some((_, t, q, tan, _)) = nearest_fraction(&craft_geom::PathData::single(sp.clone()), p) else { return vec![] };
                         (d.t, d.spot.p, d.spot.n) = (t, q, left_normal(tan));
                         // Dropped onto another width point (a single point only): it lands exactly
                         // there, making a discontinuous point.
@@ -612,9 +612,9 @@ impl Tool for WidthTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::Point;
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Node, Selection, WidthProfile};
-    use vectorcraft_geom::Point;
-    use vectorcraft_geom::{PathData, SubPath};
 
     fn doc_line() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);

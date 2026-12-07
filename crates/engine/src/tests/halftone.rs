@@ -67,7 +67,7 @@ fn halftone_options() {
 }
 
 /// The dot path Vector Halftone makes from a gray square with `params`.
-fn dots_of(params: serde_json::Value) -> vectorcraft_geom::PathData {
+fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
     let mut s = session();
     red_rect(&mut s);
     s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();

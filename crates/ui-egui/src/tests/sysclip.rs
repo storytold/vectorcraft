@@ -5,11 +5,11 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, RGBA8};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, PDF, PNG, SVG, TEXT};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::engine_flavour;
@@ -1077,7 +1077,7 @@ fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
     let decodes = vectorcraft_render::image_decodes();
     let doc = &app.session.active().unwrap().doc;
     let opts = vectorcraft_render::RenderOptions::default();
-    let r = vectorcraft_render::Renderer::new().render(doc, 800, 800, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let r = vectorcraft_render::Renderer::new().render(doc, 800, 800, craft_geom::Affine::IDENTITY, &opts);
     assert_eq!(vectorcraft_render::image_decodes(), decodes, "the first draw decoded the pasted image");
     assert!(r.pixel(center.x as u32, center.y as u32)[3] > 0, "the pasted image is drawn at {center:?}");
 }

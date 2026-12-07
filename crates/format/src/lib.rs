@@ -1167,8 +1167,8 @@ mod tests {
         }
         assert!(load(format!(r#"["vectorcraft",3,{{}},{doc},{{}}]"#).as_bytes()).is_err());
     }
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     /// Color Halftone's Max Radius is in pixels of the raster effects resolution since document
     /// version 3 (#3260): a file from before (version 1, or version 2 from 0.21.0 on) opens with
