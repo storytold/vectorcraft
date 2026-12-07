@@ -7,7 +7,7 @@ default-members = ["crates/*", "apps/vectorcraft", "apps/vectorcraft-cli", "xtas
 version = "0.25.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.95"
+rust-version = "1.100"
 
 [workspace.dependencies]
 craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "754e218ab5dfe8b0260051158aaf18c9784fae6d" }

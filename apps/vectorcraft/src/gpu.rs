@@ -940,7 +940,7 @@ pub fn selector(
 static GRAPHICS_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// Note whether each panic comes from the graphics stack, so [`finish`] can tell a failing adapter
-/// from a bug. The default hook still prints it.
+/// from a bug. The hook installed before it (`logging::install`) still logs it.
 pub fn watch_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
