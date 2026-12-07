@@ -15,9 +15,13 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 use nusb::MaybeFuture as _;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 use nusb::descriptors::TransferType;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 use nusb::io::{EndpointRead, EndpointWrite};
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 use nusb::transfer::{Bulk, Direction, In, Out};
 
 use crate::send::Port;
@@ -37,7 +41,11 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting to a network address may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 const USB_BUFFER: usize = 4096;
+/// The most bits a serial port sends per byte: a start bit, 8 data bits, a parity bit and 2 stop
+/// bits.
+const SERIAL_BITS_PER_BYTE: u64 = 12;
 /// The most unread input dropped before a status query.
 const DISCARD_BYTES: usize = 64 * 1024;
 
@@ -66,11 +74,14 @@ impl Connection {
     /// Opens the port.
     pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
             Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))]
+            Self::Usb { .. } => Err(io::Error::new(io::ErrorKind::Unsupported, "USB cutters are not supported on this system")),
             Self::Serial { path, baud } => {
                 check_baud(*baud)?;
                 let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
-                Ok(Box::new(SerialPort { port: Some(port) }))
+                Ok(Box::new(SerialPort { port: Some(port), baud: *baud }))
             }
             Self::Network { address } => {
                 let addresses = socket_addresses(address)?;
@@ -150,6 +161,19 @@ fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+/// The device and inode of the open file `file`, or on Windows its volume serial number and file
+/// index, where the system gives them.
+#[cfg(not(windows))]
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    file.metadata().ok().as_ref().and_then(identity)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    let info = winapi_util::file::information(file).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
+}
+
 /// A file or device taken for one send: another send to it, by any path that leads to it, is
 /// refused until this is dropped.
 #[derive(Debug)]
@@ -168,11 +192,12 @@ impl InUse {
         Ok(Self(claim))
     }
 
-    /// Records the file `file` opened for this claim, for a file the open made, or an error when
-    /// another claim holds that file: two paths that were not files yet, such as a dangling link
-    /// and the file it names, can lead to one file once it is made.
+    /// Records the file `file` opened for this claim, or an error when another claim holds that
+    /// file: two paths that were not files yet, such as a dangling link and the file it names, can
+    /// lead to one file once it is made, and on Windows, where a path gives no file identity before
+    /// it is opened, two hard links to one file are told apart only here.
     fn opened(&self, file: &File) -> io::Result<()> {
-        let Some(id) = file.metadata().ok().as_ref().and_then(identity) else { return Ok(()) };
+        let Some(id) = file_identity(file) else { return Ok(()) };
         let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
         if held.iter().any(|(c, t)| *c != self.0 && t.file == Some(id)) {
             return Err(busy("file or device"));
@@ -275,7 +300,15 @@ fn bracketed(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
 }
 
+/// The USB cutters connected, of the [`USB_VENDORS`]. None on a system without USB support, such
+/// as FreeBSD.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))]
+pub fn usb_cutters() -> io::Result<Vec<Found>> {
+    Ok(Vec::new())
+}
+
 /// The USB cutters connected, of the [`USB_VENDORS`].
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
     Ok(devices
@@ -289,6 +322,7 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
 }
 
 /// Whether a USB device of vendor id `vendor` is looked at as a cutter.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 fn is_cutter_vendor(vendor: u16) -> bool {
     USB_VENDORS.contains(&vendor)
 }
@@ -311,15 +345,18 @@ pub fn serial_ports(baud: u32) -> io::Result<Vec<Found>> {
     Ok(ports.into_iter().map(|p| Found { name: p.port_name.clone(), connection: Connection::Serial { path: p.port_name, baud } }).collect())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 fn location(d: &nusb::DeviceInfo) -> String {
     format!("{}-{}", d.bus_id(), d.device_address())
 }
 
 /// Bulk out and in on interface 0 of a USB cutter.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 struct UsbPort {
     pipes: Option<(EndpointWrite<Bulk>, EndpointRead<Bulk>)>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 impl UsbPort {
     fn open(at: Option<&str>) -> io::Result<Self> {
         let info = nusb::list_devices()
@@ -382,6 +419,7 @@ fn timed_out_is_empty(read: io::Result<usize>) -> io::Result<usize> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 impl Port for UsbPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let (writer, _) = self.pipes()?;
@@ -410,13 +448,15 @@ impl Port for UsbPort {
 
 struct SerialPort {
     port: Option<Box<dyn serialport::SerialPort>>,
+    /// The speed, bits per second.
+    baud: u32,
 }
 
 impl Port for SerialPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let port = self.port.as_mut().ok_or_else(closed)?;
         port.write_all(bytes)?;
-        let drained = drain_output(port.as_ref());
+        let drained = drain_output(port.as_ref(), drain_limit(bytes.len(), self.baud));
         if drained.is_err() {
             // A drain still held up keeps its own copy of the port; this one is closed now.
             self.port = None;
@@ -432,15 +472,24 @@ impl Port for SerialPort {
     }
     fn close(&mut self) -> io::Result<()> {
         let Some(port) = self.port.take() else { return Ok(()) };
-        drain_output(port.as_ref())
+        drain_output(port.as_ref(), WRITE_TIMEOUT)
     }
 }
 
-/// Waits, at most [`WRITE_TIMEOUT`], for what `port` holds queued to go out: a port that stopped
-/// sending fails the send instead of holding it, and Cancel Send, for good.
-fn drain_output(port: &dyn serialport::SerialPort) -> io::Result<()> {
+/// How long a serial port at `baud` may take to send `bytes` it holds queued: [`WRITE_TIMEOUT`]
+/// beyond the time the bytes take on the line, so that a slow speed does not fail a port that is
+/// still sending.
+fn drain_limit(bytes: usize, baud: u32) -> Duration {
+    let bits = u64::try_from(bytes).unwrap_or(u64::MAX).saturating_mul(SERIAL_BITS_PER_BYTE);
+    let on_line = Duration::from_millis(bits.saturating_mul(1000).div_ceil(u64::from(baud.max(1))));
+    WRITE_TIMEOUT.saturating_add(on_line)
+}
+
+/// Waits, at most `limit`, for what `port` holds queued to go out: a port that stopped sending
+/// fails the send instead of holding it, and Cancel Send, for good.
+fn drain_output(port: &dyn serialport::SerialPort, limit: Duration) -> io::Result<()> {
     let mut copy = port.try_clone().map_err(io::Error::from)?;
-    bounded(WRITE_TIMEOUT, move || copy.flush())
+    bounded(limit, move || copy.flush())
 }
 
 struct NetworkPort {

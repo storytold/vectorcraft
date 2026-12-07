@@ -20,14 +20,34 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
 
 #[test]
 fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
-    assert!(is_cutter_vendor(0x0b75));
-    assert!(is_cutter_vendor(0x0b4d));
-    assert!(!is_cutter_vendor(0x05ac));
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
+    {
+        assert!(is_cutter_vendor(0x0b75));
+        assert!(is_cutter_vendor(0x0b4d));
+        assert!(!is_cutter_vendor(0x05ac));
+    }
     // A device that reports no product name takes the name of the machine with its ids.
     assert_eq!(usb_name(0x0b75, 0x017d, None), "Roland GX-24");
     assert_eq!(usb_name(0x0b75, 0x0163, Some("  ")), "Roland GX-640");
     assert_eq!(usb_name(0x0b75, 0x017d, Some("CAMM-1 GX-24")), "CAMM-1 GX-24");
     assert_eq!(usb_name(0x0b75, 0x0001, None), "0b75:0001");
+}
+
+#[test]
+fn a_serial_port_has_time_to_send_a_whole_piece_at_its_speed() {
+    // 1,000 bytes at 300 bits per second, 8N1, take 33.3 s on the line.
+    let slow = drain_limit(crate::send::CHUNK_BYTES, 300);
+    assert!(slow >= WRITE_TIMEOUT + Duration::from_millis(33_334), "{slow:?}");
+    assert_eq!(drain_limit(0, 300), WRITE_TIMEOUT);
+    assert!(drain_limit(crate::send::CHUNK_BYTES, 115_200) < WRITE_TIMEOUT + Duration::from_millis(200));
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))]
+#[test]
+fn a_system_without_usb_support_lists_no_usb_cutter() {
+    assert_eq!(usb_cutters().unwrap(), []);
+    let usb = Connection::Usb { location: None }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(usb, Err(io::ErrorKind::Unsupported));
 }
 
 #[test]
@@ -199,6 +219,21 @@ fn a_file_is_taken_by_every_path_that_leads_to_it() {
     std::fs::hard_link(&new, dir.join("new-hard.plt")).unwrap();
     assert_eq!(open(&dir.join("new-hard.plt")), Err(io::ErrorKind::ResourceBusy));
     drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn two_hard_links_to_one_file_do_not_both_open_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
+    std::fs::write(&path, b"kept").unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let other = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(other, Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    assert_eq!(std::fs::read(&hard).unwrap(), b"kept");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

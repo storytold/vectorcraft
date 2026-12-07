@@ -251,6 +251,12 @@ fn a_roland_gx_job_is_written_in_camm_gl_iii_with_crlf_lines() {
     let gx = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "roland-gx-24").unwrap().clone();
     assert_eq!(gx["usb"], json!([0x0b75, 0x017d]));
     assert_eq!(gx["languages"], json!(["cammGx24"]));
+    // It cuts 584 mm across and loads media up to 700 mm wide; a job may give that width.
+    assert_eq!((gx["mediaWidth"].as_f64(), gx["mediaLoad"].as_f64()), (Some(584.0), Some(700.0)));
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 700})).is_ok());
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 701})).is_err());
+    let generic = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "generic-hpgl").unwrap();
+    assert!(generic.get("mediaLoad").is_none(), "{generic}");
 }
 
 #[test]

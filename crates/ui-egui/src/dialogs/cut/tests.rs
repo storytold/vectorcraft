@@ -662,6 +662,34 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
 }
 
 #[test]
+fn opening_cut_again_while_a_send_runs_keeps_the_send() {
+    use std::io::Read as _;
+
+    let mut app = opened();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A Silhouette machine is asked for its status, which this cutter never answers.
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
+    send_pressed(&mut app);
+    let mut cutter = accept_send(&app, &listener);
+    let mut init = [0u8; 2];
+    cutter.read_exact(&mut init).expect("the send initialized the machine");
+    let control = Arc::clone(&app.cut_dialog.as_ref().unwrap().sending.as_ref().unwrap().control);
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_some(), "the send still runs");
+    assert!(!control.canceled());
+    assert!(fields(&app).get(SENDING).is_some(), "the dialog still shows the send");
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    frame(&mut app);
+    assert!(control.canceled());
+}
+
+#[test]
 fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     use craft::ui::testing::Fixture;
     use std::cell::RefCell;
