@@ -25,14 +25,14 @@ const TIP: PartKey = PartKey::new("tip");
 const CHIP: f32 = 5.0;
 const CHIP_RIM: f32 = 6.0;
 const CHIP_RING: f32 = 8.0;
-/// Where the Selection tool's rule badge sits from the pointer, in points.
-const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
+/// Where the Selection tool's rule badge and the loaded place cursor's file sit from the pointer, in points.
+pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
 /// on the canvas of `space`. The extras lie under the tool's own marks.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
     let rect = space.view.rect;
-    let options = super::selection::path_options(&app.session.prefs);
+    let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
     let lists = [extra, overlays];
     // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.

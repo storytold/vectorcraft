@@ -25,6 +25,16 @@ fn ends(segs: &[PathSeg]) -> Option<[(Point, Vec2); 2]> {
     Some([(first.start(), -tangent(first, 0.0)), (last.end(), tangent(last, 1.0))])
 }
 
+/// `out` grown to take in the corners of the projecting caps, reaching `side` past each end of the
+/// open subpath `segs`.
+fn square_corners(mut out: Rect, segs: &[PathSeg], side: f64) -> Rect {
+    for (at, dir) in ends(segs).into_iter().flatten() {
+        let n = Vec2::new(-dir.y, dir.x) * side;
+        out = out.union_pt(at + dir * side + n).union_pt(at + dir * side - n);
+    }
+    out
+}
+
 /// The joints between consecutive segments (and, `closed`, where the subpath closes): the point
 /// and the unit tangents in and out.
 fn joints(segs: &[PathSeg], closed: bool) -> impl Iterator<Item = (Point, Vec2, Vec2)> + '_ {
@@ -249,7 +259,7 @@ impl StrokeLayer {
     /// caps, and every subpath when the joins are bevels or miters, by [`Self::body_along`] with its
     /// caps, every other subpath by the box of its segments grown by its reach, with `tips` and,
     /// when `measure_tips`, the miter spikes the limit keeps, the corners of projecting caps and the
-    /// reach of the arrowheads round their end points.
+    /// outlines of the arrowheads.
     fn reach_along(&self, bp: &BezPath, bounds: Rect, tips: Option<Rect>, measure_tips: bool) -> Rect {
         let els = bp.elements();
         let subs = subpaths(bp);
@@ -263,6 +273,9 @@ impl StrokeLayer {
         // box needed.
         let even_only = !subs.iter().any(|s| self.stops_at_corners(s.1));
         let mut even = even_only.then_some(bounds);
+        // Tip-aligned arrowheads shorten the line, and its caps sit on the shortened ends.
+        let pieces = crate::arrow::stroke_pieces(bp, self);
+        let shortened = matches!(pieces.line, std::borrow::Cow::Owned(_));
         for (r, closed) in subs {
             let side = self.side_reach(closed);
             let butt = self.cap == LineCap::Butt && !closed;
@@ -309,23 +322,50 @@ impl StrokeLayer {
             } else if !even_only {
                 even = vectorcraft_geom::union_opt(even, segs.iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)));
             }
-            if square {
-                for (at, dir) in ends(&segs).into_iter().flatten() {
-                    let n = Vec2::new(-dir.y, dir.x) * side;
-                    out = out.union_pt(at + dir * side + n).union_pt(at + dir * side - n);
+            if square && !shortened {
+                out = square_corners(out, &segs, side);
+            }
+        }
+        if shortened && self.cap == LineCap::Square {
+            let line = pieces.line.elements();
+            // The renderer aligns the stroke along every subpath by whether the path ends closed.
+            let side = self.side_reach(matches!(bp.elements().last(), Some(vectorcraft_geom::PathEl::ClosePath)));
+            for (r, closed) in subpaths(&pieces.line) {
+                if side <= 0.0 {
+                    continue;
+                }
+                if closed {
+                    // A closed subpath with no length, a lone anchor included, paints the dot at the
+                    // whole path's reach when the stroke draws dots.
+                    if !self.draws_dots() || vectorcraft_geom::kurbo::segments(line[r.clone()].iter().copied()).any(|s| has_length(&s)) {
+                        continue;
+                    }
+                    let lone = line[r.start].end_point().map(|p| Rect::from_points(p, p));
+                    let dot = segments(&line[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)).or(lone);
+                    out = dot.map_or(out, |d| out.union(d.inflate(side, side)));
+                    continue;
+                }
+                let segs = drawn(&line[r.clone()]);
+                if segs.is_empty() {
+                    // A trim that leaves no length still paints the caps' dot.
+                    let dot = segments(&line[r]).iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b));
+                    out = dot.map_or(out, |d| out.union(d.inflate(side, side)));
+                } else {
+                    out = square_corners(out, &segs, side);
                 }
             }
         }
-        for (at, _, end) in head_ends(self, bp) {
-            let r = self.head_reach(end);
-            out = out.union(Rect::from_center_size(at, (2.0 * r, 2.0 * r)));
+        for head in pieces.heads {
+            if !head.outline.elements().is_empty() {
+                out = out.union(head.outline.bounding_box());
+            }
         }
         even.map_or(out, |e| out.union(e.inflate(side_max, side_max)))
     }
 
     /// The box this stroke paints along `bp`, whose geometric bounds are `bounds`: the bounds grown
     /// by the body's reach, with the tips of the miter spikes the limit keeps, the corners of
-    /// projecting caps and the reach of the arrowheads round their end points. An open subpath
+    /// projecting caps and the outlines of the arrowheads. An open subpath
     /// with butt caps does not reach past its ends, and a bevel does not reach round its corner
     /// ([`Self::body_along`]).
     pub fn bounds_on(&self, bp: &BezPath, bounds: Rect) -> Rect {
@@ -681,11 +721,84 @@ mod tests {
             })
         };
         let (small, big) = (at(100.0).bounds_on(&l, b), at(300.0).bounds_on(&l, b));
-        assert!(big.x1 > small.x1 + 15.0 && big.y1 > small.y1 + 7.0, "{small:?} → {big:?}");
-        // A 300% head on a 2 pt stroke is 24 pt long and wide: its tip, past the end, is inside.
-        assert!(big.x1 >= 100.0 + 24.0 && big.y1 >= 12.0 && big.x0 == 0.0, "{big:?}");
+        // The triangle straddles its path end in Extend mode and ends exactly on it in Tip mode.
+        assert_eq!(small, Rect::new(0.0, -4.0, 104.0, 4.0));
+        assert_eq!(big, Rect::new(0.0, -12.0, 112.0, 12.0));
+        let mut tip = at(300.0);
+        tip.arrow_align = ArrowAlign::Tip;
+        assert_eq!(tip.bounds_on(&l, b), Rect::new(0.0, -12.0, 100.0, 12.0));
         // The start has no head.
         assert_eq!(at(300.0).head_reach(false), 0.0);
+    }
+
+    /// An open arrow at the start of a line, its tip on the start point: the box ends where the
+    /// head's barbs end, with no room left in front of the tip (#10225).
+    #[test]
+    fn an_open_tip_aligned_arrowhead_adds_no_room_in_front_of_its_tip() {
+        let l = line();
+        let b = l.bounding_box();
+        let st = stroke(1.0, |s| {
+            s.start_arrow = Some(Arrowhead::ArrowOpen);
+            s.arrow_align = ArrowAlign::Tip;
+            s.arrow_scale = (300.0, 100.0);
+        });
+        let bounds = st.bounds_on(&l, b);
+        // The barbs reach back along the line from the tip, and at most the line's weight past it.
+        assert!(bounds.x0 <= 0.0 && bounds.x0 >= -st.width, "{bounds:?}");
+        assert!(bounds.y0 < -st.width && bounds.y1 > st.width, "the barbs spread wider than the line: {bounds:?}");
+        assert_eq!(bounds.x1, b.x1, "the end has no head and a butt cap");
+    }
+
+    /// A Tip-aligned arrowhead shortens the line, and the projecting cap sits on the shortened end:
+    /// the box takes in that cap's corners, and not the corners a cap on the path's own end would have.
+    #[test]
+    fn projecting_caps_under_tip_aligned_arrowheads_sit_on_the_shortened_ends() {
+        let l = line();
+        let b = l.bounding_box();
+        let st = stroke(10.0, |s| {
+            s.cap = LineCap::Square;
+            s.join = LineJoin::Bevel;
+            s.end_arrow = Some(Arrowhead::Triangle);
+            s.arrow_align = ArrowAlign::Tip;
+        });
+        let pieces = crate::arrow::stroke_pieces(&l, &st);
+        let segs = drawn(pieces.line.elements());
+        let [_, (at, dir)] = ends(&segs).unwrap_or_else(|| panic!("the arrowhead covers the whole line"));
+        assert!(at.x < 95.0 && (dir.x - 1.0).abs() < 1e-9, "{at:?} {dir:?}");
+        let bounds = st.bounds_on(&l, b);
+        let n = Vec2::new(-dir.y, dir.x) * 5.0;
+        for corner in [at + dir * 5.0 + n, at + dir * 5.0 - n] {
+            assert!(bounds.inflate(1e-9, 1e-9).contains(corner), "{corner:?} outside {bounds:?}");
+        }
+        // Nothing is painted right of the head's tip at x = 100; a cap on the path's own end would
+        // reach to x = 105.
+        let head = pieces.heads.iter().map(|h| h.outline.bounding_box()).reduce(|a, h| a.union(h));
+        assert_eq!(head.map(|h| h.x1), Some(100.0));
+        assert_eq!(bounds.x1, 100.0, "{bounds:?}");
+        // The start has no head, and its cap projects 5 in front of it.
+        assert_eq!(bounds.x0, -5.0, "{bounds:?}");
+    }
+
+    /// A closed lone anchor in a path that ends open is painted as a dot at the whole path's reach,
+    /// so the box takes it in when a Tip-aligned arrowhead moves the start cap off that anchor.
+    #[test]
+    fn closed_lone_anchors_keep_their_dot_under_tip_aligned_arrowheads() {
+        let mut p = BezPath::new();
+        p.move_to((0.0, 0.0));
+        p.line_to((100.0, 0.0));
+        p.move_to((0.0, 0.0));
+        p.close_path();
+        p.move_to((110.0, 0.0));
+        p.line_to((120.0, 0.0));
+        let st = stroke(10.0, |s| {
+            s.cap = LineCap::Square;
+            s.join = LineJoin::Bevel;
+            s.align = StrokeAlign::Inside;
+            s.start_arrow = Some(Arrowhead::Triangle);
+            s.arrow_align = ArrowAlign::Tip;
+        });
+        let bounds = st.bounds_on(&p, p.bounding_box());
+        assert_eq!(bounds.x0, -5.0, "the lone anchor's square dot reaches 5 left of it: {bounds:?}");
     }
 
     #[test]

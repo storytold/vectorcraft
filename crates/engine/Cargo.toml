@@ -38,6 +38,7 @@ vectorcraft-svg = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
+vectorcraft-cut = { workspace = true }
 vectorcraft-eps = { workspace = true }
 vectorcraft-metafile = { workspace = true }
 vectorcraft-plugins = { workspace = true }
@@ -71,6 +72,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# Whether two file names differ only in their Unicode normalization form, in a folder that ignores
+# it (`script::dom::raster_capture`). Already in Cargo.lock, so this adds no new crate.
+unicode-normalization = "0.1.26"
 
 # Whether a recovery area folder is this account's own (`FolderStore::own_area`), and opening a
 # file without following a link (`store::read_capped_plain`). Already in Cargo.lock (tempfile,
@@ -111,6 +115,8 @@ apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
+# DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 # JPEG XL files for the `.jxl` open and place tests.
 zune-jpegxl = { workspace = true }
 zune-core = { workspace = true }

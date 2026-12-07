@@ -10,6 +10,11 @@ use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind
 
 use crate::{EngineError, Prefs, Result, Session};
 
+pub(crate) struct FreeformPointPick {
+    document: (u64, u64, u64),
+    index: usize,
+}
+
 /// What a hover's lend decision holds for ([`Session::hover_tool_at`]).
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct HoverKey {
@@ -21,6 +26,7 @@ pub(crate) struct HoverKey {
     last_tools: (Option<&'static str>, Option<&'static str>),
     ctrl_click_selects_behind: bool,
     object_selection_by_path_only: bool,
+    select_inside_unfilled_shapes: bool,
     type_selection_by_path_only: bool,
     selection_tolerance: f64,
     anchor_size: u32,
@@ -228,6 +234,7 @@ impl Session {
         self.tool = self.make_tool(id);
         // A pick is armed for a stop after its tool is chosen (`note_stop_pick`).
         self.stop_pick = None;
+        self.freeform_point_pick = None;
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
         }
@@ -247,7 +254,7 @@ impl Session {
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
     /// Selection, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection, which
     /// selects whole objects, does not.
-    fn picks_mesh_points(id: &str) -> bool {
+    pub fn picks_mesh_points(id: &str) -> bool {
         matches!(id, "mesh" | "directSelection" | "lasso" | "polygonalLasso" | "eyedropper")
     }
 
@@ -364,6 +371,7 @@ impl Session {
             last_tools: (self.last_selection_tool, self.last_part_selection_tool),
             ctrl_click_selects_behind: p.ctrl_click_selects_behind,
             object_selection_by_path_only: p.object_selection_by_path_only,
+            select_inside_unfilled_shapes: p.select_inside_unfilled_shapes,
             type_selection_by_path_only: p.type_selection_by_path_only,
             selection_tolerance: p.selection_tolerance,
             anchor_size: p.anchor_size,
@@ -409,11 +417,14 @@ impl Session {
     /// The selection tool a press at `p` with `mods` borrows ([`Self::lent_tool`]): none when
     /// the Selection tool keeps a Cmd press on a selected object to select the object behind it
     /// (Selection & Anchor Display › Command Click to Select Objects Behind), which an earlier Cmd
-    /// press armed ([`Self::behind_armed`]).
+    /// press armed ([`Self::behind_armed`]); none either when the active tool keeps the press
+    /// ([`vectorcraft_tools::Tool::keeps_cmd_press`]), as Direct Selection keeps one on a shown
+    /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
         let behind = self.tool.id() == "selection" && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
-        (!behind).then_some(id)
+        let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
+        (!behind && !kept).then_some(id)
     }
 
     /// Is the press `ev` lent a selection tool ([`Self::lend_selection_tool`])? The frontend asks
@@ -628,7 +639,7 @@ impl Session {
             appearance_item: self.appearance_item(),
             constrain_angle: self.prefs.constrain_angle,
             keyboard_increment: self.prefs.keyboard_increment,
-            freeform_point: self.selected_freeform_point(),
+            freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
             scale_strokes: self.prefs.scale_strokes,
@@ -649,6 +660,7 @@ impl Session {
             },
             anchor_size: self.prefs.anchor_size,
             path_only: self.prefs.object_selection_by_path_only,
+            unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
             double_click_adds_anchor: self.prefs.double_click_adds_anchor_points,
@@ -745,6 +757,94 @@ impl Session {
         let r = self.pointer_now(ev, view);
         self.note_edit_start(n);
         r
+    }
+
+    /// [`Self::pointer`] for each of `evs`, the samples one frame delivers to a tool that builds its
+    /// stroke from every position the pointer passed ([`Self::tool_wants_samples`]), and the release
+    /// when it comes in that frame. The tool gets every sample, but of a run of previews of one
+    /// command only the last is applied, since each preview replaces the one before it. Every other
+    /// action of the tool runs in its order, after the preview held before it. The held preview is
+    /// applied before the release or any other event that is not a drag, since the release reads the
+    /// document as the drag's preview left it. Every preview is applied during a Global Edit, with
+    /// Objects on Path selected, or with multiple objects selected, since a preview can change other
+    /// paths or their eligibility for joins. Every preview is also applied with New Art Has Basic
+    /// Appearance off when the interaction began with a selection, since previews then carry the
+    /// inherited new-art paints forward. The decision is made again after each event that is not a drag.
+    /// Feeding stops after a sample that fails, that asks the frontend for more than a status
+    /// message, or that leaves the tool computing an edit on another thread, so the frontend acts
+    /// on it before the samples after it.
+    /// Returns how many of `evs` were fed (at least one unless `evs` is empty) and what they ask of
+    /// the frontend.
+    pub fn pointer_samples(&mut self, evs: &[PointerEvent], view: ViewInfo) -> (usize, Result<Vec<UiRequest>>) {
+        let mut ui = vec![];
+        let mut failed = None;
+        let mut fed = 0;
+        let mut holds = self.holds_previews || !self.preview_affects_later_samples();
+        let outer = std::mem::replace(&mut self.holds_previews, holds);
+        for ev in evs {
+            fed += 1;
+            if ev.kind != PointerKind::Drag && !outer {
+                self.holds_previews = false;
+                match self.apply_sampled_preview() {
+                    Ok(asks) => ui.extend(asks),
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
+                self.holds_previews = holds;
+            }
+            let result = self.pointer(ev, view);
+            if ev.kind != PointerKind::Drag {
+                holds = outer || !self.preview_affects_later_samples();
+                self.holds_previews = holds;
+            }
+            match result {
+                Ok(asks) => {
+                    let stop = asks.iter().any(|a| !matches!(a, UiRequest::Status(_)));
+                    ui.extend(asks);
+                    if stop || self.tool_edit_pending() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        self.holds_previews = outer;
+        let held = if outer { Ok(vec![]) } else { self.apply_sampled_preview() };
+        let r = match (failed, held) {
+            (Some(e), _) | (None, Err(e)) => Err(e),
+            (None, Ok(more)) => {
+                ui.extend(more);
+                Ok(ui)
+            }
+        };
+        (fed, r)
+    }
+
+    /// Whether each preview must run because it can change other paths, their eligibility for joins,
+    /// or the new-art paints inherited by later previews: with more than one object selected now or
+    /// when the interaction began, since the tool reads the other selected paths for joins. Before an
+    /// interaction opens, its starting selection is the active document's current selection.
+    fn preview_affects_later_samples(&self) -> bool {
+        self.active().is_some_and(|st| {
+            let selection = st.interaction.as_ref().map_or(&st.selection, |it| it.selection.as_ref());
+            (!self.prefs.new_art_basic && !selection.is_empty())
+                || selection.objects.len() > 1
+                || st.selection.objects.len() > 1
+                || st.global_edit.is_some()
+                || !crate::cmd::objects_on_path::groups_of(&st.doc, &st.selection.objects).is_empty()
+        })
+    }
+
+    /// Applies the preview [`Self::pointer_samples`] held, if any, as the tool's own action.
+    fn apply_sampled_preview(&mut self) -> Result<Vec<UiRequest>> {
+        match self.sampled_preview.take() {
+            Some((cmd, p)) => self.apply_actions(vec![Action::Preview(cmd, p)]),
+            None => Ok(vec![]),
+        }
     }
 
     /// The number of the next pointer or key event handed to the session.
@@ -1360,6 +1460,11 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether a tool began or joined the active document's interaction.
+    pub fn interaction_joined_by_tool(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool_joined)
+    }
+
     /// Is the pointer button held: was the last pointer event a press or a drag, not a release or a
     /// move? A tool that is busy while the button is not held is waiting between its clicks (the
     /// Dimension tool after its first point).
@@ -1538,6 +1643,9 @@ impl Session {
         let sets_pressed = self.press_taken_by(self.tool.id());
         self.tool.set_option(key, v);
         self.note_stop_pick(key, self.tool.id() == "eyedropper");
+        if key == "freeformPoint" && self.tool.id() == "eyedropper" {
+            self.note_freeform_point_pick(v);
+        }
         self.tool_set_since_reset = true;
         self.keep_tool_settings();
         self.keep_press_set(before_press, |k| sets_pressed && k == key, sets_pressed);
@@ -1634,9 +1742,14 @@ impl Session {
         };
         self.keep_press_set(before_press, |k| values.contains_key(k) && (sets_pressed || shared.contains(&k)), sets_pressed);
         // The Eyedropper waiting for a Cmd-drag it lent a selection tool to is armed as the active one.
-        if (active || lender) && values.contains_key("stop") {
+        if active || lender {
             let eyedropper = id.unwrap_or(self.tool.id()) == "eyedropper";
-            self.note_stop_pick("stop", eyedropper);
+            if values.contains_key("stop") {
+                self.note_stop_pick("stop", eyedropper);
+            }
+            if eyedropper && let Some(v) = values.get("freeformPoint") {
+                self.note_freeform_point_pick(v);
+            }
         }
         out
     }
@@ -1651,15 +1764,36 @@ impl Session {
         }
     }
 
-    /// The stop an armed Eyedropper pick samples into ([`ToolContext::gradient_stop`]): the
-    /// selected one, and for a pick armed for a stop of the gradient a tool paints with
-    /// ([`Session::stop_pick`]) only a stop still selected on that gradient.
+    /// The stop the Gradient tool marks and acts on, and an armed Eyedropper pick samples into
+    /// ([`ToolContext::gradient_stop`]): the one shown as selected ([`Session::shown_stop`]), and
+    /// for a pick armed for a stop of the gradient a tool paints with ([`Session::stop_pick`]) only
+    /// a stop still selected on that gradient while the active proxy still shows that gradient.
     fn pick_stop(&self) -> (Option<usize>, bool) {
         let armed = self.stop_pick.filter(|owner| self.tool.returns_to().is_some_and(|id| owner.painter() == Some(id)));
         match armed {
-            Some(owner) => (self.selected_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner)), true),
-            None => (self.selected_stop(), false),
+            Some(owner) => {
+                (self.shown_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner) && self.gradient_owner() == owner), true)
+            }
+            None => (self.shown_stop(), false),
         }
+    }
+
+    fn note_freeform_point_pick(&mut self, option: &Value) {
+        self.freeform_point_pick = None;
+        if option.is_string()
+            && let Some(doc) = self.active()
+            && let Some(index) = self.selected_freeform_point()
+            && self.proxy_freeform(!self.fill_active).is_some_and(|(f, _)| index < f.points.len())
+        {
+            self.freeform_point_pick = Some(FreeformPointPick { document: (doc.uid, doc.revision, doc.reverts), index });
+        }
+    }
+
+    /// An index can outlive its point after a deletion or another paint is applied.
+    fn pick_freeform_point(&self) -> Option<usize> {
+        let pick = self.freeform_point_pick.as_ref()?;
+        let doc = self.active()?;
+        self.selected_freeform_point().filter(|&index| index == pick.index && pick.document == (doc.uid, doc.revision, doc.reverts))
     }
 
     /// The tool that took the press under way: the active tool, or the tool that lent a selection
@@ -1857,18 +1991,33 @@ impl Session {
         r
     }
 
+    /// [`Self::run_tool_actions`], holding the previews while [`Self::pointer_samples`] runs. Actions
+    /// that these actions lead to run with nothing held.
     fn apply_tool_actions(&mut self, acts: Vec<Action>) -> Result<Vec<UiRequest>> {
+        let holds = std::mem::take(&mut self.holds_previews);
+        let r = self.run_tool_actions(acts, holds);
+        self.holds_previews = holds;
+        r
+    }
+
+    /// Runs the tool's actions in order. With `holds`, a preview is kept in [`Self::sampled_preview`]
+    /// in place of the one kept before it, and the kept preview is applied before any other action.
+    fn run_tool_actions(&mut self, acts: Vec<Action>, holds: bool) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         for a in acts {
+            if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
+                self.run_preview(&cmd, &p, &mut ui);
+            }
             match a {
                 Action::Begin(label) => {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
                     self.begin_interaction(&label)?;
-                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut())
-                        && open != Some(std::sync::Arc::as_ptr(&it.doc))
-                    {
-                        it.tool = true;
+                    if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                        it.tool_joined = true;
+                        if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
+                            it.tool = true;
+                        }
                     }
                 }
                 Action::Preview(cmd, p) => {
@@ -1884,17 +2033,13 @@ impl Session {
                         }
                         continue;
                     }
-                    self.clear_deferred_overlay_cache();
-                    match self.preview(&cmd, &p) {
-                        Ok(v) => {
-                            if let Some(w) = v.get("warning").and_then(Value::as_str)
-                                && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
-                            {
-                                ui.push(UiRequest::Status(w.to_string()));
-                            }
-                        }
-                        Err(e) => log::warn!("preview {cmd}: {e}"),
+                    if holds {
+                        self.sampled_preview = Some((cmd, p));
+                        continue;
                     }
+                    // This preview replaces a held preview of the same command.
+                    self.sampled_preview = None;
+                    self.run_preview(&cmd, &p, &mut ui);
                 }
                 // The drag is over: the dabs of a Liquify stroke have no further use.
                 Action::Commit => {
@@ -1954,6 +2099,22 @@ impl Session {
             }
         }
         Ok(ui)
+    }
+
+    /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
+    /// is logged and leaves the interaction open.
+    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) {
+        self.clear_deferred_overlay_cache();
+        match self.preview(cmd, p) {
+            Ok(v) => {
+                if let Some(w) = v.get("warning").and_then(Value::as_str)
+                    && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
+                {
+                    ui.push(UiRequest::Status(w.to_string()));
+                }
+            }
+            Err(e) => log::warn!("preview {cmd}: {e}"),
+        }
     }
 
     /// With Real-time Drawing off, the selection's transform box ([`Session::transform_box`]) as the

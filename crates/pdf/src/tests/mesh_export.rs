@@ -2,12 +2,16 @@
 //! viewer blends each patch's corner colours smoothly, instead of the mesh being cut into small
 //! flat-coloured paths that band, show seams and make the file large.
 
+use craft::pdf::syntax::content::{TypedIter, ops::TypedInstruction};
+use craft::pdf::syntax::object::{Name, Object};
 use vectorcraft_color::Color;
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
 use vectorcraft_doc::{ColorMode, Document, Node, NodeKind};
 use vectorcraft_geom::{Rect, shapes};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
+use super::import_fidelity::stream;
 use crate::*;
 
 /// A 200 × 200 pt document with a 2 × 2 mesh over (20, 20)–(180, 180), its nine points coloured
@@ -42,6 +46,76 @@ fn kinds(d: &Document) -> (usize, usize) {
         _ => {}
     });
     (meshes, paths)
+}
+
+fn import_patches(boundaries: &[[(u8, u8); 12]]) -> Document {
+    use std::fmt::Write as _;
+    let mut data = String::new();
+    for boundary in boundaries {
+        data.push_str("00"); // Every patch supplies all its vertices.
+        for (x, y) in boundary {
+            write!(data, "{x:02X}{y:02X}").unwrap();
+        }
+        data.push_str(&"28465A".repeat(4));
+    }
+    data.push('>');
+    let shading = stream(
+        "/ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 \
+         /Decode [0 255 0 255 0 1 0 1 0 1] /Filter /ASCIIHexDecode",
+        &data,
+    );
+    let page = PdfPage {
+        resources: format!("/Shading << /Mesh {} 0 R >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "q 0.8 0 0 0.8 10 10 cm /Mesh sh Q")
+    };
+    let imported = import(&pdf_with(&[page], &[&shading], None)).unwrap();
+    assert_eq!(kinds(&imported).0, boundaries.len());
+    imported
+}
+
+fn has_curved_outline(bytes: &[u8]) -> bool {
+    let output = crate::pages::open(bytes, None).unwrap();
+    let pages = output.pages();
+    let has_curve = |content: &[u8]| {
+        let mut ops = TypedIter::new(content);
+        while let Some(op) = ops.next() {
+            if matches!(op, TypedInstruction::CubicTo(_) | TypedInstruction::CubicStartTo(_) | TypedInstruction::CubicEndTo(_)) {
+                return true;
+            }
+        }
+        false
+    };
+    if has_curve(pages.iter().next().unwrap().page_stream().unwrap()) {
+        return true;
+    }
+    output.objects().into_iter().any(|object| match object {
+        Object::Stream(form) if form.dict().get::<Name<'_>>(b"Subtype").is_some_and(|name| name.as_ref() == b"Form") => {
+            has_curve(&form.decoded().unwrap())
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn joined_opaque_pdf_meshes_keep_their_shading_edges_on_export() {
+    // The same cubic, in opposite directions, is the two patches' inner edge.
+    let imported = import_patches(&[
+        [(10, 95), (10, 65), (10, 35), (10, 5), (25, 5), (40, 5), (55, 5), (61, 30), (41, 70), (45, 95), (35, 95), (22, 95)],
+        [(45, 95), (41, 70), (61, 30), (55, 5), (68, 5), (82, 5), (90, 5), (90, 35), (90, 65), (90, 95), (75, 95), (60, 95)],
+    ]);
+    let bytes = export(&imported, &PdfOptions::default()).unwrap();
+    assert!(!has_curved_outline(&bytes), "the writer must leave the shared curved edge to the shading itself");
+    let reimported = import(&bytes).unwrap();
+    assert_eq!(kinds(&reimported).0, 2, "both patches still export as vector shadings");
+    assert_similar(&render_artboard(&imported), &render_artboard(&reimported), 6.0, 0.01);
+}
+
+#[test]
+fn folded_pdf_mesh_still_uses_its_outline() {
+    let imported =
+        import_patches(&[[(10, 95), (92, 65), (93, 35), (10, 5), (25, 5), (40, 5), (90, 5), (4, 30), (3, 70), (90, 95), (65, 95), (42, 95)]]);
+    let bytes = export(&imported, &PdfOptions::default()).unwrap();
+    assert!(has_curved_outline(&bytes), "a rectangle would expose folded paint outside the intended outline");
 }
 
 #[test]

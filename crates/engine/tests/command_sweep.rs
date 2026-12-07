@@ -378,6 +378,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
     ("directory", Location::Folder),
@@ -400,6 +401,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "emptyTextPaths",
     "sortPaths",
     "alterPaths",
+    "compoundPaths",
     "includeLinkedFiles",
     "linksFolder",
 ];
@@ -1072,6 +1074,9 @@ fn structured_junk() {
         ("addon.document.symbolsFromLayers", json!({"layers": "x", "replace": 3})),
         ("addon.document.symbolsFromLayers", json!({"layers": [1e308, -1, null, u64::MAX], "replace": true})),
         ("addon.document.symbolsFromLayers", json!({"layers": [], "replace": true})),
+        ("addon.document.floodFillArtboards", json!({"artboards": [1e308, -1, null, u64::MAX], "color": [1e308]})),
+        ("addon.document.floodFillArtboards", json!({"all": true, "artboards": "x", "layer": {"name": 3}})),
+        ("addon.document.floodFillArtboards", json!({"color": {"c": f64::MAX, "m": -1e308, "y": 0, "k": 0}, "layer": "\u{0}"})),
         // Packaging Tools add-on.
         ("addon.packaging.setRole", json!({"role": "cut", "ids": [u64::MAX], "overprint": "no"})),
         ("addon.packaging.setRole", json!({"role": ["crease"], "ids": "all"})),

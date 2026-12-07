@@ -88,7 +88,10 @@ impl VectorcraftApp {
         let touch_workspace = self.session.prefs.touch_workspace;
         // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
         crate::prefs_dialog::apply_prefs_resets(self);
+        let guard = crate::addons::dialogs::artboard_deletion_guard(self);
+        let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
         let result = self.run_now(id, params);
+        self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
@@ -97,6 +100,9 @@ impl VectorcraftApp {
             crate::plugin_runs::show_notice(self, id, r);
         }
         placing::settle_swatch_paste(self);
+        for (uid, from, to) in self.session.take_swatch_renames() {
+            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
+        }
         result
     }
 
@@ -121,16 +127,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// Paste in place, in front and in back (#693), Select › All on Active Artboard (#1006), and Align,
-    /// Distribute Objects and Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols
-    /// panel act on the active artboard, the view's, which the app adds to command `id`'s `params` as
-    /// `artboard`. A batch passes it on to those steps. While the Artboard tool has several artboards
+    /// Add Artboard Guides (Object › Plug-ins › Arrange Tools), Paste in place, in front and in
+    /// back (#693), Select › All on Active Artboard (#1006), and Align, Distribute Objects and
+    /// Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols panel act on the
+    /// active artboard, the view's, which the app adds to command `id`'s `params` as `artboard`. A
+    /// batch passes it on to those steps, and so does a panel plug-in's event to the batch its
+    /// answer runs. While the Artboard tool has several artboards
     /// selected, the paste commands get those as `artboards` instead, and paste a copy on each; in a
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
         let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
-        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
+        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || matches!(id, "command.batch" | "plugin.panelEvent"))
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
@@ -158,7 +166,9 @@ impl VectorcraftApp {
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
-        io::remember_active_artboard(self);
+        if !self.addon_dialogs.using_opening_artboard {
+            io::remember_active_artboard(self);
+        }
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             self.ui.recording_base = None;
@@ -315,8 +325,14 @@ impl VectorcraftApp {
                     self.update_replace_font_status(&params, v);
                 }
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
-                // status bar, as a tool preview's does.
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
+                // status bar, as a tool preview's does. Batches and panel events return their
+                // commands' warnings in the step results; show the first when the reply has none.
+                let warning = if matches!(id, "command.batch" | "plugin.panelEvent") {
+                    panels::command_warning(v)
+                } else {
+                    v.get("warning").and_then(Value::as_str)
+                };
+                if let Some(w) = warning {
                     self.set_command_warning(id, w);
                 }
             }

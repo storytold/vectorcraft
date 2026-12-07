@@ -443,6 +443,18 @@ pub fn print_regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option<
     layout::regions(&printed_document(doc, set), set)
 }
 
+/// The scale `set` prints the region `r` of `printed` (a document as [`printed_document`] gives
+/// it, `r` one of [`print_regions`]) at on paper (1 = 100%): its horizontal and vertical scales,
+/// with Fit to Page worked out for that region. `None` when it prints on no page.
+pub fn print_region_scale(printed: &Document, set: &PrintSettings, r: kurbo::Rect) -> Option<(f64, f64)> {
+    layout::region_scale(printed, set, r)
+}
+
+/// Is there art that prints in `r` of `printed`, a document as [`printed_document`] gives it?
+pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
+    layout::has_art(printed, r)
+}
+
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;

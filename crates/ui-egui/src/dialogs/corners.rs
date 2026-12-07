@@ -311,7 +311,7 @@ mod tests {
         set(&app, "radius", json!(5));
         confirm(&mut app);
         let n = app.session.active().unwrap().doc.node(NodeId(id)).unwrap().clone();
-        assert!(matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Path { .. })));
+        assert!(matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(&**l, LiveShape::Star { radii, .. } if !radii.is_empty())));
         assert_eq!(crate::panels::corner_radius(&app, &n), Some(5.0));
     }
 

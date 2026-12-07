@@ -116,6 +116,58 @@ fn each_document_keeps_its_own_check() {
     assert!(last_check(&app).is_some_and(|kept| Arc::ptr_eq(&kept, &second)));
 }
 
+#[test]
+fn a_finding_menu_selects_its_objects_and_restores_keyboard_focus_on_escape() {
+    let (mut app, slit) = blank();
+    let checked = run_check(&mut app, json!({})).unwrap();
+    let row = format!("{}, Error", checked.issues[0].message);
+    let mut panel = Panel::new(app, super::show_check);
+    panel.focus(&row);
+    panel.key(Key::F10, Modifiers::SHIFT);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Select Affected Objects"));
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused(&row));
+    panel.secondary_click(&row);
+    panel.frame();
+    panel.click_menu_item("Select Affected Objects");
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(slit)]);
+}
+
+#[test]
+fn a_recheck_and_a_document_switch_dismiss_the_menu_and_an_objectless_finding_can_be_copied() {
+    let (mut app, a, _) = app();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let checked = run_check(&mut app, json!({})).unwrap();
+    let row = format!("{}, Error", checked.issues[0].message);
+    let mut panel = Panel::new(app, super::show_check);
+    panel.secondary_click(&row);
+    panel.frame();
+    assert!(!panel.menu_item_enabled("Select Affected Objects"));
+    panel.click_menu_item("Copy Finding");
+    assert_eq!(panel.app().clipboard_out.as_deref(), Some(checked.issues[0].message.as_str()));
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(a)]);
+
+    panel.secondary_click(&row);
+    panel.frame();
+    assert!(panel.shows("Copy Finding"));
+    let replacement = run_check(&mut panel.app(), json!({"ids": [a]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Copy Finding"));
+    assert!(!panel.shows("Select Affected Objects"));
+    panel.secondary_click(&format!("{}, Error", replacement.issues[0].message));
+    panel.frame();
+    assert!(panel.shows("Copy Finding"));
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    run_check(&mut panel.app(), json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Copy Finding"));
+    assert!(!panel.shows("Select Affected Objects"));
+}
+
 /// The messages `addon.packaging.check` gives its issues, one for each code (three for `noCut`).
 const ISSUE_MESSAGES: [&str; 17] = [
     "No cut lines are in the selection.",
