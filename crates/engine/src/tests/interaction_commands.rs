@@ -3,8 +3,8 @@
 //! Escape keep the command's edit, and the release still draws what the drag drew, with Real-time
 //! Drawing on and off.
 
+use craft_geom::Rect;
 use serde_json::json;
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -1408,7 +1408,7 @@ fn an_explicit_plane_clear_during_a_hide_preview_survives_cancel() {
 #[test]
 fn an_explicit_plane_inference_of_a_previewed_point_survives_cancel() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     let (mut s, _, _) = two_squares(true);
     let start = s.journal.len();
@@ -1449,7 +1449,7 @@ fn an_explicit_plane_inference_of_a_previewed_point_survives_cancel() {
 #[test]
 fn an_inferred_point_during_a_two_point_vertical_vanishing_point_preview_survives_cancel() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     let (mut s, _, _) = two_squares(true);
     let start = s.journal.len();
@@ -1483,7 +1483,7 @@ fn an_inferred_point_during_a_two_point_vertical_vanishing_point_preview_survive
 #[test]
 fn an_inferred_point_during_a_visibility_preview_is_cleared_on_cancel() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     let (mut s, _, _) = two_squares(true);
     let start = s.journal.len();
@@ -1545,7 +1545,7 @@ fn a_grid_toggle_during_a_grid_definition_preview_keeps_the_choice_on_cancel() {
 #[test]
 fn an_inferred_plane_point_found_on_a_previewed_grid_stays_valid_in_the_snapshot() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::distort::perspective::Plane;
 
     let (mut s, _, _) = two_squares(true);
@@ -1588,7 +1588,7 @@ fn an_inferred_plane_point_found_on_a_previewed_grid_stays_valid_in_the_snapshot
 /// square ready to place on it. The journal start precedes the grid and positioning commands.
 fn a_square_with_a_held_plane() -> (Session, NodeId, usize) {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::distort::perspective::Plane;
 
     let (mut s, target, _) = two_squares(true);
@@ -1728,7 +1728,7 @@ fn a_kept_attachment_batch_preserves_a_later_inferred_point() {
 #[test]
 fn a_panel_commit_preserves_a_new_hold_at_the_same_point() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::distort::perspective::Plane;
 
     let (mut alone, target, _) = a_square_with_a_held_plane();
@@ -1769,7 +1769,7 @@ fn a_panel_commit_preserves_a_new_hold_at_the_same_point() {
 #[test]
 fn an_attachment_followed_by_same_point_inference_preserves_the_new_hold() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::distort::perspective::Plane;
 
     let (mut alone, target, alone_start) = a_square_with_a_held_plane();
@@ -1915,7 +1915,7 @@ fn undoing_a_grid_frame_batch_preserves_an_explicit_hold_clear() {
 #[test]
 fn an_inferred_point_during_an_opacity_preview_survives_cancel() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::distort::perspective::Plane;
 
     let (mut s, _, start) = a_square_with_a_held_plane();
@@ -2122,7 +2122,7 @@ fn canceling_a_cosmetic_grid_preview_preserves_the_held_point_and_view_change() 
 #[test]
 fn canceling_a_different_grid_model_restores_only_the_original_frames_held_point() {
     use crate::cmd::distortcmds::grid_of;
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     use vectorcraft_tools::distort::perspective::Plane;
 
     for held_before in [false, true] {
@@ -2285,7 +2285,7 @@ fn a_marked_batch_keeps_each_documents_own_repeat() {
     s.execute("document.activate", &json!({"index": 0})).unwrap();
     assert_ne!(s.doc().unwrap().last_transform, before[0]);
     assert!(matches!(&s.doc().unwrap().last_transform, Some(LastTransform::Matrix(matrix, _))
-        if *matrix == vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(30.0, 15.0))));
+        if *matrix == craft_geom::Affine::translate(craft_geom::Vec2::new(30.0, 15.0))));
 }
 
 /// A batch preview rejects any inside marker without keeping edits or journal entries.
@@ -2429,7 +2429,7 @@ fn an_identity_transform_preview_with_inside_commands_replays_the_same() {
         if edit_inside {
             assert_ne!(s.doc().unwrap().last_transform, before);
             let Some(LastTransform::Matrix(matrix, _)) = &s.doc().unwrap().last_transform else { panic!("the preview records a matrix") };
-            assert_eq!(*matrix, vectorcraft_geom::Affine::IDENTITY);
+            assert_eq!(*matrix, craft_geom::Affine::IDENTITY);
         } else {
             assert_eq!(s.doc().unwrap().last_transform, before);
         }

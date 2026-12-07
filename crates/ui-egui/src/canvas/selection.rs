@@ -15,13 +15,13 @@ use craft::draw::ui::{
 };
 use craft::theme::Srgba;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
-use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, path_runs};
+use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
+use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use egui::{Color32, Rect, Response, Shape, Stroke, StrokeKind, vec2};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
-use vectorcraft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use vectorcraft_tools::Mods;
 
 use super::cursor::ViewKey;
@@ -172,8 +172,8 @@ fn too_many_to_mark(app: &VectorcraftApp, st: &DocState) -> bool {
 }
 
 /// The rectangle of `bounds` as a path.
-fn bounds_path(bounds: vectorcraft_geom::Rect) -> BezPath {
-    vectorcraft_geom::shapes::rectangle(bounds).to_bezpath()
+fn bounds_path(bounds: craft_geom::Rect) -> BezPath {
+    craft_geom::shapes::rectangle(bounds).to_bezpath()
 }
 
 /// The group of `out` in layer colour `color`, added when there is none.
@@ -297,6 +297,9 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
+    // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
+    // segment's.
+    out.options.thickness = Some(0.0);
     if hidden(app) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
@@ -1116,8 +1119,10 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     }
 }
 
-/// Strokes the run `points`, closed or open, on its centre line.
+/// Strokes the run `points`, closed or open, on its centre line. A closed run with a corner sharper than the miter
+/// limit is stroked open, as `BezierOverlay` strokes it ([`line_run`]), so the corner draws no spike.
 fn stroke_line(out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, stroke: Stroke) {
+    let (points, closed) = line_run(points, closed);
     if closed {
         if stroke.is_empty() {
             return;
@@ -1359,7 +1364,7 @@ impl SelectionMarks {
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
         }
-        let shift = vectorcraft_geom::Affine::translate(by);
+        let shift = craft_geom::Affine::translate(by);
         for o in &mut self.outlines {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));
             o.revision = outline_revision(&o.paths, o.key.as_ref(), o.color.to_array());

@@ -7,20 +7,26 @@
 //! (mm from the media's top-left corner), `scale` (%), `rotation` (degrees), `mirrorHorizontal`,
 //! `mirrorVertical`, `copies`, `columns` (unset: one row), `spacing` (mm), `mediaWidth` and
 //! `mediaLength` (mm; unset: the machine's), and `path` (set by automation: the file OK writes
-//! without asking). The `preview` row draws `cut.preview`'s toolpaths, which
-//! [`pump`] runs again whenever the fields, the selection or the document change, and shows the
-//! program text of the last Dry Run.
+//! without asking). On the desktop, the Connection rows say where Send sends the job:
+//! `connection` (`usb` | `serial` | `network` | `file`), `usbDevice` (`first`, or a cutter's USB
+//! location as listed when the dialog opened), `serialPort` and `baud`, `address` (`host` or
+//! `host:port`; port 9100 by default) and `devicePath`. The `preview` row draws `cut.preview`'s
+//! toolpaths, which [`pump`] runs again whenever the fields, the selection or the document change,
+//! and shows the program text of the last Dry Run and the progress or result of Send.
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
-//! `cut.dryRun`; Send stays disabled. OK and Dry Run remember the settings in the preferences, each
+//! `cut.dryRun`. Send writes the program `cut.export` would write to the connection in the
+//! background, and becomes Cancel Send while it runs; it is a button only, never a command, only the
+//! person at the keyboard starts a send, and the web build has it disabled. OK is refused while a
+//! send runs, and closing the dialog cancels the send and reports how far it got on the status line. OK, Dry Run and Send remember the settings in the preferences, each
 //! machine's tool settings under its id, and choosing a machine loads its tool settings.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, mpsc};
 
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Politeness, Scroll, Show as _, ShowContainer as _};
 use craft::ui::dialog::dialog_id;
-use craft::ui::display::{Picture, PictureSize, Text};
+use craft::ui::display::{Picture, PictureSize, Progress, Text};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -44,8 +50,24 @@ pub const KIND: &str = "cut";
 
 /// The footer action of Dry Run.
 const DRY_RUN: &str = "dryRun";
-/// The footer action of Send, which stays disabled.
+/// The footer action of Send, and of Cancel Send while a send runs.
 const SEND: &str = "send";
+/// What a running send is doing: `{stage, sent, total}`.
+const SENDING: &str = "__sending";
+/// How the last send ended: `{ok, message}`.
+const SENT: &str = "__sent";
+/// The `usbDevice` value that sends to the first cutter found.
+#[cfg(not(target_arch = "wasm32"))]
+const FIRST_CUTTER: &str = "first";
+/// The serial speed by default, bits per second.
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_BAUD: i64 = 9600;
+/// How often the dialog draws again while a send runs.
+const SEND_REDRAW: std::time::Duration = std::time::Duration::from_millis(100);
+/// Why Send pressed by automation starts nothing.
+const SEND_BY_PERSON: &str = "Only the person at the keyboard can send a job to a cutter";
+/// Why Export Cut File waits while a send runs.
+const EXPORT_WHILE_SENDING: &str = "a job is being sent: wait for it to end, or cancel it, before exporting the cut file";
 
 /// The field the preview row reads: `cut.preview`'s reply for the fields as they stand.
 const PREVIEW: &str = "__preview";
@@ -114,6 +136,12 @@ struct Catalog {
     languages: Vec<LanguageRow>,
     /// Tool ids and names.
     tools: Vec<(String, String)>,
+    /// The USB cutters connected when the dialog opened: location and name.
+    #[cfg(not(target_arch = "wasm32"))]
+    usb: Vec<(String, String)>,
+    /// The first serial port found when the dialog opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    serial: Option<String>,
 }
 
 impl Catalog {
@@ -149,7 +177,25 @@ impl Catalog {
                 })
                 .collect(),
             tools: rows("tools").iter().map(|t| (text(t, "id"), text(t, "name"))).collect(),
+            ..Self::default()
         }
+    }
+
+    /// Adds the USB cutters and serial ports connected now. A listing the system refuses lists
+    /// nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_ports(mut self) -> Self {
+        use vectorcraft_cut::device::{self, Connection};
+        self.usb = device::usb_cutters()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|f| match f.connection {
+                Connection::Usb { location: Some(at) } => Some((at, f.name)),
+                _ => None,
+            })
+            .collect();
+        self.serial = device::serial_ports(DEFAULT_BAUD as u32).unwrap_or_default().into_iter().next().map(|f| f.name);
+        self
     }
 
     /// The machine `fields` choose, else the first.
@@ -202,6 +248,29 @@ pub(crate) struct Open {
     transcript: Option<Made>,
     /// The machine whose tool settings the fields hold.
     machine: Option<String>,
+    /// The tool settings the fields held when `machine` was last checked ([`sync_machine`]).
+    tools: DialogFields,
+    /// The send that runs, if one does.
+    sending: Option<Sending>,
+}
+
+/// A send running in the background.
+struct Sending {
+    control: Arc<vectorcraft_cut::send::Control>,
+    /// The bytes sent, or why the send stopped, once it ends.
+    done: mpsc::Receiver<Result<usize, String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// The job's warnings, the encoding's included, shown with the result.
+    warnings: Vec<String>,
+    /// The file or device the job is written to, for a `file` connection.
+    file: Option<String>,
+}
+
+impl Drop for Sending {
+    /// A send stops when its dialog closes.
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
 }
 
 /// Whether Cut is open.
@@ -237,7 +306,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
     let force = machine.force.filter(|_| language.force);
     let pen = catalog.pen(fields);
     let shown_preview = Arc::clone(catalog);
-    vec![
+    let mut rows = vec![
         Param::new(
             "machine",
             tl!("Machine:"),
@@ -268,10 +337,65 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         Param::section(tl!("Media")),
         optional("mediaWidth", tl!("Media Width (mm):"), (1.0, 100_000.0), machine.media_width.unwrap_or(300.0), 1),
         optional("mediaLength", tl!("Media Length (mm):"), (1.0, 100_000.0), 1000.0, 1),
+    ];
+    rows.extend(connection_rows(catalog, fields));
+    rows.push(
         Param::custom("preview", tl!("Preview:"), move |ui, fields, _| preview_ui(ui, fields, &shown_preview))
-            .companions([PREVIEW, ERROR, TRANSCRIPT, PATH])
+            .companions([PREVIEW, ERROR, TRANSCRIPT, PATH, SENDING, SENT])
             .full_width(),
+    );
+    rows
+}
+
+/// The rows that say where Send sends the job, each shown for its kind of connection.
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
+    let kind = fields.text("connection").unwrap_or("usb");
+    let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("First Cutter Found").to_string()))];
+    cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
+    vec![
+        Param::section(tl!("Connection")),
+        choice_param(
+            "connection",
+            tl!("Connection:"),
+            [("usb", "USB"), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")],
+        ),
+        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string()))).shown(kind == "usb"),
+        Param::new("serialPort", tl!("Serial Port:"), ParamKind::text(catalog.serial.clone().unwrap_or_default())).shown(kind == "serial"),
+        Param::new("baud", tl!("Speed (bits per second):"), ParamKind::int(Some(300), Some(921_600), DEFAULT_BAUD)).shown(kind == "serial"),
+        Param::new("address", tl!("Address:"), ParamKind::text("")).shown(kind == "network"),
+        Param::new("devicePath", tl!("File or Device:"), ParamKind::text("")).shown(kind == "file"),
     ]
+}
+
+/// The web build sends nothing, so it has no Connection rows.
+#[cfg(target_arch = "wasm32")]
+fn connection_rows(_: &Catalog, _: &DialogFields) -> Vec<Param> {
+    Vec::new()
+}
+
+/// Where `fields` send the job. An error names a value that is missing or out of range.
+#[cfg(not(target_arch = "wasm32"))]
+fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
+    use vectorcraft_cut::device::{BAUDS, Connection};
+    let text = |key: &str| fields.text(key).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    match fields.text("connection").unwrap_or("usb") {
+        "usb" => Ok(Connection::Usb { location: text("usbDevice").filter(|at| at != FIRST_CUTTER) }),
+        "serial" => {
+            let path = text("serialPort").ok_or("enter the serial port the cutter is on")?;
+            let baud = fields.int("baud").unwrap_or(DEFAULT_BAUD);
+            let baud =
+                u32::try_from(baud).ok().filter(|b| BAUDS.contains(b)).ok_or("the serial speed must be from 300 to 921,600 bits per second")?;
+            Ok(Connection::Serial { path, baud })
+        }
+        "network" => Ok(Connection::Network { address: text("address").ok_or("enter the cutter's network address")? }),
+        // A file name may start or end with spaces: only a blank one is refused.
+        "file" => {
+            let path = fields.text("devicePath").filter(|p| !p.trim().is_empty()).ok_or("enter the file or device to send the job to")?;
+            Ok(Connection::File { path: path.into() })
+        }
+        other => Err(format!("unknown connection {other:?}")),
+    }
 }
 
 /// The params of `cut.preview`, `cut.dryRun` and `cut.export` for `fields`: a tool setting the
@@ -354,18 +478,19 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         return Err("no document".into());
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
-    let catalog = Arc::new(Catalog::read(&reply));
+    let catalog = Catalog::read(&reply);
+    #[cfg(not(target_arch = "wasm32"))]
+    let catalog = catalog.with_ports();
+    let catalog = Arc::new(catalog);
     let fields = opening(app, &catalog);
     // The machine whose tool settings the fields opened with: choosing another before the first
     // frame still loads that machine's settings.
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
+    let tools = tools_of(&fields);
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let rows_catalog = Arc::clone(&catalog);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        let send = FooterButton::new(tl!("Send"), DialogRole::Other)
-            .enabled(false)
-            .disabled_reason(tl!("Sending to a cutter is not available yet: export the cut file instead."))
-            .stays_open(true);
+        let send = send_button(fields);
         ParamDialog::new(KIND, tl!("Cut"), rows(&rows_catalog, fields))
             .values(Bind::bound(fields))
             .ok_label(tl!("Export Cut File").into())
@@ -375,14 +500,28 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine });
+    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None });
     Ok(Value::Null)
+}
+
+/// Send, or Cancel Send while a send runs. The web build cannot reach a cutter.
+fn send_button(fields: &DialogFields) -> FooterButton {
+    if cfg!(target_arch = "wasm32") {
+        return FooterButton::new(tl!("Send"), DialogRole::Other)
+            .enabled(false)
+            .disabled_reason(tl!("Sending to a cutter needs the desktop app: export the cut file instead."))
+            .stays_open(true);
+    }
+    let label = if fields.get(SENDING).is_some() { tl!("Cancel Send") } else { tl!("Send") };
+    FooterButton::new(label, DialogRole::Other).stays_open(true)
 }
 
 /// Remembers the settings of `fields`: the machine and layout, and the tool settings under the machine.
 fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) {
     let mut json = form::json_of(&rows(catalog, fields), fields);
-    json.remove(PATH);
+    for key in [PATH, SENDING, SENT] {
+        json.remove(key);
+    }
     let Some(machine) = json.get("machine").and_then(Value::as_str).map(str::to_string) else { return };
     let mut saved = app.ui.cut.as_object().cloned().unwrap_or_default();
     let mut presets = saved.remove("presets").and_then(|p| p.as_object().cloned()).unwrap_or_default();
@@ -394,9 +533,33 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 }
 
 /// OK: encodes the program with `cut.export`, remembers the settings and writes the program to a
-/// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open.
+/// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open, and
+/// so does OK while a send runs.
+/// A machine chosen in the same request as OK has its tool settings loaded first ([`sync_machine`]).
+/// The file the document was read from, when reading it left things out, is refused when typed in
+/// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
+    // OK closes the dialog, which would cancel the send and drop its result.
+    if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        return Err(EXPORT_WHILE_SENDING.into());
+    }
+    let mut fields = synced(app, fields.clone()).0;
+    // The answer is taken before the frame's pump loads a machine chosen in the same request: the
+    // dialog, which the pump has brought up to date, holds that machine's tool settings.
+    if let Some(live) = fields_of(app).filter(|live| live.text("machine") == fields.text("machine")) {
+        for key in TOOL_KEYS {
+            match live.get(key) {
+                Some(v) => fields.set(key, v.clone()),
+                None => {
+                    fields.remove(key);
+                }
+            }
+        }
+    }
+    let fields = &fields;
     let mut p = params(catalog, fields);
+    let machine = catalog.machine(fields).cloned().unwrap_or_default();
+    let ext = catalog.language(&machine, fields).map_or_else(|| "plt".to_string(), |l| l.extension.clone());
     if let Some(path) = fields.text(PATH).filter(|p| !p.is_empty()) {
         // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
         // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
@@ -407,20 +570,41 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
             ));
         }
         p["path"] = json!(path);
+        io::run_to_file(app, "cut.export", &ext, p, exported)?;
+    } else {
+        // Encoded before the save panel opens, so a refused setting keeps the dialog open. The
+        // document it was made from is the one whose source file is checked, and the bytes encoded
+        // now are the ones written: the panel and the question can answer after another document,
+        // or another selection, is active.
+        let uid = app.session.active().map(|st| st.uid).ok_or("no document")?;
+        let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
+        let bytes = io::export::take_output(&mut reply)?;
+        io::save::target_path(app, None, &ext, move |app, picked| {
+            let write = move |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value| {
+                io::save::write_reporting(app, &picked, bytes)?;
+                exported(app, picked, reply)
+            };
+            let (later, path) = ((bytes.clone(), reply.clone()), picked.clone());
+            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1));
+            if let Some(asked) = io::save::ask_before_losing_then(app, uid, &picked, &p, then) {
+                return Ok(asked);
+            }
+            write(app, picked, &bytes, reply)
+        })?;
     }
-    let machine = catalog.machine(fields).cloned().unwrap_or_default();
-    let ext = catalog.language(&machine, fields).map_or_else(|| "plt".to_string(), |l| l.extension.clone());
-    io::run_to_file(app, "cut.export", &ext, p, |app, path, mut reply| {
-        // The encoding can add warnings the preview did not show: the status line reports them.
-        let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if !warnings.is_empty() {
-            app.status(warnings.join("; "));
-        }
-        reply["path"] = json!(path);
-        Ok(reply)
-    })?;
     remember(app, catalog, fields);
     Ok(())
+}
+
+/// The reply of a cut file written to `path`: the encoding's warnings, which the preview did not
+/// show, go to the status line.
+fn exported(app: &mut VectorcraftApp, path: String, mut reply: Value) -> Result<Value, String> {
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !warnings.is_empty() {
+        app.status(warnings.join("; "));
+    }
+    reply["path"] = json!(path);
+    Ok(reply)
 }
 
 /// The open dialog's fields.
@@ -458,39 +642,201 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(reply)
 }
 
-/// Loads `machine`'s tool settings into the open dialog.
-fn load_machine(app: &VectorcraftApp, catalog: &Arc<Catalog>, machine: &str) {
-    let json = preset(app, catalog, machine);
-    let probe = DialogFields::from_pairs([("machine", machine)]);
-    let loaded = form::fields_of(&rows(catalog, &probe), &json);
-    for key in TOOL_KEYS {
-        set_field(app, key, loaded.get(key).cloned());
+/// Send: starts sending the program `cut.export` would write to the connection the open dialog's
+/// fields name, in the background, and remembers the settings. An error when a send already runs,
+/// a value is missing, or the job is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
+    let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
+    if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        return Err("a job is being sent already".into());
+    }
+    let fields = fields_of(app).ok_or("Cut is not open")?;
+    let connection = connection(&fields)?;
+    let p = params(&catalog, &fields);
+    let file = match &connection {
+        vectorcraft_cut::device::Connection::File { path } => Some(path.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    // Checked here, on the thread whose access is in force, before the send's own thread opens it.
+    if let Some(file) = &file {
+        vectorcraft_engine::file_access::check_write(file)?;
+    }
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let written_to = file.clone();
+    remember(app, &catalog, &fields);
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let (tell, done) = mpsc::channel();
+    let shared = Arc::clone(&control);
+    let ctx = app.ui_ctx.clone();
+    let language = plan.language;
+    let thread = std::thread::Builder::new()
+        .name("vectorcraft-cut-send".into())
+        .spawn(move || {
+            let sent = vectorcraft_cut::send::send(|| connection.open(), language, &program, &shared).map_err(|e| e.to_string());
+            // The dialog may have closed, and the receiver with it.
+            let _ = tell.send(sent);
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    if let Some(open) = app.cut_dialog.as_mut() {
+        open.sending = Some(Sending { control, done, thread: Some(thread), warnings: plan.warnings, file: written_to });
+    }
+    set_field(app, SENT, None);
+    show_sending(app);
+    Ok(())
+}
+
+/// Send or Cancel Send: cancels the running send, or starts one and shows why it could not start.
+/// Only the person at the keyboard starts a send: a press that automation sent (a control or MCP
+/// request, or injected input) is refused and starts nothing.
+fn send_pressed(app: &mut VectorcraftApp) {
+    if let Some(sending) = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref()) {
+        sending.control.cancel();
+        return;
+    }
+    if app.automation_is_acting() {
+        app.status(SEND_BY_PERSON.to_string());
+        set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": SEND_BY_PERSON}))));
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(message) = start_send(app) {
+        set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": message}))));
     }
 }
 
-/// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
-/// → the dialog's fields after that.
-fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields {
-    let Some(open) = app.cut_dialog.as_ref() else { return fields };
+/// Shows the running send's stage and progress in the open dialog, or its result once it has ended.
+fn show_sending(app: &mut VectorcraftApp) {
+    use vectorcraft_cut::send::Stage;
+    let Some(sending) = app.cut_dialog.as_mut().and_then(|o| o.sending.as_mut()) else { return };
+    let ended = match sending.done.try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err("sending stopped".to_string())),
+    };
+    let Some(result) = ended else {
+        let (sent, total) = sending.control.progress();
+        let stage = match sending.control.stage() {
+            Stage::Opening => "opening",
+            Stage::Waiting => "waiting",
+            Stage::FindingMarks => "findingMarks",
+            Stage::Sending => "sending",
+            Stage::Closing => "closing",
+        };
+        set_field(app, SENDING, Some(FieldValue::Json(json!({"stage": stage, "sent": sent, "total": total}))));
+        return;
+    };
+    if let Some(thread) = sending.thread.take() {
+        // The thread has sent its result, so it ends at once.
+        let _ = thread.join();
+    }
+    let warnings = std::mem::take(&mut sending.warnings);
+    let file = sending.file.take();
+    if let Some(open) = app.cut_dialog.as_mut() {
+        open.sending = None;
+    }
+    set_field(app, SENDING, None);
+    let mut sent = match result {
+        Ok(bytes) => json!({"ok": true, "bytes": bytes, "warnings": warnings}),
+        Err(message) => json!({"ok": false, "message": message, "warnings": warnings}),
+    };
+    if let Some(file) = file {
+        sent["file"] = json!(file);
+    }
+    set_field(app, SENT, Some(FieldValue::Json(sent)));
+}
+
+/// The status line when Cut closes while `sending` runs: how it ended, when it has, else how many
+/// bytes had gone out when Cut closed. A send still running may finish the piece or status query
+/// it is in, so its outcome is not known.
+fn closed_while_sending(sending: &Sending) -> String {
+    let (sent, total) = sending.control.progress();
+    match sending.done.try_recv() {
+        Ok(Ok(bytes)) => format!("Sent {bytes} bytes."),
+        Ok(Err(message)) => message,
+        Err(mpsc::TryRecvError::Empty) => {
+            format!("Closing Cut asked the send to stop when {sent} of {total} bytes had gone out; the cutter may still cut what it received")
+        }
+        Err(mpsc::TryRecvError::Disconnected) => format!("Sending stopped after {sent} of {total} bytes"),
+    }
+}
+
+/// Waits for the running send to end, for tests: the send's own thread is the handshake.
+#[cfg(test)]
+fn wait_for_send(app: &mut VectorcraftApp) {
+    if let Some(thread) = app.cut_dialog.as_mut().and_then(|o| o.sending.as_mut()).and_then(|s| s.thread.take()) {
+        let _ = thread.join();
+    }
+}
+
+/// The tool settings in `fields`.
+fn tools_of(fields: &DialogFields) -> DialogFields {
+    let mut out = DialogFields::new();
+    for key in TOOL_KEYS {
+        if let Some(v) = fields.get(key) {
+            out.set(key, v.clone());
+        }
+    }
+    out
+}
+
+/// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
+/// open dialog, and whether one was. A tool setting changed since the last call, in the same
+/// request as the machine, is kept.
+fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
+    let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
+    let mut out = fields;
     let chosen = machine != open.machine;
     if chosen && let Some(id) = &machine {
-        load_machine(app, &catalog, id);
+        let json = preset(app, &catalog, id);
+        let probe = DialogFields::from_pairs([("machine", id.as_str())]);
+        let loaded = form::fields_of(&rows(&catalog, &probe), &json);
+        for key in TOOL_KEYS {
+            if out.get(key) != open.tools.get(key) {
+                continue;
+            }
+            let value = loaded.get(key).cloned();
+            match &value {
+                Some(v) => out.set(key, v.clone()),
+                None => {
+                    out.remove(key);
+                }
+            }
+            set_field(app, key, value);
+        }
     }
     if let Some(open) = app.cut_dialog.as_mut() {
         open.machine = machine;
+        open.tools = tools_of(&out);
     }
-    if chosen { fields_of(app).unwrap_or(fields) } else { fields }
+    (out, chosen)
+}
+
+/// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
+/// ([`synced`]) → the dialog's fields after that.
+fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields {
+    match synced(app, fields) {
+        (fields, true) => fields_of(app).unwrap_or(fields),
+        (fields, false) => fields,
+    }
 }
 
 /// Once per frame while Cut is open: answers Dry Run, loads a newly chosen machine's tool settings, and
 /// runs `cut.preview` again when the fields, the selection or the document have changed.
-pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
+pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.take() else { return };
     let Some(dialogs) = app.dialogs() else { return };
     let Some(action) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())) else {
-        // The dialog closed.
+        // The dialog closed: a send still running is canceled as `open` drops, and the status
+        // line says how far it got.
+        if let Some(sending) = &open.sending {
+            app.status(closed_while_sending(sending));
+        }
         return;
     };
     let catalog = Arc::clone(&open.catalog);
@@ -504,6 +850,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     {
         set_field(app, ERROR, Some(FieldValue::Text(e)));
         refused = true;
+    }
+    if action.as_deref() == Some(SEND) {
+        send_pressed(app);
+    }
+    show_sending(app);
+    if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        ctx.request_repaint_after(SEND_REDRAW);
     }
     let p = params(&catalog, &fields);
     let Some(key) = preview_key(app, &p) else {
@@ -555,15 +908,14 @@ fn shown(v: &Value, decimals: usize) -> String {
 }
 
 /// The cut order of `cut.preview`'s reply `p` as text: where each of the first [`ORDER_SHOWN`] toolpaths starts on the
-/// media, numbered in cut order, and how many more follow. `None` without toolpaths.
+/// media, mm from the paper's top-left corner as the preview draws it, numbered in cut order, and how many more follow.
+/// `None` without toolpaths.
 fn cut_order(p: &Value) -> Option<String> {
     let paths = p["mediaPaths"].as_array().filter(|a| !a.is_empty())?;
-    let starts: Vec<String> = paths
-        .iter()
-        .take(ORDER_SHOWN)
-        .enumerate()
-        .map(|(i, path)| format!("{} ({}, {})", i + 1, shown(&path[0][0], 1), shown(&path[0][1], 1)))
-        .collect();
+    let (ox, oy) = media_origin_mm(p);
+    let at = |v: &Value, offset: f64| shown(&json!(v.as_f64().unwrap_or(0.0) + offset), 1);
+    let starts: Vec<String> =
+        paths.iter().take(ORDER_SHOWN).enumerate().map(|(i, path)| format!("{} ({}, {})", i + 1, at(&path[0][0], ox), at(&path[0][1], oy))).collect();
     let mut order = crate::i18n::fmt(tl!("Cut order, by start point in mm: {starts}."), &[("starts", &starts.join("; "))]);
     if paths.len() > ORDER_SHOWN {
         order.push(' ');
@@ -584,6 +936,11 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
         Some(FieldValue::Json(v)) => Some(v.clone()),
         _ => None,
     };
+    let json = |key: &str| match fields.get(key) {
+        Some(FieldValue::Json(v)) => Some(v.clone()),
+        _ => None,
+    };
+    let (sending, sent) = (json(SENDING), json(SENT));
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
     Stack::new()
         .show(ui, |ui, _| {
@@ -630,6 +987,8 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
             if !machine.notes.is_empty() {
                 Text::new(tl!(machine.notes.as_str()).to_string()).show(ui);
             }
+            let previewed = preview.as_ref().and_then(|p| p["warnings"].as_array().cloned()).unwrap_or_default();
+            send_ui(ui, sending.as_ref(), sent.as_ref(), &previewed);
             if let Some(t) = &transcript {
                 let lines: Vec<&str> = t["transcript"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let total = t["lines"].as_u64().unwrap_or(lines.len() as u64);
@@ -656,14 +1015,55 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
         .output
 }
 
+/// What Send shows on the desktop: that sending is experimental, then the running send's stage and
+/// progress, or how the last send ended with the job's warnings that the preview (`previewed`) does
+/// not show.
+fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, previewed: &[Value]) {
+    if cfg!(target_arch = "wasm32") {
+        return;
+    }
+    Notice::new(Tone::Info, tl!("Sending to a cutter is experimental: it has not been tried on a machine yet.").to_string())
+        .layout(NoticeLayout::Inline)
+        .show(ui);
+    if let Some(s) = sending {
+        let (done, total) = (s["sent"].as_u64().unwrap_or(0), s["total"].as_u64().unwrap_or(0));
+        let stage = match s["stage"].as_str().unwrap_or_default() {
+            "waiting" => tl!("Waiting for the cutter to be ready…").to_string(),
+            "findingMarks" => tl!("Waiting for the cutter to find the registration marks…").to_string(),
+            "sending" => crate::i18n::fmt(tl!("Sending: {sent} of {total} bytes."), &[("sent", &done.to_string()), ("total", &total.to_string())]),
+            "closing" => tl!("Closing the connection…").to_string(),
+            _ => tl!("Opening the connection…").to_string(),
+        };
+        Text::new(stage).show(ui);
+        let fraction = if total == 0 { 0.0 } else { done as f32 / total as f32 };
+        Progress::new(fraction).show(ui);
+    } else if let Some(s) = sent {
+        if s["ok"].as_bool() == Some(true) {
+            Notice::new(Tone::Good, sent_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        } else {
+            let message = crate::i18n::message(crate::i18n::current(), s["message"].as_str().unwrap_or_default());
+            Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+        }
+        for warning in s["warnings"].as_array().into_iter().flatten().filter(|w| !previewed.contains(w)).filter_map(Value::as_str) {
+            Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
+        }
+    }
+}
+
+/// What a send that ended well (`s`, the `__sent` field) reports: the bytes sent to the cutter, or
+/// the bytes written to the file or device a `file` connection names, which may not be a cutter.
+fn sent_text(s: &Value) -> String {
+    let bytes = s["bytes"].to_string();
+    match s["file"].as_str() {
+        Some(file) => crate::i18n::fmt(tl!("Wrote {bytes} bytes to {file}."), &[("bytes", &bytes), ("file", file)]),
+        None => crate::i18n::fmt(tl!("Sent {bytes} bytes to the cutter."), &[("bytes", &bytes)]),
+    }
+}
+
 /// The toolpaths of `cut.preview`'s reply `p` in `rect`: the media (or the cut's box when the reply has no media
 /// size) as paper with its edges, the head-up moves in gray, and the cuts shading from blue to red in cut order.
 fn paint_toolpaths(cx: &ContentPainterCx, rect: Rect, p: &Value) {
-    let point = |v: &Value| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?));
-    let paths: Vec<Vec<(f64, f64)>> =
-        p["mediaPaths"].as_array().into_iter().flatten().map(|path| path.as_array().into_iter().flatten().filter_map(point).collect()).collect();
-    let travel: Vec<[(f64, f64); 2]> =
-        p["mediaTravel"].as_array().into_iter().flatten().filter_map(|m| Some([point(m.get(0)?)?, point(m.get(1)?)?])).collect();
+    let (paths, travel) = on_paper(p);
     let (width, length) = media_extent_mm(p, &travel);
     let scale = (f64::from(rect.width()) / width).min(f64::from(rect.height()) / length);
     let (w, h) = ((width * scale) as f32, (length * scale) as f32);
@@ -686,12 +1086,33 @@ fn paint_toolpaths(cx: &ContentPainterCx, rect: Rect, p: &Value) {
     cx.data_shapes(shapes);
 }
 
+/// Where the media coordinates of `cut.preview`'s reply `p` start on the paper, mm from its top-left corner: with
+/// registration marks the reply measures from the first mark, else from the paper's corner.
+fn media_origin_mm(p: &Value) -> (f64, f64) {
+    let origin = &p["registration"]["origin"];
+    (origin[0].as_f64().unwrap_or(0.0), origin[1].as_f64().unwrap_or(0.0))
+}
+
+/// A point on the paper, mm from its top-left corner.
+type PaperMm = (f64, f64);
+
+/// The toolpaths and head-up moves of `cut.preview`'s reply `p`, mm from the paper's top-left corner.
+fn on_paper(p: &Value) -> (Vec<Vec<PaperMm>>, Vec<[PaperMm; 2]>) {
+    let (ox, oy) = media_origin_mm(p);
+    let point = |v: &Value| Some((v.get(0)?.as_f64()? + ox, v.get(1)?.as_f64()? + oy));
+    let paths =
+        p["mediaPaths"].as_array().into_iter().flatten().map(|path| path.as_array().into_iter().flatten().filter_map(point).collect()).collect();
+    let travel = p["mediaTravel"].as_array().into_iter().flatten().filter_map(|m| Some([point(m.get(0)?)?, point(m.get(1)?)?])).collect();
+    (paths, travel)
+}
+
 /// The media the preview draws, mm: across, the whole media's width; along the feed, the farthest
-/// the cut or the head's travel reaches (HP-GL's travel starts at the media's bottom), with a
-/// margin, up to the media's length.
+/// the cut or the head's travel (`travel`, on the paper: [`on_paper`]) reaches (HP-GL's travel starts at the media's
+/// bottom), with a margin, up to the media's length.
 fn media_extent_mm(p: &Value, travel: &[[(f64, f64); 2]]) -> (f64, f64) {
     let bounds = p["bounds"].as_array().map(|b| b.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
-    let (right, bottom) = (bounds.get(2).copied().unwrap_or(1.0), bounds.get(3).copied().unwrap_or(1.0));
+    let (ox, oy) = media_origin_mm(p);
+    let (right, bottom) = (bounds.get(2).copied().unwrap_or(1.0) + ox, bounds.get(3).copied().unwrap_or(1.0) + oy);
     let reach = travel.iter().flatten().map(|&(_, y)| y).fold(bottom, f64::max);
     let width = p["mediaWidth"].as_f64().unwrap_or(right).max(right).max(1.0);
     let length = (reach * 1.1).max(1.0).min(p["mediaLength"].as_f64().unwrap_or(f64::INFINITY).max(reach));

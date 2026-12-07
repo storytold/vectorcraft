@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
-use vectorcraft_geom::{Affine, Homography, Point, Rect, Vec2};
 use vectorcraft_tools::distort::project_node;
 
 use super::edit::{outermost, selected_roots};
@@ -224,7 +224,7 @@ fn reaches_corners(src: OrientedBox, q: [Point; 4]) -> bool {
 fn warp_children(children: &mut [Arc<Node>], pr: &Projective, counts: impl Fn(usize) -> bool) -> Option<Rect> {
     children.iter_mut().enumerate().fold(None, |acc, (i, c)| {
         let b = warp_node(Arc::make_mut(c), pr);
-        if counts(i) { vectorcraft_geom::union_opt(acc, b) } else { acc }
+        if counts(i) { craft_geom::union_opt(acc, b) } else { acc }
     })
 }
 
@@ -373,17 +373,15 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "nothing to distort"));
     }
-    let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, vectorcraft_geom::normalize_deg);
+    let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, craft_geom::normalize_deg);
     let src = match p.get("from").filter(|v| !v.is_null()) {
         None if angle == 0.0 => OrientedBox::aligned(s.doc()?.doc.bounds_of(&ids, false).ok_or_else(|| bad(C, "nothing to distort"))?),
         None => {
             // The selection's bounds square to the turned frame.
             let doc = &s.doc()?.doc;
             let (symbols, to_local) = (doc.symbol_boxes(), OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse());
-            let rect = ids
-                .iter()
-                .filter_map(|id| doc.node(*id))
-                .fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.bounds_in(&symbols, to_local, false)));
+            let rect =
+                ids.iter().filter_map(|id| doc.node(*id)).fold(None, |acc, n| craft_geom::union_opt(acc, n.bounds_in(&symbols, to_local, false)));
             OrientedBox { angle, rect: rect.ok_or_else(|| bad(C, "nothing to distort"))? }
         }
         Some(v) => {

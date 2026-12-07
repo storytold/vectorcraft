@@ -22,27 +22,43 @@
 //! the toolpaths over the art. [`program`] gives the program in the plan's cutter language, and
 //! [`encode`] its bytes.
 //!
-//! Nothing here reads or writes files or talks to a device.
+//! A print-and-cut job ([`PrintAndCut`]) cuts the art where it lies on the printed page instead of
+//! laying it out, and measures from the page's [registration marks](marks): the job carries the
+//! marks, and the Silhouette program has the machine search for them before it cuts.
+//!
+//! [`gcc`] has the commands that write a GCC cutter's panel settings and the queries that read
+//! them, its model name and its media size back, with the parsers of the replies.
+//!
+//! [`send`] sends a program to a connected cutter through a [`send::Port`]; `device` (the
+//! `device` feature, desktop only) opens the USB, serial, network and file ports. Nothing else here
+//! reads or writes files or talks to a device.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod collect;
+#[cfg(all(feature = "device", not(target_arch = "wasm32")))]
+pub mod device;
+pub mod gcc;
 mod layout;
 mod machines;
+pub mod marks;
 mod order;
+pub mod send;
 
 #[cfg(test)]
 mod tests;
 
 pub use collect::{Design, collect, ignored_appearance};
+pub use craft_plotter::gpgl::silhouette::Generation;
 pub use layout::{Layout, Origin};
 pub use machines::{MACHINES, Machine, Tool, machine};
+pub use marks::{MarkSystem, Marks};
 pub use order::order;
 
 use std::ops::RangeInclusive;
 
-use craft_plotter::Program;
-use craft_plotter::gpgl::silhouette::{self, Generation};
+pub use craft_plotter::Program;
+use craft_plotter::gpgl::silhouette;
 use kurbo::Affine;
 use vectorcraft_doc::Node;
 
@@ -79,6 +95,12 @@ pub enum Error {
     /// The objects hold more points than a job may.
     #[error("the paths hold more than {} points once flattened", craft_plotter::MAX_POINTS)]
     TooManyPoints,
+    /// The toolpaths, with every pass and the overcut, hold more points than a job may.
+    #[error(
+        "the toolpaths hold more than {} points with every pass and the overcut counted: use fewer passes or copies, or a larger tolerance",
+        craft_plotter::MAX_POINTS
+    )]
+    TooManyToolpathPoints,
     /// The laid-out job does not fit the machine's limits; the message says how.
     #[error("{0}")]
     PastLimits(String),
@@ -95,6 +117,9 @@ pub struct Limits {
     pub media_width_mm: Option<f64>,
     /// Length of the media along the feed, mm ([`MEDIA_MM`]).
     pub media_length_mm: Option<f64>,
+    /// The widest the machine cuts across, mm, when that is narrower than the media it loads: the
+    /// cut is checked against it as well as against the media's width. Set from the machine.
+    pub cut_width_mm: Option<f64>,
     /// The most passes the machine takes ([`PASSES`]).
     pub max_passes: Option<u8>,
     /// The largest overcut the machine takes, mm ([`OVERCUT_MM`]).
@@ -139,6 +164,9 @@ pub struct Options {
     /// The machine the job is for: its languages, tools, ranges and media size are checked, and its
     /// media size stands in for a limit left out.
     pub machine: Option<&'static Machine>,
+    /// Cut the art where it lies on a printed page with registration marks, instead of laying it
+    /// out: [`Options::layout`] must then be left at its default.
+    pub print_and_cut: Option<PrintAndCut>,
 }
 
 impl Default for Options {
@@ -152,8 +180,18 @@ impl Default for Options {
             language: Language::default(),
             tooling: Tooling::default(),
             machine: None,
+            print_and_cut: None,
         }
     }
+}
+
+/// A printed page with registration marks, which the cut follows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintAndCut {
+    /// The page's top-left corner, document points: the media's top-left corner.
+    pub page_origin_pt: (f64, f64),
+    /// The marks on the page.
+    pub marks: Marks,
 }
 
 /// A cutter language [`program`] writes.
@@ -266,6 +304,11 @@ pub struct Plan {
     /// The media's length when the job was given one, or its machine has one: HP-GL measures `y`
     /// up from it.
     pub media_length_mm: Option<f64>,
+    /// The widest the machine cuts across, when narrower than the media it loads ([`Limits::cut_width_mm`]).
+    pub cut_width_mm: Option<f64>,
+    /// The registration marks of a print-and-cut job. Its toolpaths and bounds are measured from
+    /// the first mark, as the machine measures them once it has found the marks.
+    pub marks: Option<Marks>,
     /// What was left out or done only in part.
     pub warnings: Vec<String>,
 }
@@ -274,7 +317,9 @@ impl Plan {
     /// The head-up move `language` starts the job with, media mm: from the program's origin to the
     /// start of the first path. HP-GL's origin is the bottom-left corner that [`encode`] measures
     /// `y` up from; GP-GL's, and the Silhouette dialect's, is the media's top-left corner, less the
-    /// job's origin offsets, which craft-plotter adds to every point.
+    /// job's origin offsets, which craft-plotter adds to every point. In a print-and-cut job the
+    /// Silhouette dialect's origin is the first registration mark, which the machine measures from
+    /// once it has found the marks.
     pub fn opening_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let first = *self.toolpaths.iter().find_map(|p| p.first())?;
         let job = &self.job;
@@ -333,11 +378,15 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     // The tolerance holds on the media: the design is flattened finer when it is scaled up.
     let tolerance_pt = options.tolerance_mm / (MM_PER_PT * layout.scale);
     let design = collect(nodes, tolerance_pt)?;
-    let placed = layout.place(&design.paths)?;
+    let placed = match &options.print_and_cut {
+        None => layout.place(&design.paths)?,
+        Some(page) => on_page(&design.paths, page)?,
+    };
     let mut warnings = design.warnings;
     let (paths, partly) = order(placed.paths);
     warnings.extend(partly.map(str::to_string));
     let path_count = paths.len();
+    check_toolpath_points(&paths, options)?;
     let tooling = &options.tooling;
     let job = craft_plotter::Job {
         operations: vec![craft_plotter::Operation {
@@ -353,13 +402,40 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
                 ..craft_plotter::ToolSettings::default()
             },
         }],
+        registration: options.print_and_cut.map(|p| p.marks.registration()),
         ..craft_plotter::Job::default()
     };
     let prepared = job.prepare()?.ok_or(Error::NothingToCut)?;
     // The box of the toolpaths, overcut included: an overcut can reach past the laid-out paths.
     let (y0, x0, y1, x1) = prepared.bbox_mm;
     let bounds_mm = [x0, y0, x1, y1];
-    check_media(&bounds_mm, &limits)?;
+    let marks = options.print_and_cut.map(|p| p.marks);
+    match marks {
+        None => check_media(&bounds_mm, &limits)?,
+        Some(marks) => {
+            // The toolpaths are measured from the first mark: on the page they lie that far on.
+            let (ox, oy) = marks.origin_mm();
+            let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
+            let inside = marks.inside();
+            let slack = EDGE_SLACK_MM;
+            if on_page[0] < inside[0] - slack || on_page[1] < inside[1] - slack || on_page[2] > inside[2] + slack || on_page[3] > inside[3] + slack {
+                return Err(Error::PastLimits("the art to cut reaches outside the registration marks: keep it between the marks".into()));
+            }
+            // The machine reads the marks too: they and the art must fit the media.
+            let extent = marks.extent();
+            let reach = [on_page[0].min(extent[0]), on_page[1].min(extent[1]), on_page[2].max(extent[2]), on_page[3].max(extent[3])];
+            check_media(&reach, &limits)?;
+            if matches!(options.language, Language::Silhouette(_)) {
+                check_mark_region(&marks, limits.media_width_mm, limits.media_length_mm)?;
+            }
+        }
+    }
+    // A print-and-cut job's toolpaths are measured from the first mark; the document sees them
+    // where they lie on the page.
+    let to_document = match marks {
+        None => placed.to_document,
+        Some(m) => placed.to_document * Affine::translate(m.origin_mm()),
+    };
     let toolpaths: Vec<craft_plotter::Path> = prepared.operations.into_iter().flatten().collect();
     let (mut travel, mut at) = (Vec::with_capacity(toolpaths.len()), None);
     for path in &toolpaths {
@@ -377,7 +453,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         job,
         language: options.language,
         two_holders: options.machine.is_some_and(|m| m.holders > 1),
-        to_document: placed.to_document,
+        to_document,
         toolpaths,
         travel,
         path_count,
@@ -386,8 +462,35 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         bounds_mm,
         media_width_mm: limits.media_width_mm,
         media_length_mm: limits.media_length_mm,
+        cut_width_mm: limits.cut_width_mm,
+        marks,
         warnings,
     })
+}
+
+/// An error when the toolpaths craft-plotter would make of `paths`, each pass and the overcut
+/// counted, hold more than [`craft_plotter::MAX_POINTS`] points. Checked before they are made.
+fn check_toolpath_points(paths: &[craft_plotter::Path], options: &Options) -> Result<(), Error> {
+    let mut per_pass = 0usize;
+    for path in paths.iter().filter(|p| p.len() >= 2) {
+        per_pass += if options.overcut_mm > 0.0 { craft_plotter::overcut_path(path, options.overcut_mm).len() } else { path.len() };
+        if per_pass.saturating_mul(usize::from(options.passes.max(1))) > craft_plotter::MAX_POINTS {
+            return Err(Error::TooManyToolpathPoints);
+        }
+    }
+    Ok(())
+}
+
+/// `paths` (document points) where they lie on the page of `page`, mm: the print-and-cut layout.
+fn on_page(paths: &[Vec<kurbo::Point>], page: &PrintAndCut) -> Result<layout::Placed, Error> {
+    let points: usize = paths.iter().map(Vec::len).sum();
+    if points > craft_plotter::MAX_POINTS {
+        return Err(Error::TooManyPoints);
+    }
+    let (x, y) = page.page_origin_pt;
+    let to_media = Affine::scale(MM_PER_PT) * Affine::translate((-x, -y));
+    let paths = paths.iter().map(|path| path.iter().map(|&p| to_media * p).map(|q| (q.x, q.y)).collect()).collect();
+    Ok(layout::Placed { paths, to_document: to_media.inverse() })
 }
 
 /// The program that cuts `plan`, in its language, and any warnings added by the encoding.
@@ -395,24 +498,29 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
 /// HP-GL is `y` up: its `y` is measured up from the media's bottom edge when the plan has the
 /// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
 /// edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces a cutting
-/// region of the media's size, or of the cut's reach where the plan has no media size.
+/// region of the media's size, or of the cut's reach with the job's origin offsets added where the
+/// plan has no media size.
 ///
-/// An error when a coordinate, rounded to the language's units, falls outside the media.
+/// With registration marks, the region also reaches the printed marks, and the program searches for
+/// them after the setup ([`wait_at_byte`]).
+///
+/// An error when a coordinate, rounded to the language's units, falls outside the media. A
+/// print-and-cut plan is refused in HP-GL and plain GP-GL, which have no command that makes the
+/// machine search for the marks.
 pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
+    if plan.marks.is_some() && !matches!(plan.language, Language::Silhouette(_)) {
+        return Err(Error::Invalid(format!(
+            "registration marks need a Silhouette language: {} has no command that searches for the marks",
+            plan.language.name()
+        )));
+    }
     check_rounded(plan)?;
     match plan.language {
-        Language::Hpgl => Ok(hpgl(plan)),
+        Language::Hpgl => hpgl(plan),
         Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
         Language::Silhouette(generation) => {
-            let setup = silhouette::Setup {
-                generation,
-                two_holders: plan.two_holders,
-                // craft-plotter adds the job's origin offsets to every point, so the cut reaches
-                // that much farther.
-                area_down_mm: plan.media_length_mm.unwrap_or(plan.bounds_mm[3] + plan.job.origin_down_mm.max(0.0)),
-                area_right_mm: plan.media_width_mm.unwrap_or(plan.bounds_mm[2] + plan.job.origin_right_mm.max(0.0)),
-                ..silhouette::Setup::default()
-            };
+            let (area_right_mm, area_down_mm) = silhouette_area(plan)?;
+            let setup = silhouette::Setup { generation, two_holders: plan.two_holders, area_down_mm, area_right_mm, ..silhouette::Setup::default() };
             Ok((silhouette::encode(&setup, &plan.job)?, Vec::new()))
         }
     }
@@ -423,11 +531,61 @@ pub fn encode(plan: &Plan) -> Result<(Vec<u8>, Vec<String>), Error> {
     program(plan).map(|(program, warnings)| (program.to_stream(), warnings))
 }
 
+/// For a program with a registration-mark search: how many bytes of its stream go to the machine
+/// before it searches for the marks. A sender waits for the machine to report the marks found
+/// before it sends the rest.
+pub fn wait_at_byte(program: &Program) -> Option<usize> {
+    program.registration_wait.map(|_| craft_plotter::stream(program.split_at_registration().0, program.framing).len())
+}
+
+/// The cutting region the Silhouette dialect announces, `(across, along the feed)` mm: the media's
+/// size when the plan has it, else the cut's reach. craft-plotter adds the job's origin offsets to
+/// every point, so the cut reaches that much farther. With registration marks the region taken from
+/// the cut also reaches the printed marks, rounded out to the next 0.05 mm step. An error when a
+/// media size given rounds to a step that ends short of the marks: the machine would not reach them.
+fn silhouette_area(plan: &Plan) -> Result<(f64, f64), Error> {
+    let cut = (plan.bounds_mm[2] + plan.job.origin_right_mm.max(0.0), plan.bounds_mm[3] + plan.job.origin_down_mm.max(0.0));
+    let Some(m) = plan.marks else {
+        return Ok((plan.media_width_mm.unwrap_or(cut.0), plan.media_length_mm.unwrap_or(cut.1)));
+    };
+    check_mark_region(&m, plan.media_width_mm, plan.media_length_mm)?;
+    let extent = m.extent();
+    let (ox, oy) = m.origin_mm();
+    Ok((
+        plan.media_width_mm.unwrap_or_else(|| region_step_out((cut.0 + ox).max(extent[2]))),
+        plan.media_length_mm.unwrap_or_else(|| region_step_out((cut.1 + oy).max(extent[3]))),
+    ))
+}
+
+/// `mm` rounded out to the next 0.05 mm step of the Silhouette cutting region.
+fn region_step_out(mm: f64) -> f64 {
+    ((mm * silhouette::SU_PER_MM - EDGE_SLACK_MM).ceil() / silhouette::SU_PER_MM).max(0.0)
+}
+
+/// An error when a media size given rounds to a Silhouette cutting region, in 0.05 mm steps, that
+/// ends short of the printed marks `m`: the machine would not reach them.
+fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Option<f64>) -> Result<(), Error> {
+    let extent = m.extent();
+    let given = [(media_width_mm, extent[2], "width", "across"), (media_length_mm, extent[3], "length", "along the feed")];
+    for (media, reach, name, way) in given {
+        let Some(media) = media else { continue };
+        let announced = silhouette::su(media) as f64 / silhouette::SU_PER_MM;
+        if announced < reach - EDGE_SLACK_MM {
+            return Err(Error::PastLimits(format!(
+                "the registration marks reach {reach:.2} mm {way}, past the cutting region of {announced:.2} mm that the media's {name} of {media} mm rounds to in 0.05 mm steps: give a media {name} of at least {:.2} mm, or move the marks in",
+                region_step_out(reach)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
 /// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. Each
 /// coordinate is multiplied by the units to the millimeter and rounded, as the writers do. GP-GL and
 /// the Silhouette dialect add the job's origin offsets to every point first, as craft-plotter writes
-/// them; [`hpgl`] does not use them.
+/// them; [`hpgl`] does not use them. A print-and-cut plan's coordinates are rounded from the first
+/// mark, then placed on the page.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
@@ -446,35 +604,35 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
         },
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
-    let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
-    check_media(&[q(x0), top, q(x1), bottom], &limits)
+    let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm());
+    let limits =
+        Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, cut_width_mm: plan.cut_width_mm, ..Limits::default() };
+    check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
 }
 
-/// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and
-/// `PDx,y,…;` along it, then `PU;` and `SP0;`, one command per line, 40 units to the millimeter.
-fn hpgl(plan: &Plan) -> (Program, Vec<String>) {
-    use craft_plotter::{Command, Framing};
+/// The plan's job as HP-GL, written by [`craft_plotter::hpgl::encode`]: `IN;` and `SP1;`, then
+/// `PUx,y;` to each path's start and `PDx,y,…;` along it, then `PU;` and `SP0;`, one command per
+/// line, 40 units to the millimeter. `y` is measured up from [`Plan::hpgl_bottom_mm`]: the cut's
+/// lowest point, [`Plan::bounds_mm`]'s bottom, goes that far above the device origin. The job's
+/// origin offsets are not used. A warning when a written coordinate is past 32,767 units.
+fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
+    use craft_plotter::Command;
     const CLASSIC_RANGE: RangeInclusive<i64> = -32_768..=32_767;
     const PAST_CLASSIC_RANGE: &str =
         "the job has coordinates past 32,767 plotter units (about 819 mm) from the origin, which older HP-GL devices may not read";
-    let bottom = plan.hpgl_bottom_mm();
-    let unit = |mm: f64| (mm * craft_plotter::hpgl::UNITS_PER_MM).round() as i64;
-    let mut past_classic_range = false;
-    let mut at = |&(x, y): &(f64, f64)| {
-        let (x, y) = (unit(x), unit(bottom - y));
-        past_classic_range |= !CLASSIC_RANGE.contains(&x) || !CLASSIC_RANGE.contains(&y);
-        format!("{x},{y}")
+    let job = craft_plotter::Job { origin_right_mm: 0.0, origin_down_mm: plan.hpgl_bottom_mm() - plan.bounds_mm[3], ..plan.job.clone() };
+    let program = craft_plotter::hpgl::encode(&job)?;
+    // The coordinates of `PUx,y;` and `PDx,y,…;`, as written.
+    let coordinates = |text: &str| {
+        let list = text.strip_prefix("PU").or_else(|| text.strip_prefix("PD")).and_then(|t| t.strip_suffix(';')).unwrap_or("");
+        list.split(',').filter_map(|n| n.parse::<i64>().ok()).collect::<Vec<_>>()
     };
-    let mut commands = vec![Command::Raw("IN;".into()), Command::Raw("SP1;".into())];
-    for path in &plan.toolpaths {
-        let Some((first, rest)) = path.split_first() else { continue };
-        commands.push(Command::Raw(format!("PU{};", at(first))));
-        commands.push(Command::Raw(format!("PD{};", rest.iter().map(&mut at).collect::<Vec<_>>().join(","))));
-    }
-    commands.push(Command::Raw("PU;".into()));
-    commands.push(Command::Raw("SP0;".into()));
+    let past_classic_range = program.commands.iter().any(|c| match c {
+        Command::Raw(text) => coordinates(text).iter().any(|n| !CLASSIC_RANGE.contains(n)),
+        _ => false,
+    });
     let warnings = if past_classic_range { vec![PAST_CLASSIC_RANGE.to_string()] } else { Vec::new() };
-    (Program { commands, framing: Framing::Newline, ..Program::default() }, warnings)
+    Ok((program, warnings))
 }
 
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -493,6 +651,9 @@ fn check_options(o: &Options) -> Result<(), Error> {
         return invalid("the overcut must be from 0 to 2 mm");
     }
     o.layout.check()?;
+    if o.print_and_cut.is_some() && o.layout != Layout::default() {
+        return invalid("a job with registration marks cuts the art where it lies on the page: leave the layout settings out");
+    }
     let l = &o.limits;
     for (v, name) in [(l.media_width_mm, "media width"), (l.media_length_mm, "media length")] {
         if v.is_some_and(|v| !MEDIA_MM.contains(&v)) {
@@ -563,14 +724,23 @@ fn check_tooling(o: &Options) -> Result<(), Error> {
 fn machine_limits(o: &Options) -> Result<Limits, Error> {
     let mut limits = o.limits;
     let Some(m) = o.machine else { return Ok(limits) };
-    for (given, most, what) in [(&mut limits.media_width_mm, m.media_width_mm, "width"), (&mut limits.media_length_mm, m.media_length_mm, "length")] {
+    // A machine that loads wider media than it cuts takes that media, and its cut is checked
+    // against the narrower width.
+    let widths = [
+        (&mut limits.media_width_mm, m.media_load_mm.or(m.media_width_mm), m.media_width_mm, "width"),
+        (&mut limits.media_length_mm, m.media_length_mm, m.media_length_mm, "length"),
+    ];
+    for (given, most, default, what) in widths {
         match (*given, most) {
             (Some(v), Some(most)) if v > most + EDGE_SLACK_MM => {
                 return Err(Error::PastLimits(format!("a media {what} of {v} mm is more than the {} takes ({most} mm)", m.name)));
             }
-            (None, most) => *given = most,
+            (None, _) => *given = default,
             _ => {}
         }
+    }
+    if m.media_load_mm.is_some() {
+        limits.cut_width_mm = m.media_width_mm;
     }
     Ok(limits)
 }
@@ -584,6 +754,9 @@ fn check_media(b: &[f64; 4], limits: &Limits) -> Result<(), Error> {
     }
     if let Some(w) = limits.media_width_mm.filter(|&w| b[2] > w + EDGE_SLACK_MM) {
         return Err(Error::PastLimits(format!("the layout reaches {:.2} mm across, past the media's width of {w} mm", b[2])));
+    }
+    if let Some(w) = limits.cut_width_mm.filter(|&w| b[2] > w + EDGE_SLACK_MM) {
+        return Err(Error::PastLimits(format!("the layout reaches {:.2} mm across, past the {w} mm the machine cuts across", b[2])));
     }
     if let Some(l) = limits.media_length_mm.filter(|&l| b[3] > l + EDGE_SLACK_MM) {
         return Err(Error::PastLimits(format!("the layout reaches {:.2} mm along the feed, past the media's length of {l} mm", b[3])));

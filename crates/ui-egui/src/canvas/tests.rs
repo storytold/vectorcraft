@@ -1,10 +1,10 @@
 use craft::pages::ui::marks::{HiddenMark, MarkAnchor, PlacedMark};
 use craft::ui::dialog::StackDialog;
+use craft_geom::Shape as _;
+use craft_geom::{Affine, Point};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Shape as _;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind};
 
 use super::artboards::names_an_artboard;
@@ -58,8 +58,8 @@ fn a_symbol_instance_is_outlined_around_its_art() {
 }
 
 /// The points of `bp`'s move and line elements, in order.
-fn outline_points(bp: &vectorcraft_geom::BezPath) -> Vec<Point> {
-    use vectorcraft_geom::kurbo::PathEl;
+fn outline_points(bp: &craft_geom::BezPath) -> Vec<Point> {
+    use craft_geom::kurbo::PathEl;
     bp.elements()
         .iter()
         .filter_map(|el| match el {
@@ -81,7 +81,7 @@ fn same_points(got: &[Point], want: &[Point]) -> bool {
 }
 
 /// Puts `n` in perspective, drawn through `h`.
-fn in_perspective(n: &mut Node, h: vectorcraft_geom::Homography) {
+fn in_perspective(n: &mut Node, h: craft_geom::Homography) {
     let at = vectorcraft_doc::PerspectiveAttachment { projection: Some(h.to_array()), ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0) };
     n.extras_mut().perspective = Some(Box::new(at));
 }
@@ -119,7 +119,7 @@ fn a_turned_or_skewed_symbol_instance_is_outlined_along_its_frame() {
         assert!(same_points(&got, &frame), "{case}: {got:?} is not the frame {frame:?}");
     }
     // In perspective, the frame's corners go through the projection.
-    let h = vectorcraft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.004, 0.0, 1.0]]);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.004, 0.0, 1.0]]);
     let mut n = inst.clone();
     in_perspective(&mut n, h);
     let (_, flat) = placed(Affine::IDENTITY);
@@ -138,7 +138,7 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let mut n = st.doc.node(id).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("type") };
     let b = t.bounds().unwrap();
-    let h = vectorcraft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.002, 0.0, 1.0]]);
     in_perspective(&mut n, h);
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
     let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
@@ -3603,7 +3603,7 @@ fn hidden_corner_widgets_do_not_answer_the_pointer() {
         c.style(&c.all()).0
     };
     let drag = |app: &mut VectorcraftApp, from: Point| {
-        let (view, to) = (app.view_info(), from + vectorcraft_geom::Vec2::new(10.0, 10.0));
+        let (view, to) = (app.view_info(), from + craft_geom::Vec2::new(10.0, 10.0));
         for (kind, at) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
             app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
         }
@@ -3657,7 +3657,7 @@ fn a_hidden_bounding_box_and_type_widget_do_not_answer_the_pointer() {
     let scale = |app: &mut VectorcraftApp| {
         let b = bx(app);
         let corner = b.to_doc() * Point::new(b.rect.x1, b.rect.y1);
-        let (view, to) = (app.view_info(), corner + vectorcraft_geom::Vec2::new(30.0, 0.0));
+        let (view, to) = (app.view_info(), corner + craft_geom::Vec2::new(30.0, 0.0));
         for (kind, at) in [(PointerKind::Down, corner), (PointerKind::Drag, to), (PointerKind::Up, to)] {
             app.session.pointer(&PointerEvent::new(kind, at.x, at.y), view).unwrap();
         }
@@ -3765,7 +3765,7 @@ fn line_ends(marks: &[PlacedMark]) -> Vec<PlacedMark> {
 fn hidden_characters_mark_tabs_nonbreaking_spaces_and_discretionary_hyphens() {
     use HiddenMark::*;
     let text = "a b\tc\u{00A0}d\u{202F}e\u{2003}f\u{2009}g\u{200A}h\u{00AD}i";
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 50.0), text, vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 50.0), text, vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     assert_eq!(char_marks(&marks), [Tab, NoBreakSpace, NarrowNoBreakSpace, FixedSpace, FixedSpace, FixedSpace, DiscretionaryHyphen]);
     assert_eq!(marks_of_kind(&marks, Space).len(), 1, "only the plain space has a dot");
@@ -3780,17 +3780,17 @@ fn hidden_characters_mark_tabs_nonbreaking_spaces_and_discretionary_hyphens() {
 #[test]
 fn hidden_characters_mark_forced_line_breaks() {
     use HiddenMark::*;
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "ab\u{2028}cd\nef", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "ab\u{2028}cd\nef", vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert_eq!(lay.lines.len(), 3);
     let [brk] = marks_of_kind(&marks, LineBreak)[..] else { panic!("one line break mark: {marks:?}") };
     let first = &lay.lines[0];
-    assert_eq!(brk.at, t.xf * vectorcraft_geom::Point::new(first.x1 + 1.0, first.baseline));
+    assert_eq!(brk.at, t.xf * craft_geom::Point::new(first.x1 + 1.0, first.baseline));
     let ends: Vec<_> = line_ends(&marks).iter().map(|e| (e.mark, e.at.y)).collect();
     assert_eq!(ends, [(ParagraphEnd, lay.lines[1].baseline), (StoryEnd, lay.lines[2].baseline)]);
     // A story that ends with a forced line break: its mark, and # on the empty line after it.
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "ab\u{2028}", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "ab\u{2028}", vectorcraft_doc::CharStyle::default());
     let marks = HiddenMarks::of(&t);
     let ends: Vec<_> = line_ends(&marks).iter().map(|e| e.mark).collect();
     assert_eq!((marks_of_kind(&marks, LineBreak).len(), ends), (1, vec![StoryEnd]));
@@ -3802,11 +3802,11 @@ fn hidden_characters_mark_forced_line_breaks() {
 fn hidden_characters_mark_a_discretionary_hyphen_at_a_break_once() {
     let style = vectorcraft_doc::CharStyle::default();
     let db = vectorcraft_text::FontDb::global();
-    let word = vectorcraft_text::layout(db, &vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "coco-", style.clone()));
+    let word = vectorcraft_text::layout(db, &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "coco-", style.clone()));
     let width = word.lines[0].x1 - word.lines[0].x0 + 2.0;
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "coco\u{00AD}co", style);
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "coco\u{00AD}co", style);
     t.kind = vectorcraft_doc::text::TextKind::Area {
-        frame: vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::Rect::new(0.0, 0.0, width, 400.0).to_path(0.1)),
+        frame: craft_geom::PathData::from_bezpath(&craft_geom::Rect::new(0.0, 0.0, width, 400.0).to_path(0.1)),
     };
     let lay = vectorcraft_text::layout(db, &t);
     assert_eq!(lay.lines.len(), 2, "the line breaks at the discretionary hyphen");
@@ -3818,13 +3818,13 @@ fn hidden_characters_mark_a_discretionary_hyphen_at_a_break_once() {
 /// hangs below the column's last character.
 #[test]
 fn hidden_characters_follow_vertical_type() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "a b\nc", vectorcraft_doc::CharStyle::default());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "a b\nc", vectorcraft_doc::CharStyle::default());
     t.vertical = true;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let space = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
     let marks = HiddenMarks::of(&t);
     let [dot] = marks_of_kind(&marks, HiddenMark::Space)[..] else { panic!("one dot: {marks:?}") };
-    let middle = t.xf * vectorcraft_geom::Point::new(space.origin.x, space.origin.y + space.advance / 2.0);
+    let middle = t.xf * craft_geom::Point::new(space.origin.x, space.origin.y + space.advance / 2.0);
     assert!((dot.at.y - middle.y).abs() < 1e-9, "{dot:?} {space:?}");
     let end = line_ends(&marks)[0];
     assert_eq!((end.mark, end.anchor), (HiddenMark::ParagraphEnd, MarkAnchor::Top));
@@ -3835,20 +3835,20 @@ fn hidden_characters_follow_vertical_type() {
 /// In a right-to-left paragraph ¶ goes at the line's left end, where the paragraph ends.
 #[test]
 fn hidden_characters_end_a_right_to_left_line_at_its_left() {
-    let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "אב גד\nהו", vectorcraft_doc::CharStyle::default());
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "אב גד\nהו", vectorcraft_doc::CharStyle::default());
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     assert!(lay.lines[0].rtl);
     let end = line_ends(&HiddenMarks::of(&t))[0];
     assert_eq!((end.mark, end.anchor), (HiddenMark::ParagraphEnd, MarkAnchor::End));
-    assert_eq!(end.at.x, (t.xf * vectorcraft_geom::Point::new(lay.lines[0].x0 - 1.0, lay.lines[0].baseline)).x);
+    assert_eq!(end.at.x, (t.xf * craft_geom::Point::new(lay.lines[0].x0 - 1.0, lay.lines[0].baseline)).x);
 }
 
 /// Type on a path has the marks over its characters and # after its last one.
 #[test]
 fn hidden_characters_mark_type_on_a_path() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, "a b\tc", vectorcraft_doc::CharStyle::default());
-    let path = vectorcraft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).to_path(0.1);
-    t.kind = vectorcraft_doc::text::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "a b\tc", vectorcraft_doc::CharStyle::default());
+    let path = craft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).to_path(0.1);
+    t.kind = vectorcraft_doc::text::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     let marks = HiddenMarks::of(&t);
     assert_eq!(marks_of_kind(&marks, HiddenMark::Space).len(), 1);
     assert_eq!(char_marks(&marks), [HiddenMark::Tab]);
@@ -3859,7 +3859,7 @@ fn hidden_characters_mark_type_on_a_path() {
 /// bullet, which stands for no character.
 #[test]
 fn hidden_characters_mark_no_space_at_a_bullet() {
-    let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::ZERO, " Item two", vectorcraft_doc::CharStyle::default());
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, " Item two", vectorcraft_doc::CharStyle::default());
     let dots = |t: &vectorcraft_doc::TextObject| marks_of_kind(&HiddenMarks::of(t), HiddenMark::Space).len();
     let plain = dots(&t);
     t.para.list = Some(vectorcraft_doc::text::ParaList::bulleted(vectorcraft_doc::text::Bullet::Dot));
@@ -3948,7 +3948,7 @@ fn fit_artboard_fits_the_artboard_turned_with_the_view() {
     frame(&mut app, &ctx, vec![]);
     let view = app.canvas_view().unwrap();
     let boards: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
-    let on_canvas = |r: vectorcraft_geom::Rect| view.quad(r).iter().all(|c| view.rect.contains(*c));
+    let on_canvas = |r: craft_geom::Rect| view.quad(r).iter().all(|c| view.rect.contains(*c));
     assert!(on_canvas(boards[1]), "the turned active artboard is on the canvas: {:?} in {:?}", view.quad(boards[1]), view.rect);
     assert!(!on_canvas(boards[0].union(boards[1])), "fitted to the active artboard, not to both");
 }
@@ -4705,6 +4705,47 @@ fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     app.session.active().unwrap().selection.objects[0].0
 }
 
+/// With every pass taking 0.3 s, T tapped once chooses the Type tool for good: its release reaches the app in
+/// the pass after its press. A click on the canvas then starts point type and the keys type into it, also when
+/// T's release and the click's press come in one pass.
+#[test]
+fn a_tapped_type_tool_key_keeps_the_type_tool_when_each_pass_is_slow() {
+    use egui::Event;
+    for release_with_press in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+            time += 0.3;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 200.0));
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let [down, up] = tap(egui::Key::T);
+        frame(&mut app, vec![Event::PointerMoved(at), down, Event::Text("t".into())]);
+        if release_with_press {
+            frame(&mut app, vec![up, button(true)]);
+        } else {
+            frame(&mut app, vec![up]);
+            frame(&mut app, vec![button(true)]);
+        }
+        frame(&mut app, vec![button(false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_id(), "type", "release with the press: {release_with_press}");
+        let id = app.session.tool_options()["editing"].as_u64().expect("the click starts point type");
+        frame(&mut app, vec![Event::Text("X".into())]);
+        assert_eq!(plain(&app, id), "X", "release with the press: {release_with_press}");
+    }
+}
+
 #[test]
 fn the_canvas_type_editor_uses_the_interface_language() {
     use crate::i18n::LangExt as _;
@@ -4754,6 +4795,73 @@ fn the_type_tool_takes_text_and_editing_keys_in_the_order_they_came() {
     typing_frame(&mut app, &ctx, [tap(egui::Key::Home).to_vec(), vec![preedit("k", 1)]].concat());
     typing_frame(&mut app, &ctx, vec![preedit("", 0), egui::Event::Ime(egui::ImeEvent::Commit("k".into()))]);
     assert_eq!(plain(&app, id), "0abx9t\tupq1\n\nk2");
+}
+
+/// A caret rotated onto its side still hosts a focused editor rather than leaving keys to the canvas.
+#[test]
+fn rotated_point_and_area_text_keep_the_editor_keys() {
+    // Vertical type turns every glyph a quarter turn, so its caret is horizontal at 0°.
+    for (area, vertical, angle) in [(false, false, 0.0_f64), (false, false, 90.0), (true, false, -90.0), (true, false, 89.0), (false, true, 0.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let y = if area { 195.0 } else { 248.0 };
+        let mut params = json!({"x": 210, "y": y, "text": "Seed word", "size": 36, "vertical": vertical});
+        if area {
+            params["area"] = json!({"width": 210, "height": 120});
+        }
+        let made = app.session.execute("text.create", &params).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let origin = Point::new(255.0, 232.0);
+        if angle != 0.0 {
+            app.session.execute("object.rotate", &json!({"angle": angle, "origin": [origin.x, origin.y]})).unwrap();
+        }
+        app.select_tool("type");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        let local = if vertical {
+            let b = &made["bounds"];
+            let at = |k: &str| b[k].as_f64().unwrap();
+            Point::new(at("x") + at("width") / 2.0, at("y") + at("height") / 2.0)
+        } else {
+            Point::new(226.0, if area { 219.0 } else { 237.0 })
+        };
+        let at = app.canvas_view().unwrap().to_screen(origin + (Affine::rotate(-angle.to_radians()) * (local - origin).to_point()).to_vec2());
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(true)]);
+        frame(&mut app, vec![press(false)]);
+        frame(&mut app, vec![]);
+        let out = frame(&mut app, tap(egui::Key::End).to_vec());
+        assert_eq!(app.session.tool_options()["editing"], json!(id), "{area} {vertical} {angle}");
+        assert_eq!(app.session.tool_options()["caret"], json!(9), "End goes to the editor at {angle}");
+        let tree = out.platform_output.accesskit_update.expect("the canvas accessibility tree");
+        assert!(tree.nodes.iter().any(|(id, node)| *id == tree.focus && node.role() == egui::accesskit::Role::MultilineTextInput));
+
+        frame(&mut app, vec![egui::Event::Text("X".into())]);
+        assert_eq!(plain(&app, id), "Seed wordX");
+        frame(&mut app, tap(egui::Key::Backspace).to_vec());
+        assert_eq!(plain(&app, id), "Seed word");
+        // In a vertical column the caret steps back a character with Up Arrow.
+        frame(&mut app, tap(if vertical { egui::Key::ArrowUp } else { egui::Key::ArrowLeft }).to_vec());
+        assert_eq!(app.session.tool_options()["caret"], json!(8));
+        frame(&mut app, vec![egui::Event::Paste("!".into())]);
+        assert_eq!(plain(&app, id), "Seed wor!d");
+        let screen_mode = app.ui.screen_mode;
+        frame(&mut app, tap(egui::Key::F).to_vec());
+        assert_eq!(app.ui.screen_mode, screen_mode);
+    }
 }
 
 /// Enter keeps each key event's modifiers while sharing a frame with typed text.
@@ -5668,7 +5776,7 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
         })),
     );
     source.visible = false;
-    let art = Node::path(NodeId(3), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
+    let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(source), Arc::new(art)]);
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
     let symbols = doc.symbol_boxes();
@@ -5677,29 +5785,20 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
         let mut visited = vec![];
         walk_drawn(&group, ViewHides::default(), &mut |n| visited.push(n.id));
         assert_eq!(visited.contains(&NodeId(2)), view.shows_source());
-        let want = if view.shows_source() {
-            vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)
-        } else {
-            vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)
-        };
+        let want = if view.shows_source() { craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0) } else { craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0) };
         assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), want);
     }
     // Without a trace the image is an ordinary hidden member, which the canvas does not draw.
     group.extras_mut().trace = None;
-    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
+    assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0));
     // A hidden path sent to the back of a trace is not its source image, in any view.
-    let mut path =
-        Node::path(NodeId(4), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
+    let mut path = Node::path(NodeId(4), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default());
     path.visible = false;
-    let art = Node::path(NodeId(3), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
+    let art = Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0)), Appearance::default());
     let mut group = Node::group(NodeId(1), vec![Arc::new(path), Arc::new(art)]);
     for view in TraceView::ALL {
         group.extras_mut().trace = Some(Box::new(json!({"view":view.id()})));
-        assert_eq!(
-            node_outline(&group, &symbols, ViewHides::default()).bounding_box(),
-            vectorcraft_geom::Rect::new(20.0, 30.0, 80.0, 90.0),
-            "{view:?}"
-        );
+        assert_eq!(node_outline(&group, &symbols, ViewHides::default()).bounding_box(), craft_geom::Rect::new(20.0, 30.0, 80.0, 90.0), "{view:?}");
     }
 }
 
@@ -5709,17 +5808,16 @@ fn live_trace_selection_highlight_excludes_the_retained_source_rectangle() {
 /// hidden, and a hidden object on its own keeps its outline.
 #[test]
 fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
+    use craft_geom::{FillRule, PathEl};
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, LayerColor, NodeId};
-    use vectorcraft_geom::{FillRule, PathEl};
-    let rect = |id: u64, r: vectorcraft_geom::Rect, visible: bool| {
-        let mut n = Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(r), Appearance::default());
+    let rect = |id: u64, r: craft_geom::Rect, visible: bool| {
+        let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
         n.visible = visible;
         Arc::new(n)
     };
-    let children = || {
-        vec![rect(2, vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)]
-    };
+    let children =
+        || vec![rect(2, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), true), rect(3, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), false)];
     let doc = vectorcraft_doc::Document::new(300.0, 300.0);
     let symbols = doc.symbol_boxes();
     let contours = |n: &Node| node_outline(n, &symbols, ViewHides::default()).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
@@ -5731,7 +5829,7 @@ fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
     // A clip group shows its clipping path, hidden or not, and none of the art it clips.
     let clip = |visible: bool| {
         let mut members = children();
-        members.insert(0, rect(6, vectorcraft_geom::Rect::new(10.0, 10.0, 90.0, 90.0), visible));
+        members.insert(0, rect(6, craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0), visible));
         let mut n = Node::group(NodeId(1), members);
         if let NodeKind::Group { clip, .. } = &mut n.kind {
             *clip = true;
@@ -5740,12 +5838,12 @@ fn a_compound_path_outlines_its_hidden_paths_and_a_group_does_not() {
     };
     assert_eq!((clip(true), clip(false)), (1, 1), "a clip group");
     // A hidden object that is itself selected keeps its outline.
-    assert_eq!(contours(&rect(7, vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), false)), 1, "a hidden object");
+    assert_eq!(contours(&rect(7, craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), false)), 1, "a hidden object");
     let mut layer = Node::layer(NodeId(1), "Layer", LayerColor::Preset(0));
     let mut sublayer = Node::layer(NodeId(4), "Sublayer", LayerColor::Preset(1));
     sublayer.visible = false;
     if let Some(c) = sublayer.children_mut() {
-        c.push(rect(5, vectorcraft_geom::Rect::new(150.0, 150.0, 200.0, 200.0), true));
+        c.push(rect(5, craft_geom::Rect::new(150.0, 150.0, 200.0, 200.0), true));
     }
     if let Some(c) = layer.children_mut() {
         c.extend(children());
@@ -6448,7 +6546,7 @@ fn pans_by_part_of_a_pixel_move_by_whole_device_pixels_and_add_up() {
             let (shown, left) = super::pan_step(view, next, owed, ppp).expect("a pan");
             let ppp = f64::from(ppp);
             let (a, b) = (origin(&view), origin(&shown));
-            let wanted = origin(&start) + vectorcraft_geom::Vec2::new(f64::from(step.x), f64::from(step.y)) * f64::from(n);
+            let wanted = origin(&start) + craft_geom::Vec2::new(f64::from(step.x), f64::from(step.y)) * f64::from(n);
             for (from, to, want) in [(a.x, b.x, wanted.x), (a.y, b.y, wanted.y)] {
                 let moved = (to - from) * ppp;
                 assert!((moved - moved.round()).abs() < 1e-6, "{zoom} {rotation}° step {n}: moved {moved} device pixels");
@@ -6566,7 +6664,7 @@ fn a_hand_drag_by_parts_of_a_pixel_ends_where_the_pointer_lets_go() {
         app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
     }
     let origin = |v: &CanvasView| v.affine() * Point::ZERO;
-    let wanted = origin(&start) + vectorcraft_geom::Vec2::new(f64::from(end.x - at.x), f64::from(end.y - at.y));
+    let wanted = origin(&start) + craft_geom::Vec2::new(f64::from(end.x - at.x), f64::from(end.y - at.y));
     let near = |app: &VectorcraftApp, when: &str| {
         let got = origin(&app.canvas_view().unwrap());
         assert!((got.x - wanted.x).abs() <= 0.5 + 1e-6 && (got.y - wanted.y).abs() <= 0.5 + 1e-6, "{when}: {got:?}, the drag puts it at {wanted:?}");
@@ -7101,9 +7199,9 @@ fn a_pan_over_art() {
         app.session.active().unwrap().doc.clone()
     };
     let group_glow = {
+        use craft_geom::{Rect, shapes::rectangle};
         use vectorcraft_doc::Appearance;
         use vectorcraft_doc::color::{BlendMode, Color, Paint};
-        use vectorcraft_geom::{Rect, shapes::rectangle};
         let mut d = vectorcraft_doc::Document::new(1600.0, 1200.0);
         let basic = |c: Color| Appearance::basic(Paint::solid(c), Paint::None, 0.0);
         let wide = Node::path(d.alloc_id(), rectangle(Rect::new(100.0, 100.0, 1590.0, 900.0)), basic(Color::rgb(0.9, 0.8, 0.3)));
@@ -7607,6 +7705,100 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
 
+/// A physical wheel over the pasteboard uses the point under the cursor. Ctrl instead
+/// scrolls sideways when Zoom with Mouse Wheel is off and the Ctrl-wheel preference is on.
+#[test]
+fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference() {
+    let (mut app, ctx, _) = rectangle_tool();
+    app.session.prefs.zoom_with_mouse_wheel = true;
+    app.session.prefs.ctrl_wheel_scrolls_sideways = true;
+    let view = app.view_mut().unwrap();
+    // Inside the scroll bars' range, which a wheel pan keeps the view in.
+    view.center = Point::new(-150.0, -120.0);
+    view.zoom = 1.0;
+    view.fitted = true;
+    app_step(&mut app, &ctx, vec![]);
+    let before = app.canvas_view().unwrap();
+    let at = before.rect.center() + vec2(70.0, 60.0);
+    let anchor = before.to_doc(at);
+    assert!(anchor.x < 0.0 && anchor.y < 0.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let wheel = |modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    app_step(&mut app, &ctx, vec![wheel(egui::Modifiers::NONE)]);
+    let zoomed = app.canvas_view().unwrap();
+    assert!(zoomed.zoom > before.zoom);
+    assert!(zoomed.to_doc(at).distance(anchor) < 0.01);
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    // Animated Zoom eases a wheel zoom over the passes after its notch: let it finish before the sideways pan.
+    let mut passes = 0;
+    loop {
+        let zoom = app.canvas_view().unwrap().zoom;
+        app_step(&mut app, &ctx, vec![]);
+        if app.canvas_view().unwrap().zoom == zoom {
+            break;
+        }
+        passes += 1;
+        assert!(passes < 120, "the eased wheel zoom finishes");
+    }
+    let ctrl_zoomed = app.canvas_view().unwrap();
+    assert!(ctrl_zoomed.zoom > zoomed.zoom, "Ctrl-wheel zooms when Zoom with Mouse Wheel is on");
+
+    app.session.prefs.zoom_with_mouse_wheel = false;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center.x, ctrl_zoomed.center.x);
+    assert_eq!((panned.center.y, panned.zoom), (ctrl_zoomed.center.y, ctrl_zoomed.zoom));
+    app.session.prefs.ctrl_wheel_scrolls_sideways = false;
+    assert!(!crate::app::view::navigation(&app.session.prefs).ctrl_wheel_sideways);
+}
+
+/// Alt+wheel notches keep the document point under the pointer still when the pointer is over art above the first
+/// artboard and over the empty pasteboard beside it, as they do over the artboard.
+#[test]
+fn alt_wheel_zoom_off_the_artboard_keeps_the_point_under_the_pointer() {
+    let alt_wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::ALT,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    let cases = [("art above the artboard", -400.0, Point::new(150.0, -350.0)), ("pasteboard", 40.0, Point::new(-200.0, 50.0))];
+    for (case, art_y, pointer_doc) in cases {
+        let (mut app, ctx, _) = rectangle_tool();
+        for i in 0..10 {
+            app.session.execute("shape.rectangle", &json!({"x": f64::from(i) * 30.0, "y": art_y, "width": 20, "height": 20})).unwrap();
+        }
+        app.select_tool("selection");
+        let view = app.view_mut().unwrap();
+        view.center = Point::new(pointer_doc.x + 60.0, pointer_doc.y + 40.0);
+        view.zoom = 1.0;
+        view.fitted = true;
+        app_step(&mut app, &ctx, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(pointer_doc);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let before = app.canvas_view().unwrap();
+        let anchor = before.to_doc(at);
+        assert!(anchor.distance(pointer_doc) < 0.01, "{case}: the pointer starts over {pointer_doc:?}");
+        let mut zoom = before.zoom;
+        for notch in 0..3 {
+            app_step(&mut app, &ctx, vec![alt_wheel()]);
+            let now = app.canvas_view().unwrap();
+            assert!(now.zoom > zoom, "{case}: notch {notch} zooms in");
+            zoom = now.zoom;
+            let drift = now.to_doc(at).distance(anchor);
+            assert!(drift < 0.01, "{case}: notch {notch} moves the point under the pointer by {drift} pt");
+        }
+    }
+}
+
 /// Artboards made with no spacing touch, and the canvas paints every artboard's drop shadow before any artboard's
 /// paper, so the lower artboard's shadow does not darken the upper one along the shared edge.
 #[test]
@@ -7632,6 +7824,78 @@ fn touching_artboards_cast_no_shadow_on_each_other() {
     let shadows: Vec<usize> = all.iter().enumerate().filter(|(_, s)| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).map(|(at, _)| at).collect();
     assert_eq!((papers.len(), shadows.len()), (2, 2), "each artboard paints its paper and casts a shadow");
     assert!(shadows.iter().all(|s| papers.iter().all(|p| s < p)), "every shadow lies under both papers: shadows {shadows:?}, papers {papers:?}");
+}
+
+#[test]
+fn artboard_shadow_preference_changes_only_normal_preview() {
+    let _proof = crate::testing::DefaultProofView::new();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 180, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 20}})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    let names: Vec<_> = app
+        .session
+        .active()
+        .unwrap()
+        .doc
+        .artboards
+        .iter()
+        .enumerate()
+        .map(|(index, artboard)| format!("{:02} - {}", index + 1, artboard.name))
+        .collect();
+    let export = |app: &mut VectorcraftApp| app.run("document.export", json!({"format": "png"})).unwrap();
+    let before_export = export(&mut app);
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 190.0));
+    let paint = |app: &mut VectorcraftApp| {
+        let output = shapes(app, &ctx);
+        let shadow = output.iter().filter(|s| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).count();
+        let paper = output
+            .iter()
+            .filter(|s| {
+                matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default()
+            && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE))
+            })
+            .count();
+        let named = names.iter().all(|name| output.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == name.as_str())));
+        (shadow, paper, named)
+    };
+    assert_eq!(paint(&mut app), (2, 2, true), "normal Preview casts both shadows by default");
+
+    app.run("prefs.set", json!({"key": "showArtboardShadows", "value": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "normal Preview still paints both named boards");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::Line);
+    assert_eq!(export(&mut app), before_export, "the same artwork exports with shadows off");
+
+    app.run("view.proofColors", json!({"on": true})).unwrap();
+    assert!(vectorcraft_render::proof::active_proof().is_some());
+    assert!(!vectorcraft_render::proof::overprint_preview_on());
+    assert_eq!(paint(&mut app).0, 2, "Proof Colors keeps both shadows with the preference off");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow);
+    app.run("view.proofColors", json!({"on": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "turning Proof Colors off restores normal Preview");
+
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(paint(&mut app).0, 0);
+    assert_eq!(super::artboards::border(&app, true), craft::ui::canvas::PageBorder::Line);
+    app.run("view.outline", json!({})).unwrap();
+    for mode in ["view.pixelPreview", "view.trimView"] {
+        app.run(mode, json!({})).unwrap();
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow, "{mode}");
+        app.run(mode, json!({})).unwrap();
+    }
+    for show in [false, true] {
+        app.run("prefs.set", json!({"key": "showArtboardShadows", "value": show})).unwrap();
+        app.run("view.overprintPreview", json!({"on": true})).unwrap();
+        assert_eq!(paint(&mut app).0, 0);
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::None);
+        app.run("view.overprintPreview", json!({"on": false})).unwrap();
+    }
+    assert_eq!(paint(&mut app), (2, 2, true), "turning the preference on restores normal Preview");
 }
 
 #[test]

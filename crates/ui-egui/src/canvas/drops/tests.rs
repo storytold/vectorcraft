@@ -2,12 +2,12 @@
 //! of the canvas.
 
 use craft::behavior::DropOperation;
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2};
 use serde_json::json;
 use vectorcraft_color::{Color, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use super::{CarriedArt, Dropped, Payload, apply_drop};
 use crate::panel_drag::{PanelDrag, SwatchRows};

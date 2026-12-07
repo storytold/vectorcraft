@@ -3,10 +3,10 @@
 
 use std::collections::BTreeSet;
 
+use craft_geom::shapes::CornerKind;
+use craft_geom::{AnchorKind, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeId};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{AnchorKind, PathData, Point, SubPath};
 use vectorcraft_tools::{Action, Overlay, PointerEvent, PointerKind};
 
 use crate::{Session, ViewInfo};
@@ -576,7 +576,7 @@ fn set_takes_a_linked_mask_and_placed_gradient_with_the_shape() {
     let local = |s: &Session| {
         let n = s.doc().unwrap().doc.node(id).unwrap().clone();
         let frame = shape_of(s, id).unwrap();
-        let to_local = vectorcraft_geom::Affine::scale_non_uniform(1.0 / frame.width, 1.0 / frame.height) * frame.frame().inverse();
+        let to_local = craft_geom::Affine::scale_non_uniform(1.0 / frame.width, 1.0 / frame.height) * frame.frame().inverse();
         let mask = n.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
         let vectorcraft_color::Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient fill") };
         let geom = g.geom.unwrap();

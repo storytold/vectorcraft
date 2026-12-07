@@ -60,6 +60,7 @@ impl Session {
             cmd::settle_interaction(self)?;
         }
         let menu = self.menu.clone();
+        let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
@@ -195,7 +196,7 @@ impl Session {
                         Some(l) if *l.selection == before_sel => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
-                    st.push_undo(label.to_string(), before, selection);
+                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
                 }
                 Ok(v)
             }
@@ -489,8 +490,8 @@ impl Session {
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
-    /// again. Otherwise a tool drag starts from the document the command left and from its own
-    /// selection, without the objects the command removed, hid or locked. The preview that
+    /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
+    /// and a tool drag starts from that document and from its own selection, without the objects the command removed, hid or locked. The preview that
     /// Real-time Drawing showed is applied to it again. The warning or the error of that preview goes to
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
@@ -553,6 +554,7 @@ impl Session {
             }
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
+        let gradient_marks = self.gradient_marks();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -604,6 +606,7 @@ impl Session {
         }
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
+        it.gradient_marks = gradient_marks;
         st.revision += 1;
         it.revision = st.revision;
         // The commands that ran inside acted on the preview, which starts again from what the command left.
@@ -703,6 +706,7 @@ impl Session {
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
         let serial = self.interactions_begun;
+        let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
             return Ok(());
@@ -739,6 +743,7 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            gradient_marks,
             shown_stop: None,
             inside_steps: None,
             inside_paint: None,
@@ -1305,7 +1310,7 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
 /// order (Reverse Path Direction) or reshaped, or a subpath opened or closed. A path the command
 /// moved as a whole keeps its numbers.
 fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
-    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[vectorcraft_geom::SubPath]> {
+    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[craft_geom::SubPath]> {
         d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.as_slice())
     }
     selection.anchors.keys().chain(selection.segments.keys()).any(|&id| match (path(began, id), path(doc, id)) {
@@ -1317,16 +1322,14 @@ fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
 /// Whether the subpaths `now` are the subpaths `was` moved by one offset: the same number of each,
 /// each opened or closed as before, every anchor of the same kind, and every anchor and handle
 /// offset alike.
-fn moved_whole(was: &[vectorcraft_geom::SubPath], now: &[vectorcraft_geom::SubPath]) -> bool {
+fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool {
     if was.len() != now.len() || was.iter().zip(now).any(|(a, b)| a.closed != b.closed || a.anchors.len() != b.anchors.len()) {
         return false;
     }
     let mut pairs = was.iter().zip(now).flat_map(|(a, b)| a.anchors.iter().zip(b.anchors.iter()));
     let Some((a0, b0)) = pairs.next() else { return true };
     let (dx, dy) = (b0.p.x - a0.p.x, b0.p.y - a0.p.y);
-    let alike = |a: vectorcraft_geom::Point, b: vectorcraft_geom::Point| {
-        (b.x - a.x - dx).abs() <= vectorcraft_geom::EPS && (b.y - a.y - dy).abs() <= vectorcraft_geom::EPS
-    };
+    let alike = |a: craft_geom::Point, b: craft_geom::Point| (b.x - a.x - dx).abs() <= craft_geom::EPS && (b.y - a.y - dy).abs() <= craft_geom::EPS;
     std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
 }
 
@@ -1440,7 +1443,7 @@ impl crate::DocState {
     /// Records the kept preview's transform and any perspective repeat from its interaction.
     pub(crate) fn record_preview_repeat(&mut self, preview: Option<(&str, &Value)>, changed: bool, perspective_again: Option<Value>) {
         if let Some((command, params)) = preview {
-            let moved = vectorcraft_geom::Vec2::new(
+            let moved = craft_geom::Vec2::new(
                 params.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
                 params.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
             );
@@ -1468,7 +1471,7 @@ impl crate::DocState {
                         options[key] = v.clone();
                     }
                 }
-                self.last_transform = Some(LastTransform::Matrix(vectorcraft_geom::Affine::translate(moved), options));
+                self.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
                 self.last_perspective = None;
             } else if command == "object.transformEach" && changed {
                 // Transform Again repeats it as it stood when OK was pressed.
