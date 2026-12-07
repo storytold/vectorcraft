@@ -198,6 +198,8 @@ pub(crate) struct AppearancePanel {
     pub(crate) popup_row: Option<RowKey>,
     /// The fill/stroke row whose swatch shows the document's swatches.
     pub(crate) swatches_for: Option<RowKey>,
+    /// The frame the panel was last shown in: a gap means it was hidden since.
+    shown_in: Option<u64>,
     /// The row whose context menu the list last asked for.
     pub(crate) menu: Option<RowKey>,
     /// The Rasterize effect whose inline editor has Other picked as its Resolution.
@@ -452,6 +454,7 @@ const THUMBNAIL: &str = "ui.appearance.thumbnail";
 /// The Appearance panel: the object row, the stack of the selected object (or of new art with
 /// nothing selected) and the footer; Delete in the list removes the picked rows.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    put_popups_away_if_hidden(app, ui);
     let node = first_subject(app);
     let summary = summary(app);
     let mix = summary.as_ref().and_then(|s| s.mixed(app));
@@ -1476,6 +1479,18 @@ fn open_row_popup(app: &mut VectorcraftApp, id: &str, row: RowKey) {
 fn close_row_popup(app: &mut VectorcraftApp) {
     app.ui.transient_panel = None;
     app.ui.appearance_panel.popup_row = None;
+}
+
+/// A panel that was hidden shows again without the popovers it had open. A sizing pass alone leaves them: it shares
+/// its frame, or follows the last one, with the passes that draw the rows.
+fn put_popups_away_if_hidden(app: &mut VectorcraftApp, ui: &Ui) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    if app.ui.appearance_panel.shown_in.replace(frame).is_some_and(|last| last.saturating_add(1) < frame) {
+        app.ui.appearance_panel.swatches_for = None;
+        if app.ui.appearance_panel.popup_row.is_some() {
+            close_row_popup(app);
+        }
+    }
 }
 
 /// The popover a row's link opened: its panel beside the panel body `body` (before it, else after
