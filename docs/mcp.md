@@ -10615,8 +10615,9 @@ It returns `{ids}`, the objects whose property changed. While the property is on
 - The object's horizontal and vertical straight segments sit on whole points, or on half points when a stroke centered
   on the path has an odd weight, so that the edges of a stroke of whole points fall on the pixel grid. A stroke that is
   hidden or has no paint does not count. Its stroke weights of 1 pt or more are whole points; a weight below 1 pt is
-  kept as it was set (VectorCraft's own rule), so its segments still snap to whole points but its painted edges fall
-  between grid lines.
+  kept as it was set (VectorCraft's own rule), and its painted edges fall between grid lines. Its segments snap to
+  half points when another visible, painted, centered stroke on the object has an odd weight, and to whole points
+  otherwise.
 - Every move, scale, rotation, reflection, shear, Transform Each, Align or Distribute move (of objects or of
   direct-selected anchors), Transform panel change, move of direct-selected anchors or of one anchor
   (`path.moveAnchor`), new anchors from `path.setAnchors`, live shape change (`object.setLiveShape`), move of a

@@ -522,7 +522,8 @@ fn holds_aligned(n: &Node) -> bool {
 /// Snap pixel-aligned object `n` to the pixel grid: its stroke weights of 1 point or more become
 /// whole points ([`round_strokes`]), and its horizontal and vertical straight segments move to whole points, or to half
 /// points when a centered stroke has an odd weight, so that the edges of a whole-point stroke fall on the grid. A weight
-/// below 1 point is kept: its segments still snap to whole points, and its painted edges fall between grid lines.
+/// below 1 point is kept, and its painted edges fall between grid lines. Its segments snap to half points when another
+/// visible, painted, centered stroke on the object has an odd weight, and to whole points otherwise.
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
 /// whose anchors moved follow it ([`follow_snap`]).
 fn snap_object(n: &mut Node, sc: Scaling) {

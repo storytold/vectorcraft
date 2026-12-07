@@ -1119,7 +1119,7 @@ fn a_stroke_weight_below_one_point_is_kept() {
     s.execute("stroke.set", &json!({"weight": 0.5})).unwrap();
     assert_eq!(undo_len(&s), steps + 1);
     assert!(
-        lines.iter().all(|id| aligned(&s, *id) && strokes(&s, *id).iter().all(|(_, w)| *w == 0.5)),
+        lines.iter().all(|id| aligned(&s, *id) && !strokes(&s, *id).is_empty() && strokes(&s, *id).iter().all(|(_, w)| *w == 0.5)),
         "{:?}",
         lines.iter().map(|id| strokes(&s, *id)).collect::<Vec<_>>()
     );
