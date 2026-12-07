@@ -568,6 +568,7 @@ fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     let [r, gr, b] = own.srgb_to_rgb(shown);
     assert_eq!(stored, own.convert(&Color::rgb(r, gr, b), cms::Model::Cmyk, own.settings().intent), "converted through the document's profiles");
     let back = own.display_rgb(&stored);
+    assert_eq!(back.len(), shown.len(), "both are RGB triples");
     assert!(back.iter().zip(shown).all(|(x, y)| (x - y).abs() < 0.02), "the stored ink shows the mixed color: {back:?} vs {shown:?}");
 }
 
