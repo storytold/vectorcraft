@@ -285,13 +285,24 @@ impl Session {
             .filter(|(now, m)| !stays(now) && ours(m))
             .filter_map(|(_, m)| m.map(|(_, o)| o))
             .collect();
-        // Marks left on a closed document's gradients are dropped below, so they keep nothing here.
-        let kept_default = current.iter().any(|now| stays(now) && now.is_some_and(|(_, o)| o.source.is_none() || o.painter.is_some()));
-        // A restored default-paint mark on the gradient behind the proxy now would stop matching it once a row is active.
-        let defaults: Vec<StopOwner> =
-            current.iter().zip(marks.defaults).filter(|(now, m)| !stays(now) && ours(m)).filter_map(|(_, m)| m.map(|(_, o)| o)).collect();
-        let restored_default = !defaults.is_empty() && defaults.contains(&StopOwner::of(self));
+        // Marks left on a closed document's gradients are dropped below, so they keep nothing here. A kept default-paint
+        // mark made in another open document with no row active there keeps matching, since the row activated here is
+        // this document's; one made on a row would lose that row.
+        let unaffected = |o: &StopOwner| o.item.is_none() && o.doc.is_some_and(|doc| st.is_none_or(|st| st.uid != doc));
+        let kept_default =
+            current.iter().any(|now| stays(now) && now.is_some_and(|(_, o)| (o.source.is_none() || o.painter.is_some()) && !unaffected(&o)));
+        // A restored default-paint mark that Undo keeps, on either side, stops matching once a row it was not recorded
+        // on is active. A default mark beside an art mark of the same kind is kept only when it matches the proxy now.
+        let now_owner = StopOwner::of(self);
+        let defaults: Vec<StopOwner> = current
+            .iter()
+            .zip([marks.stop, marks.mid, marks.point])
+            .zip(marks.defaults)
+            .filter(|((now, art), m)| !stays(now) && ours(m) && (!ours(art) || m.is_some_and(|(_, o)| o == now_owner)))
+            .filter_map(|(_, m)| m.map(|(_, o)| o))
+            .collect();
         let item = restored.first().and_then(|o| o.item).filter(|i| restored.iter().all(|o| on_selection(o) && o.item == Some(*i)));
+        let restored_default = item.is_some_and(|i| defaults.iter().any(|d| d.item != Some(i)));
         if let Some(item) = item
             && !kept_default
             && !restored_default

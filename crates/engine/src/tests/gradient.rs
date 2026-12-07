@@ -1151,6 +1151,91 @@ fn undo_puts_back_a_lower_row_beside_a_closed_documents_default_midpoint() {
     assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
 }
 
+/// A midpoint selected on the Live Paint Bucket's default ramp in another open document does not keep Undo in this
+/// document from putting back the lower fill row its restored stop was selected on.
+#[test]
+fn undo_puts_back_a_lower_row_beside_another_open_documents_default_midpoint() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    assert!(s.set_active(0), "the first document is active again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0), "the lower fill row is active again");
+    assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
+}
+
+/// Undo puts back no row when a midpoint it restores on the Live Paint Bucket's default stroke was selected with no
+/// row active, so the midpoint still shows when the Stroke proxy comes forward.
+#[test]
+fn undo_keeps_a_restored_default_stroke_midpoint_instead_of_putting_back_a_row() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.fill_active = false;
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.begin_undo_group();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None, "no row is put back");
+    s.fill_active = false;
+    assert_eq!(s.selected_gradient_midpoint(), Some(1), "the bucket's stroke midpoint");
+}
+
+/// A stop on the Live Paint Bucket's default stroke that Undo drops for a restored stop on a lower art fill does not
+/// keep that fill's row from coming back.
+#[test]
+fn undo_puts_back_a_lower_row_over_a_dropped_default_stroke_stop() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.fill_active = false;
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    s.begin_undo_group();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0), "the lower fill row is active again");
+    assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
+}
+
 /// Undo of a group that opened with a midpoint selected on the Live Paint Bucket's default ramp, and whose marks on
 /// art were made on a lower fill row, puts back no row while the bucket's ramp is in front: its midpoint is selected.
 #[test]
@@ -1309,7 +1394,8 @@ fn a_failed_batch_puts_back_the_active_appearance_row() {
     s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
     s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
     let steps = json!([{"command": "edit.undo", "params": {}}, {"command": "gradient.selectStop", "params": {"index": 99}}]);
-    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    let e = s.execute("command.batch", &json!({"commands": steps})).unwrap_err().to_string();
+    assert!(e.contains("batch step 1 (`gradient.selectStop`) failed: "), "{e}");
     assert_eq!(s.appearance_item(), None, "no row is active, as before the batch");
     assert_eq!(s.selected_gradient_midpoint(), Some(0), "the top fill's midpoint");
 }
