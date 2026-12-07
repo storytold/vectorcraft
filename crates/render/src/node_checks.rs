@@ -121,8 +121,18 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
 /// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
 /// symbol is being edited from?
 pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Document, a: &Node) -> bool {
+    #[cfg(test)]
+    LOOKED_AT.set(LOOKED_AT.get() + 1);
     let view_item = a.is_ruler_guide() || a.hidden_by_view(opts.skip_templates || opts.hide_templates, opts.skip_templates || opts.hide_guides);
     !a.visible || view_item || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has looked at an object to draw a frame: to leave it out
+    /// ([`left_out`]), or to find whether blending in it reaches the art below
+    /// ([`crate::Renderer::blends_through`]).
+    pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Symbol editing mode on screen: is `id` the instance editing was entered from, which is not drawn

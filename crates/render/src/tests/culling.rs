@@ -1,0 +1,234 @@
+//! The members of a large group or layer that a frame looks at: those in view (#1172).
+
+use std::sync::Arc;
+
+use craft_geom::shapes;
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
+
+use crate::node_checks::LOOKED_AT;
+use crate::renderer::MANY;
+use crate::*;
+
+/// Squares in view of a 40×40 frame, overlapping.
+const NEAR: usize = 20;
+
+/// A view of everything the tests draw, in 40×40 pixels or a little more.
+const ALL: Affine = Affine::scale(0.1);
+
+/// A square of `size` points at (`x`, `y`) in a colour of its own.
+fn square(d: &mut Document, x: f64, y: f64, size: f64) -> Node {
+    let id = d.alloc_id();
+    let c = |k: u64| (id.0 * k % 17) as f32 / 16.0;
+    let fill = Paint::solid(Color::rgb(c(3), c(5), c(7)));
+    Node::path(id, shapes::rectangle(Rect::new(x, y, x + size, y + size)), Appearance::basic(fill, Paint::None, 0.0))
+}
+
+/// [`NEAR`] squares in view, spread through the stacking order of `away` squares out of view.
+fn squares(d: &mut Document, away: usize) -> Vec<Arc<Node>> {
+    let mut out = vec![];
+    for i in 0..away {
+        out.push(Arc::new(square(d, 200.0 + (i % 50) as f64 * 5.0, (i / 50) as f64 * 5.0, 4.0)));
+        if i % (away / NEAR) == 0 {
+            // Every few of them in stacking order is near the origin, where a closer view looks.
+            let at = (i / (away / NEAR) * 7 % NEAR) as f64 * 1.5;
+            out.push(Arc::new(square(d, at, at, 6.0)));
+        }
+    }
+    out
+}
+
+/// A clipping path over everything the tests draw.
+fn clipping_path(d: &mut Document) -> Arc<Node> {
+    let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 990.0, 990.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut n.kind {
+        *clipping = true;
+    }
+    Arc::new(n)
+}
+
+/// `d` with one group of `members` on its layer: a clip group with `clip`.
+fn in_group(mut d: Document, members: Vec<Arc<Node>>, clip: bool) -> Document {
+    let mut children = if clip { vec![clipping_path(&mut d)] } else { vec![] };
+    children.extend(members);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::Group { children, clip })).unwrap();
+    d
+}
+
+/// A document of [`squares`] in a group, or in a clip group with `clip`.
+fn document(away: usize, clip: bool) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let members = squares(&mut d, away);
+    in_group(d, members, clip)
+}
+
+/// The members of the group of `d`.
+fn members(d: &Document) -> &[Arc<Node>] {
+    d.layers[0].children().and_then(|c| c[0].children()).unwrap()
+}
+
+#[test]
+fn a_still_frame_looks_at_as_many_objects_however_many_are_out_of_view() {
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    for (what, clip, opts) in [
+        ("group", false, RenderOptions::default()),
+        ("clip group", true, RenderOptions::default()),
+        ("group in Outline view", false, outline.clone()),
+        ("clip group in Outline view", true, outline),
+    ] {
+        let looked_at = |away: usize| {
+            let d = document(away, clip);
+            let mut r = Renderer::new();
+            // The first frames find where the members are.
+            for _ in 0..3 {
+                r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+            }
+            LOOKED_AT.set(0);
+            r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+            LOOKED_AT.get()
+        };
+        assert_eq!(looked_at(800), looked_at(100), "{what}: objects looked at with 800 out of view, and with 100");
+    }
+}
+
+/// Objects that a frame draws, or leaves out, by more than where their own shape is.
+fn others(d: &mut Document) -> Vec<Arc<Node>> {
+    // Out of view, with a stroke or a shadow that reaches into it.
+    let mut stroked = square(d, 60.0, 5.0, 4.0);
+    *stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 50.0);
+    let mut shadowed = square(d, 60.0, 25.0, 8.0);
+    let params = serde_json::json!({"x": -30, "y": 0, "blur": 2, "opacity": 75});
+    shadowed.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+    // Blends with the art below its group.
+    let mut multiplied = square(d, 20.0, 2.0, 9.0);
+    multiplied.blend = BlendMode::Multiply;
+    let mut hidden = square(d, 0.0, 20.0, 9.0);
+    hidden.visible = false;
+    // Guides and template layers are drawn in some views only.
+    let guides = [2.0, 300.0].map(|x| {
+        let mut n = square(d, x, 30.0, 6.0);
+        if let NodeKind::Path { guide, .. } = &mut n.kind {
+            *guide = true;
+        }
+        n
+    });
+    let templates = [10.0, 300.0].map(|x| {
+        let art = square(d, x, 30.0, 6.0);
+        template_layer(d, art)
+    });
+    let groups = [4.0, 300.0].map(|x| {
+        let pair = [0.0, 4.0].map(|y| Arc::new(square(d, x, y, 6.0)));
+        Node::group(d.alloc_id(), pair.to_vec())
+    });
+    let empty = Node::group(d.alloc_id(), vec![]);
+    [stroked, shadowed, multiplied, hidden, empty].into_iter().chain(guides).chain(templates).chain(groups).map(Arc::new).collect()
+}
+
+/// A template layer of `art`.
+fn template_layer(d: &mut Document, art: Node) -> Node {
+    let mut n = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    if let NodeKind::Layer { children, template, .. } = &mut n.kind {
+        (*children, *template) = (vec![Arc::new(art)], true);
+    }
+    n
+}
+
+#[test]
+fn a_large_group_draws_what_its_members_draw_in_small_ones() {
+    let mut d = Document::new(100.0, 100.0);
+    let before = [others(&mut d), squares(&mut d, 80)].concat();
+    // One of the squares out of view moves into it.
+    let mut after = before.clone();
+    let far = before.len() - 1;
+    after[far] = Arc::new(Node { id: before[far].id, ..square(&mut d, 25.0, 12.0, 9.0) });
+    // Art below the group, which one of its members blends with.
+    let below = square(&mut d, 15.0, 0.0, 20.0);
+    let (near, closer, away) = (Affine::IDENTITY, Affine::scale(4.0), Affine::translate((5_000.0, 0.0)));
+    let frames =
+        [(0, near), (0, near), (0, closer), (0, ALL), (0, away), (0, away), (0, away), (0, away), (0, near), (1, near), (1, near), (0, near)];
+    let screen = RenderOptions { background: Some([250, 200, 150, 255]), ..Default::default() };
+    for (what, opts) in [
+        ("Preview", screen.clone()),
+        ("Outline", RenderOptions { outline: true, ..screen.clone() }),
+        ("Preview without guides and templates", RenderOptions { hide_guides: true, hide_templates: true, ..screen }),
+    ] {
+        for (kind, clip, opacity) in [("group", false, 1.0), ("translucent group", false, 0.5), ("clip group", true, 1.0)] {
+            let grouped = |d: &Document, members: Vec<Arc<Node>>| {
+                let mut d = in_group(d.clone(), members, clip);
+                let (layer, group) = (d.layers[0].id, d.layers[0].children().unwrap()[0].id);
+                d.node_mut(group).unwrap().opacity = opacity;
+                d.insert(Some(layer), 0, below.clone()).unwrap();
+                d
+            };
+            let docs = [&before, &after].map(|all| {
+                let mut d = d.clone();
+                // A frame looks at every member of a group of fewer than `MANY`.
+                let small = all.chunks(MANY - 1).map(|some| Arc::new(Node::group(d.alloc_id(), some.to_vec()))).collect();
+                (grouped(&d, all.clone()), grouped(&d, small))
+            });
+            let (mut one, mut each) = (Renderer::new(), Renderer::new());
+            for (i, (version, view)) in frames.into_iter().enumerate() {
+                let (large, small) = &docs[version];
+                let (got, want) = (one.render(large, 40, 40, view, &opts), each.render(small, 40, 40, view, &opts));
+                assert!(got.pixels == want.pixels, "{what}, {kind}: the pixels of frame {i}");
+                assert_eq!(one.stats.culled, each.stats.culled, "{what}, {kind}: the objects culled in frame {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn objects_out_of_view_in_a_large_group_keep_their_paths() {
+    for clip in [false, true] {
+        let first = document(100, clip);
+        let mut edited = first.clone();
+        edited.node_mut(members(&first)[5].id).unwrap().opacity = 0.5;
+        // Zoomed out, an edit, and undo.
+        for (what, history) in [("drawn", vec![&first, &first]), ("edited and undone", vec![&first, &first, &edited, &first])] {
+            let mut r = Renderer::new();
+            for d in history {
+                r.render(d, 60, 60, ALL, &RenderOptions::default());
+            }
+            let paths = |r: &Renderer| -> Vec<_> {
+                let path = |n: &Arc<Node>| r.geom.get(&(Arc::as_ptr(n) as usize)).and_then(|e| e.path.as_ref().map(Arc::as_ptr));
+                members(&first)[usize::from(clip)..].iter().map(path).collect()
+            };
+            let before = paths(&r);
+            assert!(before.iter().all(Option::is_some), "every object is drawn zoomed out");
+            for _ in 0..8 {
+                r.render(&first, 40, 40, Affine::IDENTITY, &RenderOptions::default());
+            }
+            assert!(paths(&r) == before, "{what}, clip {clip}: zooming out again makes paths again");
+        }
+    }
+}
+
+#[test]
+fn old_versions_of_an_object_moved_in_a_large_group_are_let_go() {
+    let mut d = document(100, false);
+    let (id, first) = (members(&d)[0].id, Arc::downgrade(&members(&d)[0]));
+    let mut r = Renderer::new();
+    for _ in 0..8 {
+        r.render(&d, 40, 40, Affine::IDENTITY, &RenderOptions::default());
+        d.node_mut(id).unwrap().transform(Affine::translate((1.0, 0.0)), false);
+    }
+    assert_eq!(first.strong_count(), 0, "the renderer keeps the object as it was 8 moves ago");
+}
+
+#[test]
+fn new_symbol_art_brings_an_instance_in_a_large_group_into_view() {
+    let mut d = Document::new(100.0, 100.0);
+    let art = [300.0, 10.0].map(|x| Arc::new(square(&mut d, x, 10.0, 20.0)));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: art[0].clone() });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+    // The group itself is in view, through its first member.
+    let others = (0..MANY).map(|i| Arc::new(square(&mut d, i as f64 * 200.0, 0.0, 4.0)));
+    let members = others.chain([Arc::new(instance)]).collect();
+    let mut d = in_group(d, members, false);
+    let mut r = Renderer::new();
+    assert_eq!(r.render(&d, 40, 40, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 20)[3], 0);
+    // The group and the instance in it stay the same nodes.
+    d.symbols[0].art = art[1].clone();
+    assert_eq!(r.render(&d, 40, 40, Affine::IDENTITY, &RenderOptions::default()).pixel(20, 20)[3], 255);
+}

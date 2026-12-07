@@ -253,9 +253,14 @@ impl Renderer {
     }
 
     /// Whether blending inside `n` reaches its backdrop ([`Node::blends_through`], cached per
-    /// container).
+    /// container in it, and for `n` itself when it is a large group or layer).
     pub(crate) fn blends_through(&mut self, n: &Node) -> bool {
-        n.blends_through_with(&mut |c| self.blends_of(c))
+        let members = self.members_of(n);
+        if let Some(blends) = members.as_ref().and_then(|m| m.blends.get()) {
+            return *blends;
+        }
+        let blends = n.blends_through_with(&mut |c| self.blends_of(c));
+        members.map_or(blends, |m| *m.blends.get_or_init(|| blends))
     }
 
     /// [`Self::blends_through`] of the group `children` make up.
@@ -264,6 +269,8 @@ impl Renderer {
     }
 
     fn blends_of(&mut self, a: &Arc<Node>) -> bool {
+        #[cfg(test)]
+        crate::node_checks::LOOKED_AT.set(crate::node_checks::LOOKED_AT.get() + 1);
         if !a.is_container() {
             return a.blends_through();
         }

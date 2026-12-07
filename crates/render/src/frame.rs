@@ -1,6 +1,10 @@
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
+use super::geometry::rects_overlap;
 use super::options::{AntiAlias, RenderOptions};
+use super::renderer::Members;
 use super::threads::single_threaded_context;
 use super::{
     Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject, TypeAntiAlias,
@@ -86,6 +90,18 @@ pub(crate) struct GeomEntry {
     pub(crate) bounds: Option<Rect>,
     pub(crate) path: Option<Arc<BezPath>>,
     pub(crate) stamp: u64,
+    /// Where the members of a large group or layer are.
+    pub(crate) members: Option<Rc<Members>>,
+    /// The last frame that drew the large group or layer this object was measured in
+    /// ([`Members::drawn`]): what is kept for its members stays, in view or not.
+    pub(crate) within: Option<Rc<Cell<u64>>>,
+}
+
+impl GeomEntry {
+    /// The last frame that used this entry, or drew the large group or layer its object is in.
+    pub(crate) fn used(&self) -> u64 {
+        self.within.as_ref().map_or(0, |w| w.get()).max(self.stamp)
+    }
 }
 
 /// A clipping path (kept alive so its address can't be reused) and the region it clips to.
@@ -263,6 +279,12 @@ impl Frame<'_> {
 
     pub(crate) fn patch_rejected(&self) -> bool {
         self.patch.is_some_and(std::cell::Cell::get)
+    }
+
+    /// Whether art with cull bounds `b` is in view, or within two pixels of it.
+    pub(crate) fn in_view(&self, b: Rect) -> bool {
+        let pad = self.px * 2.0;
+        rects_overlap(b.inflate(pad, pad), self.visible)
     }
 
     /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).

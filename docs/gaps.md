@@ -947,11 +947,16 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Path Only; wide strokes past the control points). A 20,000-member compound path went from about 18 ms to about
   1 ms a click in a debug test build (one run, not idle); `vectorcraft-cli perf` not rerun.
 - **Improved (#1257):** Craquelure, Mosaic Tiles and Stained Glass reuse squared distances during nearest-cell searches, with the original distance ordering retained near rounding/tie boundaries. A brute-force boundary regression and full-viewport pixel comparisons agree with the old result. `texture_drag_perf` reproduces a moved CMYK rounded rectangle at 190.07% and DPI 1.5; timings from a busy development machine are supporting evidence, with idle Windows drag QA still pending.
+- **Improved (#1172):** a frame looks only at the members in view of a group or layer of 64 or more: the renderer
+  keeps a box for each. With 200 paths in view and 200,000 out of view in one group, a frame went from 44 ms to
+  13 ms, in a clip group from 80 ms to 13 ms (8-core Linux, mean of two medians of 31). The 400% zoom row at 50k
+  paths went from 47.0 ms to 44.8 ms (median of 8 runs): drawing the art in view takes most of it. Every member is
+  still looked at in knockout groups, the containers around an isolated group, symbol art and Image Trace views
+  other than Tracing Result.
 - **Missing:** an idle-machine run of `vectorcraft-cli perf` at 50k paths (2026-10-11 at 25k paths, every budget
   met, 400% zoom 12.3 ms against 16 ms, measured; runs of 0.10.0 on Linux with 4 logical CPUs, reported in #1172
-  on 2026-10-13, missed all three render budgets at 20k paths), a spatial index for zoomed-in frames, dirty-region
-  rendering, the GPU backend spike (M5). Large-selection edits, cached live effects and Pathfinder Trim, Merge,
-  Crop and Outline landed in #1173.
+  on 2026-10-13, missed all three render budgets at 20k paths), dirty-region rendering, the GPU backend spike (M5).
+  Large-selection edits, cached live effects and Pathfinder Trim, Merge, Crop and Outline landed in #1173.
 - **Estimate:** 15–25 h (the budget run and fixes block beta).
 
 ## G16 Localization: remaining language work
