@@ -114,32 +114,33 @@ pub(crate) struct ColorDialogs {
     pub pickers: Vec<Open>,
 }
 
-/// What the fill or stroke proxy opens on, and its starting colour: when the proxy holds a
-/// gradient, the active stop (or freeform point) so picking a colour edits that stop instead of
-/// replacing the gradient with a solid colour.
-fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color) {
+/// What the fill or stroke proxy opens on, its starting colour, and whether the proxy holds a
+/// gradient: when the proxy holds a gradient, the active stop (or freeform point) so picking a
+/// colour edits that stop instead of replacing the gradient with a solid colour.
+fn proxy_target(app: &VectorcraftApp, stroke: bool) -> (Target, Color, bool) {
     let (document, reverts) = app.session.active().map_or((None, 0), |st| (Some(st.uid), st.reverts));
     let (f, s) = crate::panels::current_paints(app);
     let paint = if stroke { s } else { f };
     let fallback = if stroke { Target::Stroke { document, reverts } } else { Target::Fill { document, reverts } };
     match paint {
-        Paint::Solid { color, .. } => (fallback, color),
+        Paint::Solid { color, .. } => (fallback, color, false),
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform && !app.session.tool_paints(stroke) => {
             let f = crate::panels::gradient::shown_points(&g);
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
                 let owner = app.session.proxy_source_id(stroke);
-                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, f.points[index].color);
+                return (Target::FreeformPoint { document, reverts, stroke, owner, index }, f.points[index].color, true);
             }
-            (fallback, app.session.last_solid)
+            (fallback, app.session.last_solid, true)
         }
         Paint::Gradient(g) if !g.gradient.stops.is_empty() => {
             let index = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len() - 1);
             let owner = app.session.proxy_source_id(stroke);
             let color = g.gradient.stops[index].color;
-            (Target::GradientStop { document, reverts, stroke, owner, index }, color)
+            (Target::GradientStop { document, reverts, stroke, owner, index }, color, true)
         }
-        Paint::Gradient(_) | Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid),
+        Paint::Gradient(_) => (fallback, app.session.last_solid, true),
+        Paint::None | Paint::Pattern { .. } => (fallback, app.session.last_solid, false),
     }
 }
 
@@ -309,8 +310,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             Some(found.ok_or("no such artboard")?)
         }
     };
-    let (target, default_color) = match artboard {
-        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c),
+    let (target, default_color, is_gradient) = match artboard {
+        Some((document, reverts, index, c)) => (Target::Artboard { document, reverts, index }, c, false),
         None => proxy_target(app, stroke),
     };
     let color = match p.get("color") {
@@ -344,8 +345,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             let _ = app.session.cancel_interaction();
         }
     }
-    // OK with the artboard's or gradient stop's color unchanged leaves it as it is.
-    let is_gradient = matches!(target, Target::GradientStop { .. } | Target::FreeformPoint { .. });
+    // OK with the artboard's or gradient's color unchanged leaves it as it is.
     let keep = (artboard.is_some() || is_gradient) && p.get("color").is_none();
     app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
     Ok(Value::Null)

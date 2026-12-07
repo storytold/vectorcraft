@@ -631,6 +631,17 @@ fn gradient_picker_preserves_other_stops_changed_while_open() {
     assert_eq!(gradient_stop_hexes(&app, false), vec!["#223344", "#ff0000"], "OK keeps stop 0's new colour");
 }
 
+#[test]
+fn freeform_gradient_with_no_points_stays_a_gradient_on_unchanged_ok() {
+    let (mut app, ctx) = app();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    app.run("ui.colorPicker", json!({})).unwrap();
+    frame(&mut app, &ctx);
+    ok(&mut app, &ctx);
+    let (fill, _) = crate::panels::current_paints(&app);
+    assert!(matches!(fill, Paint::Gradient(ref g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform));
+}
+
 /// The picker keeps the document's canvas open under its modal layer (#10639): the canvas is not dimmed, so the live
 /// preview shows the true color, and the wheel over the canvas still scrolls the view.
 #[test]
