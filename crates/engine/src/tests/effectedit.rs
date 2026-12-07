@@ -419,9 +419,9 @@ fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
         });
         assert_eq!(images.len(), 1, "{what}");
         run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
-        let mut faces: Option<vectorcraft_geom::Rect> = None;
+        let mut faces: Option<craft_geom::Rect> = None;
         drawn(&s).walk(&mut |n| {
-            if let Some(b) = n.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+            if let Some(b) = n.path_data().and_then(craft_geom::PathData::bounds) {
                 faces = Some(faces.map_or(b, |f| f.union(b)));
             }
         });
@@ -434,8 +434,7 @@ fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
 
 /// The page bounds, in whole points, of the pixels the canvas covers in session `s`.
 fn covered(s: &Session) -> (Vec<u8>, [u32; 4]) {
-    let img =
-        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
     let mut b = [u32::MAX, u32::MAX, 0, 0];
     for (i, p) in img.pixels.chunks(4).enumerate() {
         if p[3] > 8 {

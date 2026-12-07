@@ -1,10 +1,10 @@
 //! Copy and paste between documents (resources, swatch conflicts) and paste placement (M4.22,
 //! M4.23).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -640,7 +640,7 @@ fn a_graph_pasted_without_formatting_keeps_its_art() {
     let pasted = art(&s, p);
     let dx = pasted[0].2.unwrap().x0 - copied[0].2.unwrap().x0;
     let dy = pasted[0].2.unwrap().y0 - copied[0].2.unwrap().y0;
-    let moved: Vec<_> = copied.into_iter().map(|(k, f, b)| (k, f, b.map(|b| b + vectorcraft_geom::Vec2::new(dx, dy)))).collect();
+    let moved: Vec<_> = copied.into_iter().map(|(k, f, b)| (k, f, b.map(|b| b + craft_geom::Vec2::new(dx, dy)))).collect();
     assert_eq!(pasted.len(), moved.len());
     for (a, b) in pasted.iter().zip(&moved) {
         assert_eq!((&a.0, &a.1), (&b.0, &b.1));

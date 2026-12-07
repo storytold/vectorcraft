@@ -17,15 +17,15 @@
 //! Add, Delete and Anchor Point edit the path of selected type on a path outside perspective as
 //! they edit a path's (#10862); Delete leaves it two anchors at least, and Scissors does not cut it.
 
+use craft_geom::{ParamCurve, Point};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{ParamCurve, Point};
 
 use super::{FEEDBACK, hit_anchor, hit_owner_anchor, hit_owner_segment, hit_segment, insert_anchor, remove_anchor};
 use crate::direct::hit_handle;
 use crate::guides::{DrawSnap, HandleSnap};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
-use vectorcraft_geom::constrain_angle_from;
+use craft_geom::constrain_angle_from;
 
 #[derive(Clone, Copy, Debug)]
 enum State {
@@ -313,7 +313,7 @@ impl AnchorTool {
     }
 
     /// Nearest point of this eligible spine, in document coordinates.
-    fn spine_point(path: &vectorcraft_geom::PathData, p: Point, tol: f64) -> Option<usize> {
+    fn spine_point(path: &craft_geom::PathData, p: Point, tol: f64) -> Option<usize> {
         path.anchors()
             .filter(|(si, _, a)| *si == 0 && a.p.distance(p) <= tol)
             .min_by(|a, b| a.2.p.distance(p).total_cmp(&b.2.p.distance(p)))
@@ -321,7 +321,7 @@ impl AnchorTool {
     }
 
     /// Nearest shown handle, only when closer than its own anchor (short handles).
-    fn spine_handle(cx: &ToolContext, path: &vectorcraft_geom::PathData, p: Point, tol: f64) -> Option<(usize, bool)> {
+    fn spine_handle(cx: &ToolContext, path: &craft_geom::PathData, p: Point, tol: f64) -> Option<(usize, bool)> {
         let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
         if !cx.handles_multiple && anchors.len() > 1 {
             return None;
@@ -466,7 +466,7 @@ impl AnchorTool {
     }
 
     /// How far a Shift-dragged anchor has gone: Shift still held keeps it at 45° steps.
-    fn move_delta(cx: &ToolContext, start: Point, p: Point, shift: bool) -> vectorcraft_geom::Vec2 {
+    fn move_delta(cx: &ToolContext, start: Point, p: Point, shift: bool) -> craft_geom::Vec2 {
         if shift { constrain_angle_from(p - start, 45.0, cx.constrain_angle) } else { p - start }
     }
 

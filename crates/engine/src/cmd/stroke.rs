@@ -1,13 +1,13 @@
 //! The Stroke panel: weight, cap, join, alignment, dashes, arrowheads, width profiles and brushes.
 //! With type selected it edits the characters' stroke (weight, cap, join, miter limit, dashes).
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign, StrokeLayer,
     Unit, WidthProfile,
 };
-use vectorcraft_geom::PathData;
 use vectorcraft_tools::builder::is_live_paint;
 
 use super::appearance::{ItemTarget, edit_items, item_target};
@@ -306,7 +306,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
                 // The region the outline fills (non-zero rule), down to slivers a millionth of a
                 // head unit thin. Measured only once `fits` has bounded the anchors.
                 let fills = |p: &PathData| {
-                    let area = vectorcraft_pathops::unite_all_with(&[(p, vectorcraft_geom::FillRule::NonZero)], 1e-6);
+                    let area = vectorcraft_pathops::unite_all_with(&[(p, craft_geom::FillRule::NonZero)], 1e-6);
                     area.subpaths.iter().map(|sp| sp.area().abs()).sum::<f64>() > 1e-12
                 };
                 if !CustomArrowhead::fits(&path) || !fills(&path) {

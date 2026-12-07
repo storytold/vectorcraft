@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use kurbo::{ParamCurve, Shape};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Justify, LineCap, Node, NodeKind, TextObject, Unit};
-use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
 
 use super::*;
 
@@ -2992,7 +2992,7 @@ fn a_lone_segment_reads_back_from_the_line_the_export_writes() {
     b.line_to((120.0, 70.0));
     let id = doc.alloc_id();
     let black = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
-    doc.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), black)).unwrap();
+    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&b), black)).unwrap();
     for version in crate::DxfVersion::ALL.into_iter().filter(|v| v.r2000()) {
         let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };
         let out = crate::export(&doc, &opts).unwrap();
@@ -3029,7 +3029,7 @@ fn closed_control_point_splines_stay_closed_through_export_and_import() {
         }
         let id = doc.alloc_id();
         let black = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 0)), 1.0);
-        doc.insert(Some(layer), i, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), black)).unwrap();
+        doc.insert(Some(layer), i, Node::path(id, craft_geom::PathData::from_bezpath(&b), black)).unwrap();
     }
     for version in crate::DxfVersion::ALL.into_iter().filter(|v| *v >= crate::DxfVersion::R13) {
         let opts = crate::DxfOptions { version, unit: Unit::Points, region: doc.artboards[0].rect, ..crate::DxfOptions::default() };

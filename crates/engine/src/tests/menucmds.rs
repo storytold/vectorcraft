@@ -1,9 +1,9 @@
 //! Menu long-tail commands (Object/Edit/Select/Type/View/File), driven through `Session::execute`.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, LiveShape, Node, NodeKind, TextKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::tests_large_edits::{layer, run_soon, square, undo_gives_back};
 use crate::*;
@@ -4607,7 +4607,7 @@ fn rotating_a_ruler_guide_makes_an_angled_guide() {
     let (ends, guide) = line_ends(&s, path);
     assert!(guide, "the path is a guide");
     let (mid, len) = (line.0.midpoint(line.1), line.0.distance(line.1));
-    let (a, b) = (vectorcraft_geom::Point::new(ends[0].0, ends[0].1), vectorcraft_geom::Point::new(ends[1].0, ends[1].1));
+    let (a, b) = (craft_geom::Point::new(ends[0].0, ends[0].1), craft_geom::Point::new(ends[1].0, ends[1].1));
     assert!(a.midpoint(b).distance(mid) < 1e-6 && close(a.distance(b), len), "it turns about its middle");
     // Counter-clockwise on the page: the downward vertical line now points 30° toward the right.
     assert!(close(line_angle(&ends), 60.0), "{ends:?}");
@@ -5573,7 +5573,7 @@ fn cmd_ruler_drags_make_guides_of_the_active_artboard_when_the_preference_is_on(
 /// nothing on it stays at the pointer. The drag changes nothing, and its guides go when it ends.
 #[test]
 fn the_ruler_origin_dragged_from_the_corner_snaps_as_a_drawn_point() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     s.execute("guide.add", &json!({"vertical": true, "pos": 300})).unwrap();

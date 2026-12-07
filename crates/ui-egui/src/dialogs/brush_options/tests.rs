@@ -844,18 +844,15 @@ fn pattern_options_tiles_open_empty_and_show_the_brushs_own_tile() {
 
 #[test]
 fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -922,19 +919,16 @@ fn pattern_tile_menus_use_document_patterns_and_side_none_keeps_dialog_open() {
 
 #[test]
 fn new_pattern_brush_keeps_a_tile_swatch_choice() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.run("shape.rectangle", json!({"x":0,"y":0,"width":20,"height":4})).unwrap();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Wide", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -968,7 +962,7 @@ fn pattern_options_keep_the_corner_art_a_corner_borrows() {
 
 #[test]
 fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
 
     let mut app = app();
     let chain = app.run("brush.get", json!({"name": "Chain"})).unwrap();
@@ -996,18 +990,15 @@ fn pattern_options_preview_and_save_borrowed_corner_before_clearing_source() {
 
 #[test]
 fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     app.session
         .edit("Pattern", |doc, _| {
-            let art = Node::path(
-                doc.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
-                vectorcraft_doc::Appearance::default_art(),
-            );
+            let art =
+                Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)), vectorcraft_doc::Appearance::default_art());
             doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new("Corner", vec![Arc::new(art)]) });
             Ok(())
         })
@@ -1027,9 +1018,9 @@ fn pattern_options_borrowed_swatch_corner_keeps_its_frame() {
 
 #[test]
 fn pattern_options_selects_swatches_with_reserved_names() {
+    use craft_geom::Rect;
     use std::sync::Arc;
     use vectorcraft_doc::{Node, PatternDef};
-    use vectorcraft_geom::Rect;
 
     let mut app = app();
     let names = ["none", "original", "autoCentered", "autoBetween", "autoSliced", "autoOverlap"];
@@ -1038,7 +1029,7 @@ fn pattern_options_selects_swatches_with_reserved_names() {
             for name in names {
                 let art = Node::path(
                     doc.alloc_id(),
-                    vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
+                    craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 4.0)),
                     vectorcraft_doc::Appearance::default_art(),
                 );
                 doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 4.0), ..PatternDef::new(name, vec![Arc::new(art)]) });

@@ -33,11 +33,11 @@ pub use write::{HpglOptions, HpglOutput, Origin, Version, export, export_regions
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
     ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, Node, NodeId, NodeKind, StrokeLayer,
 };
-use vectorcraft_geom::{Affine, PathData, Rect};
 
 use crate::Imported;
 use lex::Lexer;

@@ -968,7 +968,7 @@ thread_local! {
 /// Where document point (`x`, `y`) is on the canvas of [`handles_fixture`], as the canvas shows it.
 fn screen_at(x: f64, y: f64) -> egui::Pos2 {
     let space = SHOWN_SPACE.with(std::cell::Cell::get).expect("the canvas has shown");
-    space.view.to_screen(vectorcraft_geom::Point::new(x, y))
+    space.view.to_screen(craft_geom::Point::new(x, y))
 }
 
 /// Whether a drag from `from` moves a graphic (it records an undo step then); a drag that did is undone.
@@ -1945,7 +1945,7 @@ fn raster_settings_ok_is_refused_while_a_tool_edit_is_pending() {
         let view = app.view_info();
         let at = |kind| PointerEvent {
             kind,
-            pos: vectorcraft_geom::Point::new(1015.0, 10.0),
+            pos: craft_geom::Point::new(1015.0, 10.0),
             mods: Mods::default(),
             pressure: 1.0,
             backquote: false,
