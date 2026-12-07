@@ -14052,7 +14052,7 @@ and the arm length and stroke are the ones the program announces to the machine.
 everything on that layer, not only the marks, so move any other art off it first. It writes the marks, locks and
 shows the layer, turns Print on and turns Template off, as one undo step. It makes no step only when the layer is
 locked and shown, Print is on, Template and clipping are off, the layer is at 100% opacity in the Normal blending mode
-with no enabled opacity mask and no effects, it belongs to the requested artboard, and every mark matches the
+with no enabled opacity mask, no effects and no drawn fill or stroke of its own, it belongs to the requested artboard, and every mark matches the
 requested layout in everything but its id. An unlocked layer with the same marks is rewritten. An artboard too small to keep the
 marks 41 mm apart on each side with the margin is an error. The reply gives `layer`, `ids`, `system`, `origin` (the
 first mark's top-left corner, mm from the artboard's top-left corner), `width` and `length` (mm from that corner to
@@ -14069,14 +14069,15 @@ and painted stroke of a corner a solid color at full opacity that prints ink (no
 blending mode, and neither with an enabled opacity mask. The top-right mark must stay level with the first mark,
 the bottom-left mark under it, and a fourth mark at the corner they make, which is where the machine searches for
 them. Anything else is an error, and so is a layer that does not print (Print off, or a template layer), a clipping
-layer, a square with a drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke
+layer, a layer with a drawn fill or stroke of its own, a square with a drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke
 that is not centered. `cut.marks` clears the layer's clipping when it writes the marks, and puts the layer back at
-full opacity in the Normal blending mode without an enabled opacity mask or effects. The marks where they lie, with
+full opacity in the Normal blending mode without an enabled opacity mask, effects, or fills and strokes of its own. The marks where they lie, with
 the corners' strokes at their own width, and the art must also fit `mediaWidth` and `mediaLength` when they are given, or the machine's media size. The art is cut where it
 lies on that artboard, not laid out, so a layout key (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
 `columns`, `spacing`) set to anything but its default is refused; a default value such as `mirrorHorizontal: false`
 is accepted. The program `cut.export` writes measures the toolpaths from the first mark, as the
-machine measures once it has found the marks, and `bounds` is in millimeters from the first mark too. The `paths` and
+machine measures once it has found the marks, and `mediaPaths`, `mediaTravel` and `bounds` are in millimeters from
+the first mark too: add `registration.origin` to place them on the page, as the Cut dialog's preview does. The `paths` and
 `travel` of `cut.preview` stay in document points and lie over the art, so they need no offset for the mark. Art
 that reaches outside the marks is refused. Nothing on the
 marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null

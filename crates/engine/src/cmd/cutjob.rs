@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Registration Marks",
             ["Object", "Cutting"],
             None,
-            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask or effects, kept for the same artboard, and holds the same marks. While that layer is visible and holds marks, cut.preview, cut.dryRun and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
+            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask, effects, or a drawn fill or stroke of its own, kept for the same artboard, and holds the same marks. While that layer is visible and holds marks, cut.preview, cut.dryRun and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
             has_doc,
             add_marks
         ),
@@ -249,6 +249,7 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
             && l.blend == BlendMode::Normal
             && l.extras().mask.as_ref().is_none_or(|m| m.disabled)
             && !has_effects(&l.appearance)
+            && !paints_own(&l.appearance)
     }) {
         // Every part of each mark but its id: a mark altered in any way is put back.
         let current = layer.children().map(|c| c.iter().map(|n| Node { id: NodeId(0), ..(**n).clone() }).collect::<Vec<_>>());
@@ -279,13 +280,8 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
             m.disabled = true;
         }
-        n.appearance.effects.clear();
-        for item in &mut n.appearance.items {
-            match item {
-                AppearanceItem::Fill(f) => f.effects.clear(),
-                AppearanceItem::Stroke(s) => s.effects.clear(),
-            }
-        }
+        // The layer's own fills, strokes and effects would paint over the marks.
+        n.appearance = Appearance::default().into();
         if let Some(children) = n.children_mut() {
             *children = nodes;
         }
@@ -306,6 +302,12 @@ fn has_effects(appearance: &Appearance) -> bool {
             AppearanceItem::Fill(f) => !f.effects.is_empty(),
             AppearanceItem::Stroke(s) => !s.effects.is_empty(),
         })
+}
+
+/// Whether a layer with `appearance` paints a fill or stroke of its own over the shapes of its
+/// contents.
+fn paints_own(appearance: &Appearance) -> bool {
+    appearance.has_drawn_fill() || appearance.has_drawn_stroke()
 }
 
 /// The registration marks the document's marks layer `marks` ([`marks_layer`]) holds, with the
@@ -338,6 +340,9 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
     }
     if has_effects(&layer.appearance) {
         return Err(bad(cmd, "the Registration Marks layer has an effect, which changes the printed marks"));
+    }
+    if paints_own(&layer.appearance) {
+        return Err(bad(cmd, "the Registration Marks layer has a fill or stroke of its own, which changes the printed marks"));
     }
     let mut found = Vec::with_capacity(children.len());
     // The width of each mark's widest printed stroke, mm: a square's is 0.

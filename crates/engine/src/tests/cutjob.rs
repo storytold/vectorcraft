@@ -494,6 +494,8 @@ fn registration_marks_that_have_no_printed_appearance_are_refused() {
         ("object.move", 1, json!({"dx": 0, "dy": pt(5.0)}), "out of line"),
         ("effect.apply", 0, json!({"effect": "warp.arc", "params": {"bend": 50}}), "an effect"),
         ("effect.apply", 3, json!({"effect": "warp.arc", "params": {"bend": 50}}), "layer has an effect"),
+        ("appearance.addFill", 3, json!({}), "layer has a fill or stroke of its own"),
+        ("appearance.addStroke", 3, json!({}), "layer has a fill or stroke of its own"),
         ("transparency.makeOpacityMask", 0, json!({}), "a registration mark has an opacity mask"),
         ("transparency.makeOpacityMask", 3, json!({}), "layer has an opacity mask"),
         ("view.guides.make", 1, json!({}), "guide"),
@@ -583,6 +585,31 @@ fn altered_layer_rendering_is_restored_in_one_step() {
     let undone = s.doc().unwrap().doc.node(layer).unwrap();
     assert_eq!(undone.opacity, 0.5);
     assert_eq!(undone.blend, vectorcraft_color::BlendMode::Screen);
+}
+
+#[test]
+fn a_fill_or_stroke_of_the_marks_layer_is_removed_when_the_marks_are_restored() {
+    let mut s = session();
+    let (r, marks) = marked_page(&mut s);
+    let layer = NodeId(marks["layer"].as_u64().unwrap());
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": false})).unwrap();
+    s.execute("appearance.addFill", &json!({"ids": [layer.0]})).unwrap();
+    s.execute("appearance.addStroke", &json!({"ids": [layer.0]})).unwrap();
+    s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+    assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_err());
+    // The marks themselves are unchanged: only the layer's own paint makes the step.
+    let before = undo_len(&s);
+    let repaired = s.execute("cut.marks", &json!({})).unwrap();
+    assert_eq!(repaired["changed"], true);
+    assert_eq!(undo_len(&s), before + 1);
+    let restored = s.doc().unwrap().doc.node(layer).unwrap();
+    assert!(!restored.appearance.has_drawn_fill() && !restored.appearance.has_drawn_stroke(), "{:?}", restored.appearance);
+    assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_ok());
+    let again = s.execute("cut.marks", &json!({})).unwrap();
+    assert_eq!(again["changed"], false);
+    assert_eq!(undo_len(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().appearance.items.len(), 2);
 }
 
 #[test]
