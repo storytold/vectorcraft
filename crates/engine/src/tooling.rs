@@ -1764,14 +1764,17 @@ impl Session {
         }
     }
 
-    /// The stop an armed Eyedropper pick samples into ([`ToolContext::gradient_stop`]): the
-    /// selected one, and for a pick armed for a stop of the gradient a tool paints with
-    /// ([`Session::stop_pick`]) only a stop still selected on that gradient.
+    /// The stop the Gradient tool marks and acts on, and an armed Eyedropper pick samples into
+    /// ([`ToolContext::gradient_stop`]): the one shown as selected ([`Session::shown_stop`]), and
+    /// for a pick armed for a stop of the gradient a tool paints with ([`Session::stop_pick`]) only
+    /// a stop still selected on that gradient while the active proxy still shows that gradient.
     fn pick_stop(&self) -> (Option<usize>, bool) {
         let armed = self.stop_pick.filter(|owner| self.tool.returns_to().is_some_and(|id| owner.painter() == Some(id)));
         match armed {
-            Some(owner) => (self.selected_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner)), true),
-            None => (self.selected_stop(), false),
+            Some(owner) => {
+                (self.shown_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner) && self.gradient_owner() == owner), true)
+            }
+            None => (self.shown_stop(), false),
         }
     }
 

@@ -4541,3 +4541,30 @@ fn pattern_editing_keeps_each_cutout_placement_at_its_own_phase() {
     let pixels = r.render(&d, 1280, 100, panned, &opts).pixels;
     assert!(pixels == fresh, "the unchanged redraw with the newly visible copy matches a fresh renderer");
 }
+
+/// With `three_d_draft` a rendered 3D effect draws the image Low quality draws, also through a
+/// Gaussian Blur after it; the next frame without it, of the same document on the same renderer,
+/// draws the effect's own quality again.
+#[test]
+fn a_three_d_draft_draws_low_quality_until_it_ends() {
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let view = Affine::scale(2.0);
+    for blur in [false, true] {
+        let at = |quality: &str| {
+            let mut effects = vec![(vectorcraft_effects::EXTRUDE, json!({"render": {"mode": "rendered", "quality": quality}}))];
+            if blur {
+                effects.push(("blur.gaussian", json!({"radius": 2})));
+            }
+            doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::rgb(0.2, 0.5, 0.8), effects)
+        };
+        let (low, high) = (at("low"), at("high"));
+        let low_frame = Renderer::new().render(&low, 200, 200, view, &still).pixels;
+        let high_frame = Renderer::new().render(&high, 200, 200, view, &still).pixels;
+        assert!(low_frame != high_frame, "High draws its own image (blur {blur})");
+        let mut r = Renderer::new();
+        assert!(r.render(&high, 200, 200, view, &still).pixels == high_frame, "High before the draft (blur {blur})");
+        assert!(r.render(&high, 200, 200, view, &draft).pixels == low_frame, "a draft draws the Low image (blur {blur})");
+        assert!(r.render(&high, 200, 200, view, &still).pixels == high_frame, "the frame after the draft draws High again (blur {blur})");
+    }
+}

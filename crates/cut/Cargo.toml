@@ -1,0 +1,20 @@
+[package]
+name = "vectorcraft-cut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft cut jobs: the paths to cut from a document, laid out on the media and ordered, as a cutter program through craft-plotter"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-plotter = { workspace = true }
+vectorcraft-doc = { workspace = true }
+vectorcraft-geom = { workspace = true }
+kurbo = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# An effect's parameters, in the tests that give a path an effect.
+serde_json = { workspace = true }

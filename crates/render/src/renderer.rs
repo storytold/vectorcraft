@@ -73,6 +73,7 @@ impl Renderer {
             knockout: false,
             shape_of: 0,
             fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
+            three_d_draft: false,
             measured: PtrMap::default(),
             measured_bytes: 0,
             measured_budget: lru::MEASURED_BUDGET,
@@ -245,6 +246,7 @@ impl Renderer {
             output,
             plates: plates.as_deref(),
         };
+        self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
@@ -587,6 +589,7 @@ impl Renderer {
             plates: None,
         };
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
+        self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);
