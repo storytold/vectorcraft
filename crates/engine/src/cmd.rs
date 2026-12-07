@@ -22,7 +22,7 @@ pub mod conceptvector;
 pub(crate) mod create;
 mod css;
 mod cut;
-mod cutjob;
+pub mod cutjob;
 pub(crate) mod dimension;
 pub(crate) mod distortcmds;
 mod docinfo;
@@ -127,11 +127,11 @@ pub mod webexport;
 mod wireframe;
 mod xform;
 
+use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Affine, Point};
 
 use crate::{EngineError, Result, Session};
 

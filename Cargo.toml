@@ -56,6 +56,10 @@ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "a602f
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "a602ff4692de25f9d13b8bec0e285877f984a5fc" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "a602ff4692de25f9d13b8bec0e285877f984a5fc" }
+# The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
+craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "a602ff4692de25f9d13b8bec0e285877f984a5fc" }
+# Geometry assertions and proptest strategies for the path model (`geom` feature).
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "a602ff4692de25f9d13b8bec0e285877f984a5fc", features = ["geom"] }
 # The framework facade (`craft::ui`, `craft::settings`, `craft::platform`, ...). No default features: each crate names
 # the members it imports.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "a602ff4692de25f9d13b8bec0e285877f984a5fc" }
@@ -67,7 +71,6 @@ craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "a6
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "a602ff4692de25f9d13b8bec0e285877f984a5fc" }
 # internal
-vectorcraft-geom = { path = "crates/geom" }
 vectorcraft-color = { path = "crates/color" }
 vectorcraft-doc = { path = "crates/doc" }
 vectorcraft-pathops = { path = "crates/pathops" }
@@ -203,7 +206,8 @@ debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Give LLVM room to compile in parallel without dropping ThinLTO.
+codegen-units = 16
 
 # Nightly builds (packaging/nightly-common.sh, packaging/windows/nightly.ps1 and packaging/linux/package.sh
 # in the nightly channel). Tagged releases keep [profile.release]. Binaries land in target/<triple>/nightly.

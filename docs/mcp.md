@@ -1337,8 +1337,9 @@ stops, `paint.freeform.addPoint`/`setPoint`, `paint.sampleColor`, `object.mesh.s
 `text.create` and `text.createInPath` color, `text.setStyle` and `text.setRangeStyle` fills and strokes, a
 `shapeBuilder.merge` hex fill (its `fill: {color, keepModel: true}` form keeps RGB), the
 `symbol.adjust` stain color, `swatch.new {color}` and `{colors}`, `swatch.newGroup`, `swatch.editGroup` and
-`swatch.edit`) are stored as CMYK, converted through the color settings (`edit.colorSettings`: the CMYK
-working space and intent, as Document Color Mode converts them);
+`swatch.edit`) are stored as CMYK, converted through the document's assigned profiles (`edit.assignProfile`; the
+working spaces of `edit.colorSettings` where none is assigned or the assigned one is no longer installed) and the color
+settings' intent;
 Gray stays Gray, and `keepModel: true` keeps a color as given. A color that `swatch.edit` or `swatch.editGroup` is
 given and the swatch already has keeps its model, as does a stop color that `paint.editGradient` is given and the
 gradient already has; a stop that names a swatch takes the swatch's color as it is, and `swatch.new` or `swatch.edit`
@@ -6320,7 +6321,11 @@ already walks Image Trace. Short agent entry points:
   `transparency.set` with opacity and/or blend does the same when `ids`, `id` and `item` are omitted; with `ids` or
   `id` it edits those objects, so the instance's id changes the instance. `transparency.info` without `ids` or `id`
   reports that object's opacity and blend mode for this instance, with the instance's isolate and knockout values; with
-  the instance's id it reports the instance. `appearance.copyFrom` takes the source's
+  the instance's id it reports the instance. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
+  `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
+  selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
+  `symbolPart` true and no value for overprinting, Show Center, the fill rule and the path direction, whose controls the
+  panel dims. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -6341,7 +6346,7 @@ already walks Image Trace. Short agent entry points:
   with instead, and `gradient.selectStop` selects a stop of it.
   A Cmd-drag that lends the Selection or Group Selection tool selects the
   instance whole first and moves it. `swatch.unused` and `recolor.colors` count the fills and strokes an instance keeps for objects of its
-  art. Commands that change nothing in the document, such as `attributes.info`, `css.selection`, `css.export`,
+  art. Commands that change nothing in the document, such as `css.selection`, `css.export`,
   `effect.list` and `object.expand.info`, read the instance. These commands do not check for a selected object and use the instance:
   `edit.copy` copies the instance whole; `document.exportSelection`, `document.export` with `selectionOnly` and
   selection-mode `document.exportForScreens` export it whole; `artboard.fitToSelection` fits the artboard to the whole instance;
@@ -9322,8 +9327,9 @@ no seams show; concentric ellipses for a radial one, largest first; just the ban
 coincident stops), each inside a clip group shaped like the object. A freeform gradient becomes a mesh shaped like the
 object either way. Expanded colours keep the colour model their stops share. Expand mixes a freeform gradient's point
 colors in the model they share to color the mesh points; it mixes C, M, Y and K as inks. When the models differ, the
-colors mix in display RGB and are stored in the working RGB space, and a CMYK document stores them as CMYK through the
-color settings. `fill` also expands pattern fills: each
+colors mix in display RGB and are stored in the working RGB space. A CMYK document mixes them through its own assigned
+profiles (the working spaces where none is assigned) and stores them as CMYK through those profiles. `fill` also
+expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
 and strokes stay on copies of it in paint order. The tiles' stroke weights and effect distances scale with the
@@ -9394,8 +9400,9 @@ setting.
 
 The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attributes.info {ids?}`:
 `overprintFill`, `overprintStroke`, `showCenter`, `imageMap`, `url`, `note`, `fillRule` and `reversed` (null where the
-objects differ) and `recentUrls`. `attributes.set {overprintFill?, overprintStroke?, showCenter?, imageMap?, url?,
-note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
+objects differ), `recentUrls` and `symbolPart` (true while an object of a dynamic symbol instance's art is selected:
+the values are then the instance's image map, URL and note, and the rest are null). `attributes.set {overprintFill?,
+overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
@@ -13983,15 +13990,20 @@ checked. A job whose toolpaths, each pass and the overcut counted, would hold mo
 before they are made. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
-(the default first), `mediaWidth` and `mediaLength` where they are published, the program's step for each language
+(the default first), `mediaWidth` and `mediaLength` where they are published (`mediaWidth` is the widest cut across
+the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads; a job
+for one may give the loaded media's width, up to the widest it loads (484 mm for a CE7000-40 that cuts 375 mm), and
+its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
 the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
 what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
-`tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, and a media size
-past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
+`tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
+past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
+width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
+(3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
 `toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
 only in the Silhouette ones: given in another language, or for a
@@ -14050,12 +14062,42 @@ dialog cuts the selection with the default `tolerance` and estimates the time at
 cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, the start point of each
 of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
-changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
-to save and runs `cut.export`; a refused setting keeps the dialog open, and so does a path naming the file the document
-was read from when reading it left things out. That file picked in the save panel is not written either: the status
-line says why, and OK can be chosen again to pick another file. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
-first 500 lines, then how many more lines the program has. Send is disabled. OK and Dry Run remember the settings in
-the preferences, the tool settings and media size under the machine.
+changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
+still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
+and media size last used with it. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
+keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
+things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
+allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
+first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
+preferences, the tool settings and media size under the machine.
+
+Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
+it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
+`first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
+`baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
+(`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
+progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
+reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
+marks waits for the machine to find them before the cut is sent. A status query is sent only once the one before it
+has been answered up to the reply's end mark (ETX); a reply cut off by a read that timed out is read on, and a reply
+that reaches 256 bytes without its ETX fails the send. Input that arrives unasked is dropped before each status
+query: over `usb` or `network`, more than 64 KiB of it still arriving fails the send, and over `serial` the port's
+input buffer is cleared. A `file` cannot answer: a job sent there gets no status check, and a job with registration
+marks is refused. Opening (finding the file's folder included) or writing a `file`, or a `serial` port's sending of
+what it holds queued, that takes more than 30 seconds fails the send, but the system may still finish that open or
+write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
+A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
+connection open to is refused until that connection closes.
+Send becomes Cancel Send while a job goes out. The send checks for a cancel before each 1,000-byte piece, each
+status query and each read of a reply, and stops at the first check after the cancel. A piece being written when the
+cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
+cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
+stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
+job goes out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog asks the send to stop.
+The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
+send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
+send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
+dry-run and export a cut job but not run a machine.
 
 ### Registration marks for print and cut
 

@@ -10,9 +10,9 @@ use craft::ui::canvas::{
     Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
     ToolPointer,
 };
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PenPose, PointerEvent, PointerKind, ToolKey as EngineKey};
 
 use super::{Ui, VectorcraftApp};

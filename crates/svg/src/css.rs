@@ -6,12 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -617,7 +617,7 @@ impl Rules<'_> {
                 let (dir, angle) = if length > 1e-9 {
                     (v / length, v.x.atan2(-v.y).to_degrees().rem_euclid(360.0))
                 } else {
-                    (vectorcraft_geom::Vec2::new(1.0, 0.0), 90.0)
+                    (craft_geom::Vec2::new(1.0, 0.0), 90.0)
                 };
                 let line = (b.width() * dir.x).abs() + (b.height() * dir.y).abs();
                 let from = (geom.start - b.center()).dot(dir);
@@ -788,7 +788,7 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
         {
             // The radii as drawn: no two neighbours' cuts add up to more than their side, so CSS
             // draws them as they are.
-            let base = shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, *w, *h));
+            let base = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, *w, *h));
             let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
             let stored = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
             let radii = shapes::fitted_corner_radii(*w, *h, stored);

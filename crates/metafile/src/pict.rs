@@ -16,11 +16,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData};
 use craft_metafile::write::{Image, PICT_MAX_POLY_POINTS as MAX_POLY_POINTS, PictWriter};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_geom::{FillRule, PathData};
 
 use crate::scene::{Op, Pen};
 
@@ -200,7 +200,7 @@ impl Writer {
             cur.clear();
         };
         let dev = self.to_dev * path.clone();
-        vectorcraft_geom::flatten(dev.iter(), flatness, |el| match el {
+        craft_geom::flatten(dev.iter(), flatness, |el| match el {
             PathEl::MoveTo(p) => {
                 done(&mut cur);
                 cur.push([i16_of(p.x), i16_of(p.y)]);
@@ -233,7 +233,7 @@ impl Writer {
             }
             flatness *= 4.0;
             coarsened = false;
-            figs = vectorcraft_geom::bez::subpaths(path)
+            figs = craft_geom::bez::subpaths(path)
                 .into_iter()
                 .flat_map(|(range, _)| {
                     let subpath = BezPath::from_vec(path.elements()[range].to_vec());

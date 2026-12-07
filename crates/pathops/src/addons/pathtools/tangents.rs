@@ -14,8 +14,8 @@
 
 use std::f64::consts::TAU;
 
+use craft_geom::SubPath;
 use kurbo::{Affine, CubicBez, ParamCurve, Point, Vec2};
-use vectorcraft_geom::SubPath;
 
 /// Most segments one outline may have.
 pub const MAX_TANGENT_SEGMENTS: usize = 10_000;
@@ -715,8 +715,8 @@ fn golden(g: &dyn Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> (f64, f64) {
 mod tests {
     use std::cell::Cell;
 
+    use craft_geom::shapes;
     use kurbo::Rect;
-    use vectorcraft_geom::shapes;
 
     use super::*;
 
@@ -864,7 +864,7 @@ mod tests {
     fn a_convex_bezier_blob_and_an_ellipse_path() {
         // A lopsided convex blob of four curves.
         let a = |x: f64, y: f64, ix: f64, iy: f64, ox: f64, oy: f64| {
-            vectorcraft_geom::Anchor::with_handles(Point::new(x, y), Point::new(ix, iy), Point::new(ox, oy))
+            craft_geom::Anchor::with_handles(Point::new(x, y), Point::new(ix, iy), Point::new(ox, oy))
         };
         let blob = SubPath::new(
             vec![
@@ -1192,23 +1192,23 @@ mod tests {
         assert_eq!(Outline::convex(&star).err(), Some(OutlineError::NotConvex));
         // A half disk whose straight side is a cubic with crossed handles: it bends the other way
         // for a short stretch between two of the points the outline is checked at.
-        let mut bp = vectorcraft_geom::BezPath::new();
+        let mut bp = craft_geom::BezPath::new();
         let k = 0.5523 * 50.0;
         bp.move_to((0.0, 0.0));
         bp.curve_to((62.4, 43.4), (60.3, 44.2), (100.0, 0.0));
         bp.curve_to((100.0, -k), (50.0 + k, -50.0), (50.0, -50.0));
         bp.curve_to((50.0 - k, -50.0), (0.0, -k), (0.0, 0.0));
         bp.close_path();
-        let bend = vectorcraft_geom::PathData::from_bezpath(&bp).subpaths[0].clone();
+        let bend = craft_geom::PathData::from_bezpath(&bp).subpaths[0].clone();
         assert_eq!(Outline::convex(&bend).err(), Some(OutlineError::NotConvex));
         // A triangle whose first side is a cubic that leaves its start a little the wrong way: the
         // corner there turns inward, though the checked points and the curve itself turn one way.
-        let mut bp = vectorcraft_geom::BezPath::new();
+        let mut bp = craft_geom::BezPath::new();
         bp.move_to((0.0, 0.0));
         bp.curve_to((-1.0, -1.0), (66.0, -2.0), (100.0, 0.0));
         bp.line_to((50.0, 100.0));
         bp.close_path();
-        let notch = vectorcraft_geom::PathData::from_bezpath(&bp).subpaths[0].clone();
+        let notch = craft_geom::PathData::from_bezpath(&bp).subpaths[0].clone();
         assert_eq!(Outline::convex(&notch).err(), Some(OutlineError::NotConvex));
         // A square traced twice around winds around twice.
         let twice: Vec<Point> = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].repeat(2).into_iter().map(Point::from).collect();

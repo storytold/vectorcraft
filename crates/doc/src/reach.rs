@@ -3,10 +3,10 @@
 //! up to the miter limit, projecting caps and arrowheads. Butt caps end at the path's end points,
 //! and a bevel ends at the corners of the two segments it joins.
 
-use vectorcraft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::kurbo::{ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
-use vectorcraft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
+use craft_geom::hit::fill_contains;
+use craft_geom::kurbo::{ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
+use craft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 
 use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
@@ -15,7 +15,7 @@ const ARCLEN_ACCURACY: f64 = 1e-3;
 
 /// The segments of a subpath that have length (zero-length ones, all of whose points coincide,
 /// have no direction).
-fn drawn(els: &[vectorcraft_geom::PathEl]) -> Vec<PathSeg> {
+fn drawn(els: &[craft_geom::PathEl]) -> Vec<PathSeg> {
     segments(els).into_iter().filter(has_length).collect()
 }
 
@@ -320,7 +320,7 @@ impl StrokeLayer {
                     }
                 }
             } else if !even_only {
-                even = vectorcraft_geom::union_opt(even, segs.iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)));
+                even = craft_geom::union_opt(even, segs.iter().map(ParamCurveExtrema::bounding_box).reduce(|a, b| a.union(b)));
             }
             if square && !shortened {
                 out = square_corners(out, &segs, side);
@@ -329,7 +329,7 @@ impl StrokeLayer {
         if shortened && self.cap == LineCap::Square {
             let line = pieces.line.elements();
             // The renderer aligns the stroke along every subpath by whether the path ends closed.
-            let side = self.side_reach(matches!(bp.elements().last(), Some(vectorcraft_geom::PathEl::ClosePath)));
+            let side = self.side_reach(matches!(bp.elements().last(), Some(craft_geom::PathEl::ClosePath)));
             for (r, closed) in subpaths(&pieces.line) {
                 if side <= 0.0 {
                     continue;
@@ -337,7 +337,7 @@ impl StrokeLayer {
                 if closed {
                     // A closed subpath with no length, a lone anchor included, paints the dot at the
                     // whole path's reach when the stroke draws dots.
-                    if !self.draws_dots() || vectorcraft_geom::kurbo::segments(line[r.clone()].iter().copied()).any(|s| has_length(&s)) {
+                    if !self.draws_dots() || craft_geom::kurbo::segments(line[r.clone()].iter().copied()).any(|s| has_length(&s)) {
                         continue;
                     }
                     let lone = line[r.start].end_point().map(|p| Rect::from_points(p, p));
@@ -507,11 +507,11 @@ impl StrokeLayer {
     /// ([`Self::draws_dots`])? A round cap draws a disc there and a projecting cap a square along
     /// the x axis, as wide as the stroke's body ([`StrokeLayer::body`]). Inside and outside
     /// strokes of a closed subpath paint on their own side of `bp` only.
-    fn dot_contains(&self, bp: &BezPath, rule: FillRule, (els, closed): (&[vectorcraft_geom::PathEl], bool), p: Point, tol: f64) -> bool {
-        if !self.draws_dots() || vectorcraft_geom::kurbo::segments(els.iter().copied()).any(|s| has_length(&s)) {
+    fn dot_contains(&self, bp: &BezPath, rule: FillRule, (els, closed): (&[craft_geom::PathEl], bool), p: Point, tol: f64) -> bool {
+        if !self.draws_dots() || craft_geom::kurbo::segments(els.iter().copied()).any(|s| has_length(&s)) {
             return false;
         }
-        let Some(at) = els.first().and_then(vectorcraft_geom::PathEl::end_point) else { return false };
+        let Some(at) = els.first().and_then(craft_geom::PathEl::end_point) else { return false };
         let (half, region) = self.body(closed);
         let v = p - at;
         let d = v.hypot();
@@ -610,7 +610,7 @@ impl Appearance {
     /// segment that starts or ends at a slant, not square to the axes, once placed by `a`? The
     /// visual box's margin at those corners, and at miter tips, depends on their direction, which a
     /// scale out of proportion changes.
-    pub fn has_slanted_stroke_corners(&self, bp: &BezPath, a: vectorcraft_geom::Affine) -> bool {
+    pub fn has_slanted_stroke_corners(&self, bp: &BezPath, a: craft_geom::Affine) -> bool {
         if !self.has_cornered_stroke() {
             return false;
         }
@@ -643,20 +643,14 @@ impl crate::Node {
     /// ([`Appearance::has_slanted_stroke_corners`])? The strokes of a group or layer without a
     /// clipping path count along the paths and compound paths in it, which they paint along
     /// ([`crate::Node::painted_by_container`]). Past [`SLANT_INSTANCES`] instances it answers yes.
-    pub fn has_slanted_stroke_corners(&self, symbols: &crate::SymbolBoxes, a: vectorcraft_geom::Affine) -> bool {
+    pub fn has_slanted_stroke_corners(&self, symbols: &crate::SymbolBoxes, a: craft_geom::Affine) -> bool {
         self.slanted_corners(symbols, a, &std::cell::Cell::new(SLANT_INSTANCES), &[])
     }
 
     /// [`Self::has_slanted_stroke_corners`] with `left` instances still to look into, and the
     /// appearances of the groups and layers around this object whose strokes paint along it in
     /// `around`.
-    fn slanted_corners(
-        &self,
-        symbols: &crate::SymbolBoxes,
-        a: vectorcraft_geom::Affine,
-        left: &std::cell::Cell<usize>,
-        around: &[&Appearance],
-    ) -> bool {
+    fn slanted_corners(&self, symbols: &crate::SymbolBoxes, a: craft_geom::Affine, left: &std::cell::Cell<usize>, around: &[&Appearance]) -> bool {
         if let crate::NodeKind::SymbolInstance { symbol, xf } = &self.kind {
             let Some(l) = left.get().checked_sub(1) else { return true };
             left.set(l);
@@ -679,8 +673,8 @@ impl crate::Node {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{PathData, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::{PathData, shapes};
 
     use super::*;
     use crate::{Arrowhead, Document, Node, StrokeAlign, hit};
@@ -1020,14 +1014,14 @@ mod tests {
     fn a_butt_stroke_is_slanted_where_a_segment_starts_or_ends_at_a_slant() {
         let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
         ap.stroke_mut().unwrap().cap = LineCap::Butt;
-        let id = vectorcraft_geom::Affine::IDENTITY;
+        let id = craft_geom::Affine::IDENTITY;
         assert!(!ap.has_slanted_stroke_corners(&polyline(&[(0.0, 0.0), (0.0, 50.0), (30.0, 50.0)]), id));
         // Square ends, slanted segments in the middle.
         let apex = polyline(&[(0.0, 50.0), (0.0, 40.0), (10.0, 0.0), (20.0, 40.0), (20.0, 50.0)]);
         assert!(ap.has_slanted_stroke_corners(&apex, id));
         // A rotation slants a vertical line.
         let v = polyline(&[(0.0, 0.0), (0.0, 50.0)]);
-        assert!(ap.has_slanted_stroke_corners(&v, vectorcraft_geom::Affine::rotate(0.3)));
+        assert!(ap.has_slanted_stroke_corners(&v, craft_geom::Affine::rotate(0.3)));
         // With round caps, the miter join still stops at the corners of the slanted segments, on a
         // closed path too; round caps and round joins never do.
         ap.stroke_mut().unwrap().cap = LineCap::Round;
@@ -1054,20 +1048,20 @@ mod tests {
         d.symbols.push(crate::Symbol { dynamic: false, name: "S0".into(), art: std::sync::Arc::new(line) });
         for k in 1..=12 {
             let mut instance = |dx: f64| {
-                let xf = vectorcraft_geom::Affine::translate((dx, 0.0));
+                let xf = craft_geom::Affine::translate((dx, 0.0));
                 std::sync::Arc::new(Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: format!("S{}", k - 1), xf }))
             };
             let pair = vec![instance(0.0), instance(20.0)];
             let art = Node::group(d.alloc_id(), pair);
             d.symbols.push(crate::Symbol { dynamic: false, name: format!("S{k}"), art: std::sync::Arc::new(art) });
         }
-        let top = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S12".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+        let top = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S12".into(), xf: craft_geom::Affine::IDENTITY });
         let symbols = d.symbol_boxes();
-        assert!(top.has_slanted_stroke_corners(&symbols, vectorcraft_geom::Affine::IDENTITY));
+        assert!(top.has_slanted_stroke_corners(&symbols, craft_geom::Affine::IDENTITY));
         assert!(symbols.art_measured() <= SLANT_INSTANCES, "{}", symbols.art_measured());
         // One instance of S1 holds three instances, all looked into.
-        let one = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S1".into(), xf: vectorcraft_geom::Affine::IDENTITY });
-        assert!(!one.has_slanted_stroke_corners(&d.symbol_boxes(), vectorcraft_geom::Affine::IDENTITY));
+        let one = Node::new(d.alloc_id(), crate::NodeKind::SymbolInstance { symbol: "S1".into(), xf: craft_geom::Affine::IDENTITY });
+        assert!(!one.has_slanted_stroke_corners(&d.symbol_boxes(), craft_geom::Affine::IDENTITY));
     }
 
     #[test]

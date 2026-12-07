@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use super::*;
 use crate::shaper::{FaceEdit, FaceSelector, ShaperSpec};

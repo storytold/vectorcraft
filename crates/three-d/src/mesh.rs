@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 
-use vectorcraft_geom::{FillRule, PathData, Point, Rect};
+use craft_geom::{FillRule, PathData, Point, Rect};
 
 use crate::solid::{Attrs, Face3, Keep, extrude_faces, inflate_faces, plane_faces};
 use crate::{Extrude, Facet, Inflate, Revolve, V3, View};

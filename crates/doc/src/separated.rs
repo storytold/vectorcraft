@@ -7,8 +7,8 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
-use vectorcraft_geom::PathData;
 
 use crate::ImageBlob;
 use crate::cmyk::{Inks, MAX_CMYK_PIXELS};
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn the_tiff_keeps_the_clipping_path_beside_the_plate_files() {
         let s = two();
-        let clip = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
+        let clip = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
         let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2 }];
         let b = ImageBlob::separated_tiff_clipped(&s, None, &files, Some(&clip)).unwrap();
         assert_eq!(b.separated_clip(), Some(clip.clone()));

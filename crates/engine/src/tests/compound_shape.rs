@@ -17,8 +17,8 @@ fn node(s: &Session, id: NodeId) -> Node {
     s.doc().unwrap().doc.node(id).cloned().unwrap()
 }
 
-fn area(path: &vectorcraft_geom::PathData) -> f64 {
-    vectorcraft_pathops::area(path, vectorcraft_geom::FillRule::NonZero).abs()
+fn area(path: &craft_geom::PathData) -> f64 {
+    vectorcraft_pathops::area(path, craft_geom::FillRule::NonZero).abs()
 }
 
 /// The area a path or compound path fills.
@@ -296,7 +296,7 @@ fn a_warped_object_is_a_member_as_it_draws() {
     let warped = |s: &Session| {
         let n = node(s, r);
         let (path, _) = crate::cmd::pathops::node_path(&n).unwrap();
-        let bounds = vectorcraft_geom::Shape::bounding_box(&path.to_bezpath());
+        let bounds = craft_geom::Shape::bounding_box(&path.to_bezpath());
         area(&effects::apply_geometry_with(&n.appearance.effects, &path, bounds, &effects::GeomContext::of(&n)))
     };
     let bulged = warped(&s);
