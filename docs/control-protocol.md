@@ -1222,7 +1222,9 @@ Perspective grid widgets: the Plane Switching Widget is fixed in a corner of the
 `space: "screen"` reaches it at the same pixels whatever the zoom); a press on it with any tool picks the plane while
 the grid shows. `ui.key` with `key` `"1"`…`"4"` picks the left, horizontal, right or no plane. Double-clicking the
 Perspective Grid tool (`tool.options {tool: "perspectiveGrid"}`) opens `perspectiveGridOptions` (fields `show`,
-`position`: `topLeft`, `topRight`, `bottomLeft`, `bottomRight`); `ui.dialog.confirm` runs `perspective.widget.options`.
+`position`: `topLeft`, `topRight`, `bottomLeft`, `bottomRight`, taking input only while `show` is true, and Automatic
+Plane Positioning's `anchorPoint` and `gridlineIntersection`, each true or false); `ui.dialog.confirm` runs
+`perspective.widget.options`.
 
 Envelopes on the canvas: `pointer_gesture` with the Mesh tool (`mesh`) or Direct Selection on a selected mesh envelope
 drags its points (a press on a point focuses it, and a press on one of the focused point's handle ends drags that
