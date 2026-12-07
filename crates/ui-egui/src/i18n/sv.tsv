@@ -5958,7 +5958,7 @@ variable-list-end	{0}, {1}	{0} och {1}
 @msg	CDR library colors that the drawing stores only by number were opened as black spot colors	CDR-biblioteksfärger som teckningen bara lagrar som nummer öppnades som svarta dekorfärger
 @msg	CDR outline arrowheads were left out	pilspetsar på CDR-linjer utelämnades
 @msg	CDR envelopes were not applied, and the shapes under them keep their outlines	CDR-omslag tillämpades inte, och formerna under dem behåller sina konturer
-@msg	CDR lenses and object transparency were not applied, and the objects they are on show opaque	CDR-objektiv och objekttransparens tillämpades inte, och objekten de ligger på visas ogenomskinliga
+@msg	CDR lenses and object transparency were not applied, and the objects they are on show opaque	CDR-linser och objekttransparens tillämpades inte, och objekten de ligger på visas ogenomskinliga
 @msg	parts of the drawing nested too deeply, or past the import limits, were left out	delar av teckningen som är för djupt nästlade eller ligger utanför importgränserna utelämnades
 @msg	damaged parts of the drawing were left out	skadade delar av teckningen utelämnades
 @msg	CDR pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard	CDR-sidor längre än 163 830 pt öppnades med den längden, och grafik nära deras kanter ligger utanför ritytan
@@ -5968,7 +5968,7 @@ variable-list-end	{0}, {1}	{0} och {1}
 @msg	colors in CMX color models VectorCraft doesn't read were opened as black	färger i CMX-färgmodeller som VectorCraft inte läser öppnades som svarta
 @msg	CMX library colors that the file stores only by number were opened as black spot colors	CMX-biblioteksfärger som filen bara lagrar som nummer öppnades som svarta dekorfärger
 @msg	CMX outline arrowheads were left out	pilspetsar på CMX-linjer utelämnades
-@msg	CMX lenses were not applied	CMX-objektiv tillämpades inte
+@msg	CMX lenses were not applied	CMX-linser tillämpades inte
 @msg	CMX pages longer than 163,830 pt were opened at that length, and art near their edges lies outside the artboard	CMX-sidor längre än 163 830 pt öppnades med den längden, och grafik nära deras kanter ligger utanför ritytan
 @msg	the PSD image is too large to read ({_1} × {_2} pixels)	PSD-bilden är för stor för att läsas ({_1} × {_2} pixlar)
 @msg	zipped 1-bit PSD image data with prediction can't be read	zippad 1-bitars PSD-bilddata med prediktion kan inte läsas
@@ -7932,7 +7932,7 @@ axis	Y Axis	Y-axel
 	Warped Checks	Förvrängda rutor
 	Pinched Stripes	Klämda ränder
 	Chevron Pulse	Chevronpuls
-	Radiating Lenses	Strålande objektiv
+	Radiating Lenses	Strålande linser
 	Soft Shadow	Mjuk skugga
 	Hard Shadow	Hård skugga
 	Lifted Card	Upplyft kort
@@ -11225,13 +11225,11 @@ file-filter	Applications	Program
 	Text past the frame will be left out	Text utanför ramen utelämnas
 	The spell check is complete.	Stavningskontrollen är klar.
 	These checks do not certify an exported file.	De här kontrollerna certifierar inte en exporterad fil.
-@msg	\ at end of pattern	\ i slutet av mönstret
 @msg	`fontAxes` must be an object of axis tags and values, such as {"wght"}	`fontAxes` måste vara ett objekt med axeltaggar och värden, till exempel {"wght"}
 @msg	`items` is a list of {kind, item}	`items` är en lista med {kind, item}
 @msg	`items` must be a list of {id, points}	`items` måste vara en lista med {id, points}
 @msg	`items` must be an array of {id, anchors}	`items` måste vara en array av {id, anchors}
 @msg	`{GRAPHICS}` face must be front or back	face i `{GRAPHICS}` måste vara front eller back
-@msg	a \u escape needs four hexadecimal digits	en \u-escapesekvens kräver fyra hexadecimala siffror
 @msg	artboardLayout must be {layout?, columns?, spacing?, rightToLeft?}	artboardLayout måste vara {layout?, columns?, spacing?, rightToLeft?}
 @msg	each format is an object {format, scale?, suffix?}	varje format är ett objekt {format, scale?, suffix?}
 @msg	each of `fonts` is {family, style?}; 1 to 1000 of them	varje post i `fonts` är {family, style?}; 1 till 1000 stycken
@@ -11244,7 +11242,6 @@ file-filter	Applications	Program
 @msg	knockout groups with brushed strokes over other translucent elements are written as PDF knockout groups: their translucent elements knock out what they cover fully	utsparningsgrupper med penselkonturer över andra genomskinliga element skrivs som PDF-utsparningsgrupper: deras genomskinliga element sparar ut allt de täcker helt
 @msg	missing `map` (rows [{from, to}] or {current})	`map` saknas (rader [{from, to}] eller {current})
 @msg	not an RTF file: it doesn't start with {\\rtf	inte en RTF-fil: den börjar inte med {\\rtf
-@msg	not an RTF file: it doesn't start with {\rtf	inte en RTF-fil: den börjar inte med {\rtf
 @msg	quotes must be {double?, single?}	quotes måste vara {double?, single?}
 @msg	Script file dialogs are not available	Fildialogrutor för skript är inte tillgängliga
 @msg	Script file writing is not available	Skrivning av skriptfiler är inte tillgänglig
