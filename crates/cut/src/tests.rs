@@ -188,7 +188,8 @@ fn a_straight_curve_with_coincident_ends_keeps_its_turns() {
 
 #[test]
 fn a_straight_curve_keeps_turns_at_large_coordinates() {
-    for (start, p1, p2, end, reach) in [(-1e21, 1e14, 0.0, 0.0, 1.0), (0.0, 0.0, 1e154, 1.0, 1e153)] {
+    // The third turns back 16 pt past its end, where rounding gives both its turns one point.
+    for (start, p1, p2, end, reach) in [(-1e21, 1e14, 0.0, 0.0, 1.0), (0.0, 0.0, 1e154, 1.0, 1e153), (6.77e16, 1.00000161e17, 1e17, 1e17, 1e17)] {
         let mut cubic = BezPath::new();
         cubic.move_to((start, 0.0));
         cubic.curve_to((p1, 0.0), (p2, 0.0), (end, 0.0));

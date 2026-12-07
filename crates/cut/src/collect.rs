@@ -229,10 +229,18 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
     let mut trace: Vec<Point> = turns.into_iter().map(curve).collect();
     // A double root of the speed is where the curve pauses without turning back. Rounding can
     // split it into two roots whose points lie a hair apart along the line; the trace leaves
-    // those out and keeps any two turns farther apart.
+    // those out and keeps any two turns farther apart, or past either end by more than half the
+    // tolerance.
+    let (s_from, s_end) = (0.0_f64.min(s[s.len() - 1]), 0.0_f64.max(s[s.len() - 1]));
+    let between = |p: Point| {
+        let at = (p - from).dot(along);
+        at >= s_from - tolerance / 2.0 && at <= s_end + tolerance / 2.0
+    };
     if let [p, q] = trace[..]
         && end != from
         && (p - q).dot(along).abs() <= (length * 1e-9).min(tolerance / 2.0)
+        && between(p)
+        && between(q)
     {
         trace.clear();
     }
