@@ -293,7 +293,7 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
 }
 
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
-fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
+pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
     if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::resolution_of(&mut params);
@@ -434,18 +434,26 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let rows = effect_params(&open.cx, fields);
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
     params.retain(|k, v| open.opened.get(k) != Some(v));
-    // The Style row's companion says the user chose a style: the other targets keep their own
-    // Warp ids otherwise.
-    // Warp's Style row is `style` (`warp_effect::params`); the style is the effect's id, no parameter.
-    let warp = super::warp_effect::is_warp(&open.cx.id);
-    let style = (warp && fields.bool("styleChosen") == Some(true)).then(|| fields.text("style").map(str::to_string)).flatten();
-    if warp {
-        params.remove("style");
-    }
+    let style = take_warp_style(&open.cx.id, fields, &mut params);
     params.remove("styleChosen");
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
     params.remove("texturePath");
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// Takes the Style row's fields out of the `params` a Warp effect's rows gave (`id` another effect: nothing) and
+/// returns the style the user chose in `fields`, which `effect.setParams` takes as `warpStyle`. The dialog's OK and
+/// the Appearance panel's inline editor both send a Warp's rows this way.
+pub(crate) fn take_warp_style(id: &str, fields: &DialogFields, params: &mut Map<String, Value>) -> Option<String> {
+    if !super::warp_effect::is_warp(id) {
+        return None;
+    }
+    // Warp's Style row is `style` (`warp_effect::params`); the style is the effect's id, no parameter.
+    params.remove("style");
+    params.remove("styleChosen");
+    // The Style row's companion says the user chose a style: the other targets keep their own
+    // Warp ids otherwise.
+    (fields.bool("styleChosen") == Some(true)).then(|| fields.text("style").map(str::to_string)).flatten()
 }
 
 /// The command an effect dialog's OK runs with `params`: `effect.setParams` on the applied effect `index` (found by
