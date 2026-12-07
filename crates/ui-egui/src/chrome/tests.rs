@@ -3686,3 +3686,30 @@ fn control_bar_panel_links_open_anchored_popovers() {
     bar.click_on(&style_link).settle();
     assert!(bar.find("Break Link to Graphic Style").is_none(), "a second click closes Graphic Styles");
 }
+
+/// The Control bar's Fill and Stroke chips open a swatches popover as tall as its swatches and footer: in a window
+/// with room to spare it ends above the window's bottom, and a taller window does not make it taller.
+#[test]
+fn control_bar_swatch_popovers_fit_their_swatches() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let popover =
+        |bar: &Shown, chip: &str| bar.fixture.by_role(Role::DIALOG).into_iter().find(|t| bar.tree().name_of(t.node) == Some(chip)).map(|t| t.rect);
+    for chip in ["Fill", "Stroke"] {
+        let mut heights = Vec::new();
+        for tall in [900.0, 1800.0] {
+            bar.room(egui::vec2(1600.0, tall)).settle();
+            bar.click(chip).settle();
+            let rect = popover(&bar, chip).unwrap_or_else(|| panic!("{chip}: the swatches popover opens: {:?}", bar.names()));
+            assert!(rect.bottom() < tall - 1.0, "{chip}: the popover {rect:?} ends above the bottom of a window {tall} tall");
+            heights.push(rect.height());
+            bar.key(egui::Key::Escape).advance(1.0).settle();
+            assert!(popover(&bar, chip).is_none(), "{chip}: Escape closes the popover");
+        }
+        assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
+    }
+}

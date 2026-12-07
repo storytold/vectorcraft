@@ -203,7 +203,8 @@ debug = "line-tables-only"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Give LLVM room to compile in parallel without dropping ThinLTO.
+codegen-units = 16
 
 # Nightly builds (packaging/nightly-common.sh, packaging/windows/nightly.ps1 and packaging/linux/package.sh
 # in the nightly channel). Tagged releases keep [profile.release]. Binaries land in target/<triple>/nightly.

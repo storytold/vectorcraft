@@ -1206,6 +1206,66 @@ fn transparency_info_reports_the_picked_object_that_transparency_set_edits() {
     assert_eq!(shown(&info), (json!([inst.0]), Some(75.0), json!("Screen"), json!(true), json!("on")));
 }
 
+/// With an object of the art picked, the Attributes panel and `attributes.info` show the instance's note, URL and
+/// image map, and `attributes.set` without ids changes them on the instance in one undo step. Overprint, Show Center,
+/// the fill rule and the path direction belong to the picked object, so they show no value and are refused.
+#[test]
+fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let given = json!({"ids": [inst.0], "note": "instance note", "url": "https://example.com/i", "imageMap": "rectangle", "showCenter": true});
+    s.execute("attributes.set", &given).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    let panel = s.attributes_info();
+    assert_eq!(
+        (panel.ids.clone(), panel.note.as_deref(), panel.url.as_deref(), panel.image_map, panel.symbol_part),
+        (vec![inst], Some("instance note"), Some("https://example.com/i"), Some(vectorcraft_doc::ImageMap::Rectangle), true),
+        "the panel reads the instance's note, URL and image map"
+    );
+    assert_eq!(
+        (panel.overprint_fill, panel.overprint_stroke, panel.show_center, panel.fill_rule, panel.reversed),
+        (None, None, None, None, None),
+        "the picked object's own attributes show no value"
+    );
+    let query = s.execute("attributes.info", &json!({})).unwrap();
+    let read = |v: &Value| {
+        let keys = ["ids", "note", "url", "imageMap", "symbolPart", "overprintFill", "overprintStroke", "showCenter", "fillRule", "reversed"];
+        keys.map(|k| v[k].clone())
+    };
+    let mut expected = vec![json!([inst.0]), json!("instance note"), json!("https://example.com/i"), json!("rectangle"), json!(true)];
+    expected.extend(std::iter::repeat_n(Value::Null, 5));
+    assert_eq!(read(&query).to_vec(), expected, "attributes.info reads as the panel does");
+
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("attributes.set", &json!({"note": "typed", "url": "https://example.com/t", "imageMap": "polygon"})).unwrap();
+    assert_eq!(r["changed"], json!(1));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let info = s.attributes_info();
+    assert_eq!((info.note.as_deref(), info.url.as_deref()), (Some("typed"), Some("https://example.com/t")));
+    assert_eq!(s.recent_urls.first().map(String::as_str), Some("https://example.com/t"), "the URL joins the recent URLs");
+    assert!(s.doc().unwrap().selection.symbol_part.is_some(), "the object stays picked");
+    let whole = s.execute("attributes.info", &json!({"ids": [inst.0]})).unwrap();
+    assert_eq!((&whole["note"], &whole["imageMap"], &whole["symbolPart"]), (&json!("typed"), &json!("polygon"), &json!(false)));
+    s.execute("attributes.set", &json!({"note": "typed"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "a note that changes nothing adds no step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.attributes_info().note.as_deref(), Some("instance note"), "one undo brings the note back");
+
+    for refused in [json!({"showCenter": false}), json!({"overprintFill": true}), json!({"note": "x", "overprintStroke": true})] {
+        let e = s.execute("attributes.set", &refused).unwrap_err().to_string();
+        assert!(e.contains(REFUSED), "{refused}: {e}");
+    }
+    for bad in [json!({"note": "x", "target": "inside"}), json!({"note": "x", "item": "first"})] {
+        assert!(s.execute("attributes.set", &bad).is_err(), "{bad} is refused as with the instance selected whole");
+        assert!(s.execute("attributes.info", &bad).is_err(), "{bad} is refused as with the instance selected whole");
+    }
+    assert_eq!(s.attributes_info().note.as_deref(), Some("instance note"), "a refused set changes no note");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "a refused set adds no step");
+    // With the instance's id, the instance itself.
+    let named = s.execute("attributes.info", &json!({"id": inst.0})).unwrap();
+    assert_eq!((&named["showCenter"], &named["symbolPart"]), (&json!(true), &json!(false)));
+}
+
 #[test]
 fn select_part_refuses_hidden_and_locked_objects_of_the_art() {
     let mut s = session();
