@@ -1,0 +1,47 @@
+name: RFC-0093 packed PDF validation
+on:
+  push:
+    branches: [validation/rfc93-vector-packed-pdf-7241f160]
+permissions:
+  contents: read
+jobs:
+  packed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@fbffb606de3d4809dea44ae6a855c4a65288a533
+      - name: Set up Rust
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup override set "$TOOLCHAIN"
+      - name: Install text build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libfontconfig1-dev libfreetype6-dev fonts-dejavu-core
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-i18n
+          ref: 217f4130d7d3dbb21a160f23f6b0021918906cc0
+          path: rfc93-language-data
+          persist-credentials: false
+      - name: Verify packed PDF line breaks
+        shell: bash
+        env:
+          CRAFT_I18N_DIR: ${{ github.workspace }}/rfc93-language-data
+          CRAFT_I18N_REQUIRED: '1'
+          VECTORCRAFT_EXPECT_PROOF_PATTERNS: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 7241f160b9c80cc9fa0807501bfdf5d2f578b67e
+          test "$(git diff --name-only HEAD^ HEAD)" = $'.github/workflows/rfc93-packed-pdf-validation.yml\ncrates/pdf/src/tests/realtext.rs'
+          test "$(git -C "$CRAFT_I18N_DIR" rev-parse HEAD)" = 217f4130d7d3dbb21a160f23f6b0021918906cc0
+          unset CRAFT_PROOF_EMBED
+          cargo test --locked -p vectorcraft-pdf --lib realtext::line_break_hyphens -- --nocapture
+          cargo test --locked -p vectorcraft-pdf --lib realtext::rfc93_packed_regional_pdf_de_ch -- --nocapture
