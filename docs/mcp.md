@@ -13876,9 +13876,19 @@ and width (`PW`, `WU`; 0.35 mm by default), with the line type (`LT`, `UL`) as a
 paths, and edged ones (`EA`, `ER`, `EW`, `EP`) become stroked paths. Encoded polylines (`PE`) are read, and printer
 escape sequences and PJL lines around the instructions are skipped.
 
-Two rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
-from the origin, so P2 lies there when the file sets no scaling points.
-`SP0` draws nothing. Labels, the symbols of symbol mode (`SM`) and raster images are not drawn, the input window
+Each line of a label (`LB`, or one `BL` keeps and `PB` prints, up to the terminator `DT` sets) becomes point type in
+the pen's color, lettered from the pen as the character size (`SI` in centimeters, `SR` in percent of P2 - P1),
+direction (`DI`, `DR`), slant (`SL`), label origin (`LO`) and extra spacing (`ES`) set it, and the pen moves on past
+it. Characters are spaced at a fixed pitch: a cell is 1.5 times the character width across and twice its height up.
+In a label, CR returns to the start of the line, LF goes down a line and BS back a character; the lines of a label
+with line breaks are grouped.
+
+Some rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
+from the origin, so P2 lies there when the file sets no scaling points. Labels are set in the default typeface, their
+capitals as tall as the character height and each line stretched across to run its characters' cells; after a label
+with origin 1 or 11 the pen is where the next character would go, and after one with any other origin it is back
+where the label started. Only printable ASCII is read in labels: other characters become U+FFFD, with a warning.
+`SP0` draws nothing. The symbols of symbol mode (`SM`) and raster images are not drawn, the input window
 (`IW`) does not clip the art, the art of later pages is drawn over the first page, and hatched and patterned fills are
 filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
 instructions is refused with "not an HP-GL file".

@@ -11,6 +11,13 @@ use vectorcraft_geom::FillRule;
 
 use super::lex::{ETX, Lexer, Pe, PeItem};
 
+mod label;
+
+pub(super) use label::LabelLine;
+use label::Lettering;
+#[cfg(test)]
+pub(super) use label::{NOT_ASCII, TOO_MANY_LINES, TOO_MUCH_TEXT};
+
 /// Plotter units per millimeter (0.025 mm each).
 pub(super) const PLU_PER_MM: f64 = 40.0;
 /// The hard-clip limits taken for P1 and P2 when the file sets none (plotter units): 11 × 8.5 in.
@@ -31,7 +38,6 @@ const MAX_ELEMENTS: usize = if cfg!(test) { 200_000 } else { 4_000_000 };
 /// The most pens a palette holds.
 const MAX_PENS: i64 = 32_768;
 
-pub(super) const LABELS: &str = "labels were left out";
 pub(super) const SYMBOLS: &str = "symbols drawn at plotted points (symbol mode) were left out";
 pub(super) const RASTER: &str = "raster images in the file were left out";
 pub(super) const HATCHES: &str = "hatched and patterned fills are filled solid";
@@ -255,8 +261,13 @@ struct Run {
     end: Point,
 }
 
-pub(super) struct Plot {
+pub(super) struct Plot<'a> {
+    /// The file's bytes, which labels are read from.
+    src: &'a [u8],
     pub shapes: Vec<Shape>,
+    /// The labels, each with how many shapes come before it.
+    pub labels: Vec<(usize, Vec<LabelLine>)>,
+    lettering: Lettering,
     pub warnings: Vec<String>,
     /// A budget ran out: nothing more is drawn.
     pub full: bool,
@@ -304,10 +315,13 @@ pub(super) struct Plot {
     page_end: Option<usize>,
 }
 
-impl Plot {
-    pub fn new() -> Self {
+impl<'a> Plot<'a> {
+    pub fn new(src: &'a [u8]) -> Self {
         let mut p = Self {
+            src,
             shapes: vec![],
+            labels: vec![],
+            lettering: Lettering::default(),
             warnings: vec![],
             full: false,
             elements: 0,
@@ -367,6 +381,7 @@ impl Plot {
         self.scaling = None;
         self.ranges = [(0.0, 255.0); 3];
         self.terminator = ETX;
+        self.lettering.defaults();
         self.update_user();
     }
 
@@ -521,7 +536,7 @@ impl Plot {
         if shape.path.elements().len() < 2 {
             return;
         }
-        if self.shapes.len() >= MAX_SHAPES {
+        if self.shapes.len() + self.lettering.lines >= MAX_SHAPES {
             self.warn(TOO_MANY);
             self.full = true;
             return;
@@ -1177,9 +1192,25 @@ impl Plot {
     fn other_op(&mut self, op: [u8; 2], lex: &mut Lexer) {
         let mut v = [0.0f64; 4];
         match &op {
-            b"LB" | b"BL" | b"WD" => {
+            b"LB" | b"BL" => {
+                let start = lex.pos();
                 lex.label(self.terminator);
-                self.warn(LABELS);
+                let text = self.label_text(start, lex.pos());
+                if op[0] == b'L' {
+                    self.label(text);
+                } else {
+                    self.lettering.buffer(text);
+                }
+            }
+            b"WD" => lex.label(self.terminator),
+            b"PB" => {
+                lex.params();
+                let text = self.buffered_text();
+                self.label(text);
+            }
+            b"SI" | b"SR" | b"DI" | b"DR" | b"SL" | b"LO" | b"ES" => {
+                let n = lex.numbers(&mut v);
+                self.lettering.set(op, &v[..n]);
             }
             b"DT" => {
                 self.terminator = lex.char().unwrap_or(ETX);
