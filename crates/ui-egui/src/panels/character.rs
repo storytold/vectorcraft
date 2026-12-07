@@ -33,7 +33,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::setup::{LANGUAGES, char_language_name};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart};
+use vectorcraft_doc::{CharStyle, NodeId, NodeKind, SymbolPart, TextKind};
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::{Mods, ToolKey};
 
@@ -1551,12 +1551,18 @@ fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64,
     // Each state is compared with the one before it, and the last with `text`. An edit that does
     // not count is after `through`, so it leaves the bytes before `through` where they were.
     let mut prev = std::borrow::Cow::Borrowed(text);
+    // A kept state is read without building its lookup table ([`vectorcraft_doc::Document::node_uncached`]):
+    // a table per step would add up. The frames are found as [`vectorcraft_doc::Document::story_of`] finds them.
     for entry in history.undo.iter().skip(start + 1) {
         let doc = &entry.doc;
-        let next: Vec<u8> = doc
-            .story_of(first)
+        let frame = |f: &NodeId| matches!(doc.node_uncached(*f).map(|n| &n.kind), Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point));
+        let frames: Vec<NodeId> = match doc.text_threads.iter().find(|thread| thread.contains(&first)) {
+            Some(thread) if frame(&first) => thread.iter().filter(|f| frame(f)).copied().collect(),
+            _ => vec![first],
+        };
+        let next: Vec<u8> = frames
             .into_iter()
-            .filter_map(|frame| match doc.node(frame).map(|node| &node.kind) {
+            .filter_map(|frame| match doc.node_uncached(frame).map(|node| &node.kind) {
                 Some(NodeKind::Text(t)) => Some(t.runs.iter().flat_map(|run| run.text.as_bytes().iter().copied())),
                 _ => None,
             })

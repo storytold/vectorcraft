@@ -1620,6 +1620,12 @@ fn an_unfinished_paragraph_value_survives_edits_after_its_paragraph_that_cancel_
     assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(id), 0, 0)), "the caret stays at byte 0");
     finish_typing(&mut p);
     assert_eq!(para_values(&p.app(), id, |s| s.space_before), [4.0, 0.0], "A takes 3+1 and B keeps 0");
+    // Reading the story in the undo steps between the draws builds no lookup table in them.
+    let app = p.app();
+    let st = app.session.doc().unwrap();
+    for e in &st.history.undo {
+        assert!(!e.doc.has_lookup_cache(), "step {} keeps a lookup table", e.label);
+    }
 }
 
 /// Edits between panel draws that replace the caret's paragraph with an identical one, mixed with
