@@ -186,6 +186,30 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
 }
 
 #[test]
+fn fractional_tool_conditions_and_accelerations_are_refused() {
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-fractional-tool");
+    for key in ["toolCondition", "toolAcceleration"] {
+        let mut app = opened();
+        set(&mut app, "machine", json!("graphtec-ce8000-60"));
+        set(&mut app, "language", json!("gpgl"));
+        set(&mut app, "toolForce", json!(15));
+        set(&mut app, "toolAcceleration", json!(2));
+        set(&mut app, "toolCondition", json!(4));
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        let file = dir.join(format!("{key}.gpgl"));
+        set(&mut app, PATH, json!(file.to_string_lossy()));
+        set(&mut app, key, json!(2.5));
+        let error = app.run("ui.cutDryRun", json!({})).unwrap_err();
+        assert!(error.contains(key) && error.contains("whole number"), "{error}");
+        assert!(fields(&app).text(ERROR).is_some_and(|e| e.contains(key) && e.contains("whole number")), "{:?}", fields(&app).text(ERROR));
+        assert!(fields(&app).get(PREVIEW).is_none());
+        confirm(&mut app);
+        assert!(is_open(&app));
+        assert!(!file.exists());
+    }
+}
+
+#[test]
 fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
     let mut app = opened();
     set(&mut app, "machine", json!("silhouette-cameo-4"));
@@ -302,6 +326,43 @@ fn a_speed_set_in_an_earlier_request_holds_only_while_the_machine_stays_the_same
 }
 
 #[test]
+fn switching_away_and_back_between_frames_reloads_the_final_machine_preset() {
+    for condition in [None, Some(3), Some(6)] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "graphtec-ce8000-60", "presets": {
+            "graphtec-ce8000-60": {"language": "gpgl", "toolCondition": 4, "toolSpeed": 4},
+            "graphtec-ce8000-130": {"language": "gpgl", "toolCondition": 2, "toolSpeed": 6},
+        }});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        assert_eq!(fields(&app).int("toolCondition"), Some(4));
+        let mut last = vec![json!({"field": "machine", "value": "graphtec-ce8000-60"})];
+        if let Some(condition) = condition {
+            last.push(json!({"field": "toolCondition", "value": condition}));
+        }
+        let first = json!([
+            {"field": "machine", "value": "graphtec-ce8000-130"},
+            {"field": "toolCondition", "value": 6},
+            {"field": "toolSpeed", "value": 25},
+        ]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        for list in [first, json!(last)] {
+            let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": list}));
+            let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.set answered later") };
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        frame(&mut app);
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        assert_eq!(fields(&app).int("toolCondition"), Some(condition.unwrap_or(4)), "{condition:?}");
+        assert_eq!(fields(&app).int("toolSpeed"), Some(4));
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], condition.unwrap_or(4));
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolSpeed"], 4);
+    }
+}
+
+#[test]
 fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
     let failed = json!({"ok": false, "message": "the cutter stopped answering", "sent": 512, "total": 2048});
     assert_eq!(
@@ -309,6 +370,51 @@ fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
         Some("At least 512 of 2048 bytes had gone out before the send failed; the cutter may still cut what it received.")
     );
     assert_eq!(partial_text(&json!({"ok": false, "message": "refused", "sent": 0, "total": 2048})), None);
+}
+
+#[test]
+fn a_failed_first_write_warns_even_without_confirmed_progress() {
+    use std::io;
+    use vectorcraft_cut::send::{Control, Port, send};
+
+    struct FailedWrite {
+        drain: bool,
+        delivered: usize,
+    }
+    impl Port for &mut FailedWrite {
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.delivered += if self.drain { bytes.len() } else { 1 };
+            Err(io::Error::other(if self.drain { "drain failed" } else { "write failed after one byte" }))
+        }
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn close(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for drain in [false, true] {
+        let mut app = opened();
+        let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+        let p = params(&catalog, &fields(&app));
+        let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, None).unwrap();
+        let control = Arc::new(Control::default());
+        let mut port = FailedWrite { drain, delivered: 0 };
+        let result = send(|| Ok(&mut port), plan.language, &program, &control).map_err(|e| e.to_string());
+        assert!(result.is_err());
+        assert!(port.delivered > 0);
+        assert_eq!(control.progress().0, 0);
+        let (tell, done) = mpsc::channel();
+        tell.send(result).unwrap();
+        app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: None, warnings: Vec::new(), file: None });
+        show_sending(&mut app);
+        let failed = reply(&app, SENT);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["sent"], 0);
+        assert!(partial_text(&failed).is_some_and(|text| text.contains("may have received") && text.contains("may still cut")), "{failed}");
+    }
+    assert_eq!(partial_text(&json!({"ok": false, "stage": "opening", "sent": 0, "total": 2048})), None);
 }
 
 #[test]

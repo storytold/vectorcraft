@@ -276,6 +276,7 @@ pub(crate) struct Open {
     /// The machine the last `ui.dialog.set` request that chose one chose since `machine` was last
     /// checked ([`note_set`]).
     written_machine: Option<String>,
+    machine_changed: bool,
     /// The send that runs, if one does.
     sending: Option<Sending>,
 }
@@ -442,7 +443,11 @@ fn params(catalog: &Catalog, fields: &DialogFields) -> Value {
     if let Some(tool) = tool {
         p.insert("tool".into(), json!(tool));
     }
-    let whole = |k: &str| fields.number(k).map(|n| json!(n.round() as i64));
+    let whole = |k: &str| {
+        fields
+            .number(k)
+            .map(|n| if matches!(k, "toolCondition" | "toolAcceleration") && n.fract() != 0.0 { json!(n) } else { json!(n.round() as i64) })
+    };
     let shown = [
         ("toolCondition", language.condition && machine.conditions.is_some()),
         ("toolSpeed", language.speed && machine.speed.is_some()),
@@ -537,7 +542,17 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, written: Vec::new(), written_machine: None, sending: None });
+    app.cut_dialog = Some(Open {
+        catalog,
+        shown: None,
+        transcript: None,
+        machine,
+        tools,
+        written: Vec::new(),
+        written_machine: None,
+        machine_changed: false,
+        sending: None,
+    });
     Ok(Value::Null)
 }
 
@@ -754,15 +769,15 @@ fn show_sending(app: &mut VectorcraftApp) {
         Err(mpsc::TryRecvError::Empty) => None,
         Err(mpsc::TryRecvError::Disconnected) => Some(Err("sending stopped".to_string())),
     };
+    let stage = match sending.control.stage() {
+        Stage::Opening => "opening",
+        Stage::Waiting => "waiting",
+        Stage::FindingMarks => "findingMarks",
+        Stage::Sending => "sending",
+        Stage::Closing => "closing",
+    };
     let Some(result) = ended else {
         let (sent, total) = sending.control.progress();
-        let stage = match sending.control.stage() {
-            Stage::Opening => "opening",
-            Stage::Waiting => "waiting",
-            Stage::FindingMarks => "findingMarks",
-            Stage::Sending => "sending",
-            Stage::Closing => "closing",
-        };
         set_field(app, SENDING, Some(FieldValue::Json(json!({"stage": stage, "sent": sent, "total": total}))));
         return;
     };
@@ -780,7 +795,7 @@ fn show_sending(app: &mut VectorcraftApp) {
     set_field(app, SENDING, None);
     let mut sent = match result {
         Ok(bytes) => json!({"ok": true, "bytes": bytes, "warnings": warnings}),
-        Err(message) => json!({"ok": false, "message": message, "sent": done, "total": total, "warnings": warnings}),
+        Err(message) => json!({"ok": false, "message": message, "stage": stage, "sent": done, "total": total, "warnings": warnings}),
     };
     if let Some(file) = file {
         sent["file"] = json!(file);
@@ -831,7 +846,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
     let mut out = fields;
-    let chosen = machine != open.machine;
+    let chosen = machine != open.machine || open.machine_changed;
     if chosen && let Some(id) = &machine {
         let json = preset(app, &catalog, id);
         let probe = DialogFields::from_pairs([("machine", id.as_str())]);
@@ -855,6 +870,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
         open.tools = tools_of(&out);
         open.written.clear();
         open.written_machine = None;
+        open.machine_changed = false;
     }
     (out, chosen)
 }
@@ -877,6 +893,7 @@ pub(crate) fn note_set(app: &mut VectorcraftApp, params: &Value) {
     let chosen = pairs.iter().rev().find(|f| f["field"] == "machine").and_then(|f| f["value"].as_str()).map(str::to_string);
     if let Some(chosen) = chosen {
         if Some(&chosen) != open.written_machine.as_ref().or(open.machine.as_ref()) {
+            open.machine_changed = true;
             for key in std::mem::take(&mut open.written) {
                 if TOOL_KEYS.contains(&key.as_str()) && !named.contains(&key) {
                     match now.as_ref().and_then(|f| f.get(&key)) {
@@ -1142,7 +1159,12 @@ fn sent_text(s: &Value) -> String {
 /// How far a send that failed (`s`, the `__sent` field) got, when some of the job had gone out: a
 /// lower bound, as the write that failed may have taken more.
 fn partial_text(s: &Value) -> Option<String> {
-    let sent = s["sent"].as_u64().filter(|&n| n > 0)?.to_string();
+    let sent = s["sent"].as_u64().unwrap_or(0);
+    if sent == 0 {
+        return matches!(s["stage"].as_str(), Some("sending" | "closing" | "waiting" | "findingMarks"))
+            .then(|| tl!("The cutter may have received part of the job before the send failed and may still cut what it received.").to_string());
+    }
+    let sent = sent.to_string();
     let total = s["total"].as_u64().unwrap_or(0).to_string();
     Some(crate::i18n::fmt(
         tl!("At least {sent} of {total} bytes had gone out before the send failed; the cutter may still cut what it received."),

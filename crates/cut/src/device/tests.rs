@@ -239,6 +239,6 @@ fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
     assert_eq!(InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
     port.close().unwrap();
     drop(port);
-    let as_file = Connection::File { path: PathBuf::from(&path) }.open().map(drop).map_err(|e| e.kind());
+    let as_file = InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind());
     assert_eq!(as_file, Ok(()));
 }
