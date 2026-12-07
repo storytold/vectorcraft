@@ -12,11 +12,23 @@ import unittest
 WRAPPER = Path(__file__).resolve().parent / "rustc-wrapper.py"
 LOCK_NAME = ".rustc-wrapper.lock"
 
-# Prints "ready" and the value of CARGO_BIN_EXE_demo-cli, then exits when its stdin closes.
+# Prints "ready", the value of CARGO_BIN_EXE_demo-cli and the number of tokens it can take from the
+# jobserver CARGO_MAKEFLAGS names ("<none>" without one), then exits when its stdin closes.
 STAND_IN = textwrap.dedent(
     """
-    import os, sys
-    print("ready", os.environ.get("CARGO_BIN_EXE_demo-cli", "<unset>"), flush=True)
+    import os, re, sys
+    tokens = "<none>"
+    auth = re.search(r"--jobserver-auth=(\\d+),(\\d+)", os.environ.get("CARGO_MAKEFLAGS", ""))
+    if auth:
+        read_fd, write_fd = int(auth.group(1)), int(auth.group(2))
+        os.set_blocking(read_fd, False)
+        try:
+            taken = os.read(read_fd, 4096)
+        except BlockingIOError:
+            taken = b""
+        os.write(write_fd, taken)
+        tokens = str(len(taken))
+    print("ready", os.environ.get("CARGO_BIN_EXE_demo-cli", "<unset>"), tokens, flush=True)
     sys.stdin.read()
     """
 )
@@ -30,20 +42,36 @@ class RustcWrapperTests(unittest.TestCase):
         self.stand_in = Path(self.dir.name) / "stand_in.py"
         self.stand_in.write_text(STAND_IN)
 
-    def start(self, *rustc_args):
-        """Run the wrapper around the stand-in; returns once the stand-in is running."""
-        env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), **{"CARGO_BIN_EXE_demo-cli": "/bin/demo"})
+    def start(self, *rustc_args, env=None, pass_fds=()):
+        """Run the wrapper around the stand-in; returns the process and the stand-in's report once it runs.
+
+        `env` adds to or replaces the environment, which otherwise has no jobserver and no
+        CARGO_BUILD_JOBS.
+        """
+        full_env = {name: value for name, value in os.environ.items() if name not in ("CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS", "CARGO_BUILD_JOBS")}
+        full_env.update({"CARGO_TARGET_DIR": str(self.target), "CARGO_BIN_EXE_demo-cli": "/bin/demo"})
+        full_env.update(env or {})
         process = subprocess.Popen(
             [sys.executable, str(WRAPPER), sys.executable, str(self.stand_in), *rustc_args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            env=env,
+            env=full_env,
+            pass_fds=pass_fds,
             text=True,
         )
         self.addCleanup(self.finish, process)
         line = process.stdout.readline().split()
         self.assertEqual(line[0], "ready")
-        return process, line[1]
+        return process, line[1], line[2]
+
+    def cargo_jobserver(self, tokens):
+        """A jobserver pipe holding `tokens` tokens, and the CARGO_MAKEFLAGS that names it."""
+        read_fd, write_fd = os.pipe()
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        os.write(write_fd, b"|" * tokens)
+        flags = f"-j --jobserver-fds={read_fd},{write_fd} --jobserver-auth={read_fd},{write_fd}"
+        return flags, (read_fd, write_fd)
 
     def finish(self, process):
         if process.poll() is None:
@@ -75,14 +103,48 @@ class RustcWrapperTests(unittest.TestCase):
         self.assertFalse((self.target / LOCK_NAME).exists())
 
     def test_the_lock_ends_with_the_compiler(self):
-        process, _ = self.start("--crate-name", "vectorcraft_ui_egui")
+        process, _, _ = self.start("--crate-name", "vectorcraft_ui_egui")
         self.finish(process)
         self.assertEqual(process.returncode, 0)
         self.assertTrue(self.can_lock(fcntl.LOCK_EX))
 
     def test_environment_names_with_a_hyphen_reach_the_compiler(self):
-        _, value = self.start("--crate-name", "it", "--test")
+        _, value, _ = self.start("--crate-name", "it", "--test")
         self.assertEqual(value, "/bin/demo")
+
+    def test_a_large_crate_gets_a_token_for_every_job_but_its_own(self):
+        # Cargo's own jobserver has no free token, as when the other job slots wait for the lock.
+        flags, fds = self.cargo_jobserver(0)
+        _, _, tokens = self.start("--crate-name", "vectorcraft_engine", env={"CARGO_BUILD_JOBS": "4", "CARGO_MAKEFLAGS": flags}, pass_fds=fds)
+        self.assertEqual(tokens, "3")
+
+    def test_a_negative_job_count_counts_back_from_the_cpus(self):
+        cpus = os.cpu_count() or 1
+        _, _, tokens = self.start("--crate-name", "vectorcraft_ui_egui", "--test", env={"CARGO_BUILD_JOBS": "-1"})
+        self.assertEqual(tokens, str(max(1, cpus - 1) - 1))
+
+    def test_a_large_crate_keeps_cargos_jobserver_without_a_job_count(self):
+        flags, fds = self.cargo_jobserver(1)
+        _, _, tokens = self.start("--crate-name", "vectorcraft_engine", env={"CARGO_MAKEFLAGS": flags}, pass_fds=fds)
+        self.assertEqual(tokens, "1")
+
+    def test_other_crates_keep_cargos_jobserver(self):
+        flags, fds = self.cargo_jobserver(2)
+        _, _, tokens = self.start("--crate-name", "vectorcraft_geom", env={"CARGO_BUILD_JOBS": "4", "CARGO_MAKEFLAGS": flags}, pass_fds=fds)
+        self.assertEqual(tokens, "2")
+
+    def test_a_bad_job_count_stops_a_large_compile(self):
+        for value in ("0", "four"):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [sys.executable, str(WRAPPER), sys.executable, "-c", "print('compiled')", "--crate-name", "vectorcraft_engine"],
+                    env=dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_BUILD_JOBS=value),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("compiled", result.stdout)
+                self.assertIn("CARGO_BUILD_JOBS", result.stderr)
 
 
 if __name__ == "__main__":
