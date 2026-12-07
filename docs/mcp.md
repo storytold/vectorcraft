@@ -13951,15 +13951,37 @@ whose toolpaths, overcut included, reach past the media's width or length, or le
 is refused, and so is one with more passes or a larger overcut than the machine takes. A limit left out is not
 checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
+`machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
+(the default first), `mediaWidth` and `mediaLength` where they are published, the program's step for each language
+(`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
+the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
+`notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
+([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
+and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
+what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
+`tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, and a media size
+past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
+`punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
+`toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
+only in the Silhouette ones: given in another language, or for a
+machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
+255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
+Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm.
+
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
-document points (the first copy lies over the art and the others beside it). The origin is the one `cut.export`
-writes in `language`: for `"hpgl"` (the default) the bottom-left corner its `y` is measured up from, and for `"gpgl"`
-the media's top-left corner. With `"gpgl"` the travel also holds the closing move below the cut that `cut.export`
-writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths cut, each copy counted and the passes not), `cutLength` and
-`travelLength` in mm, `seconds` at `speed` mm per second (default 100, from 1 to 10,000) for both cutting and travel,
-`bounds` (`[x0, y0, x1, y1]` on the media, mm) and `warnings`. The `seconds` of `cut.export` count its language's travel
-the same way.
+document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
+same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` the bottom-left corner its `y`
+is measured up from, and for `"gpgl"` and the Silhouette languages the media's top-left corner. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
+`cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
+(default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
+`mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
+
+`cut.dryRun` takes the same keys and returns the program `cut.export` would write as `transcript`, one command per
+line (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
+and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
+travel the same way as `cut.preview`.
 
 `cut.export` takes the same keys and writes the job to `path` in `language`: `"hpgl"` (the default: `IN;`, `SP1;`,
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's
@@ -13969,16 +13991,39 @@ reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
 or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
-describes; the cutter's panel must be set to 0.1 mm steps). An HP-GL job with a coordinate outside -32,768 to 32,767
+describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
+dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
+`"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
+size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
+it). An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
-with a coordinate that, rounded to the language's units, falls outside `mediaWidth` or `mediaLength` is refused. Without
+with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. A
+`path` naming the file the document was opened from, when opening it left things out, is refused unless
+`acknowledgeLoss` is true. Without
 `path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
 ranges, layout and order rules above are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"cut.preview","params":{"position":[10,10],"copies":4,"columns":2,"mediaWidth":300}}}
 {"name":"run_command","arguments":{"command":"cut.export","params":{"path":"/tmp/decal.plt","rotation":90,"mirrorHorizontal":true,"passes":2,"overcut":0.5,"position":[5,5]}}}
+{"name":"run_command","arguments":{"command":"cut.dryRun","params":{"machine":"silhouette-cameo-4","tool":"autoblade","toolForce":12,"toolSpeed":5}}}
 ```
+
+File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
+`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
+row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
+dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
+`tolerance`, `speed`, `maxPasses` and `maxOvercut` are set only through the commands. The dialog draws the toolpaths on the media, shading from the first path
+cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, the start point of each
+of the first 12 paths numbered in cut order, and the warnings or the
+reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
+changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
+to save and runs `cut.export`; a refused setting keeps the dialog open, and so does a path naming the file the document
+was read from when reading it left things out. That file picked in the save panel is not written either: the status
+line says why, and OK can be chosen again to pick another file. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
+first 500 lines, then how many more lines the program has. Send is disabled. OK and Dry Run remember the settings in
+the preferences, the tool settings and media size under the machine.
 
 ## TIFF, BMP and Targa export
 
