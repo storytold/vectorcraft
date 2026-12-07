@@ -16,14 +16,16 @@ mod table;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use craft_geom::{PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextStyleDef};
-use vectorcraft_geom::{PathData, Rect};
 
-pub use flavours::{AI, BITMAP, EMF, EPS, FILE_HEAD, Flavour, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture};
-pub use flavours::{ImageRead, read_image};
+pub use flavours::{
+    AI, BITMAP, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture,
+};
+pub use flavours::{ImageRead, read_image, read_pixels};
 pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
@@ -151,7 +153,7 @@ impl SourceLayer {
 
 /// Indices of segments selected on `sp` (either explicitly or via incident anchors).
 pub(crate) fn subpath_selected_segments(
-    sp: &vectorcraft_geom::SubPath,
+    sp: &craft_geom::SubPath,
     si: usize,
     seg_refs: Option<&BTreeSet<(usize, usize)>>,
     anchor_refs: Option<&BTreeSet<(usize, usize)>>,
@@ -298,7 +300,7 @@ impl Clipboard {
         let mut nodes = vec![];
         let mut source_layers = vec![];
         // Each compound's bounds, measured once however many of its members are copied.
-        let mut compound_bounds: std::collections::HashMap<NodeId, Option<vectorcraft_geom::Rect>> = std::collections::HashMap::new();
+        let mut compound_bounds: std::collections::HashMap<NodeId, Option<craft_geom::Rect>> = std::collections::HashMap::new();
         for id in roots {
             let (Some(n), Some(anc)) = (d.node(*id), d.ancestry(*id)) else { continue };
             let source_layer = SourceLayer::of(d, &anc);
@@ -320,17 +322,8 @@ impl Clipboard {
                     if let Some(bounds) = gradient_box {
                         piece.appearance.pin_gradients(bounds);
                     }
-                    piece.opacity = parent.opacity;
-                    piece.blend = parent.blend;
-                    piece.isolate = parent.isolate;
-                    piece.knockout = parent.knockout;
-                    piece.knockout_shape = parent.knockout_shape;
-                    let (mask, pixel_aligned) = (parent.extras().mask.clone(), parent.extras().pixel_aligned);
-                    {
-                        let mut extras = piece.extras_mut();
-                        extras.mask = mask;
-                        extras.pixel_aligned = pixel_aligned;
-                    }
+                    super::object::copy_transparency(&mut piece, parent);
+                    piece.extras_mut().pixel_aligned = parent.extras().pixel_aligned;
                     let link = parent
                         .extras()
                         .graphic_style
@@ -696,9 +689,13 @@ mod tests {
         let c = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
         assert_eq!(c, layer, "the scenario needs the id to be reused");
         s.execute("edit.paste", &json!({})).unwrap();
-        let d = &s.doc().unwrap().doc;
+        let st = s.doc().unwrap();
+        let d = &st.doc;
         let compound = d.node(NodeId(c)).unwrap();
-        assert!(compound.children().unwrap().iter().all(|ch| matches!(ch.kind, vectorcraft_doc::NodeKind::Path { .. })));
+        assert_eq!(compound.children().unwrap().len(), 1, "the compound path holds only the rectangle it was made from");
+        let pasted = st.selection.objects.clone();
+        assert_eq!(pasted.len(), 1);
+        assert!(d.parent_of(pasted[0]).is_some_and(|p| d.node(p).unwrap().is_layer()), "the copy lands on a layer");
     }
 
     #[test]

@@ -25,10 +25,10 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
+use craft_geom::{Point, Rect, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind, OrientedBox};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use super::first_selected;
 use crate::VectorcraftApp;
@@ -73,11 +73,20 @@ pub struct TransformUi {
     gesture_origin: Value,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
+    /// The document's uid and revision the Rotate field's latest preview left.
+    rotate_preview_left: Option<(u64, u64)>,
 }
 
 impl Default for TransformUi {
     fn default() -> Self {
-        TransformUi { reference_point: 4, popover: false, closed_by_press: false, gesture_origin: Value::Null, gesture_boards: Vec::new() }
+        TransformUi {
+            reference_point: 4,
+            popover: false,
+            closed_by_press: false,
+            gesture_origin: Value::Null,
+            gesture_boards: Vec::new(),
+            rotate_preview_left: None,
+        }
     }
 }
 
@@ -120,7 +129,7 @@ fn tool_artboard(app: &VectorcraftApp) -> Option<(usize, Rect)> {
 /// Where an artboard goes when the panel sets its X, Y, W or H: the reference point `refi` moves to
 /// the new X/Y or stays put while the size changes (both sides together when `link` is on).
 pub fn artboard_rect(r: Rect, refi: usize, x: Option<f64>, y: Option<f64>, w: Option<f64>, h: Option<f64>, link: bool) -> Rect {
-    let rp = vectorcraft_geom::reference_point(r, refi);
+    let rp = craft_geom::reference_point(r, refi);
     let (w0, h0) = (r.width(), r.height());
     let (nw, nh) = if link { constrained(w0, h0, w, h) } else { (w.unwrap_or(w0), h.unwrap_or(h0)) };
     // Where the reference point sits across the box (0, ½ or 1 of each side).
@@ -199,9 +208,9 @@ fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let NodeKind::SymbolInstance { symbol, xf } = &st.doc.node(*id)?.kind else { return None };
-    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
     let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
-    Some(*xf * vectorcraft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
+    Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
 }
 
 /// The Transform panel menu's choices for what the panel transforms: the value of the
@@ -419,21 +428,25 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option
     Some(out)
 }
 
-/// A field of an angle: its icon in place of its label, which scrubs it, the value in degrees and the presets on a
-/// ladder of stops.
+/// An angle field with a scrubbable label or icon, a degree value and optional presets.
 fn angle_field(
     ui: &mut Ui,
     label: &'static str,
-    icon: &'static str,
+    icon: Option<&'static str>,
     shown: f64,
     range: RangeInclusive<f64>,
     presets: &[f64],
     enabled: bool,
 ) -> Option<NumberOutput> {
     let entries: Vec<Entry<NumberPick>> = presets.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}°"))).collect();
+    let side = SideLabel::new().tooltip(label).scrub(true);
+    let side = match icon {
+        Some(icon) => side.kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))),
+        None => side,
+    };
     Field::new(label)
         .sizing(Sizing::Content)
-        .side(SideLabel::new().kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))).tooltip(label).scrub(true))
+        .side(side)
         .enabled(enabled)
         .show(ui, |ui, _| {
             let field = NumberField::new(label, Bind::given(Some(shown))).unit("°").commit_decimals(2).range(range.clone());
@@ -447,12 +460,29 @@ fn angle_field(
         .inner
 }
 
+/// The angle of the active document's running preview when it turns the selected objects to an absolute angle, as the
+/// Rotate field's previews do, in the document and at the revision the field's latest preview left; none when it turns
+/// pattern tiles alone. The revision moves on every change to the document or its selection. A preview that turns a
+/// selected ruler guide into a path adds that path to the selection, and the selection's box then measures another
+/// angle.
+fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let it = st.interaction.as_ref()?;
+    let (cmd, params) = it.preview.as_ref()?;
+    let (uid, revision) = app.ui.transform_panel.rotate_preview_left?;
+    if cmd != "object.rotate" || params["absolute"] != true || params["objects"] == false || uid != st.uid || revision != st.revision {
+        return None;
+    }
+    params["angle"].as_f64()
+}
+
 /// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
-/// (Alt+Enter turns a copy). With no `presets` the field is plain: no step arrows and no preset list.
+/// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
+/// is plain: no step arrows and no preset list.
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
     let bx = app.selection_box();
-    let angle = bx.as_ref().map_or(0.0, |b| b.angle);
-    let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
+    let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
+    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
@@ -461,23 +491,33 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
         {
             let origin = gesture_origin(app);
             live_transform(app, "object.rotate", json!({"angle": a, "absolute": true, "origin": origin, "copy": copy}), live);
+            if live == Live::Dragging {
+                app.ui.transform_panel.rotate_preview_left = app.session.active().map(|st| (st.uid, st.revision));
+            }
         }
     });
 }
 
-/// Shear is relative: the field rests at 0° and a new value from -359° to 359° shears by it. The field has no minimum,
-/// so `object.shear` checks every value: it refuses ±90°, ±270° and a value outside -359° to 359°, and the status bar
-/// shows its error.
-fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+enum ShearAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// A relative shear field rests at 0°. `object.shear` validates its angles and the status bar shows refusals.
+fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
+    let (label, icon, axis) = match axis {
+        ShearAxis::Horizontal => (tl!("Shear"), Some("dc-shear"), "horizontal"),
+        ShearAxis::Vertical => (tl!("Vertical Shear"), None, "vertical"),
+    };
     let has = app.selection_box().is_some();
-    let Some(out) = angle_field(ui, tl!("Shear"), "dc-shear", 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
+    let Some(out) = angle_field(ui, label, icon, 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         if let Some(a) = *v
             && a != 0.0
         {
             let origin = gesture_origin(app);
-            live_transform(app, "object.shear", json!({"angle": a, "axis": "horizontal", "origin": origin, "copy": copy}), live);
+            live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
         }
     });
 }
@@ -486,7 +526,7 @@ fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, bar: bool) -> TransformFieldsOutput {
     let refi = app.ui.transform_panel.reference_point;
     let mut state = BoxState::from_rect(r);
-    state.pivot = vectorcraft_geom::reference_point(r, refi);
+    state.pivot = craft_geom::reference_point(r, refi);
     let out = fields(app, Some(state), r, panel_groups(), bar).show(ui);
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
@@ -568,8 +608,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     object_fields(app, ui, panel_groups());
     Row::new().show(ui, |ui, _| {
         rotate_field(app, ui, &ANGLE_PRESETS);
-        shear_field(app, ui);
+        shear_field(app, ui, ShearAxis::Horizontal);
     });
+    shear_field(app, ui, ShearAxis::Vertical);
     // Lucide's flip icons are named for their mirror line: flip-vertical-2 draws a vertical
     // line (the left-right flip), flip-horizontal-2 a horizontal one (top-bottom).
     Row::new().show(ui, |ui, _| {

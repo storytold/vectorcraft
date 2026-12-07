@@ -30,7 +30,7 @@ use vectorcraft_color::cms::{self, Intent, ProfileKind, ProofTarget};
 use vectorcraft_engine::cmd::colormgmt::proof_file::{self, EXT};
 use vectorcraft_render::proof;
 
-use super::host::{HeldOptions, open_held_with};
+use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask, ask_while};
 use crate::menus::Node;
@@ -88,7 +88,8 @@ pub fn open(app: &mut VectorcraftApp) {
         ("simulatePaper", FieldValue::Bool(s.simulate_paper)),
         ("simulateBlack", FieldValue::Bool(s.simulate_black)),
     ]);
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, build);
+    let canvas = preview_canvas(app);
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| build(fields, canvas));
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     match open_held_with(app, dialog, |app, result: &ParamResult| confirm(app, &result.fields), options) {
         Some(id) => app.ui.proof_setup = Some(Open { id, opening: Arc::new(()), before, shown: None, sent: None }),
@@ -114,13 +115,13 @@ fn rgb_device(device: &str) -> bool {
     device.starts_with("rgb:")
 }
 
-/// The dialog over the host's values, made again every pass.
-fn build(fields: &mut DialogFields) -> ParamDialog<'_> {
+/// The dialog over the host's values, made again every pass, previewing on `canvas`.
+fn build(fields: &mut DialogFields, canvas: Option<egui::Id>) -> ParamDialog<'_> {
     let footer = vec![
-        (SAVE.to_string(), FooterButton::new(tl!("Save…").to_string(), DialogRole::Other)),
-        (LOAD_BUTTON.to_string(), FooterButton::new(tl!("Load…").to_string(), DialogRole::Other)),
+        (SAVE.to_string(), FooterButton::new(tl!("Save…").to_string(), DialogRole::Other).stays_open(true)),
+        (LOAD_BUTTON.to_string(), FooterButton::new(tl!("Load…").to_string(), DialogRole::Other).stays_open(true)),
     ];
-    ParamDialog::new(KIND, tl!("Proof Setup").to_string(), rows(fields)).values(Bind::bound(fields)).previews(true).extra_buttons(footer)
+    ParamDialog::new(KIND, tl!("Proof Setup").to_string(), rows(fields)).values(Bind::bound(fields)).previews_on(true, canvas).extra_buttons(footer)
 }
 
 /// The rows for the values `fields` hold now.
@@ -298,7 +299,7 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     if let Some(o) = p.as_object_mut() {
         o.remove("proof");
     }
-    if app.host.files().browser_saves() {
+    if app.files_host().files().browser_saves() {
         match proof_file::draft_bytes(&p) {
             Ok(bytes) => {
                 crate::file_asks::save(app, request, bytes, Owner::Free, |app, picked| {
@@ -871,7 +872,9 @@ mod tests {
     fn saving_a_browser_proof_setup_gives_the_file_service_the_draft_bytes() {
         let _view = DefaultProofView::new();
         let (mut app, ctx) = app();
-        let files = scripted(&mut app, ScriptedFiles::held().in_browser());
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        // The web shell installs its browser file service in the window's context only.
+        crate::tests_picks::install_window_files(&mut app, files.clone());
         app.run("ui.proofSetupDialog", json!({})).unwrap();
         for (k, v) in [("intent", json!("saturation")), ("preview", json!(false))] {
             set(&mut app, &ctx, k, v);

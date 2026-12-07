@@ -40,10 +40,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
 use vectorcraft_doc::{NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -478,9 +478,8 @@ impl MoveSnap {
 /// The shift that lands `r` on the grid (a gridline every `step`), on each axis by whichever of its
 /// two edges is nearest a gridline, however far that is. The center does not snap (#1816).
 fn grid_pull(r: Rect, step: f64) -> Vec2 {
-    let pull = |vs: [f64; 2]| {
-        vs.iter().map(|v| vectorcraft_geom::snap::snap_to_grid(*v, step, 0.0) - v).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0)
-    };
+    let pull =
+        |vs: [f64; 2]| vs.iter().map(|v| craft_geom::snap::snap_to_grid(*v, step, 0.0) - v).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
     Vec2::new(pull([r.x0, r.x1]), pull([r.y0, r.y1]))
 }
 
@@ -538,6 +537,7 @@ struct BehindKey {
     scope: Option<NodeId>,
     outline: bool,
     path_only: bool,
+    unfilled_interiors: bool,
     type_path_only: bool,
     skip_guides: bool,
     handles_multiple: bool,
@@ -556,6 +556,7 @@ impl BehindKey {
             scope: cx.isolation,
             outline: opt.outline,
             path_only: opt.path_only,
+            unfilled_interiors: opt.unfilled_interiors,
             type_path_only: opt.type_path_only,
             skip_guides: opt.skip_guides,
             handles_multiple: cx.handles_multiple,
@@ -1552,7 +1553,7 @@ impl Tool for SelectionTool {
         // take the pointer too (on a thin box the centre lies within a handle's reach), and with
         // Cmd/Ctrl held the press selects the object behind instead.
         if near_selected && !m.cmd && hit_center(cx, p, cx.point_tol()).is_some() {
-            return Cursor::Move;
+            return Cursor::SelectionMove;
         }
         // View → Snap to Point: over an anchor a press would grab the object by, the arrow turns
         // hollow.
@@ -1560,11 +1561,11 @@ impl Tool for SelectionTool {
             return Cursor::ArrowHollow;
         }
         if selected_source_hit(cx, p).is_some() {
-            return Cursor::Move;
+            return Cursor::SelectionMove;
         }
         if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
             if selected_under(cx, &h, h.top_object(cx.isolation)).is_some() || m.alt {
-                return Cursor::Move;
+                return Cursor::SelectionMove;
             }
             return Cursor::Arrow;
         }

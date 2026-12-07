@@ -1,9 +1,9 @@
 //! The undo history's memory (#1244): steps keep no lookup tables, unchanged selections are
 //! shared between steps, and past a memory budget the oldest steps go (never the last few).
 
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Node, NodeId};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
@@ -173,6 +173,32 @@ fn an_undo_group_lets_no_other_documents_steps_go_until_it_ends() {
     let lens = undo_lens(&s);
     assert!(lens[0] < before, "the older document's oldest steps went once the scope ended: {lens:?}");
     assert!(history_bytes(&s) <= s.history_budget);
+}
+
+/// A canceled undo group, and a canceled undo scope that joined one, put back an older snapshot:
+/// both advance the document's history restores, as Undo does, and a kept one does not.
+#[test]
+fn canceled_undo_groups_and_scopes_count_as_history_restores() {
+    let mut s = session_with_rects(2);
+    let restores = |s: &Session| s.docs[0].history_restores;
+    s.begin_undo_group();
+    moves(&mut s, 2);
+    s.end_undo_group(false);
+    assert_eq!(restores(&s), 0, "a kept group restores nothing");
+    s.begin_undo_group();
+    moves(&mut s, 2);
+    s.end_undo_group(true);
+    assert_eq!(restores(&s), 1, "a canceled group");
+    s.begin_undo_group();
+    moves(&mut s, 1);
+    let scope = s.begin_undo_scope().unwrap();
+    moves(&mut s, 2);
+    s.end_undo_scope(scope, true);
+    assert_eq!(restores(&s), 2, "a canceled scope that joined the open group");
+    let scope = s.begin_undo_scope().unwrap();
+    s.end_undo_scope(scope, true);
+    assert_eq!(restores(&s), 2, "a canceled scope that made no edit puts back the same snapshot");
+    s.end_undo_group(false);
 }
 
 #[test]

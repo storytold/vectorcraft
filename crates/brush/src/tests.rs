@@ -1,7 +1,7 @@
+use craft_geom::{Affine, BezPath, Point, Rect, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, BezPath, Point, Rect, Vec2, shapes};
 
 use super::*;
 
@@ -21,7 +21,7 @@ fn calli(angle: f64, roundness: f64, size: f64) -> Brush {
 }
 
 fn bounds(nodes: &[Node]) -> Rect {
-    nodes.iter().fold(None, |a, n| vectorcraft_geom::union_opt(a, n.geometric_bounds())).unwrap()
+    nodes.iter().fold(None, |a, n| craft_geom::union_opt(a, n.geometric_bounds())).unwrap()
 }
 
 fn near(a: f64, b: f64, tol: f64) -> bool {
@@ -88,7 +88,7 @@ fn closed_calligraphic_makes_a_ring() {
     let out = stroke_pieces(&Document::new(1.0, 1.0), &calli(0.0, 100.0, 6.0), &bp, &stroke(1.0));
     let pd = out[0].path_data().unwrap();
     assert_eq!(pd.subpaths.len(), 2);
-    let poly_area = |sp: &vectorcraft_geom::SubPath| {
+    let poly_area = |sp: &craft_geom::SubPath| {
         let a = &sp.anchors;
         (0..a.len()).map(|i| a[i].p.x * a[(i + 1) % a.len()].p.y - a[(i + 1) % a.len()].p.x * a[i].p.y).sum::<f64>() / 2.0
     };
@@ -894,7 +894,7 @@ fn trimmed_bristle_strands_read_pressure_where_they_begin() {
         }
         let (_, neutral_width) = start(neutral);
         let expected = 0.5 + x / 80.0;
-        assert!(width / neutral_width > expected - 0.08, "strand at {x}: {width} vs {neutral_width}, expected ratio {expected}");
+        assert!((width / neutral_width - expected).abs() < 0.02, "strand at {x}: {width} vs {neutral_width}, expected ratio {expected}");
         checked = true;
     }
     assert!(checked, "at least one strand begins past the pressure ramp's first eighth");
@@ -1967,7 +1967,8 @@ fn pressure_varies_angle_and_roundness() {
         let b = Brush { name: "r".into(), kind: BrushKind::Calligraphic(vertical.clone()) };
         bounds(&stroke_pieces(&Document::new(1.0, 1.0), &b, &line(0.0, 0.0, 0.0, 100.0), &pressed(vec![(0.0, p), (1.0, p)]))).width()
     };
-    assert!(near(wide(0.0), 0.1, 0.05), "{}", wide(0.0));
+    // Roundness 1% of the 10 pt size.
+    assert!(near(wide(0.0), 0.1, 1e-6), "{}", wide(0.0));
     assert!(near(wide(1.0), 10.0, 0.05), "{}", wide(1.0));
     // The angle turns on past 180°: 170 + 40 is 210°, the nib at 30° (not stopped at 180°).
     let turned = Calligraphic { angle: 170.0, roundness: 10.0, variation: [40.0, 0.0, 0.0], ..c([Pressure, Fixed, Fixed]) };
@@ -2219,7 +2220,10 @@ fn brushes_without_modes_vary_randomly_as_before() {
         serde_json::to_value(Variation::ALL).unwrap(),
         serde_json::json!(["fixed", "random", "pressure", "tilt", "bearing", "rotation", "stylusWheel"])
     );
-    assert!(Variation::ALL.iter().all(|v| Variation::parse(v.id()) == Some(*v) && serde_json::to_value(v).unwrap() == v.id()));
+    let ids: Vec<&str> = Variation::ALL.iter().map(|v| v.id()).collect();
+    assert_eq!(serde_json::to_value(Variation::ALL).unwrap(), serde_json::json!(ids), "saved names are the ids");
+    assert_eq!(Variation::parse("stylusWheel"), Some(Variation::StylusWheel));
+    assert_eq!(Variation::parse("wheel"), None);
     assert!(!Variation::offered(false).contains(&Variation::StylusWheel) && Variation::offered(true).contains(&Variation::StylusWheel));
 }
 
@@ -2227,6 +2231,7 @@ fn brushes_without_modes_vary_randomly_as_before() {
 #[test]
 fn junk_pressure_brushes_draw_finite_art() {
     let bp = preview_path(120.0, 24.0);
+    let mut drawn = 0;
     for (size, var) in [(1e308, 1e308), (-1e308, 1e308), (0.0, -1e308), (f64::MAX, f64::MAX)] {
         for profile in [vec![], vec![(0.0, 2.0), (0.0, -1.0), (5.0, 0.5)], vec![(1.0, 1.0), (0.0, 0.0)]] {
             let out = stroke_pieces(&Document::new(1.0, 1.0), &pressure_calli(size, var), &bp, &pressed(profile));
@@ -2235,8 +2240,10 @@ fn junk_pressure_brushes_draw_finite_art() {
                 all_points(n, &mut pts);
             }
             assert!(pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()), "{size} {var}");
+            drawn += usize::from(!pts.is_empty());
         }
     }
+    assert_eq!(drawn, 12, "brushes that draw");
 }
 
 /// A scatter brush of 10 × 4 pt rectangles whose size goes from `lo` % to `hi` % as `mode` says.
@@ -2313,7 +2320,7 @@ fn art_brush_width_follows_the_pressure() {
         let mut bp = BezPath::new();
         bp.move_to((0.0, 0.0));
         bp.line_to((10.0, 0.0));
-        a.art = Node::path(NodeId(0), vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
+        a.art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0));
     }
     for (st, want) in [(pressed(vec![(0.0, 0.0), (1.0, 0.0)]), 1.0), (pressed(vec![(0.0, 1.0), (1.0, 1.0)]), 6.0), (stroke(1.0), 3.5)] {
         let out = draw(&stroked, &st);
@@ -2860,9 +2867,9 @@ fn pieces_leave_out_what_draws_a_brushed_stroke_by_name() {
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art.clone()) });
         doc.patterns.push(PatternDef::new(name, vec![std::sync::Arc::new(art)]));
     }
-    let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
     let painted = |pattern: &str| {
-        let fill = Paint::Pattern { pattern: pattern.into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let fill = Paint::Pattern { pattern: pattern.into(), xf: craft_geom::Affine::IDENTITY };
         Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::basic(fill, Paint::None, 0.0))
     };
     let art = Node::group(NodeId(0), [instance("plain"), instance("brushed"), painted("plain"), painted("brushed")].map(std::sync::Arc::new).into());
@@ -2879,7 +2886,7 @@ fn pieces_leave_out_what_draws_a_brushed_stroke_by_name() {
         assert_eq!(symbols, ["plain"]);
         let fills: Vec<Paint> =
             children.iter().filter(|c| c.path_data().is_some()).filter_map(|c| c.appearance.fill().map(|f| f.paint.clone())).collect();
-        assert_eq!(fills, [Paint::Pattern { pattern: "plain".into(), xf: vectorcraft_geom::Affine::IDENTITY }, Paint::None]);
+        assert_eq!(fills, [Paint::Pattern { pattern: "plain".into(), xf: craft_geom::Affine::IDENTITY }, Paint::None]);
     }
 }
 
@@ -2898,7 +2905,7 @@ fn pieces_leave_out_a_mask_whose_root_draws_a_brushed_stroke() {
     for (name, art) in [("plain", rect_art(10.0, 4.0)), ("brushed", brushed), ("unresolved", unresolved)] {
         doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
     }
-    let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = |symbol: &str| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
     let masked = |symbol: &str| {
         let mut n = rect_art(10.0, 4.0);
         n.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(symbol), true)));

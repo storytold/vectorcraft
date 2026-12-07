@@ -6,10 +6,10 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use super::{live_paint_covered, painted, picked_colors, proxy_paint, same_in_proxy};
 use crate::{DocState, Session};
@@ -240,6 +240,58 @@ fn the_question_marks_read_only_the_selected_objects() {
     assert_eq!(st.proxy_mixed(None), (true, false));
     assert_eq!(gathered() - read, rects.len() as u64);
     assert!(vectorcraft_doc::tree_walks() - walks <= 1, "one walk for a large selection");
+}
+
+/// How many times this thread read the groups around selected objects for their Live Paint faces
+/// and edges ([`DocState::live_paint_covered_kept`]).
+fn cover_reads() -> usize {
+    crate::doc_state::LIVE_PAINT_COVER_READS.with(Cell::get)
+}
+
+/// After an edit the selection keeps no record of what it holds, and the proxies, the Stroke panel
+/// and the "?" ask on every frame whether its objects lie in a Live Paint group. They read the
+/// objects' groups once for each version of the document and selection, not once for each question.
+/// A Live Paint group selected with one of its faces still counts the face with its group.
+#[test]
+fn live_paint_faces_are_looked_for_once_per_document_version() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let ids: Vec<NodeId> = (0..20).map(|i| rect(&mut s, 10.0 + 30.0 * f64::from(i), "#ff0000", "#000000")).collect();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    assert!(s.active().unwrap().selection_paints().is_none(), "the edit leaves the selection without a record");
+    let ask = |s: &Session| {
+        for _ in 0..3 {
+            s.proxy_paints();
+            s.shown_stroke();
+            s.proxy_mixed();
+            s.active().unwrap().stroke_mixed();
+        }
+    };
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "one read for this version of the document");
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "an edit reads them again, once");
+    s.execute("select.set", &json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let before = cover_reads();
+    ask(&s);
+    assert_eq!(cover_reads() - before, 1, "another selection reads them again, once");
+
+    // A Live Paint group with one of its edges selected too: the edge counts with its group on every ask.
+    s.execute("livePaint.make", &json!({"ids": [ids[2].0, ids[3].0]})).unwrap();
+    let group = s.active().unwrap().selection.objects[0];
+    let edge = vectorcraft_tools::builder::edges(s.active().unwrap().doc.node(group).unwrap())[0].id;
+    s.execute("select.set", &json!({"ids": [group.0, edge.0]})).unwrap();
+    let st = s.active().unwrap();
+    let covered = live_paint_covered(&st.doc, &st.selection.objects);
+    assert!(covered.contains(&edge));
+    for _ in 0..2 {
+        assert_eq!(st.selection_live_paint_covered(&st.selection.objects), covered);
+    }
 }
 
 /// Random selections of a document with nested groups answer as a walk does.

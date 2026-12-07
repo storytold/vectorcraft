@@ -2855,6 +2855,9 @@ digits	Hindi	Hindi
 	No document open	Không có tài liệu nào đang mở
 	No document open.	Không có tài liệu nào đang mở.
 	No filter plug-ins installed	Không có plug-in lọc được cài đặt
+	No panel plug-ins installed	Không có plug-in bảng được cài đặt
+	This plug-in is no longer installed.	Plug-in này không còn được cài đặt.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Tệp lớn hơn 4 MiB, mức tối đa mà một bảng plug-in nhận được.
 	No fonts are available.	Không có phông chữ nào.
 	No gradient swatches	Không có mẫu chuyển sắc
 	No graphic styles	Không có kiểu đồ họa
@@ -3257,6 +3260,8 @@ diagnostics	ui	giao diện
 	Append adds the default set after the current sets instead.	Nối thêm sẽ thêm bộ mặc định vào sau các bộ hiện tại.
 	Append	Nối thêm
 	Plug-in Info	Thông tin plug-in
+	Plug-in Panel	Bảng plug-in
+	Plug-in Panel Event	Sự kiện bảng plug-in
 	Plug-ins	Plug-in
 	Plug-in…	Phần bổ trợ…
 	Point Sample	Mẫu điểm
@@ -5470,6 +5475,7 @@ theme	Appearance	Giao diện
 @msg	a drag or an undo group is open; finish it before running a script	đang có thao tác kéo hoặc nhóm hoàn tác; hãy hoàn thành trước khi chạy tập lệnh
 @msg	the script left a document that cannot be kept	tập lệnh để lại một tài liệu không thể giữ
 @msg	the script is no longer in the Scripts folder	tập lệnh không còn trong thư mục Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Tập lệnh yêu cầu tắt cảnh báo hiển thị trước khi chạy một tập lệnh được chọn bằng Tệp › Script › Script khác… Các tập lệnh được chọn sau đó sẽ chạy mà không có cảnh báo. Tắt cảnh báo?
 	Some scripts were not listed	Một số tập lệnh không được liệt kê
 	The Scripts folder cannot be read	Không thể đọc thư mục Scripts
 	Loading scripts…	Đang tải tập lệnh…
@@ -5615,6 +5621,8 @@ liquify-list-end	{0}, {1}	{0} và {1}
 @msg	there is no script engine named {name}	không có bộ máy tập lệnh nào tên {name}
 @msg	`answers` must be a list of answers	`answers` phải là một danh sách câu trả lời
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` có hơn {MAX_ANSWERS} câu trả lời
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	đã có {MAX_WAITING} sự kiện bảng tập lệnh đang chờ; sự kiện này không được giữ lại
+@msg	The list's items changed before the choice was taken	Các mục của danh sách đã thay đổi trước khi lựa chọn được nhận
 @msg	`answers` is larger than 1 MiB	`answers` lớn hơn 1 MiB
 @msg	must be an object with `kind` and `value`	phải là một đối tượng có `kind` và `value`
 @msg	must have exactly `kind` and `value`	phải có đúng `kind` và `value`
