@@ -13,6 +13,13 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_param(p, "label").unwrap_or("Batch").to_string();
     // The active artboard the app passes, for the steps that act on it.
     let artboard = p.get("artboard").and_then(Value::as_u64);
+    // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
+    // journal entry keeps it, so a replay skips the same files.
+    let no_files = match p.get("fileAccess") {
+        None | Some(Value::Null | Value::Bool(true)) => None,
+        Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
+        Some(_) => return Err(bad("command.batch", "`fileAccess` must be true or false")),
+    };
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
     // Concept to Vector jobs).
@@ -38,7 +45,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
-    let r = run_steps(s, &label, artboard, &mut cmds, &mut grouped);
+    let r = crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, artboard, &mut cmds, &mut grouped));
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {

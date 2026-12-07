@@ -30,6 +30,7 @@ pub mod confirm;
 pub mod corners;
 pub mod curvature_circle_options;
 pub mod custom_dictionary;
+pub mod cut;
 pub mod dimension;
 mod document_setup;
 mod duotone;

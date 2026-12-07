@@ -4,7 +4,7 @@ use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
 #[cfg(not(target_arch = "wasm32"))]
 use super::dirs::confined_font_dirs;
-use super::dirs::{RegisteredFonts, system_catalog};
+use super::dirs::system_catalog;
 use super::face::{BUNDLED, FontBytes, FontFace, Instances};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SysFallback;
@@ -32,14 +32,14 @@ impl FontDb {
     /// A database holding the bundled fonts, whose system font scan reads `font_dirs` (folders,
     /// read with their subfolders, and font files) and nothing else.
     pub fn with_font_dirs(font_dirs: Vec<PathBuf>) -> Self {
-        Self::new((font_dirs_catalog(font_dirs), None))
+        Self::new(font_dirs_catalog(font_dirs))
     }
 
     /// [`FontDb::with_font_dirs`] whose every scan also calls `lister` before it reads a folder,
     /// for tests that hold a scan until they let it go on.
     #[cfg(test)]
     pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
-        Self::new((font_dirs_catalog(font_dirs).with_lister(lister), None))
+        Self::new(font_dirs_catalog(font_dirs).with_lister(lister))
     }
 
     /// Same scan paths as [`FontDb::global`] (platform lister and font folders), for tests.
@@ -48,15 +48,7 @@ impl FontDb {
         Self::new(system_catalog())
     }
 
-    /// [`FontDb::for_system_scan_test`] as with a complete platform lister
-    /// ([`super::set_platform_font_files_complete`]): the scan does not ask the platform's font service.
-    /// Its lister lists no platform files, so another test's process-wide lister does not change what it scans.
-    #[cfg(test)]
-    pub(crate) fn for_complete_lister_scan_test() -> Self {
-        Self::new(super::dirs::system_catalog_with(false, Vec::new))
-    }
-
-    fn new((catalog, registered): (Catalog, Option<Arc<RegisteredFonts>>)) -> Self {
+    fn new(catalog: Catalog) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         catalog.set_confined_dirs(confined_font_dirs());
         let mut faces = Vec::new();
@@ -78,7 +70,6 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
-            registered,
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -162,7 +153,7 @@ impl FontDb {
     }
 
     /// [`FontDb::generation`] without a loan's: the database's count and its catalog's.
-    pub(super) fn own_generation(&self) -> u64 {
+    pub(crate) fn own_generation(&self) -> u64 {
         // Both count up from 0, so their sum moves whenever either does.
         self.generation.load(Ordering::Relaxed).wrapping_add(self.catalog.generation())
     }
@@ -423,61 +414,16 @@ impl FontDb {
     }
 
     /// Whether fonts were installed or removed since the last scan (a font folder it read
-    /// changed, a new one is to be read, or on Windows the registry's font list changed), for
-    /// [`FontDb::load_system_fonts`] to catalog them. Costs a look at each folder the scan read,
-    /// not a scan. `false` before the first scan and on wasm.
+    /// changed, or a new one is to be read), for [`FontDb::load_system_fonts`] to catalog them.
+    /// Costs a look at each folder the scan read, not a scan. `false` before the first scan and on
+    /// wasm.
     pub fn installed_fonts_changed(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        let folders = self.catalog.installed_fonts_changed();
-        #[cfg(target_arch = "wasm32")]
-        let folders = false;
-        // No catalog leaves the registry to the database on wasm, where the font service is on.
-        folders || (self.catalog.is_ready() && self.registered.as_ref().is_some_and(|r| r.changed()))
-    }
-
-    /// Rescans the catalog when [`FontDb::installed_fonts_changed`] says so, registry included.
-    /// Returns whether it rescanned. One look of [`FontDb::watch`].
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn rescan_if_installed_fonts_changed(&self) -> bool {
-        let changed = self.installed_fonts_changed();
-        if changed {
-            self.catalog().rescan();
+        {
+            self.catalog.installed_fonts_changed()
         }
-        changed
-    }
-
-    /// Looks for installed and removed fonts every `interval` on a thread of its own, with
-    /// [`FontDb::installed_fonts_changed`], which also compares the registry's fonts when the
-    /// catalog's own check leaves them out. When they changed, it rescans the catalog and calls
-    /// `on_change`. Stops when the returned [`FontWatch`] is dropped.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn watch(&'static self, interval: std::time::Duration, on_change: impl Fn() + Send + 'static) -> FontWatch {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let _ = std::thread::Builder::new().name("font-db-watch".into()).spawn(move || {
-            loop {
-                std::thread::sleep(interval);
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                if self.rescan_if_installed_fonts_changed() {
-                    on_change();
-                }
-            }
-        });
-        FontWatch { stop }
-    }
-}
-
-/// Stops a `FontDb::watch` when dropped.
-#[must_use = "dropping a FontWatch stops it"]
-pub struct FontWatch {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Drop for FontWatch {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        #[cfg(target_arch = "wasm32")]
+        false
     }
 }
 

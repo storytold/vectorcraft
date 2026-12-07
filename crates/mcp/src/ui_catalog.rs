@@ -1255,6 +1255,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} open Saturate for the selection (dialog `saturate`, fields `intensity` −100..100, `preview`): previews live, OK runs edit.colors.saturate as one undo step",
     ),
     (
+        "window.pluginPanel",
+        "Plug-in Panel",
+        "",
+        "{id: a panel plug-in (plugin.list kind panel)} show the plug-in's panel as window.panel does (panel id `plugin:<id>`, which window.panel.* moves, docks and closes): floating the first time, else where it was, with its group when they were hidden together; one that shows is left be; refused in Presentation Mode. Window › Plug-ins lists them as window.panel {panel, toggle: true} items, which also hide them. Drawn for the first time since it opened (closed or hidden, it forgets what it showed), it sends the plug-in an open event (plugin.panelEvent) and shows its answer; its buttons, checkboxes, dropdowns and committed fields send events of their own → {open: id, panel}",
+    ),
+    (
         "ui.proofSetupDialog",
         "Customize…",
         "",
@@ -1811,6 +1817,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Find Linked Files in Folder…",
         "",
         "{folder?, ids?: [image or placed document ids]} the Links panel's Find in Folder…: asks for a folder (or takes folder), then opens Find Linked Files (dialog `findLinks`) looking in it and its subfolders for the files of linked objects `ids` (default: the selected linked images and placed documents, else every missing file; links.findFiles). An error when there is nothing to look for. Disabled where there is no folder picker (the web)",
+    ),
+    (
+        "ui.cutDialog",
+        "Cut…",
+        "",
+        "{} open Cut for the selected paths (dialog `cut`), over the settings of its last Export Cut File or Dry Run. Fields: machine (a cut.machines id), language, tool, toolSpeed?, toolForce?, bladeOffset? (each shown only where the machine's language sets it; left out, toolSpeed and toolForce are set on the machine's panel, and a Silhouette job with a blade, not a pen, writes a blade offset of 0.9 mm), passes, overcut, origin (corner|center), positionX and positionY (mm from the media's top-left corner), scale (%), rotation (degrees), mirrorHorizontal, mirrorVertical, copies, columns? (left out: one row), spacing (mm), mediaWidth? and mediaLength? (left out: the machine's). Choosing a machine loads its tool settings from the last time it was used. The dialog draws the toolpaths on the media from cut.preview each time a field, the selection or the document changes, with the path count, lengths, time at 100 mm/s, warnings and the reason a setting is refused. OK (Export Cut File) asks where to save and runs cut.export; Dry Run (ui.cutDryRun) shows the program as text, its first 500 lines and then how many more lines it has; Send is not available yet. Each of OK and Dry Run remembers the settings, the tool settings under the machine",
+    ),
+    (
+        "ui.cutDryRun",
+        "Dry Run",
+        "",
+        "{} the open Cut dialog's Dry Run: runs cut.dryRun with its fields, shows the program's lines in the dialog and remembers the settings as OK does; nothing is written or sent → cut.dryRun's reply; an error when Cut is not open or a setting is refused",
     ),
     (
         "ui.packageDialog",

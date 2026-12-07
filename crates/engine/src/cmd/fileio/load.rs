@@ -472,8 +472,13 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
             let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
-            // Relative links are found in the SVG's folder (when `name` is a path).
-            let folder = std::path::Path::new(name).parent().map(|f| f.to_string_lossy()).filter(|f| !f.is_empty()).map(|f| absolute_path(&f));
+            // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
+            let file = opts.path.as_deref().map(absolute_path);
+            let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
+                .parent()
+                .map(|f| f.to_string_lossy())
+                .filter(|f| !f.is_empty())
+                .map(|f| absolute_path(&f));
             restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
         }
         "pdf" | "ai" | "ait" => {
@@ -571,9 +576,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             }
             read
         }
-        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to.
+        // A DWG drawing (or template) is read as the DXF craft-dwg converts it to. External
+        // references are found from the drawing's folder (when it has a path).
         "dxf" | "dwg" | "dwt" => {
-            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf)?;
+            let (doc, warnings) = super::dxfimport::import(bytes, &opts.dxf, opts.path.as_deref())?;
             (doc, warnings, false)
         }
         "emf" | "wmf" => {
@@ -836,7 +842,7 @@ pub fn read_for_open_asking(
     low_res_proxy_eps: bool,
     ask: bool,
 ) -> Result<ReadFile> {
-    let opts = LoadOptions::from_params("document.open", p)?;
+    let opts = LoadOptions { path: path.clone(), ..LoadOptions::from_params("document.open", p)? };
     let choice = crate::cmd::colormgmt::ProfileChoice::param(p, "document.open")?;
     let (loaded, color_mode) = if opts.link_pages {
         (linked_pages(name, bytes, path.as_deref(), &opts)?, None)
@@ -1427,7 +1433,7 @@ pub fn texture_image(bytes: &[u8]) -> Result<String> {
 
 /// An image's encoded `bytes`, `width` × `height` pixels, ready to embed, with the clipping path a
 /// PNG or TIFF made from a PSD or PSB file keeps ([`image_clip`]).
-fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, u32), ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     if width == 0 || height == 0 {
         return Err(err("the image is empty"));
     }
@@ -1461,10 +1467,26 @@ fn png_with_clip(mut img: RasterImage, clip: Option<vectorcraft_geom::PathData>)
 /// space; `None` for other images, and for a text chunk longer than [`MAX_PNG_CLIP`] or a path
 /// past [`vectorcraft_geom::path::MAX_READ_ANCHORS`]. Reads only the chunks before the image data.
 pub(crate) fn png_clip(png: &[u8]) -> Option<vectorcraft_geom::PathData> {
+    png_text_clip(png, CLIP_KEYWORD)
+}
+
+/// The keyword of the PNG text chunk in which a linked DCS image's preview keeps the clipping path
+/// of its file ([`preview_with_clip`]), drawn under the nonzero rule. Place and Open do not read it.
+const DCS_CLIP_KEYWORD: &str = "VectorCraft DCS clip";
+
+/// The clipping path a linked DCS image's preview keeps ([`preview_with_clip`]), in the file's
+/// pixel space, while `blob` is that preview; `None` for other images, and past the limits
+/// [`png_clip`] reads within.
+pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData> {
+    (blob.is_proxy() && blob.mime == "image/png").then(|| png_text_clip(&blob.bytes, DCS_CLIP_KEYWORD)).flatten()
+}
+
+/// The clipping path in PNG `png`'s text chunk of `keyword`, as [`png_clip`] reads it.
+fn png_text_clip(png: &[u8], keyword: &str) -> Option<vectorcraft_geom::PathData> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
-    let keyword = [CLIP_KEYWORD.as_bytes(), &[0]].concat();
+    let keyword = [keyword.as_bytes(), &[0]].concat();
     let json = super::ppi::png_chunks(png)
         .take_while(|(ty, _)| *ty != b"IDAT")
         .find_map(|(ty, data)| data.strip_prefix(keyword.as_slice()).filter(|_| ty == b"tEXt"))?;
@@ -1500,15 +1522,21 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
 }
 
 /// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
-/// text chunk of the preview PNG as [`png_with_clip`] writes it: a document saved without its
-/// linked files holds the preview alone, and the Links commands then still know a clip group of
-/// that path as the file's. Unchanged without a preview or a clipping path.
+/// text chunk of the preview PNG as [`png_with_clip`] writes it, or the clipping path of the DCS
+/// file it was read from ([`ImageBlob::separated_clip`]), in a text chunk of
+/// [`DCS_CLIP_KEYWORD`]: a document saved without its linked files holds the preview alone, and
+/// the Links commands then still know a clip group of that path as the file's. Unchanged without a
+/// preview or a clipping path, and for a preview that keeps the path already.
 pub(crate) fn preview_with_clip(mut blob: ImageBlob) -> ImageBlob {
-    let Some(proxy) = blob.proxy.clone().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes) && png_clip(p).is_none()) else { return blob };
-    let Some(json) = image_clip(&blob).and_then(|clip| serde_json::to_string(&clip).ok()).filter(|j| j.len() <= MAX_PNG_CLIP) else {
+    let Some(proxy) = blob.proxy.clone().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
+    let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c))) else {
         return blob;
     };
-    let png = vectorcraft_render::encode::png::with_text(proxy.to_vec(), &[(CLIP_KEYWORD, json.into())]);
+    if png_text_clip(&proxy, keyword).is_some() {
+        return blob;
+    }
+    let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return blob };
+    let png = vectorcraft_render::encode::png::with_text(proxy.to_vec(), &[(keyword, json.into())]);
     blob.proxy = Some(std::sync::Arc::new(png));
     blob
 }

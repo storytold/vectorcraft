@@ -207,11 +207,24 @@ pub(crate) struct Reselect {
     pub(crate) user: vectorcraft_doc::Selection,
 }
 
+/// Drawing and reference conversions kept until a pending Place read finishes.
+pub(crate) struct ConversionHolds {
+    pub(crate) _drawing: Option<vectorcraft_cad::dwg::Held>,
+    pub(crate) _references: Vec<vectorcraft_cad::dwg::Held>,
+}
+
 #[cfg(test)]
 impl Pending {
     /// Does this entry keep a DWG drawing's conversion?
     pub(crate) fn holds_conversion(&self) -> bool {
-        self._keep.as_ref().is_some_and(|keep| keep.is::<vectorcraft_cad::dwg::Held>())
+        self._keep.as_ref().is_some_and(|keep| {
+            keep.is::<vectorcraft_cad::dwg::Held>()
+                || keep.downcast_ref::<ConversionHolds>().is_some_and(|holds| holds._drawing.is_some() || !holds._references.is_empty())
+        })
+    }
+
+    pub(crate) fn held_reference_count(&self) -> usize {
+        self._keep.as_ref().and_then(|keep| keep.downcast_ref::<ConversionHolds>()).map_or(0, |holds| holds._references.len())
     }
 }
 
@@ -589,15 +602,20 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             let current = Insertion::of(app);
             let insertion = insertion.or_now(current.as_ref(), app, false);
             insertion.clone().set(app);
-            let r = app.session.place_read(*read).map(|_| ()).map_err(|e| e.to_string());
+            let r = app.session.place_read(*read).map(|r| warnings(&r)).map_err(|e| e.to_string());
             if let Some(current) = current {
                 current.restore_changed(&insertion, app);
             }
             r
         }
-        Ok(Read::Queue(read, asks)) => {
-            app.session.place_queue_read(read).map(|r| crate::place::show_thumbnails(app, &r, asks)).map_err(|e| e.to_string())
-        }
+        Ok(Read::Queue(read, asks)) => app
+            .session
+            .place_queue_read(read)
+            .map(|r| {
+                crate::place::show_thumbnails(app, &r, asks);
+                vec![]
+            })
+            .map_err(|e| e.to_string()),
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Err(e) => Err(e),
     };
@@ -611,8 +629,23 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     match r {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
-        Ok(()) => {}
+        // What didn't come in (a referenced drawing that went missing after its preview).
+        Ok(warnings) => report_warnings(app, warnings),
     }
+}
+
+/// Show the `warnings` of a place in the status bar: the first, with how many there are, and all
+/// of them in the status bar's hover ([`crate::io::show_with_notes`]). A place without warnings
+/// shows nothing.
+pub(crate) fn report_warnings(app: &mut VectorcraftApp, warnings: Vec<String>) {
+    let Some(first) = warnings.first() else { return };
+    let status = crate::i18n::msg_n(warnings.len() as u64, "Placed with {n} note: {first}", "Placed with {n} notes: {first}", &[("first", first)]);
+    crate::io::show_with_notes(app, status, warnings);
+}
+
+/// The `warnings` of a `file.place` result.
+pub(crate) fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 /// Restore the user's selection while the selection Replace made is unchanged and the user's objects
