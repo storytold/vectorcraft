@@ -4705,6 +4705,47 @@ fn start_typing(app: &mut VectorcraftApp, ctx: &egui::Context) -> u64 {
     app.session.active().unwrap().selection.objects[0].0
 }
 
+/// With every pass taking 0.3 s, T tapped once chooses the Type tool for good: its release reaches the app in
+/// the pass after its press. A click on the canvas then starts point type and the keys type into it, also when
+/// T's release and the click's press come in one pass.
+#[test]
+fn a_tapped_type_tool_key_keeps_the_type_tool_when_each_pass_is_slow() {
+    use egui::Event;
+    for release_with_press in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<Event>| {
+            time += 0.3;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 200.0));
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let [down, up] = tap(egui::Key::T);
+        frame(&mut app, vec![Event::PointerMoved(at), down, Event::Text("t".into())]);
+        if release_with_press {
+            frame(&mut app, vec![up, button(true)]);
+        } else {
+            frame(&mut app, vec![up]);
+            frame(&mut app, vec![button(true)]);
+        }
+        frame(&mut app, vec![button(false)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_id(), "type", "release with the press: {release_with_press}");
+        let id = app.session.tool_options()["editing"].as_u64().expect("the click starts point type");
+        frame(&mut app, vec![Event::Text("X".into())]);
+        assert_eq!(plain(&app, id), "X", "release with the press: {release_with_press}");
+    }
+}
+
 #[test]
 fn the_canvas_type_editor_uses_the_interface_language() {
     use crate::i18n::LangExt as _;
