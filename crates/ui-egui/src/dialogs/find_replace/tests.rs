@@ -675,18 +675,20 @@ fn params_texts_match_what_ui_inspect_lists() {
 
 /// While a dialog over Find and Replace closes with the app's accepted answer at the next pass, a confirm, a cancel and
 /// a set with an `action` answer are refused: the dialog over it keeps that answer, and Find and Replace stays open
-/// with its `action` as it was. Each request goes to a dialog of its own.
+/// with its `action` as it was. A set without an `action` still sets the field. None of them runs a search. Each
+/// request goes to a dialog of its own.
 #[test]
 fn an_accepted_dialog_over_it_holds_back_its_answers() {
     use craft::ui::dialog::HeldOk;
     use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
 
     let mut wrong = Vec::new();
-    for (method, params) in [
-        ("ui.dialog.cancel", json!({"dialog": "top"})),
-        ("ui.dialog.confirm", json!({"dialog": "top"})),
-        ("ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "done", "action": "cancel"})),
-        ("ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "done", "action": "confirm"})),
+    for (method, params, answers) in [
+        ("ui.dialog.cancel", json!({"dialog": "top"}), true),
+        ("ui.dialog.confirm", json!({"dialog": "top"}), true),
+        ("ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "done", "action": "cancel"}), true),
+        ("ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "done", "action": "confirm"}), true),
+        ("ui.dialog.set", json!({"dialog": "top", "field": "find", "value": "dog"}), false),
     ] {
         let (app, _) = app_with(&["cat"]);
         let mut p = Panel::new(app, draw);
@@ -704,12 +706,14 @@ fn an_accepted_dialog_over_it_holds_back_its_answers() {
         }
         assert_eq!(dialogs.with(|h| h.held_state(over)), Some(HeldOk::Accepted), "the app accepted the OK");
 
+        let searched = p.app().ui.last_find.clone();
         let r = control(&p, method, params.clone());
         let kept = dialogs.with(|h| h.held_state(over)) == Some(HeldOk::Accepted);
         let refused = r.as_ref().is_err_and(|e| e.contains("accepted answer"));
-        if !refused || !kept || !is_open(&p) || listed_action(&p) != json!("find") {
+        let as_expected = if answers { refused && listed_action(&p) == json!("find") } else { r.is_ok() && field(&p, "find") == json!("dog") };
+        if !as_expected || !kept || !is_open(&p) || p.app().ui.last_find != searched {
             wrong.push(format!("{method} {params}: {r:?}, the dialog over it keeps its answer: {kept}"));
         }
     }
-    assert!(wrong.is_empty(), "answered while a dialog over it closes: {wrong:#?}");
+    assert!(wrong.is_empty(), "not as expected while a dialog over it closes: {wrong:#?}");
 }
