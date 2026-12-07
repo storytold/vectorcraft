@@ -834,6 +834,27 @@ fn a_renderer_measures_a_placed_documents_art_again_once_its_file_is_read() {
     }
 }
 
+#[test]
+fn artboard_bounds_refresh_a_transformed_pathfinder_layer_once_its_placed_file_is_read() {
+    let _serial = serial();
+    let mut d = doc_with("artboard-read-later-transform", b"tall artboard clipped");
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 300}),
+        visible: true,
+    });
+    // The unread box ends at y 350 after the move; the file's united art reaches y 390.
+    let board = Rect::new(15.0, 365.0, 25.0, 385.0);
+    let mut renderer = Renderer::new();
+    assert!(renderer.art_bounds_on(&d, board).is_none(), "the unread placed box does not reach the artboard");
+    d.with_placed_art();
+    let fresh = crate::encode::art_bounds_on(&d, board);
+    assert!(fresh.is_some(), "the file's art reaches the artboard once read");
+    assert_eq!(renderer.art_bounds_on(&d, board), fresh, "the same renderer measures the newly read art");
+}
+
 /// A renderer that measured a group whose Add effect unites a placed document measures it again
 /// when a plug-in used in the file is installed: the plug-in turns the file's square into a
 /// triangle that reaches below the box (10, 10)–(90, 50), and a view 60 points lower, which shows

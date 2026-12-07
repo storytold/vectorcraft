@@ -94,6 +94,7 @@ impl Renderer {
             measured_budget: lru::MEASURED_BUDGET,
             measuring: false,
             pass_bounds: PtrMap::default(),
+            pass_pieces: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]

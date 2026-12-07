@@ -366,6 +366,274 @@ fn artboard_bounds_test_a_transformed_pathfinder_layers_members_and_result_piece
     assert!(gap.is_none(), "an artboard in the gap between the layer's pieces has no art bounds: {gap:?}");
     let first = renderer.art_bounds_on(&d, Rect::new(0.0, 0.0, 50.0, 100.0));
     assert!(first.is_some_and(|b| b.x1 <= 100.0), "an artboard over the first rectangle leaves out the distant second rectangle: {first:?}");
+    let below = renderer.art_bounds_on(&d, Rect::new(0.0, 110.0, 50.0, 200.0));
+    assert!(
+        below.is_some_and(|b| b.x1 <= 100.0 && (b.y1 - 130.0).abs() < 1e-6),
+        "an artboard over only the moved part of the first piece takes in that piece where the layer draws it: {below:?}"
+    );
+}
+
+#[test]
+fn artboard_bounds_test_a_copied_pathfinder_layers_members_and_result_pieces_separately() {
+    let mut d = Document::new(600.0, 300.0);
+    let l = d.layers[0].id;
+    for (i, (x0, x1)) in [(0.0, 50.0), (500.0, 600.0)].into_iter().enumerate() {
+        let r = Node::path(d.alloc_id(), rect(Rect::new(x0, 0.0, x1, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.insert(Some(l), i, r).unwrap();
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 200, "copies": 1}),
+        visible: true,
+    });
+    let gap_rect = Rect::new(200.0, 0.0, 300.0, 300.0);
+    let copy_rect = Rect::new(0.0, 200.0, 50.0, 300.0);
+    let gap = crate::encode::art_bounds_on(&d, gap_rect);
+    assert!(gap.is_none(), "an artboard between the original and copied pieces has no art bounds: {gap:?}");
+    let first_copy = crate::encode::art_bounds_on(&d, copy_rect);
+    assert!(
+        first_copy.is_some_and(|b| b.x1 <= 100.0 && b.y0 >= 200.0),
+        "an artboard over the first rectangle's copy takes in only that copy: {first_copy:?}"
+    );
+    let mut renderer = Renderer::new();
+    let gap = renderer.art_bounds_on(&d, gap_rect);
+    assert!(gap.is_none(), "the renderer finds no art bounds between the original and copied pieces: {gap:?}");
+    let first_copy = renderer.art_bounds_on(&d, copy_rect);
+    assert!(first_copy.is_some_and(|b| b.x1 <= 100.0 && b.y0 >= 200.0), "the renderer takes in only the first rectangle's copy: {first_copy:?}");
+}
+
+#[test]
+fn artboard_bounds_test_a_copied_pathfinder_sublayers_members_and_result_pieces_separately() {
+    let mut d = Document::new(600.0, 320.0);
+    let l = d.layers[0].id;
+    let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(1));
+    let sub = sublayer.id;
+    sublayer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    sublayer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 200, "copies": 1}),
+        visible: true,
+    });
+    d.insert(Some(l), 0, sublayer).unwrap();
+    for (i, (x0, x1)) in [(0.0, 50.0), (500.0, 600.0)].into_iter().enumerate() {
+        let r = Node::path(d.alloc_id(), rect(Rect::new(x0, 0.0, x1, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.insert(Some(sub), i, r).unwrap();
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    // Trap keeps the sublayer, and the outer Transform moves its evaluated placement groups.
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 10}),
+        visible: true,
+    });
+    let gap_rect = Rect::new(200.0, 0.0, 300.0, 320.0);
+    let copy_rect = Rect::new(0.0, 210.0, 50.0, 310.0);
+    let only_first_copy = |b: Rect| b.x0 >= copy_rect.x0 && b.x1 <= copy_rect.x1 && b.y0 >= copy_rect.y0 && b.y1 <= copy_rect.y1;
+    let gap = crate::encode::art_bounds_on(&d, gap_rect);
+    assert!(gap.is_none(), "an artboard between the sublayer's original and copied pieces has no art bounds: {gap:?}");
+    let first_copy = crate::encode::art_bounds_on(&d, copy_rect);
+    assert!(first_copy.is_some_and(only_first_copy), "an artboard over the first rectangle's copy takes in only that copy: {first_copy:?}");
+    let mut renderer = Renderer::new();
+    let gap = renderer.art_bounds_on(&d, gap_rect);
+    assert!(gap.is_none(), "the renderer finds no art bounds between the sublayer's original and copied pieces: {gap:?}");
+    let first_copy = renderer.art_bounds_on(&d, copy_rect);
+    assert!(first_copy.is_some_and(only_first_copy), "the renderer takes in only the first rectangle's copy: {first_copy:?}");
+}
+
+#[test]
+fn artboard_bounds_leave_out_unpainted_divide_pieces_in_a_moved_evaluated_sublayer() {
+    let mut d = Document::new(400.0, 300.0);
+    let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
+    let mut clipped = Arc::unwrap_or_clone(children[0].clone());
+    let unpainted = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
+    clipped.children_mut().unwrap().push(unpainted);
+    let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(1));
+    let sub = sublayer.id;
+    sublayer.children_mut().unwrap().push(Arc::new(clipped));
+    sublayer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, sublayer).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    // Trap retains the sublayer, and Transform moves its evaluated Divide pieces.
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 200}),
+        visible: true,
+    });
+    let art = crate::effects::evaluate_container(Some(&d), &d.layers[0]).unwrap();
+    let evaluated = art.children().unwrap().iter().find(|c| c.id == sub).unwrap();
+    assert!(matches!(evaluated.kind, NodeKind::Layer { template: false, clip: false, .. }) && evaluated.visible);
+    assert!(!crate::effects::has_pathfinder(evaluated), "the retained sublayer's Divide is already evaluated");
+    let empty_rect = Rect::new(280.0, 200.0, 380.0, 300.0);
+    let inside_board = |b: Rect| b.x0 >= empty_rect.x0 && b.x1 <= empty_rect.x1 && b.y0 >= empty_rect.y0 && b.y1 <= empty_rect.y1;
+    assert!(
+        evaluated.children().unwrap().iter().any(|c| !crate::bounds::result_piece_paints(c) && c.geometric_bounds().is_some_and(inside_board)),
+        "the evaluated sublayer retains an unpainted piece inside the moved artboard"
+    );
+    let on = crate::encode::art_bounds_on(&d, empty_rect);
+    assert!(on.is_none(), "an artboard over only the sublayer's moved unpainted Divide piece has no art bounds: {on:?}");
+    let on = Renderer::new().art_bounds_on(&d, empty_rect);
+    assert!(on.is_none(), "the renderer leaves out the sublayer's moved unpainted Divide piece: {on:?}");
+}
+
+#[test]
+fn artboard_bounds_leave_out_unpainted_divide_pieces_in_a_moved_evaluated_group() {
+    let mut d = Document::new(400.0, 300.0);
+    let NodeKind::Group { children, .. } = add_over_clip(&mut d, 50.0).kind else { panic!("a group") };
+    let mut clipped = Arc::unwrap_or_clone(children[0].clone());
+    let unpainted = path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero);
+    clipped.children_mut().unwrap().push(unpainted);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    let g = group.id;
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    // Trap retains the group, and Transform moves its evaluated Divide pieces.
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 200}),
+        visible: true,
+    });
+    let art = crate::effects::evaluate_container(Some(&d), &d.layers[0]).unwrap();
+    let evaluated = art.children().unwrap().iter().find(|c| c.id == g).unwrap();
+    assert!(matches!(evaluated.kind, NodeKind::Group { clip: false, .. }) && evaluated.visible);
+    assert_ne!(evaluated.id, art.id, "the retained group is an authored object");
+    assert!(!crate::effects::has_pathfinder(evaluated), "the retained group's Divide is already evaluated");
+    assert!(!crate::fx::has_object_fx(evaluated), "the retained group has no remaining object effects");
+    let empty_rect = Rect::new(280.0, 200.0, 380.0, 300.0);
+    let inside_board = |b: Rect| b.x0 >= empty_rect.x0 && b.x1 <= empty_rect.x1 && b.y0 >= empty_rect.y0 && b.y1 <= empty_rect.y1;
+    assert!(
+        evaluated.children().unwrap().iter().any(|c| !crate::bounds::result_piece_paints(c) && c.geometric_bounds().is_some_and(inside_board)),
+        "the evaluated group retains an unpainted piece inside the moved artboard"
+    );
+    let on = crate::encode::art_bounds_on(&d, empty_rect);
+    assert!(on.is_none(), "an artboard over only the group's moved unpainted Divide piece has no art bounds: {on:?}");
+    let mut renderer = Renderer::new();
+    let on = renderer.art_bounds_on(&d, empty_rect);
+    assert!(on.is_none(), "the renderer leaves out the group's moved unpainted Divide piece: {on:?}");
+    let painted_rect = Rect::new(0.0, 200.0, 50.0, 300.0);
+    let excludes_unpainted = |b: Rect| b.x1 < empty_rect.x0 && b.y0 >= painted_rect.y0 - 1e-6 && b.y1 > painted_rect.y0;
+    let on = crate::encode::art_bounds_on(&d, painted_rect);
+    assert!(on.is_some_and(excludes_unpainted), "the painted group's bounds leave out its distant unpainted piece: {on:?}");
+    let on = renderer.art_bounds_on(&d, painted_rect);
+    assert!(on.is_some_and(excludes_unpainted), "the renderer keeps only the painted group's bounds: {on:?}");
+}
+
+#[test]
+fn artboard_bounds_include_a_moved_retained_sublayers_own_fill() {
+    let mut d = Document::new(400.0, 300.0);
+    let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(1));
+    sublayer.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK))));
+    let unpainted = path(&mut d, rect(Rect::new(20.0, 0.0, 70.0, 100.0)), FillRule::NonZero);
+    sublayer.children_mut().unwrap().push(unpainted);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, sublayer).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 200}),
+        visible: true,
+    });
+    let board = Rect::new(20.0, 200.0, 70.0, 300.0);
+    let covers_moved_path = |b: Rect| b.x0 <= board.x0 && b.x1 >= board.x1 && b.y0 <= board.y0 && b.y1 >= board.y1;
+    let on = crate::encode::art_bounds_on(&d, board);
+    assert!(on.is_some_and(covers_moved_path), "the sublayer's own fill gives the moved path art bounds: {on:?}");
+    let on = Renderer::new().art_bounds_on(&d, board);
+    assert!(on.is_some_and(covers_moved_path), "the renderer includes the moved path painted by the sublayer's own fill: {on:?}");
+}
+
+#[test]
+fn artboard_bounds_leave_a_transformed_pathfinder_layers_gap_empty_with_a_color_adjustment() {
+    let mut d = Document::new(600.0, 100.0);
+    let l = d.layers[0].id;
+    for (i, (x0, x1)) in [(0.0, 50.0), (500.0, 600.0)].into_iter().enumerate() {
+        let r = Node::path(d.alloc_id(), rect(Rect::new(x0, 0.0, x1, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.insert(Some(l), i, r).unwrap();
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 30}),
+        visible: true,
+    });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "adjust.brightnessContrast".into(),
+        params: serde_json::json!({"brightness": 50, "contrast": 0}),
+        visible: true,
+    });
+    let board = Rect::new(200.0, 0.0, 300.0, 100.0);
+    let gap = crate::encode::art_bounds_on(&d, board);
+    assert!(gap.is_none(), "the color adjustment leaves the gap between the layer's pieces empty: {gap:?}");
+    let gap = Renderer::new().art_bounds_on(&d, board);
+    assert!(gap.is_none(), "the renderer also leaves the gap between the layer's pieces empty: {gap:?}");
+}
+
+#[test]
+fn artboard_bounds_reuse_a_transformed_pathfinder_layers_pieces() {
+    let mut d = Document::new(600.0, 100.0);
+    let l = d.layers[0].id;
+    for (i, (x0, x1)) in [(0.0, 50.0), (500.0, 600.0)].into_iter().enumerate() {
+        let r = Node::path(d.alloc_id(), rect(Rect::new(x0, 0.0, x1, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.insert(Some(l), i, r).unwrap();
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 30}),
+        visible: true,
+    });
+    let first_board = Rect::new(0.0, 110.0, 50.0, 200.0);
+    let second_board = Rect::new(500.0, 110.0, 600.0, 200.0);
+    let mut renderer = Renderer::new();
+    let revisions = || (vectorcraft_doc::placed_document::reads_revision(), vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+    let before = revisions();
+    let first = renderer.art_bounds_on(&d, first_board);
+    assert_eq!(first, crate::encode::art_bounds_on(&d, first_board));
+    assert!(first.is_some_and(|b| b.x1 <= 100.0), "the first artboard measures only the nearby piece: {first:?}");
+    let key = Arc::as_ptr(&d.layers[0]) as usize;
+    assert_eq!(renderer.pass_pieces.len(), 1, "the first artboard keeps the layer's painted object bounds");
+    let (held, pieces) = renderer.pass_pieces.get(&key).unwrap();
+    assert!(Arc::ptr_eq(held, &d.layers[0]), "the cache keeps the layer held in the document");
+    let pieces = pieces.clone();
+    let second = renderer.art_bounds_on(&d, second_board);
+    let after = revisions();
+    assert_eq!(second, crate::encode::art_bounds_on(&d, second_board));
+    assert!(second.is_some_and(|b| b.x0 >= 500.0), "the second artboard measures only its nearby piece: {second:?}");
+    if before == after {
+        assert_eq!(renderer.pass_pieces.len(), 1, "both artboards share one entry for the layer");
+        assert!(Arc::ptr_eq(&pieces, &renderer.pass_pieces.get(&key).unwrap().1), "the second artboard reuses the kept bounds");
+    }
+    renderer.let_go_of_measured();
+    assert!(renderer.pass_pieces.is_empty(), "the painted object bounds are released with the measurement pass");
+}
+
+#[test]
+fn artboard_bounds_measure_a_pathfinder_layers_result_after_its_transform() {
+    let mut d = Document::new(100.0, 100.0);
+    let NodeKind::Group { children, .. } = add_over_clip(&mut d, 100.0).kind else { panic!("a group") };
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, Arc::unwrap_or_clone(children[0].clone())).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveV": 300}),
+        visible: true,
+    });
+    let mut renderer = Renderer::new();
+    let unmoved = renderer.art_bounds_on(&d, Rect::new(60.0, 0.0, 100.0, 100.0));
+    assert!(unmoved.is_none(), "an artboard over the unmoved Pathfinder piece has no art bounds after the layer moves down: {unmoved:?}");
+    let moved = renderer.art_bounds_on(&d, Rect::new(0.0, 300.0, 100.0, 400.0));
+    assert!(moved.is_some_and(|b| b.y0 >= 300.0 - 1e-6), "an artboard where the layer draws its result takes in that result: {moved:?}");
 }
 
 #[test]

@@ -127,6 +127,7 @@ impl crate::Renderer {
         self.measured.clear();
         self.measured_bytes = 0;
         self.pass_bounds.clear();
+        self.pass_pieces.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.three_d_kept = self.three_d_bounds.len();
     }
