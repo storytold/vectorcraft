@@ -266,7 +266,7 @@ pub(crate) fn save_command_output_named(
 
 /// The bytes a command returned, taken out of its result `v`, which keeps the rest: binary output
 /// comes as base64, text (swatch libraries) as is.
-fn take_output(v: &mut Value) -> Result<Vec<u8>, String> {
+pub(crate) fn take_output(v: &mut Value) -> Result<Vec<u8>, String> {
     let o = v.as_object_mut().ok_or("no data")?;
     let bytes = match (o.remove("dataBase64"), o.remove("data")) {
         (Some(Value::String(b64)), _) => vectorcraft_format::base64_decode(&b64),
