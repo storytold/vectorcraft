@@ -216,6 +216,91 @@ fn a_straight_curve_that_never_turns_back_stays_one_line_at_large_coordinates() 
 }
 
 #[test]
+fn a_straight_curve_that_never_turns_back_stays_one_line_with_a_single_rounded_root() {
+    // Rounding gives this curve's speed one root, whose point lands 16 pt past its end.
+    let mut cubic = BezPath::new();
+    cubic.move_to((-1e21, 0.0));
+    cubic.curve_to((1.0008470874856786e17, 0.0), (9.999999999275982e16, 0.0), (1e17, 0.0));
+    assert_eq!(collect::flatten(&cubic, 1.0, 2), Ok(vec![vec![Point::new(-1e21, 0.0), Point::new(1e17, 0.0)]]));
+}
+
+#[test]
+fn a_straight_curve_keeps_turns_when_its_steps_square_out_of_range() {
+    // The fourth case of a_straight_curve_keeps_turns_at_large_coordinates, scaled by powers of
+    // two with its tolerance: the squares of its steps overflow at the first scale and underflow
+    // at the second.
+    for scale in [2.0_f64.powi(560), 2.0_f64.powi(-600)] {
+        let mut cubic = BezPath::new();
+        cubic.move_to((-1e21 * scale, 0.0));
+        cubic.curve_to((1.00165e17 * scale, 0.0), (9.99999999964e16 * scale, 0.0), (1e17 * scale, 0.0));
+        let lines = collect::flatten(&cubic, scale, 4).unwrap();
+        assert_eq!(lines.len(), 1, "{scale} {lines:?}");
+        assert!(lines[0].iter().any(|p| p.x > 1e17 * scale), "{scale} {lines:?}");
+        assert_eq!(lines[0].last(), Some(&Point::new(1e17 * scale, 0.0)));
+    }
+}
+
+#[test]
+fn a_straight_curve_keeps_a_turn_back_that_barely_clears_a_pause() {
+    // Its steps give b² just over ac, an excess that a scale with more digits than a power of two
+    // would round away: it runs back about 101 pt before going on to its end.
+    let k = 2.0_f64.powi(86);
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((k, 0.0), (-9.0 * k, 0.0), (91.0 * k - 2.0_f64.powi(41), 0.0));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].windows(2).any(|w| w[0].x - w[1].x > 1.0), "{lines:?}");
+}
+
+#[test]
+fn a_straight_diagonal_curve_keeps_a_turn_back_that_rounding_hides_from_its_steps() {
+    // Its steps give b² just over ac, by less than the rounding of the steps themselves: it runs
+    // back about 2,400 pt between its ends.
+    let x = [-1.2379400392853803e27, 2.2437663212047517e27, -3.6364488654008046e27, 6.294581227533023e27];
+    let mut cubic = BezPath::new();
+    cubic.move_to((x[0], x[0]));
+    cubic.curve_to((x[1], x[1]), (x[2], x[2]), (x[3], x[3]));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].len() > 2, "{lines:?}");
+}
+
+#[test]
+fn a_straight_curve_whose_exact_steps_only_pause_stays_one_line() {
+    // Its steps give b² equal to ac exactly, so it pauses without turning back; the rounded roots
+    // of its speed land 0.875 pt apart in reverse order.
+    let k = 2.0_f64.powi(55);
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((k, 0.0), (-33.0 * k, 0.0), (1123.0 * k, 0.0));
+    assert_eq!(collect::flatten(&cubic, 1.0, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(1123.0 * k, 0.0)]]));
+}
+
+#[test]
+fn a_straight_diagonal_curve_that_runs_out_and_back_keeps_its_turn() {
+    // Both control points lie on the line, but the rounded direction puts them about 512 pt off it,
+    // half a rounding step at this size.
+    let d = (2.0_f64.powi(25) + 1.0) * 2.0_f64.powi(37);
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((d, 3.0 * d), (d, 3.0 * d), (0.0, 0.0));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].iter().any(|p| p.x > d / 2.0), "{lines:?}");
+}
+
+#[test]
+fn a_curve_that_bends_by_more_than_the_tolerance_at_large_coordinates_is_not_straight() {
+    // Its control point lies 0.375 pt off the line, far less than a rounding step of its distance.
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((2.0_f64.powi(49), 0.375), (2.0_f64.powi(50), 0.0));
+    let lines = collect::flatten(&quad, 0.01, 64).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].iter().any(|p| p.y > 0.1), "{lines:?}");
+}
+#[test]
 fn a_single_point_left_out_does_not_count_against_the_budget() {
     let mut open = BezPath::new();
     open.move_to((0.0, 0.0));
