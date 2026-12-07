@@ -1337,8 +1337,9 @@ stops, `paint.freeform.addPoint`/`setPoint`, `paint.sampleColor`, `object.mesh.s
 `text.create` and `text.createInPath` color, `text.setStyle` and `text.setRangeStyle` fills and strokes, a
 `shapeBuilder.merge` hex fill (its `fill: {color, keepModel: true}` form keeps RGB), the
 `symbol.adjust` stain color, `swatch.new {color}` and `{colors}`, `swatch.newGroup`, `swatch.editGroup` and
-`swatch.edit`) are stored as CMYK, converted through the color settings (`edit.colorSettings`: the CMYK
-working space and intent, as Document Color Mode converts them);
+`swatch.edit`) are stored as CMYK, converted through the document's assigned profiles (`edit.assignProfile`; the
+working spaces of `edit.colorSettings` where none is assigned or the assigned one is no longer installed) and the color
+settings' intent;
 Gray stays Gray, and `keepModel: true` keeps a color as given. A color that `swatch.edit` or `swatch.editGroup` is
 given and the swatch already has keeps its model, as does a stop color that `paint.editGradient` is given and the
 gradient already has; a stop that names a swatch takes the swatch's color as it is, and `swatch.new` or `swatch.edit`
@@ -9322,8 +9323,9 @@ no seams show; concentric ellipses for a radial one, largest first; just the ban
 coincident stops), each inside a clip group shaped like the object. A freeform gradient becomes a mesh shaped like the
 object either way. Expanded colours keep the colour model their stops share. Expand mixes a freeform gradient's point
 colors in the model they share to color the mesh points; it mixes C, M, Y and K as inks. When the models differ, the
-colors mix in display RGB and are stored in the working RGB space, and a CMYK document stores them as CMYK through the
-color settings. `fill` also expands pattern fills: each
+colors mix in display RGB and are stored in the working RGB space. A CMYK document mixes them through its own assigned
+profiles (the working spaces where none is assigned) and stores them as CMYK through those profiles. `fill` also
+expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
 and strokes stay on copies of it in paint order. The tiles' stroke weights and effect distances scale with the
