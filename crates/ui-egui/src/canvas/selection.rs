@@ -498,7 +498,7 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
             && *doc == (st.uid, st.revision)
             && *isolation == st.isolation
             && *fill_active == s.fill_active
-            && *stop == s.selected_stop()
+            && *stop == s.shown_stop()
             && *tolerance == s.prefs.selection_tolerance
             && *eyedropper == s.prefs.eyedropper
             && *guides == (view.guides, s.guides_locked())
@@ -520,7 +520,7 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
         options: app.session.tool_options(),
         paint: app.session.paint.clone(),
         fill_active: app.session.fill_active,
-        stop: app.session.selected_stop(),
+        stop: app.session.shown_stop(),
         tolerance: app.session.prefs.selection_tolerance,
         eyedropper: app.session.prefs.eyedropper,
         guides: (view.guides, app.session.guides_locked()),
@@ -725,11 +725,14 @@ impl KeptMesh {
     /// returns whether it did. `points` are the marks' anchors and direction handles before the move ([`knot_points`]),
     /// and `options` the Path Options they are drawn with. The mesh moves when the marks' whole move since they were
     /// tessellated is a whole number of physical pixels on screen, and when every point's `f32` screen position moves
-    /// by this move's whole pixels too. Every square [`mark_shapes`] could draw at a point, at the anchor side and at
-    /// the handle side, must keep its `f32` size and have each edge round to pixels as the tessellator rounds it, moved
-    /// by the same whole pixels; a square thin enough for the tessellator to draw as a line is tessellated again. It
-    /// also needs every point inside the canvas before and after the move, so the marks are drawn near and inside the
-    /// clip on both sides and no anchor, handle or outline is left out or culled.
+    /// by this move's whole pixels too, within the `f32` rounding of the two positions. Every square [`mark_shapes`]
+    /// could draw at a point, at the anchor side and at the handle side, must take the same way through the tessellator
+    /// before and after the move (its edge drawn as a fill or not) and have each edge round to pixels as the tessellator
+    /// rounds it, moved by the same whole pixels; a square thin enough for the tessellator to draw as a line is
+    /// tessellated again. Within that, the moved mesh differs from a new tessellation only by the `f32` rounding of
+    /// the positions, a small fraction of a pixel. It also needs every point inside the canvas before and after the
+    /// move, so the marks are drawn near and inside the clip on both sides and no anchor, handle or outline is left out
+    /// or culled.
     fn translate(&mut self, by: Vec2, points: impl IntoIterator<Item = Point>, options: &PathOptionsSettings) -> bool {
         let key = &self.key;
         let ppp = f64::from(key.pixels_per_point);
@@ -747,7 +750,12 @@ impl KeptMesh {
             let s = view * p;
             egui::pos2(s.x as f32, s.y as f32)
         };
-        let whole = |from: f32, to: f32, px: f64| ((f64::from(to) - f64::from(from)) * ppp - px).abs() <= PIXEL_SLACK;
+        // Each `f32` position is within half its unit in the last place of the exact screen position, so a move of
+        // whole pixels shows up to the sum of those two half units off on screen.
+        let whole = |from: f32, to: f32, px: f64| {
+            let rounding = f64::from(f32::EPSILON) * f64::from(from.abs().max(to.abs())) * ppp;
+            ((f64::from(to) - f64::from(from)) * ppp - px).abs() <= rounding + PIXEL_SLACK
+        };
         // The tessellator's `f32` rounding of an edge to pixels (`GuiRounding::round_to_pixels`), in whole pixels.
         let ppp_f32 = key.pixels_per_point;
         let snapped = |edge: f32| f64::from((edge * ppp_f32).round());
@@ -758,6 +766,9 @@ impl KeptMesh {
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
             return false;
         }
+        // At or below this width or height the tessellator draws a square's edge, `look.thin` wide and inside the
+        // square, as a fill of the whole square.
+        let covers = |r: &Rect| r.size().min_elem() <= 2.0 * key.look.thin + 0.5 * feathering;
         for p in points {
             let (from, to) = (screen(p), screen(p + by));
             if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
@@ -765,8 +776,9 @@ impl KeptMesh {
             }
             for side in sides {
                 let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
-                // The tessellator tests the built square's `f32` width and height, which can come out below `side`.
-                if a.size() != b.size()
+                // The tessellator tests the built square's `f32` width and height, which can come out below `side` and
+                // differ before and after the move by their rounding.
+                if covers(&a) != covers(&b)
                     || [a, b].iter().any(|r| r.width() <= 2.0 * feathering || r.height() <= 2.0 * feathering)
                     || !(lands(a.min.x, b.min.x, pixels[0])
                         && lands(a.max.x, b.max.x, pixels[0])

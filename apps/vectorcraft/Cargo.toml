@@ -137,3 +137,7 @@ winresource = "0.1"
 tempfile = "3"
 # The framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 craft = { workspace = true, features = ["ui-testing"] }
+# wgpu's noop backend, for the device-lost test without graphics hardware (src/app.rs). MIT OR
+# Apache-2.0, already in the build through eframe.
+wgpu = { version = "30", default-features = false, features = ["noop"] }
+pollster = "1"

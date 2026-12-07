@@ -161,9 +161,9 @@ fn replace_rows() -> Vec<Param> {
 fn size_rows(lengths: LengthUnits) -> Vec<Param> {
     vec![
         check("widthOn", "Width:", true),
-        length("width", "", 100.0, SIZES, lengths).enabled_when("widthOn", true),
+        length("width", "Width:", 100.0, SIZES, lengths).hide_caption().enabled_when("widthOn", true),
         check("heightOn", "Height:", true),
-        length("height", "", 100.0, SIZES, lengths).enabled_when("heightOn", true),
+        length("height", "Height:", 100.0, SIZES, lengths).hide_caption().enabled_when("heightOn", true),
         // Only one size given: the other can follow it.
         check("proportional", "Constrain Width and Height Proportions", false).enabled_when_differs("widthOn", "heightOn"),
         reference_param("reference", tl!("Reference Point")),

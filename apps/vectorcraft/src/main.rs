@@ -837,6 +837,11 @@ fn main() -> std::process::ExitCode {
         // `--present-mode` and `--frame-latency` change it for a launch, and Low-Latency Drawing
         // asks for no vsync when neither sets the mode (`presentation`).
         options.wgpu_options.surface = presentation.apply(eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY, low_latency_drawing);
+        // The OpenGL renderer has no present mode: the mode turns its vsync on or off.
+        #[cfg(target_os = "macos")]
+        {
+            options.glow_options.vsync = presentation::opengl_vsync(&options.wgpu_options.surface);
+        }
         // What the app asks for: the driver picks novsync's mode and may clamp the latency.
         log::info!("requested window surface: {}", presentation::describe(&options.wgpu_options.surface, &presentation, low_latency_drawing));
         // Only adapters that can show the window, in the order `gpu` gives (#306, #502).
@@ -1039,8 +1044,7 @@ fn main() -> std::process::ExitCode {
                         });
                     }
                     app.graphics_adapter = Some(summary);
-                    let (loss, ctx) = (graphics_loss.clone(), cc.egui_ctx.clone());
-                    rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+                    app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
                 }
                 // Metal listed no adapter that could show the window, so the app started again on
                 // the OpenGL renderer (#11042).

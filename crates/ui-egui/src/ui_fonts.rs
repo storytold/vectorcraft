@@ -111,6 +111,25 @@ mod tests {
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("gu", "gu.tsv", &gujarati)]);
     }
 
+    /// The web serves a Lao face on demand (a `demand` line of `crates/text/web-fonts.txt`), and it
+    /// draws Lao letters, vowels and tone marks on its own.
+    #[test]
+    fn web_lao_face_draws_lao_text() {
+        if !embeds("Laoo") {
+            eprintln!("skipped: built without craft-fonts, or one without a Lao face");
+            return;
+        }
+        let served: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                vectorcraft_text::WEB_FONTS.iter().any(|w| w.demand && w.scripts.contains(&"Laoo") && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        assert!(!served.is_empty(), "the web serves a Lao face (a `demand` line of web-fonts.txt)");
+        assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("lo", "Lao", "ພາສາລາວ ເປີດ ບັນທຶກ ໄຟລ໌")]);
+    }
+
     #[test]
     fn japanese_renders_with_the_craft_fonts_without_installed_fonts() {
         if !embeds("Jpan") {
