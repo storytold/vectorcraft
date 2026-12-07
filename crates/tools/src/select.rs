@@ -40,10 +40,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, leaves_at, marquee_in_view, selected_hidden_at};
 use vectorcraft_doc::{NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -478,9 +478,8 @@ impl MoveSnap {
 /// The shift that lands `r` on the grid (a gridline every `step`), on each axis by whichever of its
 /// two edges is nearest a gridline, however far that is. The center does not snap (#1816).
 fn grid_pull(r: Rect, step: f64) -> Vec2 {
-    let pull = |vs: [f64; 2]| {
-        vs.iter().map(|v| vectorcraft_geom::snap::snap_to_grid(*v, step, 0.0) - v).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0)
-    };
+    let pull =
+        |vs: [f64; 2]| vs.iter().map(|v| craft_geom::snap::snap_to_grid(*v, step, 0.0) - v).min_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
     Vec2::new(pull([r.x0, r.x1]), pull([r.y0, r.y1]))
 }
 

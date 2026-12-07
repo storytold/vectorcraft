@@ -146,7 +146,7 @@ pub(super) fn new_group(s: &mut Session, p: &Value) -> Result<Value> {
         let clips = d.node(parent).is_some_and(Node::clips);
         let index = if clips { index.max(1) } else { index };
         let node = if compound {
-            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: vectorcraft_geom::FillRule::NonZero })
+            Node::new(gid, NodeKind::Compound { children: Vec::new(), rule: craft_geom::FillRule::NonZero })
         } else {
             Node::group(gid, Vec::new())
         };

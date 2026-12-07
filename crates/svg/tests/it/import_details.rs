@@ -5,8 +5,8 @@
 use craft_svg::tree::draw::resvg;
 use std::path::{Path, PathBuf};
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_with, import_with_report, import_within};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
@@ -503,8 +503,8 @@ fn clip_path_children_unite_under_their_own_rules() {
     let clip = &art(&d)[1];
     assert_eq!(clip.name.as_deref(), Some("c"));
     let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("{clip:?}") };
-    assert!(matches!(children[0].kind, NodeKind::Path { rule: vectorcraft_geom::FillRule::NonZero, .. }));
-    assert!(matches!(children[1].kind, NodeKind::Compound { rule: vectorcraft_geom::FillRule::EvenOdd, .. }));
+    assert!(matches!(children[0].kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, .. }));
+    assert!(matches!(children[1].kind, NodeKind::Compound { rule: craft_geom::FillRule::EvenOdd, .. }));
 }
 
 /// SVG 1.1 §14.3.5: a child of a clipPath element with its own clip-path is clipped by it before

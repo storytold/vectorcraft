@@ -1,9 +1,9 @@
 //! Placed documents on screen: drawn from bitmaps made in the background (a placeholder until
 //! then), the same as drawn exactly; exports draw them exactly at once.
 
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_geom::shapes;
 
 use crate::*;
 
@@ -91,7 +91,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"missing-type") {
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let style = CharStyle { size: 12.0, font_family: "No Such Family".into(), ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 14.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 14.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(6), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"plugin") {
@@ -108,7 +108,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         use vectorcraft_doc::text::{CharStyle, TextObject};
         let family = String::from_utf8_lossy(family.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
         let style = CharStyle { size: 16.0, font_family: family, ..Default::default() };
-        let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 16.0), "Hamburg", style);
+        let t = TextObject::point(craft_geom::Point::new(2.0, 16.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(8), NodeKind::Text(Box::new(t)))));
     }
     if bytes.starts_with(b"loop") {
@@ -965,7 +965,7 @@ fn installing_a_plugin_used_in_a_placed_document_in_pattern_art_filters_its_rast
 /// with the same renderer. Checks that the plug-in changes the pixels and that the renderer draws
 /// what a new renderer draws.
 fn installing_the_placed_plugin_filters_again(d: &Document, what: &str) {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
@@ -1069,7 +1069,7 @@ fn a_duplicate_bitmap_request_with_unchanged_inputs_makes_it_once() {
 /// being pending, queues no new job, and keeps the art drawn with the current plug-in.
 #[test]
 fn a_bitmap_out_of_date_when_made_and_asked_for_meanwhile_is_made_again() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _serial = serial();
@@ -1257,7 +1257,7 @@ fn a_bitmap_smooths_its_images_when_the_frame_does() {
 /// the file's black square, leaving its lower right corner to the blue page.
 #[test]
 fn a_placed_bitmap_is_made_again_when_a_plugin_its_file_uses_is_installed_or_removed() {
-    use vectorcraft_geom::{PathData, Point, SubPath};
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_plugins::wat as tpl;
 
     let _serial = serial();
@@ -1516,7 +1516,7 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
     let only_a = files(&["area-a"]);
     let Changed::Area(a) = placed_area(&d, &only_a) else { panic!("an area") };
     for (x, y) in [(6.0, 6.0), (24.0, 14.0), (31.0, 41.0), (53.0, 53.0), (6.0, 81.0), (24.0, 89.0)] {
-        assert!(a.contains(vectorcraft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
+        assert!(a.contains(craft_geom::Point::new(x, y)), "({x}, {y}) in {a:?}");
     }
     assert!(a.x1 < 75.0, "not B: {a:?}");
     // Drawn again only there, it is what the whole frame drawn again shows.

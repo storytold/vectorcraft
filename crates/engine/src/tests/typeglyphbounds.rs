@@ -2,9 +2,9 @@
 //! Transform panel's values and `object.setBounds` measure each point type object selected as an
 //! object (not inside a selected group) by the ink of its glyphs instead of its em box.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, OrientedBox, TextObject};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 

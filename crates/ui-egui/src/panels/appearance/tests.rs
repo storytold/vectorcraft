@@ -344,7 +344,7 @@ fn drops_pick_the_command() {
     let effects = |p: Value| Some(("effect.move", p));
 
     // A path [F0, S1 (twist, roughen), F2] with a Drop Shadow, the stroke open.
-    let mut path = Node::path(NodeId(1), vectorcraft_geom::PathData::default(), Appearance::default_art());
+    let mut path = Node::path(NodeId(1), craft_geom::PathData::default(), Appearance::default_art());
     path.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::None)));
     path.appearance.items[1].effects_mut().extend([fx("distort.twist"), fx("distort.roughen")]);
     path.appearance.effects.push(fx("stylize.dropShadow"));
@@ -392,7 +392,7 @@ fn drops_pick_the_command() {
     }
 
     // Effects a, b, c of a path, a and c dragged together.
-    let mut abc = Node::path(NodeId(2), vectorcraft_geom::PathData::default(), Appearance::default_art());
+    let mut abc = Node::path(NodeId(2), craft_geom::PathData::default(), Appearance::default_art());
     abc.appearance.effects.extend([fx("a"), fx("b"), fx("c")]);
     let order = [Object, item(1), item(0), effect(0), effect(1), effect(2), Opacity];
     let ac = [effect(0), effect(2)];

@@ -205,7 +205,7 @@ impl super::Renderer {
             let bound = f.output.transform_rect_bbox(clip).inflate(1.0, 1.0);
             if bound.is_finite() {
                 self.stats.bounded_view_sized += 1;
-                self.stats.view_sized_bounds = vectorcraft_geom::union_opt(self.stats.view_sized_bounds, Some(bound));
+                self.stats.view_sized_bounds = craft_geom::union_opt(self.stats.view_sized_bounds, Some(bound));
             }
         }
     }

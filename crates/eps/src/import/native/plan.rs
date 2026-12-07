@@ -750,8 +750,8 @@ mod tests {
         let mut node = text(1, "Turned");
         let NodeKind::Text(t) = &mut node.kind else { panic!("type") };
         t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
-        t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
-        let on_page = vectorcraft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+        let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
         let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
         let mut region = None;
         frame_text_from_art(&info, &mut node, &mut region);

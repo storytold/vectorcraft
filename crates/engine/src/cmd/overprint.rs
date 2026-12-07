@@ -5,10 +5,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::FillRule;
 use serde_json::{Value, json};
 use vectorcraft_doc::overprint::OverprintBlack;
 use vectorcraft_doc::{Document, ImageMap, Node, NodeId, NodeKind};
-use vectorcraft_geom::FillRule;
 
 use super::appearance::{ItemTarget, item_target};
 use super::edit::selected_roots;
