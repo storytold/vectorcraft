@@ -100,7 +100,7 @@ queries; it has no canvas on which to draw decorations.
 
 ## Install and register
 
-From the repository root, with Rust 1.95+ and the platform's source-build prerequisites installed:
+From the repository root, with Rust 1.100+ and the platform's source-build prerequisites installed:
 
 ```sh
 cargo install --path apps/vectorcraft-cli --locked
