@@ -36,7 +36,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, Node, NodeId, NodeKind, StrokeLayer,
+    ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, MAX_COORD, Node, NodeId, NodeKind, StrokeLayer,
 };
 
 use crate::Imported;
@@ -162,17 +162,19 @@ fn rgb(c: [u8; 3]) -> Paint {
 }
 
 /// The plot's shapes as paths on one layer. Each page (up to a `PG` or `FR` page advance) gets an
-/// artboard round what its art paints, the artboards in a row from left to right, [`ARTBOARD_GAP`]
-/// apart, their tops aligned.
+/// artboard round what its art paints, the artboards in rows from left to right, [`ARTBOARD_GAP`]
+/// apart, their tops aligned. A row ends where the next artboard would pass [`MAX_COORD`], and the
+/// next row starts [`ARTBOARD_GAP`] below it. The first page that would still pass [`MAX_COORD`]
+/// is left out, with the pages after it and a warning.
 fn build(mut plot: Plot) -> Imported {
     // Plotter units, y up, to points, y down.
     let flip = Affine::scale_non_uniform(PT_PER_PLU, -PT_PER_PLU);
     let mut nodes: Vec<Node> = plot.shapes.iter().map(|s| node(s, flip)).collect();
     // Where each page's shapes end. A page advance after the last art starts no page.
     let mut ends: Vec<usize> = plot.page_ends.iter().copied().filter(|&e| e < nodes.len()).collect();
-    if ends.len() >= MAX_PAGES {
+    let merged = ends.len() >= MAX_PAGES;
+    if merged {
         ends.truncate(MAX_PAGES - 1);
-        plot.warn(plot::PAGES);
     }
     ends.push(nodes.len());
     // The strokes' caps and miter joins included.
@@ -180,18 +182,31 @@ fn build(mut plot: Plot) -> Imported {
     let mut doc = Document::new(1.0, 1.0);
     doc.layers.clear();
     doc.artboards.clear();
-    let (mut start, mut x) = (0, 0.0);
+    let (mut start, mut x, mut y, mut row_bottom) = (0, 0.0, 0.0, 0.0);
+    let mut kept = nodes.len();
     for (i, &end) in ends.iter().enumerate() {
         let page = &mut nodes[start..end];
         let frame = page.iter().filter_map(Node::visual_bounds).filter(finite).reduce(|a, b| a.union(b)).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
-        let shift = Affine::translate((x - frame.x0, -frame.y0));
+        let (w, h) = (frame.width().max(1.0), frame.height().max(1.0));
+        // A page that would pass the canvas's right edge starts a new row below the last one.
+        if x > 0.0 && x + w > MAX_COORD {
+            (x, y) = (0.0, row_bottom + ARTBOARD_GAP);
+        }
+        // A page that would still pass the canvas's edge is left out, with the pages after it.
+        if x + w > MAX_COORD || y + h > MAX_COORD {
+            kept = start;
+            break;
+        }
+        let shift = Affine::translate((x - frame.x0, y - frame.y0));
         for n in page.iter_mut() {
             n.id = doc.alloc_id();
             if let NodeKind::Path { path, .. } = &mut n.kind {
                 path.transform(shift);
             }
         }
-        let rect = Rect::new(x, 0.0, x + frame.width().max(1.0), frame.height().max(1.0));
+        start = end;
+        let rect = Rect::new(x, y, x + w, y + h);
+        row_bottom = f64::max(row_bottom, rect.y1);
         doc.artboards.push(Artboard {
             id: i as u32 + 1,
             name: format!("Artboard {}", i + 1),
@@ -205,11 +220,30 @@ fn build(mut plot: Plot) -> Imported {
             guide_label: None,
         });
         x = rect.x1 + ARTBOARD_GAP;
-        start = end;
+    }
+    if kept < nodes.len() {
+        plot.warn(plot::CANVAS);
+    } else if merged {
+        plot.warn(plot::PAGES);
+    }
+    if doc.artboards.is_empty() {
+        // Not even the first page fits: the document keeps a letter-size artboard.
+        doc.artboards.push(Artboard {
+            id: 1,
+            name: "Artboard 1".into(),
+            rect: Rect::new(0.0, 0.0, 612.0, 792.0),
+            locked: false,
+            show_center_mark: false,
+            show_cross_hairs: false,
+            show_video_safe_areas: false,
+            video_ruler_pixel_aspect_ratio: 1.0,
+            color: None,
+            guide_label: None,
+        });
     }
     let mut layer = Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
     if let Some(c) = layer.children_mut() {
-        *c = nodes.into_iter().map(Arc::new).collect();
+        *c = nodes.into_iter().take(kept).map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
     Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }

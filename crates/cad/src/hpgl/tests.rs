@@ -7,7 +7,7 @@ use kurbo::{BezPath, PathEl, Point, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeLayer};
 
-use super::plot::{FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TOO_MANY_POINTS, WINDOW};
+use super::plot::{CANVAS, FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TOO_MANY_POINTS, WINDOW};
 use super::*;
 
 /// Points per millimeter.
@@ -437,6 +437,36 @@ fn each_page_has_its_own_artboard() {
     let shapes = leaves(&i.document);
     assert_eq!(shapes.len(), 1002);
     assert!(shapes[999..].iter().all(|s| inside(s.visual_bounds().expect("bounds"), last)));
+}
+
+#[test]
+fn page_artboards_stay_on_the_canvas() {
+    let on_canvas = |r: kurbo::Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD);
+    // 1,000 pages about 4,252 pt wide fill more than one row: the rest start new rows below.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD60000,0;PU;PG;".repeat(1000)));
+    assert!(i.warnings.is_empty(), "{:?}", i.warnings);
+    let boards: Vec<kurbo::Rect> = i.document.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 1000);
+    assert!(boards.iter().all(|b| on_canvas(*b)), "an artboard lies past the canvas");
+    assert!(boards.iter().any(|b| b.y0 > boards[0].y1), "no second row");
+    assert!(leaves(&i.document).iter().all(|s| on_canvas(s.visual_bounds().expect("bounds"))));
+
+    // Pages about 708,661 pt square: five rows of five fit, and the other two are left out.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27)));
+    assert_eq!(i.warnings, [CANVAS]);
+    let boards: Vec<kurbo::Rect> = i.document.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 25);
+    assert!(boards.iter().all(|b| on_canvas(*b)), "an artboard lies past the canvas");
+    let shapes = leaves(&i.document);
+    assert_eq!(shapes.len(), 25);
+    assert!(shapes.iter().all(|s| on_canvas(s.visual_bounds().expect("bounds"))));
+
+    // More than 1,000 pages that also fill the canvas: only the canvas warning, as no page's art
+    // goes on the last artboard.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(1001)));
+    assert_eq!(i.warnings, [CANVAS]);
+    assert_eq!(i.document.artboards.len(), 25);
+    assert_eq!(leaves(&i.document).len(), 25);
 }
 
 #[test]

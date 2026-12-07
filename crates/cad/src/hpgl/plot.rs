@@ -37,6 +37,7 @@ pub(super) const RASTER: &str = "raster images in the file were left out";
 pub(super) const HATCHES: &str = "hatched and patterned fills are filled solid";
 pub(super) const WINDOW: &str = "the input window doesn't clip the art";
 pub(super) const PAGES: &str = "the file has more than 1,000 pages: the art of the rest is drawn on the last artboard";
+pub(super) const CANVAS: &str = "pages that don't fit on the canvas were left out";
 pub(super) const FAR_AWAY: &str = "objects far outside the drawing were left out";
 pub(super) const TOO_MANY: &str = "the file has more than 1,048,576 objects: the rest are left out";
 pub(super) const TOO_MANY_POINTS: &str = "the file has more than 4,000,000 path points: the rest are left out";
