@@ -826,8 +826,12 @@ fn keep_unrecorded(now: &Document, step: &Unrecorded, d: &mut Arc<Document>) {
 fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let menu = s.menu.clone();
+    let marks = s.gradient_marks();
+    let paint = s.paint.clone();
     let st = s.doc_mut()?;
     let e = st.history.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+    let (uid, restored) = (st.uid, e.gradient_marks);
+    let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
     let label = e.label.clone();
     let costs = e.costs();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -842,6 +846,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.gradient_marks = restored.map(|step| marks.undoing(step));
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
@@ -856,8 +861,13 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let paint_restored = paints.is_some();
     if let Some((before, _)) = paints {
         s.paint = before;
+    }
+    if let Some(marks) = restored {
+        let after = s.paint.clone();
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
     }
     Ok(json!({ "undone": label }))
 }
@@ -865,8 +875,12 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
 fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     settle_interaction(s)?;
     let menu = s.menu.clone();
+    let marks = s.gradient_marks();
+    let paint = s.paint.clone();
     let st = s.doc_mut()?;
     let e = st.history.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+    let (uid, restored) = (st.uid, e.gradient_marks);
+    let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
     let costs = e.costs();
     let editing = st.doc.mask_edit.map(|m| m.layer);
@@ -881,6 +895,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
+    turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();
@@ -894,8 +909,13 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let paint_restored = paints.is_some();
     if let Some((_, after)) = paints {
         s.paint = after;
+    }
+    if let Some(marks) = restored {
+        let after = s.paint.clone();
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
     }
     Ok(json!({ "redone": label }))
 }
