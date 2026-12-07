@@ -126,6 +126,45 @@ fn apply_to_all_answers_the_rest_and_cancel_pastes_nothing() {
     assert!(dialogs::swatch_conflict::id(&app).is_none());
 }
 
+/// The Swatch Conflict fields in docs/control-protocol.md.
+const CONTROL_SWATCH_CONFLICT: [&str; 2] = [
+    "every conflict in the order they are asked about), `choice` (`merge` or `add`) and, with more than one conflict, `applyToAll`",
+    "(with `applyToAll`, answers the rest the same)",
+];
+
+/// Swatch Conflict answered with the requests docs/control-protocol.md gives, sent through the control channel: it
+/// lists `conflicts`, `choice` and `applyToAll`, refuses `index` and `choices`, and Apply to All answers both
+/// conflicts.
+#[test]
+fn the_documented_swatch_conflict_fields_are_the_ones_it_lists() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_SWATCH_CONFLICT);
+    let mut app = conflicting();
+    run(&mut app, "edit.paste", json!({}));
+    let ctx = host::ctx(&app);
+    let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+    assert_eq!(listed["key"], dialogs::swatch_conflict::KIND, "{listed}");
+    let mut fields: Vec<&str> = listed["fields"].as_object().expect("the question lists its fields").keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["applyToAll", "choice", "conflicts"], "{listed}");
+    let names: Vec<&str> = listed["fields"]["conflicts"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+    assert_eq!(names, ["Brand", "Ink"], "{listed}");
+    for field in ["index", "choices"] {
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 1}));
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+    }
+    for (method, params) in [
+        ("ui.dialog.set", json!({"field": "choice", "value": "add"})),
+        ("ui.dialog.set", json!({"field": "applyToAll", "value": true})),
+        ("ui.dialog.confirm", json!({})),
+    ] {
+        let r = crate::testing::control_reply(&mut app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    }
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#000000", "Ink 2")), "Add answers both conflicts");
+}
+
 #[test]
 fn ok_pastes_nothing_after_another_document_became_active() {
     let mut app = conflicting();
