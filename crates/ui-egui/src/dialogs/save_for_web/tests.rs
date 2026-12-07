@@ -317,10 +317,11 @@ const CONTROL_DONE: &str = r#"ui.dialog.set {field: "choice", value: "done"}"#;
 
 #[test]
 fn the_documented_view_fields_and_done_answer_save_for_web() {
-    let doc = include_str!("../../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    for snippet in CONTROL_VIEW.into_iter().chain([CONTROL_DONE]) {
-        assert!(doc.contains(snippet), "docs/control-protocol.md: missing {snippet}; the test's requests must be updated with the docs");
-    }
+    crate::testing::assert_documented(
+        "docs/control-protocol.md",
+        include_str!("../../../../../docs/control-protocol.md"),
+        &CONTROL_VIEW.into_iter().chain([CONTROL_DONE]).collect::<Vec<_>>(),
+    );
     let dir = vectorcraft_testkit::temp_dir("sfw-documented");
     let (mut app, _) = app(&dir, false);
     app.run("file.saveForWeb", json!({})).unwrap();

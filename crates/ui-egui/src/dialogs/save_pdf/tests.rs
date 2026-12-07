@@ -726,10 +726,7 @@ const CONTROL_PDF: [&str; 4] =
 
 #[test]
 fn the_documented_artboards_section_and_bleed_link_fields_set_save_pdf() {
-    let doc = include_str!("../../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    for name in CONTROL_PDF {
-        assert!(doc.contains(name), "docs/control-protocol.md: missing {name}; the test's requests must be updated with the docs");
-    }
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &CONTROL_PDF);
     let (mut app, _) = app();
     app.run("pdf.preset.save", json!({"name": "Uneven", "bleed": {"useDocument": false, "top": 3, "bottom": 5, "left": 7, "right": 9}})).unwrap();
     app.run("ui.savePdfDialog", json!({"preset": "Uneven"})).unwrap();
@@ -741,7 +738,11 @@ fn the_documented_artboards_section_and_bleed_link_fields_set_save_pdf() {
         let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
         assert_eq!(r["ok"], true, "ui.dialog.set {field} {value} is refused: {r}");
     }
-    assert!(bleed_sides(&app).iter().all(|side| side == &before[0]), "linking gives every side the top value");
+    assert_eq!(
+        bleed_sides(&app),
+        [before[0].clone(), before[0].clone(), before[0].clone(), before[0].clone()],
+        "linking gives every side the top value"
+    );
     let ctx = app.ui_ctx.clone().unwrap();
     let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Save PDF is listed");
     assert_eq!(listed["key"], PDF_KEY, "{listed}");
@@ -750,6 +751,30 @@ fn the_documented_artboards_section_and_bleed_link_fields_set_save_pdf() {
         (f["artboards"].clone(), f["range"].clone(), f["section"].clone(), f["bleedLinked"].clone()),
         (json!("range"), json!("1,3"), json!("marks"), json!(true))
     );
+}
+
+/// Save PDF lists no `__` field for the artboards, the section, the bleed link, the art bounds or a preset name:
+/// `ui.dialog.set` of each is refused and changes nothing, and the documented fields stand in for them.
+#[test]
+fn save_pdf_takes_none_of_the_undocumented_dialog_fields() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &CONTROL_PDF);
+    let (mut app, _) = app();
+    app.run("ui.savePdfDialog", json!({})).unwrap();
+    let before = fields(&app);
+    for (field, value) in [
+        ("__savePresetAs", json!("Proofs")),
+        ("__allArtboards", json!(false)),
+        ("__section", json!("Marks and Bleeds")),
+        ("__bleedLinked", json!(true)),
+        ("__artBounds", json!(true)),
+    ] {
+        assert!(before.get(field).is_none(), "Save PDF lists {field}: {before}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["ok"], false, "Save PDF takes {field}: {r}");
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+    }
+    assert_eq!(fields(&app), before, "the refused fields change nothing");
+    assert!(app.session.prefs.pdf_presets.is_empty(), "no preset was saved");
 }
 
 /// A dialog over Save PDF whose held OK the app accepted closes at the next pass. Until then `"top"` names Save PDF,

@@ -787,6 +787,28 @@ fn old_pref_files_keep_their_brightness() {
     assert_eq!(a.session.prefs.ui_brightness, "light");
 }
 
+/// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
+/// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
+#[test]
+fn the_documented_title_bar_state_is_not_a_preferences_field() {
+    let mut a = app();
+    a.titlebar_from_env = true;
+    a.desktop_keeps_frame = true;
+    open(&mut a, Some("User Interface"));
+    let listed = fields(&a).expect("Preferences is open");
+    assert!(listed.contains_key("systemTitleBar"), "the setting is listed");
+    for field in ["__titlebarFromEnv", "__desktopKeepsFrame"] {
+        assert!(
+            !include_str!("../../../../docs/control-protocol.md").contains(&format!("`{field}`")),
+            "docs/control-protocol.md names {field}, which Preferences does not list"
+        );
+        assert!(!listed.contains_key(field), "{field} is listed");
+        let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": field, "value": false}));
+        assert_eq!(r["ok"], false, "Preferences takes {field}: {r}");
+        assert_eq!(r["error"], format!("unknown preference `{field}`"), "{r}");
+    }
+}
+
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
 /// not show is skipped.
 #[test]

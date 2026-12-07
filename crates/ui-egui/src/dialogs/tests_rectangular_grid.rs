@@ -463,10 +463,7 @@ const CONTROL_TOOL_OPTIONS: [&str; 2] =
 /// sets the tool's options.
 #[test]
 fn the_documented_tool_options_requests_set_the_tool_options() {
-    let doc = include_str!("../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    for text in CONTROL_TOOL_OPTIONS {
-        assert!(doc.contains(text), "docs/control-protocol.md: missing {text}; the test's requests must be updated with the docs");
-    }
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_TOOL_OPTIONS);
     for (tool, field, value) in
         [("lineSegment", "length", json!(42.0)), ("arc", "lengthX", json!(30.0)), (KIND, "rows", json!(7)), ("polarGrid", "concentric", json!(3))]
     {

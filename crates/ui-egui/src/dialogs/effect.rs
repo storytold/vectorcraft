@@ -795,11 +795,7 @@ mod tests {
     /// confirm alone edits the applied effect, and the Add New choice opens a fresh dialog.
     #[test]
     fn the_documented_effect_exists_answers_edit_or_add_new() {
-        let doc = include_str!("../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            doc.contains(CONTROL_ADD_NEW),
-            "docs/control-protocol.md: missing {CONTROL_ADD_NEW}; the test's requests must be updated with the docs"
-        );
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_ADD_NEW]);
         for (requests, editing) in [
             (vec![("ui.dialog.confirm", json!({}))], true),
             (vec![("ui.dialog.set", json!({"field": "choice", "value": "alternate"})), ("ui.dialog.confirm", json!({}))], false),

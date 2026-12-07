@@ -750,8 +750,7 @@ const CONTROL_DELETE: &str = r#"ui.dialog.set {field: "choice", value: "delete"}
 /// the point.
 #[test]
 fn the_documented_delete_removes_the_point() {
-    let doc = include_str!("../../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(doc.contains(CONTROL_DELETE), "docs/control-protocol.md: missing {CONTROL_DELETE}; the test's requests must be updated with the docs");
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &[CONTROL_DELETE]);
     let (mut app, id) = app();
     app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
     for (method, params) in [("ui.dialog.set", json!({"field": "choice", "value": "delete"})), ("ui.dialog.confirm", json!({}))] {

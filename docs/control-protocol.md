@@ -153,8 +153,8 @@ tint swatch. A swatch dragged from the panel with Alt held also replaces the swa
 which keeps its name and place (`swatch.edit {name, paint: {swatch}}`); without Alt, or on a tint swatch or a swatch
 of another kind, it moves.
 
-Confirmations: deleting swatches from the Swatches panel opens a `confirm` dialog (one field, `choice`: `proceed`, the default, or `cancel`);
-`ui.dialog.confirm` runs the command it asks about (here `swatch.delete`) and `ui.dialog.cancel` drops it.
+Confirmations: deleting swatches from the Swatches panel opens a `confirm` dialog (one field, `choice`: `proceed`, the
+default, or `cancel`); `ui.dialog.confirm` runs the command it asks about (here `swatch.delete`) and `ui.dialog.cancel` drops it.
 Deleting Layers panel rows that include a layer or sublayer with art (`engine.execute` of `ui.layerDelete`, which the
 panel's trash, its menu's Delete Selection and Delete or Backspace run) opens a `confirm` dialog too; its OK deletes
 those rows with `layer.delete` in the document the question was asked in. `layer.delete` itself deletes at once.
@@ -760,14 +760,20 @@ stays open.
 New Document: File → New… (`file.newDialog`, Cmd+N) opens the `new-document` dialog. Its fields are `file.new`'s params
 (`name`, `width` and `height` in pt, `orientation`, `units`, `artboards`, `artboardLayout`, `bleed`,
 `backgroundContents`, `colorMode`, `rasterEffectsPpi`, `previewMode`, `alignNewObjectsToPixelGrid`, `profile`) plus
-`size` (the size label shown, read only; set `width` and `height` instead), `tab` (the tab shown, such as `recent`), `basedOn` (the card the fields were filled from; an edit in Preset
-Details other than units or orientation makes it `Custom`, and `ui.dialog.set` leaves it as it is), `basedOnUnits`
-(that card's units, null after such an edit) and `preset` (the saved preset
-whose settings the fields hold, else null). Setting `preset` to a saved preset's name applies it as picking its card
-does. Preset Details sets the artboard count (`artboards`). The More Settings pop-up edits `artboardLayout` (layout, right-to-left, spacing and columns);
-`ui.click` on the More Settings button opens it. `ui.dialog.confirm` runs `file.new` with the fields (with
-`previewMode: "pixel"` the app turns Pixel Preview on); on an error the dialog stays open. `ui.dialog.cancel` closes
-the dialog. To save a preset, use `ui.click` on the Save Document Preset button beside Name to open the preset-name pane, enter the name in Preset Name with `ui.text` (there is no `ui.dialog.set` field for the preset name), then use `ui.click` on Save Preset or press Enter in the name field. This saves the current settings through `file.newPresets.save` and keeps the dialog open. Do not use `ui.dialog.confirm` to save the preset: it still runs `file.new` (Create) while the pane is open.
+`size` (the size label shown, read only; set `width` and `height` instead), `tab` (the tab shown, such as `recent`),
+`basedOn` (the card the fields were filled from; an edit in Preset Details other than units or orientation makes it
+`Custom`, and `ui.dialog.set` leaves it as it is), `basedOnUnits` (that card's units, null after such an edit) and
+`preset` (the saved preset whose settings the fields hold, else null). Setting `preset` to a saved preset's name applies
+it as picking its card does. Preset Details sets the artboard count (`artboards`). The More Settings pop-up edits
+`artboardLayout` (layout, right-to-left, spacing and columns); `ui.click` on the More Settings button opens it.
+`ui.dialog.confirm` runs `file.new` with the fields (with `previewMode: "pixel"` the app turns Pixel Preview on); on an
+error the dialog stays open. `ui.dialog.cancel` closes the dialog. To save a preset, use `ui.click` on the Save Document
+Preset button beside Name to open the preset-name pane, whose Preset Name field holds a suggested name (such as
+`Saved 1`). Use `ui.click {control: {name: "Preset Name", role: "TextInput"}}` on the Preset Name field, select its
+text with `ui.key {key: "A", cmd: true}` and enter the name with `ui.text` (there is no `ui.dialog.set` field for the preset name), then use `ui.click` on Save Preset or
+press Enter in the name field. This
+saves the current settings through `file.newPresets.save` and keeps the dialog open. Do not use `ui.dialog.confirm` to
+save the preset: it still runs `file.new` (Create) while the pane is open.
 
 Swatch Conflict: through the app, when the pasted objects' global or spot swatches conflict with the document's
 (see `clipboard.conflicts`) and the params have no `swatchConflict`, every Paste command opens the `swatchConflict`
@@ -1033,13 +1039,17 @@ a depth the new color model lacks to that model's default (24 bits, or 8 for `gr
 `document.export`.
 
 Save for Web: File → Export → Save for Web (Legacy)… (`file.saveForWeb`, Ctrl/Cmd+Alt+Shift+S) opens the `save-for-web`
-dialog on the remembered settings (`webExport.settings`). Its export fields are the settings the dialog shows, under the names and values `ui.inspect` lists for it; these differ from `document.exportForWeb`'s parameters in places (for example `format` takes `jpeg`, and the size is `size` or `width` and `height` in pixels). Its other fields are `preset` (setting it loads a preset), `view` (`original`, `optimized`, `twoUp`, `fourUp`), `zoom` (`fit` or a scale, 1 for 100%), `kbps`
-(the download speed the panes' times use), `colorSelection` (the color table's selected colors), `path` (the file Save…
-writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the settings and saves. On desktop, it writes to `path`
-when set; otherwise, a save panel asks for the image's path, or the page's path with HTML output. Setting `path` first
-saves without a panel. On the web, it ignores `path` and downloads the files under the export's own names. After
-`ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is Done: it remembers the settings and closes.
-`file.saveForWeb` with settings saves without the dialog. Saves from the dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
+dialog on the remembered settings (`webExport.settings`). Its export fields are the settings the dialog shows, under
+the names and values `ui.inspect` lists for it; these differ from `document.exportForWeb`'s parameters in places (for
+example `format` takes `jpeg`, and the size is `size` or `width` and `height` in pixels). Its other fields are `preset`
+(setting it loads a preset), `view` (`original`, `optimized`, `twoUp`, `fourUp`), `zoom` (`fit` or a scale, 1 for
+100%), `kbps` (the download speed the panes' times use), `colorSelection` (the color table's selected colors), `path`
+(the file Save… writes; null until one is set) and `choice` (`save` or `done`). `ui.dialog.confirm` remembers the
+settings and saves. On desktop, it writes to `path` when set; otherwise, a save panel asks for the image's path, or the
+page's path with HTML output. Setting `path` first saves without a panel. On the web, it ignores `path` and downloads
+the files under the export's own names. After `ui.dialog.set {field: "choice", value: "done"}`, `ui.dialog.confirm` is
+Done: it remembers the settings and closes. `file.saveForWeb` with settings saves without the dialog. Saves from the
+dialog and `file.saveForWeb` with settings scale proportionally from `width`, or from `height` when `width` is absent.
 The dialog converts `size` to those settings when it saves. `file.saveForWeb.browser` writes the HTML page to a
 temporary folder and opens it in the default browser (desktop). Both return the export's `warnings`, and the status bar
 shows them as Save As shows a save's notes.

@@ -202,10 +202,7 @@ const CONTROL_QUESTIONS: [&str; 2] = [
 /// `choice`, which `ui.dialog.set` takes.
 #[test]
 fn the_documented_replace_and_confirm_questions_list_only_choice() {
-    let doc = include_str!("../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    for text in CONTROL_QUESTIONS {
-        assert!(doc.contains(text), "docs/control-protocol.md: missing {text}; the test's requests must be updated with the docs");
-    }
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_QUESTIONS);
     let (mut app, written) = app("/tmp/art.png");
     host(&mut app);
     let ctx = app.ui_ctx.clone().expect("an app with a window");

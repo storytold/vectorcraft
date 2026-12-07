@@ -375,10 +375,7 @@ const CONTROL_PRESETS: [&str; 3] = [
 #[test]
 fn the_documented_perspective_preset_requests_save_and_rename_presets() {
     use super::perspective_presets::{self, Action};
-    let doc = include_str!("../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    for text in CONTROL_PRESETS {
-        assert!(doc.contains(text), "docs/control-protocol.md: missing {text}; the test's requests must be updated with the docs");
-    }
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_PRESETS);
     let send = |app: &mut VectorcraftApp, method: &str, params: Value| {
         let r = crate::testing::control_reply(app, method, params.clone());
         assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");

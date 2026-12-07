@@ -24,8 +24,14 @@ fn new_app(services: Services) -> VectorcraftApp {
     crate::testing::windowed(VectorcraftApp::new(Session::new(), services))
 }
 
+/// How docs/control-protocol.md says the Print dialog saves a preset.
+const CONTROL_PRINT_PRESET: &str = "New… on the preset row asks for a name in the dialog: typing it (`ui.text`) and Enter (`ui.key`) save the \
+     dialog's settings as that preset and select it, and the dialog stays open without printing.";
+
+/// Sends the requests docs/control-protocol.md gives for saving a print preset.
 #[test]
 fn the_print_dialog_saves_and_loads_presets() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_PRINT_PRESET]);
     let mut app = new_app(Default::default());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("file.print", json!({})).unwrap();

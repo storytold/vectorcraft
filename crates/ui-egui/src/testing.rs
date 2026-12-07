@@ -156,6 +156,15 @@ pub(crate) fn control_reply(app: &mut crate::VectorcraftApp, method: &str, param
     reply
 }
 
+/// Panics unless `doc` (the text of the file `name`, with runs of whitespace read as one space) contains each of
+/// `texts`: the requests a test sends as the docs give them.
+pub(crate) fn assert_documented(name: &str, doc: &str, texts: &[&str]) {
+    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    for &text in texts {
+        assert!(doc.contains(text), "{name}: missing {text}; the test's requests must be updated with the docs");
+    }
+}
+
 /// Held by a test that changes the custom dictionary, which the whole process shares, or that needs it to hold still:
 /// every change moves the dictionary's generation, and a Check Spelling walk that sees it move checks its scope again
 /// from the start.

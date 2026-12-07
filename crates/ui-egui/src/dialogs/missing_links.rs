@@ -753,10 +753,7 @@ mod tests {
     /// keeps its preview.
     #[test]
     fn the_documented_ignore_keeps_the_previews() {
-        let doc = include_str!("../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-        for request in CONTROL_IGNORE {
-            assert!(doc.contains(request), "docs/control-protocol.md: missing {request}; the test's requests must be updated with the docs");
-        }
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_IGNORE);
         let (mut app, dir, _) = opened_without_link_files("documented-ignore", &["a.png", "b.png", "c.png"]);
         assert_eq!(asked_name(&app), "a.png", "the dialog asks about the first file");
         for (method, params) in [("ui.dialog.set", json!({"field": "choice", "value": "ignore"})), ("ui.dialog.confirm", json!({}))] {

@@ -344,11 +344,7 @@ const CONTROL_RECOVERY: &str = "key null and one field, `choice`: `recover` (the
 /// confirm deletes it.
 #[test]
 fn the_documented_recovery_answers_restore_or_delete_the_copy() {
-    let doc = include_str!("../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        doc.contains(CONTROL_RECOVERY),
-        "docs/control-protocol.md: missing {CONTROL_RECOVERY}; the test's requests must be updated with the docs"
-    );
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_RECOVERY]);
     for (requests, restored) in [
         (vec![("ui.dialog.confirm", json!({}))], true),
         (vec![("ui.dialog.set", json!({"field": "choice", "value": "discard"})), ("ui.dialog.confirm", json!({}))], false),
