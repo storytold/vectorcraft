@@ -53,7 +53,7 @@ fn open_preview(app: &VectorcraftApp) -> Option<OpenPreview> {
 }
 
 /// Whether `open` is the active document's open interaction.
-fn is_open(open: &OpenPreview, app: &VectorcraftApp) -> bool {
+pub(crate) fn is_open(open: &OpenPreview, app: &VectorcraftApp) -> bool {
     app.session.active().is_some_and(|st| {
         st.uid == open.uid && st.interaction.as_ref().is_some_and(|interaction| open.selection.as_ptr() == Arc::as_ptr(&interaction.selection))
     })

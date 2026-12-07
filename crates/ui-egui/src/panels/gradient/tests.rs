@@ -740,6 +740,7 @@ fn a_location_step_moves_the_stop_from_the_stops_shown() {
         began: stops.clone(),
         stops,
         inherited: None,
+        previous_preview: None,
     });
     rig.fixture.key(Key::ArrowUp, Modifiers::NONE).settle();
     let expected = vec![(0.0, "#ffffff".to_owned()), (41.0, "#808080".to_owned()), (60.0, "#404040".to_owned()), (100.0, "#000000".to_owned())];
@@ -1518,6 +1519,62 @@ fn a_removed_ramp_gesture_preserves_a_midpoint_restored_by_canceling_an_undo_sco
     assert_eq!(app.session.selected_stop(), None, "removal leaves the restored midpoint without a selected color stop");
 }
 
+/// Removing a midpoint drag preserves a stop restored by canceling an undo scope while the midpoint slot stays empty.
+#[test]
+fn a_removed_ramp_gesture_preserves_a_stop_restored_during_a_midpoint_drag() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut stops = four_stops();
+    stops[0]["midpoint"] = json!(0.13);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    let scope = app.session.begin_undo_scope().expect("the panel gesture opens an undo scope");
+    app.run("paint.editGradient", json!({"angle": 20})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let mut rig = Rig::new(app);
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(5.0, 0.0))]);
+    {
+        let mut app = rig.app();
+        assert_eq!(app.session.selected_stop(), None, "pressing the midpoint clears the selected stop");
+        assert_eq!(app.session.selected_gradient_midpoint(), Some(0), "pressing the midpoint selects it");
+        app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+    }
+    // The diamond returns to its lower limit so scope cancellation preserves the ramp's stop list.
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from - vec2(20.0, 0.0))]);
+    let mut app = rig.app();
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert!(matches!(ramp.selected, Some(StopRef::Midpoint(..))), "the refreshed ramp has a pending midpoint selection");
+    let id = ramp.id;
+    let writes = app.session.gradient_stop_writes();
+    let midpoint_writes = app.session.gradient_midpoint_writes();
+    let selections = ramp.selection_watch.count();
+    assert_eq!(ramp.stop_mark, None, "the ramp refresh records the empty stop slot");
+    assert_eq!(ramp.mid_mark, None, "the ramp refresh records the empty midpoint slot");
+    assert_eq!(fill(&app).gradient.stops, before, "the midpoint returns to its original position");
+    assert!(app.session.in_interaction(), "the midpoint preview stays open before cancellation");
+
+    app.session.end_undo_scope(scope, true);
+
+    assert!(app.session.in_interaction(), "canceling the scope leaves the midpoint preview open");
+    assert_eq!(app.session.selected_stop(), Some(2), "canceling the scope restores the fill stop");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "canceling the scope leaves the midpoint slot empty");
+    assert_eq!(app.session.gradient_stop_writes(), writes, "restoring the stop does not run a stop selection command");
+    assert_eq!(app.session.gradient_midpoint_writes(), midpoint_writes, "restoring the stop does not run a midpoint selection command");
+    let ramp = app.ui.gradient_panel.ramp.as_ref().unwrap();
+    assert_eq!(ramp.selection_watch.count(), selections, "restoring the stop leaves the selection watch unchanged");
+    assert_eq!(fill(&app).gradient.stops, ramp.stops, "scope cancellation preserves the pending midpoint's stop list");
+
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the midpoint preview after scope cancellation");
+    assert!(app.ui.gradient_panel.ramp.is_none(), "removal clears the ramp's pending selection");
+    assert_eq!(app.session.selected_stop(), Some(2), "removal preserves the restored fill stop");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "removal leaves the midpoint slot empty");
+}
+
 /// A ramp keeps an unchanged duplicate's index but cannot identify it by value after a direct edit changes the list.
 #[test]
 fn a_removed_ramp_gesture_resolves_identical_stops_only_in_an_unchanged_list() {
@@ -1618,6 +1675,72 @@ fn a_removed_location_gesture_commits_the_preview_it_opened() {
     assert!(!app.session.in_interaction(), "removing the gesture ends the preview it opened");
     let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
     assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the removed preview keeps the moved stop, selected");
+}
+
+/// Removing overlapping Location gestures commits the replacement's moved stop in one undo step.
+#[test]
+fn a_removed_location_gesture_commits_a_replacement_scrubs_preview() {
+    let first = GestureId::default();
+    let replacement = GestureId::new(1);
+    for removed in [[first, replacement], [replacement, first]] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let undo = app.session.doc().unwrap().history.undo.len();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        assert!(app.session.in_interaction(), "the first Location gesture opens a preview");
+        let count = app.session.preview_count();
+        let mut events = EditEvents::new();
+        events.push(EditEvent::begin(replacement, Mixed::Same(Some(80.0)), "Location".into(), None));
+        events.push(EditEvent::update(replacement, Some(90.0)));
+        apply_location(&mut app, &events, true);
+        assert!(app.session.preview_count() > count, "the replacement writes before the first gesture is reported removed");
+        assert!(app.session.in_interaction(), "the replacement keeps the inherited preview open");
+        let shown = fill(&app).gradient.stops;
+        let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (90.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+
+        crate::edits::end_removed(&mut app, &removed);
+
+        assert!(!app.session.in_interaction(), "removing both gestures commits the replacement's preview");
+        assert!(app.ui.gradient_panel.location_scrub.is_none(), "removal clears the Location tracking");
+        assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the replacement's moved stop stays selected");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "both scrubs commit as one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(fill(&app).gradient.stops, before, "one undo restores the stop before either scrub");
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(fill(&app).gradient.stops, shown, "one redo restores the replacement's moved stop");
+    }
+}
+
+/// Removing a Location gesture commits its moved stop when its replacement has only begun.
+#[test]
+fn a_removed_location_gesture_commits_before_a_replacement_scrub_writes() {
+    let first = GestureId::default();
+    let replacement = GestureId::new(1);
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let undo = app.session.doc().unwrap().history.undo.len();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(app.session.in_interaction(), "the first Location gesture opens a preview");
+    let count = app.session.preview_count();
+    let mut events = EditEvents::new();
+    events.push(EditEvent::begin(replacement, Mixed::Same(Some(80.0)), "Location".into(), None));
+    apply_location(&mut app, &events, true);
+    assert_eq!(app.session.preview_count(), count, "the replacement begins without writing a preview");
+    assert!(app.session.in_interaction(), "the replacement keeps the inherited preview open");
+    let shown = fill(&app).gradient.stops;
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+
+    crate::edits::end_removed(&mut app, &[first]);
+
+    assert!(!app.session.in_interaction(), "removing the first gesture commits its preview");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the first scrub commits as one undo step");
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the first gesture's moved stop stays selected");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "one undo restores the stop before the first scrub");
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(fill(&app).gradient.stops, shown, "one redo restores the first gesture's moved stop");
 }
 
 /// Removing a Location gesture leaves its preview open when another edit previewed into it after the gesture's last write.
