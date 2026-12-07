@@ -71,7 +71,7 @@ fn params() -> Vec<Param> {
             ParamKind::radio(vec![("true".into(), Label::from(tl!("All"))), ("false".into(), Label::from(tl!("Range:")))], Some("true".into())),
         )
         .enabled_when("useArtboards", true),
-        Param::new("range", "", ParamKind::text("")).hint("1-3, 5").enabled_when("all", "false"),
+        Param::new("range", tl!("Range:"), ParamKind::text("")).hide_caption().hint("1-3, 5").enabled_when("all", "false"),
     ]
 }
 
