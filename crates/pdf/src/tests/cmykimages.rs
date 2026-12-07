@@ -487,6 +487,48 @@ fn profiled_psd_print_separations_convert_process_inks_and_keep_named_spots() {
     }
 }
 
+#[test]
+fn an_untagged_spot_psd_uses_the_print_destination_only_when_asked() {
+    use vectorcraft_color::cms::PROCESS_PLATES;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let s = Separated::new(
+        2,
+        1,
+        vec![
+            InkPlate { name: "Cyan".into(), cmyk: [0.0; 4], data: vec![255, 0] },
+            InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![140, 255] },
+        ],
+    )
+    .unwrap();
+    let mut d = image_doc(ImageBlob::psd_separated_tiff(&s, None, None, None).unwrap(), 2, 1);
+    d.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+    d.swatches.push(Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
+    let samples = |profile: &str, preserve_numbers| {
+        let settings = serde_json::from_value(json!({
+            "output": {"mode": "separations"}, "color": {"profile": profile, "preserveNumbers": preserve_numbers}
+        }))
+        .unwrap();
+        let p = plan(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        p.sheets
+            .iter()
+            .map(|sheet| {
+                let name = &sheet.ink.as_ref().unwrap().name;
+                let coverage = p.plates[sheet.plate.unwrap()].images["img"].coverage().unwrap().2;
+                (name.clone(), coverage)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = samples(GENERIC_CMYK, false);
+    assert_eq!(samples(DEVICE_CMYK, true), original);
+    let converted = samples(DEVICE_CMYK, false);
+    assert_ne!(converted, original);
+    assert_eq!(converted["Varnish"], [140, 255]);
+    for name in PROCESS_PLATES {
+        assert_eq!(converted[name][1], 0, "blank process pixel stays clear on {name}");
+    }
+}
+
 /// An image placed from a DCS file prints each of its plates on its own ink: a spot plate on its
 /// spot ink's plate, or as its process equivalent when spots print as process. Its composite, the
 /// CMYK samples every other reader sees, never prints on a separation.

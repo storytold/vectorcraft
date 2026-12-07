@@ -188,7 +188,7 @@ impl Exporter<'_> {
                 let icc = blob.cmyk_icc_profile();
                 let differs = icc.as_deref().filter(|icc| !out.source().has_cmyk_icc(icc));
                 let embedded = differs.and_then(|icc| out.source().with_embedded_cmyk(icc));
-                invalid_profile = differs.is_some() && embedded.is_none() && (converts || out.converts_cmyk_pixels());
+                invalid_profile = differs.is_some() && embedded.is_none();
                 let equivalent = |p: &vectorcraft_doc::separated::InkPlate| {
                     let swatch = doc.swatch(&p.name).and_then(|w| w.paint.color());
                     if let Some(space) = embedded.as_ref().filter(|_| separated.has_psd_equivalents()) {
@@ -209,12 +209,12 @@ impl Exporter<'_> {
                     Some(convert) => convert.convert(&samples),
                     None => (samples, ImageColorspace::Cmyk),
                 };
-                let tag = if transform.is_none() { out.cmyk_image_icc(blob) } else { None };
+                let tag = if transform.is_none() && !invalid_profile { out.cmyk_image_icc(blob) } else { None };
                 crate::images::lossless(samples, None, space, width, height, interpolate, tag.as_deref())
             })
             .clone();
         if invalid_profile {
-            self.warn("the PSD's embedded CMYK profile could not be used for color conversion");
+            self.warn("the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space");
         }
         let Some(base) = base else {
             self.warn("the PSD spot plates could not be exported");
@@ -280,8 +280,11 @@ impl Exporter<'_> {
             let cmyk_image = blob.is_cmyk();
             // RGB images of a CMYK document go to CMYK only with a CMYK destination; grey ones stay
             // grey ([`crate::images::recode`]).
-            let rgb_in_cmyk =
-                !cmyk_image && self.convert && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !crate::images::is_grey(&blob.bytes);
+            let rgb_in_cmyk = !cmyk_image
+                && self.convert
+                && self.image_left_out.is_none()
+                && doc.color_mode == vectorcraft_doc::ColorMode::Cmyk
+                && !crate::images::is_grey(&blob.bytes);
             let to_cmyk = matches!(out.pixels(), Some(crate::output::Pixels::Cmyk(_)));
             let r = if cmyk_image {
                 let icc = out.cmyk_image_icc(blob);

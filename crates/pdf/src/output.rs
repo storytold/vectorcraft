@@ -157,14 +157,14 @@ impl Default for ColorOut {
     }
 }
 
-/// The colour settings `doc`'s colours are in: the active ones, with the profiles assigned to the
+/// The colour settings `doc`'s colours are in: the working ones, with the profiles assigned to the
 /// document (Edit › Assign Profile) as its RGB and CMYK spaces. The document keeps them when it
 /// is saved and opened again, while the working spaces are the app's (a new session starts with
 /// the defaults), so the two can differ. An assigned profile that isn't available leaves its
 /// working space, with a warning in the second value.
 pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
-    let active = cms::active();
-    let mut settings = active.settings().clone();
+    let working = cms::working();
+    let mut settings = working.settings().clone();
     let mut notes = vec![];
     let assigned = [(&doc.color_profiles.rgb, ProfileKind::Rgb, "RGB"), (&doc.color_profiles.cmyk, ProfileKind::Cmyk, "CMYK")];
     for (name, kind, label) in assigned {
@@ -177,14 +177,14 @@ pub(crate) fn document_cms(doc: &Document) -> (Arc<Cms>, Vec<String>) {
             )),
         }
     }
-    if settings == *active.settings() {
-        return (active, notes);
+    if settings == *working.settings() {
+        return (working, notes);
     }
     match Cms::new(&settings) {
         Ok(own) => (Arc::new(own), notes),
         Err(e) => {
             notes.push(format!("the document's colour profiles can't be used ({e}): its colours are written in the working spaces"));
-            (active, notes)
+            (working, notes)
         }
     }
 }
@@ -523,10 +523,6 @@ impl ColorOut {
             }
         });
         Some(CmykPixels { lut, cmyk })
-    }
-
-    pub(crate) fn converts_cmyk_pixels(&self) -> bool {
-        self.dest.as_ref().is_some_and(|d| !(d.keep && d.model == Model::Cmyk))
     }
 
     /// How CMYK images' ink amounts are converted; `None` when they keep their numbers (no

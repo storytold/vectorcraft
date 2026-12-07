@@ -242,14 +242,9 @@ fn placing_a_flat_spot_psd_with_layers_enabled_has_no_merge_warning() {
 
 #[test]
 fn cmyk_psd_with_spots_keeps_its_profile_and_honors_output_conversion() {
-    // A version 2 output profile with a single copyright tag and consistent lengths.
-    let mut profile = vec![0; 156];
-    profile[0..4].copy_from_slice(&156u32.to_be_bytes());
-    profile[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
-    profile[12..24].copy_from_slice(b"prtrCMYKLab ");
-    profile[36..40].copy_from_slice(b"acsp");
-    profile[128..144].copy_from_slice(b"\0\0\0\x01cprt\0\0\0\x90\0\0\0\x0c");
-    profile[144..156].copy_from_slice(b"text\0\0\0\0VC\0\0");
+    let mut profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap().to_vec();
+    // Its LUT tags are also valid in ICC 4.2, which the PDF 1.7 writer can embed.
+    profile[9] = 0x20;
     let resources = [spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), resource(1039, b"", &profile)].concat();
     let make = |ink: u8| psd(1, 7, (1, 1), 8, 4, &[], &resources, &[], &raw(&[&[255 - ink], &[127], &[255], &[255], &[0], &[255], &[64]]));
     let dir = vectorcraft_testkit::TempDir::new("psd-profile-with-spots");
@@ -287,6 +282,38 @@ fn cmyk_psd_with_spots_keeps_its_profile_and_honors_output_conversion() {
     check(&mut s, 64);
     s.execute("links.relink", &json!({"ids":r["ids"],"path":second})).unwrap();
     check(&mut s, 96);
+}
+
+#[test]
+fn a_spot_psd_warns_and_uses_document_cmyk_when_its_profile_is_unusable() {
+    // A version 2 output profile with a single copyright tag and consistent lengths.
+    let mut profile = vec![0; 156];
+    profile[0..4].copy_from_slice(&156u32.to_be_bytes());
+    profile[8..12].copy_from_slice(&[2, 0x10, 0, 0]);
+    profile[12..24].copy_from_slice(b"prtrCMYKLab ");
+    profile[36..40].copy_from_slice(b"acsp");
+    profile[128..144].copy_from_slice(b"\0\0\0\x01cprt\0\0\0\x90\0\0\0\x0c");
+    profile[144..156].copy_from_slice(b"text\0\0\0\0VC\0\0");
+    use vectorcraft_color::cms;
+    assert!(cms::working().with_embedded_cmyk(&profile).is_none());
+    let make = |profile: &[u8]| {
+        let resources = [spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"), profile.to_vec()].concat();
+        psd(1, 7, (1, 1), 8, 4, &[], &resources, &[], &raw(&[&[191], &[127], &[255], &[255], &[0], &[255], &[64]]))
+    };
+    let img = raster_image(&make(&resource(1039, b"", &profile))).unwrap();
+    let untagged = raster_image(&make(&[])).unwrap();
+    assert!(img.blob.cmyk_icc_profile().is_none());
+    assert_eq!(img.blob.separated(), untagged.blob.separated());
+    assert_eq!(img.blob.cmyk().unwrap().data, untagged.blob.cmyk().unwrap().data);
+    assert!(img.note.unwrap().contains("document's CMYK space"));
+
+    let mut s = Session::new();
+    let data = vectorcraft_format::base64_encode(&make(&resource(1039, b"", &profile)));
+    for (command, extra) in [("document.open", json!({})), ("file.place", json!({"layers": true}))] {
+        let report = s.execute(command, &merge(json!({"name": "spots.psd", "dataBase64": data}), extra)).unwrap();
+        assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("profile could not be used")));
+        assert!(s.doc().unwrap().doc.swatch("TestBlue").is_some_and(|w| w.spot));
+    }
 }
 
 #[test]
@@ -385,6 +412,193 @@ fn opening_a_spot_psd_uses_working_cmyk_and_placing_uses_document_cmyk() {
     let doc = &s.doc().unwrap().doc;
     assert!(doc.color_profiles.cmyk.is_none());
     doc.visit_images(|_, im| assert_eq!(doc.image_blob(im).unwrap().cmyk_icc_profile().as_deref(), Some(&*profile)));
+}
+
+#[test]
+fn an_async_spot_psd_place_uses_the_destination_cmyk_profile() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::an_async_spot_psd_place_uses_the_destination_cmyk_profile") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let f = spot_psd([127, 255]);
+    let mut s = Session::new();
+    s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+    for layers in [false, true] {
+        let new = json!({"width": 24, "height": 24, "colorMode": "cmyk"});
+        s.execute("file.new", &new).unwrap();
+        let params = json!({"name": "spots.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": layers});
+        s.execute("file.place", &params).unwrap();
+        let ink = |s: &Session| s.doc().unwrap().doc.swatch("TestBlue").unwrap().paint.color().unwrap();
+        let generic = ink(&s);
+        let target = s.execute("file.new", &new).unwrap()["index"].clone();
+        let job = s.prepare_place(&params).unwrap();
+        s.execute("file.new", &new).unwrap();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+        s.execute("file.place", &params).unwrap();
+        assert_ne!(ink(&s), generic, "the other document uses a different profile");
+        let read = job.read().unwrap();
+        s.execute("document.activate", &json!({"index": target})).unwrap();
+        s.place_read(read).unwrap();
+        assert_eq!(ink(&s), generic, "layers: {layers}");
+
+        s.execute("file.new", &new).unwrap();
+        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+        s.place_read(read).unwrap();
+        assert_ne!(ink(&s), generic, "layers: {layers}; profile changed before adoption");
+    }
+}
+
+#[test]
+fn reopening_a_preview_linked_to_a_spot_psd_uses_the_links_document_profile() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::reopening_a_preview_linked_to_a_spot_psd_uses_the_links_document_profile") {
+        return;
+    }
+    use vectorcraft_color::cms;
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-reopen-color");
+    let pixels = [vec![35; 400], vec![132; 400], vec![203; 400], vec![127; 400], vec![255; 400], vec![64; 400]];
+    let bytes = psd(
+        1,
+        6,
+        (400, 1),
+        8,
+        3,
+        &[],
+        &spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"),
+        &[],
+        &raw(&pixels.each_ref().map(Vec::as_slice)),
+    );
+    let psd = write_file(&dir, "spots.psd", &bytes);
+    let saved = dir.join("spots.vectorcraft");
+    let mut s = Session::new();
+    s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 40, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    s.execute("file.place", &json!({"path": psd, "link": true})).unwrap();
+    let plates = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let mut data = None;
+        d.visit_images(|_, im| {
+            let blob = d.image_blob(im).unwrap();
+            assert!(blob.proxy.is_some(), "saving the link can keep just a preview");
+            data = blob.separated();
+        });
+        data.unwrap()
+    };
+    let before = plates(&s);
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+    s.execute("file.new", &json!({"width": 24, "height": 24, "colorMode": "cmyk"})).unwrap();
+    s.execute("document.open", &json!({"path": saved})).unwrap();
+    assert_eq!(plates(&s), before, "the linked PSD is decoded again in the reopened document's CMYK space");
+}
+
+#[test]
+fn placing_art_linked_to_a_spot_psd_uses_the_receiving_documents_cmyk_profile() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::placing_art_linked_to_a_spot_psd_uses_the_receiving_documents_cmyk_profile") {
+        return;
+    }
+    use vectorcraft_color::cms;
+
+    let dir = vectorcraft_testkit::TempDir::new("placed-art-with-spot-psd");
+    let psd = write_file(&dir, "spots.psd", &spot_psd([255, 127]));
+    // A generated PostScript AI fixture names the local PSD without embedding its pixels.
+    let ai = b"%!PS-Adobe-3.0 EPSF-3.0\n%%Creator: VectorCraft test\n%AI5_FileFormat 4.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n\
+        %%BeginProlog\n/Lb {10 {pop} repeat} def /Ln {pop} def /LB {} def /A {pop} def /k {setcmykcolor} def\n\
+        /XG {pop pop} def /XF {13 {pop} repeat} def\n/m {moveto} def /L {lineto} def /f {closepath fill} def\n%%EndProlog\n\
+        %AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Front) Ln\n0 A\n0 0 0 1 k\n10 10 m 15 15 L 15 10 L f\n\
+        %AI5_File:\n%AI5_BeginRaster\n(spots.psd) 0 XG\n[2 0 0 3 20 80] 0 0 2 1 2 1 8 3 0 0 0 0 XF\n%AI5_EndRaster\n\
+        LB\n%AI5_EndLayer--\nshowpage\n%%EOF\n";
+    let ai = write_file(&dir, "front.ai", ai);
+    let mut s = Session::new();
+    s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+    let new = json!({"width": 100, "height": 100, "colorMode": "cmyk"});
+    let print_planes = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let mut plates = vec![];
+        d.visit_images(|_, im| plates.push(d.image_blob(im).unwrap().separated().unwrap()));
+        plates
+    };
+    s.execute("file.new", &new).unwrap();
+    s.execute("file.place", &json!({"path": psd, "link": false})).unwrap();
+    let working = print_planes(&s);
+    s.execute("file.new", &new).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    s.execute("file.place", &json!({"path": psd, "link": false})).unwrap();
+    let assigned = print_planes(&s);
+    assert_ne!(assigned, working);
+    s.execute("file.new", &new).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    s.execute("file.place", &json!({"path": ai, "link": false})).unwrap();
+    assert_eq!(print_planes(&s), assigned);
+}
+
+#[test]
+fn applying_profile_defaults_reads_linked_spot_art_in_the_receiving_profile() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::applying_profile_defaults_reads_linked_spot_art_in_the_receiving_profile") {
+        return;
+    }
+    use vectorcraft_color::cms;
+
+    let dir = vectorcraft_testkit::TempDir::new("profile-linked-spot-psd");
+    let samples = [vec![255; 400], vec![255; 400], vec![255; 400], vec![0; 400], vec![255; 400], vec![127; 400]];
+    let file = psd(
+        1,
+        6,
+        (400, 1),
+        8,
+        3,
+        &[],
+        &spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"),
+        &[],
+        &raw(&samples.each_ref().map(Vec::as_slice)),
+    );
+    let psd = write_file(&dir, "spots.psd", &file);
+    let mut s = Session::new();
+    s.attach_new_doc_profiles(dir.join("profiles"));
+    s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    let image = s.execute("file.place", &json!({"path": psd, "link": true})).unwrap()["ids"][0].clone();
+    s.execute("object.pattern.make", &json!({"ids": [image], "name": "Spot Tile", "edit": false})).unwrap();
+    let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [shape], "swatch": "Spot Tile"})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+    let new = json!({"width": 100, "height": 100, "colorMode": "cmyk"});
+    let plates = |s: &Session| {
+        let mut images = s.doc().unwrap().doc.images.values().filter_map(|image| image.separated());
+        let first = images.next().unwrap();
+        assert!(images.next().is_none());
+        first
+    };
+    s.execute("file.new", &new).unwrap();
+    s.execute("file.place", &json!({"path": psd, "link": false})).unwrap();
+    let direct = plates(&s);
+    s.execute("file.new", &new).unwrap();
+    s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
+    assert_eq!(plates(&s), direct);
+}
+
+#[test]
+fn a_spot_psd_leaves_out_a_clipping_path_it_cannot_store() {
+    let corner = [0.123456789, 0.87654321];
+    for (subpaths, kept) in [(1, true), (8, false)] {
+        let points = vec![corner; 60_000];
+        let outline = saved_path(false, &vec![(true, points.as_slice()); subpaths]);
+        let resources =
+            [resource(2000, b"Outline", &outline), clipping_name(b"Outline"), spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue")].concat();
+        let f = psd(1, 6, (1, 1), 8, 3, &[], &resources, &[], &raw(&[&[255], &[255], &[255], &[0], &[255], &[64]]));
+        let img = raster_image(&f).unwrap();
+        assert!(img.blob.is_psd_separated());
+        let parsed = clipping_path(&f).unwrap();
+        assert_eq!(serde_json::to_vec(&parsed).unwrap().len() <= 16 << 20, kept);
+        let stored = img.blob.separated_clip();
+        assert_eq!(stored.is_some(), kept);
+        assert_eq!(img.clip.is_some(), kept);
+        assert_eq!(img.clip.map(|(path, _)| path), stored);
+        assert_eq!(img.note.as_deref().is_some_and(|note| note.contains("clipping path")), !kept);
+    }
 }
 
 #[test]

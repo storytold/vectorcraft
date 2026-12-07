@@ -718,6 +718,9 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.overprint = !separations && pdf.advanced.overprint == Overprint::Preserve;
         // A plate's overprinting characters darken, as its fills and strokes do.
         ex.darken_overprints = separations;
+        if separations {
+            ex.use_mask_source(doc);
+        }
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {

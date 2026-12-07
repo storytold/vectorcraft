@@ -303,7 +303,7 @@ impl<'a> Separator<'a> {
         }
     }
 
-    /// Process components of profiled PSDs for a CMYK print destination, mixed and converted once
+    /// Process components of PSDs for a CMYK print destination, mixed and converted once
     /// per image. The named ink planes are still extracted directly when their plates are drawn.
     pub fn psd_process_images(&self, print_inks: &[&PrintInk]) -> ProcessImages<'_> {
         let requested = PROCESS_PLATES.map(|name| print_inks.iter().any(|ink| !ink.spot && ink.name == name));
@@ -321,13 +321,20 @@ impl<'a> Separator<'a> {
             if !blob.is_psd_separated() {
                 continue;
             }
-            let Some(separated) = blob.separated().filter(|s| s.has_psd_equivalents()) else { continue };
-            let Some(icc) = blob.cmyk_icc_profile() else { continue };
+            let Some(separated) = blob.separated() else { continue };
+            let icc = blob.cmyk_icc_profile();
+            // An older tagged image lacks equivalents in the embedded space.
+            if icc.is_some() && !separated.has_psd_equivalents() {
+                continue;
+            }
             let profile = profiles.entry(icc.clone()).or_insert_with(|| {
-                let embedded = if self.document_cms.has_cmyk_icc(&icc) { None } else { Some(self.document_cms.with_embedded_cmyk(&icc)?) };
+                let embedded = match icc.as_deref() {
+                    Some(bytes) if !self.document_cms.has_cmyk_icc(bytes) => Some(self.document_cms.with_embedded_cmyk(bytes)?),
+                    _ => None,
+                };
                 let source = embedded.as_ref().unwrap_or(&self.document_cms);
-                let transform = (!self.cms.has_cmyk_icc(&icc))
-                    .then(|| CmykLut::build(|[c, m, y, k]| source.inks_in(&self.cms, &Color::cmyk(c, m, y, k), intent)));
+                let same = icc.as_deref().map_or_else(|| Arc::ptr_eq(&self.cms, &self.document_cms), |bytes| self.cms.has_cmyk_icc(bytes));
+                let transform = (!same).then(|| CmykLut::build(|[c, m, y, k]| source.inks_in(&self.cms, &Color::cmyk(c, m, y, k), intent)));
                 Some((embedded, transform))
             });
             let Some((embedded, transform)) = profile else { continue };
@@ -335,7 +342,10 @@ impl<'a> Separator<'a> {
             let mut samples = separated.process_inks(&own, &equivalent).data;
             if let Some(transform) = transform {
                 for pixel in samples.as_chunks_mut::<4>().0 {
-                    *pixel = transform.apply8(*pixel);
+                    // Untouched paper in a spot-only image must not print a process screen.
+                    if *pixel != [0; 4] {
+                        *pixel = transform.apply8(*pixel);
+                    }
                 }
             }
             let images = std::array::from_fn(|i| {
@@ -391,13 +401,14 @@ impl<'a> Separator<'a> {
                 continue;
             }
             if let Some(s) = blob.separated() {
+                let document_space_psd = blob.is_psd_separated() && blob.cmyk_icc_profile().is_none();
                 let embedded = process_index
                     .filter(|_| s.has_psd_equivalents())
                     .and_then(|_| blob.cmyk_icc_profile())
                     .filter(|icc| !self.document_cms.has_cmyk_icc(icc))
                     .and_then(|icc| self.document_cms.with_embedded_cmyk(&icc));
                 let equivalent = |p: &InkPlate| {
-                    if s.has_psd_equivalents() {
+                    if s.has_psd_equivalents() || document_space_psd {
                         return self.psd_equivalent(&s, p, embedded.as_ref());
                     }
                     let swatch = self.doc.swatch(&p.name).and_then(|w| Some(self.doc.linked_color(w.paint.color()?, w.spot)));

@@ -1761,6 +1761,8 @@ pub struct Resolved {
     pub modified: Vec<Value>,
     /// Modified files read again (Update Links: Automatically).
     pub updated: Vec<Value>,
+    /// Notes from a linked image read while opening.
+    pub warnings: Vec<String>,
 }
 
 impl Resolved {
@@ -1779,6 +1781,12 @@ impl Resolved {
 /// and that art keeps the ids they are listed by. Nothing here is an undo step.
 pub fn resolve(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
     editing_brush_art(d, |d| resolve_links(d, base, update, low_res_proxy_eps))
+}
+
+/// Resolve links while opening a document. Place uses its receiving document's active context.
+pub(crate) fn resolve_in_document(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool) -> Resolved {
+    let cms = super::colormgmt::doc_cms(d);
+    vectorcraft_color::cms::with_active(cms, || resolve(d, base, update, low_res_proxy_eps))
 }
 
 /// [`resolve`] in the art `d` stores.
@@ -1804,7 +1812,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
-                match read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| install_read(d, &g.ids, read, force, Some(&g))) {
+                let installed = read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| {
+                    if let Read::Image((link, img)) = &read {
+                        add_image_note(&mut out.warnings, link, img);
+                    }
+                    install_read(d, &g.ids, read, force, Some(&g))
+                });
+                match installed {
                     Ok(()) if unread => {}
                     Ok(()) => out.updated.extend(row),
                     Err(_) => out.missing.extend(row),
@@ -1854,6 +1868,7 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
                         out.missing.extend(row);
                         continue;
                     };
+                    add_image_note(&mut out.warnings, &g.link, &img);
                     let blob = img.blob;
                     read_images.insert(f.path.clone(), (blob.clone(), hash_bytes(b)));
                     store_image(d, &g.key, blob, true);
@@ -2236,14 +2251,18 @@ fn file_notes<'a>(reads: impl Iterator<Item = &'a Read>) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for read in reads {
         let Read::Image((link, img)) = read else { continue };
-        let Some(note) = &img.note else { continue };
-        let name = Path::new(&link.path).file_name().map_or_else(|| link.path.clone(), |n| n.to_string_lossy().into_owned());
-        let note = format!("{name}: {note}");
-        if !out.contains(&note) {
-            out.push(note);
-        }
+        add_image_note(&mut out, link, img);
     }
     out
+}
+
+fn add_image_note(warnings: &mut Vec<String>, link: &LinkInfo, img: &RasterImage) {
+    let Some(note) = &img.note else { return };
+    let name = fileio::file_name(&link.path);
+    let note = format!("{name}: {note}");
+    if !warnings.contains(&note) {
+        warnings.push(note);
+    }
 }
 
 /// The warnings for the spot plates of the DCS files in `reads` whose ink a swatch of `d` already

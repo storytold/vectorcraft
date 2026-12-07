@@ -921,7 +921,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         settings.name = "Custom".into();
     }
     let (profile, profile_error) = match settings.profile.as_deref() {
-        Some(name) => match s.read_profile(name) {
+        Some(name) => match s.read_profile(name, None) {
             Ok(p) => (p, None),
             Err(e) => (None, Some(e)),
         },
@@ -1117,7 +1117,7 @@ impl Session {
     /// the reason when the request being served may not read it, or its file is a link or a folder,
     /// can't be read, is larger than [`MAX_PROFILE_BYTES`] or isn't a native document VectorCraft
     /// reads.
-    fn read_profile(&self, name: &str) -> std::result::Result<Option<ReadProfile>, String> {
+    fn read_profile(&self, name: &str, receiving: Option<&Document>) -> std::result::Result<Option<ReadProfile>, String> {
         let Some(path) = self.profile_path(name) else { return Ok(None) };
         let file = path.to_string_lossy().to_string();
         // Checked before the file is looked for, so a request that may not read the folder learns
@@ -1145,9 +1145,11 @@ impl Session {
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
         // a document reads them. They are part of the profile, so a script's gate does not apply to
         // them either; the automation roots in force still do.
-        crate::file_access::app_folder_read(|| {
-            super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
+        let cms = super::colormgmt::doc_cms(receiving.unwrap_or(&doc));
+        let links = crate::file_access::app_folder_read(|| {
+            vectorcraft_color::cms::with_active(cms, || super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false))
         });
+        warnings.extend(links.warnings);
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }
@@ -1254,7 +1256,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newProfiles.applyDefaults";
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let mode = s.doc()?.doc.color_mode;
-    let (mut src, warnings) = match s.read_profile(name) {
+    let (mut src, warnings) = match s.read_profile(name, Some(&s.doc()?.doc)) {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),

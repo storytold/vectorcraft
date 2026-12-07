@@ -55,7 +55,7 @@ pub(crate) use doc::PRLS_READ;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Paint, cms};
 use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
 use vectorcraft_geom::{Affine, Homography, Point, Rect, shapes};
 use vectorcraft_pdf::CropTo;
@@ -334,6 +334,7 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
     // A PSD or PSB file placed with `layers`: its layers as objects, never linked. One without
     // layers, or whose layers can't be read, is embedded as its merged image.
     let (mut embed, mut unread) = (false, vec![]);
+    let mut merged_psd = None;
     let mut slices_from = None;
     if matches!(format.id, "psd" | "psb") {
         let layers = switch_or(p, "layers", false, cmd)?;
@@ -355,11 +356,12 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
                 return Err(bad(cmd, "layers: a linked PSD file is placed as its flat image; leave link out or give link: false"));
             }
             embed = true;
-            match fileio::psd_spot_image(&src.bytes, fileio::ppi::resolution(&src.bytes), &vectorcraft_color::cms::active()) {
-                Ok(Some(img)) => {
+            let ppi = fileio::ppi::resolution(&src.bytes);
+            match fileio::psd_spot_image(&src.bytes, ppi, &cms::active()) {
+                Ok(Some(mut img)) => {
                     let (sx, sy) = pt_per_px(img.ppi);
                     let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
-                    let mut warnings = vec![];
+                    let mut warnings = img.note.take().into_iter().collect::<Vec<_>>();
                     if fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0) {
                         warnings.push(fileio::PSD_KEEP_SPOTS.into());
                     }
@@ -368,26 +370,48 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
                     return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link: None, board: None });
                 }
                 Ok(None) => {}
-                Err(note) => unread.push(note),
-            }
-            match fileio::psd_layers(&src.bytes, opts.hidden_layers) {
-                Ok(Some((doc, mut warnings))) => match psd_groups(doc) {
-                    Some((art, natural)) => {
-                        warnings.append(&mut unread);
-                        *slices_out = psd_slices(slices_from, natural, &mut warnings);
-                        return Ok(Loaded { name, format, art, natural, warnings, link: None, board: None });
+                Err(error) => {
+                    unread.push(error.note());
+                    if matches!(error, fileio::SpotError::Damaged(_)) {
+                        let has_layers = fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0);
+                        merged_psd = Some(if has_layers {
+                            fileio::psd_composite_before_layers(&src.bytes, ppi)
+                        } else {
+                            fileio::psd_composite(&src.bytes, ppi)
+                        });
+                        if has_layers && matches!(&merged_psd, Some(Ok(_))) {
+                            unread.push(fileio::PSD_MERGED_AFTER_SPOT_DAMAGE.into());
+                        }
                     }
-                    // No layer has art: the merged image, embedded.
-                    None => unread.extend(warnings),
-                },
-                // No layers: the merged image, embedded.
-                Ok(None) => {}
-                Err(e) => unread.push(format!("the layers can't be read ({e}): the file was placed as its merged image")),
+                }
+            }
+            if !matches!(&merged_psd, Some(Ok(_))) {
+                match fileio::psd_layers(&src.bytes, opts.hidden_layers) {
+                    Ok(Some((doc, mut warnings))) => match psd_groups(doc) {
+                        Some((art, natural)) => {
+                            if let Some(Err(e)) = merged_psd {
+                                unread.push(format!("the merged image can't be read ({e}): the file was placed as its layers"));
+                            }
+                            warnings.append(&mut unread);
+                            *slices_out = psd_slices(slices_from, natural, &mut warnings);
+                            return Ok(Loaded { name, format, art, natural, warnings, link: None, board: None });
+                        }
+                        // No layer has art: the merged image, embedded.
+                        None => unread.extend(warnings),
+                    },
+                    // No layers: the merged image, embedded.
+                    Ok(None) => {}
+                    Err(e) => unread.push(format!("the layers can't be read ({e}): the file was placed as its merged image")),
+                }
             }
         }
     }
     if format.raster {
-        let img = fileio::raster_image(&src.bytes)?;
+        let img = match merged_psd {
+            Some(Ok(img)) => img,
+            Some(Err(_)) => fileio::psd_composite(&src.bytes, fileio::ppi::resolution(&src.bytes))?,
+            None => fileio::raster_image(&src.bytes)?,
+        };
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
         let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
@@ -440,6 +464,7 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         }
         // Linked images show their files, found from its folder.
         let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        l.warnings.extend(links.warnings);
         if matches!(format.id, "dxf" | "dwg") {
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
@@ -570,12 +595,12 @@ pub(crate) fn pdf_art(
     {
         read = Err(e);
     }
-    let (mut doc, warnings, alone) = fileio::page_or_editing_data(src, bytes, &o, index, read).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
+    let (mut doc, mut warnings, alone) = fileio::page_or_editing_data(src, bytes, &o, index, read).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
     // Linked images show their files, found from its folder. Its placed documents can place this
     // file again: one already being read further up, or past the most nested reads, keeps its links
     // as stored, as a VectorCraft document's do.
     if alone && let Some(_reading) = document::Reading::enter(bytes) {
-        super::links::resolve(&mut doc, super::links::LinkBase::file(path), false, false);
+        warnings.extend(super::links::resolve(&mut doc, super::links::LinkBase::file(path), false, false).warnings);
     }
     doc.drop_edit_modes();
     let layers = std::mem::take(&mut doc.layers);
@@ -830,6 +855,8 @@ fn fit(natural: Rect, r: Rect) -> Affine {
 pub struct PlaceJob {
     /// The document it was prepared in (`DocState::uid`).
     doc: u64,
+    /// The destination document's color context, for decoding off the session thread.
+    cms: Arc<cms::Cms>,
     params: Value,
     old: Option<NodeId>,
     /// The object Replace swaps as it was when Place started.
@@ -870,7 +897,8 @@ impl PlaceJob {
     /// ([`super::links::readable_and_kept`]).
     pub fn read(self) -> Result<PlaceRead> {
         crate::cancel::check()?;
-        let (mut loaded, slices) = load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref))?;
+        let (mut loaded, slices) =
+            cms::with_active(self.cms.clone(), || load_sliced(&self.params, PLACE, self.target, true, self.bytes.as_deref().map(AsRef::as_ref)))?;
         let linked = loaded.link.is_some() && bool_or(&self.params, "link", true);
         match &mut loaded.art {
             Art::Image(img, _) => {
@@ -901,7 +929,7 @@ impl Session {
     /// must still be in it as it was when Place started; when the selection changed meanwhile,
     /// `select.set` selects that object again first, so a replay of the journal replaces the same
     /// object.
-    pub fn place_read(&mut self, read: PlaceRead) -> Result<Value> {
+    pub fn place_read(&mut self, mut read: PlaceRead) -> Result<Value> {
         if self.doc()?.uid != read.job.doc {
             return Err(bad(PLACE, NOT_ACTIVE));
         }
@@ -909,6 +937,13 @@ impl Session {
             // Keep the asynchronous target check against the drawing currently on show.
             if self.doc()?.doc.node(old) != read.job.replaced.as_ref() {
                 return Err(bad(PLACE, "replace: the object to replace was changed or deleted"));
+            }
+        }
+        if matches!(read.loaded.format.id, "psd" | "psb") {
+            let current = super::colormgmt::doc_cms(&self.doc()?.doc);
+            if current.settings() != read.job.cms.settings() {
+                read.job.cms = current;
+                read = read.job.read()?;
             }
         }
         let params = read.job.params.clone();
@@ -1029,7 +1064,15 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
-    Ok(PlaceJob { doc: st.uid, params: s.prefs.with_pdf_font_choice(p), old, replaced, target: board_at(&st.doc, at), bytes: None })
+    Ok(PlaceJob {
+        doc: st.uid,
+        cms: super::colormgmt::doc_cms(&st.doc),
+        params: s.prefs.with_pdf_font_choice(p),
+        old,
+        replaced,
+        target: board_at(&st.doc, at),
+        bytes: None,
+    })
 }
 
 /// Place the file `read` holds in the active document.

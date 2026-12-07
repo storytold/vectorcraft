@@ -280,6 +280,25 @@ const CLIP_MARK: &str = "VectorCraft clip ";
 /// Longest clipping path kept (bytes of its JSON).
 const MAX_CLIP: usize = 16 << 20;
 
+/// The maximum first-directory description, including the path, ink and linked plate metadata.
+const MAX_DESCRIPTION: usize = MAX_CLIP * 2 + MAX_PLATES * (MAX_FILE_NAME * 2 + 48) + 128 * 1024;
+
+fn composite_description(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<String> {
+    use tiff::tags::{Tag, Type};
+
+    let mut ifd = d.image_ifd();
+    let entry = ifd.find_entry(Tag::ImageDescription)?;
+    if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+        return None;
+    }
+    let mut bytes = vec![0; entry.count() as usize];
+    ifd.find_tag_bytes(Tag::ImageDescription, &mut bytes, 0).ok()??;
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// The composite's ImageDescription line for clipping path `clip`: the mark, then the path's JSON
 /// in hexadecimal; `None` when it is longer than [`MAX_CLIP`].
 fn clip_description(clip: &PathData) -> Option<String> {
@@ -340,9 +359,9 @@ impl ImageBlob {
             img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;
             img.encoder().write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch).ok()?;
         }
-        // One line for the plate files, one for the clipping path.
+        // Put the PSD marker first so it can be read without loading the clipping path.
         let lines: Vec<String> =
-            [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description), psd.then(|| PSD_MARK.to_string())]
+            [psd.then(|| PSD_MARK.to_string()), (!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)]
                 .into_iter()
                 .flatten()
                 .chain(s.psd_equivalents.iter().map(|(name, inks)| format!("{PSD_INK_MARK} {}", ink_description(name, *inks))))
@@ -363,10 +382,25 @@ impl ImageBlob {
 
     /// Whether the image stores named spot channels read from a PSD or PSB file.
     pub fn is_psd_separated(&self) -> bool {
-        self.mime == "image/tiff"
-            && crate::cmyk::tiff(&self.bytes)
-                .and_then(|(_, mut d)| d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok())
-                .is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
+        use tiff::tags::{Tag, Type};
+
+        if self.mime != "image/tiff" {
+            return false;
+        }
+        let Some((_, mut d)) = crate::cmyk::tiff(&self.bytes) else { return false };
+        let mut ifd = d.image_ifd();
+        let Some(entry) = ifd.find_entry(Tag::ImageDescription) else { return false };
+        if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+            return false;
+        }
+        let mut head = [0; PSD_MARK.len() + 1];
+        let Ok(Some(n)) = ifd.find_tag_bytes(Tag::ImageDescription, &mut head, 0) else { return false };
+        let header = &head[..n];
+        if header.strip_prefix(PSD_MARK.as_bytes()).is_some_and(|ending| matches!(ending, b"\0" | b"\n")) {
+            return true;
+        }
+        // Older PSDs with a clipping path put the marker after the path.
+        header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
     }
 
     /// Does the image hold plates ([`ImageBlob::separated_tiff`]), at most [`MAX_PLATES`] of them?
@@ -395,7 +429,7 @@ impl ImageBlob {
     /// other images. Reads only the TIFF's first directory.
     pub fn plate_files(&self) -> Vec<PlateFile> {
         let Some((_, mut d)) = crate::cmyk::tiff(&self.bytes) else { return vec![] };
-        d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().map(parse_files).unwrap_or_default()
+        composite_description(&mut d).as_deref().map(parse_files).unwrap_or_default()
     }
 
     /// The clipping path a separated image's file draws it through, in its pixel space, as
@@ -403,7 +437,7 @@ impl ImageBlob {
     /// first directory.
     pub fn separated_clip(&self) -> Option<PathData> {
         let (_, mut d) = crate::cmyk::tiff(&self.bytes)?;
-        let text = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok()?;
+        let text = composite_description(&mut d)?;
         let json = unhex(text.lines().find_map(|l| l.strip_prefix(CLIP_MARK))?, MAX_CLIP)?;
         serde_json::from_str(&json).ok()
     }
@@ -452,7 +486,7 @@ impl ImageBlob {
 fn read_plates(bytes: &[u8]) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
-    let description = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).unwrap_or_default();
+    let description = composite_description(&mut d).unwrap_or_default();
     let equivalents =
         description.lines().filter_map(|line| parse_ink(line.strip_prefix(PSD_INK_MARK)?.strip_prefix(' ')?)).take(MAX_PLATES).collect();
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;

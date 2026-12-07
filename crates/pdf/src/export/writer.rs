@@ -254,7 +254,7 @@ impl Writer {
             }
         }
         // The exporter caches images by their key, followed by their size and mask after a NUL.
-        for (cache, image) in ex.images {
+        for (cache, image) in ex.images.into_iter().chain(ex.mask_images) {
             if let (Some(key), Some(image)) = (cache.split('\0').next(), image) {
                 self.images.push((key.to_string(), image));
             }

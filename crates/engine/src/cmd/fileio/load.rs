@@ -12,9 +12,11 @@ use super::pdfimport::LoadOptions;
 use super::{Format, SAVE_FORMATS, absolute_path, file_stamp, format, jxlread, psdread, read_file};
 use crate::cmd::links::Resolved;
 use crate::{EngineError, Prefs};
+use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 
-const PSD_SPOTS_LEFT_OUT: &str = "PSD spot channels were left out";
 pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
+pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
+const PSD_CLIP_LEFT_OUT: &str = "the PSD clipping path was left out because it is too large to store";
 
 /// A file read into a document, with its format and non-fatal import notes.
 pub struct Loaded {
@@ -80,8 +82,7 @@ pub struct RasterImage {
     /// a DCS file's (nonzero, [`crate::cmd::place::dcs`]), or a PSD or PSB file's (even-odd,
     /// [`psdread::clipping_path`]).
     pub clip: Option<(vectorcraft_geom::PathData, vectorcraft_geom::FillRule)>,
-    /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
+    /// A warning about material left out of the image or a profile that could not be used.
     pub note: Option<String>,
 }
 
@@ -617,39 +618,54 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         // A PSD or PSB file's layers become layers (`layers`, default on); without layers, or with
         // `layers: false`, its merged image opens. Layers that can't be read leave the merged image.
-        "psd" | "psb" => {
+        "psd" | "psb" => cms::with_active(cms::working(), || {
             let ppi = super::ppi::resolution(bytes);
-            let spot_image = psd_spot_image(bytes, ppi, &cms::working());
             let mut notes = vec![];
-            let spot_image = match spot_image {
-                Ok(image) => image,
-                Err(e) => {
-                    notes.push(e);
-                    None
+            let doc = match psd_spot_image(bytes, ppi, &cms::active()) {
+                Ok(Some(mut img)) => {
+                    if opts.layers && super::psd_info(bytes).is_ok_and(|info| info.layers > 0) {
+                        notes.push(PSD_KEEP_SPOTS.into());
+                    }
+                    notes.extend(img.note.take());
+                    image_doc(&title, img)?
+                }
+                spots => {
+                    let merged = spots.err().and_then(|error| {
+                        notes.push(error.note());
+                        matches!(error, SpotError::Damaged(_)).then(|| {
+                            if opts.layers && super::psd_info(bytes).is_ok_and(|info| info.layers > 0) {
+                                psd_composite_before_layers(bytes, ppi)
+                            } else {
+                                psd_composite(bytes, ppi)
+                            }
+                        })
+                    });
+                    if opts.layers && matches!(&merged, Some(Ok(_))) && super::psd_info(bytes).is_ok_and(|info| info.layers > 0) {
+                        notes.push(PSD_MERGED_AFTER_SPOT_DAMAGE.into());
+                    }
+                    if opts.layers && !matches!(&merged, Some(Ok(_))) {
+                        match super::psdlayers::import_active(bytes, opts.hidden_layers) {
+                            Ok(Some((doc, warnings))) => {
+                                if let Some(Err(e)) = merged {
+                                    notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
+                                }
+                                notes.extend(warnings);
+                                doc
+                            }
+                            layers => {
+                                if let Err(e) = layers {
+                                    notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
+                                }
+                                image_doc(&title, psd_composite(bytes, ppi)?)?
+                            }
+                        }
+                    } else {
+                        image_doc(&title, merged.unwrap_or_else(|| psd_composite(bytes, ppi))?)?
+                    }
                 }
             };
-            let doc = if let Some(img) = spot_image {
-                if opts.layers && super::psd_info(bytes).is_ok_and(|info| info.layers > 0) {
-                    notes.push(PSD_KEEP_SPOTS.into());
-                }
-                image_doc(&title, img)?
-            } else if opts.layers {
-                match super::psdlayers::import_active(bytes, opts.hidden_layers) {
-                    Ok(Some((doc, warnings))) => {
-                        notes.extend(warnings);
-                        doc
-                    }
-                    Ok(None) => image_doc(&title, psd_composite(bytes, ppi)?)?,
-                    Err(e) => {
-                        notes.push(format!("the layers can't be read ({e}): the file opened as its merged image"));
-                        image_doc(&title, psd_composite(bytes, ppi)?)?
-                    }
-                }
-            } else {
-                image_doc(&title, psd_composite(bytes, ppi)?)?
-            };
-            (doc, notes, false)
-        }
+            Ok::<_, EngineError>((doc, notes, false))
+        })?,
         // A `.pcraft` document opens as its full-size image, its layers combined, or its preview
         // with a note that says so.
         "pcraft" => {
@@ -972,7 +988,8 @@ impl ReadFile {
     fn finish_links(&mut self) {
         let Some((update_links, low_res_proxy_eps)) = self.links_left.take() else { return };
         let base = crate::cmd::links::LinkBase::file(self.path.as_deref());
-        self.links = crate::cmd::links::resolve(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        self.links = crate::cmd::links::resolve_in_document(&mut self.loaded.doc, base, update_links, low_res_proxy_eps);
+        self.loaded.warnings.append(&mut self.links.warnings);
         if matches!(self.loaded.format.id, "dxf" | "dwg") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
@@ -1048,7 +1065,8 @@ pub fn open_template(s: &mut Session, name: &str, bytes: &[u8], path: Option<&st
     }
     let policy_changed = apply_policies(&mut loaded);
     let base = crate::cmd::links::LinkBase::file(path);
-    let links = crate::cmd::links::resolve(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    let mut links = crate::cmd::links::resolve_in_document(&mut loaded.doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    loaded.warnings.append(&mut links.warnings);
     open_loaded(s, loaded, links, path.map(str::to_string), &LoadOptions::default(), true, policy_changed)
 }
 
@@ -1284,8 +1302,8 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
         return match psd_spot_image(bytes, ppi, &cms::active()) {
             Ok(Some(img)) => Ok(img),
             Ok(None) => psd_composite(bytes, ppi),
-            Err(note) => psd_composite(bytes, ppi).map(|mut img| {
-                img.note = Some(note);
+            Err(error) => psd_composite(bytes, ppi).map(|mut img| {
+                img.note = Some(error.note());
                 img
             }),
         };
@@ -1549,28 +1567,33 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
 }
 
 /// A PSD's merged image with its named printing channels.
-pub(crate) fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, String> {
-    let Some(psdread::SpotImage { plates, icc }) =
-        psdread::decode_spots(bytes, MAX_RASTER_ALLOC, cms).map_err(|e| format!("{PSD_SPOTS_LEFT_OUT}: {e}"))?
-    else {
+pub(crate) fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, SpotError> {
+    let Some(psdread::SpotImage { plates, icc, rejected_icc }) = psdread::decode_spots(bytes, MAX_RASTER_ALLOC, cms)? else {
         return Ok(None);
     };
     let path = psdread::clipping_path(bytes);
     let blob = ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref(), icc)
-        .ok_or_else(|| format!("{PSD_SPOTS_LEFT_OUT}: the plates couldn't be stored"))?;
+        .ok_or_else(|| SpotError::Unavailable("the plates couldn't be stored".into()))?;
+    let had_clip = path.is_some();
+    let clip = path.filter(|_| blob.separated_clip().is_some());
+    let notes = [
+        (had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT),
+        rejected_icc.then_some("the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space"),
+    ];
+    let note = notes.into_iter().flatten().collect::<Vec<_>>().join(". ");
     Ok(Some(RasterImage {
         key: blob.content_key(),
         blob,
         width: plates.width,
         height: plates.height,
         ppi,
-        clip: path.map(|p| (p, vectorcraft_geom::FillRule::EvenOdd)),
-        note: None,
+        clip: clip.map(|p| (p, vectorcraft_geom::FillRule::EvenOdd)),
+        note: (!note.is_empty()).then_some(note),
     }))
 }
 
 /// A PSD's merged process or RGB image without extra channels.
-fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+pub(crate) fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
         native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
         let clip = psdread::clipping_path(bytes).and_then(|path| {
@@ -1587,6 +1610,12 @@ fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
     let cms = vectorcraft_color::cms::active();
     let img = as_png(psdread::decode(bytes, MAX_RASTER_ALLOC, |c| cms.cmyk_to_srgb(c, false)).map_err(err)?, None, ppi)?;
     Ok(png_with_clip(img, psdread::clipping_path(bytes)))
+}
+
+/// A fallback after damaged spots must be intact when it would replace the file's layers.
+pub(crate) fn psd_composite_before_layers(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    psdread::check_merged_packbits(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+    psd_composite(bytes, ppi)
 }
 
 /// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
@@ -1663,7 +1692,11 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<vectorcra
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == PSD_KEEP_SPOTS || note.starts_with(PSD_SPOTS_LEFT_OUT) || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
+        || note == PSD_KEEP_SPOTS
+        || note.starts_with(PSD_SPOTS_LEFT_OUT)
+        || note.starts_with(PSD_CLIP_LEFT_OUT)
+        || vectorcraft_eps::is_loss(note)
 }
 
 /// Writing the file `target` for document `st`: not over the file `st` was read from when reading

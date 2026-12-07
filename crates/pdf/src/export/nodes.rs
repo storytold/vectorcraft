@@ -77,7 +77,22 @@ impl Exporter<'_> {
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
+        // Use a separate cache because the same image key may have plate pixels in the art.
+        let plate = self.mask_source.take();
+        let plate = plate.map(|(doc, symbols)| {
+            std::mem::swap(&mut self.images, &mut self.mask_images);
+            let plate = (self.doc, std::mem::replace(&mut self.symbols, symbols));
+            self.doc = doc;
+            plate
+        });
+        let piece = self.piece_image.take();
         self.node(&mut ms, &m.art, page, true);
+        self.piece_image = piece;
+        if let Some((doc, symbols)) = plate {
+            let mask = (std::mem::replace(&mut self.doc, doc), std::mem::replace(&mut self.symbols, symbols));
+            self.mask_source = Some(mask);
+            std::mem::swap(&mut self.images, &mut self.mask_images);
+        }
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         (self.knockout, self.overprint, self.darken_overprints) = (knockout, overprint, darken);

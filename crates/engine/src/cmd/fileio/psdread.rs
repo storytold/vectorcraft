@@ -396,6 +396,22 @@ fn channel_data(data: &[u8], h: &Header<'_>, channels: usize, row: usize, strict
     }
 }
 
+/// Verify PackBits color rows before accepting a merged image in place of readable layers.
+/// Other compression modes already reject missing color bytes in the regular merged read.
+pub(super) fn check_merged_packbits(bytes: &[u8], max_alloc: u64) -> Result<(), String> {
+    let mut r = Reader::new(bytes);
+    let h = header(&mut r)?;
+    if r.rest().starts_with(&1u16.to_be_bytes()) {
+        let channels = h.mode.colors() + usize::from(h.channels > h.mode.colors() && merged_alpha(h.layers, h.psb));
+        let row = row_bytes(h.width as usize, h.depth);
+        if (channels as u64 * row as u64).saturating_mul(u64::from(h.height)) > max_alloc {
+            return Err("the merged PSD color data is too large to read".into());
+        }
+        channel_data(r.rest(), &h, channels, row, true)?;
+    }
+    Ok(())
+}
+
 /// `wanted` bytes of zipped image data, rows of `row` bytes; with `predicted`, each row stores the
 /// difference from the sample before it. In 32-bit data a row stores the first bytes of its samples,
 /// then their second bytes, and so on, and the differences run byte by byte along the whole row (as
@@ -666,32 +682,55 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
 pub(super) struct SpotImage<'a> {
     pub plates: Separated,
     pub icc: Option<&'a [u8]>,
+    pub rejected_icc: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum SpotError {
+    Unavailable(String),
+    Damaged(String),
+}
+
+pub(super) const PSD_SPOTS_LEFT_OUT: &str = "PSD spot channels were left out";
+
+impl SpotError {
+    pub(crate) fn note(&self) -> String {
+        let detail = match self {
+            Self::Unavailable(detail) | Self::Damaged(detail) => detail,
+        };
+        format!("{PSD_SPOTS_LEFT_OUT}: {detail}")
+    }
 }
 
 /// The process and spot plates of an 8-bit opaque RGB, grayscale or CMYK PSD or PSB. Keep spot
 /// amounts independently of the RGB preview and display solidity. CMYK samples keep their values.
-pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, String> {
+pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) -> Result<Option<SpotImage<'a>>, SpotError> {
     let mut r = Reader::new(bytes);
-    let h = header(&mut r)?;
-    let spots = spot_channels(&h)?;
+    let h = header(&mut r).map_err(SpotError::Unavailable)?;
+    let spots = spot_channels(&h).map_err(SpotError::Unavailable)?;
     let Some((last, _, _)) = spots.last() else {
         return Ok(None);
     };
     if h.depth != 8 || !matches!(h.mode, Mode::Rgb | Mode::Gray | Mode::Cmyk) || merged_alpha(h.layers, h.psb) {
-        return Err("these PSD spot channels require an opaque 8-bit RGB, CMYK or grayscale image".into());
+        return Err(SpotError::Unavailable("these PSD spot channels require an opaque 8-bit RGB, CMYK or grayscale image".into()));
     }
     let read = last + 1;
     let pixels = u64::from(h.width) * u64::from(h.height);
     let plates = spots.len() + PROCESS_PLATES.len();
     let icc = cmyk_profile(&h);
     if !Separated::fits(h.width, h.height, plates) || pixels * (read + plates + 5) as u64 + icc.map_or(0, |p| p.len() as u64) > max_alloc {
-        return Err("the PSD spot plates exceed the image size limit".into());
+        return Err(SpotError::Unavailable("the PSD spot plates exceed the image size limit".into()));
     }
-    let raw = channel_data(r.rest(), &h, read, h.width as usize, true)?;
+    let raw = channel_data(r.rest(), &h, read, h.width as usize, true).map_err(SpotError::Damaged)?;
     let mut planes = raw.chunks_exact(pixels as usize);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
     let embedded = icc.filter(|_| !same_profile).and_then(|profile| cms.with_embedded_cmyk(profile));
+    let usable = same_profile || embedded.is_some();
+    // With an unusable source profile, interpret both the unchanged base ink numbers and the
+    // spot equivalents in the document's CMYK space, as for an untagged file.
+    let rejected_icc = !usable && h.mode == Mode::Cmyk && !matches!(resource(h.resources, 1039), Ok(None));
+    let icc = icc.filter(|_| usable);
     let mut equivalents = Vec::new();
     let mut inks = PROCESS_PLATES.map(|name| InkPlate { name: name.into(), cmyk: [0.0; 4], data: vec![0; pixels as usize] });
     match h.mode {
@@ -703,13 +742,14 @@ pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) 
             }
         }
         Mode::Gray => {
-            let gray = planes.next().ok_or(TRUNCATED)?;
+            let gray = planes.next().ok_or_else(|| SpotError::Damaged(TRUNCATED.into()))?;
             for (amount, &sample) in inks[3].data.iter_mut().zip(gray) {
                 *amount = 255 - sample;
             }
         }
         _ => {
-            let [red, green, blue] = [planes.next().ok_or(TRUNCATED)?, planes.next().ok_or(TRUNCATED)?, planes.next().ok_or(TRUNCATED)?];
+            let mut plane = || planes.next().ok_or_else(|| SpotError::Damaged(TRUNCATED.into()));
+            let [red, green, blue] = [plane()?, plane()?, plane()?];
             if red.iter().chain(green).chain(blue).any(|&v| v != 255) {
                 let convert = |rgb| cms.srgb_to_cmyk(rgb, intent);
                 let cmy = cms::ProofLut::build(|rgb| {
@@ -731,7 +771,7 @@ pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) 
     let planes = raw.chunks_exact(pixels as usize).collect::<Vec<_>>();
     let mut inks = inks.into_iter().filter(|p| p.data.iter().any(|&v| v != 0)).collect::<Vec<_>>();
     for (index, name, color) in spots {
-        let data = planes.get(index).ok_or(TRUNCATED)?.iter().map(|&sample| 255 - sample).collect();
+        let data = planes.get(index).ok_or_else(|| SpotError::Damaged(TRUNCATED.into()))?.iter().map(|&sample| 255 - sample).collect();
         let cmyk = if let Some(space) = &embedded {
             let own = match color {
                 Color::Cmyk { .. } => space.to_cmyk(&color, intent),
@@ -749,8 +789,8 @@ pub(super) fn decode_spots<'a>(bytes: &'a [u8], max_alloc: u64, cms: &cms::Cms) 
         };
         inks.push(InkPlate { name, cmyk, data });
     }
-    let plates = Separated::new(h.width, h.height, inks).ok_or("the PSD spot plates can't be kept")?;
-    Ok(Some(SpotImage { plates: plates.with_psd_equivalents(equivalents), icc }))
+    let plates = Separated::new(h.width, h.height, inks).ok_or_else(|| SpotError::Unavailable("the PSD spot plates can't be kept".into()))?;
+    Ok(Some(SpotImage { plates: plates.with_psd_equivalents(equivalents), icc, rejected_icc }))
 }
 
 /// A Photoshop document's merged image as straight RGBA. CMYK converts through `cmyk` (ink

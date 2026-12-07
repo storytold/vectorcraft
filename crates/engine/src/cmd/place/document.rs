@@ -175,7 +175,7 @@ fn opened_document_art(
     // A document already being read further up, or past [`MAX_NESTED_READS`] of them, has its links
     // left as stored.
     if let Some(_reading) = Reading::enter(bytes) {
-        super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
+        l.warnings.extend(super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false).warnings);
     }
     l.doc.drop_edit_modes();
     // Measure and crop in this source's composite fonts, not those of the front document.
