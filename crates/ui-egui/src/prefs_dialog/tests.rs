@@ -197,6 +197,22 @@ fn canvas_color_choices_paint_the_pasteboard() {
     assert!(app().run("prefs.set", json!({"key": "canvasColor", "value": "pink"})).is_err());
 }
 
+#[test]
+fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
+    let mut a = app();
+    a.session.prefs = serde_json::from_value(json!({"canvasColor": "darkGray"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    assert_eq!(field(&a, "showArtboardShadows"), json!(true));
+    set_field(&mut a, "showArtboardShadows", json!(false)).unwrap();
+    confirm(&mut a).unwrap();
+    let saved = serde_json::to_value(&a.session.prefs).unwrap();
+    let mut reopened = app();
+    reopened.session.prefs = serde_json::from_value(saved).unwrap();
+    open(&mut reopened, Some("User Interface"));
+    assert_eq!(field(&reopened, "showArtboardShadows"), json!(false));
+    assert_eq!(field(&reopened, "canvasColor"), json!("darkGray"));
+}
+
 /// #4837: the saved Color Scheme, Accent and Canvas Color are the ones the first frame shows, not
 /// the defaults the first UI pass installs.
 #[test]
