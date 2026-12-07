@@ -195,7 +195,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             Paint::Solid { swatch: Some(_), tint, .. } if tint < 1.0 && mode.is_none() && !global => Ok(paint),
             // The swatch holds the colour itself, not a link to the swatch it may have come from.
             Paint::Solid { color, .. } => Ok(Paint::solid(match mode {
-                Some(m) => convert_to_mode(color, m, C)?,
+                Some(m) => convert_to_mode(s, color, m, C)?,
                 None => color,
             })),
             Paint::None => Err(bad(C, "a swatch needs a colour, gradient or pattern")),
@@ -647,11 +647,12 @@ fn name_param(p: &Value, key: &str) -> Option<String> {
     str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
 }
 
-/// `c` converted to a Swatch Options colour mode through the colour settings (HSB is an RGB view;
-/// Web snaps each channel to a multiple of 0x33).
-fn convert_to_mode(c: Color, mode: &str, cmd: &str) -> Result<Color> {
+/// `c` converted to a Swatch Options colour mode through the color settings of the document in
+/// front ([`super::paint::front_cms`]; HSB is an RGB view; Web snaps each channel to a multiple of
+/// 0x33).
+fn convert_to_mode(s: &Session, c: Color, mode: &str, cmd: &str) -> Result<Color> {
     use vectorcraft_color::cms::Model;
-    let cms = vectorcraft_color::cms::active();
+    let cms = super::paint::front_cms(s);
     let to = |m: Model| cms.convert(&c, m, cms.settings().intent);
     Ok(match mode.to_ascii_lowercase().as_str() {
         "gray" | "grayscale" => to(Model::Gray),
@@ -950,7 +951,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => paint.as_ref().and_then(Paint::color).or(solid),
     };
     if let (Some(c), Some(m)) = (color, str_param(p, "mode")) {
-        color = Some(convert_to_mode(c, m, C)?);
+        color = Some(convert_to_mode(s, c, m, C)?);
     }
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);

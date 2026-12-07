@@ -468,6 +468,9 @@ fn format_refuses_bad_params() {
 
 #[test]
 fn assign_profile_is_stored_and_undoable() {
+    if !super::in_own_process("tests::colormgmt::assign_profile_is_stored_and_undoable") {
+        return;
+    }
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = session();
     let r = s.execute("edit.assignProfile", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
@@ -494,6 +497,38 @@ fn assigning_the_working_profiles_keeps_the_active_color_settings() {
     assert_eq!(cmd::colormgmt::doc_profiles(&s.doc().unwrap().doc), (Some(working.rgb.clone()), Some(working.cmyk.clone())));
     assert!(std::sync::Arc::ptr_eq(&active, &cms::active()), "the active color settings were replaced");
     assert_eq!(s.documents()[0].revision, other, "the other document's revision changed");
+}
+
+/// An RGB color given to a command in a CMYK document converts through the profile the document is
+/// assigned, even after another session brought a document without one to the front and so put
+/// the working spaces back as the active settings of the process.
+#[test]
+fn new_colors_convert_through_the_front_documents_own_profile() {
+    if !super::in_own_process("tests::colormgmt::new_colors_convert_through_the_front_documents_own_profile") {
+        return;
+    }
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+    let rgb = Color::rgb(51.0 / 255.0, 128.0 / 255.0, 204.0 / 255.0);
+    let convert = |c: &cms::Cms| c.convert(&rgb, cms::Model::Cmyk, c.settings().intent);
+    let own = convert(&cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+    let working = convert(&cms::working());
+    assert_ne!(own, working, "the assigned profile converts the color differently");
+    // Before each command, another session brings a new document without profiles to the front.
+    let mut other = Session::new();
+    let mut working_in_front = || {
+        other.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        assert_eq!(convert(&cms::active()), working, "the other session's document put the working spaces in place");
+    };
+    let mut swatch = |s: &mut Session, p: Value| {
+        working_in_front();
+        let name = s.execute("swatch.new", &p).unwrap()["name"].as_str().unwrap().to_string();
+        s.doc().unwrap().doc.swatch(&name).and_then(|w| w.paint.color())
+    };
+    assert_eq!(swatch(&mut s, json!({"name": "Sky", "color": "#3380cc"})), Some(own), "an RGB color stored as CMYK");
+    assert_eq!(swatch(&mut s, json!({"name": "Sea", "color": "#3380cc", "mode": "cmyk"})), Some(own), "a color converted to a mode");
 }
 
 #[test]
