@@ -207,3 +207,31 @@ fn layers_clipped_by_the_same_path_share_their_pixels() {
     let got = mean(&d, 1.0, &RenderOptions::default());
     assert!(close(got, [127.5, 0.0, 127.5], 4.0), "inside the clip, half red and half blue: {got:?}");
 }
+
+/// On the ink planes a CMYK export draws, each layer of a stack covers its pixels on every plane,
+/// also one it puts no ink on or only some: a cyan layer and a half-black one share their pixels,
+/// shrunk to a mip level, with neither ink over- or under-represented and the gray band's inks
+/// showing on no plane.
+#[test]
+fn stacked_layers_share_their_pixels_on_every_ink_plane() {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let half_black = Color::cmyk(0.0, 0.0, 0.0, 0.5);
+    let mut d = stacked(64, &[(cyan, 0), (half_black, 1)]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let inks = Renderer::new().render_region_inks(&d, Rect::new(0.0, 0.0, 16.0, 16.0), 1.0, &RenderOptions::default());
+    let mut sum = [0.0f64; 4];
+    let mut n = 0.0;
+    for y in 4..12 {
+        for x in 4..12 {
+            for (s, &v) in sum.iter_mut().zip(&inks[(y * 16 + x) * 4..][..4]) {
+                *s += f64::from(v);
+            }
+            n += 1.0;
+        }
+    }
+    let [c, m, yellow, k] = sum.map(|s| s / n);
+    let what = format!("mean inks C {c:.1} M {m:.1} Y {yellow:.1} K {k:.1}");
+    assert!(m <= 4.0 && yellow <= 4.0, "{what}: the gray band shows on the CMY plane");
+    assert!((c - 127.5).abs() <= 4.0, "{what}: cyan covers half of each pixel");
+    assert!((k - 63.75).abs() <= 4.0, "{what}: half black covers the other half");
+}
