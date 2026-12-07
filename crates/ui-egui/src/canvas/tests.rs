@@ -1374,7 +1374,10 @@ fn keeping_color_settings(test: fn()) {
 }
 
 /// A placed document's bitmap made in the background renders the canvas again only where the
-/// objects showing its file are: both copies of the file are in the part rendered again.
+/// objects showing its file are: both copies of the file are in the part rendered again. A change
+/// of the fonts renders all of the canvas of a document that shows a placed document, so the fonts
+/// are held steady from before the first frame: the app's background scan of the installed fonts
+/// has finished, and no test running alongside changes them.
 #[test]
 fn a_ready_placed_document_bitmap_renders_only_its_part_of_the_canvas() {
     keeping_color_settings(a_ready_placed_bitmap);
@@ -1386,6 +1389,7 @@ fn a_ready_placed_bitmap() {
     app.ui.task_bar = false;
     app.ui.view.rulers = false;
     app.canvas.worker_started = true; // every frame on this thread, however long it takes
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     // A document of one 60 × 30 artboard with a rectangle, placed linked twice.
     let mut src = Session::new();
     src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
@@ -7545,14 +7549,15 @@ fn the_canvas_measures_the_document_once_per_revision() {
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
     let win = crate::doc_windows::current(&app).unwrap();
-    let size = super::view_target(&mut app, win).document;
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = super::view_target(&mut app, win, &scheme).document;
     assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
 
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let before = measures();
     for _ in 0..5 {
         for index in 0..2 {
-            let _ = super::view_target(&mut app, (index, 0));
+            let _ = super::view_target(&mut app, (index, 0), &scheme);
         }
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
