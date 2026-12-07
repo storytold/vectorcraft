@@ -1600,6 +1600,60 @@ fn an_unfinished_paragraph_value_does_not_reach_a_paragraph_after_edits_that_can
     assert_eq!(para_values(&p.app(), id, |s| s.space_before), [0.0, 1.0, 0.0, 0.0], "the caret's paragraph takes 1, not 3+1");
 }
 
+/// Two edits between panel draws after the caret's paragraph that leave the story's text as it was
+/// keep a value typed and not yet committed: the text through the caret's paragraph never changed.
+#[test]
+fn an_unfinished_paragraph_value_survives_edits_after_its_paragraph_that_cancel_out_in_the_text() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    let area = json!({"x": 10, "y": 10, "text": "A\nB", "size": 12, "area": {"width": 150, "height": 100}});
+    let id = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    app.run("text.setFormat", json!({"ids": [id], "spaceBefore": 0})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+    let mut p = Panel::new(app, show);
+    type_unfinished(&mut p, "Add space before paragraph");
+    p.app().run("text.editRange", json!({"id": id, "start": 2, "end": 3, "insert": "C"})).unwrap();
+    p.app().run("text.editRange", json!({"id": id, "start": 2, "end": 3, "insert": "B"})).unwrap();
+    assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(id), 0, 0)), "the caret stays at byte 0");
+    finish_typing(&mut p);
+    assert_eq!(para_values(&p.app(), id, |s| s.space_before), [4.0, 0.0], "A takes 3+1 and B keeps 0");
+}
+
+/// Edits between panel draws that replace the caret's paragraph with an identical one, mixed with
+/// edits after it, and leave the story's text as it was, drop a value typed and not yet committed.
+#[test]
+fn an_unfinished_paragraph_value_does_not_reach_a_replaced_paragraph_after_edits_that_cancel_out() {
+    use crate::tests::panel_harness::Panel;
+    // The story's text, the edits as (start, end, insert), and each paragraph's space before.
+    type Case = (&'static str, &'static [(u64, u64, &'static str)], &'static [f64]);
+    let cases: &[Case] = &[
+        ("A\nB", &[(2, 3, "C"), (0, 0, "A\n"), (2, 4, ""), (2, 3, "B")], &[1.0, 0.0]),
+        ("A\nB", &[(0, 3, "XYZ"), (0, 3, "A\nB")], &[1.0, 0.0]),
+        ("A\nA\nB", &[(0, 5, "A\nC"), (0, 3, "A\nA\nB")], &[1.0, 0.0, 0.0]),
+    ];
+    for &(text, edits, want) in cases {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 100}});
+        let id = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setFormat", json!({"ids": [id], "spaceBefore": 0})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 0}));
+        let mut p = Panel::new(app, show);
+        type_unfinished(&mut p, "Add space before paragraph");
+        for &(start, end, insert) in edits {
+            p.app().run("text.editRange", json!({"id": id, "start": start, "end": end, "insert": insert})).unwrap();
+        }
+        assert_eq!(super::super::character::text_editing(&p.app()), Some((NodeId(id), 0, 0)), "{edits:?}: the caret stays at byte 0");
+        finish_typing(&mut p);
+        assert_eq!(para_values(&p.app(), id, |s| s.space_before), want, "{edits:?}: the first paragraph takes 1, not 3+1");
+    }
+}
+
 /// Inserting text that brings another paragraph to the same caret drops the unfinished value,
 /// though both paragraphs have the same index and space before.
 #[test]

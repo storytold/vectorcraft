@@ -1462,8 +1462,8 @@ thread_local! {
 /// after `through`. The count starts at 0 for another story or document. With `doc` set (no
 /// typing preview is read) and the same as the last read's, the text is not read again.
 /// When the text reads the same as the last read's, an undo step made since that is not the first
-/// one is checked as well ([`story_text_changed_between`]): when the story's text differed in the
-/// state it keeps, edits between the reads canceled out in the text (deleting a paragraph and
+/// one is checked as well ([`story_text_changed_between`]): when the story's text in the state it
+/// keeps differs from the last read's in bytes that can start before the last read's `through`, edits between the reads canceled out in the text (deleting a paragraph and
 /// typing it back), and that counts as an edit too. One step that only reflows or formats the text
 /// does not count.
 fn story_edits<'a>(
@@ -1488,7 +1488,7 @@ fn story_edits<'a>(
             Some(k) if k.key == key => {
                 let same = k.text.len() == len && parts.iter().flat_map(|part| part.iter()).eq(k.text.iter());
                 if same {
-                    if step != k.step && story_text_changed_between(history, k.step, key.1, &k.text) {
+                    if step != k.step && story_text_changed_between(history, k.step, key.1, &k.text, k.through) {
                         k.edits += 1;
                     }
                     k.through = through;
@@ -1508,12 +1508,14 @@ fn story_edits<'a>(
     })
 }
 
-/// Whether a state kept by an undo step made after the step `since` (by serial, 0 for none), other
-/// than the first such step, holds the story that starts at frame `first` with text other than
-/// `text`. The first step's state is the one the panel read last, or that state without its
-/// unapplied typing, so it is not checked. → `false` when `since` is no longer in the undo history
+/// Whether the story that starts at frame `first`, going from `text` through the states kept by
+/// the undo steps made after the step `since` (by serial, 0 for none), other than the first such
+/// step, and back to `text`, had an edit whose changed bytes can start before byte `through`
+/// (`usize::MAX` for all of the story), placed as [`story_edits`] places them. The first step's
+/// state is the one the panel read last, or that state without its unapplied typing, so it is not
+/// checked. → `false` when `since` is no longer in the undo history
 /// (it was undone or trimmed).
-fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64, first: NodeId, text: &[u8]) -> bool {
+fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64, first: NodeId, text: &[u8], through: usize) -> bool {
     let start = if since == 0 {
         0
     } else {
@@ -1522,19 +1524,50 @@ fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64,
             None => return false,
         }
     };
-    history.undo.iter().skip(start + 1).any(|entry| {
+    // No state other than the first one's.
+    if history.undo.len() <= start + 1 {
+        return false;
+    }
+    // Whether going from `old` to `new` changes bytes that can start before byte `through` of
+    // `old`: the texts differ before `through` (with inserted or removed text placed as early as
+    // the text before it allows), or the changed bytes, placed as early as the
+    // common end of the two texts allows as in [`story_edits`], start before it.
+    let changed = |old: &[u8], new: &[u8]| {
+        if old == new {
+            return false;
+        }
+        let mut prefix = old.iter().zip(new.iter()).take_while(|(x, y)| x == y).count();
+        // Text inserted or removed at the first difference can be placed earlier where it repeats
+        // the text before it.
+        let (long, d) = if old.len() >= new.len() { (old, old.len() - new.len()) } else { (new, new.len() - old.len()) };
+        if d > 0 {
+            while prefix > 0 && long[prefix - 1] == long[prefix - 1 + d] {
+                prefix -= 1;
+            }
+        }
+        let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(x, y)| x == y).count();
+        prefix < through || old.len().saturating_sub(suffix).saturating_sub(old.len().saturating_sub(new.len())) < through
+    };
+    // Each state is compared with the one before it, and the last with `text`. An edit that does
+    // not count is after `through`, so it leaves the bytes before `through` where they were.
+    let mut prev = std::borrow::Cow::Borrowed(text);
+    for entry in history.undo.iter().skip(start + 1) {
         let doc = &entry.doc;
-        let parts: Vec<&[u8]> = doc
+        let next: Vec<u8> = doc
             .story_of(first)
             .into_iter()
             .filter_map(|frame| match doc.node(frame).map(|node| &node.kind) {
-                Some(NodeKind::Text(t)) => Some(t.runs.iter().map(|run| run.text.as_bytes())),
+                Some(NodeKind::Text(t)) => Some(t.runs.iter().flat_map(|run| run.text.as_bytes().iter().copied())),
                 _ => None,
             })
             .flatten()
             .collect();
-        parts.iter().map(|part| part.len()).sum::<usize>() != text.len() || !parts.iter().flat_map(|part| part.iter()).eq(text.iter())
-    })
+        if changed(&prev, &next) {
+            return true;
+        }
+        prev = std::borrow::Cow::Owned(next);
+    }
+    changed(&prev, text)
 }
 
 /// What the Paragraph panel's number fields edit, as their edit target: the document, counts of
