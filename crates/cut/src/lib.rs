@@ -26,11 +26,15 @@
 //! laying it out, and measures from the page's [registration marks](marks): the job carries the
 //! marks, and the Silhouette program has the machine search for them before it cuts.
 //!
+//! [`gcc`] has the commands that write a GCC cutter's panel settings and the queries that read
+//! them, its model name and its media size back, with the parsers of the replies.
+//!
 //! Nothing here reads or writes files or talks to a device.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod collect;
+pub mod gcc;
 mod layout;
 mod machines;
 pub mod marks;
