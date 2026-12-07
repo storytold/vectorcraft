@@ -1731,8 +1731,9 @@ mod portable {
     /// What a paste of one of `mimes` reads when it asks for SVG or PDF and the clipboard offers one
     /// of them, which arboard does not read: work that reads the first of `mimes` offered as the
     /// core protocol's paste does ([`pick_pasted`](super::wayland::pick_pasted)), its reads ending
-    /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after it starts at most. `None` otherwise, and
-    /// arboard reads the clipboard.
+    /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after it starts at most; an X11 owner's text offered
+    /// only as `STRING` is read at the text's place ([`pick_pasted_x11`](super::wayland::pick_pasted_x11)).
+    /// `None` otherwise, and arboard reads the clipboard.
     #[cfg(target_os = "linux")]
     fn read_together(mimes: &[&'static str]) -> Option<ClipboardRead> {
         if !mimes.iter().any(|m| matches!(*m, SVG | PDF)) {
@@ -1742,7 +1743,11 @@ mod portable {
         let mimes = mimes.to_vec();
         Some(ClipboardRead::Later(Box::new(move || {
             let end = Instant::now() + super::loads::IMAGE_WAIT;
-            super::wayland::pick_pasted(&offered.types, &mimes, |wire| offered.data(wire, end))
+            let read = |wire: &str| offered.data(wire, end);
+            match offered.x11 {
+                Some(_) => super::wayland::pick_pasted_x11(&offered.types, &mimes, read),
+                None => super::wayland::pick_pasted(&offered.types, &mimes, read),
+            }
         })))
     }
 
@@ -2736,8 +2741,18 @@ mod wayland {
     /// offer's type for each one tried: the first of `mimes` offered with data, except that text
     /// that is blank or only names a picture gives way to the PNG when `mimes` has a bitmap
     /// (`adopt_system_clipboard_or_defer` in `vectorcraft-ui-egui`).
-    fn pick(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
-        let mut take = |mime: &'static str| flavour(mime, read(wire_type(mime, offered)?)?);
+    fn pick(offered: &[String], mimes: &[&'static str], read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+        pick_with(offered, mimes, read, false)
+    }
+
+    /// [`pick`] that, with `string`, reads text an X11 owner offers only as `STRING` at the
+    /// text's place in `mimes` ([`string_text`]).
+    fn pick_with(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>, string: bool) -> Option<Flavour> {
+        let mut take = |mime: &'static str| match wire_type(mime, offered) {
+            Some(wire) => flavour(mime, read(wire)?),
+            None if string && mime == TEXT => string_text(offered, &mut read),
+            None => None,
+        };
         let first = mimes.iter().find_map(|&m| take(m))?;
         if first.mime == TEXT && mimes.contains(&BITMAP) {
             let text = String::from_utf8_lossy(&first.data);
@@ -2770,6 +2785,20 @@ mod wayland {
     /// what [`pick`] takes.
     pub(super) fn pick_pasted(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
         copied(offered, mimes, &mut read).or_else(|| pick(offered, mimes, read))
+    }
+
+    /// [`pick_pasted`] for an X11 owner: text it offers only as `STRING` is read at the text's
+    /// place in `mimes` ([`string_text`]).
+    pub(super) fn pick_pasted_x11(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+        copied(offered, mimes, &mut read).or_else(|| pick_with(offered, mimes, read, true))
+    }
+
+    /// The text of an X11 owner's `STRING` offer: its bytes read as ISO Latin-1, as arboard reads
+    /// them, with line ends as `\n`. None when `offered` has no `STRING` or its data is empty.
+    fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+        let wire = offered.iter().find(|o| o.as_str() == "STRING")?;
+        let text: String = read(wire)?.into_iter().map(char::from).collect();
+        flavour(TEXT, text.into_bytes())
     }
 
     /// The time `idle` from now; None when that is past the clock's range (no limit).
@@ -3474,6 +3503,24 @@ mod wayland {
                 data.iter().find(|(t, _)| *t == wire).map(|(_, d)| d.to_vec())
             });
             (f, read)
+        }
+
+        #[test]
+        fn string_only_text_reads_as_latin1() {
+            // The PDF gives no data; STRING text comes before the PNG, and UTF8_STRING before STRING.
+            let x11 = |data: &[(&str, &[u8])], mimes: &[&'static str]| {
+                let types: Vec<String> = data.iter().map(|(t, _)| t.to_string()).collect();
+                pick_pasted_x11(&types, mimes, |wire| data.iter().find(|(t, _)| *t == wire).map(|(_, d)| d.to_vec())).map(|f| (f.mime, f.data))
+            };
+            let pdf: (&str, &[u8]) = (PDF, b"");
+            let png: (&str, &[u8]) = (PNG, b"\x89PNG");
+            let string: (&str, &[u8]) = ("STRING", b"caf\xe9\r\nx");
+            let mimes = [PDF, TEXT, BITMAP];
+            assert_eq!(x11(&[pdf, string, png], &mimes), Some((TEXT, "caf\u{e9}\nx".as_bytes().to_vec())));
+            assert_eq!(x11(&[pdf, string, ("UTF8_STRING", b"utf8"), png], &mimes), Some((TEXT, b"utf8".to_vec())));
+            assert_eq!(x11(&[pdf, ("STRING", b" "), png], &mimes), Some((PNG, b"\x89PNG".to_vec())));
+            assert_eq!(x11(&[pdf, string, png], &[PDF, BITMAP]), Some((PNG, b"\x89PNG".to_vec())));
+            assert_eq!(pasted(&[pdf, string, png], &mimes).0.map(|f| f.mime), Some(PNG));
         }
 
         #[test]
