@@ -1509,6 +1509,67 @@ mod tests {
         assert_eq!(fields(&app)["name"], json!("Untitled-2"));
     }
 
+    /// The New Document key and fields in docs/control-protocol.md.
+    const CONTROL_NEW_DOCUMENT: [&str; 4] = [
+        "opens the `new-document` dialog",
+        "`tab` (the tab shown, such as `recent`)",
+        "Use `ui.click {control: {name: \"Preset Name\", role: \"TextInput\"}}` on the Preset Name field, select its text with \
+         `ui.key {key: \"A\", cmd: true}` and enter the name with `ui.text`",
+        "(there is no `ui.dialog.set` field for the preset name)",
+    ];
+
+    /// New Document answered with the requests docs/control-protocol.md gives, sent through the control channel:
+    /// `tab` and `preset` are fields, the tab, preset-name and saving fields the dialog does not list are refused, and
+    /// the Save Document Preset pane saves a preset under the name typed into Preset Name.
+    #[test]
+    fn the_documented_new_document_fields_are_the_ones_it_takes() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_NEW_DOCUMENT);
+        let mut app = app();
+        app.session.prefs.new_doc_presets = vec![DocSettings { name: "Poster".into(), width: 300.0, height: 500.0, ..DocSettings::default() }];
+        open(&mut app);
+        let listed = crate::control::inspect(&app, &ctx(&app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("listed");
+        assert_eq!(listed["key"], "new-document", "{listed}");
+        for field in ["category", "presetName", "__saving", "advanced", "bleedLinked"] {
+            assert!(listed["fields"].get(field).is_none(), "{field} is listed: {listed}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": "Print"}));
+            assert_eq!(r["ok"], false, "New Document takes {field}: {r}");
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        for (field, value) in [("tab", json!("recent")), ("preset", json!("Poster"))] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+            assert_eq!(r["ok"], true, "ui.dialog.set {field} {value} is refused: {r}");
+            if field == "tab" {
+                assert_eq!(fields(&app)["tab"], json!("recent"));
+            }
+        }
+        let f = fields(&app);
+        assert_eq!(
+            (&f["preset"], &f["basedOn"], &f["width"], &f["height"]),
+            (&json!("Poster"), &json!("Poster"), &json!(300.0), &json!(500.0)),
+            "{f}"
+        );
+        drop(laid_out(&mut app));
+        crate::dialogs::tests_print::press(&mut app, "Save Document Preset");
+        crate::dialogs::tests_print::press_control(&mut app, json!({"name": "Preset Name", "role": "TextInput"}));
+        let listed = crate::control::inspect(&app, &ctx(&app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("listed");
+        for field in ["presetName", "__saving"] {
+            assert!(listed["fields"].get(field).is_none(), "{field} is listed: {listed}");
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": "Print"}));
+            assert_eq!(r["ok"], false, "New Document takes {field}: {r}");
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        let before = app.session.prefs.new_doc_presets.len();
+        crate::dialogs::tests_print::call(&mut app, "ui.key", json!({"key": "A", "cmd": true}));
+        crate::dialogs::tests_print::call(&mut app, "ui.text", json!({"text": "Saved Poster"}));
+        crate::dialogs::tests_print::call(&mut app, "ui.key", json!({"key": "Enter"}));
+        assert_eq!(app.session.prefs.new_doc_presets.len(), before + 1);
+        let names: Vec<&str> = app.session.prefs.new_doc_presets.iter().map(|p| p.name.as_str()).collect();
+        let saved =
+            app.session.prefs.new_doc_presets.iter().find(|p| p.name == "Saved Poster").unwrap_or_else(|| panic!("saved as one of {names:?}"));
+        assert_eq!((saved.width, saved.height), (300.0, 500.0));
+        assert!(app.dialogs().unwrap().with(|h| h.is_open::<Hosted>()), "New Document stays open after saving a preset");
+    }
+
     /// The four Bleed fields stay inside the dialog in a 1280 by 900 window; in one row, Right ran past the dialog's
     /// right edge.
     #[test]
