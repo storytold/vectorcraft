@@ -171,8 +171,24 @@ impl Saves {
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
         self.watch.forget(&uid);
-        self.checks.remove(&uid);
-        self.ready.remove(&uid);
+        self.drop_check(uid);
+    }
+
+    /// Drops document `uid`'s pending comparison and any step it gave; `true` when one was pending.
+    /// A comparison whose thread sent its answer wakes the window once after it, even when no one
+    /// takes the answer. Tests take that answer here before the flow is canceled, so the thread's
+    /// send succeeds and its wake comes, and count it so [`wait_for_answers`] waits for it too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn drop_check(&mut self, uid: u64) -> bool {
+        let taken = self.ready.remove(&uid).is_some();
+        let dropped = self.checks.remove(&uid).is_some();
+        #[cfg(test)]
+        if dropped && !taken && self.flows.get_mut(&uid).and_then(SaveFlow::wait_check).is_some() {
+            self.answers += 1;
+        }
+        #[cfg(not(test))]
+        let _ = taken;
+        dropped
     }
 
     /// Starts document `uid`'s save on its flow; the watcher's comparison wakes `ui` when it
@@ -312,8 +328,7 @@ fn finish(
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
         // ran meanwhile): it is dropped and its flow freed, since its answer would ask about the file
         // with no save left to apply the answer.
-        app.saves.ready.remove(&uid);
-        if app.saves.checks.remove(&uid).is_some()
+        if app.saves.drop_check(uid)
             && let Some(flow) = app.saves.flows.get_mut(&uid)
         {
             let _ = flow.cancel(app.host.files());
@@ -378,8 +393,7 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
             // dropped and its save cancelled, without asking about the old file.
             let file = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
             if app.saves.checks.get(&uid).is_some_and(|c| file.as_deref().map(Path::new) != Some(c.path.as_path())) {
-                app.saves.checks.remove(&uid);
-                app.saves.ready.remove(&uid);
+                app.saves.drop_check(uid);
                 let step = app.saves.flows.get_mut(&uid).and_then(|f| f.cancel(app.host.files()));
                 return step.map(|step| run_step(app, uid, step));
             }
@@ -435,6 +449,12 @@ pub(crate) fn wake_from(app: &VectorcraftApp, thread: &str) -> u64 {
         let _ = woke.join();
     }
     app.saves.waker.count()
+}
+
+/// How many wakes from the comparisons' threads [`wait_for_answers`] waits for.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn awaited_wakes(app: &VectorcraftApp) -> u64 {
+    app.saves.answers
 }
 
 /// Waits until the comparisons' threads have given at least `count` wakes since the app started.

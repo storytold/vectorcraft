@@ -1050,6 +1050,23 @@ fn a_save_that_ends_first_drops_the_pending_comparison() {
     assert!(next.is_ok(), "the next save starts: {next:?}");
 }
 
+/// A comparison dropped by a save with an explicit path still wakes the window from its thread:
+/// that wake is awaited too, so it cannot stand in for the wake of a later save's comparison.
+#[test]
+fn a_dropped_comparisons_wake_is_awaited() {
+    let (d, path, mut app) = opened_then_put_back("compare-dropped-wake", true);
+    let start = io::save::awaited_wakes(&app);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    let awaited = io::save::awaited_wakes(&app);
+    io::save::wait_for_answers(&mut app);
+    let woke = io::save::wake_from(&app, "test");
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(awaited, start + 1, "the dropped comparison's wake is awaited");
+    assert!(woke >= awaited, "its thread woke the window");
+}
+
 /// A comparison that answers while a script runs waits for the script to end, since writing
 /// activates the save's document and the engine refuses that while a script runs.
 #[test]
