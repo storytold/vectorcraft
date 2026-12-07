@@ -214,3 +214,45 @@ startxref
         "no %%EOF at all"
     );
 }
+
+// A background save canceled past its last check still writes its file. Until its result is
+// applied, the watcher holds: the save's own version is not taken for another app's.
+#[test]
+fn a_canceled_background_save_that_still_writes_is_not_a_change() {
+    use super::background::{Gate, threaded};
+    let d = dir("canceled-save");
+    let file = d.join("art.svg").to_string_lossy().into_owned();
+    std::fs::write(&file, svg(1)).unwrap();
+    let (writing, written, done) = (Gate::default(), Gate::default(), Gate::default());
+    let (w, n, e) = (writing.clone(), written.clone(), done.clone());
+    let services = Services {
+        read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))),
+        write_shared: Some(std::sync::Arc::new(move |p: &str, b: &[u8]| {
+            w.open();
+            write_elsewhere(p, b);
+            n.open();
+            e.wait();
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    threaded(&mut app);
+    app.saves.watch_inline();
+    crate::io::open_reporting(&mut app, &file).unwrap();
+    frames(&mut app);
+    rect(&mut app);
+    let r = app.run("file.save", json!({ "path": file })).unwrap();
+    assert_eq!(r["background"], true, "{r}");
+    writing.wait();
+    assert_eq!(app.run("file.cancelSave", json!({})).unwrap()["cancelled"], 1);
+    written.wait();
+    frames(&mut app);
+    assert!(app.session.doc().unwrap().is_dirty(), "the save's result is still on its way");
+    assert!(!asking(&app) && !app.ui.status.contains("changed on disk"), "its file is not another app's version: {}", app.ui.status);
+    done.open();
+    crate::background::wait_all(&mut app);
+    frames(&mut app);
+    assert!(can_undo(&app), "the saved document is not read again");
+    assert!(!asking(&app) && !app.ui.status.contains("changed on disk"), "{}", app.ui.status);
+}

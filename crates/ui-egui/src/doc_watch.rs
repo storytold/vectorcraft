@@ -183,13 +183,13 @@ impl VectorcraftApp {
         self.saves.watch.tick();
         // Not while a dialog may be working on a document, during a drag, while a script runs (it
         // goes on with the document it started with), or while a save is being written, by its
-        // flow or by a background job (the watcher then learns of the new version first); the
-        // changes wait in the watcher.
+        // flow or by a background job, canceled or not, until its result is applied (the watcher
+        // then learns of the new version first); the changes wait in the watcher.
         if self.any_dialog_open()
             || self.session.in_interaction()
             || self.session.script_running()
             || self.saves.writing()
-            || self.background.running(crate::background::Kind::Save)
+            || self.background.pending(crate::background::Kind::Save)
         {
             return;
         }
