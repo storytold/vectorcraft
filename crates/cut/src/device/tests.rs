@@ -70,6 +70,35 @@ fn a_file_or_device_that_does_not_take_the_job_fails_instead_of_holding_the_send
 }
 
 #[test]
+fn a_file_stays_taken_while_its_port_or_a_timed_out_write_holds_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-taken-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("job.plt");
+    let open = || Connection::File { path: path.clone() }.open().map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    assert_eq!(open(), Err(io::ErrorKind::ResourceBusy), "a second send while the first port is open");
+    drop(port);
+    // A write that timed out holds the claim until the system returns from it.
+    let busy = Arc::new(InUse::claim(&path).unwrap());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (ended, end) = std::sync::mpsc::channel::<()>();
+    let worker = Arc::clone(&busy);
+    let stuck = bounded(Duration::from_millis(1), move || {
+        let _ = held.recv();
+        drop(worker);
+        let _ = ended.send(());
+        Ok(())
+    });
+    assert_eq!(stuck.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+    drop(busy);
+    assert_eq!(open(), Err(io::ErrorKind::ResourceBusy), "the timed-out write still runs");
+    drop(release);
+    end.recv().unwrap();
+    assert_eq!(open(), Ok(()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

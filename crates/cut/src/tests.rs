@@ -596,6 +596,14 @@ fn a_graphtec_job_is_limited_to_its_cutting_width_not_its_media_width() {
     let across = |mm: f64| poly(1, &[(0.0, 0.0), (mm / MM_PER_PT, 0.0)], false);
     assert!(plan(&[&across(370.0)], &options).is_ok());
     assert!(matches!(plan(&[&across(400.0)], &options), Err(Error::PastLimits(_))));
+    // 484 mm media is taken, and the cut on it is still held to 375 mm.
+    let loaded = Options { limits: Limits { media_width_mm: Some(484.0), ..Limits::default() }, ..options.clone() };
+    let fits = plan(&[&across(100.0)], &loaded).unwrap();
+    assert_eq!(fits.media_width_mm, Some(484.0));
+    assert!(encode(&fits).is_ok());
+    assert!(matches!(plan(&[&across(400.0)], &loaded), Err(Error::PastLimits(m)) if m.contains("375 mm the machine cuts across")));
+    let wider = Options { limits: Limits { media_width_mm: Some(500.0), ..Limits::default() }, ..options };
+    assert!(matches!(plan(&[&across(100.0)], &wider), Err(Error::PastLimits(m)) if m.contains("(484 mm)")));
 }
 
 #[test]

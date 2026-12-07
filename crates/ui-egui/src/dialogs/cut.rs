@@ -16,8 +16,9 @@
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
 //! `cut.dryRun`. Send writes the program `cut.export` would write to the connection in the
-//! background, and becomes Cancel Send while it runs; it is a button only, never a command, and the
-//! web build has it disabled. OK, Dry Run and Send remember the settings in the preferences, each
+//! background, and becomes Cancel Send while it runs; it is a button only, never a command, only the
+//! person at the keyboard starts a send, and the web build has it disabled. OK is refused while a
+//! send runs, and closing the dialog cancels the send and reports how far it got on the status line. OK, Dry Run and Send remember the settings in the preferences, each
 //! machine's tool settings under its id, and choosing a machine loads its tool settings.
 
 use std::sync::{Arc, Weak, mpsc};
@@ -63,6 +64,10 @@ const FIRST_CUTTER: &str = "first";
 const DEFAULT_BAUD: i64 = 9600;
 /// How often the dialog draws again while a send runs.
 const SEND_REDRAW: std::time::Duration = std::time::Duration::from_millis(100);
+/// Why Send pressed by automation starts nothing.
+const SEND_BY_PERSON: &str = "Only the person at the keyboard can send a job to a cutter";
+/// Why Export Cut File waits while a send runs.
+const EXPORT_WHILE_SENDING: &str = "a job is being sent: wait for it to end, or cancel it, before exporting the cut file";
 
 /// The field the preview row reads: `cut.preview`'s reply for the fields as they stand.
 const PREVIEW: &str = "__preview";
@@ -257,6 +262,8 @@ struct Sending {
     thread: Option<std::thread::JoinHandle<()>>,
     /// The job's warnings, the encoding's included, shown with the result.
     warnings: Vec<String>,
+    /// The file or device the job is written to, for a `file` connection.
+    file: Option<String>,
 }
 
 impl Drop for Sending {
@@ -522,11 +529,16 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 }
 
 /// OK: encodes the program with `cut.export`, remembers the settings and writes the program to a
-/// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open.
+/// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open, and
+/// so does OK while a send runs.
 /// A machine chosen in the same request as OK has its tool settings loaded first ([`sync_machine`]).
 /// The file the document was read from, when reading it left things out, is refused when typed in
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
+    // OK closes the dialog, which would cancel the send and drop its result.
+    if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        return Err(EXPORT_WHILE_SENDING.into());
+    }
     let mut fields = synced(app, fields.clone()).0;
     // The answer is taken before the frame's pump loads a machine chosen in the same request: the
     // dialog, which the pump has brought up to date, holds that machine's tool settings.
@@ -638,6 +650,7 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
         vectorcraft_engine::file_access::check_write(file)?;
     }
     let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let written_to = file.clone();
     remember(app, &catalog, &fields);
     let control = Arc::new(vectorcraft_cut::send::Control::default());
     let (tell, done) = mpsc::channel();
@@ -656,7 +669,7 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     if let Some(open) = app.cut_dialog.as_mut() {
-        open.sending = Some(Sending { control, done, thread: Some(thread), warnings: plan.warnings });
+        open.sending = Some(Sending { control, done, thread: Some(thread), warnings: plan.warnings, file: written_to });
     }
     set_field(app, SENT, None);
     show_sending(app);
@@ -664,9 +677,16 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
 }
 
 /// Send or Cancel Send: cancels the running send, or starts one and shows why it could not start.
+/// Only the person at the keyboard starts a send: a press that automation sent (a control or MCP
+/// request, or injected input) is refused and starts nothing.
 fn send_pressed(app: &mut VectorcraftApp) {
     if let Some(sending) = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref()) {
         sending.control.cancel();
+        return;
+    }
+    if app.automation_is_acting() {
+        app.status(SEND_BY_PERSON.to_string());
+        set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": SEND_BY_PERSON}))));
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -701,15 +721,32 @@ fn show_sending(app: &mut VectorcraftApp) {
         let _ = thread.join();
     }
     let warnings = std::mem::take(&mut sending.warnings);
+    let file = sending.file.take();
     if let Some(open) = app.cut_dialog.as_mut() {
         open.sending = None;
     }
     set_field(app, SENDING, None);
-    let sent = match result {
+    let mut sent = match result {
         Ok(bytes) => json!({"ok": true, "bytes": bytes, "warnings": warnings}),
         Err(message) => json!({"ok": false, "message": message, "warnings": warnings}),
     };
+    if let Some(file) = file {
+        sent["file"] = json!(file);
+    }
     set_field(app, SENT, Some(FieldValue::Json(sent)));
+}
+
+/// The status line when Cut closes while `sending` runs: how it ended, when it has, else how many
+/// bytes had gone out when closing canceled it.
+fn closed_while_sending(sending: &Sending) -> String {
+    match sending.done.try_recv() {
+        Ok(Ok(bytes)) => format!("Sent {bytes} bytes."),
+        Ok(Err(message)) => message,
+        Err(_) => {
+            let (sent, total) = sending.control.progress();
+            format!("Closing Cut canceled the send after {sent} of {total} bytes; the cutter may still cut what it received")
+        }
+    }
 }
 
 /// Waits for the running send to end, for tests: the send's own thread is the handshake.
@@ -780,7 +817,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.take() else { return };
     let Some(dialogs) = app.dialogs() else { return };
     let Some(action) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())) else {
-        // The dialog closed.
+        // The dialog closed: a send still running is canceled as `open` drops, and the status
+        // line says how far it got.
+        if let Some(sending) = &open.sending {
+            app.status(closed_while_sending(sending));
+        }
         return;
     };
     let catalog = Arc::clone(&open.catalog);
@@ -984,8 +1025,7 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, pre
         Progress::new(fraction).show(ui);
     } else if let Some(s) = sent {
         if s["ok"].as_bool() == Some(true) {
-            let text = crate::i18n::fmt(tl!("Sent {bytes} bytes to the cutter."), &[("bytes", &s["bytes"].to_string())]);
-            Notice::new(Tone::Good, text).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            Notice::new(Tone::Good, sent_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         } else {
             let message = crate::i18n::message(crate::i18n::current(), s["message"].as_str().unwrap_or_default());
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
@@ -993,6 +1033,16 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, pre
         for warning in s["warnings"].as_array().into_iter().flatten().filter(|w| !previewed.contains(w)).filter_map(Value::as_str) {
             Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
         }
+    }
+}
+
+/// What a send that ended well (`s`, the `__sent` field) reports: the bytes sent to the cutter, or
+/// the bytes written to the file or device a `file` connection names, which may not be a cutter.
+fn sent_text(s: &Value) -> String {
+    let bytes = s["bytes"].to_string();
+    match s["file"].as_str() {
+        Some(file) => crate::i18n::fmt(tl!("Wrote {bytes} bytes to {file}."), &[("bytes", &bytes), ("file", file)]),
+        None => crate::i18n::fmt(tl!("Sent {bytes} bytes to the cutter."), &[("bytes", &bytes)]),
     }
 }
 

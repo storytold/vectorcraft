@@ -13969,8 +13969,9 @@ checked. Every value is checked: one of the wrong type or out of range is an err
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
 (the default first), `mediaWidth` and `mediaLength` where they are published (`mediaWidth` is the widest cut across
-the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads, so
-give the cutting width and not the media's), the program's step for each language
+the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads; a job
+for one may give the loaded media's width, up to the widest it loads (484 mm for a CE7000-40 that cuts 375 mm), and
+its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
 the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
@@ -14052,14 +14053,18 @@ it has not been tried on a machine. The Connection rows choose where it goes: `c
 (`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
 progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
 reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
-marks waits for the machine to find them before the cut is sent. A `file` cannot answer: a job sent there gets no
-status check, and a job with registration marks is refused. Opening or writing a `file` that takes more than 30
-seconds fails the send. Send becomes Cancel Send while a job goes out; canceling, or closing the dialog, stops sending
-before the next 1,000-byte piece or status query. A piece already being written is finished, so a cancel during the
-last piece still sends the whole job, and the machine may still cut what it received. The dialog reports
-the bytes sent or why the send stopped, with the encoding's warnings, and a file the document was read from with
-losses is not written over. Send is a button only: no command sends a job, so automation can preview, dry-run and
-export a cut job but not run a machine.
+marks waits for the machine to find them before the cut is sent. A status query is sent only once the one before it
+has been answered. A `file` cannot answer: a job sent there gets no status check, and a job with registration marks
+is refused. Opening or writing a `file` that takes more than 30 seconds fails the send, but the system may still
+finish that open or write: until it does, another send to the same `file` is refused. Send becomes Cancel Send while
+a job goes out; canceling stops sending before the next 1,000-byte piece or status query. A piece already being
+written is finished, so a cancel during the last piece still sends the whole job, and the machine may still cut what
+it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send stopped, with
+the encoding's warnings, and a file the document was read from with losses is not written over. While a job goes
+out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog cancels the send, and the status
+line then gives the bytes sent before it stopped. Send is a button only, and only the person at the keyboard starts a
+send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
+dry-run and export a cut job but not run a machine.
 
 ## TIFF, BMP and Targa export
 

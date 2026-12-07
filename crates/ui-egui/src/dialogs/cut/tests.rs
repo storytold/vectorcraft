@@ -314,6 +314,33 @@ fn ok_asks_before_the_save_panel_s_pick_writes_over_the_file_a_lossy_open_read()
 }
 
 #[test]
+fn an_encoding_warning_reaches_the_status_line_when_the_replace_question_allows_the_write() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-warning");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    // HP-GL measures y up from the bottom of 1,000 mm of media: past what older devices read.
+    set(&mut app, "mediaLength", json!(1000.0));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(path.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+    let question = with(&app, |h| h.open_dialogs())
+        .into_iter()
+        .find(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))
+        .expect("the replace question is asked")
+        .id;
+    app.ui.status.clear();
+    crate::tests_picks::answer_dialog(&mut app, question, &[], true);
+    assert_ne!(std::fs::read(&file).unwrap(), b"original", "OK wrote the cut file");
+    assert!(app.ui.status.contains("older HP-GL devices"), "{}", app.ui.status);
+}
+
+#[test]
 fn ok_does_not_write_over_a_lossy_source_picked_in_the_save_panel() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-picked");
@@ -482,6 +509,62 @@ fn send_does_not_write_a_file_outside_the_folders_automation_may_write() {
     assert!(started.is_err(), "the send started");
     assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
     assert!(!target.exists());
+}
+
+#[test]
+fn send_pressed_by_automation_starts_nothing_and_the_person_s_press_writes_the_file() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-send-by-person");
+    let target = dir.join("job.plt");
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(target.to_string_lossy()));
+    // As while a control or MCP request is answered.
+    app.ui.answering_control = true;
+    send_pressed(&mut app);
+    app.ui.answering_control = false;
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    assert_eq!(reply(&app, SENT)["message"], SEND_BY_PERSON);
+    assert!(!target.exists());
+    send_pressed(&mut app);
+    wait_for_send(&mut app);
+    frame(&mut app);
+    let sent = reply(&app, SENT);
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert!(!std::fs::read(&target).unwrap().is_empty());
+    // A file or device is not reported as the cutter.
+    assert_eq!(sent["file"], json!(target.to_string_lossy()));
+    assert_eq!(sent_text(&sent), format!("Wrote {} bytes to {}.", sent["bytes"], target.to_string_lossy()));
+    assert_eq!(sent_text(&json!({"ok": true, "bytes": 12})), "Sent 12 bytes to the cutter.");
+}
+
+#[test]
+fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
+    use std::io::Read as _;
+
+    let mut app = opened();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A Silhouette machine is asked for its status, which this cutter never answers.
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
+    send_pressed(&mut app);
+    // The handshake: the send has connected and initialized the machine.
+    let (mut cutter, _) = listener.accept().unwrap();
+    let mut init = [0u8; 2];
+    cutter.read_exact(&mut init).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-sending");
+    let file = dir.join("job.studio");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(is_open(&app), "OK is refused while the send runs");
+    assert!(!file.exists());
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_some(), "the send still runs");
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert!(app.ui.status.starts_with("Closing Cut canceled the send after 0 of "), "{}", app.ui.status);
 }
 
 #[test]

@@ -316,6 +316,7 @@ fn options(p: &Value, cmd: &str) -> Result<Options> {
         limits: Limits {
             media_width_mm: optional("mediaWidth")?,
             media_length_mm: optional("mediaLength")?,
+            cut_width_mm: None,
             max_passes: small("maxPasses")?,
             max_overcut_mm: optional("maxOvercut")?,
         },

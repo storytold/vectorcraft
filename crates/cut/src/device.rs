@@ -9,8 +9,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nusb::MaybeFuture as _;
@@ -76,14 +77,18 @@ impl Connection {
                 if path.as_os_str().is_empty() {
                     return Err(invalid("no file was given"));
                 }
+                // Held until the port and every open or write it started have ended.
+                let busy = Arc::new(InUse::claim(path)?);
                 // A device file is opened as it is; a regular file is written over, from the first
                 // write on, so that a job refused before then leaves it as it was.
                 let path = path.clone();
+                let held = Arc::clone(&busy);
                 let (file, regular) = bounded(WRITE_TIMEOUT, move || {
+                    let _held = held;
                     let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
                     Ok((OpenOptions::new().write(true).create(regular).open(&path)?, regular))
                 })?;
-                Ok(Box::new(FilePort { file: Some(file), write_over: regular }))
+                Ok(Box::new(FilePort { file: Some(file), write_over: regular, busy: Some(busy) }))
             }
         }
     }
@@ -93,9 +98,37 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
 }
 
+/// The files and devices a send has open, or an open or write that timed out still holds.
+static IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// A file or device taken for one send: another send to it is refused until this is dropped.
+#[derive(Debug)]
+struct InUse(PathBuf);
+
+impl InUse {
+    /// Takes `path`, or an error when a send, or an open or write that timed out, still holds it.
+    fn claim(path: &Path) -> io::Result<Self> {
+        let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|p| p == path) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "an earlier send to this file or device has not finished: try again once it has",
+            ));
+        }
+        held.push(path.to_path_buf());
+        Ok(Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        IN_USE.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| *p != self.0);
+    }
+}
+
 /// Runs `io` on a thread of its own and waits at most `limit` for it: a file or device that does
 /// not take a job fails the send with [`io::ErrorKind::TimedOut`]. The thread is left to finish on
-/// its own, holding its copy of the file until the system returns.
+/// its own, holding its copy of the file, and the file's [`InUse`] claim, until the system returns.
 fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     let (tell, done) = mpsc::channel();
     std::thread::Builder::new().name("vectorcraft-cut-file".into()).spawn(move || {
@@ -307,6 +340,8 @@ struct FilePort {
     file: Option<File>,
     /// A regular file not yet emptied: the first write empties it.
     write_over: bool,
+    /// The file's claim, shared with every open or write still running on it; `None` once closed.
+    busy: Option<Arc<InUse>>,
 }
 
 impl Port for FilePort {
@@ -314,7 +349,9 @@ impl Port for FilePort {
         let mut file = self.file.as_ref().ok_or_else(closed)?.try_clone()?;
         let write_over = std::mem::take(&mut self.write_over);
         let bytes = bytes.to_vec();
+        let held = self.busy.clone();
         let written = bounded(WRITE_TIMEOUT, move || {
+            let _held = held;
             if write_over {
                 file.set_len(0)?;
             }
@@ -333,6 +370,8 @@ impl Port for FilePort {
         false
     }
     fn close(&mut self) -> io::Result<()> {
+        // A write still running keeps its own share of the claim.
+        self.busy = None;
         let Some(mut file) = self.file.take() else { return Ok(()) };
         file.flush()
     }

@@ -33,8 +33,8 @@ pub trait Port {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Reads what arrives within the port's read timeout into `buf`; 0 when nothing came.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
-    /// Drops what has arrived and not been read, without waiting: a reply to an earlier status
-    /// query that came after its read timed out.
+    /// Drops what has arrived and not been read, without waiting: bytes that are not a reply to the
+    /// status query sent next.
     fn discard_input(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -211,22 +211,31 @@ fn write<P: Port>(port: &mut P, bytes: &[u8], before: usize, control: &Control) 
     Ok(bytes.len())
 }
 
-/// Asks a Silhouette machine for its status until it reports ready, at most [`READY_POLLS`] times.
+/// Asks a Silhouette machine for its status until it reports ready, reading at most [`READY_POLLS`]
+/// times. A query is sent only once the one before it has been answered: the replies carry nothing
+/// that names their query, so a reply to an earlier query that arrived late would otherwise be read
+/// as the answer to a later one.
 fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<(), SendError> {
     control.set_stage(stage);
     let mut reply = [0u8; silhouette::MAX_REPLY_LEN];
+    let mut asked = false;
     for _ in 0..READY_POLLS {
         if control.canceled() {
             return Err(SendError::Canceled);
         }
-        // A reply that comes after its read timed out would otherwise be read as this query's.
-        port.discard_input().map_err(SendError::Read)?;
-        port.write_all(silhouette::STATUS_QUERY.as_bytes()).map_err(SendError::Write)?;
+        if !asked {
+            // Bytes that are not a reply to the query sent next, such as the end of a reply that
+            // arrived in pieces after its read.
+            port.discard_input().map_err(SendError::Read)?;
+            port.write_all(silhouette::STATUS_QUERY.as_bytes()).map_err(SendError::Write)?;
+            asked = true;
+        }
         let n = read_reply(port, &mut reply).map_err(SendError::Read)?;
-        // A read that timed out has waited already.
+        // A read that timed out has waited already; the query is still unanswered.
         if n == 0 {
             continue;
         }
+        asked = false;
         match silhouette::parse_status(reply.get(..n).unwrap_or_default()) {
             Status::Ready => return Ok(()),
             Status::Unloaded => return Err(SendError::NoMedia),

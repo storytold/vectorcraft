@@ -141,7 +141,8 @@ fn a_silhouette_job_waits_for_ready_and_for_the_marks_before_each_part() {
     let (first, rest) = program.split_at_registration();
     let (first, rest) = (craft_plotter::stream(first, Framing::Etx), craft_plotter::stream(rest, Framing::Etx));
     let control = Control::default();
-    // Moving, then ready; then nothing (a read that timed out), still moving, then the marks found.
+    // Moving, then ready; then nothing (a read that timed out) and the same query's reply, still
+    // moving, then the marks found.
     let mut port = Mock::answering(&[b"    1\x03", READY, b"", b"1\x03", READY]);
     let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control).unwrap();
     assert_eq!(sent, first.len() + rest.len());
@@ -151,7 +152,7 @@ fn a_silhouette_job_waits_for_ready_and_for_the_marks_before_each_part() {
         s(INIT),
         s(STATUS), Event::Read, Event::Paused, s(STATUS), Event::Read,
         s(&first),
-        s(STATUS), Event::Read, s(STATUS), Event::Read, Event::Paused, s(STATUS), Event::Read,
+        s(STATUS), Event::Read, Event::Read, Event::Paused, s(STATUS), Event::Read,
         s(&rest),
         Event::Closed,
     ];
@@ -187,14 +188,27 @@ fn a_status_reply_in_pieces_is_read_whole_before_the_next_query() {
 }
 
 #[test]
-fn a_late_reply_to_an_earlier_status_query_does_not_end_the_wait() {
-    let program = marked(None);
+fn no_status_query_is_sent_while_an_earlier_one_is_unanswered() {
+    let program = marked(Some(2));
+    let (first, rest) = program.split_at_registration();
+    let (first, rest) = (craft_plotter::stream(first, Framing::Etx), craft_plotter::stream(rest, Framing::Etx));
     let control = Control::default();
-    // The first query's read times out and its Ready arrives after; the next query finds the
-    // machine still moving, and the one after that finds it ready.
-    let mut port = Mock { late: Some(READY), ..Mock::answering(&[b"", b"    1\x03", READY]) };
+    // Ready; then, waiting for the marks, the query's read times out and its reply (still moving)
+    // arrives after. The next query is sent only once that reply is read, so the Ready it gets is
+    // the answer to a query sent after the mark search began.
+    let mut port = Mock { late: Some(b"    1\x03"), ..Mock::answering(&[READY, b"", READY]) };
     send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control).unwrap();
-    assert_eq!(port.writes(), [INIT, STATUS, STATUS, STATUS, program.to_stream().as_slice()]);
+    let s = |b: &[u8]| Event::Wrote(b.to_vec());
+    #[rustfmt::skip]
+    let expected = vec![
+        s(INIT),
+        s(STATUS), Event::Read,
+        s(&first),
+        s(STATUS), Event::Read, Event::Read, Event::Paused, s(STATUS), Event::Read,
+        s(&rest),
+        Event::Closed,
+    ];
+    assert_eq!(port.events, expected);
 }
 
 #[test]
