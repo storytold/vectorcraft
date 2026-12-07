@@ -25,7 +25,9 @@ use vectorcraft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
 use vectorcraft_tools::Mods;
 
 use super::cursor::ViewKey;
-use super::outline::{ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, walk_drawn};
+use super::outline::{
+    ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchor_marks, too_many_anchors, too_many_marks, walk_drawn,
+};
 // PLAN: `BodyKind`, `Win` and `ViewKey::from(CanvasView)` are canvas-w10's (cv.S1, S2, S5); their paths here follow the contract.
 use super::{BodyKind, VectorcraftApp, Win};
 // PLAN: `anchors` takes `tool_points` because the Curvature tool's own points come from `session.overlays`, which only `show` may call (`&mut app`).
@@ -163,6 +165,12 @@ fn too_big(app: &VectorcraftApp, st: &DocState) -> bool {
     too_many_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
 }
 
+/// Whether the selection has too many anchors to draw per-anchor squares and direction handles in `app`'s view:
+/// outlines still show up to `OVERLAY_MAX_ANCHORS`.
+fn too_big_for_anchors(app: &VectorcraftApp, st: &DocState) -> bool {
+    too_many_anchor_marks(st.selection.objects.iter().filter_map(|id| st.doc.node(*id)), ViewHides::of(app))
+}
+
 /// The rectangle of `bounds` as a path.
 fn bounds_path(bounds: vectorcraft_geom::Rect) -> BezPath {
     vectorcraft_geom::shapes::rectangle(bounds).to_bezpath()
@@ -273,8 +281,8 @@ fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> E
 /// anchors, for a selected segment, and for a path selected whole when `tool` drags handles
 /// ([`vectorcraft_tools::catalog::edits_anchors`]); every other path goes to [`Anchors::plain`], whose anchors show
 /// without handles. `tool_points` is whether the tool draws its own points (the Curvature tool while it draws), which
-/// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing too big to outline, and
-/// nothing during Halftone Preview.
+/// leaves nothing here. `tool` is the tool whose marks show ([`super::shown_tool`]). Nothing above the anchor-mark
+/// cap or too big to outline, and nothing during Halftone Preview.
 pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_points: bool) -> Anchors {
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
@@ -289,7 +297,7 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
-    if hidden(app) || too_big(app, st) || (curvature && tool_points) {
+    if hidden(app) || too_big_for_anchors(app, st) || too_big(app, st) || (curvature && tool_points) {
         return out;
     }
     let (sel, hides) = (&st.selection, ViewHides::of(app));
