@@ -1367,16 +1367,26 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
 /// color model their stops share; display RGB where models differ. Freeform points mix in the
 /// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
 /// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
-/// an RGB color ([`super::paint::stored_color`]).
+/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
+/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
+/// space before it is stored.
 pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let field = g.freeform_on(b).model_field(spread_scale(b));
-        let store_in = field.model().is_none().then(|| super::paint::StoreIn::document(doc)).flatten();
-        return Box::new(move |p| {
-            let (c, a) = field.sample(p);
-            (super::paint::stored_color(store_in.as_ref(), c), a)
-        });
+        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        if freeform.shared_model().is_none()
+            && let Some(to) = super::paint::StoreIn::document(doc)
+        {
+            let cms = to.cms().clone();
+            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
+            return Box::new(move |p| {
+                let (srgb, a) = mixed.sample(p);
+                let [r, g, b] = cms.srgb_to_rgb(srgb);
+                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
+            });
+        }
+        let field = freeform.model_field(scale);
+        return Box::new(move |p| field.sample(p));
     }
     let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
     Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))

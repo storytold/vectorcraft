@@ -531,6 +531,46 @@ fn new_colors_convert_through_the_front_documents_own_profile() {
     assert_eq!(swatch(&mut s, json!({"name": "Sea", "color": "#3380cc", "mode": "cmyk"})), Some(own), "a color converted to a mode");
 }
 
+/// Freeform points in different models, sampled for a CMYK document whose assigned RGB profile is
+/// not the working one, mix and store through the document's own profiles, so the stored ink shows
+/// the color the document displays there.
+#[test]
+fn mixed_freeform_points_store_through_the_documents_own_profiles() {
+    if !super::in_own_process("tests::colormgmt::mixed_freeform_points_store_through_the_documents_own_profiles") {
+        return;
+    }
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    use vectorcraft_geom::{Point, Rect};
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+    g.set_freeform(Freeform {
+        points: vec![
+            FreeformPoint::new((0.0, 0.0).into(), Color::rgb(0.2, 0.6, 0.3)),
+            FreeformPoint::new((20.0, 10.0).into(), Color::cmyk(0.1, 0.7, 0.2, 0.0)),
+        ],
+        ..Default::default()
+    });
+    let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
+    let at = Point::new(10.0, 5.0);
+    let d = &s.doc().unwrap().doc;
+    let own = cmd::colormgmt::doc_cms(d);
+    let green = Color::rgb(0.2, 0.6, 0.3);
+    assert_ne!(own.display_rgb(&green), cms::working().display_rgb(&green), "the assigned profile shows RGB differently");
+    // Another session's document puts the working spaces in place as the active settings.
+    Session::new().execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let (stored, _) = cmd::expand::gradient_sampler(&g, bounds, d)(at);
+    assert!(matches!(stored, Color::Cmyk { .. }), "stored as CMYK: {stored:?}");
+    let freeform = g.freeform_on(bounds);
+    let (shown, _) = freeform.field_with(vectorcraft_color::freeform::spread_scale(bounds), &|c| own.display_rgb(c)).sample(at);
+    let [r, gr, b] = own.srgb_to_rgb(shown);
+    assert_eq!(stored, own.convert(&Color::rgb(r, gr, b), cms::Model::Cmyk, own.settings().intent), "converted through the document's profiles");
+    let back = own.display_rgb(&stored);
+    assert!(back.iter().zip(shown).all(|(x, y)| (x - y).abs() < 0.02), "the stored ink shows the mixed color: {back:?} vs {shown:?}");
+}
+
 #[test]
 fn proof_colors_simulate_press_on_screen() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());

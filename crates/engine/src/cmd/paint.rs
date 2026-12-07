@@ -807,6 +807,11 @@ impl StoreIn {
     pub(crate) fn document(d: &Document) -> Option<Self> {
         (d.color_mode != vectorcraft_doc::ColorMode::Rgb).then(|| Self { model: d.color_mode.model(), cms: super::colormgmt::doc_cms(d) })
     }
+
+    /// The color settings the colors convert through.
+    pub(crate) fn cms(&self) -> &std::sync::Arc<vectorcraft_color::cms::Cms> {
+        &self.cms
+    }
 }
 
 /// The color settings colors given to a command convert through: the working settings with the
