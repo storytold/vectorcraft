@@ -399,6 +399,8 @@ fn a_second_font_preview_edits_a_range_the_first_moved_out_of_its_frame() {
         (frame_text(&app, a).len() <= start).then_some((app, a, b, start, text.len()))
     });
     let (mut app, a, b, start, len) = found.unwrap_or_else(|| panic!("no frame width moves the last word on to the next frame"));
+    let word: String = "Words that fill more than the frame holds. ".repeat(10)[start..len].trim().chars().take(12).collect();
+    assert_eq!(sample_text(&app).as_deref(), Some(word.as_str()), "the sample is the selected word while the preview shows");
     apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     let families = story_families(&app, &[a, b]);
     assert_eq!(not_in(&families[..start], "Source Sans 3"), Vec::<usize>::new(), "the frame's other characters keep their family");
@@ -427,30 +429,37 @@ fn a_wheel_run_over_a_threaded_frames_end_commits_the_whole_range() {
 }
 
 /// A wheel run over the family field while typing is in progress previews and sets the family on the whole
-/// selected range, the characters just typed included.
+/// selected range, the characters just typed included, with Real-time Drawing on and with it off, when the
+/// typed characters are not yet in the document as the run starts.
 #[test]
 fn a_wheel_run_during_typing_reaches_the_typed_characters() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Ab", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    app.select_tool("type");
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
-    let mut app = crate::testing::windowed(app);
-    let ctx = app.ui_ctx.clone().unwrap();
-    // The keymap builds in the first pass.
-    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
-    assert_eq!(app.session.tool_options()["typing"], json!(true), "the typing is in progress");
-    app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
-    let gesture = GestureId::new(1);
-    apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
-    apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
-    assert_eq!(frame_text(&app, id), "AbCd");
-    assert_eq!(not_in(&story_families(&app, &[id]), "JetBrains Mono"), Vec::<usize>::new(), "the notch previews on every selected character");
-    apply_family(&mut app, EditEvent::commit(gesture, Mixed::Same("Source Sans 3".into()), "JetBrains Mono".to_string()), None);
-    assert_eq!(not_in(&story_families(&app, &[id]), "JetBrains Mono"), Vec::<usize>::new(), "the run commits to every selected character");
+    for real_time in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("prefs.set", json!({"key": "realTimeDrawing", "value": real_time})).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Ab", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.select_tool("type");
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": 2, "end": 2}));
+        let mut app = crate::testing::windowed(app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        // The keymap builds in the first pass.
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+        crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("Cd".into())]);
+        assert_eq!(app.session.tool_options()["typing"], json!(true), "the typing is in progress");
+        assert_eq!(frame_text(&app, id), if real_time { "AbCd" } else { "Ab" }, "the document holds the typing only with Real-time Drawing on");
+        app.session.set_tool_option("select", &json!({"start": 0, "end": 4}));
+        let gesture = GestureId::new(1);
+        apply_family(&mut app, EditEvent::begin(gesture, Mixed::Same("Source Sans 3".into()), "Font Family".into(), None), None);
+        apply_family(&mut app, EditEvent::update(gesture, "JetBrains Mono".to_string()), None);
+        assert_eq!(frame_text(&app, id), "AbCd");
+        let shown = not_in(&story_families(&app, &[id]), "JetBrains Mono");
+        assert_eq!(shown, Vec::<usize>::new(), "the notch previews on every selected character (real-time drawing {real_time})");
+        apply_family(&mut app, EditEvent::commit(gesture, Mixed::Same("Source Sans 3".into()), "JetBrains Mono".to_string()), None);
+        let kept = not_in(&story_families(&app, &[id]), "JetBrains Mono");
+        assert_eq!(kept, Vec::<usize>::new(), "the run commits to every selected character (real-time drawing {real_time})");
+    }
 }
 
 /// Show samples on white is a Type preference, off by default, saved with the other preferences

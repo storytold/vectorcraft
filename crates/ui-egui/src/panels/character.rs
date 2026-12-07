@@ -665,14 +665,19 @@ pub(crate) fn text_editing(app: &VectorcraftApp) -> Option<(NodeId, usize, usize
     editing_in(app, &app.session.active()?.doc)
 }
 
-/// [`text_editing`] clamped to the text a live preview edits: the document of the interaction in
-/// progress, which each preview starts from again (`Session::preview`), else the document. A preview
-/// reflows a threaded story, so a frame can hold fewer characters while it shows. During typing the
-/// document is the one read, since a preview keeps the typing before it starts.
+/// [`text_editing`] clamped to the text a live preview edits ([`preview_base`]).
 pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
+    editing_in(app, preview_base(app)?)
+}
+
+/// The document a live preview edits: the document of the interaction in progress, which each preview
+/// starts from again (`Session::preview`), else the document. A preview reflows a threaded story, so a
+/// frame can hold fewer characters while it shows. The Type tool's own typing interaction is not one a
+/// preview edits, so the document is read while it lasts; a caller begins its preview's interaction
+/// first, which keeps the typing in the document, Real-time Drawing off included.
+pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Document> {
     let st = app.session.active()?;
-    let doc = st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&st.doc, |it| &it.doc);
-    editing_in(app, doc)
+    Some(st.interaction.as_ref().filter(|it| it.label != "Typing").map_or(&*st.doc, |it| &*it.doc))
 }
 
 /// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.

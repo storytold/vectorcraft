@@ -215,6 +215,11 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
     if phase == Live::Released {
         crate::panels::character::end_typing(app);
+    } else {
+        // The interaction `live_run` previews on begins before the range is read, so the range is clamped
+        // to the text the preview edits, with the typing that beginning it keeps. On an error `live_run`
+        // runs no preview either.
+        app.begin_interaction("Font").ok();
     }
     let (cmd, params) = font_command(app, family, style);
     crate::panels::live_run(app, "Font", cmd, params, phase);
@@ -436,10 +441,11 @@ fn font_command(app: &VectorcraftApp, family: &str, style: Option<&str>) -> (&'s
 }
 
 /// The text the menus sample: the Type tool's selected characters, else the first line of the
-/// first selected text object, at most a dozen characters.
+/// first selected text object, at most a dozen characters. While a preview shows, the characters come
+/// from the text it edits, so the sample does not follow the preview's reflow.
 pub(crate) fn sample_text(app: &VectorcraftApp) -> Option<String> {
-    let doc = &app.session.active()?.doc;
-    let text = match crate::panels::character::text_editing(app) {
+    let doc = crate::panels::character::preview_base(app)?;
+    let text = match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) if b > a => match &doc.node(id)?.kind {
             vectorcraft_doc::NodeKind::Text(t) => t.plain_text().get(a..b).map(str::to_string),
             _ => None,
