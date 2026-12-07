@@ -1,5 +1,5 @@
 //! Integration tests: one test binary for the crate, one module per area.
-// Unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md Ã¢â‚¬Âº Robustness).
+// Unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md ÃƒÂ¢Ã¢â€šÂ¬Ã‚Âº Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 #[path = "../support/affinity_docs.rs"]
@@ -9,10 +9,8 @@ mod corpus;
 #[path = "../../../affinity/tests/support/text_fixture.rs"]
 mod text_fixture;
 
-mod affinity_corpus;
 mod affinity_features;
 mod affinity_local;
-mod affinity_text;
 mod align_automatic_reference;
 mod artboard_click;
 mod beyond_canvas;

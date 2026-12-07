@@ -1,9 +1,13 @@
 //! Editable text import regressions on original synthetic version-12 `.af` streams and pinned
 //! public Affinity 3 files. Font rendering depends on installed fonts; these are structure and
 //! conversion oracles, not claims of pixel-identical typography.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use crate::corpus;
-use crate::text_fixture::*;
+#[path = "../../affinity/tests/support/corpus.rs"]
+mod corpus;
+#[path = "../../affinity/tests/support/text_fixture.rs"]
+mod fixture;
+use fixture::*;
 use vectorcraft_affinity::synth::{F, tag};
 use vectorcraft_doc::{
     Document, Node, NodeKind, TextObject,
