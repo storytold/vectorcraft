@@ -1885,7 +1885,7 @@ fn native_save_catalog_defaults_keep_placed_documents_editable() {
         // absolute path. This is relocation metadata, not a change to the placed object.
         written.link.relative = Some("logo.vectorcraft".into());
         assert!(
-            matches!(&native.node(id).unwrap().kind, NodeKind::PlacedDocument(p) if **p == written),
+            matches!(native.node(id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(p)) if **p == written),
             "source missing: {missing}; saved: {:?}; expected: {written:?}",
             native.node(id)
         );
