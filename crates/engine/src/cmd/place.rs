@@ -404,7 +404,13 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
-    let (mut doc, warnings) = {
+    let (mut doc, warnings) = if format.id == "hpgl" {
+        // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
+        // also the pages past the canvas's edge that opening leaves out.
+        let fitted = rect_param(p)?.is_some();
+        let i = vectorcraft_cad::hpgl::import_to_place(&src.bytes, fitted).map_err(|e| bad(cmd, e))?;
+        (i.document, i.warnings)
+    } else {
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
         let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), ..Default::default() };

@@ -76,6 +76,39 @@ fn a_plot_of_two_pages_opens_on_two_artboards_and_places_whole() {
 }
 
 #[test]
+fn file_place_places_every_page_of_a_plot_larger_than_the_canvas() {
+    let place = |pages: &str, p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let mut params = json!({"name": "pages.plt", "dataBase64": b64(pages.as_bytes())});
+        if let (Some(o), Some(extra)) = (params.as_object_mut(), p.as_object()) {
+            o.extend(extra.clone());
+        }
+        let r = s.execute("file.place", &params).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let group = doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+        let NodeKind::Group { children, .. } = &group.kind else { panic!("a group, got {:?}", group.kind) };
+        let bounds: Vec<_> = children.iter().map(|c| c.visual_bounds().expect("bounds")).collect();
+        (r, bounds)
+    };
+    // 27 pages about 708,661 pt square: opened, 25 fit on the canvas; placed into a rectangle,
+    // which scales them, all 27 come in.
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let (r, bounds) = place(&pages, json!({"rect": [0, 0, 1000, 1000]}));
+    assert_eq!(bounds.len(), 27, "{r}");
+    // Placed at their size, the pages that fit on the canvas come in, with a warning.
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(56));
+    let (r, bounds) = place(&pages, json!({}));
+    assert_eq!(bounds.len(), 25, "{r}");
+    assert!(r["warnings"].to_string().contains("don't fit on the canvas"), "{r}");
+    // Each of more than 1,000 pages drawn at the same place has a place of its own.
+    let pages = format!("IN;SP1;{}", "PA0,0;PD100,0;PU;PG;".repeat(1002));
+    let (r, bounds) = place(&pages, json!({"rect": [0, 0, 1000, 1000]}));
+    assert_eq!(bounds.len(), 1002, "{r}");
+    assert!(!bounds[999].overlaps(bounds[1000]) && !bounds[1000].overlaps(bounds[1001]), "{:?}", &bounds[999..]);
+}
+
+#[test]
 fn files_that_are_not_hpgl_are_refused() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();

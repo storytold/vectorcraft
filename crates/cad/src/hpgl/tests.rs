@@ -470,6 +470,19 @@ fn page_artboards_stay_on_the_canvas() {
     assert_eq!(i.warnings, [CANVAS]);
     assert_eq!(i.document.artboards.len(), 25);
     assert_eq!(leaves(&i.document).len(), 25);
+
+    // The 1,000th page fits on the canvas, but not with the art of the page after it: the last
+    // artboard holds the 1,000th page alone, and the page after it is left out.
+    let tall = "PA0,-16000000;PD0,16000000;PU;PG;";
+    let wide = "PA0,0;PD25000,0;PU;PG;".repeat(998);
+    let i = plot(&format!("IN;SP1;{tall}{wide}PA0,0;PD100,0;PU;PG;PA-16000000,-16000000;PD16000000,16000000;PU;"));
+    assert_eq!(i.warnings, [CANVAS]);
+    let boards: Vec<kurbo::Rect> = i.document.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 1000);
+    assert!(boards.iter().all(|b| on_canvas(*b)), "an artboard lies past the canvas");
+    let shapes = leaves(&i.document);
+    assert_eq!(shapes.len(), 1000);
+    assert!(inside(shapes[999].visual_bounds().expect("bounds"), boards[999]));
 }
 
 #[test]
