@@ -79,6 +79,14 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     s.gradient_stop = index.map(|i| (i, StopOwner::of(s)));
+    // A stop selected while previews run replaces the stop they show as selected.
+    if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+        it.shown_stop = None;
+    }
+    let uid = s.active().map(|st| st.uid);
+    if let Some(held) = s.held_interaction.as_mut().filter(|held| Some(held.uid) == uid) {
+        held.interaction.shown_stop = None;
+    }
     Ok(json!({ "index": index }))
 }
 
@@ -88,8 +96,8 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
 /// paint for (the Live Paint Bucket, or the Shape Builder's Fill proxy). Selecting other art,
 /// picking a part of the instance, toggling the proxy, picking another item or choosing such a
 /// tool or leaving it leaves no stop selected. The Gradient panel keys its selected midpoint
-/// diamond by it as well ([`Session::gradient_owner`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// diamond and its fields' unfinished values by it as well ([`Session::gradient_owner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StopOwner {
     /// The active document's uid, which stays the same when its tab moves.
     doc: Option<u64>,
@@ -124,9 +132,25 @@ impl StopOwner {
     }
 }
 
+/// The stop a running preview shows as selected ([`Session::preview_stop`]): its index, or none, among the stops
+/// it was shown among, and the gradient they are on.
+#[derive(Clone, Debug)]
+pub(crate) struct ShownStop {
+    index: Option<usize>,
+    stops: Vec<GradientStop>,
+    owner: StopOwner,
+}
+
 /// The drawing paints affected by an edit from the Gradient panel.
 #[derive(PartialEq)]
 pub struct GradientEditPaints(Vec<EditedPaint>);
+
+impl GradientEditPaints {
+    /// Whether every edited paint, including every text run's paint, satisfies `matches`.
+    pub fn all_paints_match(&self, matches: impl FnMut(&Paint) -> bool) -> bool {
+        self.0.iter().flat_map(|target| &target.paints).all(matches)
+    }
+}
 
 #[derive(PartialEq)]
 struct EditedPaint {
@@ -182,6 +206,58 @@ impl Session {
     /// can remove stops).
     pub fn selected_stop(&self) -> Option<usize> {
         self.gradient_stop.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+    }
+
+    /// Show stop `index` of the gradient behind the active proxy as the selected stop while the active document's
+    /// interaction runs, or no stop for `None`, for a preview that moved the selected stop to another index or showed
+    /// no stop selected ([`Session::shown_stop`]). The selected stop stays as it is: once the interaction is committed
+    /// or canceled, the selected stop is shown again, and the caller selects the moved stop after a commit. Selecting a
+    /// stop during the interaction ends the preview's choice. Returns false, and changes nothing, without an open
+    /// interaction, without a gradient behind the active proxy or with no such stop.
+    pub fn preview_stop(&mut self, index: Option<usize>) -> bool {
+        if !self.in_interaction() {
+            return false;
+        }
+        let Some(stops) = active_gradient(self).map(|g| g.gradient.stops) else { return false };
+        if index.is_some_and(|i| i >= stops.len()) {
+            return false;
+        }
+        let owner = StopOwner::of(self);
+        let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) else { return false };
+        it.shown_stop = Some(ShownStop { index, stops, owner });
+        true
+    }
+
+    /// The stop shown as selected. While the open interaction's previews show a stop ([`Session::preview_stop`]) on
+    /// the gradient behind the active proxy, it is that stop: at the index it was shown at while the stops are the
+    /// ones it was shown among, else the only stop equal to it when it was the only one then, else none, so a later
+    /// preview that changes the stop itself shows none, as the Gradient panel's Location gesture loses it. A preview
+    /// that showed no stop shows none. Otherwise it is [`Session::selected_stop`]. The Color panel, the Gradient tool
+    /// and the commands that act on the selected stop read this one. Callers check it against the stop count.
+    pub fn shown_stop(&self) -> Option<usize> {
+        let Some(shown) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.shown_stop.as_ref()) else {
+            return self.selected_stop();
+        };
+        if shown.owner != StopOwner::of(self) {
+            return self.selected_stop();
+        }
+        let index = shown.index?;
+        let stops = active_gradient(self)?.gradient.stops;
+        if stops == shown.stops {
+            return Some(index);
+        }
+        let stop = shown.stops.get(index)?;
+        if shown.stops.iter().filter(|s| *s == stop).count() > 1 {
+            return None;
+        }
+        let mut found = stops.iter().enumerate().filter(|(_, s)| *s == stop).map(|(i, _)| i);
+        let at = found.next()?;
+        found.next().is_none().then_some(at)
+    }
+
+    /// Whether the active document's open interaction holds a previewed stop choice, including a choice of no stop.
+    pub fn previews_stop(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.shown_stop.is_some())
     }
 
     /// Whose gradient the active proxy shows now, as a selected stop keeps it ([`StopOwner`]).
@@ -520,12 +596,20 @@ fn apply_gradient_edit_in_model(
             switched = true;
         }
     }
-    let recolor = p.get("stops").is_some() || bool_or(p, "reverse", false);
+    let reverse = bool_or(p, "reverse", false);
+    let recolor = p.get("stops").is_some() || reverse;
     if let Some(stops) = p.get("stops") {
-        gp.gradient.stops = parse_stops(stops)?;
-        gp.swatch = None;
-    }
-    if bool_or(p, "reverse", false) {
+        let stops = parse_stops(stops)?;
+        let before = std::mem::replace(&mut gp.gradient.stops, stops);
+        if reverse {
+            // Midpoints mirrored with their segments.
+            gp.gradient.reverse();
+        }
+        // A paint whose final stops stay as they are keeps its gradient swatch.
+        if gp.gradient.stops != before {
+            gp.swatch = None;
+        }
+    } else if reverse {
         // Midpoints mirrored with their segments.
         gp.gradient.reverse();
     }
@@ -893,4 +977,40 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "ids": targets.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_color::Color;
+
+    fn linked(stops: &[(f32, &str)]) -> Paint {
+        let stops = stops.iter().map(|(offset, hex)| GradientStop::new(*offset, Color::from_hex(hex).unwrap())).collect();
+        let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        paint.swatch = Some("Linked".into());
+        Paint::Gradient(Box::new(paint))
+    }
+
+    fn swatch(paint: &Paint) -> Option<&str> {
+        match paint {
+            Paint::Gradient(g) => g.swatch.as_deref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn writing_the_stops_a_paint_already_has_keeps_its_gradient_swatch() {
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        let same = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &same, None).unwrap()), Some("Linked"));
+        let other = json!({"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &other, None).unwrap()), None, "new stops unlink the swatch");
+    }
+
+    #[test]
+    fn writing_the_same_stops_reversed_unlinks_the_gradient_swatch() {
+        let paint = linked(&[(0.0, "#ffffff"), (1.0, "#000000")]);
+        let reversed = json!({"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}], "reverse": true});
+        assert_eq!(swatch(&apply_gradient_edit(&paint, &reversed, None).unwrap()), None, "reversed stops unlink the swatch");
+    }
 }

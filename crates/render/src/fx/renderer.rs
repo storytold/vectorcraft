@@ -25,7 +25,7 @@ thread_local! {
 
 /// [`SILHOUETTES`] of this thread.
 #[cfg(test)]
-pub(super) fn silhouettes() -> u64 {
+pub(crate) fn silhouettes() -> u64 {
     SILHOUETTES.get()
 }
 
@@ -77,13 +77,17 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
         let exact = |e: &ShadowEntry| {
-            e.linear == linear && e.node.is(n) && e.inputs == inputs && (interacting || !e.moved) && e.view.is_none_or(|v| v.serves(f.view, screen))
+            e.linear == linear
+                && e.node.is(n)
+                && e.inputs == inputs
+                && (interacting || !e.moved)
+                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
-        let (image, x, y, scale, moved, cropped) = match hit {
+        let (image, x, y, scale, moved, cropped, showed_still) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -92,7 +96,7 @@ impl Renderer {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)))
+                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false)
             }
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -148,14 +152,18 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
+                let stills = crate::pattern::stills_in_draft();
                 #[cfg(test)]
                 note_silhouette();
                 self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
+                // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
+                // what later drafts draw: its shadow is not kept for later frames.
+                let showed_still = crate::pattern::stills_in_draft() != stills;
                 let failed = crate::paint::decode_failures() - decoded;
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -205,16 +213,17 @@ impl Renderer {
                 let node = Drawn::of(n, owner);
                 let rel = (x0 - p.x, y0 - p.y);
                 let view = cropped.map(|room| ViewCrop::of(f.view, room));
-                self.shadows.insert(
-                    key,
-                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp },
-                );
-                self.trim_fx_rasters(FX_RASTER_BUDGET);
-                (image, x0, y0, scale, moved, cropped)
+                let entry =
+                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp };
+                if !showed_still {
+                    self.shadows.insert(key, entry);
+                    self.trim_fx_rasters(FX_RASTER_BUDGET);
+                }
+                (image, x0, y0, scale, moved, cropped, showed_still)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
-        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped })
+        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -222,6 +231,7 @@ impl Renderer {
     /// pass per shadow. A full-size raster drawn as made sits on whole pixels, so the cheapest
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
+        crate::pattern::note_still_in_draft(s.showed_still);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
         ctx.set_transform(at);
@@ -322,7 +332,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
@@ -595,6 +605,28 @@ impl Renderer {
         room
     }
 
+    /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
+    /// ([`crate::RenderOptions::three_d_draft`]), else at the quality each effect holds. When that
+    /// changes, the art and the bounds kept for objects whose content reads 3D effects
+    /// ([`Reads::three_d`]) are let go and made again when they are next drawn. Their shadow, glow and
+    /// filtered rasters are made again too, since their inputs hold the option ([`Reads::three_d`]).
+    pub(crate) fn draft_three_d(&mut self, draft: bool) {
+        if std::mem::replace(&mut self.three_d_draft, draft) == draft {
+            return;
+        }
+        self.geom.retain(|_, e| !Reads::of(&e.node).three_d);
+        self.fx_arts.retain(|e| !Reads::of(&e.0).three_d);
+        let mut freed = 0;
+        self.measured.retain(|_, m| {
+            let held = Reads::of(&m.0).three_d;
+            if held {
+                freed += crate::lru::node_bytes(&m.1);
+            }
+            !held
+        });
+        self.measured_bytes = self.measured_bytes.saturating_sub(freed);
+    }
+
     /// The art [`Self::draw_object_fx`] draws for `a` (cached by `Arc` identity when `cache`):
     /// reshaped by its geometry effects, else type, images and paths as themselves and the others
     /// as their evaluated art (groups and layers: [`effects::evaluate_container`], keeping their
@@ -627,6 +659,7 @@ impl Renderer {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
             (m.1, m.2)
         });
+        let stills = crate::pattern::stills_in_draft();
         let art = match measured {
             Some((art, was)) => {
                 let now = match &found {
@@ -637,7 +670,9 @@ impl Renderer {
             }
             None => self.make_fx_art(symbols, a),
         };
-        if cache {
+        // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
+        // Halftone's dots) is not what later drafts make: it is not kept.
+        if cache && crate::pattern::stills_in_draft() == stills {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found), bytes, self.stamp);
         }
@@ -665,14 +700,16 @@ impl Renderer {
         {
             return art.clone();
         }
+        let stills = crate::pattern::stills_in_draft();
         let art = self.make_fx_art(symbols, a);
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
-        // Within a budget: past it, what is measured is made again to draw it.
-        if self.measured_bytes + bytes <= self.measured_budget {
+        // Within a budget: past it, what is measured is made again to draw it. Art made around a
+        // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
+        if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now));
         }
@@ -713,9 +750,13 @@ impl Renderer {
         };
         let container = is_container(a);
         let art = match effects::crop_marks_art(a)
-            .or_else(|| crate::addons::halftone::art(doc, a))
+            .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
-                let art = effects::revolve_art_in(Some(doc), a).or_else(|| effects::solid_art_in(Some(doc), a));
+                let art = if self.three_d_draft {
+                    effects::revolve_art_draft_in(Some(doc), a).or_else(|| effects::solid_art_draft_in(Some(doc), a))
+                } else {
+                    effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a))
+                };
                 self.stats.three_d_built += usize::from(art.is_some());
                 three_d |= art.is_some();
                 art
@@ -1135,6 +1176,7 @@ mod tests {
         let opts = RenderOptions::default();
         let frame = Frame {
             mt: false,
+            exact_pans: true,
             patch: None,
             doc: &doc,
             symbols: &symbols,
@@ -1142,6 +1184,7 @@ mod tests {
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
             opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
             ink: Ink::Display,
             output: Affine::IDENTITY,
             plates: None,

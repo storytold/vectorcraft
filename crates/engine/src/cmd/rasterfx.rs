@@ -71,7 +71,11 @@ fn resolution(v: &Value) -> Result<f64> {
             "screen" => 72.0,
             "medium" => 150.0,
             "high" => 300.0,
-            other => other.trim_end_matches("ppi").trim().parse::<f64>().map_err(|_| bad(C, format!("unknown resolution `{v}`")))?,
+            // Digits of other scripts read as ASCII digits do (`"३००"` is 300), as number fields read them,
+            // with one digit set for the whole value, exponent included (`"१e2"` is refused).
+            other => vectorcraft_doc::ascii_digits_one_number(other.trim_end_matches("ppi").trim())
+                .and_then(|n| n.parse::<f64>().ok())
+                .ok_or_else(|| bad(C, format!("unknown resolution `{v}`")))?,
         },
         v => v.as_f64().ok_or_else(|| bad(C, "resolution must be a number or screen|medium|high"))?,
     };
@@ -817,7 +821,15 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
+    #[cfg(test)]
+    FLATTENED.with(|n| n.set(n.get() + 1));
     flatten(doc, &mut FlattenReport::new(Which::All, doc))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread called [`flatten_raster_effects`].
+    pub(crate) static FLATTENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A copy of `doc` in which the objects with Photoshop-style raster effects (Radial Blur, Unsharp

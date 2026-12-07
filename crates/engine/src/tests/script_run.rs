@@ -182,6 +182,7 @@ fn failed_script_report_keeps_message_and_adds_origin() {
         ("throw new Error('invalid array length');", "thrown", "Error: invalid array length", "script"),
         ("throw new RangeError('invalid array length');", "thrown", "RangeError: invalid array length", "script"),
         ("throw 'invalid array length';", "thrown", "invalid array length", "script"),
+        // Names the app's own reference errors give a hint for: a script's own text keeps none.
         ("throw 'ReferenceError: BridgeTalk is not defined';", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw new ReferenceError('BridgeTalk is not defined');", "thrown", "ReferenceError: BridgeTalk is not defined", "script"),
         ("throw 'ReferenceError: Window is not defined';", "thrown", "ReferenceError: Window is not defined", "script"),
@@ -301,6 +302,40 @@ fn files_are_checked_before_they_are_read() {
     assert!(s.execute("script.run", &path(&dir.join("folder.js").to_string_lossy())).is_err());
 }
 
+/// `$.evalFile` also tries a path in a `File`'s URI notation, as `File.parent` gives
+/// it: on Windows `/c/…` as the drive path `C:/…`, and on every platform with its escapes decoded,
+/// after the path as written misses. Relative, share, device and `..` forms are not tried.
+#[test]
+fn include_paths_in_uri_notation_name_a_windows_drive() {
+    use crate::script::include::uri_forms;
+    assert_eq!(uri_forms("/c/Users/Test/more.jsx", true), ["C:/Users/Test/more.jsx"]);
+    assert_eq!(uri_forms("/d", true), ["D:/"]);
+    assert_eq!(uri_forms("/c/My%20Scripts/more.jsx", true), ["C:/My Scripts/more.jsx", "C:/My%20Scripts/more.jsx"]);
+    assert_eq!(uri_forms("/home/My%20Scripts/more.jsx", false), ["/home/My Scripts/more.jsx"]);
+    assert!(uri_forms("/c/Users/Test/more.jsx", false).is_empty());
+    for kept in
+        ["//host/share/more.jsx", "//?/c/more.jsx", "/c/x/../more.jsx", "/Users/more.jsx", "more.jsx", "my%20file.jsx", "C:/more.jsx", "/1/more.jsx"]
+    {
+        assert!(uri_forms(kept, true).is_empty(), "{kept}: {:?}", uri_forms(kept, true));
+    }
+    assert_eq!(uri_forms("/c/%2E%2E/more.jsx", true), ["C:/%2E%2E/more.jsx"], "an escaped `..` is not decoded into a parent name");
+    // From a folder whose name has a space, `File.parent` gives `%20`, and the sibling is read.
+    let dir = fresh_folder("uri forms");
+    std::fs::write(dir.join("more.jsx"), "'more';").unwrap();
+    let main = dir.join("main.jsx");
+    std::fs::write(&main, "vc.log(File($.fileName).parent + '');\nvc.log($.evalFile(File($.fileName).parent + '/more.jsx'));\n").unwrap();
+    let r = two_docs().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert!(r["log"][0].as_str().is_some_and(|p| p.contains("uri%20forms")), "{r}");
+    assert_eq!(r["log"][1], "more", "{r}");
+    // A file whose name holds `%20` as written is read before the decoded name.
+    std::fs::write(dir.join("part%20one.jsx"), "'literal';").unwrap();
+    std::fs::write(dir.join("part one.jsx"), "'decoded';").unwrap();
+    let literal = dir.join("part%20one.jsx").to_string_lossy().replace('\\', "/");
+    std::fs::write(&main, format!("vc.log($.evalFile({literal:?}));\n")).unwrap();
+    let r = two_docs().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap();
+    assert_eq!(r["log"], json!(["literal"]), "{r}");
+}
+
 #[test]
 fn a_js_script_reads_ecmascript_2015_and_a_jsx_script_does_not() {
     let dir = fresh_folder("es2015");
@@ -368,6 +403,60 @@ fn a_js_script_reads_object_literal_extensions_and_function_names_and_a_jsx_scri
     assert_eq!(legacy["log"], json!([false]), "{legacy}");
     // Script text given without a file keeps the ExtendScript language.
     assert!(run(&mut s, "var a = 1; var o = { a };").unwrap_err().to_string().contains("SyntaxError"));
+}
+
+#[test]
+fn a_js_script_has_proxy_and_reflect_and_a_jsx_script_does_not() {
+    let dir = fresh_folder("proxy");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        json!({"path": p.to_string_lossy()})
+    };
+    let mut s = two_docs();
+    let names = "vc.log(typeof Proxy + ' ' + typeof Reflect);";
+    let modern = s.execute("script.run", &write("names.js", names)).unwrap();
+    assert_eq!(modern["log"], json!(["function object"]), "{modern}");
+    let legacy = s.execute("script.run", &write("names.jsx", names)).unwrap();
+    assert_eq!(legacy["log"], json!(["undefined undefined"]), "{legacy}");
+    assert_eq!(run(&mut s, names).unwrap()["log"], json!(["undefined undefined"]));
+    // A proxy given to the app is refused by name, and its traps do not run.
+    let given = "var ran = false;\nvar p = new Proxy({}, { ownKeys: function () { ran = true; return []; } });\n\
+                 try { vc.run('document.list', p); } catch (e) { vc.log(e.name + ': ' + e.message); }\nvc.log(ran);";
+    let r = s.execute("script.run", &write("given.js", given)).unwrap();
+    let log = r["log"].as_array().unwrap();
+    assert!(log[0].as_str().is_some_and(|m| m.starts_with("TypeError") && m.contains("is a proxy")), "{r}");
+    assert_eq!(log[1], json!(false), "{r}");
+    // An engine that `#targetengine` keeps gets both at its first `.js` run, after a `.jsx` one.
+    let kept = format!("#targetengine proxykept\n{names}");
+    let first = s.execute("script.run", &write("kept.jsx", &kept)).unwrap();
+    assert_eq!(first["log"], json!(["undefined undefined"]), "{first}");
+    let second = s.execute("script.run", &write("kept.js", &kept)).unwrap();
+    assert_eq!(second["log"], json!(["function object"]), "{second}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_js_script_runs_async_functions_and_a_jsx_script_does_not_read_them() {
+    let dir = fresh_folder("es2017");
+    let write = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let mut s = two_docs();
+    let path = |p: &str| json!({"path": p});
+    let src = "async function twice(p) { return 2 * await p; }\nvar half = async x => x / 2;\n\
+               twice(Promise.resolve(3)).then(function (v) { vc.log(v); });\n\
+               (async function () { try { await Promise.reject(new Error('no')); } catch (e) { vc.log(await half(8) + e.message); } })();\n\
+               vc.log('sync');\n";
+    let r = s.execute("script.run", &path(&write("async.js", src))).unwrap();
+    assert_eq!(r["log"], json!(["sync", 6, "4no"]), "{r}");
+    for (name, text) in [("async.jsx", "async function f() {}"), ("arrow.jsx", "var f = async x => x;")] {
+        let e = s.execute("script.run", &path(&write(name, text))).unwrap_err().to_string();
+        assert!(e.contains("SyntaxError"), "{name}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1402,6 +1491,93 @@ fn point_changes_written_as_the_script_ends_wait_for_the_growth_answer() {
     assert_eq!(s.script_report().unwrap()["kind"], "stopped");
     assert!(!s.script_running());
     assert_eq!(state(&s), before);
+}
+
+/// A script that ends past the allowance the person's last answer gave is asked again before its
+/// changes are kept.
+#[test]
+fn a_finished_run_past_its_last_allowance_asks_again() {
+    let draw = "vc.run('shape.rectangle', {x:1,y:1,width:1,height:1}); vc.run('shape.rectangle', {x:2,y:1,width:1,height:1});";
+    let point = "var P = app.activeDocument.pathItems, q = P[0];\
+                 for (var k = 1; k < P.length; k++) if (P[k].pathPoints.length > q.pathPoints.length) q = P[k];\
+                 var p = q.pathPoints; for (var i = 0; i < p.length; i++) p[i].anchor = [i * 3, -4 - i];";
+    // The path the script moves has 600 anchors, so its point changes weigh more than the
+    // rectangles do.
+    let two_docs = || {
+        let mut s = two_docs();
+        let id = s.documents()[1].doc.layers[0].children().unwrap()[0].id;
+        let anchors: Vec<Value> = (0..600)
+            .map(|i| json!({"x": f64::from(i), "y": f64::from(i % 7), "in": [f64::from(i), 0.0], "out": [f64::from(i), 0.0], "smooth": false}))
+            .collect();
+        s.execute("path.setAnchors", &json!({"id": id.0, "subpaths": [{"anchors": anchors, "closed": false}]})).unwrap();
+        s
+    };
+    let added = |source: &str| {
+        let mut s = two_docs();
+        let start = s.documents()[1].doc.clone();
+        assert_eq!(run(&mut s, source).unwrap()["ok"], true);
+        start.retained_bytes_each(&s.documents()[1].doc).1 as u64
+    };
+    let whole = format!("{draw} {point}");
+    let (m, p) = (added(draw), added(&whole) - added(draw));
+    // The rectangles go past one object, which asks once, and stay within twice the bytes; the
+    // point changes, written as the script ends, then go past the second allowance and also past
+    // the third.
+    let b = (m + p - 1) / 3;
+    assert!(m <= 2 * b && 3 * b < m + p && m + p <= 4 * b, "m {m}, p {p}, b {b}");
+    TEST_GROWTH.with(|g| g.set(Some(1)));
+    TEST_GROWTH_BYTES.with(|g| g.set(Some(b)));
+    let mut s = two_docs();
+    s.script_frames = true;
+    run(&mut s, &whole).unwrap();
+    let mut questions = 0;
+    let done = loop {
+        assert!(questions < 10);
+        if s.script_waiting() {
+            questions += 1;
+            s.script_continue();
+        }
+        if let Some(r) = s.script_pump() {
+            break r;
+        }
+    };
+    TEST_GROWTH.with(|g| g.set(None));
+    TEST_GROWTH_BYTES.with(|g| g.set(None));
+    assert_eq!(done.unwrap()["ok"], true);
+    assert_eq!(questions, 3, "asked mid-run, as the script ended, and again for the third allowance");
+}
+
+/// A script that ends with nothing left to write, past the allowance the person's last answer
+/// gave, is asked again before its changes are kept.
+#[test]
+fn a_run_that_ends_past_its_last_allowance_with_nothing_to_write_asks_again() {
+    TEST_GROWTH.with(|g| g.set(Some(20)));
+    // 21 rectangles go past the first allowance, and the 45 the document opens go past the
+    // second and stay within twice it, which leaves them past the third.
+    let rects: String = (0..45).map(|i| format!(r#"<rect x="{i}" y="0" width="1" height="1"/>"#)).collect();
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">{rects}</svg>"#);
+    let data = vectorcraft_format::base64_encode(svg.as_bytes());
+    let source = format!(
+        "for (var i = 0; i < 21; i++) vc.run('shape.rectangle', {{x:i,y:1,width:1,height:1}});\
+         vc.run('document.open', {{name: 'a.svg', dataBase64: '{data}'}});"
+    );
+    let mut s = two_docs();
+    s.script_frames = true;
+    run(&mut s, &source).unwrap();
+    let mut questions = 0;
+    let done = loop {
+        assert!(questions < 10);
+        if s.script_waiting() {
+            questions += 1;
+            s.script_continue();
+        }
+        if let Some(r) = s.script_pump() {
+            break r;
+        }
+    };
+    TEST_GROWTH.with(|g| g.set(None));
+    assert_eq!(done.unwrap()["ok"], true);
+    assert_eq!(questions, 3, "asked for the rectangles, for the document, and again as the script ended");
 }
 
 #[test]

@@ -43,8 +43,8 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
-        defaults: json!({"shape": "circle", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\" (circle; at partial tones circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; euclidean: round dots that meet corner to corner at 50%, then round holes; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; at full tone every shape but line is the cell's square), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean at 0°, gridAngle euclidean at 45°, gridDots circle at 0°, gridDotsAngle circle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true}),
         raster: false,
         lengths: Lengths::default(),
     }]
@@ -71,6 +71,23 @@ pub enum DotShape {
     Elliptical,
 }
 
+/// The named styles: each sets a dot shape and a screen angle.
+pub const STYLES: [(&str, DotShape, f64); 4] = [
+    ("grid", DotShape::Euclidean, 0.0),
+    ("gridAngle", DotShape::Euclidean, 45.0),
+    ("gridDots", DotShape::Circle, 0.0),
+    ("gridDotsAngle", DotShape::Circle, 45.0),
+];
+
+/// The shape and angle of style `s`: `Some(None)` for `custom` (the shape and angle as given),
+/// `None` for an unknown style.
+pub fn style(s: &str) -> Option<Option<(DotShape, f64)>> {
+    if s.eq_ignore_ascii_case("custom") {
+        return Some(None);
+    }
+    STYLES.iter().find(|(name, ..)| name.eq_ignore_ascii_case(s)).map(|&(_, shape, angle)| Some((shape, angle)))
+}
+
 impl DotShape {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.to_ascii_lowercase().as_str() {
@@ -89,17 +106,15 @@ impl DotShape {
     /// running along x.
     fn path(self, t: f64, s: f64) -> PathData {
         let square = |side: f64| shapes::rectangle(Rect::from_center_size(Point::ZERO, (side, side)));
+        // A full-tone dot is the cell itself; Line keeps its overlap along the row.
+        if t >= 1.0 && self != DotShape::Line {
+            return square(s);
+        }
         match self {
-            DotShape::Circle => {
-                let r = s * (t / std::f64::consts::PI).sqrt();
-                shapes::ellipse(Rect::from_center_size(Point::ZERO, (2.0 * r, 2.0 * r)))
-            }
-            DotShape::Ellipse => {
-                let r = s * (t / std::f64::consts::PI).sqrt();
-                shapes::ellipse(Rect::from_center_size(Point::ZERO, (2.6 * r, 2.0 * r / 1.3)))
-            }
+            DotShape::Circle => cell_dot(t, s / 2.0, CellKind::Circle),
+            DotShape::Ellipse => cell_dot(t, s / 2.0, CellKind::Ellipse),
             DotShape::Square => square(s * t.sqrt()),
-            DotShape::Diamond => square(s * t.sqrt()).transformed(Affine::rotate(std::f64::consts::FRAC_PI_4)),
+            DotShape::Diamond => cell_dot(t, s / 2.0, CellKind::Diamond),
             // Cells along a row join into a line as thick as the tone.
             DotShape::Line => shapes::rectangle(Rect::from_center_size(Point::ZERO, (s * 1.001, s * t))),
             DotShape::Euclidean => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Euclidean)),
@@ -179,13 +194,14 @@ fn curves_area(curves: &[CubicBez]) -> f64 {
     curves.iter().map(|c| c.signed_area()).sum()
 }
 
-/// Cubic curves along the ellipse with semi-axes `a`, `b` from angle `t0` to `t1`.
+/// Cubic curves along the ellipse with semi-axes `a`, `b` from angle `t0` to `t1`, one for each
+/// quarter turn or part of one.
 fn ellipse_arc(out: &mut Vec<CubicBez>, a: f64, b: f64, t0: f64, t1: f64) {
     if t1 <= t0 {
         return;
     }
     let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
-    let n = ((t1 - t0) / std::f64::consts::FRAC_PI_4).ceil().max(1.0);
+    let n = ((t1 - t0) / std::f64::consts::FRAC_PI_2).ceil().max(1.0);
     let d = (t1 - t0) / n;
     let k = 4.0 / 3.0 * (d / 4.0).tan();
     for i in 0..n as usize {
@@ -296,30 +312,169 @@ fn spot_quadrant(u: f64, h: f64, kind: SpotKind) -> Vec<CubicBez> {
 /// the cell with the dot of the opposite tone cut out at each corner, so the dark joins up and the
 /// light becomes holes.
 fn spot(t: f64, h: f64, kind: SpotKind) -> BezPath {
+    if t <= 0.5 {
+        return four_quadrants(&spot_quadrant(t, h, kind));
+    }
     let mut bp = BezPath::new();
-    let mut add = |curves: Vec<CubicBez>, first: bool| {
+    let mut end: Option<Point> = None;
+    // Corners that meet at a point on the cell's side are joined without an anchor of their own.
+    let mut add = |curves: Vec<CubicBez>| {
         for (k, c) in curves.iter().enumerate() {
             if k == 0 {
-                if first { bp.move_to(c.p0) } else { bp.line_to(c.p0) }
+                match end {
+                    None => bp.move_to(c.p0),
+                    Some(e) if e.distance(c.p0) < 1e-9 => {}
+                    Some(_) => bp.line_to(c.p0),
+                }
             }
             bp.curve_to(c.p1, c.p2, c.p3);
+            end = Some(c.p3);
         }
     };
-    if t <= 0.5 {
-        let q1 = spot_quadrant(t, h, kind);
-        add(q1.clone(), true);
-        add(reversed(&mapped(&q1, |p| Point::new(-p.x, p.y))), false);
-        add(mapped(&q1, |p| Point::new(-p.x, -p.y)), false);
-        add(reversed(&mapped(&q1, |p| Point::new(p.x, -p.y))), false);
-    } else {
-        // Round the corners counterclockwise, each one's hole the dot of the opposite tone.
-        let q1 = spot_quadrant(1.0 - t.min(1.0), h, kind);
-        add(reversed(&mapped(&q1, |p| Point::new(h - p.x, h - p.y))), true);
-        add(mapped(&q1, |p| Point::new(p.x - h, h - p.y)), false);
-        add(reversed(&mapped(&q1, |p| Point::new(p.x - h, p.y - h))), false);
-        add(mapped(&q1, |p| Point::new(h - p.x, p.y - h)), false);
-    }
+    // Round the corners counterclockwise, each one's hole the dot of the opposite tone.
+    let q1 = spot_quadrant(1.0 - t.min(1.0), h, kind);
+    add(reversed(&mapped(&q1, |p| Point::new(h - p.x, h - p.y))));
+    add(mapped(&q1, |p| Point::new(p.x - h, h - p.y)));
+    add(reversed(&mapped(&q1, |p| Point::new(p.x - h, p.y - h))));
+    add(mapped(&q1, |p| Point::new(h - p.x, p.y - h)));
     bp.close_path();
+    bp
+}
+
+/// The dots that grow past their cell's sides: drawn clipped to the cell, so neighbors meet along
+/// the shared side instead of overlapping, sized so the clipped dot covers the tone, and the whole
+/// cell at full tone.
+#[derive(Clone, Copy)]
+enum CellKind {
+    Circle,
+    /// 1.69 times as wide as tall.
+    Ellipse,
+    Diamond,
+}
+
+static CELL_CIRCLE: OnceLock<Vec<f64>> = OnceLock::new();
+static CELL_ELLIPSE: OnceLock<Vec<f64>> = OnceLock::new();
+static CELL_DIAMOND: OnceLock<Vec<f64>> = OnceLock::new();
+
+impl CellKind {
+    /// The first quadrant of the dot of size `r` clipped to the quadrant [0, 1]², from the x axis to
+    /// the y axis. Circle: radius `r`; Ellipse: semi-axes 1.3 `r` and `r` / 1.3; Diamond: half
+    /// diagonal `r`.
+    fn quadrant(self, r: f64) -> Vec<CubicBez> {
+        let corner = Point::new(1.0, 1.0);
+        match self {
+            CellKind::Diamond if r <= 1.0 => vec![segment(Point::new(r, 0.0), Point::new(0.0, r))],
+            CellKind::Diamond if r < 2.0 => vec![
+                segment(Point::new(1.0, 0.0), Point::new(1.0, r - 1.0)),
+                segment(Point::new(1.0, r - 1.0), Point::new(r - 1.0, 1.0)),
+                segment(Point::new(r - 1.0, 1.0), Point::new(0.0, 1.0)),
+            ],
+            CellKind::Diamond => vec![segment(Point::new(1.0, 0.0), corner), segment(corner, Point::new(0.0, 1.0))],
+            CellKind::Circle | CellKind::Ellipse => {
+                let (a, b) = if matches!(self, CellKind::Circle) { (r, r) } else { (1.3 * r, r / 1.3) };
+                // The ellipse stays inside x ≤ 1 from angle tx and inside y ≤ 1 up to angle ty.
+                let tx = (1.0 / a).min(1.0).acos();
+                let ty = (1.0 / b).min(1.0).asin();
+                if tx >= ty {
+                    return vec![segment(Point::new(1.0, 0.0), corner), segment(corner, Point::new(0.0, 1.0))];
+                }
+                let at = |th: f64| Point::new(a * th.cos(), b * th.sin());
+                let mut out = vec![];
+                if a > 1.0 {
+                    out.push(segment(Point::new(1.0, 0.0), at(tx)));
+                }
+                ellipse_arc(&mut out, a, b, tx, ty);
+                if b > 1.0 {
+                    out.push(segment(at(ty), Point::new(0.0, 1.0)));
+                }
+                out
+            }
+        }
+    }
+
+    /// The size at which the dot covers the whole quadrant.
+    fn max_size(self) -> f64 {
+        match self {
+            CellKind::Circle => std::f64::consts::SQRT_2,
+            // 1 / (1.3 r)² + (1.3 / r)² = 1 at the corner.
+            CellKind::Ellipse => (1.0 / 1.69 + 1.69_f64).sqrt(),
+            CellKind::Diamond => 2.0,
+        }
+    }
+
+    fn table(self) -> &'static OnceLock<Vec<f64>> {
+        match self {
+            CellKind::Circle => &CELL_CIRCLE,
+            CellKind::Ellipse => &CELL_ELLIPSE,
+            CellKind::Diamond => &CELL_DIAMOND,
+        }
+    }
+
+    /// For tones `k / SIZE_STEPS`, the size of the dot whose clipped quadrant covers that tone.
+    fn sizes(self) -> Vec<f64> {
+        (0..=SIZE_STEPS)
+            .map(|k| {
+                let target = k as f64 / SIZE_STEPS as f64;
+                let (mut lo, mut hi) = (0.0, self.max_size());
+                for _ in 0..50 {
+                    let mid = (lo + hi) / 2.0;
+                    if curves_area(&self.quadrant(mid)) < target { lo = mid } else { hi = mid }
+                }
+                (lo + hi) / 2.0
+            })
+            .collect()
+    }
+}
+
+/// The `kind` dot for tone `t` (0..1) in a cell of half side `h` centered on the origin, clipped to
+/// the cell ([`CellKind`]).
+fn cell_dot(t: f64, h: f64, kind: CellKind) -> PathData {
+    let sizes = kind.table().get_or_init(|| kind.sizes());
+    let x = t.clamp(0.0, 1.0) * SIZE_STEPS as f64;
+    let i = (x.floor() as usize).min(SIZE_STEPS - 1);
+    let (lo, hi) = (sizes.get(i).copied().unwrap_or(0.0), sizes.get(i + 1).copied().unwrap_or(0.0));
+    let r = lo + (hi - lo) * (x - i as f64);
+    if matches!(kind, CellKind::Circle | CellKind::Ellipse) {
+        let (a, b) = if matches!(kind, CellKind::Circle) { (r, r) } else { (1.3 * r, r / 1.3) };
+        if t > 0.0 && a <= 1.0 && b <= 1.0 {
+            return shapes::ellipse(Rect::new(-a * h, -b * h, a * h, b * h));
+        }
+    }
+    let q1 = mapped(&kind.quadrant(r), |p| Point::new(p.x * h, p.y * h));
+    PathData::from_bezpath(&four_quadrants(&q1))
+}
+
+/// The closed path through `q1` (from the x axis to the y axis) and its mirror images in the other
+/// three quadrants, counterclockwise. Quadrants that meet on an axis are joined without an anchor
+/// of their own at the join.
+fn four_quadrants(q1: &[CubicBez]) -> BezPath {
+    let mut bp = BezPath::new();
+    let mut end: Option<Point> = None;
+    // A piece lying on an axis would be drawn back over by its mirror image, so it is left out.
+    let on_axis = |c: &CubicBez| {
+        let pts = [c.p0, c.p1, c.p2, c.p3];
+        pts.iter().all(|p| p.x.abs() < 1e-9) || pts.iter().all(|p| p.y.abs() < 1e-9)
+    };
+    let mut add = |curves: Vec<CubicBez>| {
+        for (k, c) in curves.iter().filter(|c| !on_axis(c)).enumerate() {
+            if k == 0 {
+                match end {
+                    None => bp.move_to(c.p0),
+                    Some(e) if e.distance(c.p0) < 1e-9 => {}
+                    Some(_) => bp.line_to(c.p0),
+                }
+            }
+            bp.curve_to(c.p1, c.p2, c.p3);
+            end = Some(c.p3);
+        }
+    };
+    add(q1.to_vec());
+    add(reversed(&mapped(q1, |p| Point::new(-p.x, p.y))));
+    add(mapped(q1, |p| Point::new(-p.x, -p.y)));
+    add(reversed(&mapped(q1, |p| Point::new(p.x, -p.y))));
+    if end.is_some() {
+        bp.close_path();
+    }
     bp
 }
 
@@ -419,10 +574,12 @@ impl Halftone {
     }
 
     fn from_params(p: &Value) -> Self {
+        // A named style sets the shape and angle over the stored ones (which hold the defaults).
+        let styled = style(text(p, "style", "custom")).flatten();
         Self {
-            shape: DotShape::parse(text(p, "shape", "circle")).unwrap_or(DotShape::Circle),
+            shape: styled.map_or_else(|| DotShape::parse(text(p, "shape", "circle")).unwrap_or(DotShape::Circle), |s| s.0),
             frequency: num(p, "frequency", 20.0).clamp(1.0, 300.0),
-            angle: num(p, "angle", 45.0),
+            angle: styled.map_or_else(|| num(p, "angle", 45.0), |s| s.1),
             mono: !text(p, "mode", "mono").eq_ignore_ascii_case("cmyk"),
             color: crate::raster::color_param(p, Color::BLACK),
             from_art: flag(p, "fromArt", false),
@@ -625,6 +782,7 @@ mod tests {
     use super::*;
     use vectorcraft_doc::Effect;
     use vectorcraft_geom::Shape;
+    use vectorcraft_geom::kurbo::PathEl;
 
     /// A black square's samples: `side` points of black from (10, 10), white around it.
     fn black_square(side: f64, h: &Halftone) -> (Samples, Rect) {
@@ -657,6 +815,46 @@ mod tests {
         let h = Halftone::of(&effect(info.defaults)).unwrap();
         assert_eq!((h.shape, h.frequency, h.angle, h.mono, h.from_art, h.invert, h.clip), (DotShape::Circle, 20.0, 45.0, true, false, false, true));
         assert_eq!(h.color, Color::BLACK);
+    }
+
+    #[test]
+    fn round_dots_inside_the_cell_have_four_anchors() {
+        for (shape, tone) in [(DotShape::Circle, 0.5), (DotShape::Ellipse, 0.3)] {
+            let dot = shape.path(tone, 10.0);
+            assert_eq!(dot.subpaths.len(), 1, "{shape:?}");
+            let sp = &dot.subpaths[0];
+            assert!(sp.closed, "{shape:?}");
+            assert_eq!(sp.anchors.len(), 4, "{shape:?}: {:?}", sp.anchors);
+        }
+    }
+
+    /// Dots whose quadrants meet on the axes have no extra anchors at the joins: a Circle dot small
+    /// enough to stay inside its cell has the anchors of its arcs only, all distinct.
+    #[test]
+    fn dot_quadrants_join_without_extra_anchors() {
+        let dot = DotShape::Circle.path(0.2, 10.0);
+        let anchors: Vec<Point> = dot.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)).collect();
+        for (i, a) in anchors.iter().enumerate() {
+            assert!(anchors[i + 1..].iter().all(|b| a.distance(*b) > 1e-6), "{anchors:?}");
+        }
+        for shape in [DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            for t in [0.2, 0.6, 0.9] {
+                for sp in &shape.path(t, 10.0).subpaths {
+                    let n = sp.anchors.len();
+                    for i in 0..n {
+                        let (a, b) = (sp.anchors[i].p, sp.anchors[(i + 1) % n].p);
+                        assert!(n < 2 || a.distance(b) > 1e-6, "{shape:?} at {t}: {:?}", sp.anchors);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_tone_quadrant_dots_have_empty_paths() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            assert!(shape.path(0.0, 10.0).is_empty(), "{shape:?}");
+        }
     }
 
     #[test]
@@ -696,6 +894,51 @@ mod tests {
     }
 
     #[test]
+    fn grid_dots_fill_the_cell_at_full_tone() {
+        for name in ["gridDots", "gridDotsAngle"] {
+            let Some(Some((shape, _))) = style(name) else { panic!("{name} is not a style") };
+            // At 100% the cell's corners are covered, so neighboring cells leave no holes.
+            assert!(covers(shape, 1.0, (0.49, 0.49)) && covers(shape, 1.0, (-0.49, 0.49)), "{name}");
+            // Below it the corners stay light.
+            assert!(!covers(shape, 0.9, (0.49, 0.49)), "{name}");
+        }
+    }
+
+    #[test]
+    fn full_tone_dots_have_exactly_the_cell_corners() {
+        let Some(Some((grid_dots, _))) = style("gridDots") else { panic!("gridDots is not a style") };
+        let corners = [Point::new(-5.0, -5.0), Point::new(5.0, -5.0), Point::new(5.0, 5.0), Point::new(-5.0, 5.0)];
+        for shape in [grid_dots, DotShape::Ellipse, DotShape::Square, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            let dot = shape.path(1.0, 10.0);
+            assert_eq!(dot.subpaths.len(), 1, "{shape:?}");
+            let sp = &dot.subpaths[0];
+            assert!(sp.closed, "{shape:?}");
+            let anchors: Vec<Point> = sp.anchors.iter().map(|a| a.p).collect();
+            assert_eq!(anchors.len(), 4, "{shape:?}: {anchors:?}");
+            for corner in corners {
+                assert!(anchors.contains(&corner), "{shape:?}: {anchors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn styles_set_the_shape_and_angle() {
+        let defaults = crate::effect_info(HALFTONE).unwrap().defaults;
+        let with = |style: &str| {
+            let mut p = defaults.clone();
+            p["style"] = json!(style);
+            let h = Halftone::of(&effect(p)).unwrap();
+            (h.shape, h.angle)
+        };
+        assert_eq!(with("grid"), (DotShape::Euclidean, 0.0));
+        assert_eq!(with("gridAngle"), (DotShape::Euclidean, 45.0));
+        assert_eq!(with("gridDots"), (DotShape::Circle, 0.0));
+        assert_eq!(with("custom"), (DotShape::Circle, 45.0));
+        assert_eq!(with("checker"), (DotShape::Circle, 45.0));
+        assert_eq!((style("GRIDDOTS"), style("custom"), style("checker")), (Some(Some((DotShape::Circle, 0.0))), Some(None), None));
+    }
+
+    #[test]
     fn spot_dots_cover_the_tone() {
         for shape in [DotShape::Euclidean, DotShape::Elliptical] {
             for k in 1..100 {
@@ -707,6 +950,49 @@ mod tests {
             }
         }
         assert_eq!((DotShape::parse("Euclidean"), DotShape::parse("elliptical")), (Some(DotShape::Euclidean), Some(DotShape::Elliptical)));
+    }
+
+    #[test]
+    fn round_and_diamond_dots_stay_in_their_cell_and_fill_it_at_full_tone() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond] {
+            for t in [0.2, 0.6, 0.85, 0.97] {
+                // The dot never reaches into a neighbor's cell, so dots of different tones meet
+                // along the shared side instead of overlapping into notches.
+                let b = shape.path(t, 2.0).control_bounds().unwrap();
+                assert!(b.x0 >= -1.0 - 1e-9 && b.x1 <= 1.0 + 1e-9 && b.y0 >= -1.0 - 1e-9 && b.y1 <= 1.0 + 1e-9, "{shape:?} at {t}: {b:?}");
+                // What it covers of the cell is the tone.
+                let area = shape.path(t, 2.0).to_bezpath().area().abs() / 4.0;
+                assert!((area - t).abs() < 2e-3, "{shape:?} at {t}: {area}");
+            }
+            // Full tone is the whole cell, its corners included.
+            assert!(covers(shape, 1.0, (0.49, 0.49)) && covers(shape, 1.0, (-0.49, 0.49)), "{shape:?}");
+            assert!(!covers(shape, 0.9, (0.499, 0.499)), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_dot_inside_its_cell_is_four_curves() {
+        for shape in [DotShape::Circle, DotShape::Ellipse] {
+            let bp = shape.path(0.2, 10.0).to_bezpath();
+            let curves = bp.elements().iter().filter(|el| matches!(el, PathEl::CurveTo(..))).count();
+            let lines = bp.elements().iter().filter(|el| matches!(el, PathEl::LineTo(..))).count();
+            assert_eq!((curves, lines), (4, 0), "{shape:?}: {:?}", bp.elements());
+        }
+    }
+
+    #[test]
+    fn dot_quadrants_join_without_a_repeated_anchor() {
+        for shape in [DotShape::Circle, DotShape::Ellipse, DotShape::Diamond, DotShape::Euclidean, DotShape::Elliptical] {
+            for t in [0.2, 0.45, 0.55, 0.6, 0.85] {
+                for sp in &shape.path(t, 10.0).subpaths {
+                    let n = sp.anchors.len();
+                    for i in 0..n {
+                        let (a, b) = (sp.anchors[i].p, sp.anchors[(i + 1) % n].p);
+                        assert!(a.distance(b) > 1e-6, "{shape:?} at {t}: {:?}", sp.anchors);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

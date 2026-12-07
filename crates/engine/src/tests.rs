@@ -48,6 +48,7 @@ mod containers;
 mod css;
 mod curvature_circle;
 mod cut;
+mod cutjob;
 mod dashalign;
 pub(super) mod dcs;
 mod delete_keeps_joined;
@@ -118,6 +119,7 @@ mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
 mod mesh_picks;
+mod missing_links;
 mod moved;
 mod nativefile;
 mod newart;
@@ -154,6 +156,7 @@ mod perspgrid;
 mod pixelalign;
 mod place;
 mod placed_document;
+mod plugin_events;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -184,14 +187,24 @@ mod script_dialogs;
 mod script_dollar;
 mod script_dom;
 mod script_dom_defaults;
+mod script_dom_images;
 mod script_dom_paths;
+mod script_dom_perspective;
+mod script_dom_prefs;
+mod script_dom_resources;
+mod script_dom_tracing;
+mod script_dom_transform;
 mod script_engines;
 mod script_folder;
 mod script_include;
 mod script_io;
 mod script_modules;
+mod script_palettes;
+mod script_print;
+mod script_raster_capture;
 mod script_run;
 mod script_save_open;
+mod script_screens;
 mod script_scriptui;
 mod script_styles;
 mod script_tags;
@@ -4497,11 +4510,14 @@ fn stale_current_layer_id_never_targets_a_reused_id() {
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     let c = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     assert_eq!(c, layer, "precondition: id reused");
+    // Undo gives back the layer that was current before New Layer; a remembered id left over
+    // from elsewhere still names the compound path now.
+    s.doc_mut().unwrap().active_layer = Some(c);
     let d = rect(&mut s, 50.0, 50.0, 10.0, 10.0);
     s.execute("select.set", &json!({"ids": [d.0]})).unwrap();
     s.execute("object.arrange.sendToCurrentLayer", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    assert!(doc.node(c).unwrap().children().unwrap().iter().all(|n| n.path_data().is_some()));
+    assert_eq!(doc.node(c).unwrap().children().unwrap().len(), 2, "the compound path holds only the two rectangles it was made from");
     assert!(doc.parent_of(d).is_some_and(|p| doc.node(p).unwrap().is_layer()));
     // layer.delete without an id must not delete the compound path.
     s.execute("layer.delete", &json!({})).ok();
@@ -5177,6 +5193,39 @@ fn malformed_anchor_selection_never_replaces_or_partially_changes_selection() {
     s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0]]}]})).unwrap();
     assert!(s.doc().unwrap().selection.contains(a));
     assert!(!s.doc().unwrap().selection.contains(b));
+}
+
+/// The selection commands and Curvature edits refuse a mode or op they do not know, and leave the
+/// selection, the document and the undo history as they were.
+#[test]
+fn an_unknown_selection_mode_or_curvature_op_is_refused_without_changes() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 30.0, 20.0);
+    let b = rect(&mut s, 50.0, 10.0, 30.0, 20.0);
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let objects = s.doc().unwrap().selection.objects.clone();
+    let anchors = s.doc().unwrap().selection.anchors.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let mut wrong = vec![];
+    for (cmd, p, says) in [
+        ("select.segments", json!({"id": a.0, "segments": [[0, 0]], "mode": "bogus"}), "unknown mode"),
+        ("select.anchorsMany", json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "bogus"}), "unknown mode"),
+        ("select.magicWand", json!({"id": a.0, "mode": "bogus"}), "unknown mode"),
+        ("path.curvatureEdit", json!({"id": a.0, "op": "bogus", "anchor": 0, "x": 0, "y": 0}), "unknown op"),
+    ] {
+        match s.execute(cmd, &p) {
+            Err(e) if e.to_string().contains(says) => {}
+            other => wrong.push(format!("{cmd}: {other:?}")),
+        }
+        let st = s.doc().unwrap();
+        let changed = st.selection.objects != objects || st.selection.anchors != anchors || st.doc != doc || st.history.undo.len() != undo;
+        if changed {
+            wrong.push(format!("{cmd} changed the selection, the document or the undo history"));
+            s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// #1232: through the session, Direct Selection's corner widgets pick corners across paths. With

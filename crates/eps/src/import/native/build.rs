@@ -4,8 +4,8 @@ use super::compare::{
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
-    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT, TYPE_LEFT_OUT,
-    collect_slots, extent, few, fill_slots, letters, text_objects, words,
+    ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
+    TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, text_objects, words,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -350,6 +350,7 @@ pub(super) fn build_weighing(
         canvas_scale,
         symbols_own_size,
         xml_ids,
+        text_looks,
         bindings,
         bindings_skipped,
         warped_type,
@@ -565,7 +566,11 @@ pub(super) fn build_weighing(
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
     let bound = [&bound_text, &bound_visible];
-    let typed = settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    let ai::TypedSettled { put_back: typed, retyped, .. } =
+        settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    // A live envelope's type is the text object it took the place of, under an id of its own.
+    let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
+    made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
@@ -653,12 +658,25 @@ pub(super) fn build_weighing(
         None => unmark(&mut doc.layers, true, true, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
-    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &mut notes);
+    bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, &text_looks, &mut notes);
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
+    }
+    if let Some(texts) = texts {
+        // The text objects made from the text document that the document still holds, with the
+        // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
+        // paragraph style.
+        let story_of: std::collections::HashMap<u32, &Story> =
+            infos.iter().zip(&stories).filter_map(|(i, s)| Some((i.story?, s.as_deref()?))).collect();
+        let kept = made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
+            Some((story_of.get(story)?.own_scale(*frame)?, &**t))
+        });
+        let own_scales = crate::import::ate::linked_own_scales(kept);
+        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
     Ok((doc, notes))
 }
@@ -731,7 +749,9 @@ fn to_placed_documents(
 /// Bind the objects of `doc` to the variables of its library that `bindings` binds them to, each
 /// object named by its XML id (`ids`: the object read with that id, or what `filled` made of a text
 /// object's slot: for a visibility variable every object that took the slot's place, for a text
-/// variable the one text object among them). An object is bound when it is of the variable's kind:
+/// variable the one text object among them). A visibility variable binds a styled text object's
+/// group with its look (`text_looks`, by slot) in place of the type: the group is what is hidden or
+/// shown. An object is bound when it is of the variable's kind:
 /// type for a text variable, a linked image for an image variable, any object for a visibility
 /// variable. Locked and hidden objects, objects in locked or hidden layers and groups, and objects
 /// on locked artboards keep their bindings. Graph variables and
@@ -743,6 +763,7 @@ fn bind_variables(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
+    text_looks: &std::collections::HashMap<NodeId, NodeId>,
     notes: &mut Vec<String>,
 ) {
     let mut skipped = skipped;
@@ -753,7 +774,12 @@ fn bind_variables(
     let mut bound = vec![];
     for b in bindings {
         let kind = doc.variables.variable(&b.variable).map(|v| v.kind);
-        let targets = match (b.target.as_ref().and_then(|t| ids.get(t).copied().flatten()), kind) {
+        let target = b.target.as_ref().and_then(|t| ids.get(t).copied().flatten());
+        let target = match kind {
+            Some(VariableKind::Visibility) => target.map(|id| text_looks.get(&id).copied().unwrap_or(id)),
+            _ => target,
+        };
+        let targets = match (target, kind) {
             (Some(id), Some(kind)) => match filled.get(&id) {
                 Some(f) if kind == VariableKind::Visibility => f.objects.clone(),
                 Some(f) => match f.text.as_slice() {
@@ -810,9 +836,10 @@ fn bound_slots(
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
 /// no text variable and no visibility variable, `bound`'s second set, and no wrap object); the
-/// others keep their drawn art, with a note. Returns each live envelope of type's place among the
-/// envelopes of type (in the order they were read) and id, with what takes its place again (its
-/// hidden type, then its drawn art).
+/// others keep their drawn art, with a note. Returns what the envelopes of type did: each live one's
+/// place among them (in the order they were read) and id, with what takes its place again (its
+/// hidden type, then its drawn art), and each hidden text object a live one's type took the place
+/// of, with the id of that type.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
@@ -821,7 +848,7 @@ fn settle_warped_type(
     bound: [&BTreeSet<NodeId>; 2],
     restyled: &mut Vec<Rect>,
     notes: &mut Vec<String>,
-) -> Result<Vec<(usize, NodeId, Vec<Node>)>, String> {
+) -> Result<ai::TypedSettled, String> {
     let [bound_text, bound_visible] = bound;
     let made = |slot| match filled.get(&slot).map(|f| f.text.as_slice()).filter(|_| !bound_text.contains(&slot)) {
         Some(&[one]) => Some(one),
@@ -851,7 +878,7 @@ fn settle_warped_type(
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
         resolve_text_wrap(doc)?;
     }
-    Ok(typed.put_back)
+    Ok(typed)
 }
 
 /// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).
@@ -1514,9 +1541,11 @@ fn slot_content(
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
-    // them, see `build_from`).
+    // them, see `build_from`). A file whose text document makes all but a few text objects is
+    // matched only with those few (#9176).
     let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && m.is_none()).count();
-    if open > MAX_SLOTS || infos.len().saturating_mul(pages[0].len()) > MAX_PAIRS {
+    let shown = pages[0].len();
+    if open > MAX_SLOTS || open.saturating_mul(shown) > MAX_PAIRS || infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS {
         return Err("it has too many text objects".into());
     }
     let mut content = plan(infos, stories, made, template, to_doc, pages, notes);
@@ -2817,7 +2846,7 @@ mod candidate_tests {
             bind("v_graph", "path"),
         ];
         let mut notes = vec![];
-        bind_variables(&mut doc, &refs, 3, &ids, &filled, &mut notes);
+        bind_variables(&mut doc, &refs, 3, &ids, &filled, &Default::default(), &mut notes);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v

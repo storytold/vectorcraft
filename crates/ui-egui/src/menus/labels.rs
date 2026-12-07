@@ -29,6 +29,7 @@ fn view_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         "type.hiddenCharacters" => if v.hidden_chars { "Hide Hidden Characters" } else { "Show Hidden Characters" }.into(),
         "view.gradientAnnotator" => if v.gradient_annotator { "Hide Gradient Annotator" } else { "Show Gradient Annotator" }.into(),
         "view.livePaintGaps" => if v.live_paint_gaps { "Hide Live Paint Gaps" } else { "Show Live Paint Gaps" }.into(),
+        "view.curvatureComb" => if v.curvature_comb { "Hide Curvature Comb" } else { "Show Curvature Comb" }.into(),
         _ => return None,
     };
     Some(text)
@@ -50,6 +51,9 @@ fn window_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         "view.boundingBox" => if v.bounding_box { "Hide Bounding Box" } else { "Show Bounding Box" }.into(),
         "view.transparencyGrid" => {
             if app.session.active().is_some_and(|d| d.transparency_grid) { "Hide Transparency Grid" } else { "Show Transparency Grid" }.into()
+        }
+        "view.showMissingLinks" => {
+            if app.session.active().is_some_and(|d| d.show_missing_links) { "Hide Missing Links" } else { "Show Missing Links" }.into()
         }
         "view.guides" => if v.guides { "Hide Guides" } else { "Show Guides" }.into(),
         "view.grid" => if v.grid { "Hide Grid" } else { "Show Grid" }.into(),
@@ -180,11 +184,13 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
 }
 
 /// Does the menu item `id` with `params` list an installed plug-in (an Object › Plug-ins filter, an
-/// Effect › Plug-ins effect or a File › Open With importer) or one of its commands, by the plug-in's
-/// own text? Told by the item itself, so it holds while another thread installs or removes plug-ins.
+/// Effect › Plug-ins effect, a File › Open With importer or a Window › Plug-ins panel) or one of its
+/// commands, by the plug-in's own text? Told by the item itself, so it holds while another thread
+/// installs or removes plug-ins.
 pub(crate) fn lists_plugin(id: &str, params: &Value) -> bool {
     matches!(id, "plugin.dialog" | "file.openWith")
         || vectorcraft_engine::cmd::plugin::is_command_id(id)
+        || (id == "window.panel" && params.get("panel").and_then(Value::as_str).and_then(crate::panels::plugin_panel::parse).is_some())
         || params.get("effect").and_then(Value::as_str).and_then(vectorcraft_plugins::effect::plugin_id).is_some()
 }
 
@@ -356,6 +362,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Gradient Annotator",
     "Hide Live Paint Gaps",
     "Show Live Paint Gaps",
+    "Hide Curvature Comb",
+    "Show Curvature Comb",
     "Hide Artboards",
     "Show Artboards",
     "Hide Rulers",
@@ -368,6 +376,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Bounding Box",
     "Hide Transparency Grid",
     "Show Transparency Grid",
+    "Show Missing Links",
+    "Hide Missing Links",
     "Hide Guides",
     "Show Guides",
     "Hide Grid",

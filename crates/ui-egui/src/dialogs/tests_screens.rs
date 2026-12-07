@@ -653,14 +653,10 @@ fn an_export_made_at_once_waits_for_one_in_the_background() {
     let p = json!({"folder": folder, "formats": [{"format": "svg"}]});
     assert_eq!(app.run("file.exportForScreens", p.clone()).unwrap()["background"], true);
     background_export(&mut app, false);
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     let r = app.run("file.exportForScreens", p).unwrap();
+    assert!(waited.get(), "the export made at once waited for the one in the background");
     assert!(app.background.jobs.is_empty(), "the export in the background was written first");
-    release.join().unwrap();
     let file = format!("{folder}/Artboard-1.svg");
     assert_eq!((written(&files), r["files"].clone()), (vec![file.clone()], json!([file])));
     assert_eq!(app.ui.status, format!("Exported 1 file to {folder}"));
@@ -1540,6 +1536,35 @@ fn renaming_an_artboard_in_export_for_screens_renames_it() {
         assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Renamed", "{view}");
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(app.session.active().unwrap().doc.artboards[0].name, old, "{view}");
+    }
+}
+
+/// File > Export Selection opens the Assets tab on the asset it made, scrolled to it: a name committed in that asset's
+/// tile or row renames the asset (`assets.rename`, undoable), and the dialog stays open on the same checks.
+#[test]
+fn renaming_an_asset_after_export_selection_renames_it() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(2, true);
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("file.exportSelection", json!({})).unwrap();
+        let asset = |app: &VectorcraftApp| app.session.active().unwrap().doc.assets.last().map(|a| a.name.clone()).unwrap();
+        let old = asset(&app);
+        let mut w = Window::default();
+        w.names(&mut app);
+        set(&mut app, "view", json!(view));
+        w.names(&mut app);
+        let before = field(&app, "assets");
+        w.press(&mut app, &old, Role::ListItem);
+        w.key(&mut app, egui::Key::F2);
+        w.type_text(&mut app, "Logo");
+        w.key(&mut app, egui::Key::Enter);
+        assert_eq!(asset(&app), "Logo", "{view}: the typed name renames the asset");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}");
+        assert_eq!(field(&app, "assets"), before, "{view}: renaming must not change the checked assets");
+        assert!(log.borrow().is_empty(), "{view}: renaming must not export");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(asset(&app), old, "{view}: Undo restores the name");
     }
 }
 

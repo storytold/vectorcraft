@@ -1,3 +1,5 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
 use super::{
@@ -157,8 +159,9 @@ pub struct FrameStats {
     /// their object moved, or made over such rasters ([`RenderOptions::interacting`]), and those it
     /// drew at a drag's lower resolution ([`Self::previewed`]).
     pub moved: usize,
-    /// The filtered contents, shadows and glows the frame drew at a drag's lower resolution
-    /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too.
+    /// The filtered contents, shadows and glows the frame filtered at a drag's lower resolution
+    /// ([`RenderOptions::dragging`]). [`Self::moved`] counts them too, and counts alone a raster a
+    /// drag's earlier frame kept that this frame draws again.
     pub previewed: usize,
     /// What the frame drew in a way that depends on the frame's size: effect rasters and filter
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
@@ -212,6 +215,11 @@ impl super::Renderer {
 pub(crate) struct Frame<'a> {
     /// Drawing into a multithreaded context: vello filter layers must be rendered offscreen.
     pub(crate) mt: bool,
+    /// Drawing offscreen input or output other than an interactive screen view: a raster kept for
+    /// pans is filtered again after a pan by part of a pixel. Only frames drawn into the screen
+    /// view's own context (each ink plane of a CMYK screen view included) draw kept rasters
+    /// resampled at a fractional offset.
+    pub(crate) exact_pans: bool,
     /// Set the flag if the incomplete paint would need a full render.
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
@@ -223,6 +231,8 @@ pub(crate) struct Frame<'a> {
     /// Size of one of this frame's pixels in document units.
     pub(crate) px: f64,
     pub(crate) opts: &'a RenderOptions,
+    /// The order-independent fingerprint of `opts.hidden`, shared by this frame's raster lookups.
+    pub(crate) hidden_inputs: u64,
     /// What colours paint as: screen colours, or one ink plane of a CMYK document (see [`ink`]).
     pub(crate) ink: Ink,
     /// Document → pixels of the output being drawn: `view` itself, except while an export draws
@@ -235,6 +245,15 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Hash the hidden objects once for the options a frame draws with.
+    pub(crate) fn hidden_inputs(opts: &RenderOptions) -> u64 {
+        let mut hidden: Vec<_> = opts.hidden.iter().collect();
+        hidden.sort_unstable();
+        let mut h = DefaultHasher::new();
+        hidden.hash(&mut h);
+        h.finish()
+    }
+
     pub(crate) fn reject_patch(&self) -> bool {
         self.patch.is_some_and(|hit| {
             hit.set(true);

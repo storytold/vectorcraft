@@ -145,13 +145,20 @@ pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) {
 /// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
 /// path is read at the parent's place, without looking either object up by id.
 pub(crate) fn keep_compound_aligned_at(d: &mut Document, path: &[usize], sc: Scaling) {
-    let Some((_, up)) = path.split_last() else { return };
-    if up.is_empty() || !d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned) {
+    if !in_aligned_compound(d, path) {
         return;
     }
-    if let Some(n) = d.node_mut_at(up) {
+    if let Some(n) = path.split_last().and_then(|(_, up)| d.node_mut_at(up)) {
         snap_object(n, sc);
     }
+}
+
+/// Whether the object at `path` in `d`'s tree is a path of a pixel-aligned compound path, which
+/// [`keep_compound_aligned_at`] snaps after a transform of the path.
+pub(crate) fn in_aligned_compound(d: &Document, path: &[usize]) -> bool {
+    path.split_last().is_some_and(|(_, up)| {
+        !up.is_empty() && d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned)
+    })
 }
 
 /// After any edit ([`Session::edit`]): snap each pixel-aligned object that the edit changed or added
@@ -402,6 +409,15 @@ fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>) {
 /// pixel-aligned objects and the instances of pixel-aligned symbols in them to the pixel grid
 /// again.
 pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
+    if ids.is_empty() {
+        return;
+    }
+    let natural = aligned_symbol_transforms(doc);
+    keep_aligned_in_with(doc, ids, &natural);
+}
+
+/// [`keep_aligned_in`] with the symbols' natural-size transforms from [`aligned_symbol_transforms`].
+pub(crate) fn keep_aligned_in_with(doc: &mut Document, ids: &[NodeId], natural: &HashMap<String, Affine>) {
     for id in ids {
         if doc.node(*id).is_some_and(holds_aligned)
             && let Some(n) = doc.node_mut(*id)
@@ -409,17 +425,39 @@ pub(crate) fn keep_aligned_in(doc: &mut Document, ids: &[NodeId]) {
             keep_pixel_aligned(n, Scaling::default());
         }
     }
-    let aligned = doc.pixel_aligned_symbols();
-    if aligned.is_empty() {
+    if natural.is_empty() {
         return;
     }
-    let natural: HashMap<String, Affine> = aligned.iter().map(|name| (name.clone(), doc.symbol_natural_xf(name))).collect();
     for id in ids {
-        if doc.node(*id).is_some_and(|n| holds_instance(n, &natural))
+        if doc.node(*id).is_some_and(|n| holds_instance(n, natural))
             && let Some(n) = doc.node_mut(*id)
         {
-            snap_instances_in(n, &natural);
+            snap_instances_in(n, natural);
         }
+    }
+}
+
+/// The natural-size transform of each symbol aligned to the pixel grid, by name.
+pub(crate) fn aligned_symbol_transforms(doc: &Document) -> HashMap<String, Affine> {
+    doc.pixel_aligned_symbols()
+        .into_iter()
+        .map(|name| {
+            let xf = doc.symbol_natural_xf(&name);
+            (name, xf)
+        })
+        .collect()
+}
+
+/// Snap the natural-size instances of the symbols in `natural` that object `id` holds to the pixel
+/// grid again, except in a symbol's editing layer, whose instances the outer symbol places.
+pub(crate) fn keep_symbol_instances_aligned(doc: &mut Document, id: NodeId, natural: &HashMap<String, Affine>) {
+    if natural.is_empty() || doc.symbol_edit.as_ref().is_some_and(|e| doc.layer_of(id) == Some(e.layer)) {
+        return;
+    }
+    if doc.node(id).is_some_and(|n| holds_instance(n, natural))
+        && let Some(n) = doc.node_mut(id)
+    {
+        snap_instances_in(n, natural);
     }
 }
 
@@ -459,6 +497,18 @@ pub(crate) fn snap_if_aligned(n: &mut Node) {
     if n.extras().pixel_aligned {
         snap_object(n, Scaling::default());
     }
+}
+
+/// Whether the pixel-grid snap after an edit ([`refresh`]) can move object `n`: `n` holds
+/// pixel-aligned art ([`holds_aligned`]) or an instance of a symbol in `symbols`, the document's
+/// pixel-aligned symbols ([`aligned_symbols`]).
+pub(crate) fn snaps_after_edit(n: &Node, symbols: &HashMap<String, Affine>) -> bool {
+    holds_aligned(n) || !symbols.is_empty() && holds_instance(n, symbols)
+}
+
+/// The pixel-aligned symbols of `d`, keyed by name, for [`snaps_after_edit`].
+pub(crate) fn aligned_symbols(d: &Document) -> HashMap<String, Affine> {
+    d.pixel_aligned_symbols().into_iter().map(|name| (name, Affine::IDENTITY)).collect()
 }
 
 /// Whether `n` or an object in it, or in the art of a linked opacity mask in it, is pixel-aligned.
@@ -555,13 +605,18 @@ fn round_strokes(n: &mut Node) -> bool {
 /// Snap path object `n`'s horizontal and vertical straight segments ([`snap_segments`]). A path
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
-/// stays a live shape. Returns whether it changed.
+/// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
 fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
     let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
-    if let LiveShape::Path { base, .. } = shape {
+    if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
+        let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
             return false;
+        }
+        if let Some(before) = before {
+            vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
         return true;

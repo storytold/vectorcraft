@@ -51,9 +51,12 @@ impl Session {
             active: None,
             prefs: Prefs::default(),
             caps_lock: false,
+            artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
+            copies: 0,
+            clipboard_copied: false,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,
@@ -61,6 +64,7 @@ impl Session {
             lender: None,
             back_to_painter: None,
             stop_pick: None,
+            freeform_point_pick: None,
             held_input: Default::default(),
             input_count: 0,
             edit_started_by: None,
@@ -121,6 +125,7 @@ impl Session {
             proof_setup_saves: 0,
             script_data_dir: None,
             plugin_output: None,
+            panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
             plugin_install_approval: None,
@@ -136,21 +141,26 @@ impl Session {
             batch_stash: None,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
+            swatch_renames: Vec::new(),
             composite_names: Vec::new(),
             composite_names_registered: HashSet::new(),
             reading: false,
             place_hand_off: None,
+            image_only: std::cell::Cell::new(None),
             queue_hand_off: None,
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
             trace_hand_off: None,
+            concept: Default::default(),
             retype_hand_off: None,
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
             recovery: Default::default(),
             in_tool_actions: false,
+            plugin_events: Default::default(),
+            plugin_event_frames: false,
             settled_warnings: None,
             held_interaction: None,
             previewing: false,
@@ -159,6 +169,8 @@ impl Session {
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            holds_previews: false,
+            sampled_preview: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
@@ -192,6 +204,11 @@ impl Session {
             script_high_water: Default::default(),
             script_style_trail: Default::default(),
             script_in_run: false,
+            script_palettes: Default::default(),
+            overprint_after_run: false,
+            script_unfenced: None,
+            script_printers: None,
+            script_prints: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
@@ -419,6 +436,7 @@ impl Session {
         {
             self.begin_named_undo_group(label);
         }
+        self.plugin_events_see_new_documents();
         i
     }
 
@@ -493,6 +511,28 @@ impl Session {
         true
     }
 
+    /// Measure the type not measured yet in the open document with [`DocState::uid`] `uid` when it is
+    /// in the back, as [`Session::measure_back_document`] does, so bounds read from it are the ones
+    /// it has once it comes to the front. A document in front, or one with all its type measured,
+    /// is left as it is. A document unchanged since it was last measured or checked here is not
+    /// walked again ([`DocState::measured_in_own`]; with no composite font names kept, its coming
+    /// to the front measures again what it would have measured without the check).
+    pub(crate) fn measure_back_type(&mut self, uid: u64) {
+        let Some(index) = self.docs.iter().position(|d| d.uid == uid) else { return };
+        if self.active == Some(index) {
+            return;
+        }
+        let st = &mut self.docs[index];
+        if st.measured_in_own.as_ref().is_some_and(|(doc, _)| std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&st.doc))) {
+            return;
+        }
+        if text_trees(&st.doc).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_none())) {
+            self.measure_back_document(index);
+        } else {
+            st.measured_in_own = Some((Arc::downgrade(&st.doc), HashSet::new()));
+        }
+    }
+
     /// Measure the type not measured yet in open document `index`, which is in the back, in its own
     /// composite fonts, lent for the measuring, so its type has the bounds it will have when the
     /// document comes to the front: type naming a composite font the document does not define is
@@ -531,6 +571,10 @@ impl Session {
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
         cmd::recovery::forget(self, uid);
+        // In a batch, the jobs are dropped when the batch ends without an error.
+        if self.batch_stash.is_none() {
+            self.forget_concept_jobs(uid);
+        }
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.push(old);

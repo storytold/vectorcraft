@@ -146,9 +146,11 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 }
 
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners
-/// where the sets give pills, the Home title is 26-point with a 36-point call to action, 28-point New and Open with 16
-/// points beside their labels and 24-point link rows. Home's margin and the gaps between its title, actions, sections,
-/// headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
+/// where the sets give pills, the Home title is 24-point on a 29-point line (its nominal 26 points on 32 at the 92%
+/// the body type below is set at) with a 36-point call to action, 28-point New and Open with 16
+/// points beside their labels and 24-point link rows. Icons draw their lines 1/16 of their side wide (1.5 units on
+/// the 24-unit icon grid), so a 16-point glyph has 1-point lines: one pixel at 1x and two at 2x. Home's margin and the
+/// gaps between its title, actions, sections, headings and links are the framework's page tokens, which follow its spacing scale (`space.gap.*`). The compact set
 /// takes the reference app's metrics:
 /// 26-point fields and spinners, 24-point push buttons, 10 points inside panels, 5 between rows, 16-point glyphs in
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
@@ -159,8 +161,9 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 const SIZES: &[u8] = br#"{
     "all": {
         "radius.button": 4,
-        "typography.display.size": 26,
-        "typography.display.line_height": 32,
+        "stroke.icon": 0.0625,
+        "typography.display.size": 24,
+        "typography.display.line_height": 29,
         "size.page.action": 36,
         "size.page.button": 28,
         "size.page.button_side": 16,
@@ -218,19 +221,91 @@ pub fn mono(size: f32) -> FontId {
 mod tests {
     use super::*;
 
-    /// The saved strings are what Preferences and old settings files hold.
+    /// Preferences saves a brightness by its id, and old settings files hold its label, in any
+    /// case; any other text is not a brightness.
     #[test]
-    fn brightness_roundtrip() {
-        for b in Brightness::ALL {
-            assert_eq!(Brightness::parse(b.id()), Some(b));
-            assert_eq!(Brightness::parse(b.label()), Some(b));
-        }
+    fn brightness_reads_saved_ids_and_old_labels() {
+        assert_eq!(Brightness::MediumDark.id(), "mediumDark", "the id Preferences saves");
+        assert_eq!(Brightness::parse("mediumDark"), Some(Brightness::MediumDark));
+        assert_eq!(Brightness::parse("Medium Light"), Some(Brightness::MediumLight));
+        assert_eq!(Brightness::parse("LIGHT"), Some(Brightness::Light));
+        assert_eq!(Brightness::parse("medium"), None);
+        assert_eq!(Brightness::parse(""), None);
     }
 
     /// A size `app_sizes` cannot read is only logged and dropped, which brings the pill buttons back unnoticed.
     #[test]
     fn the_app_sizes_are_read_whole() {
         assert!(AppSizes::parse(SIZES).is_ok_and(|sizes| !sizes.is_empty()));
+    }
+
+    /// Icons draw lighter lines than the framework's in both size sets, and the compact set's 16-point icon-button
+    /// glyph gets lines of a whole point, so they cover whole pixels at 1x and 2x. No line gets thinner than half a
+    /// point at the smallest glyph.
+    #[test]
+    fn icon_lines_are_lighter_and_whole_points_at_the_compact_glyph() {
+        use craft::theme::Size;
+        use craft::ui::runtime::env::{Env, RootEnv};
+        use craft::ui::testing::Fixture;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let icons = |sizes: Arc<AppSizes>, density: Size| {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                let env = Env::of(ui);
+                let t = env.tokens.tokens();
+                seen_in.set(Some((t.stroke.icon, t.size.icon.glyph_md, t.size.icon.glyph_sm)));
+            });
+            let mut root = RootEnv::new().density(density);
+            root.sizes = sizes;
+            fixture.root(root);
+            fixture.frame(vec![]);
+            seen.get().expect("the fixture drew a frame")
+        };
+        for density in [Size::Compact, Size::Comfortable] {
+            let (app, _, smallest) = icons(app_sizes(), density);
+            let (framework, _, _) = icons(Arc::new(AppSizes::default()), density);
+            assert!(app < framework, "{density:?}: icon lines {app} of the side, the framework's {framework}");
+            assert!(app * smallest >= 0.5, "{density:?}: a {smallest}-point glyph draws {}-point lines", app * smallest);
+        }
+        let (stroke, glyph, _) = icons(app_sizes(), Size::Compact);
+        let line = stroke * glyph;
+        for ppp in [1.0_f32, 2.0] {
+            let pixels = line * ppp;
+            assert!((pixels - pixels.round()).abs() < 1e-3 && pixels >= 1.0, "a {glyph}-point glyph draws {pixels}-pixel lines at {ppp}x");
+        }
+    }
+
+    /// The Home title (the display type) is set at the same scale as the compact body type, so it keeps the nominal
+    /// 26-point title over a 13-point body proportion, and its line keeps the framework's display line proportion.
+    #[test]
+    fn the_home_title_is_scaled_with_the_body_type() {
+        use craft::theme::Size;
+        use craft::ui::runtime::env::{Env, RootEnv};
+        use craft::ui::testing::Fixture;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        const NOMINAL_TITLE_OVER_BODY: f32 = 26.0 / 13.0;
+        let typography = |sizes: Arc<AppSizes>| {
+            let seen = Rc::new(Cell::new(None));
+            let seen_in = Rc::clone(&seen);
+            let mut fixture = Fixture::new(move |ui| {
+                let t = Env::of(ui).tokens.tokens().typography;
+                seen_in.set(Some((t.display, t.body)));
+            });
+            let mut root = RootEnv::new().density(Size::Compact);
+            root.sizes = sizes;
+            fixture.root(root);
+            fixture.frame(vec![]);
+            seen.get().expect("the fixture drew a frame")
+        };
+        let (display, body) = typography(app_sizes());
+        let ratio = display.size / body.size;
+        assert!((ratio - NOMINAL_TITLE_OVER_BODY).abs() < 0.05, "a {}-point title over a {}-point body", display.size, body.size);
+        let (framework, _) = typography(Arc::new(AppSizes::default()));
+        let (line, framework_line) = (display.line_height / display.size, framework.line_height / framework.size);
+        assert!((line - framework_line).abs() < 0.05, "a {}-point line for a {}-point title", display.line_height, display.size);
     }
 
     /// Home's margin and gaps are the framework's page tokens: no size set gives them points of its own, so they follow
