@@ -75,27 +75,15 @@ pub(crate) fn effect_bounds_with(
                 members
             }
         }
-        NodeKind::Layer { children, clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
-            let shown = fx::plain_cull_bounds(symbols, n);
+        NodeKind::Layer { clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
             let items = match (renderer.as_deref_mut(), held) {
                 (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
                 _ => match container_result_members(symbols.document(), n) {
                     Some(items) => Arc::new(items),
-                    None => return shown,
+                    None => return fx::plain_cull_bounds(symbols, n),
                 },
             };
-            let retained: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
-            // Kept members use their drawn art and cached bounds. Generated pieces omit unpainted paths.
-            container_result_pieces(n, &items).fold(shown, |acc, c| {
-                let bounds = if retained.contains(&Arc::as_ptr(c)) {
-                    effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())
-                } else if result_piece_paints(c) {
-                    fx::cull_bounds(symbols, c)
-                } else {
-                    None
-                };
-                vectorcraft_geom::union_opt(acc, bounds)
-            })
+            clipping_result_bounds_with(symbols, n, &items, |c| effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))
         }
         _ => match (renderer, held) {
             // The renderer's bounds leave room for brush art when a Pathfinder result's source
@@ -110,6 +98,28 @@ pub(crate) fn effect_bounds_with(
             _ => fx::cull_bounds(symbols, n),
         },
     }
+}
+
+/// Bounds of the region a clipping layer shows and the art its Pathfinder result draws past it.
+/// Kept members use `member_bounds`; generated pieces omit unpainted paths.
+pub(crate) fn clipping_result_bounds_with(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    items: &[Arc<Node>],
+    mut member_bounds: impl FnMut(&Arc<Node>) -> Option<Rect>,
+) -> Option<Rect> {
+    let shown = fx::plain_cull_bounds(symbols, n);
+    let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
+    container_result_pieces(n, items).fold(shown, |acc, c| {
+        let bounds = if retained.contains(&Arc::as_ptr(c)) {
+            member_bounds(c)
+        } else if result_piece_paints(c) {
+            fx::cull_bounds(symbols, c)
+        } else {
+            None
+        };
+        vectorcraft_geom::union_opt(acc, bounds)
+    })
 }
 
 /// The members [`crate::Renderer::live_expanded`] draws for the group or layer `n` with a Pathfinder

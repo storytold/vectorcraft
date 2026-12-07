@@ -272,8 +272,7 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 
 /// Bounds of the art an export draws ([`art_bounds`]) that is on artboard rectangle `rect`: each
 /// object of a layer or sublayer whose drawn bounds overlap `rect`, with all of its bounds; a group
-/// or a clipping layer counts as one object, as does a layer with both a Pathfinder effect and a
-/// geometry effect. `None` when no object overlaps `rect`.
+/// or a clipping layer counts as one object. `None` when no object overlaps `rect`.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None)
 }
@@ -293,11 +292,9 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
     let rect = rect.inflate(-1e-6, -1e-6);
     fn on(symbols: &SymbolBoxes, n: &Arc<Node>, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
         match &n.kind {
-            NodeKind::Layer { template: false, clip: false, children, .. }
-                if n.visible && !(crate::effects::has_pathfinder(n) && crate::effects::has_geometry(&n.appearance.effects)) =>
-            {
+            NodeKind::Layer { template: false, clip: false, children, .. } if n.visible => {
                 let members = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, on(symbols, c, rect, renderer.as_deref_mut())));
-                // Without geometry effects, each Pathfinder piece is tested against `rect` on its own, as the members are.
+                // Each Pathfinder piece is tested against `rect` on its own, as the members are.
                 if !crate::effects::has_pathfinder(n) {
                     return members;
                 }
@@ -356,6 +353,16 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
             } else {
                 members
             }
+        }
+        NodeKind::Layer { clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
+            let items = match (renderer.as_deref_mut(), held) {
+                (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                _ => match crate::bounds::container_result_members(symbols.document(), n) {
+                    Some(items) => Arc::new(items),
+                    None => return fx::plain_cull_bounds(symbols, n),
+                },
+            };
+            crate::bounds::clipping_result_bounds_with(symbols, n, &items, |c| drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))
         }
         _ => match (without_undrawn(n), held, renderer) {
             // A new object, measured once a pass by the one it was made from.
