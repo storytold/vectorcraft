@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::{
     ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_ink, weigh as weigh_rows,
@@ -13,7 +14,6 @@ use vectorcraft_color::recolor::{
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::swatches::{node_colors, node_paints, override_paints};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use super::colorcmds::{NotChanged, Recolor, Scope, edit_if_changed, keeping_series_paint, left_out};
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, color_value, has_doc, index, str_param, switch_or, text_param};
@@ -130,7 +130,7 @@ impl Pick {
 }
 
 /// A filled region: its outline and fill rule.
-type Region = (vectorcraft_geom::BezPath, vectorcraft_geom::FillRule);
+type Region = (craft_geom::BezPath, craft_geom::FillRule);
 
 /// An image the Color Theme Picker reads: its pixels, where it lies, the marquee it is read in
 /// (`None`: all of it) and the region the clip groups around it show (`None`: unclipped). An
@@ -140,7 +140,7 @@ type Region = (vectorcraft_geom::BezPath, vectorcraft_geom::FillRule);
 struct ImageRead<'a> {
     blob: &'a vectorcraft_doc::ImageBlob,
     /// Pixel space to the page: the image's transform, or a distorted image's projective map.
-    map: vectorcraft_geom::Homography,
+    map: craft_geom::Homography,
     size: (f64, f64),
     area: Option<Rect>,
     clip: Option<Vec<Region>>,
@@ -183,12 +183,11 @@ struct Theme<'a> {
 
 /// The region both `a` and `b` (each a union of regions) cover, filled non-zero.
 fn intersect_regions(a: &[Region], b: &[Region]) -> Vec<Region> {
-    let paths: Vec<vectorcraft_geom::PathData> = a.iter().chain(b).map(|(bp, _)| vectorcraft_geom::PathData::from_bezpath(bp)).collect();
-    let inputs: Vec<(&vectorcraft_geom::PathData, vectorcraft_geom::FillRule)> =
-        paths.iter().zip(a.iter().chain(b)).map(|(p, (_, rule))| (p, *rule)).collect();
+    let paths: Vec<craft_geom::PathData> = a.iter().chain(b).map(|(bp, _)| craft_geom::PathData::from_bezpath(bp)).collect();
+    let inputs: Vec<(&craft_geom::PathData, craft_geom::FillRule)> = paths.iter().zip(a.iter().chain(b)).map(|(p, (_, rule))| (p, *rule)).collect();
     let split = a.len();
     let both = vectorcraft_pathops::boolean_n(&inputs, |inside| inside.iter().any(|i| *i < split) && inside.iter().any(|i| *i >= split));
-    if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), vectorcraft_geom::FillRule::NonZero)] }
+    if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), craft_geom::FillRule::NonZero)] }
 }
 
 impl<'a> Theme<'a> {
@@ -277,7 +276,7 @@ impl<'a> Theme<'a> {
                         area.is_none_or(|a| a.contains(p))
                             && clip.as_ref().is_none_or(|rs| {
                                 tested.set(tested.get().saturating_add(cost));
-                                rs.iter().any(|(bp, rule)| vectorcraft_geom::hit::fill_contains(bp, *rule, p))
+                                rs.iter().any(|(bp, rule)| craft_geom::hit::fill_contains(bp, *rule, p))
                             })
                     }) as Box<dyn Fn(f64, f64) -> bool + '_>
                 })
@@ -286,7 +285,7 @@ impl<'a> Theme<'a> {
                 .iter()
                 .zip(&keeps)
                 .map(|(r, keep)| {
-                    use vectorcraft_geom::kurbo::Shape;
+                    use craft_geom::kurbo::Shape;
                     let (w, h) = r.size;
                     let inv = r.map.inverse();
                     // The box sampled: the marquee, cut to the clipping paths' bounds, so a small
@@ -416,7 +415,7 @@ impl<'a> Theme<'a> {
                 };
                 let size = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
                 // A distorted image's pixels are where its projective map puts them.
-                let map = n.image_map().unwrap_or_else(|| vectorcraft_geom::Homography::from_affine(im.xf));
+                let map = n.image_map().unwrap_or_else(|| craft_geom::Homography::from_affine(im.xf));
                 self.queue_image(ImageRead { blob, map, size, area, clip: self.clip.clone(), colorize });
                 return;
             }
@@ -521,7 +520,7 @@ impl<'a> Theme<'a> {
     /// box (cut to `area`) meets a region of it: the region's outline crosses the box, or a point
     /// on a 9 × 9 grid over the part of the box inside the region's bounds lies in the region.
     fn shows(&self, n: &Node, area: Option<Rect>) -> bool {
-        use vectorcraft_geom::kurbo::Shape;
+        use craft_geom::kurbo::Shape;
         let Some(regions) = &self.clip else { return true };
         let Some(b) = n.visual_bounds_with(&self.boxes) else { return false };
         let b = area.map_or(b, |r| b.intersect(r));
@@ -533,14 +532,14 @@ impl<'a> Theme<'a> {
         // fill: a point along the outline, or (filled) a point of a 9 × 9 grid over the part of the
         // box inside a region's bounds that lies in both its fill and the region, must show.
         let filled = has_fill(n);
-        let outline: Option<(Vec<&vectorcraft_geom::PathData>, vectorcraft_geom::FillRule)> = match &n.kind {
+        let outline: Option<(Vec<&craft_geom::PathData>, craft_geom::FillRule)> = match &n.kind {
             NodeKind::Path { path, rule, .. } => Some((vec![path], *rule)),
             NodeKind::Compound { children, rule } => Some((children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).collect(), *rule)),
             _ => None,
         };
         if let Some((paths, own_rule)) = outline {
-            use vectorcraft_geom::ParamCurve;
-            use vectorcraft_geom::kurbo::ParamCurveArclen;
+            use craft_geom::ParamCurve;
+            use craft_geom::kurbo::ParamCurveArclen;
             // The work all these tests do is bounded: past it, objects count as shown.
             if self.work.get() > THEME_WORK {
                 return true;
@@ -554,10 +553,10 @@ impl<'a> Theme<'a> {
                 }
                 self.work.set(self.work.get() + cost);
                 regions.iter().any(|(bp, rule)| {
-                    vectorcraft_geom::hit::fill_contains(bp, *rule, p) || half > 0.0 && vectorcraft_geom::hit::stroke_contains(bp, 0.0, half, p)
+                    craft_geom::hit::fill_contains(bp, *rule, p) || half > 0.0 && craft_geom::hit::stroke_contains(bp, 0.0, half, p)
                 })
             };
-            let mut fill = vectorcraft_geom::BezPath::new();
+            let mut fill = craft_geom::BezPath::new();
             for p in &paths {
                 fill.extend(p.to_bezpath().elements().iter().copied());
             }
@@ -573,7 +572,7 @@ impl<'a> Theme<'a> {
                 / 2.0;
             // With a marquee, only the outline inside it (within the stroke's reach) counts.
             let picked = area.map(|r| r.inflate(half, half));
-            let segs: Vec<(vectorcraft_geom::PathSeg, f64)> = fill
+            let segs: Vec<(craft_geom::PathSeg, f64)> = fill
                 .segments()
                 .take(4096)
                 .map(|s| {
@@ -597,17 +596,17 @@ impl<'a> Theme<'a> {
                         valid(&g)
                             && (0..81).any(|i| {
                                 let p = Point::new(g.x0 + g.width() * f64::from(i % 9) / 8.0, g.y0 + g.height() * f64::from(i / 9) / 8.0);
-                                in_region(p) && vectorcraft_geom::hit::fill_contains(&fill, own_rule, p)
+                                in_region(p) && craft_geom::hit::fill_contains(&fill, own_rule, p)
                             })
                     });
         }
         regions.iter().any(|(bp, rule)| {
             let g = b.intersect(bp.bounding_box());
             valid(&g)
-                && (vectorcraft_geom::hit::intersects_rect(&vectorcraft_geom::PathData::from_bezpath(bp), b)
+                && (craft_geom::hit::intersects_rect(&craft_geom::PathData::from_bezpath(bp), b)
                     || (0..81).any(|i| {
                         let p = Point::new(g.x0 + g.width() * f64::from(i % 9) / 8.0, g.y0 + g.height() * f64::from(i / 9) / 8.0);
-                        vectorcraft_geom::hit::fill_contains(bp, *rule, p)
+                        craft_geom::hit::fill_contains(bp, *rule, p)
                     }))
         })
     }
@@ -620,29 +619,29 @@ impl<'a> Theme<'a> {
         let filled = || has_fill(n);
         let half = stroke_reach(n);
         let near = r.inflate(half, half);
-        let crosses = |paths: &[&vectorcraft_geom::PathData], rule: vectorcraft_geom::FillRule| {
-            paths.iter().any(|p| vectorcraft_geom::hit::intersects_rect(p, near))
+        let crosses = |paths: &[&craft_geom::PathData], rule: craft_geom::FillRule| {
+            paths.iter().any(|p| craft_geom::hit::intersects_rect(p, near))
                 || filled() && {
-                    let mut bp = vectorcraft_geom::BezPath::new();
+                    let mut bp = craft_geom::BezPath::new();
                     for p in paths {
                         bp.extend(p.to_bezpath().elements().iter().copied());
                     }
                     // A point on a 5 × 5 grid over the part of the marquee in the path's box lies
                     // in its fill.
-                    use vectorcraft_geom::kurbo::Shape;
+                    use craft_geom::kurbo::Shape;
                     let g = r.intersect(bp.bounding_box());
                     g.width() >= 0.0
                         && g.height() >= 0.0
                         && (0..25).any(|i| {
                             let p = Point::new(g.x0 + g.width() * f64::from(i % 5) / 4.0, g.y0 + g.height() * f64::from(i / 5) / 4.0);
-                            vectorcraft_geom::hit::fill_contains(&bp, rule, p)
+                            craft_geom::hit::fill_contains(&bp, rule, p)
                         })
                 }
         };
         match &n.kind {
             NodeKind::Path { path, rule, .. } => boxed && crosses(&[path], *rule),
             NodeKind::Compound { children, rule } => {
-                let paths: Vec<&vectorcraft_geom::PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).collect();
+                let paths: Vec<&craft_geom::PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).collect();
                 boxed && crosses(&paths, *rule)
             }
             _ => boxed,
@@ -671,7 +670,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
         }
     }
     fn walk(n: &Node, depth: usize, out: &mut Vec<Region>, budget: &mut usize) {
-        use vectorcraft_geom::kurbo::Shape;
+        use craft_geom::kurbo::Shape;
         // The mask art's root masks even when it is hidden.
         // Guides draw nothing.
         if depth > MAX_THEME_DEPTH || depth > 0 && (!n.visible || n.opacity <= 0.0) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
@@ -686,7 +685,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
             });
         if effects {
             if let Some(b) = n.visual_bounds() {
-                out.push((b.to_path(0.1), vectorcraft_geom::FillRule::NonZero));
+                out.push((b.to_path(0.1), craft_geom::FillRule::NonZero));
             }
             return;
         }
@@ -706,7 +705,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
             .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))));
         let boxed = |out: &mut Vec<Region>| {
             if let Some(b) = n.geometric_bounds() {
-                out.push((b.to_path(0.1), vectorcraft_geom::FillRule::NonZero));
+                out.push((b.to_path(0.1), craft_geom::FillRule::NonZero));
             }
         };
         match &n.kind {
@@ -717,7 +716,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                 // A stroke shows the art along it: its outline with round ends and corners, a
                 // dashed stroke read as solid (the most it can show).
                 if let Some(half) = stroke {
-                    let paths: Vec<&vectorcraft_geom::PathData> = match &n.kind {
+                    let paths: Vec<&craft_geom::PathData> = match &n.kind {
                         NodeKind::Path { path, .. } => vec![path],
                         NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).collect(),
                         _ => vec![],
@@ -728,7 +727,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                         let segments = p.to_bezpath().elements().len();
                         if *budget < segments {
                             if let Some(b) = p.bounds().filter(|_| half.is_finite()) {
-                                out.push((b.inflate(half, half).to_path(0.1), vectorcraft_geom::FillRule::NonZero));
+                                out.push((b.inflate(half, half).to_path(0.1), craft_geom::FillRule::NonZero));
                             }
                             continue;
                         }
@@ -741,7 +740,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                             10.0,
                         );
                         if !region.subpaths.is_empty() {
-                            out.push((region.to_bezpath(), vectorcraft_geom::FillRule::NonZero));
+                            out.push((region.to_bezpath(), craft_geom::FillRule::NonZero));
                         }
                     }
                 }
@@ -2059,8 +2058,8 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use std::sync::Arc;
 
+    use craft_geom::{Affine, BezPath, FillRule, shapes};
     use vectorcraft_doc::{Appearance, ImageBlob, MAX_SYMBOL_NODES, PatternDef, Symbol};
-    use vectorcraft_geom::{Affine, BezPath, FillRule, shapes};
 
     use super::*;
 
@@ -2326,7 +2325,7 @@ mod tests {
         bp.close_path();
         ImageRead {
             blob,
-            map: vectorcraft_geom::Homography::from_affine(Affine::IDENTITY),
+            map: craft_geom::Homography::from_affine(Affine::IDENTITY),
             size: (size, size),
             area: None,
             clip: Some(vec![(bp, FillRule::NonZero)]),

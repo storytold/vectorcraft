@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Rect, Shape};
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::super::super::create::{new_type_para, new_type_style};

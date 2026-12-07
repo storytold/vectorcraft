@@ -429,7 +429,7 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
         {
             let keys = crate::panels::symbols::document_symbols(doc, flat.revision);
             let at = egui::Rect::from_two_pos(view.to_screen(state.quad[0]), view.to_screen(state.quad[2]));
-            let art = vectorcraft_geom::Rect::new(0.0, 0.0, w, h);
+            let art = craft_geom::Rect::new(0.0, 0.0, w, h);
             let paint = |cx: &ContentPainterCx<'_>, rect: egui::Rect| crate::panels::symbols::paint_symbol_art(cx, rect, doc, &keys, &m.symbol, art);
             // Decorative: the Art box below is the surface's accessible control.
             Picture::painter("", ThumbAspect::SQUARE, paint).show_at(ui, at);
@@ -463,7 +463,7 @@ fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
             clear_all = Button::new(tl!("Clear All")).enabled(any_map).show(ui).clicked();
         });
         if let (true, Some(m), Some(art)) = (fit, map.as_ref(), flat.art) {
-            let art = vectorcraft_geom::Rect::new(0.0, 0.0, art.0, art.1);
+            let art = craft_geom::Rect::new(0.0, 0.0, art.0, art.1);
             let (scale_x, scale_y) = m.fitting_scales(art, (flat.width, flat.height)).unwrap_or((m.scale_x, m.scale_y));
             store_map(fields, surface, Some(&SurfaceMap { x: 0.0, y: 0.0, scale_x, scale_y, ..m.clone() }));
         }

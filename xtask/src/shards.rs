@@ -753,7 +753,7 @@ mod tests {
         let ws = members(&crate::metadata().unwrap()).unwrap();
         let doctests = |name: &str| ws.iter().find(|m| m.name == name).map(|m| m.doctests);
         assert_eq!(doctests("vectorcraft-thumbnail-handler"), Some(false));
-        assert_eq!(doctests("vectorcraft-geom"), Some(true));
+        assert_eq!(doctests("vectorcraft-color"), Some(true));
         assert_eq!(doctests("vectorcraft-cli"), Some(true));
     }
 

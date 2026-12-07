@@ -1137,7 +1137,7 @@ mod tests {
     /// so the drop shadow before it is drawn with its own offset and blur, as the art stays.
     #[test]
     fn a_path_paints_from_the_transforms_that_moved_it() {
-        use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
+        use craft_geom::{Anchor, PathData, Point, SubPath};
         let anchors = (0..=30_000)
             .map(|i| {
                 let x = 2.0 * f64::from(i);

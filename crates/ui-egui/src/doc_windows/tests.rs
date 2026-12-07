@@ -1203,7 +1203,7 @@ fn floating_pair(ctx: &egui::Context) -> VectorcraftApp {
 
 /// Press on document point `at` on the canvas, clear of document 1's window when it floats, and
 /// move the pointer 10 × 5 points: the Selection tool moves the art under it.
-fn grab(app: &mut VectorcraftApp, ctx: &egui::Context, at: vectorcraft_geom::Point) {
+fn grab(app: &mut VectorcraftApp, ctx: &egui::Context, at: craft_geom::Point) {
     let p = app.canvas_view().unwrap().to_screen(at);
     if app.session.documents().len() > 1 && app.session.active_index() != Some(1) && is_floating(app, 1) {
         assert!(!window_of(app, ctx, 1).contains(p), "the art is clear of the floating window");
@@ -1215,7 +1215,7 @@ fn grab(app: &mut VectorcraftApp, ctx: &egui::Context, at: vectorcraft_geom::Poi
 
 /// The screen point that shows document point `at` in window `w`'s pane, through the view the pane
 /// last drew with.
-fn in_noted(app: &VectorcraftApp, w: Win, at: vectorcraft_geom::Point) -> Pos2 {
+fn in_noted(app: &VectorcraftApp, w: Win, at: craft_geom::Point) -> Pos2 {
     let v = view(app, w).unwrap();
     v.canvas(1.0, v.rect).to_screen(at)
 }
@@ -1226,7 +1226,7 @@ fn objects(app: &VectorcraftApp, i: usize) -> usize {
 }
 
 /// The center of the one object selected in the current document.
-fn selected_center(app: &VectorcraftApp) -> vectorcraft_geom::Point {
+fn selected_center(app: &VectorcraftApp) -> craft_geom::Point {
     let st = app.session.active().unwrap();
     assert_eq!(st.selection.objects.len(), 1, "one object is selected");
     st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap().center()
@@ -1246,8 +1246,8 @@ fn a_selection_drag_released_in_another_documents_floating_window_copies_the_art
     let target = app.session.documents()[1].doc.clone();
     let target_undo = app.session.documents()[1].history.undo.len();
     let clipboard = app.session.clipboard.clone();
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
-    let drop = in_noted(&app, (1, 1), vectorcraft_geom::Point::new(170.0, 120.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
+    let drop = in_noted(&app, (1, 1), craft_geom::Point::new(170.0, 120.0));
     let cursor = app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
     assert_eq!(cursor, egui::CursorIcon::Copy, "over another document's window the art is copied");
     assert_eq!(app.session.active_index(), Some(0), "holding the art over the window does not switch documents");
@@ -1271,8 +1271,8 @@ fn a_release_in_the_first_frame_over_a_floating_window_still_copies_the_art() {
     let ctx = crate::testing::ui_context();
     let mut app = floating_pair(&ctx);
     let source = app.session.documents()[0].doc.clone();
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
-    let drop = in_noted(&app, (1, 1), vectorcraft_geom::Point::new(200.0, 150.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
+    let drop = in_noted(&app, (1, 1), craft_geom::Point::new(200.0, 150.0));
     // The canvas has not handed the move over yet: the pane takes it before the canvas sees the
     // release.
     app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop), button(drop, false)]);
@@ -1288,9 +1288,9 @@ fn a_release_in_the_first_frame_over_a_floating_window_still_copies_the_art() {
 fn a_floating_window_drop_lands_where_the_button_went_up() {
     let ctx = crate::testing::ui_context();
     let mut app = floating_pair(&ctx);
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
-    let drop = in_noted(&app, (1, 1), vectorcraft_geom::Point::new(200.0, 150.0));
-    let later = in_noted(&app, (1, 1), vectorcraft_geom::Point::new(120.0, 220.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
+    let drop = in_noted(&app, (1, 1), craft_geom::Point::new(200.0, 150.0));
+    let later = in_noted(&app, (1, 1), craft_geom::Point::new(120.0, 220.0));
     app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
     // A pointer move later in the frame of the release does not move the drop.
     app_frame(&mut app, &ctx, vec![button(drop, false), egui::Event::PointerMoved(later)]);
@@ -1310,9 +1310,9 @@ fn art_dragged_from_a_floating_window_drops_into_the_main_windows_document() {
     app_frame(&mut app, &ctx, vec![]);
     assert!(current_floats(&app), "the floating window holds the canvas");
     let target = app.session.documents()[1].doc.clone();
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(75.0, 75.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(75.0, 75.0));
     // The main window draws document 0 as a pane; this point is clear of the floating window.
-    let at = vectorcraft_geom::Point::new(360.0, 40.0);
+    let at = craft_geom::Point::new(360.0, 40.0);
     let drop = in_noted(&app, (0, 1), at);
     assert!(!window_of(&app, &ctx, 1).contains(drop), "{drop:?}");
     let cursor = app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
@@ -1341,8 +1341,8 @@ fn a_selection_drag_into_a_floating_view_of_its_document_moves_the_art() {
     app_frame(&mut app, &ctx, vec![]);
     assert!(floats(&app, (0, 2)) && current(&app) == Some((0, 1)));
     let undo = app.session.documents()[0].history.undo.len();
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
-    let drop = in_noted(&app, (0, 2), vectorcraft_geom::Point::new(150.0, 100.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
+    let drop = in_noted(&app, (0, 2), craft_geom::Point::new(150.0, 100.0));
     let cursor = app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
     assert_eq!(cursor, egui::CursorIcon::Move, "another view of the same document moves the art");
     app_frame(&mut app, &ctx, vec![button(drop, false)]);
@@ -1360,10 +1360,10 @@ fn a_drag_released_on_a_floating_windows_title_bar_or_after_escape_changes_nothi
         let ctx = crate::testing::ui_context();
         let mut app = floating_pair(&ctx);
         let docs: Vec<_> = app.session.documents().iter().map(|d| (d.doc.clone(), d.history.undo.len())).collect();
-        grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
+        grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
         let (window, body) = (window_of(&app, &ctx, 1), body_of(&app, 1));
         let at = if escape {
-            in_noted(&app, (1, 1), vectorcraft_geom::Point::new(200.0, 150.0))
+            in_noted(&app, (1, 1), craft_geom::Point::new(200.0, 150.0))
         } else {
             pos2(window.left() + 60.0, (window.top() + body.top()) / 2.0)
         };
@@ -1390,7 +1390,7 @@ fn a_tab_transfer_whose_source_changed_drops_nothing_in_a_floating_window() {
     app.select_tool("selection");
     app_frame(&mut app, &ctx, vec![]);
     let tab = tab_at(&frame(&mut app, &ctx, vec![]), "Third");
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
     // Held over the third document's tab, the drag becomes a transfer to that document.
     app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(tab)]);
     for _ in 0..60 {
@@ -1400,7 +1400,7 @@ fn a_tab_transfer_whose_source_changed_drops_nothing_in_a_floating_window() {
         app_frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(app.session.active_index(), Some(2), "the tab hover switched documents");
-    let drop = in_noted(&app, (1, 1), vectorcraft_geom::Point::new(200.0, 150.0));
+    let drop = in_noted(&app, (1, 1), craft_geom::Point::new(200.0, 150.0));
     app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
     // The source changes between frames, as a command from the control channel would change it.
     app.session.set_active(0);
@@ -1424,7 +1424,7 @@ fn a_tab_transfer_whose_target_is_no_longer_current_drops_nothing_in_a_floating_
     app.select_tool("selection");
     app_frame(&mut app, &ctx, vec![]);
     let tab = tab_at(&frame(&mut app, &ctx, vec![]), "Third");
-    grab(&mut app, &ctx, vectorcraft_geom::Point::new(325.0, 255.0));
+    grab(&mut app, &ctx, craft_geom::Point::new(325.0, 255.0));
     app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(tab)]);
     for _ in 0..60 {
         if app.session.active_index() == Some(2) {
@@ -1433,7 +1433,7 @@ fn a_tab_transfer_whose_target_is_no_longer_current_drops_nothing_in_a_floating_
         app_frame(&mut app, &ctx, vec![]);
     }
     assert_eq!(app.session.active_index(), Some(2), "the tab hover switched documents");
-    let drop = in_noted(&app, (1, 1), vectorcraft_geom::Point::new(200.0, 150.0));
+    let drop = in_noted(&app, (1, 1), craft_geom::Point::new(200.0, 150.0));
     app_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(drop)]);
     // Another document becomes current between frames, as a command from the control channel
     // would make it.
