@@ -242,6 +242,8 @@ pub struct Prefs {
     /// greys and a blue accent).
     pub ui_color_scheme: String,
     pub canvas_color: String,
+    /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
+    pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
@@ -683,6 +685,7 @@ impl Default for Prefs {
             ui_accent: s("coral"),
             ui_color_scheme: s("modern"),
             canvas_color: s("matchUi"),
+            show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
             ui_tool_icons: s("classic"),
