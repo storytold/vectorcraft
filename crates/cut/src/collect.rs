@@ -226,7 +226,29 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
     };
     turns.retain(|t| *t > 0.0 && *t < 1.0);
     turns.sort_by(f64::total_cmp);
-    Some(turns.into_iter().map(curve).chain([end]).collect())
+    let mut trace: Vec<Point> = turns.into_iter().map(curve).collect();
+    // A double root of the speed is where the curve pauses without turning back. Rounding can
+    // split it into two roots whose points lie a hair apart along the line; the trace leaves
+    // those out and keeps any two turns farther apart.
+    if let [p, q] = trace[..]
+        && end != from
+        && (p - q).dot(along).abs() <= (length * 1e-9).min(tolerance / 2.0)
+    {
+        trace.clear();
+    }
+    // A point the curve passes through without turning back is not a turn.
+    let mut out: Vec<Point> = Vec::with_capacity(trace.len() + 1);
+    for (i, &p) in trace.iter().enumerate() {
+        let before = out.last().copied().unwrap_or(from);
+        let after = trace.get(i + 1).copied().unwrap_or(end);
+        let incoming = (p - before).dot(along);
+        let outgoing = (after - p).dot(along);
+        if (incoming < 0.0 && outgoing > 0.0) || (incoming > 0.0 && outgoing < 0.0) {
+            out.push(p);
+        }
+    }
+    out.push(end);
+    Some(out)
 }
 
 /// The share of the tolerance kurbo's flatten spends splitting a cubic into quadratics.
@@ -264,6 +286,9 @@ fn steps(val: f64, sqrt_tol: f64) -> f64 {
 
 /// kurbo's measure of how many moves a quadratic needs, from its map onto the parabola `y = x²`:
 /// 0 for a quadratic whose points lie on one line, however unevenly its parameter runs along it.
+///
+/// Adapted from `QuadBez::estimate_subdiv` in kurbo 0.13 (crate-private there), Copyright 2018 the
+/// Kurbo Authors, licensed under Apache-2.0 OR MIT (https://github.com/linebender/kurbo).
 fn subdivisions(q: QuadBez, sqrt_tol: f64) -> f64 {
     let d01 = q.p1 - q.p0;
     let d12 = q.p2 - q.p1;
@@ -287,7 +312,8 @@ fn subdivisions(q: QuadBez, sqrt_tol: f64) -> f64 {
     }
 }
 
-/// kurbo's approximation of the integral of `(1 + 4x²)^-¼`.
+/// kurbo's approximation of the integral of `(1 + 4x²)^-¼`, adapted from
+/// `approx_parabola_integral` in kurbo 0.13 under the same notice as [`subdivisions`].
 fn parabola_integral(x: f64) -> f64 {
     const D: f64 = 0.67;
     x / (1.0 - D + (D.powi(4) + 0.25 * x * x).sqrt().sqrt())

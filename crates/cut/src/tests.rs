@@ -159,6 +159,47 @@ fn a_straight_curve_that_turns_back_is_traced_to_where_it_turns() {
 }
 
 #[test]
+fn a_straight_curve_that_only_pauses_is_traced_by_its_ends() {
+    // Along the x axis, its speed falling to zero once (at the middle, then at t = 0.2) and
+    // rising again: it does not turn back, so its two ends trace it and fit a budget of two
+    // points.
+    for (p1, p2, end) in [(30.0, 0.0, 30.0), (1.0, -3.0, 13.0)] {
+        let mut cubic = BezPath::new();
+        cubic.move_to((0.0, 0.0));
+        cubic.curve_to((p1, 0.0), (p2, 0.0), (end, 0.0));
+        assert_eq!(collect::flatten(&cubic, 0.01, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(end, 0.0)]]), "{p1} {p2} {end}");
+    }
+}
+
+#[test]
+fn a_straight_curve_with_coincident_ends_keeps_its_turns() {
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((2.0, 0.0), (-2.0, 0.0), (0.0, 0.0));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    let extreme = 1.0 / 3.0_f64.sqrt();
+    assert!(line.iter().any(|p| (p.x - extreme).abs() < 1e-12), "{line:?}");
+    assert!(line.iter().any(|p| (p.x + extreme).abs() < 1e-12), "{line:?}");
+    assert_eq!(line.first(), Some(&Point::new(0.0, 0.0)));
+    assert_eq!(line.last(), line.first());
+}
+
+#[test]
+fn a_straight_curve_keeps_turns_at_large_coordinates() {
+    for (start, p1, p2, end, reach) in [(-1e21, 1e14, 0.0, 0.0, 1.0), (0.0, 0.0, 1e154, 1.0, 1e153)] {
+        let mut cubic = BezPath::new();
+        cubic.move_to((start, 0.0));
+        cubic.curve_to((p1, 0.0), (p2, 0.0), (end, 0.0));
+        let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].iter().any(|p| p.x > reach), "{lines:?}");
+        assert_eq!(lines[0].last(), Some(&Point::new(end, 0.0)));
+    }
+}
+
+#[test]
 fn a_single_point_left_out_does_not_count_against_the_budget() {
     let mut open = BezPath::new();
     open.move_to((0.0, 0.0));
