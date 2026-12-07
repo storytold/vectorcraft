@@ -1015,10 +1015,11 @@ fn srgba(c: &Color, opacity: f32) -> Srgba {
 /// beside it, the menu of gradient swatches with Save to Swatches.
 fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
     let first = g.gradient.stops.first().map_or(Srgba::BLACK, |s| srgba(&s.color, s.opacity));
+    let source = app.session.active().map(|st| st.uid);
     let thumb = Swatch::new(tl!("Gradient Fill"), first)
         .face(paint_face(g))
         .tooltip(tl!("Gradient Fill: click to apply, drag onto art"))
-        .drag(Some(PanelDrag::paint(Paint::Gradient(Box::new(g.clone())))))
+        .drag(Some(PanelDrag::paint_from(Paint::Gradient(Box::new(g.clone())), source)))
         .show(ui);
     if thumb.clicked {
         if thumb.activation.is_some_and(|a| a.mods.cmd) {
