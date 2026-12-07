@@ -35,9 +35,9 @@
 //! takes the radius at which it touches a nearby path whenever its radius comes within the
 //! snapping tolerance of it ([`DrawSnap::circle_radius`]).
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, move_delta, rotate_for_drag, scale_for_drag};
 use crate::corners::{self, CornerDrag};
@@ -543,7 +543,7 @@ impl ShapeTool {
             "lineSegment" => Some(Leave::segment(cx, start, m.shift)),
             // With a Constrain Angle, Shift's square is taken along the rotated axes
             // ([`Self::command_at`]), not the page's diagonal.
-            _ => Some(Leave::diagonal(start, m.shift && vectorcraft_geom::constrain_axes(cx.constrain_angle).is_none())),
+            _ => Some(Leave::diagonal(start, m.shift && craft_geom::constrain_axes(cx.constrain_angle).is_none())),
         }
     }
 
@@ -557,7 +557,7 @@ impl ShapeTool {
         if self.id != "ellipse" || !(m.alt && m.shift) || m.space {
             return None;
         }
-        let axes = vectorcraft_geom::constrain_axes(cx.constrain_angle).unwrap_or(Affine::IDENTITY);
+        let axes = craft_geom::constrain_axes(cx.constrain_angle).unwrap_or(Affine::IDENTITY);
         let back = axes.inverse();
         let (c, d) = (back * s, back * p - back * s);
         let r = d.x.abs().max(d.y.abs());
@@ -584,7 +584,7 @@ impl ShapeTool {
                 let v = p - start;
                 let r = v.hypot().max(0.01);
                 // Shift keeps the base orientation: upright, turned by the Constrain Angle.
-                let rot = if m.shift { vectorcraft_geom::constrain_rotation(base).unwrap_or(0.0) } else { (v.atan2().to_degrees() + 90.0) % 360.0 };
+                let rot = if m.shift { craft_geom::constrain_rotation(base).unwrap_or(0.0) } else { (v.atan2().to_degrees() + 90.0) % 360.0 };
                 if self.id == "polygon" {
                     ("shape.polygon".into(), json!({ "cx": start.x, "cy": start.y, "radius": r, "sides": self.sides, "rotation": rot }))
                 } else {
@@ -635,7 +635,7 @@ fn draws_something(cmd: &str, params: &Value) -> bool {
 /// axes (`None` for the page's own: 0° or a whole turn, where the box is on the page exactly).
 /// The drawn shape and its size label both come from it.
 pub(crate) fn turned_box(start: Point, p: Point, m: Mods, base: f64) -> (Rect, Option<Affine>) {
-    match vectorcraft_geom::constrain_axes(base) {
+    match craft_geom::constrain_axes(base) {
         None => (drag_rect(start, p, m), None),
         Some(axes) => {
             let back = axes.inverse();
@@ -652,7 +652,7 @@ pub(crate) fn box_params(start: Point, p: Point, m: Mods, base: f64) -> Value {
         (r, None) => json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() }),
         (r, Some(axes)) => {
             let c = axes * r.center();
-            let rotation = -vectorcraft_geom::normalize_deg(base);
+            let rotation = -craft_geom::normalize_deg(base);
             json!({ "x": c.x - r.width() / 2.0, "y": c.y - r.height() / 2.0, "width": r.width(), "height": r.height(), "rotation": rotation })
         }
     }
@@ -1004,9 +1004,9 @@ impl Tool for ShapeTool {
             o.push(Overlay::Anchor { p: *p, color: crate::draw2::FEEDBACK, filled: true, size: 6.0 });
         }
         if let ([a, b], Some(h)) = (self.through.as_slice(), self.hover)
-            && let Some((c, r)) = vectorcraft_geom::shapes::circle_through(*a, *b, h)
+            && let Some((c, r)) = craft_geom::shapes::circle_through(*a, *b, h)
         {
-            let path = vectorcraft_geom::shapes::ellipse(Rect::new(c.x - r, c.y - r, c.x + r, c.y + r)).to_bezpath();
+            let path = craft_geom::shapes::ellipse(Rect::new(c.x - r, c.y - r, c.x + r, c.y + r)).to_bezpath();
             o.push(Overlay::Path { path, color: crate::draw2::FEEDBACK, width: 1.0, dashed: crate::circle::preview_dashed(cx, r) });
         }
         if let Some((p, text)) = &self.measure {

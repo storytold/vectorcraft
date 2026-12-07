@@ -31,6 +31,17 @@ pub(crate) use paint::{CROP_STROKES, crop_line};
 #[cfg(test)]
 pub(crate) use text::{edge_coverage, edge_grid, type_reach};
 
+#[cfg(test)]
+thread_local! {
+    /// Paired ink passes retried at the current sampling phase on this thread.
+    static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn ink_retries() -> u64 {
+    INK_RETRIES.get()
+}
+
 impl Renderer {
     pub fn new() -> Self {
         // Envelopes map type from its glyphs here too, without an engine session.
@@ -66,6 +77,8 @@ impl Renderer {
             brushes: Default::default(),
             shadows: PtrMap::default(),
             pixel_fx: PtrMap::default(),
+            ink_pan_reuse: None,
+            ink_retry: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
             transparency: None,
@@ -73,6 +86,7 @@ impl Renderer {
             knockout: false,
             shape_of: 0,
             fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
+            three_d_draft: false,
             measured: PtrMap::default(),
             measured_bytes: 0,
             measured_budget: lru::MEASURED_BUDGET,
@@ -162,13 +176,15 @@ impl Renderer {
     ) -> Rendered<P> {
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, width, height, view, opts, false, 1, patch)
+        self.render_as(doc, width, height, view, opts, false, false, 1, patch)
     }
 
     /// [`Self::render`], or with `inks` the ink amounts in the working CMYK space instead of
     /// screen colours (4 bytes a pixel, see [`Self::render_region_inks`]). `cell` is the side of a
     /// pixel of the output in pixels of this render: the supersampling factor while an export
-    /// draws its art at several times its size, else 1 ([`Frame::output`]).
+    /// draws its art at several times its size, else 1 ([`Frame::output`]). With `exact_pans` or
+    /// `inks`, no raster kept for pans draws resampled after a pan by part of a pixel
+    /// ([`Frame::exact_pans`]).
     #[allow(clippy::too_many_arguments)]
     fn render_as<P: FramePixels>(
         &mut self,
@@ -178,16 +194,18 @@ impl Renderer {
         view: Affine,
         opts: &RenderOptions,
         inks: bool,
+        exact_pans: bool,
         cell: u32,
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let exact_pans = exact_pans || opts.supersample;
         if opts.supersample && opts.anti_alias == AntiAlias::Art && opts.mask_view.is_none() {
             let (w, h) = (width.clamp(1, MAX_CONTEXT_SIDE), height.clamp(1, MAX_CONTEXT_SIDE));
             if let Some(k) = supersample_factor(w, h) {
                 let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, k, patch);
+                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, inks, true, k, patch);
                 self.hairline = hairline;
                 let mut pixels = P::blank(w as usize * h as usize);
                 downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());
@@ -225,7 +243,23 @@ impl Renderer {
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let plates = proof::plate_lut(opts, doc);
-        let frame = Frame { mt: threads > 0, patch, doc, symbols: &symbols, view, visible, px, opts, ink: screen, output, plates: plates.as_deref() };
+        let hidden_inputs = Frame::hidden_inputs(opts);
+        let frame = Frame {
+            mt: threads > 0,
+            exact_pans: inks || exact_pans,
+            patch,
+            doc,
+            symbols: &symbols,
+            view,
+            visible,
+            px,
+            opts,
+            hidden_inputs,
+            ink: screen,
+            output,
+            plates: plates.as_deref(),
+        };
+        self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
@@ -247,9 +281,26 @@ impl Renderer {
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
             let planes = if proof::preserving(opts).is_some() { None } else { frame.plates };
-            let cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
-            let stats = self.stats;
-            let k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            let before = self.stats;
+            let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget);
+            self.ink_pan_reuse = (opts.image_mips && !opts.precise && !opts.skip_templates && !frame.exact_pans).then(PtrMap::default);
+            let mut cmy: Vec<u8> = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+            let mut stats = self.stats;
+            let mut k: Vec<u8> = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+            if self.ink_pan_reuse.take().is_some_and(|seen| seen.values().any(crate::InkPanReuse::splits_planes)) {
+                // One plane drew a content's kept raster resampled and the other made it again:
+                // both passes draw again at the current sampling phase.
+                #[cfg(test)]
+                INK_RETRIES.set(INK_RETRIES.get().saturating_add(1));
+                self.stats = before;
+                (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget) = budgets;
+                self.ink_retry = true;
+                drop((std::mem::take(&mut cmy), std::mem::take(&mut k)));
+                cmy = self.draw_frame(&Frame { ink: Ink::Cmy, plates: planes, ..frame }, w, h);
+                stats = self.stats;
+                k = self.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h);
+                self.ink_retry = false;
+            }
             self.stats = stats;
             let pixels = if inks {
                 ink::amounts(&cmy, &k)
@@ -278,6 +329,7 @@ impl Renderer {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
+        self.ink_retry = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
@@ -466,7 +518,9 @@ impl Renderer {
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
-        self.render_document(doc, w, h, view, opts, None)
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+        let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
+        self.render_as(doc, w, h, view, opts, false, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -478,7 +532,7 @@ impl Renderer {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, 1, None).pixels
+        self.render_as::<Vec<u8>>(doc, w, h, view, opts, true, false, 1, None).pixels
     }
 
     /// Render a single node (thumbnails, previews) fitted into `size`×`size` pixels.
@@ -549,8 +603,24 @@ impl Renderer {
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
         let symbols = doc.symbol_boxes().quick();
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
-        let frame = Frame { mt: false, patch: None, doc, symbols: &symbols, view, visible, px, opts, ink: Ink::Display, output, plates: None };
+        let hidden_inputs = Frame::hidden_inputs(opts);
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            patch: None,
+            doc,
+            symbols: &symbols,
+            view,
+            visible,
+            px,
+            opts,
+            hidden_inputs,
+            ink: Ink::Display,
+            output,
+            plates: None,
+        };
         let raster = std::mem::replace(&mut self.raster, raster_settings(opts));
+        self.draft_three_d(opts.three_d_draft);
         let _crossed = self.cross_placed(&frame);
         self.begin_frame();
         (self.knockout, self.nested, self.backdrop, self.picture) = (false, 0, None, None);

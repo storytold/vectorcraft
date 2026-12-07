@@ -114,6 +114,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("File Info…", "file.info"),
                 Sep,
                 c("Print…", "file.print"),
+                c("Cut…", "ui.cutDialog"),
                 Sep,
                 c("Exit", "app.quit").role(ItemRole::Quit),
             ],
@@ -259,6 +260,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Vector Halftone…", "object.vectorHalftone"),
                 c("Create Trim Marks", "object.createTrimMarks"),
+                sub("Cutting", vec![c("Add Registration Marks", "cut.marks")]),
                 c("Flatten Transparency…", "ui.flattenTransparencyDialog"),
                 Sep,
                 c("Make Pixel Perfect", "object.makePixelPerfect"),
@@ -798,6 +800,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Separations Preview", "separations"),
                 panel("Stroke", "stroke"),
                 panel("SVG Interactivity", crate::panels::svg_interactivity::ID),
+                panel("Swatch Strip", crate::panels::swatch_strip::ID),
                 panel("Swatches", "swatches"),
                 panel("Symbols", "symbols"),
                 panel("Transform", "transform"),
@@ -828,6 +831,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             ];
             sort_by_localized_label(&mut lib_items, lang);
             window_items.extend(lib_items);
+            window_items.push(Sep);
+            window_items.push(sub("Plug-ins", crate::panels::plugin_panel::window_menu()));
             window_items
         }),
         (

@@ -11,8 +11,8 @@ pub struct Interaction {
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
-    /// The document's [`crate::DocState::revision`] when the interaction began. The previews change the document's
-    /// revision, and this value stays the same until the interaction ends.
+    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
+    /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
@@ -73,6 +73,11 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// The selected gradient stop, midpoint and freeform point for the interaction's document baseline: the undo step
+    /// keeps them. Rebasing onto an outside command's document also takes the marks that command left.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
+    /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
+    pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
 }
 
 impl Interaction {
@@ -182,6 +187,8 @@ pub(crate) struct PreviewCopies {
 pub struct UndoGroup {
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The selected gradient stop, midpoint and freeform point when the group began.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The document before the group's first edit, as the undo step that edit recorded keeps it.
     pub(crate) first: Option<Arc<Document>>,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled

@@ -1,9 +1,9 @@
 //! Path Effects (`addon.path.*`) through the session: live on the canvas, the document's path left
 //! alone, and Expand Appearance and a save keeping what they draw.
 
+use craft_geom::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Effect, Node, NodeId};
-use vectorcraft_geom::{BezPath, Rect};
 use vectorcraft_render::Renderer;
 use vectorcraft_render::effects::{GeomContext, apply_geometry_bez, effect_catalog, new_effect, preview, scale_effect};
 

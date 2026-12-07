@@ -46,12 +46,12 @@ use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
 use craft::font_catalog::Catalog;
-#[cfg(test)]
-pub(crate) use dirs::sfnt_of;
 pub use dirs::{
-    PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs,
-    user_font_dirs,
+    PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
+    set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
+#[cfg(test)]
+pub(crate) use dirs::{sfnt_of, uses_font_service};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
@@ -100,11 +100,9 @@ pub struct FontDb {
     colours: Mutex<GlyphColours>,
     /// The installed fonts: the system font scan's faces, found by any of their names
     /// ([`FontDb::catalog`]). Lookups by family name wait for its first scan, so what they find
-    /// never depends on what ran before them. The bundled faces join it on the first call of
-    /// [`FontDb::catalog`], so its faces are read through that call.
+    /// never depends on what ran before them. It also holds the bundled faces, added when the
+    /// database is made and read from the binary in place.
     catalog: Arc<Catalog>,
-    /// The bundled faces were added to [`Self::catalog`].
-    bundled_cataloged: std::sync::Once,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -399,14 +397,25 @@ mod bundled_catalog_tests {
     }
 
     #[test]
-    fn the_bundled_fonts_join_the_catalog_when_it_is_first_read() {
+    fn the_bundled_fonts_are_in_the_catalog_from_the_start() {
         let db = FontDb::with_font_dirs(Vec::new());
         assert!(!db.read_faces().is_empty(), "the database draws with its bundled faces from the start");
-        assert_eq!(bundled_in_catalog(&db.catalog), 0, "making the database copies no bundled font into the catalog");
+        let added = bundled_in_catalog(&db.catalog);
+        assert!(added > 0, "making the database adds the bundled fonts to the catalog");
+        // The catalog reads each bundled face from the bytes in the binary, not from a copy.
+        let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
+        for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
+            let data = db.catalog.face_data(face).expect("a bundled face's bytes");
+            let ptr = data.bytes().as_ptr();
+            assert!(
+                embedded.contains(&ptr) || crate::craft_fonts::document_fonts().iter().any(|f| f.bytes.as_ptr() == ptr),
+                "{} {} is read from a copy of its font file",
+                face.family,
+                face.style
+            );
+        }
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
-        let added = bundled_in_catalog(&db.catalog);
-        assert!(added > 0, "the first read of the catalog adds the bundled fonts");
         assert!(db.catalog().families().iter().any(|f| f == "Inter"), "font pickers list a bundled family");
         assert_eq!(bundled_in_catalog(db.catalog()), added, "later reads add them no second time");
     }

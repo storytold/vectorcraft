@@ -283,7 +283,7 @@ pub(super) fn column_art(
         let mut b = vectorcraft_render::painted_bounds(d, &art);
         art.walk(&mut |n| {
             if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
-                b = vectorcraft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
+                b = craft_geom::union_opt(b, vectorcraft_render::painted_bounds(d, n));
             }
         });
         // A copy that draws nothing (a design of totals alone) needs no clip.

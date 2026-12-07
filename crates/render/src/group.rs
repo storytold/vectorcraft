@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_color::BlendMode as Blend;
 use vectorcraft_doc::Node;
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -323,7 +323,7 @@ impl Renderer {
         let Some(r) = region(ctx, f, bounds) else { return };
         let view = Affine::translate((-(r.x as f64), -(r.y as f64))) * f.view;
         let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, r.w as f64, r.h as f64));
-        let sub = Frame { mt: false, view, visible, ..*f };
+        let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.inside_layer(|s| s.draw_arc(cx, fr, c)));
@@ -409,7 +409,7 @@ pub(crate) fn area<'a>(ctx: &RenderContext, f: &Frame<'a>, bounds: Option<Rect>)
 fn frame_over<'a>(f: &Frame<'a>, r: Region) -> Frame<'a> {
     let view = Affine::translate((-(r.x as f64), -(r.y as f64))) * f.view;
     let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, r.w as f64, r.h as f64));
-    Frame { mt: false, view, visible, ..*f }
+    Frame { mt: false, exact_pans: true, view, visible, ..*f }
 }
 
 /// `pm` (premultiplied) with each pixel scaled by its coverage in `mask` (row-major, `pm`'s size).

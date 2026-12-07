@@ -284,6 +284,67 @@ fn image_widths(bytes: &[u8]) -> Vec<u32> {
     out
 }
 
+/// `render.colorModel` outside document, grayscale and bitmap is refused before the document
+/// changes. A valid one is saved with the effect and read back, and Grayscale gives the image
+/// Expand Appearance leaves gray pixels, stored as a gray PNG.
+#[test]
+fn a_rendered_3d_color_model_is_checked_saved_and_drawn() {
+    let mut s = rendered_square(&[]);
+    let object = |s: &Session| {
+        let mut found = None;
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                if n.appearance.effects.iter().any(|e| e.id == "threeD.extrude") {
+                    found = Some(n.clone());
+                }
+            });
+        }
+        found.unwrap()
+    };
+    let before = object(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [json!("sepia"), json!("rgb"), json!(null), json!(2)] {
+        let params = json!({"index": 0, "item": null, "params": {"render": {"mode": "rendered", "colorModel": bad}}});
+        let e = s.execute("effect.setParams", &params).unwrap_err().to_string();
+        assert!(e.contains("colorModel (document, grayscale or bitmap)"), "{bad}: {e}");
+    }
+    assert_eq!(object(&s), before, "a refused color model leaves the object unchanged");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    run(
+        &mut s,
+        "effect.setParams",
+        json!({"index": 0, "item": null, "params": {"render": {"mode": "rendered", "quality": "low", "colorModel": "grayscale"}}}),
+    );
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let mut models = vec![];
+    for l in &back.layers {
+        l.walk(&mut |n| {
+            for e in n.appearance.effects.iter().filter(|e| e.id == "threeD.extrude") {
+                models.push(vectorcraft_render::effects::render_settings(&e.id, &e.params).map(|r| r.color_model));
+            }
+        });
+    }
+    assert_eq!(models, vec![Some(vectorcraft_doc::RasterColorModel::Grayscale)], "the saved file keeps the color model");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let doc = &s.doc().unwrap().doc;
+    let mut keys = vec![];
+    for l in &doc.layers {
+        l.walk(&mut |n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                keys.push(im.key.clone());
+            }
+        });
+    }
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let decoded = image::load_from_memory(&doc.images[&keys[0]].bytes).unwrap();
+    assert!(matches!(decoded.color(), image::ColorType::L8 | image::ColorType::La8), "a gray image is stored gray: {:?}", decoded.color());
+    let pixels = decoded.to_rgba8();
+    let opaque = pixels.pixels().filter(|p| p[3] == 255).count();
+    assert!(opaque > 0, "the image covers the solid");
+    let colored: Vec<_> = pixels.pixels().filter(|p| p[3] > 0 && !(p[0] == p[1] && p[1] == p[2])).take(4).collect();
+    assert!(colored.is_empty(), "pixels with color in a grayscale image: {colored:?}");
+}
+
 /// PDF and SVG export write one image for a rendered 3D object, and Expand Appearance leaves one
 /// embedded image of the same size in pixels that covers the object.
 #[test]
@@ -358,9 +419,9 @@ fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
         });
         assert_eq!(images.len(), 1, "{what}");
         run(&mut s, "effect.setParams", json!({"index": 0, "item": null, "params": {"render": {"mode": "shaded"}}}));
-        let mut faces: Option<vectorcraft_geom::Rect> = None;
+        let mut faces: Option<craft_geom::Rect> = None;
         drawn(&s).walk(&mut |n| {
-            if let Some(b) = n.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+            if let Some(b) = n.path_data().and_then(craft_geom::PathData::bounds) {
                 faces = Some(faces.map_or(b, |f| f.union(b)));
             }
         });
@@ -373,8 +434,7 @@ fn png_export_matches_the_canvas_and_the_image_takes_the_raster_effect_size() {
 
 /// The page bounds, in whole points, of the pixels the canvas covers in session `s`.
 fn covered(s: &Session) -> (Vec<u8>, [u32; 4]) {
-    let img =
-        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
+    let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0, false);
     let mut b = [u32::MAX, u32::MAX, 0, 0];
     for (i, p) in img.pixels.chunks(4).enumerate() {
         if p[3] > 8 {

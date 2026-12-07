@@ -218,7 +218,7 @@ fn simplify_slider_stays_where_it_opened_while_the_preview_changes_the_bounds() 
     let anchors: Vec<_> = (0..20).map(|i| json!({"x": 30 + i * 15, "y": 100.0 + 20.0 * (std::f64::consts::PI * i as f64 / 19.0).sin()})).collect();
     app.run("path.create", json!({"anchors": anchors})).unwrap();
     app.run("view.setZoom", json!({"zoom": 400})).unwrap();
-    app.view_mut().unwrap().center = vectorcraft_geom::Point::new(172.5, 60.0);
+    app.view_mut().unwrap().center = craft_geom::Point::new(172.5, 60.0);
     let before = app.selection_bounds().unwrap();
     crate::menus::invoke(&mut app, "object.path.simplify", json!({}));
     let opened = strip_slider(&mut app);

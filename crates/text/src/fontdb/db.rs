@@ -1,4 +1,4 @@
-use craft::font_catalog::{Catalog, FontEnv, Limits, Os, Source};
+use craft::font_catalog::{Catalog, FontEnv, Os, Source};
 
 use super::build::make_face;
 use super::cache::{CanonicalNames, GlyphCache};
@@ -58,6 +58,11 @@ impl FontDb {
                     faces.push(Arc::new(f));
                 }
             }
+            // The catalog reads the bytes in place, so font pickers list the bundled faces without a
+            // second copy of them in memory.
+            if let Err(e) = catalog.add_static(data, Source::Bundled) {
+                log::warn!("a bundled font is not in the font catalog: {e}");
+            }
         }
         Self {
             faces: RwLock::new(faces),
@@ -65,7 +70,6 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
-            bundled_cataloged: std::sync::Once::new(),
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -121,19 +125,9 @@ impl FontDb {
     /// The installed fonts this database finds by name, shared with the framework's font menus and
     /// pickers. Its lookups wait for its first scan ([`FontDb::scan_in_background`]).
     ///
-    /// The first call adds the bundled fonts to it as [`Source::Bundled`] faces, so font pickers
-    /// list them. A run that never looks a font up in the catalog, such as exporting a file without
-    /// type, does not hold the catalog's copies of their bytes.
-    // The catalog keeps its own copy of the bytes it is given. Adding the bundled fonts on first use
-    // can go once the catalog takes static bytes without copying them (craft-libs#4888).
+    /// It holds the bundled fonts as [`Source::Bundled`] faces, read from the binary in place, so
+    /// font pickers list them.
     pub fn catalog(&self) -> &Arc<Catalog> {
-        self.bundled_cataloged.call_once(|| {
-            for data in bundled_fonts() {
-                if let Err(e) = self.catalog.add_bytes(data.to_vec(), Source::Bundled, &Limits::default()) {
-                    log::warn!("a bundled font is not in the font catalog: {e}");
-                }
-            }
-        });
         &self.catalog
     }
 
@@ -159,7 +153,7 @@ impl FontDb {
     }
 
     /// [`FontDb::generation`] without a loan's: the database's count and its catalog's.
-    pub(super) fn own_generation(&self) -> u64 {
+    pub(crate) fn own_generation(&self) -> u64 {
         // Both count up from 0, so their sum moves whenever either does.
         self.generation.load(Ordering::Relaxed).wrapping_add(self.catalog.generation())
     }

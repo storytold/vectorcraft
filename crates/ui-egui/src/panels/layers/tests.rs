@@ -976,6 +976,45 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
 }
 
+/// A collapsed row's held-art mark stays legible next to a full selection and inside the hit cell.
+#[test]
+fn a_collapsed_layers_held_art_mark_is_legible_and_distinct() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Color32, Rect, Shape};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 320, "height": 240})).unwrap();
+    app.run("layer.new", json!({"name": "Empty", "color": "#20f1da"})).unwrap();
+    app.run("layer.new", json!({"name": "Full", "color": "#e33acf"})).unwrap();
+    let full = app.run("shape.rectangle", json!({"x": 35, "y": 80, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("layer.new", json!({"name": "Partial", "color": "#e3c33a"})).unwrap();
+    let held = app.run("shape.rectangle", json!({"x": 35, "y": 120, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 35, "height": 25})).unwrap();
+    app.run("select.set", json!({"ids": [full, held]})).unwrap();
+    app.run("ui.layersExpand", json!({"open": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    for pixels_per_point in [1.0, 1.5] {
+        let (shapes, _) = panel.paint_at(pixels_per_point);
+        let cell = |row: &str| panel.rect(&format!("Select art of {row}"));
+        let mark = |cell: Rect, fill| {
+            shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == fill && cell.contains(rect.rect.center()) => Some(rect.rect),
+                _ => None,
+            })
+        };
+        let held_cell = cell("Partial");
+        let full_cell = cell("Full");
+        let held = mark(held_cell, Color32::from_rgb(227, 195, 58)).expect("collapsed partial layer's mark");
+        let full = mark(full_cell, Color32::from_rgb(227, 58, 207)).expect("full selection mark");
+        assert!(held.width() >= 0.75 * full.width(), "the held mark remains easy to see at {pixels_per_point} px/pt");
+        assert!(held.width() < full.width(), "full and partial selection remain visibly different");
+        assert!(held_cell.contains_rect(held) && full_cell.contains_rect(full));
+        assert!(held_cell.width() > full.width() && held_cell.size() == full_cell.size());
+        assert!(mark(cell("Empty"), Color32::from_rgb(32, 241, 218)).is_none());
+    }
+}
+
 /// A layer with no selectable art shows no square, whatever else is selected.
 #[test]
 fn a_layer_without_art_shows_no_square() {
@@ -1578,13 +1617,14 @@ fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     crate::panels::swatches::show(app, ui);
 }
 
-/// The texture of the icon drawn inside `rect`.
-fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> egui::TextureId {
+/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
     shapes
         .iter()
         .find_map(|shape| match shape {
             egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
-                Some(mesh.texture_id)
+                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
             }
             _ => None,
         })

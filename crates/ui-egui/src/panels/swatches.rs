@@ -278,7 +278,7 @@ pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
 }
 
 /// The names of the active document ([`Model::index`]); an empty index without a document.
-fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
+pub(crate) fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
     app.session.active().map_or_else(Default::default, |st| app.ui.swatches_panel.index(&st.doc))
 }
 
@@ -310,7 +310,7 @@ fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<St
 /// The `swatch`'s paint as the panel shows it, and whether it is global and spot. A tint swatch shows its base's kind;
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
 /// `index` holds the names of `d`.
-fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
         Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
@@ -441,8 +441,12 @@ fn apply(app: &mut VectorcraftApp, name: &str, alt: bool) {
     app.run(proxy_cmd(app, alt), params).ok();
 }
 
-/// The panel's body: the proxy, Recent Colors, the browser and the footer.
-fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// The swatches a row of the grid holds in a Fill/Stroke chip popover, which takes its width from its content.
+const POPOVER_COLUMNS: u16 = 8;
+
+/// The panel's body: the proxy, Recent Colors, the browser and the footer. `columns` is the grid's width in swatches
+/// where the body takes its width from its content (a popover); 0 where it is given its width (the panel).
+fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if app.session.active().is_none() {
         super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
@@ -523,6 +527,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .select(SelectMode::Multi)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
+                .columns(columns)
                 .footer(None);
             ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
         })
@@ -978,7 +983,7 @@ fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterO
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    body(app, ui);
+    body(app, ui, 0);
 }
 
 /// The color group selected alone in the panel (what Color Group Options opens on), if any.
@@ -1051,9 +1056,10 @@ const KEEPS_GROUPS: &[&str] = &[
 ];
 
 /// The panel in a Fill/Stroke chip popover (the Control bar's and Properties'): the same body, under the popover's own
-/// scope so it can be open beside the panel.
+/// scope so it can be open beside the panel. The grid is [`POPOVER_COLUMNS`] swatches wide, so the popover is as tall
+/// as its swatches at that width and scrolls only when they need more room than the window has.
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
-    body(app, ui);
+    body(app, ui, POPOVER_COLUMNS);
 }
 
 #[cfg(test)]
