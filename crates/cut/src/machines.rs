@@ -123,6 +123,7 @@ pub fn machine(id: &str) -> Option<&'static Machine> {
 const HPGL_GPGL: &[Language] = &[Language::Hpgl, Language::Gpgl];
 const GPGL: &[Language] = &[Language::Gpgl];
 const HPGL: &[Language] = &[Language::Hpgl];
+const DMPL: &[Language] = &[Language::Dmpl];
 const LEGACY: &[Language] = &[Language::Silhouette(Generation::Legacy)];
 const CAMEO3: &[Language] = &[Language::Silhouette(Generation::Cameo3)];
 const CAMEO4: &[Language] = &[Language::Silhouette(Generation::Cameo4)];
@@ -185,7 +186,7 @@ const fn silhouette(
 }
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 21] = [
+pub static MACHINES: [Machine; 22] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
@@ -213,6 +214,20 @@ pub static MACHINES: [Machine; 21] = [
         usb: None,
         verified: false,
         notes: "Any GP-GL cutter at 0.1 mm steps. Speed 1 to 10 is a share of the machine's top speed; force is set on its panel. Give the loaded media's size.",
+    },
+    Machine {
+        id: "generic-dmpl",
+        name: "Generic DMPL cutter",
+        languages: DMPL,
+        media_width_mm: None,
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE_PEN,
+        usb: None,
+        verified: false,
+        notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked against a published manual: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
     },
     graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 484.0),
     graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 712.0),

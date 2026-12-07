@@ -188,6 +188,8 @@ pub enum Language {
     /// HP-GL (`IN`, `SP`, `PU`, `PD`), 40 units to the millimeter, y up.
     #[default]
     Hpgl,
+    /// DMPL (`EC1`, `U`, `D`), 0.001 in steps, y up.
+    Dmpl,
     /// GP-GL (`M`, `D`), 0.1 mm steps, each command followed by ETX.
     Gpgl,
     /// The GP-GL dialect of Silhouette cutters, 0.05 mm steps, with its setup preamble.
@@ -195,13 +197,20 @@ pub enum Language {
 }
 
 impl Language {
-    pub const ALL: [Self; 5] =
-        [Self::Hpgl, Self::Gpgl, Self::Silhouette(Generation::Legacy), Self::Silhouette(Generation::Cameo3), Self::Silhouette(Generation::Cameo4)];
+    pub const ALL: [Self; 6] = [
+        Self::Hpgl,
+        Self::Dmpl,
+        Self::Gpgl,
+        Self::Silhouette(Generation::Legacy),
+        Self::Silhouette(Generation::Cameo3),
+        Self::Silhouette(Generation::Cameo4),
+    ];
 
     /// The `language` param value.
     pub fn id(self) -> &'static str {
         match self {
             Self::Hpgl => "hpgl",
+            Self::Dmpl => "dmpl",
             Self::Gpgl => "gpgl",
             Self::Silhouette(Generation::Legacy) => "silhouetteLegacy",
             Self::Silhouette(Generation::Cameo3) => "silhouetteCameo3",
@@ -218,6 +227,7 @@ impl Language {
     pub fn name(self) -> &'static str {
         match self {
             Self::Hpgl => "HP-GL",
+            Self::Dmpl => "DMPL",
             Self::Gpgl => "GP-GL",
             Self::Silhouette(Generation::Legacy) => "GP-GL, Silhouette",
             Self::Silhouette(Generation::Cameo3) => "GP-GL, Silhouette CAMEO 3",
@@ -229,6 +239,7 @@ impl Language {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Hpgl => "plt",
+            Self::Dmpl => "dmpl",
             Self::Gpgl | Self::Silhouette(_) => "gpgl",
         }
     }
@@ -242,6 +253,7 @@ impl Language {
     fn units_per_mm(self) -> f64 {
         match self {
             Self::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
+            Self::Dmpl => craft_plotter::dmpl::UNITS_PER_MM,
             Self::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
             Self::Silhouette(_) => silhouette::SU_PER_MM,
         }
@@ -249,7 +261,7 @@ impl Language {
 
     /// Whether the program sets the tool's speed.
     pub fn sets_speed(self) -> bool {
-        !matches!(self, Self::Hpgl)
+        matches!(self, Self::Gpgl | Self::Silhouette(_))
     }
 
     /// Whether the program sets the tool's force.
@@ -301,24 +313,25 @@ pub struct Plan {
 
 impl Plan {
     /// The head-up move `language` starts the job with, media mm: from the program's origin to the
-    /// start of the first path. HP-GL's origin is the bottom-left corner that [`encode`] measures
-    /// `y` up from; GP-GL's, and the Silhouette dialect's, is the media's top-left corner, less the
-    /// job's origin offsets, which craft-plotter adds to every point. In a print-and-cut job the
-    /// Silhouette dialect's origin is the first registration mark, which the machine measures from
-    /// once it has found the marks.
+    /// start of the first path. The origin of HP-GL and DMPL is the bottom-left corner that
+    /// [`encode`] measures `y` up from; GP-GL's, and the Silhouette dialect's, is the media's
+    /// top-left corner, less the job's origin offsets, which craft-plotter adds to every point. In a
+    /// print-and-cut job the Silhouette dialect's origin is the first registration mark, which the
+    /// machine measures from once it has found the marks.
     pub fn opening_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let first = *self.toolpaths.iter().find_map(|p| p.first())?;
         let job = &self.job;
         let origin = match language {
-            Language::Hpgl => (0.0, self.hpgl_bottom_mm()),
+            Language::Hpgl | Language::Dmpl => (0.0, self.y_up_bottom_mm()),
             Language::Gpgl | Language::Silhouette(_) => (-job.origin_right_mm, -job.origin_down_mm),
         };
         Some([origin, first])
     }
 
-    /// The head-up move `language` ends the job with, media mm: GP-GL and the Silhouette dialect
-    /// park the head below the cut at the media's left edge, as craft-plotter writes it. HP-GL lifts
-    /// the head where the last path ends, so it has none.
+    /// The head-up move `language` ends the job with, media mm: DMPL returns the head to its
+    /// bottom-left origin, and GP-GL and the Silhouette dialect park the head below the cut at the
+    /// media's left edge, as craft-plotter writes them. HP-GL lifts the head where the last path
+    /// ends, so it has none.
     pub fn closing_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let end = *self.toolpaths.iter().rev().find_map(|p| p.last())?;
         let job = &self.job;
@@ -326,6 +339,7 @@ impl Plan {
         // and the box's bottom plus the offset and the end feed, which GP-GL keeps from going negative.
         let end_feed_mm = match language {
             Language::Hpgl => return None,
+            Language::Dmpl => return Some([end, (0.0, self.y_up_bottom_mm())]),
             Language::Gpgl => job.end_feed_mm.max(0.0),
             Language::Silhouette(_) => job.end_feed_mm,
         };
@@ -344,9 +358,9 @@ impl Plan {
         length(self.opening_move(language)) + self.travel_length_mm + length(self.closing_move(language))
     }
 
-    /// The media `y` HP-GL measures up from, mm: the media's length when the plan has it, else the
-    /// lowest point the cut reaches.
-    fn hpgl_bottom_mm(&self) -> f64 {
+    /// The media `y` HP-GL and DMPL measure up from, mm: the media's length when the plan has it,
+    /// else the lowest point the cut reaches.
+    fn y_up_bottom_mm(&self) -> f64 {
         self.media_length_mm.unwrap_or(self.bounds_mm[3])
     }
 
@@ -480,17 +494,17 @@ fn on_page(paths: &[Vec<kurbo::Point>], page: &PrintAndCut) -> Result<layout::Pl
 
 /// The program that cuts `plan`, in its language, and any warnings added by the encoding.
 ///
-/// HP-GL is `y` up: its `y` is measured up from the media's bottom edge when the plan has the
-/// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
-/// edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces a cutting
-/// region of the media's size, or of the cut's reach where the plan has no media size.
+/// HP-GL and DMPL are `y` up: their `y` is measured up from the media's bottom edge when the plan
+/// has the media's length, else from the lowest point the cut reaches, and their `x` from the
+/// media's left edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces
+/// a cutting region of the media's size, or of the cut's reach where the plan has no media size.
 ///
 /// With registration marks, the region also reaches the printed marks, and the program searches for
 /// them after the setup ([`wait_at_byte`]).
 ///
 /// An error when a coordinate, rounded to the language's units, falls outside the media. A
-/// print-and-cut plan is refused in HP-GL and plain GP-GL, which have no command that makes the
-/// machine search for the marks.
+/// print-and-cut plan is refused in HP-GL, DMPL and plain GP-GL, which have no command that makes
+/// the machine search for the marks.
 pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     if plan.marks.is_some() && !matches!(plan.language, Language::Silhouette(_)) {
         return Err(Error::Invalid(format!(
@@ -501,6 +515,12 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     check_rounded(plan)?;
     match plan.language {
         Language::Hpgl => Ok(hpgl(plan)),
+        Language::Dmpl => {
+            // craft-plotter puts the cut's lowest point `origin_down_mm` above the device origin:
+            // that far up from the bottom edge HP-GL measures from too.
+            let job = craft_plotter::Job { origin_down_mm: plan.y_up_bottom_mm() - plan.bounds_mm[3], ..plan.job.clone() };
+            Ok((craft_plotter::dmpl::encode(&job)?, Vec::new()))
+        }
         Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
         Language::Silhouette(generation) => {
             let (area_right_mm, area_down_mm) = silhouette_area(plan)?;
@@ -565,24 +585,24 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 }
 
 /// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
-/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. Each
-/// coordinate is multiplied by the units to the millimeter and rounded, as the writers do. GP-GL and
-/// the Silhouette dialect add the job's origin offsets to every point first, as craft-plotter writes
-/// them; [`hpgl`] does not use them. A print-and-cut plan's coordinates are rounded from the first
-/// mark, then placed on the page.
+/// outside the media. HP-GL and DMPL round `y` measured up from the bottom edge [`hpgl`] and the
+/// DMPL job use. Each coordinate is multiplied by the units to the millimeter and rounded, as the
+/// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
+/// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. A print-and-cut plan's
+/// coordinates are rounded from the first mark, then placed on the page.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
     let (right, down) = match plan.language {
-        Language::Hpgl => (0.0, 0.0),
+        Language::Hpgl | Language::Dmpl => (0.0, 0.0),
         Language::Gpgl | Language::Silhouette(_) => (plan.job.origin_right_mm, plan.job.origin_down_mm),
     };
     let [x0, y0, x1, y1] = plan.bounds_mm;
     let [x0, y0, x1, y1] = [x0 + right, y0 + down, x1 + right, y1 + down];
     let (top, bottom) = match plan.language {
-        // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
-        // the width is checked.
-        Language::Hpgl => match plan.media_length_mm {
+        // Without the media's length, HP-GL and DMPL measure up from the cut's own bottom edge,
+        // and only the width is checked.
+        Language::Hpgl | Language::Dmpl => match plan.media_length_mm {
             Some(from) => (from - q(from - y0), from - q(from - y1)),
             None => (y0, y1),
         },
@@ -600,7 +620,7 @@ fn hpgl(plan: &Plan) -> (Program, Vec<String>) {
     const CLASSIC_RANGE: RangeInclusive<i64> = -32_768..=32_767;
     const PAST_CLASSIC_RANGE: &str =
         "the job has coordinates past 32,767 plotter units (about 819 mm) from the origin, which older HP-GL devices may not read";
-    let bottom = plan.hpgl_bottom_mm();
+    let bottom = plan.y_up_bottom_mm();
     let unit = |mm: f64| (mm * craft_plotter::hpgl::UNITS_PER_MM).round() as i64;
     let mut past_classic_range = false;
     let mut at = |&(x, y): &(f64, f64)| {
