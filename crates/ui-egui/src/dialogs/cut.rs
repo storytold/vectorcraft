@@ -271,6 +271,8 @@ pub(crate) struct Open {
     machine: Option<String>,
     /// The tool settings the fields held when `machine` was last checked ([`sync_machine`]).
     tools: DialogFields,
+    /// The fields a `ui.dialog.set` request wrote since `machine` was last checked ([`note_set`]).
+    written: Vec<String>,
     /// The send that runs, if one does.
     sending: Option<Sending>,
 }
@@ -532,7 +534,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None });
+    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, written: Vec::new(), sending: None });
     Ok(Value::Null)
 }
 
@@ -767,13 +769,15 @@ fn show_sending(app: &mut VectorcraftApp) {
     }
     let warnings = std::mem::take(&mut sending.warnings);
     let file = sending.file.take();
+    // The bytes known to have gone out before a send failed: the write that failed may have taken more.
+    let (done, total) = sending.control.progress();
     if let Some(open) = app.cut_dialog.as_mut() {
         open.sending = None;
     }
     set_field(app, SENDING, None);
     let mut sent = match result {
         Ok(bytes) => json!({"ok": true, "bytes": bytes, "warnings": warnings}),
-        Err(message) => json!({"ok": false, "message": message, "warnings": warnings}),
+        Err(message) => json!({"ok": false, "message": message, "sent": done, "total": total, "warnings": warnings}),
     };
     if let Some(file) = file {
         sent["file"] = json!(file);
@@ -816,8 +820,9 @@ fn tools_of(fields: &DialogFields) -> DialogFields {
 }
 
 /// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
-/// open dialog, and whether one was. A tool setting changed since the last call, in the same
-/// request as the machine, is kept.
+/// open dialog, and whether one was. A tool setting changed since the last call, or written by a
+/// `ui.dialog.set` request since then even with the value it had, in the same request as the
+/// machine, is kept.
 fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
     let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
@@ -829,7 +834,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
         let probe = DialogFields::from_pairs([("machine", id.as_str())]);
         let loaded = form::fields_of(&rows(&catalog, &probe), &json);
         for key in TOOL_KEYS {
-            if out.get(key) != open.tools.get(key) {
+            if out.get(key) != open.tools.get(key) || open.written.iter().any(|w| w == key) {
                 continue;
             }
             let value = loaded.get(key).cloned();
@@ -845,8 +850,22 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
     if let Some(open) = app.cut_dialog.as_mut() {
         open.machine = machine;
         open.tools = tools_of(&out);
+        open.written.clear();
     }
     (out, chosen)
+}
+
+/// Notes the fields a `ui.dialog.set` request (`params`) wrote, when it wrote to the open Cut
+/// dialog, so that a tool setting given with a machine is kept even when it equals the value the
+/// field held ([`synced`]).
+pub(crate) fn note_set(app: &mut VectorcraftApp, params: &Value) {
+    let Some(dialogs) = app.dialogs() else { return };
+    if !dialogs.with(|host| craft::automation::dialogs::dialog_id(host, params)).is_ok_and(|id| id == dialog_id(KIND)) {
+        return;
+    }
+    let Some(open) = app.cut_dialog.as_mut() else { return };
+    let named = params["fields"].as_array().map_or_else(|| vec![&params["field"]], |list| list.iter().map(|f| &f["field"]).collect());
+    open.written.extend(named.into_iter().filter_map(Value::as_str).map(str::to_string));
 }
 
 /// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
@@ -1075,6 +1094,9 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, pre
         } else {
             let message = crate::i18n::message(crate::i18n::current(), s["message"].as_str().unwrap_or_default());
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
+            if let Some(partial) = partial_text(s) {
+                Notice::new(Tone::Warn, partial).layout(NoticeLayout::Inline).show(ui);
+            }
         }
         for warning in s["warnings"].as_array().into_iter().flatten().filter(|w| !previewed.contains(w)).filter_map(Value::as_str) {
             Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
@@ -1090,6 +1112,17 @@ fn sent_text(s: &Value) -> String {
         Some(file) => crate::i18n::fmt(tl!("Wrote {bytes} bytes to {file}."), &[("bytes", &bytes), ("file", file)]),
         None => crate::i18n::fmt(tl!("Sent {bytes} bytes to the cutter."), &[("bytes", &bytes)]),
     }
+}
+
+/// How far a send that failed (`s`, the `__sent` field) got, when some of the job had gone out: a
+/// lower bound, as the write that failed may have taken more.
+fn partial_text(s: &Value) -> Option<String> {
+    let sent = s["sent"].as_u64().filter(|&n| n > 0)?.to_string();
+    let total = s["total"].as_u64().unwrap_or(0).to_string();
+    Some(crate::i18n::fmt(
+        tl!("At least {sent} of {total} bytes had gone out before the send failed; the cutter may still cut what it received."),
+        &[("sent", &sent), ("total", &total)],
+    ))
 }
 
 /// The toolpaths of `cut.preview`'s reply `p` in `rect`: the media (or the cut's box when the reply has no media

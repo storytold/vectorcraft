@@ -1,5 +1,5 @@
 //! Tests for the ports a cut job is sent through, on what this computer has without a cutter: a
-//! file and a local socket.
+//! file, a local socket and, on Linux, a pseudo-terminal.
 
 use super::*;
 
@@ -204,4 +204,41 @@ fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
     let same = OpenOptions::new().write(true).open(&path).unwrap();
     assert_eq!(by_path.opened(&same).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_hard_link_to_a_file_in_use_is_refused() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
+    std::fs::write(&path, b"").unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    assert_eq!(path_identity(&path), path_identity(&hard));
+    assert!(path_identity(&path).is_some());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let second = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(second, Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A serial port on a pseudo-terminal, as a cutter on a USB serial adapter shows up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
+    use serialport::SerialPort as _;
+
+    let (_cutter, terminal) = serialport::TTYPort::pair().unwrap();
+    let path = terminal.name().unwrap();
+    let mut port = Connection::Serial { path: path.clone(), baud: 9600 }.open().unwrap();
+    port.write_all(b"IN;").unwrap();
+    // After a chunk has gone out, another program still cannot open the port, and a send to it
+    // as a file waits for this one.
+    let other = OpenOptions::new().read(true).write(true).open(&path).map(drop).map_err(|e| e.raw_os_error());
+    assert_eq!(other, Err(Some(16)), "EBUSY");
+    assert_eq!(InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
+    port.close().unwrap();
+    drop(port);
+    let as_file = Connection::File { path: PathBuf::from(&path) }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(as_file, Ok(()));
 }

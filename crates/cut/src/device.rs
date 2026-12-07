@@ -67,8 +67,11 @@ impl Connection {
             Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
             Self::Serial { path, baud } => {
                 check_baud(*baud)?;
+                // Held until the port and a drain still running on it have ended, as a file send's
+                // claim is: a send to the same device as a file waits for it, and the other way round.
+                let busy = Arc::new(InUse::claim(Path::new(path))?);
                 let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
-                Ok(Box::new(SerialPort { port: Some(port) }))
+                Ok(Box::new(SerialPort { port: Some(port), busy: Some(busy) }))
             }
             Self::Network { address } => {
                 let addresses = socket_addresses(address)?;
@@ -89,14 +92,16 @@ impl Connection {
                 // is written over, from the first write on, so that a job refused before then
                 // leaves it as it was.
                 let path = path.clone();
-                let (file, regular, busy) = bounded(WRITE_TIMEOUT, move || {
+                let (file, write_over, busy) = bounded(WRITE_TIMEOUT, move || {
                     let busy = Arc::new(InUse::claim(&path)?);
                     let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
                     let file = OpenOptions::new().write(true).create(regular).open(&path)?;
                     busy.opened(&file)?;
-                    Ok((file, regular, busy))
+                    // The file opened decides, should the path have changed kind since it was looked at.
+                    let write_over = file.metadata()?.is_file();
+                    Ok((file, write_over, busy))
                 })?;
-                Ok(Box::new(FilePort { file: Some(file), write_over: regular, busy: Some(busy) }))
+                Ok(Box::new(FilePort { file: Some(file), write_over, busy: Some(busy) }))
             }
         }
     }
@@ -128,7 +133,7 @@ impl Target {
             let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             Some(std::fs::canonicalize(folder).ok()?.join(path.file_name()?))
         });
-        Self { path: resolved.unwrap_or_else(|| path.to_path_buf()), file: std::fs::metadata(path).ok().as_ref().and_then(identity) }
+        Self { path: resolved.unwrap_or_else(|| path.to_path_buf()), file: path_identity(path) }
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -136,15 +141,46 @@ impl Target {
     }
 }
 
-/// The device and inode of a file, where the system gives them.
+/// The device and inode of the file at `path`, where the system gives them.
 #[cfg(unix)]
-fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
-    Some((meta.dev(), meta.ino()))
+    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
-fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+/// The device and inode of `file`, where the system gives them.
+#[cfg(unix)]
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// The volume serial number and file index of the regular file at `path`, which two hard links to
+/// one file share. Only a regular file is opened for them, and with no read or write access, so
+/// that looking up a device such as a serial port does not open it.
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    file_identity(&OpenOptions::new().access_mode(0).open(path).ok()?)
+}
+
+/// The volume serial number and file index of `file`, where the system gives them.
+#[cfg(windows)]
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    let info = winapi_util::file::information(file).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_: &File) -> Option<(u64, u64)> {
     None
 }
 
@@ -170,7 +206,7 @@ impl InUse {
     /// another claim holds that file: two paths that were not files yet, such as a dangling link
     /// and the file it names, can lead to one file once it is made.
     fn opened(&self, file: &File) -> io::Result<()> {
-        let Some(id) = file.metadata().ok().as_ref().and_then(identity) else { return Ok(()) };
+        let Some(id) = file_identity(file) else { return Ok(()) };
         let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
         if held.iter().any(|(c, t)| *c != self.0 && t.file == Some(id)) {
             return Err(busy("file or device"));
@@ -391,18 +427,41 @@ impl Port for UsbPort {
 
 struct SerialPort {
     port: Option<Box<dyn serialport::SerialPort>>,
+    /// The device's claim, shared with a drain still running on it; `None` once closed.
+    busy: Option<Arc<InUse>>,
+}
+
+impl SerialPort {
+    /// Waits, at most [`WRITE_TIMEOUT`], for what the port holds queued to go out: a port that
+    /// stopped sending fails the send instead of holding it, and Cancel Send, for good. The port
+    /// itself goes to the wait and comes back, as dropping a copy of it would end its exclusive use
+    /// on Linux. A port that fails or is still held up is closed here; a drain still running keeps
+    /// it, and the device's claim, until the system returns.
+    fn drain(&mut self) -> io::Result<()> {
+        let mut port = self.port.take().ok_or_else(closed)?;
+        let held = self.busy.clone();
+        let drained = bounded(WRITE_TIMEOUT, move || {
+            let flushed = port.flush();
+            Ok((port, flushed, held))
+        });
+        match drained {
+            Ok((port, Ok(()), _)) => {
+                self.port = Some(port);
+                Ok(())
+            }
+            Ok((_, Err(e), _)) | Err(e) => {
+                self.busy = None;
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Port for SerialPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let port = self.port.as_mut().ok_or_else(closed)?;
         port.write_all(bytes)?;
-        let drained = drain_output(port.as_ref());
-        if drained.is_err() {
-            // A drain still held up keeps its own copy of the port; this one is closed now.
-            self.port = None;
-        }
-        drained
+        self.drain()
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let port = self.port.as_mut().ok_or_else(closed)?;
@@ -412,16 +471,15 @@ impl Port for SerialPort {
         self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
     }
     fn close(&mut self) -> io::Result<()> {
-        let Some(port) = self.port.take() else { return Ok(()) };
-        drain_output(port.as_ref())
+        if self.port.is_none() {
+            return Ok(());
+        }
+        let drained = self.drain();
+        // The port is closed before its claim is let go.
+        self.port = None;
+        self.busy = None;
+        drained
     }
-}
-
-/// Waits, at most [`WRITE_TIMEOUT`], for what `port` holds queued to go out: a port that stopped
-/// sending fails the send instead of holding it, and Cancel Send, for good.
-fn drain_output(port: &dyn serialport::SerialPort) -> io::Result<()> {
-    let mut copy = port.try_clone().map_err(io::Error::from)?;
-    bounded(WRITE_TIMEOUT, move || copy.flush())
 }
 
 struct NetworkPort {

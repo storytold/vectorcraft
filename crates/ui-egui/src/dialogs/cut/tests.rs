@@ -243,6 +243,44 @@ fn ok_with_a_machine_chosen_in_the_same_request_uses_that_machine_s_tool_setting
 }
 
 #[test]
+fn a_speed_set_with_a_machine_is_kept_even_when_it_equals_the_speed_before() {
+    for (speed, want) in [(Some(4), 4), (None, 6)] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "generic-gpgl", "presets": {
+            "generic-gpgl": {"toolSpeed": 4},
+            "graphtec-ce8000-60": {"toolSpeed": 6},
+        }});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        assert_eq!(fields(&app).int("toolSpeed"), Some(4));
+        // One request chooses the CE8000-60 and, or not, gives the speed the field already holds.
+        let mut list = vec![json!({"field": "machine", "value": "graphtec-ce8000-60"})];
+        if let Some(speed) = speed {
+            list.push(json!({"field": "toolSpeed", "value": speed}));
+        }
+        let ctx = app.ui_ctx.clone().unwrap();
+        let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": list}));
+        let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.set answered later") };
+        assert_eq!(r["ok"], true, "{r}");
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        assert_eq!(fields(&app).int("toolSpeed"), Some(want), "{speed:?}");
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolSpeed"], want, "{speed:?}");
+    }
+}
+
+#[test]
+fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
+    let failed = json!({"ok": false, "message": "the cutter stopped answering", "sent": 512, "total": 2048});
+    assert_eq!(
+        partial_text(&failed).as_deref(),
+        Some("At least 512 of 2048 bytes had gone out before the send failed; the cutter may still cut what it received.")
+    );
+    assert_eq!(partial_text(&json!({"ok": false, "message": "refused", "sent": 0, "total": 2048})), None);
+}
+
+#[test]
 fn a_machine_chosen_before_the_first_frame_loads_its_own_settings() {
     let mut app = app();
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
@@ -582,6 +620,10 @@ fn send_reports_a_missing_value_or_a_connection_that_fails() {
     let refused = sent(&app.borrow());
     assert_eq!(refused["ok"], false);
     assert!(refused["message"].as_str().is_some_and(|m| m.contains("could not open the connection")), "{refused}");
+    // The failure keeps how far the send got: nothing went out.
+    assert_eq!(refused["sent"], 0, "{refused}");
+    assert!(refused["total"].as_u64().is_some(), "{refused}");
+    assert_eq!(partial_text(&refused), None);
     // The file the document was read from, when reading it left things out, is not written over.
     let dir = vectorcraft_testkit::TempDir::new("cut-send-lossy-source");
     let source = dir.join("art.eps");
