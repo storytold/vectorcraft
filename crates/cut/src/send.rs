@@ -33,6 +33,11 @@ pub trait Port {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// Reads what arrives within the port's read timeout into `buf`; 0 when nothing came.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    /// Drops what has arrived and not been read, without waiting: a reply to an earlier status
+    /// query that came after its read timed out.
+    fn discard_input(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// Whether the other end can answer a status query. A file cannot.
     fn answers(&self) -> bool {
         true
@@ -51,6 +56,9 @@ impl<P: Port + ?Sized> Port for Box<P> {
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         (**self).read(buf)
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        (**self).discard_input()
     }
     fn answers(&self) -> bool {
         (**self).answers()
@@ -113,7 +121,9 @@ impl Control {
         Stage::ALL.get(usize::from(self.stage.load(Ordering::SeqCst))).copied().unwrap_or_default()
     }
 
-    /// The program bytes written so far, and the program's length.
+    /// The program bytes written so far, and the program's length. After a write fails, the count
+    /// is a lower bound: it leaves out the piece whose write failed, part of which the port may
+    /// have taken.
     pub fn progress(&self) -> (usize, usize) {
         (self.sent.load(Ordering::SeqCst), self.total.load(Ordering::SeqCst))
     }
@@ -209,6 +219,8 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
         if control.canceled() {
             return Err(SendError::Canceled);
         }
+        // A reply that comes after its read timed out would otherwise be read as this query's.
+        port.discard_input().map_err(SendError::Read)?;
         port.write_all(silhouette::STATUS_QUERY.as_bytes()).map_err(SendError::Write)?;
         let n = read_reply(port, &mut reply).map_err(SendError::Read)?;
         // A read that timed out has waited already.

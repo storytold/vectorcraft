@@ -10,6 +10,7 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use nusb::MaybeFuture as _;
@@ -27,7 +28,7 @@ pub const NETWORK_PORT: u16 = 9100;
 pub const BAUDS: RangeInclusive<u32> = 300..=921_600;
 /// How long a read waits for a reply.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a write may take before it fails.
+/// How long a write, or opening a file or device, may take before it fails.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting to a network address may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,8 +78,11 @@ impl Connection {
                 }
                 // A device file is opened as it is; a regular file is written over, from the first
                 // write on, so that a job refused before then leaves it as it was.
-                let regular = std::fs::metadata(path).map_or(true, |m| m.is_file());
-                let file = OpenOptions::new().write(true).create(regular).open(path)?;
+                let path = path.clone();
+                let (file, regular) = bounded(WRITE_TIMEOUT, move || {
+                    let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
+                    Ok((OpenOptions::new().write(true).create(regular).open(&path)?, regular))
+                })?;
                 Ok(Box::new(FilePort { file: Some(file), write_over: regular }))
             }
         }
@@ -87,6 +91,22 @@ impl Connection {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
+}
+
+/// Runs `io` on a thread of its own and waits at most `limit` for it: a file or device that does
+/// not take a job fails the send with [`io::ErrorKind::TimedOut`]. The thread is left to finish on
+/// its own, holding its copy of the file until the system returns.
+fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    let (tell, done) = mpsc::channel();
+    std::thread::Builder::new().name("vectorcraft-cut-file".into()).spawn(move || {
+        // The send may have stopped waiting, and the receiver with it.
+        let _ = tell.send(io());
+    })?;
+    match done.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "the file or device did not take the job in time")),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("writing to the file or device stopped")),
+    }
 }
 
 fn check_baud(baud: u32) -> io::Result<()> {
@@ -101,8 +121,10 @@ pub fn socket_addresses(address: &str) -> io::Result<Vec<SocketAddr>> {
         return Err(invalid("no network address was given"));
     }
     let resolve = |a: &str| a.to_socket_addrs().map(Iterator::collect::<Vec<_>>).unwrap_or_default();
-    // An IPv6 address without brackets holds colons but no port.
-    let bare = !address.contains(':') || (address.matches(':').count() > 1 && !address.starts_with('['));
+    // An IPv6 address without brackets holds colons but no port, and one in brackets with nothing
+    // after them has no port either.
+    let bracketed_alone = address.starts_with('[') && address.ends_with(']');
+    let bare = !address.contains(':') || (address.matches(':').count() > 1 && !address.starts_with('[')) || bracketed_alone;
     let found = if bare { resolve(&format!("{}:{NETWORK_PORT}", bracketed(address))) } else { resolve(address) };
     if found.is_empty() { Err(invalid("the network address is not a host or a host:port")) } else { Ok(found) }
 }
@@ -120,7 +142,7 @@ fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
 }
 
 fn bracketed(host: &str) -> String {
-    if host.contains(':') { format!("[{host}]") } else { host.to_string() }
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
 }
 
 /// The USB cutters connected, of [`USB_VENDOR`].
@@ -189,6 +211,12 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "the connection is closed")
 }
 
+/// Reads with `read` until it reads nothing.
+fn drain(mut read: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
+    while read()? > 0 {}
+    Ok(())
+}
+
 /// A read that timed out reads nothing.
 fn timed_out_is_empty(read: io::Result<usize>) -> io::Result<usize> {
     match read {
@@ -206,6 +234,14 @@ impl Port for UsbPort {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (_, reader) = self.pipes()?;
         timed_out_is_empty(reader.read(buf))
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        let (_, reader) = self.pipes()?;
+        reader.set_read_timeout(Duration::ZERO);
+        let mut buf = [0u8; USB_BUFFER];
+        let drained = drain(|| timed_out_is_empty(reader.read(&mut buf)));
+        reader.set_read_timeout(READ_TIMEOUT);
+        drained
     }
     fn close(&mut self) -> io::Result<()> {
         let Some((mut writer, reader)) = self.pipes.take() else { return Ok(()) };
@@ -229,6 +265,9 @@ impl Port for SerialPort {
         let port = self.port.as_mut().ok_or_else(closed)?;
         timed_out_is_empty(port.read(buf))
     }
+    fn discard_input(&mut self) -> io::Result<()> {
+        self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
+    }
     fn close(&mut self) -> io::Result<()> {
         let Some(mut port) = self.port.take() else { return Ok(()) };
         port.flush()
@@ -247,6 +286,14 @@ impl Port for NetworkPort {
         let stream = self.stream.as_mut().ok_or_else(closed)?;
         timed_out_is_empty(stream.read(buf))
     }
+    fn discard_input(&mut self) -> io::Result<()> {
+        let stream = self.stream.as_mut().ok_or_else(closed)?;
+        stream.set_nonblocking(true)?;
+        let mut buf = [0u8; 512];
+        let drained = drain(|| timed_out_is_empty(stream.read(&mut buf)));
+        let blocking = stream.set_nonblocking(false);
+        drained.and(blocking)
+    }
     fn close(&mut self) -> io::Result<()> {
         let Some(stream) = self.stream.take() else { return Ok(()) };
         match stream.shutdown(Shutdown::Both) {
@@ -264,11 +311,20 @@ struct FilePort {
 
 impl Port for FilePort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let file = self.file.as_mut().ok_or_else(closed)?;
-        if std::mem::take(&mut self.write_over) {
-            file.set_len(0)?;
+        let mut file = self.file.as_ref().ok_or_else(closed)?.try_clone()?;
+        let write_over = std::mem::take(&mut self.write_over);
+        let bytes = bytes.to_vec();
+        let written = bounded(WRITE_TIMEOUT, move || {
+            if write_over {
+                file.set_len(0)?;
+            }
+            file.write_all(&bytes)
+        });
+        if written.is_err() {
+            // A write still held up keeps its own copy of the file; this one is closed now.
+            self.file = None;
         }
-        file.write_all(bytes)
+        written
     }
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
         Ok(0)

@@ -27,6 +27,10 @@ struct Mock {
     files: bool,
     /// Cancels this control after its first write.
     cancel_after_write: Option<std::sync::Arc<Control>>,
+    /// A reply that arrives after the first read that times out, and waits to be read.
+    late: Option<&'static [u8]>,
+    /// What has arrived and not been read.
+    arrived: Option<&'static [u8]>,
 }
 
 impl Mock {
@@ -61,9 +65,16 @@ impl Port for &mut Mock {
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.events.push(Event::Read);
-        let reply = self.replies.pop_front().or(self.forever).unwrap_or_default();
+        let reply = self.arrived.take().or_else(|| self.replies.pop_front()).or(self.forever).unwrap_or_default();
+        if reply.is_empty() {
+            self.arrived = self.late.take();
+        }
         buf[..reply.len()].copy_from_slice(reply);
         Ok(reply.len())
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        self.arrived = None;
+        Ok(())
     }
     fn answers(&self) -> bool {
         !self.files
@@ -173,6 +184,17 @@ fn a_status_reply_in_pieces_is_read_whole_before_the_next_query() {
         Event::Closed,
     ];
     assert_eq!(port.events, expected);
+}
+
+#[test]
+fn a_late_reply_to_an_earlier_status_query_does_not_end_the_wait() {
+    let program = marked(None);
+    let control = Control::default();
+    // The first query's read times out and its Ready arrives after; the next query finds the
+    // machine still moving, and the one after that finds it ready.
+    let mut port = Mock { late: Some(READY), ..Mock::answering(&[b"", b"    1\x03", READY]) };
+    send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control).unwrap();
+    assert_eq!(port.writes(), [INIT, STATUS, STATUS, STATUS, program.to_stream().as_slice()]);
 }
 
 #[test]

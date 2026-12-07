@@ -13,6 +13,7 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
     assert_eq!(socket_addresses(" 127.0.0.1:4000 ").unwrap(), [one("127.0.0.1:4000")]);
     assert_eq!(socket_addresses("::1").unwrap(), [one("[::1]:9100")]);
     assert_eq!(socket_addresses("[::1]:4000").unwrap(), [one("[::1]:4000")]);
+    assert_eq!(socket_addresses("[::1]").unwrap(), [one("[::1]:9100")]);
     assert!(socket_addresses("").is_err());
     assert!(socket_addresses("127.0.0.1:port").is_err());
 }
@@ -53,6 +54,41 @@ fn a_file_port_writes_over_the_file_and_answers_nothing() {
     port.close().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"IN;PU;");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_or_device_that_does_not_take_the_job_fails_instead_of_holding_the_send() {
+    // The write is held until `release` is dropped, after the wait for it has ended.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let stuck = bounded(Duration::from_millis(1), move || {
+        let _ = held.recv();
+        Ok(())
+    });
+    assert_eq!(stuck.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+    drop(release);
+    assert_eq!(bounded(WRITE_TIMEOUT, || Ok(7)).unwrap(), 7);
+}
+
+#[test]
+fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.write_all(b"late\x03").unwrap();
+    // The handshake: the late reply has arrived before it is discarded.
+    let mut first = [0u8; 1];
+    stream.try_clone().unwrap().peek(&mut first).unwrap();
+    let mut port = NetworkPort { stream: Some(stream) };
+    port.discard_input().unwrap();
+    peer.write_all(b"now\x03").unwrap();
+    let (mut buf, mut got) = ([0u8; 16], Vec::new());
+    while !got.contains(&0x03) {
+        let n = port.read(&mut buf).unwrap();
+        assert!(n > 0, "the reply came within the read timeout");
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, b"now\x03");
 }
 
 #[test]

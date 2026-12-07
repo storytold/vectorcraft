@@ -468,6 +468,23 @@ fn send_reports_a_missing_value_or_a_connection_that_fails() {
 }
 
 #[test]
+fn send_does_not_write_a_file_outside_the_folders_automation_may_write() {
+    use vectorcraft_engine::file_access;
+
+    let mut app = opened();
+    let (inside, outside) = (vectorcraft_testkit::TempDir::new("cut-send-root-in"), vectorcraft_testkit::TempDir::new("cut-send-root-out"));
+    let roots = file_access::AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    let target = outside.join("job.plt");
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(target.to_string_lossy()));
+    let started = file_access::confine(roots.as_ref(), || start_send(&mut app));
+    wait_for_send(&mut app);
+    assert!(started.is_err(), "the send started");
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
+    assert!(!target.exists());
+}
+
+#[test]
 fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     use craft::ui::testing::Fixture;
     use std::cell::RefCell;

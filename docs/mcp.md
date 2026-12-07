@@ -13952,7 +13952,9 @@ is refused, and so is one with more passes or a larger overcut than the machine 
 checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
-(the default first), `mediaWidth` and `mediaLength` where they are published, the program's step for each language
+(the default first), `mediaWidth` and `mediaLength` where they are published (`mediaWidth` is the widest cut across
+the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads, so
+give the cutting width and not the media's), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
 the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
@@ -14018,10 +14020,12 @@ dialog cuts the selection with the default `tolerance` and estimates the time at
 cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, the start point of each
 of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
-changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
-to save and runs `cut.export`; a refused setting keeps the dialog open, and so does a path naming the file the document
-was read from when reading it left things out. When that file is picked in the save panel, OK asks before writing over
-it. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
+changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
+still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
+and media size last used with it. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
+keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
+things out. When that file is picked in the save panel instead, OK asks before writing over it and writes over it
+when the answer allows. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
 first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
 preferences, the tool settings and media size under the machine.
 
@@ -14033,8 +14037,10 @@ it has not been tried on a machine. The Connection rows choose where it goes: `c
 progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
 reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
 marks waits for the machine to find them before the cut is sent. A `file` cannot answer: a job sent there gets no
-status check, and a job with registration marks is refused. Send becomes Cancel Send while a job goes out;
-canceling, or closing the dialog, stops sending, and the machine may still cut what it received. The dialog reports
+status check, and a job with registration marks is refused. Opening or writing a `file` that takes more than 30
+seconds fails the send. Send becomes Cancel Send while a job goes out; canceling, or closing the dialog, stops sending
+before the next 1,000-byte piece or status query. A piece already being written is finished, so a cancel during the
+last piece still sends the whole job, and the machine may still cut what it received. The dialog reports
 the bytes sent or why the send stopped, with the encoding's warnings, and a file the document was read from with
 losses is not written over. Send is a button only: no command sends a job, so automation can preview, dry-run and
 export a cut job but not run a machine.

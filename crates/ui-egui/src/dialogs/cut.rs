@@ -633,6 +633,10 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
         vectorcraft_cut::device::Connection::File { path } => Some(path.to_string_lossy().into_owned()),
         _ => None,
     };
+    // Checked here, on the thread whose access is in force, before the send's own thread opens it.
+    if let Some(file) = &file {
+        vectorcraft_engine::file_access::check_write(file)?;
+    }
     let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
     remember(app, &catalog, &fields);
     let control = Arc::new(vectorcraft_cut::send::Control::default());
