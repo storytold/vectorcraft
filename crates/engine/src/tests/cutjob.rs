@@ -106,6 +106,14 @@ fn export_writes_the_program_to_a_file_or_returns_it() {
     let data = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
     assert_eq!(data, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
     assert_eq!(out["warnings"], json!([]));
+    let out = s.execute("cut.export", &json!({"ids": [l], "machine": "generic-dmpl"})).unwrap();
+    let data = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(data, b";:\nEC1\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
+    assert_eq!(out["language"], "dmpl");
+    let listed = s.execute("cut.machines", &json!({})).unwrap();
+    let dmpl = listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == "dmpl").unwrap().clone();
+    assert_eq!(dmpl["extension"], "dmpl");
+    assert_eq!(dmpl["setsSpeed"], false);
 }
 
 #[test]
