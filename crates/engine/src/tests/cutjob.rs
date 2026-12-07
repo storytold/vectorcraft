@@ -818,7 +818,9 @@ fn a_corner_stroke_within_the_width_tolerance_is_measured_at_its_own_width() {
     let mut s = session();
     let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
     let marks = s.execute("cut.marks", &json!({"system": "silhouette-4"})).unwrap();
-    let media = 800.0 * 25.4 / 72.0 - 10.0 + 0.252;
+    // The 0.5 mm stroke reaches 272.472 mm across. 272.4757 mm of media lies 0.0035 mm past it and
+    // is announced as a 272.50 mm cutting region in 0.05 mm steps, so the marks fit.
+    let media = 800.0 * 25.4 / 72.0 - 10.0 + 0.25 + 0.0035;
     assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": media})).is_ok());
     // A 0.508 mm stroke is taken, and its edge reaches 0.004 mm past the 0.5 mm stroke's edge.
     s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
