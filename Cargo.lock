@@ -8758,6 +8758,7 @@ name = "vectorcraft-text"
 version = "0.25.3"
 dependencies = [
  "craft",
+ "craft-font-store",
  "craft-fonts-build",
  "craft-geom",
  "craft-proof",
@@ -8768,6 +8769,7 @@ dependencies = [
  "serde_json",
  "skrifa 0.47.0",
  "subsetter",
+ "thiserror 2.0.21",
  "unicode-bidi",
  "unicode-general-category",
  "unicode-normalization",
