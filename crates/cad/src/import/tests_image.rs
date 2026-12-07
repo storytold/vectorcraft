@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind, Unit};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::*;
 use crate::{DxfOptions, DxfVersion};

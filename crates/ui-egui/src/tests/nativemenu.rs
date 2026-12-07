@@ -195,7 +195,7 @@ impl Mac {
 
     /// Where the document's point (`x`, `y`) is on the screen.
     fn on_canvas(&self, x: f64, y: f64) -> Pos2 {
-        self.app.canvas_view().expect("the canvas was shown").to_screen(vectorcraft_geom::Point::new(x, y))
+        self.app.canvas_view().expect("the canvas was shown").to_screen(craft_geom::Point::new(x, y))
     }
 
     /// The canvas's rectangle on the screen.

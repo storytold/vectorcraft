@@ -1,8 +1,8 @@
 use crate::*;
+use craft_geom::{Point, Shape as _};
 use serde_json::json;
 use vectorcraft_doc::shaper::{FILL_PREFIX, SOURCES, STROKE_PREFIX};
 use vectorcraft_doc::{LiveShape, Node};
-use vectorcraft_geom::{Point, Shape as _};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 fn session() -> Session {
@@ -806,7 +806,7 @@ fn shaper_taking_the_last_original_shape_out_removes_the_group_and_saves() {
 #[test]
 fn shaper_outside_test_handles_flat_and_touching_bounds() {
     use crate::cmd::shaper::wholly_outside;
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     let row = Rect::new(0.0, 150.0, 200.0, 150.0);
     assert!(!wholly_outside(Rect::new(50.0, 150.0, 120.0, 150.0), row));
     assert!(!wholly_outside(Rect::new(150.0, 150.0, 300.0, 150.0), row));

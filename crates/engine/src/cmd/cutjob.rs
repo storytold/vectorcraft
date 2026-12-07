@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_cut::marks::{self, Mark};
@@ -18,7 +19,6 @@ use vectorcraft_cut::{
     Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Tool, Tooling,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 
 use super::panelcmds::artboard_at;
 use super::{
@@ -519,7 +519,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
     let (plan, speed) = planned(s, p, C)?;
     let to_doc = |&(x, y): &(f64, f64)| {
-        let q = plan.to_document * vectorcraft_geom::Point::new(x, y);
+        let q = plan.to_document * craft_geom::Point::new(x, y);
         json!([round(q.x), round(q.y)])
     };
     let on_media = |&(x, y): &(f64, f64)| json!([round(x), round(y)]);

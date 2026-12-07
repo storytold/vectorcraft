@@ -8,8 +8,8 @@
 
 mod picture;
 
+use craft_geom::{BezPath, PathEl, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{BezPath, PathEl, Point, Rect, Shape};
 
 /// Most objects an import makes (a hostile file can't exhaust memory with them).
 const MAX_NODES: usize = 1 << 20;

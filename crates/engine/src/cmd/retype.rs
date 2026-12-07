@@ -25,10 +25,10 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
+use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::FillRule;
 use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::{GlyphMatch, RetypeIndex};
 

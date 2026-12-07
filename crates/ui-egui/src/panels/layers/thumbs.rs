@@ -1,7 +1,7 @@
 use craft::layers::ui::thumbs::{LayerThumb, LayerThumbKind}; // PLAN: assumed path of craft-layers' thumbnail key
 use craft::ui::primitives::textures::{LoadFailure, LoadedPicture, Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
+use craft_geom::PathData;
 use vectorcraft_doc::{NodeKind, TextKind};
-use vectorcraft_geom::PathData;
 
 use super::model::RowId; // PLAN: assumed document-panels-w7's `RowId::{Node(NodeId), Guide(usize), Spine(NodeId)}`
 use super::{Arc, Document, Node, NodeId};
@@ -316,9 +316,9 @@ fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, n: &Node, 
 #[cfg(test)]
 mod tests {
     use craft::host::queue::Cancel; // PLAN: assumed path of craft-host's `Cancel`
+    use craft_geom::{Affine, Point, SubPath};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, CharStyle, LayerColor, NodeKind, OpacityMask, TextKind, TextObject};
-    use vectorcraft_geom::{Affine, Point, SubPath};
 
     use super::*;
 
@@ -350,8 +350,8 @@ mod tests {
     }
 
     fn rect(id: u64) -> Node {
-        let r = vectorcraft_geom::rect_from_points(Point::new(0.0, 0.0), Point::new(10.0, 10.0));
-        Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0))
+        let r = craft_geom::rect_from_points(Point::new(0.0, 0.0), Point::new(10.0, 10.0));
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0))
     }
 
     fn small(n: &Node) -> bool {
@@ -454,7 +454,7 @@ mod tests {
             placement: Default::default(),
         };
         if let Some(art) = art {
-            let frame = vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+            let frame = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
             vectorcraft_doc::placed_document::prime(&p, Arc::new(key.as_bytes().to_vec()), (Document::new(100.0, 100.0), art, frame));
         }
         Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
