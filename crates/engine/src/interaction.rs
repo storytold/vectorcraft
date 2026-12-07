@@ -78,10 +78,11 @@ pub struct Interaction {
     /// The journal entries of the top-level commands that ran inside the interaction since its
     /// latest preview (a selection an automation client made while a panel previews), the latest
     /// first. A commit journals them after the preview, as they acted on what it showed. The next
-    /// preview and a cancel take back what they did, and drop them.
+    /// preview and a cancel take back what they did to the documents, and journal them so that a
+    /// replay does the same ([`crate::Session::preview`]).
     pub(crate) inside_steps: Option<Arc<InsideStep>>,
-    /// The new-art paints before the first command in `inside_steps`: a commit after a batch
-    /// preview keeps the paints those commands changed.
+    /// The new-art paints before the first command in `inside_steps`: the paints those commands
+    /// changed stay when a commit, the next preview or a cancel puts back other paints.
     pub(crate) inside_paint: Option<vectorcraft_tools::PaintDefaults>,
 }
 

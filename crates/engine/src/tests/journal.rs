@@ -1174,6 +1174,39 @@ fn canceling_an_undo_group_keeps_a_batchs_steps_in_other_documents() {
     assert_eq!(r.active_index(), s.active_index());
 }
 
+/// A batch whose steps a canceled undo group drops from its journal entry keeps `inside` on the
+/// same first inside step, and keeps `inside: true` while its step 0 stays; once step 0 is dropped,
+/// every step left is an inside step.
+#[test]
+fn canceling_an_undo_group_keeps_a_batchs_inside_steps() {
+    let activate = |index: usize| json!({"command": "document.activate", "params": {"index": index}});
+    let first_dropped = json!([rect_step(10), activate(1), rect_step(30), rect_step(40)]);
+    let first_kept = json!([rect_step(10), activate(1), rect_step(30)]);
+    for (grouped, steps, inside, kept, kept_inside) in [
+        (0, &first_dropped, json!(3), vec![1, 2, 3], json!(2)),
+        (0, &first_dropped, json!(2), vec![1, 2, 3], json!(1)),
+        (0, &first_dropped, json!(true), vec![1, 2, 3], json!(0)),
+        (1, &first_kept, json!(true), vec![0, 1], json!(true)),
+    ] {
+        let at = format!("group in document {grouped}, inside {inside}");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        assert!(s.set_active(grouped));
+        let scope = s.begin_undo_scope().unwrap();
+        assert!(s.set_active(0));
+        s.execute("command.batch", &json!({"commands": steps, "inside": inside})).unwrap();
+        s.end_undo_scope(scope, true);
+        let (_, batch) = s.journal.iter().rev().find(|(id, _)| id == "command.batch").unwrap();
+        let expected: Vec<_> = kept.iter().map(|&i| steps[i].clone()).collect();
+        assert_eq!(batch["commands"], json!(expected), "{at}");
+        assert_eq!(batch["inside"], kept_inside, "{at}");
+        let r = replayed(&s);
+        assert_eq!(documents(&r), documents(&s), "{at}");
+    }
+}
+
 /// A batch step in the canceled group that leaves another document in front (switching to the
 /// grouped document measures its type again in its own composite font) is dropped from the batch's
 /// journal entry and replaced by that switch, so the edit made after the group replays in the

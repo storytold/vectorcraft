@@ -8,6 +8,19 @@ use vectorcraft_doc::Document;
 use super::super::{Result, Session, bad, str_param};
 use crate::{DocState, EngineError};
 
+struct PreviewState {
+    paint: vectorcraft_tools::PaintDefaults,
+    item: Option<crate::cmd::appearance::ActiveItem>,
+    defaults_only: bool,
+    item_kept: bool,
+}
+
+impl PreviewState {
+    fn capture(s: &Session) -> Self {
+        Self { paint: s.paint.clone(), item: s.active_appearance_item.clone(), defaults_only: s.defaults_only_ran.is_some(), item_kept: false }
+    }
+}
+
 pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if s.previewing && p.get("inside").is_some() {
         return Err(bad("command.batch", "`inside` is not accepted in a preview"));
@@ -46,6 +59,40 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         Some(_) => return Err(bad("command.batch", "`previewFileAccess` must be true or false")),
     };
+    // `discard: true`: the documents go back with their post-step save metadata, and the steps from the
+    // inside index on keep the session state they changed (new-art paints, the clipboard).
+    let discard = match p.get("discard") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if s.previewing => return Err(bad("command.batch", "`discard` is not accepted in a preview")),
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad("command.batch", "`discard` must be true or false")),
+    };
+    let preserve_paint = match p.get("preservePaint") {
+        None => false,
+        Some(Value::Bool(value)) if discard => *value,
+        Some(Value::Bool(_)) => return Err(bad("command.batch", "`preservePaint` requires `discard: true`")),
+        Some(_) => return Err(bad("command.batch", "`preservePaint` must be true or false")),
+    };
+    let keep_preview_paint = match p.get("keepPreviewPaint") {
+        None => false,
+        Some(Value::Bool(value)) if discard => *value,
+        Some(Value::Bool(_)) => return Err(bad("command.batch", "`keepPreviewPaint` requires `discard: true`")),
+        Some(_) => return Err(bad("command.batch", "`keepPreviewPaint` must be true or false")),
+    };
+    // The step whose new-art paints the paints that `discard` keeps changes are measured from.
+    let kept_paint_step = match p.get("inside") {
+        Some(Value::Bool(true)) => Some(1),
+        _ => inside,
+    };
+    if discard && kept_paint_step.is_none() {
+        return Err(bad("command.batch", "`discard: true` requires `inside`"));
+    }
+    if discard && cmds.iter().any(|step| step.get("command").and_then(Value::as_str).is_some_and(|id| id.starts_with("edit.undoGroup."))) {
+        return Err(bad("command.batch", "`edit.undoGroup.*` steps are not accepted with `discard: true`"));
+    }
+    if s.previewing && cmds.iter().any(|step| step.get("command").and_then(Value::as_str).is_some_and(|id| id.starts_with("edit.undoGroup."))) {
+        return Err(bad("command.batch", "`edit.undoGroup.*` steps are not accepted in a preview"));
+    }
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
     // Concept to Vector jobs).
@@ -61,7 +108,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let concept_jobs = s.concept_jobs_snapshot();
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
-    let start = s.docs.clone();
+    let mut start = s.docs.clone();
     let active = s.active;
     // Commands that record a preview transform act in the document active at the start.
     let preview_uid = s.active().map(|st| st.uid);
@@ -70,14 +117,61 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
+    let appearance_item = s.active_appearance_item.clone();
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let confined_steps = if no_files.is_some() { cmds.len() as u64 } else { preview_confined_steps.unwrap_or(0) };
     let no_files = no_files.or_else(|| preview_confined_steps.map(|_| crate::file_access::AutomationRoots::none()));
-    let r = run_steps(s, &label, artboard, inside, no_files.as_ref().map(|roots| (roots, confined_steps)), &mut cmds, &mut grouped);
+    let mut preview_state = None;
+    let confined = no_files.as_ref().map(|roots| (roots, confined_steps));
+    let r = run_steps(s, &label, artboard, (inside, kept_paint_step, &mut preview_state), confined, &mut cmds, &mut grouped);
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
+        Ok(results) if discard => {
+            s.swatch_renames = swatch_renames;
+            // Canceling or replacing a preview keeps each document's file and saved-state marker.
+            for st in &mut start {
+                if let Some(after) = s.docs.iter().chain(&stash).find(|d| d.uid == st.uid) {
+                    st.path.clone_from(&after.path);
+                    st.format = after.format;
+                    st.save_options.clone_from(&after.save_options);
+                    st.save_artboards.clone_from(&after.save_artboards);
+                    st.converted = after.converted;
+                    st.recovered = after.recovered;
+                    st.saved_doc.clone_from(&after.saved_doc);
+                }
+            }
+            roll_back(s, start, &stash);
+            if let Some(mut trail) = style_trail {
+                trail.resources_scanned = s.script_style_trail.resources_scanned;
+                s.script_style_trail = trail;
+            }
+            s.forget_plugin_opens_since(opens);
+            s.notify_text_tool("batch.rollBack");
+            s.active = active;
+            s.sync_front_profiles();
+            s.prune_concept_jobs();
+            let mut paint = saved.0;
+            if let Some(from) = &preview_state {
+                if keep_preview_paint {
+                    paint.clone_from(&from.paint);
+                }
+                crate::session::take_changed_paints(&mut paint, &from.paint, &s.paint);
+                if !from.item_kept && s.active_appearance_item == from.item {
+                    s.active_appearance_item.clone_from(&appearance_item);
+                }
+            }
+            s.paint = paint;
+            // Keep the interaction's paint inheritance rule after restoring the selection.
+            if !preserve_paint && !preview_state.as_ref().is_some_and(|from| from.defaults_only) {
+                s.inherit_new_art();
+            } else {
+                s.note_defaults_only();
+            }
+            s.pending_paint = None;
+            results
+        }
         Ok(results) => {
             s.notify_text_tool("batch.end");
             s.batch_steps = Some(grouped);
@@ -98,13 +192,14 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
+            s.active_appearance_item = appearance_item;
             s.pending_paint = None;
             s.restore_concept_jobs(concept_jobs);
             return Err(e);
         }
     };
     // Each document the steps edited keeps them as one undo step.
-    if !s.previewing {
+    if !s.previewing && !discard {
         s.remember_pending_paint();
         let empty_params = json!({});
         for st in &mut s.docs {
@@ -141,7 +236,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         o.insert("commands".into(), Value::Array(cmds));
     }
     if !s.previewing {
-        s.note_shape_drawn("command.batch", &entry);
+        if !discard {
+            s.note_shape_drawn("command.batch", &entry);
+        }
         s.journal.push(("command.batch".into(), entry));
     }
     Ok(json!({ "results": results }))
@@ -160,18 +257,24 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// gets that artboard as its `index`. A Fit to Artwork Bounds step that still names neither gets
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
-/// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them.
+/// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them. `inside` is the
+/// first step with separate-command paint handling, and the step before which the new-art paints go
+/// into the slot it gives.
 fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
-    inside: Option<u64>,
+    inside: (Option<u64>, Option<u64>, &mut Option<PreviewState>),
     no_files: Option<(&Arc<crate::file_access::AutomationRoots>, u64)>,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
 ) -> Result<Vec<Value>> {
+    let (inside, kept_paint_step, preview_state) = inside;
     let mut results = Vec::with_capacity(cmds.len());
     for (index, c) in cmds.iter_mut().enumerate() {
+        if kept_paint_step == Some(index as u64) {
+            *preview_state = Some(PreviewState::capture(s));
+        }
         let per_step = inside.is_some_and(|first| index as u64 >= first);
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
@@ -243,6 +346,12 @@ fn run_steps(
             // A flattened plain batch preview inherits paints once after all its steps.
             s.command_paints("command.batch", None);
         }
+        if per_step
+            && id == "appearance.setActiveItem"
+            && let Some(from) = preview_state
+        {
+            from.item_kept = true;
+        }
         grouped.push(step_groups(s, start, &held));
         // The step's journal entry records what it took from the preferences or the clock (a
         // save's date, a new document's), as a command of its own would, and the artboards a Fit to
@@ -255,6 +364,9 @@ fn run_steps(
             c.insert("params".into(), noted);
         }
         results.push(v);
+    }
+    if kept_paint_step == Some(cmds.len() as u64) {
+        *preview_state = Some(PreviewState::capture(s));
     }
     Ok(results)
 }

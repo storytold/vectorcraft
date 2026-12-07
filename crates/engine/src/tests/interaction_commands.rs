@@ -1645,6 +1645,573 @@ fn an_edit_during_a_panel_preview_replays_however_the_preview_ends() {
     }
 }
 
+/// A copy of the previewed object and a new-art fill set from outside a panel's live preview stay
+/// when the next preview or a cancel takes back what the commands did to the document, also after
+/// a batch preview, whose next preview and cancel put back the paints the panel began with. The
+/// journal keeps them, so a replay pastes the same copy and draws new art in the same fill, however
+/// the preview ends.
+#[test]
+fn the_clipboard_and_paints_set_during_a_panel_preview_replay_however_the_preview_ends() {
+    let rotate: fn(i32) -> (&'static str, serde_json::Value) = |angle| ("object.rotate", json!({"angle": angle}));
+    let batch: fn(i32) -> (&'static str, serde_json::Value) =
+        |angle| ("command.batch", json!({"commands": [{"command": "object.rotate", "params": {"angle": angle}}]}));
+    for (kind, preview) in [("rotate", rotate), ("batch", batch)] {
+        for basic in [true, false] {
+            for (end, cancel_after_preview) in
+                [(PanelEnd::Commit, false), (PanelEnd::Cancel, false), (PanelEnd::PreviewAgain, false), (PanelEnd::PreviewAgain, true)]
+            {
+                let at = format!("{kind}, basic {basic}, {end:?}, cancel after preview {cancel_after_preview}");
+                let start_session = || {
+                    let (mut s, _, _) = two_squares(true);
+                    s.prefs.new_art_basic = basic;
+                    s
+                };
+                let mut s = start_session();
+                let start = s.journal.len();
+                s.begin_interaction("Rotate").unwrap();
+                let (id, params) = preview(30);
+                s.preview(id, &params).unwrap();
+                s.execute("edit.copy", &json!({})).unwrap();
+                s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+                match end {
+                    PanelEnd::Commit => s.commit_interaction().unwrap(),
+                    PanelEnd::Cancel => s.cancel_interaction().unwrap(),
+                    PanelEnd::PreviewAgain => {
+                        let (id, params) = preview(45);
+                        s.preview(id, &params).unwrap();
+                        if cancel_after_preview {
+                            s.cancel_interaction().unwrap();
+                        } else {
+                            s.commit_interaction().unwrap();
+                        }
+                    }
+                }
+                let red = matches!(&s.paint.fill, vectorcraft_color::Paint::Solid { color, .. } if color.to_rgba8(1.0) == [255, 0, 0, 255]);
+                assert!(red || !basic, "{at}: the fill set during the preview stays: {:?}", s.paint.fill);
+                s.execute("edit.paste", &json!({})).unwrap();
+                s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+                let mut replayed = start_session();
+                for (id, p) in s.journal.iter().skip(start) {
+                    replayed.replay(id, p).unwrap_or_else(|e| panic!("{at}: {id} fails on replay: {e}; journal {:?}", journaled(&s, start)));
+                }
+                let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+                assert!(again.doc.layers == live.doc.layers, "{at}: the replay leaves other art; journal {:?}", journaled(&s, start));
+                assert_eq!(again.selection, live.selection, "{at}");
+                assert_eq!(replayed.paint, s.paint, "{at}");
+            }
+        }
+    }
+}
+
+/// Replacing a panel preview restores its insertion layer and row targets before drawing new art.
+#[test]
+fn replacing_a_panel_preview_restores_the_insertion_layer_on_replay() {
+    let setup = || {
+        let (mut s, target, _) = two_squares(true);
+        let first = s.doc().unwrap().active_layer.unwrap();
+        let second = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("layer.setCurrent", &json!({"id": first.0})).unwrap();
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        (s, first, second)
+    };
+    for cancel in [false, true] {
+        let (mut s, first, second) = setup();
+        let (mut replayed, _, _) = setup();
+        let start = s.journal.len();
+        let rows = s.doc().unwrap().layer_rows.clone();
+        let variables = s.doc().unwrap().variables_highlight.clone();
+        s.begin_interaction("Rectangle").unwrap();
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("layer.target", &json!({"id": second.0})).unwrap();
+        assert_eq!(s.doc().unwrap().active_layer, Some(second));
+        if cancel {
+            s.cancel_interaction().unwrap();
+        } else {
+            s.preview("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+            let st = s.doc().unwrap();
+            assert_eq!(st.doc.parent_of(st.selection.objects[0]), Some(first));
+            s.commit_interaction().unwrap();
+        }
+        assert_eq!(s.doc().unwrap().active_layer, Some(first));
+        assert_eq!(s.doc().unwrap().layer_rows, rows);
+        assert_eq!(s.doc().unwrap().variables_highlight, variables);
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.docs.len(), s.docs.len());
+        for (live, again) in s.docs.iter().zip(&replayed.docs) {
+            assert!(again.doc.layers == live.doc.layers);
+            assert_eq!(again.selection, live.selection);
+            assert_eq!(again.active_layer, live.active_layer);
+            assert_eq!(again.layer_rows, live.layer_rows);
+            assert_eq!(again.variables_highlight, live.variables_highlight);
+        }
+    }
+}
+
+/// A defaults-only preview keeps an inside fill even when its temporary selection is taken back.
+#[test]
+fn a_discarded_preview_keeps_defaults_from_an_inside_selection() {
+    for batch in [false, true] {
+        for replace in [false, true] {
+            let (mut s, _, other) = two_squares(true);
+            let (mut replayed, _, _) = two_squares(true);
+            s.prefs.new_art_basic = false;
+            replayed.prefs.new_art_basic = false;
+            let start = s.journal.len();
+            let fill = json!({"color": "#00ff00", "defaultsOnly": true});
+            let (id, params) =
+                if batch { ("command.batch", json!({"commands": [{"command": "paint.setFill", "params": fill}]})) } else { ("paint.setFill", fill) };
+            s.begin_interaction("Fill").unwrap();
+            s.preview(id, &params).unwrap();
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+            let kept = s.paint.fill.clone();
+            if replace {
+                s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+            }
+            s.cancel_interaction().unwrap();
+            assert_eq!(s.paint.fill, kept, "batch {batch}, replace {replace}");
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.paint, s.paint, "batch {batch}, replace {replace}");
+            assert_eq!(replayed.appearance_item(), s.appearance_item());
+            assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+            assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+            assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+        }
+    }
+}
+
+/// A defaults-only preview suppresses paint inheritance on cancel even after a replacement preview.
+#[test]
+fn a_discarded_replacement_preview_keeps_the_interactions_paint_inheritance_rule() {
+    let (mut s, _, other) = two_squares(true);
+    let (mut replayed, _, _) = two_squares(true);
+    s.prefs.new_art_basic = false;
+    replayed.prefs.new_art_basic = false;
+    let start = s.journal.len();
+    s.begin_interaction("Fill").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#00ff00", "defaultsOnly": true})).unwrap();
+    s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+    let fill = s.paint.fill.clone();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, fill);
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.paint, s.paint);
+    assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+}
+
+/// A replacement starts with the paints inherited from an inside selection, before drawing its own art.
+#[test]
+fn a_replacement_preview_replays_the_fill_inherited_from_an_inside_selection() {
+    let setup = || {
+        let (mut s, target, other) = two_squares(true);
+        s.execute("paint.setFill", &json!({"ids": [other.0], "color": "#ff0000"})).unwrap();
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        s.prefs.new_art_basic = false;
+        (s, other)
+    };
+    let (mut s, other) = setup();
+    let (mut replayed, _) = setup();
+    let start = s.journal.len();
+    s.begin_interaction("Rectangle").unwrap();
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    let inherited = s.paint.fill.clone();
+    s.preview("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    assert_eq!(s.paint.fill, inherited);
+    assert!(red(&s, s.doc().unwrap().selection.objects[0]));
+    s.commit_interaction().unwrap();
+    s.execute("shape.rectangle", &json!({"x": 250, "y": 200, "width": 30, "height": 30})).unwrap();
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.paint, s.paint);
+    assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+}
+
+/// Canceling an object fill preview with basic appearance keeps the new-art fill and the copied preview.
+#[test]
+fn a_canceled_object_fill_preview_replays_its_new_art_paints() {
+    let (mut s, _, _) = two_squares(true);
+    let (mut replayed, _, _) = two_squares(true);
+    s.prefs.new_art_basic = true;
+    replayed.prefs.new_art_basic = true;
+    let start = s.journal.len();
+    s.begin_interaction("Fill").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let fill = s.paint.fill.clone();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.paint.fill, fill);
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+    assert!(red(&s, s.doc().unwrap().selection.objects[0]));
+    replay_from(&s, start, &mut replayed);
+    assert_eq!(replayed.paint, s.paint);
+    assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+    assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+    assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+}
+
+/// A failed replacement restores the new-art paints while keeping the copied fill preview on replay.
+#[test]
+fn a_failed_replacement_of_an_object_fill_preview_replays_its_new_art_paints() {
+    for commit in [true, false] {
+        let (mut s, _, _) = two_squares(true);
+        s.prefs.new_art_basic = true;
+        let paint = s.paint.clone();
+        s.begin_interaction("Fill").unwrap();
+        s.preview("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        assert_ne!(s.paint.fill, paint.fill);
+        s.execute("edit.copy", &json!({})).unwrap();
+        let clipboard = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+        assert!(s.preview("object.rotate", &json!({"angle": "invalid"})).is_err());
+        assert!(s.in_interaction());
+        if commit {
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(s.paint, paint, "commit {commit}");
+        s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 30, "height": 30})).unwrap();
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().appearance.fill_paint(), paint.fill, "commit {commit}");
+        let mut replayed = Session::new();
+        replayed.prefs.new_art_basic = true;
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!(replayed.paint, s.paint, "commit {commit}");
+        assert_eq!(replayed.active, s.active, "commit {commit}");
+        assert_eq!(replayed.docs.len(), s.docs.len(), "commit {commit}");
+        for (live, again) in s.docs.iter().zip(&replayed.docs) {
+            assert_eq!(again.selection, live.selection, "commit {commit}");
+            assert_eq!(again.doc, live.doc, "commit {commit}");
+        }
+        assert_eq!(s.execute("clipboard.exportSvg", &json!({})).unwrap(), clipboard, "commit {commit}");
+        assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), clipboard, "commit {commit}");
+    }
+}
+
+/// Preference imports cannot become direct or batch previews, and a refused import leaves a replayable journal.
+#[test]
+fn preference_import_previews_are_refused_and_the_journal_replays() {
+    for batch in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        let data = s.execute("prefs.export", &json!({})).unwrap()["data"].clone();
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        let params = json!({"data": data});
+        let error = if batch {
+            s.preview("command.batch", &json!({"commands": [{"command": "prefs.import", "params": params}]}))
+        } else {
+            let shown = s.doc().unwrap().doc.clone();
+            let journal = s.journal.since(start).to_vec();
+            let result = s.preview("prefs.import", &params);
+            assert!(std::sync::Arc::ptr_eq(&shown, &s.doc().unwrap().doc));
+            assert_eq!(s.journal.since(start), journal.as_slice());
+            result
+        }
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(if batch { "`prefs.import` runs on its own" } else { "`prefs.import` is not accepted in a preview" }), "{error}");
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.paint, s.paint);
+        assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+        assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+        assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+    }
+}
+
+/// A batch preview flattens into a discard entry, while a batch step cannot itself be a batch.
+#[test]
+fn a_discarded_batch_preview_flattens_and_refuses_nested_batches() {
+    for nested in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        let rotate = json!({"command": "object.rotate", "params": {"angle": 30}});
+        let commands = if nested { json!([{"command": "command.batch", "params": {"commands": [rotate]}}]) } else { json!([rotate]) };
+        let result = s.preview("command.batch", &json!({"commands": commands}));
+        if nested {
+            assert!(result.unwrap_err().to_string().contains("batches cannot nest"));
+        } else {
+            result.unwrap();
+        }
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        assert!(
+            s.journal
+                .since(start)
+                .iter()
+                .filter(|(id, _)| id == "command.batch")
+                .all(|(_, p)| { p["commands"].as_array().unwrap().iter().all(|step| step["command"] != "command.batch") })
+        );
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.paint, s.paint);
+        assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+        assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+        assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+    }
+}
+
+/// A discarded preview restores its active row only while an inside command has not replaced it.
+#[test]
+fn a_discarded_preview_restores_its_active_appearance_row() {
+    for batch in [false, true] {
+        for inside_row in [None, Some(0), Some(1)] {
+            let (mut s, _, _) = two_squares(true);
+            let (mut replayed, _, _) = two_squares(true);
+            let start = s.journal.len();
+            s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+            s.begin_interaction("Appearance").unwrap();
+            let params = json!({"index": 0});
+            if batch {
+                s.preview("command.batch", &json!({"commands": [{"command": "appearance.setActiveItem", "params": params}]})).unwrap();
+            } else {
+                s.preview("appearance.setActiveItem", &params).unwrap();
+            }
+            s.execute("edit.copy", &json!({})).unwrap();
+            if let Some(index) = inside_row {
+                s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+            }
+            s.cancel_interaction().unwrap();
+            replay_from(&s, start, &mut replayed);
+            assert_eq!(replayed.appearance_item(), s.appearance_item());
+            assert_eq!(replayed.paint, s.paint);
+            assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+            assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+            assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+        }
+    }
+}
+
+/// Batch previews reject undo-group steps before any step can change the live session.
+#[test]
+fn a_batch_preview_refuses_undo_group_steps_and_its_journal_replays() {
+    for command in ["edit.undoGroup.begin", "edit.undoGroup.end"] {
+        let (mut s, _, _) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        let start = s.journal.len();
+        let selection = s.doc().unwrap().selection.clone();
+        s.begin_interaction("Rotate").unwrap();
+        let error = s
+            .preview(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "select.none", "params": {}}, {"command": command, "params": {}}
+                ]}),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("`edit.undoGroup.*` steps are not accepted in a preview"), "{error}");
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert!(s.explicit_undo_group.is_none());
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+        assert_eq!(replayed.paint, s.paint);
+        assert_eq!(replayed.appearance_item(), s.appearance_item());
+        assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+        assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+    }
+}
+
+/// Direct undo-group previews are refused without replacing a valid preview or running the command.
+#[test]
+fn a_direct_preview_refuses_undo_group_commands_and_its_journal_replays() {
+    for command in ["edit.undoGroup.begin", "edit.undoGroup.end"] {
+        let (mut s, _, _) = two_squares(true);
+        let (mut replayed, _, _) = two_squares(true);
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        let shown = s.doc().unwrap().doc.clone();
+        let journal = s.journal.since(start).to_vec();
+        let error = s.preview(command, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("`edit.undoGroup.*` commands are not accepted in a preview"), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&shown, &s.doc().unwrap().doc));
+        assert_eq!(s.journal.since(start), journal.as_slice());
+        assert!(s.explicit_undo_group.is_none());
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.cancel_interaction().unwrap();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap());
+        assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
+        assert!(replayed.doc().unwrap().doc.layers == s.doc().unwrap().doc.layers);
+    }
+}
+
+/// A save inside a canceled or replaced preview keeps the same file settings and saved content on replay.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_save_inside_a_discarded_preview_keeps_its_file_and_saved_state_on_replay() {
+    let dir = vectorcraft_testkit::TempDir::new("preview-save-state");
+    for command in ["file.saveAs", "document.save", "file.saveCopy"] {
+        for replace in [false, true] {
+            let (mut s, _, _) = two_squares(true);
+            let mut replayed = Session::new();
+            let original = dir.join(format!("{command}-{replace}.vectorcraft"));
+            let saved = dir.join(format!("{command}-{replace}.svg"));
+            s.execute("document.save", &json!({"path": original, "modified": null})).unwrap();
+            replay_from(&s, 0, &mut replayed);
+            let start = s.journal.len();
+            let undo = s.doc().unwrap().history.undo.len();
+            s.begin_interaction("Rotate").unwrap();
+            s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+            s.execute(command, &json!({"path": saved, "options": {"hiddenLayers": false}, "modified": null})).unwrap();
+            if replace {
+                s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+                s.commit_interaction().unwrap();
+            } else {
+                s.cancel_interaction().unwrap();
+            }
+            replay_from(&s, start, &mut replayed);
+            let expected = if command == "file.saveCopy" { &original } else { &saved };
+            let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+            assert_eq!(live.path.as_deref(), expected.to_str());
+            assert_eq!(again.path, live.path);
+            assert_eq!(live.format, if command == "file.saveCopy" { "vectorcraft" } else { "svg" });
+            assert_eq!(again.format, live.format);
+            assert_eq!(again.save_options, live.save_options);
+            assert_eq!(again.save_artboards, live.save_artboards);
+            assert_eq!((again.converted, again.recovered), (live.converted, live.recovered));
+            assert_eq!(vectorcraft_format::save(&again.saved_doc, false), vectorcraft_format::save(&live.saved_doc, false));
+            assert_eq!(again.is_dirty(), live.is_dirty());
+            assert_eq!(live.is_dirty(), replace || command != "file.saveCopy");
+            assert_eq!(again.selection, live.selection);
+            assert!(again.doc.layers == live.doc.layers);
+            assert_eq!(live.history.undo.len(), undo + usize::from(replace));
+            assert_eq!(again.history.undo.len(), live.history.undo.len());
+            for session in [&mut s, &mut replayed] {
+                std::fs::remove_file(expected).unwrap();
+                let result = session.execute("document.save", &json!({"modified": null})).unwrap();
+                assert_eq!(result["path"], json!(expected));
+                assert!(expected.is_file());
+                assert!(!session.doc().unwrap().is_dirty());
+            }
+        }
+    }
+}
+
+/// Script objects for styles restored by a discard batch keep referring to those styles.
+#[test]
+fn a_discarding_batch_restores_the_scripts_style_trail() {
+    let (mut s, _, _) = two_squares(true);
+    let (mut replayed, _, _) = two_squares(true);
+    let start = s.journal.len();
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {}})).unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Lead", "attrs": {}})).unwrap();
+    let source = "var d = app.activeDocument;\
+        var c = d.characterStyles.getByName('Body'), p = d.paragraphStyles.getByName('Lead');\
+        vc.run('command.batch', {discard: true, inside: 0, commands: [\
+            {command: 'charStyle.delete', params: {name: 'Body'}},\
+            {command: 'paraStyle.delete', params: {name: 'Lead'}}]});\
+        vc.log([c.name, p.name, c === d.characterStyles.getByName('Body'), p === d.paragraphStyles.getByName('Lead')]);";
+    let result = s.execute("script.run", &json!({"source": source, "name": "styles.js"})).unwrap();
+    assert_eq!(result["log"], json!([["Body", "Lead", true, true]]));
+    replay_from(&s, start, &mut replayed);
+    let (live, again) = (s.doc().unwrap(), replayed.doc().unwrap());
+    assert!(again.doc.char_styles == live.doc.char_styles);
+    assert!(again.doc.para_styles == live.doc.para_styles);
+    assert!(again.doc.layers == live.doc.layers);
+    assert_eq!(again.selection, live.selection);
+}
+
+/// `command.batch` refuses a `discard` that is not a boolean, one without `inside`, and one in a
+/// preview, and refuses undo-group steps before running any step; with `inside`, it puts the
+/// documents back and keeps the clipboard the steps filled.
+#[test]
+fn a_discarding_batch_puts_the_documents_back_and_keeps_the_clipboard() {
+    let (mut s, _, _) = two_squares(true);
+    let steps = json!([{"command": "edit.copy", "params": {}}, {"command": "edit.clear", "params": {}}]);
+    for (params, error) in [
+        (json!({"commands": steps, "inside": 0, "discard": 1}), "`discard` must be true or false"),
+        (json!({"commands": steps, "discard": true}), "`discard: true` requires `inside`"),
+        (json!({"commands": steps, "inside": 0, "discard": true, "preservePaint": 1}), "`preservePaint` must be true or false"),
+        (json!({"commands": steps, "inside": 0, "discard": true, "preservePaint": null}), "`preservePaint` must be true or false"),
+        (json!({"commands": steps, "inside": 0, "preservePaint": true}), "`preservePaint` requires `discard: true`"),
+        (json!({"commands": steps, "inside": 0, "discard": false, "preservePaint": false}), "`preservePaint` requires `discard: true`"),
+        (json!({"commands": steps, "inside": 0, "discard": true, "keepPreviewPaint": 1}), "`keepPreviewPaint` must be true or false"),
+        (json!({"commands": steps, "inside": 0, "keepPreviewPaint": true}), "`keepPreviewPaint` requires `discard: true`"),
+    ] {
+        let e = s.execute("command.batch", &params).unwrap_err().to_string();
+        assert!(e.contains(error), "{params}: {e}");
+    }
+    s.begin_interaction("Batch").unwrap();
+    let e = s.preview("command.batch", &json!({"commands": steps, "discard": true})).unwrap_err().to_string();
+    assert!(e.contains("`discard` is not accepted in a preview"), "{e}");
+    s.cancel_interaction().unwrap();
+    for (command, step_params) in [("edit.undoGroup.begin", json!({})), ("edit.undoGroup.end", json!({"cancel": true}))] {
+        s.execute("edit.undoGroup.begin", &json!({"label": "Kept"})).unwrap();
+        let journal = s.journal.since(0).to_vec();
+        let selection = s.doc().unwrap().selection.clone();
+        let params = json!({"commands": [
+            {"command": "select.none", "params": {}},
+            {"command": command, "params": step_params}
+        ], "inside": 0, "discard": true});
+        let e = s.execute("command.batch", &params).unwrap_err().to_string();
+        assert!(e.contains("`edit.undoGroup.*` steps are not accepted with `discard: true`"), "{command}: {e}");
+        assert_eq!(s.journal.since(0), journal.as_slice(), "{command}: the journal stays intact");
+        assert_eq!(s.doc().unwrap().selection, selection, "{command}: no step runs");
+        assert!(s.explicit_undo_group.is_some(), "{command}: the undo group stays open");
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    }
+    let (layers, undo) = (s.doc().unwrap().doc.layers.clone(), s.doc().unwrap().history.undo.len());
+    s.execute("command.batch", &json!({"commands": steps, "inside": 0, "discard": true})).unwrap();
+    assert!(s.doc().unwrap().doc.layers == layers, "the cleared object is back");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.len(), 1, "the copy pastes");
+}
+
+/// Actions omit discarded preview commands and play the kept edits in a batch.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_action_omits_discarded_preview_commands() {
+    for replace in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        s.execute("dataset.new", &json!({"name": "A"})).unwrap();
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000", "defaultsOnly": true})).unwrap();
+        if replace {
+            s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        assert!(s.journal.since(start).iter().any(|(id, p)| id == "command.batch" && p["discard"] == true));
+        let action = s.journal_for_action(start);
+        let expected = if replace { vec!["object.rotate", "object.move"] } else { vec!["object.move"] };
+        assert_eq!(action.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), expected);
+        let commands: Vec<_> = action.into_iter().map(|(id, p)| json!({"command": id, "params": p})).collect();
+        let result = s.execute("action.batch", &json!({"source": "datasets", "commands": commands})).unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(result["failed"], 0);
+    }
+}
+
+/// Drawing in a discarded batch leaves no shape for the frontend to show in the Transform panel.
+#[test]
+fn a_discarding_batch_does_not_report_a_shape_drawn() {
+    let (mut s, _, _) = two_squares(true);
+    s.take_shape_drawn();
+    s.execute(
+        "command.batch",
+        &json!({"commands": [{"command": "shape.rectangle", "params": {"x": 200, "y": 200, "width": 30, "height": 30}}],
+            "inside": 0, "discard": true}),
+    )
+    .unwrap();
+    assert!(!s.take_shape_drawn(), "discarded art does not open the Transform panel");
+}
+
 #[test]
 fn a_rebased_drag_advances_its_baseline_revision() {
     for real_time in [true, false] {

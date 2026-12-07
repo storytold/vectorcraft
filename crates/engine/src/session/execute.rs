@@ -297,7 +297,9 @@ impl Session {
         }
         let r = r?;
         if self.depth == 0 {
-            self.command_paints(id, selection_was);
+            if id != "command.batch" || params.get("discard") != Some(&Value::Bool(true)) {
+                self.command_paints(id, selection_was);
+            }
             for uid in std::mem::take(&mut self.batch_paint_docs) {
                 if let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid)
                     && let Some(e) = st.history.undo.last_mut()
@@ -456,10 +458,12 @@ impl Session {
 
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// Discarded batches leave no document change and are omitted.
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            .filter(|(id, p)| id != "command.batch" || p.get("discard") != Some(&Value::Bool(true)))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);

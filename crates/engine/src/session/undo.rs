@@ -191,7 +191,10 @@ impl Session {
             return None;
         }
         let (mut rewritten, mut numbers) = (Vec::with_capacity(commands.len()), Vec::with_capacity(commands.len()));
-        let inside = entry.get("inside").and_then(Value::as_u64);
+        // `inside: true` stays while step 0, the kept preview, stays; without it, every step left is inside.
+        let marks_preview = entry.get("inside") == Some(&Value::Bool(true));
+        let inside = if marks_preview { Some(0) } else { entry.get("inside").and_then(Value::as_u64) };
+        let preview_kept = marks_preview && kept(0);
         let mut first_inside = 0;
         for (i, c) in commands.iter().enumerate() {
             if kept(i) {
@@ -210,7 +213,9 @@ impl Session {
         let (id, mut entry) = (id.clone(), entry.clone());
         if let Some(o) = entry.as_object_mut() {
             o.insert("commands".into(), Value::Array(rewritten));
-            if inside.is_some() {
+            if preview_kept {
+                o.insert("inside".into(), Value::Bool(true));
+            } else if inside.is_some() {
                 o.insert("inside".into(), serde_json::json!(first_inside));
             }
         }
