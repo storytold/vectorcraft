@@ -150,6 +150,8 @@ pub(crate) struct HeldInteraction {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
+    /// The journal position before the outside command's selection and command entries.
+    pub(crate) journal_start: usize,
     /// The command returned an error.
     pub(crate) refused: bool,
 }

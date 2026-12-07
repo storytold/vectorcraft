@@ -2124,7 +2124,7 @@ fn a_discarding_batch_restores_the_scripts_style_trail() {
 
 /// `command.batch` refuses a `discard` that is not a boolean, one without `inside`, and one in a
 /// preview, and refuses undo-group steps before running any step; with `inside`, it puts the
-/// documents back and keeps the clipboard the steps filled.
+/// starting document back and keeps the clipboard the steps filled.
 #[test]
 fn a_discarding_batch_puts_the_documents_back_and_keeps_the_clipboard() {
     let (mut s, _, _) = two_squares(true);
@@ -2167,6 +2167,100 @@ fn a_discarding_batch_puts_the_documents_back_and_keeps_the_clipboard() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
     s.execute("edit.paste", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().selection.objects.len(), 1, "the copy pastes");
+}
+
+/// Compare all open documents and the session state that survives a discarded preview.
+fn assert_discard_replay(s: &mut Session, replayed: &mut Session, at: &str) {
+    assert_eq!(replayed.active, s.active, "{at}");
+    assert_eq!(replayed.docs.len(), s.docs.len(), "{at}");
+    for (live, again) in s.docs.iter().zip(&replayed.docs) {
+        assert_eq!(again.doc, live.doc, "{at}");
+        assert_eq!(again.selection, live.selection, "{at}");
+    }
+    assert_eq!(replayed.paint, s.paint, "{at}");
+    assert_eq!(replayed.execute("clipboard.exportSvg", &json!({})).unwrap(), s.execute("clipboard.exportSvg", &json!({})).unwrap(), "{at}");
+}
+
+/// A dialog rebase keeps a copy of the old preview, including when the outside edit deletes the copied art.
+#[test]
+fn a_dialog_rebase_journals_inside_commands_before_the_outside_edit() {
+    for commit in [false, true] {
+        for delete in [false, true] {
+            let at = format!("commit {commit}, delete {delete}");
+            let (mut s, target, other) = two_squares(true);
+            s.prefs.new_art_basic = true;
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let previous = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            let mut replayed = Session::new();
+            replayed.prefs.new_art_basic = true;
+            replay_from(&s, 0, &mut replayed);
+            let start = s.journal.len();
+            s.begin_interaction("Transform").unwrap();
+            s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            s.preview(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "object.transform", "params": {"ids": [target.0], "matrix": [1, 0, 0, 1, 30, 15]}},
+                    {"command": "select.set", "params": {"ids": [target.0]}}
+                ]}),
+            )
+            .unwrap();
+            s.execute("edit.copy", &json!({})).unwrap();
+            let copied = s.execute("clipboard.exportSvg", &json!({})).unwrap();
+            assert_ne!(copied, previous, "{at}");
+            if delete {
+                s.execute("edit.clear", &json!({"ids": [target.0]})).unwrap();
+            } else {
+                s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
+            }
+            let entry = &s.journal.since(start)[0];
+            assert_eq!(entry.0, "command.batch", "{at}");
+            assert_eq!(entry.1["discard"], true, "{at}");
+            assert_eq!(entry.1["keepPreviewPaint"], true, "{at}");
+            assert_eq!(entry.1["preservePaint"], true, "{at}");
+            if commit {
+                s.commit_interaction().unwrap();
+            } else {
+                s.cancel_interaction().unwrap();
+            }
+            s.execute("edit.paste", &json!({})).unwrap();
+            assert_eq!(s.execute("clipboard.exportSvg", &json!({})).unwrap(), copied, "{at}");
+            replay_from(&s, start, &mut replayed);
+            assert_discard_replay(&mut s, &mut replayed, &at);
+        }
+    }
+}
+
+/// Canceling or replacing a preview keeps a background tab closed and later tab indices target the surviving documents.
+#[test]
+fn a_discarded_preview_keeps_background_tab_changes_on_replay() {
+    for replace in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        for x in [50, 200] {
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 30, "height": 30})).unwrap();
+        }
+        s.execute("document.activate", &json!({"index": 1})).unwrap();
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        let start = s.journal.len();
+        s.begin_interaction("Rotate").unwrap();
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.close", &json!({"index": 0})).unwrap();
+        assert!(s.in_interaction());
+        if replace {
+            s.preview("object.rotate", &json!({"angle": 45})).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.docs.len(), 2);
+        assert_eq!(s.active, Some(0));
+        s.execute("document.activate", &json!({"index": 1})).unwrap();
+        s.execute("edit.paste", &json!({})).unwrap();
+        replay_from(&s, start, &mut replayed);
+        assert_discard_replay(&mut s, &mut replayed, &format!("replace {replace}"));
+    }
 }
 
 /// Actions omit discarded preview commands and play the kept edits in a batch.

@@ -453,6 +453,7 @@ impl Session {
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
         let paint = self.paint.clone();
+        let journal_start = self.journal.len();
         let journaled = reselect.is_some();
         if let Some(steps) = reselect {
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
@@ -461,7 +462,7 @@ impl Session {
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint, journaled, refused: false });
+        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint, journaled, journal_start, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
@@ -484,7 +485,9 @@ impl Session {
     /// than a move. A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint, journaled, refused }) = self.held_interaction.take() else {
+        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint, journaled, journal_start, refused }) =
+            self.held_interaction.take()
+        else {
             return;
         };
         // A selection command loaded the paints of the selection it made into the fill and stroke
@@ -580,15 +583,17 @@ impl Session {
         // The drag's anchors and segments are numbered in the paths it began on. When the command
         // changed one of those paths in more than a move, the numbers can name other points, and
         // the drag ends without a step.
-        if renumbered(&it.selection, &it.doc, &st.doc) {
+        let ends = renumbered(&it.selection, &it.doc, &st.doc);
+        self.journal_rebased_inside(&mut it, journal_start);
+        if ends {
             self.clear_deferred_overlay_cache();
             return;
         }
+        let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         st.revision += 1;
         it.revision = st.revision;
         // The commands that ran inside acted on the preview, which starts again from what the command left.
-        it.inside_steps = None;
         it.inside_paint = None;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
@@ -990,7 +995,7 @@ impl Session {
     /// Transform Again and one paint refresh afterward. Inside steps get separate-command paint
     /// handling, and a marked batch also records the perspective repeat its steps left. With
     /// `discard`, for commands the next preview or a cancel takes back, the entry has `discard: true`:
-    /// a replay puts the documents back after the steps, as the live session does.
+    /// a replay puts the interaction's document back after the steps, as the live session does.
     fn journal_kept(&mut self, label: &str, preview: Option<(String, Value)>, inside: Vec<(String, Value)>, discard: bool) {
         let preview =
             preview.filter(|(id, p)| id != "command.batch" || p.get("commands").and_then(Value::as_array).is_some_and(|steps| !steps.is_empty()));
@@ -1118,7 +1123,7 @@ impl Session {
 
     /// Before the next preview or a cancel takes back the commands that ran inside the interaction
     /// ([`crate::Interaction::inside_steps`]): journal them after the preview they acted on, as a
-    /// `command.batch` with `discard: true`, which a replay runs and then puts the documents back,
+    /// `command.batch` with `discard: true`, which a replay runs and then puts the interaction's document back,
     /// keeping the session state the commands changed (the new-art paints, the clipboard), as the
     /// live session keeps it. Returns the paint changes to keep and the entry to finish after the reset.
     fn journal_dropped_inside(&mut self) -> Option<DroppedInside> {
@@ -1137,6 +1142,38 @@ impl Session {
         let journal = self.journal.len();
         self.journal_kept(&label, preview, inside, true);
         Some(DroppedInside { paints: before.map(|before| (before, after)), journal })
+    }
+
+    /// When a command run outside the interaction changes its document, journal the commands that
+    /// ran inside its preview as a discard batch at `journal_start`, before the outside command's
+    /// selection steps and edit, so a replay runs them against the preview they acted on.
+    fn journal_rebased_inside(&mut self, it: &mut Interaction, journal_start: usize) {
+        let inside = crate::interaction::InsideStep::in_order(it.inside_steps.take().as_ref());
+        if inside.is_empty() {
+            return;
+        }
+        let last = self.journal.len();
+        self.journal_kept(&it.label, it.preview.clone(), inside, true);
+        self.finish_dropped_inside(Some(DroppedInside { paints: None, journal: last }), true, true);
+        let Some(entry) = self.journal.get(last).cloned() else { return };
+        for n in (journal_start..last).rev() {
+            if let Some(entry) = self.journal.get(n).cloned() {
+                self.journal.replace(n + 1, entry);
+            }
+        }
+        self.journal.replace(journal_start, entry);
+        // Undo groups keep referring to the same entries after the discard entry moves before them.
+        for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+            for n in g.journal.iter_mut().map(|(n, _)| n).chain(g.steps.iter_mut().map(|(n, _)| n)) {
+                if *n == last {
+                    *n = journal_start;
+                } else if *n >= journal_start && *n < last {
+                    *n += 1;
+                }
+            }
+            g.journal.sort_unstable_by_key(|(n, _)| *n);
+            g.steps.sort_unstable_by_key(|(n, _)| *n);
+        }
     }
 
     /// Record which paint baseline the reset used and whether it refreshed from the restored selection.

@@ -59,7 +59,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
         ),
         Some(_) => return Err(bad("command.batch", "`previewFileAccess` must be true or false")),
     };
-    // `discard: true`: the documents go back with their post-step save metadata, and the steps from the
+    // `discard: true`: the starting document goes back with its post-step save metadata, and the steps from the
     // inside index on keep the session state they changed (new-art paints, the clipboard).
     let discard = match p.get("discard") {
         None | Some(Value::Null | Value::Bool(false)) => false,
@@ -108,7 +108,7 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let concept_jobs = s.concept_jobs_snapshot();
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
-    let mut start = s.docs.clone();
+    let start = s.docs.clone();
     let active = s.active;
     // Commands that record a preview transform act in the document active at the start.
     let preview_uid = s.active().map(|st| st.uid);
@@ -130,26 +130,31 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let results = match r {
         Ok(results) if discard => {
             s.swatch_renames = swatch_renames;
-            // Canceling or replacing a preview keeps each document's file and saved-state marker.
-            for st in &mut start {
-                if let Some(after) = s.docs.iter().chain(&stash).find(|d| d.uid == st.uid) {
-                    st.path.clone_from(&after.path);
-                    st.format = after.format;
-                    st.save_options.clone_from(&after.save_options);
-                    st.save_artboards.clone_from(&after.save_artboards);
-                    st.converted = after.converted;
-                    st.recovered = after.recovered;
-                    st.saved_doc.clone_from(&after.saved_doc);
+            // A preview reset restores only its own document, if it is still open, and keeps its save metadata.
+            if let Some(mut before) = start.into_iter().find(|st| Some(st.uid) == preview_uid)
+                && let Some(after) = s.docs.iter_mut().find(|st| st.uid == before.uid)
+            {
+                before.path.clone_from(&after.path);
+                before.format = after.format;
+                before.save_options.clone_from(&after.save_options);
+                before.save_artboards.clone_from(&after.save_artboards);
+                before.converted = after.converted;
+                before.recovered = after.recovered;
+                before.saved_doc.clone_from(&after.saved_doc);
+                before.revision = after.revision.saturating_add(1);
+                crate::deselect_hidden(&s.menu, &before.doc, &mut before.selection);
+                *after = before;
+            }
+            for st in &mut s.docs {
+                if let Some(it) = st.interaction.take() {
+                    st.keep_interaction(it);
                 }
             }
-            roll_back(s, start, &stash);
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
                 s.script_style_trail = trail;
             }
-            s.forget_plugin_opens_since(opens);
             s.notify_text_tool("batch.rollBack");
-            s.active = active;
             s.sync_front_profiles();
             s.prune_concept_jobs();
             let mut paint = saved.0;
