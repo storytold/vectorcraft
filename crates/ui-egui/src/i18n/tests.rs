@@ -283,6 +283,24 @@ fn web_serves_a_face_for_every_offered_language() {
     assert_eq!(offered_codes(true, &web), drawable);
 }
 
+/// Persian is offered in the picker by its own name, on the desktop and on the web, a saved `fa`
+/// preference restores it, and the system locales of Iran and Afghanistan select it.
+#[test]
+fn persian_is_offered_and_a_saved_preference_restores_it() {
+    let fa = lang("fa");
+    assert_eq!(fa.name(), "فارسی");
+    assert!(Lang::for_picker().contains(&fa));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"fa") && offered_codes(false, &[]).contains(&"fa"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "fa" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), fa);
+    assert_eq!(tr(fa, "Layers"), "لایه‌ها");
+    for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
+        assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
+    }
+}
+
 /// A numbered built-in name shows its name before the number translated and the number as it
 /// is; a name with a row of its own uses that row, and any other name comes back unchanged.
 #[test]
@@ -297,11 +315,34 @@ fn numbered_labels_translate_the_name_before_the_number() {
     assert_eq!(numbered_label(Lang::EN, "Grays 12"), "Grays 12");
 }
 
+/// Arabic is offered: the picker lists it, a saved `ar` preference selects it, and its catalog
+/// counts as complete. The web offers it only with an Arabic face to draw it, as Gujarati.
 #[test]
-fn arabic_is_preparatory_and_unavailable_to_users() {
-    assert_eq!(Lang::from_code("ar"), None);
-    assert!(!Lang::for_picker().iter().any(|l| l.code() == "ar"));
-    assert_eq!(Lang::from_pref("ar"), Lang::from_pref("auto"));
+fn arabic_is_offered_and_a_saved_preference_restores_it() {
+    let ar = Lang::from_code("ar").expect("Arabic is offered");
+    assert!(Lang::for_picker().contains(&ar));
+    assert_eq!(Lang::from_pref("ar"), ar);
+    assert!(ar.complete_menus());
+    assert_eq!(tr(ar, "Layers"), "الطبقات");
+    assert!(offered_codes(false, &[]).contains(&"ar"));
+    assert!(!offered_codes(true, &[&["Gujr", "Jpan", "Hang"]]).contains(&"ar"));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
+}
+
+/// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
+/// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
+/// has the face.
+#[test]
+fn web_offers_arabic_with_the_served_arabic_face() {
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Arab")) {
+        eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
+        return;
+    }
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
+    assert!(offered_codes(true, &web).contains(&"ar"));
+    assert!(!has_face_for("ar", &[&["Jpan"]]), "without it, nothing draws Arabic on the web");
 }
 
 #[test]
@@ -2174,7 +2215,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu",
+    "nl", "da", "id", "bg", "gu", "fa", "ar",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the

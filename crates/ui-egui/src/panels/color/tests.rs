@@ -495,3 +495,26 @@ fn the_color_panel_edits_the_selected_stroke_well_without_changing_fill() {
     panel.click("Black");
     assert_eq!(paints_hex(&panel.app()), ("#000000".into(), String::new()));
 }
+
+/// A Color drag of the stop a preview shows moved past its neighbor keeps recoloring that stop on every update,
+/// not the stop at index 0 once the first update changed the previewed stops.
+#[test]
+fn a_color_drag_keeps_recoloring_the_stop_a_preview_shows() {
+    let mut app = app();
+    app.session.fill_active = true;
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    app.begin_interaction("Gradient").unwrap();
+    let moved = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(app.session.preview_stop(Some(1)));
+    for (hex, phase) in [("#ff0000", Live::Dragging), ("#00ff00", Live::Dragging), ("#0000ff", Live::Released)] {
+        let tgt = target_now(&app);
+        assert!(matches!(tgt, Target::Stop { index: 1, .. }), "the drag targets the previewed stop before {hex}");
+        apply(&mut app, &tgt, Color::from_hex(hex).unwrap(), phase, false);
+    }
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("the fill is not a gradient") };
+    let hexes: Vec<String> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#808080", "#0000ff", "#000000"], "stop 0 keeps its color and the moved stop takes the final color");
+}

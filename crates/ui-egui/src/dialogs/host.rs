@@ -237,6 +237,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::three_d::pump,
         super::svg_filter::pump,
         super::export_host::pump,
+        super::cut::pump,
         super::export_for_screens::pump,
         super::save_for_web::pump,
         super::save_pdf::pump,

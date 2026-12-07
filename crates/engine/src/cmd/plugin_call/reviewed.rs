@@ -168,6 +168,8 @@ pub(super) const ALLOWED: &[&str] = &[
     "color.parse",
     "color.plates",
     "color.used",
+    "cut.dryRun",
+    "cut.machines",
     "cut.preview",
     "dataset.capture",
     "dataset.delete",

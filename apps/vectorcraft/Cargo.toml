@@ -104,11 +104,13 @@ winit = { version = "0.30", default-features = false, features = ["wayland-csd-a
 # second X connection, x11rb's pure-Rust `RustConnection`. MIT OR Apache-2.0, already in the build
 # through winit with the `xinput` feature.
 # RandR reads a display's `_ICC_PROFILE` for the canvas (src/display_profile.rs).
+# Copy holds the CLIPBOARD selection with text, SVG, PDF and PNG, and Paste reads SVG and PDF
+# (src/clipboard/x11.rs).
 x11rb = { version = "0.13", default-features = false, features = ["randr", "xinput"] }
 craft = { workspace = true, features = ["wayland"] }
 
 # Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback, src/compositor_gpu.rs),
-# so Automatic draws on that one, and copies and pastes text, SVG and PNG through the compositor's
+# so Automatic draws on that one, and copies and pastes text, SVG, PDF and PNG through the compositor's
 # core data-device protocol on the window's connection (src/clipboard.rs), where arboard has neither
 # data-control (GNOME) nor X11 (a Flatpak on a Wayland session). Both are already in the build
 # through winit.
@@ -126,8 +128,9 @@ rustix = { workspace = true, features = ["std", "event", "fs"] }
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 zbus = "=5.19.0"
 # Tells whether arboard reads through the compositor's data-control protocol or through X11, the
-# same check arboard makes (src/clipboard.rs). MIT OR Apache-2.0, already in the build through
-# arboard.
+# same check arboard makes (src/clipboard.rs); on Linux, Copy offers text, SVG, PDF and PNG in one
+# offer through it, and Paste reads SVG and PDF (src/clipboard/data_control.rs). MIT OR Apache-2.0,
+# already in the build through arboard.
 wl-clipboard-rs = "0.9"
 
 [build-dependencies]
@@ -138,3 +141,7 @@ winresource = "0.1"
 tempfile = "3"
 # The framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 craft = { workspace = true, features = ["ui-testing"] }
+# wgpu's noop backend, for the device-lost test without graphics hardware (src/app.rs). MIT OR
+# Apache-2.0, already in the build through eframe.
+wgpu = { version = "30", default-features = false, features = ["noop"] }
+pollster = "1"
