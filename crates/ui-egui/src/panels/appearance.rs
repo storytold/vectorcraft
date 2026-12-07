@@ -454,7 +454,6 @@ const THUMBNAIL: &str = "ui.appearance.thumbnail";
 /// The Appearance panel: the object row, the stack of the selected object (or of new art with
 /// nothing selected) and the footer; Delete in the list removes the picked rows.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    put_popups_away_if_hidden(app, ui);
     let node = first_subject(app);
     let summary = summary(app);
     let mix = summary.as_ref().and_then(|s| s.mixed(app));
@@ -1482,8 +1481,9 @@ fn close_row_popup(app: &mut VectorcraftApp) {
 }
 
 /// A panel that was hidden shows again without the popovers it had open. A sizing pass alone leaves them: it shares
-/// its frame, or follows the last one, with the passes that draw the rows.
-fn put_popups_away_if_hidden(app: &mut VectorcraftApp, ui: &Ui) {
+/// its frame, or follows the last one, with the passes that draw the rows. Run in every frame the panel is on screen,
+/// outside its memoized body, which a frame may replay without running.
+pub(crate) fn put_popups_away_if_hidden(app: &mut VectorcraftApp, ui: &Ui) {
     let frame = ui.ctx().cumulative_frame_nr();
     if app.ui.appearance_panel.shown_in.replace(frame).is_some_and(|last| last.saturating_add(1) < frame) {
         app.ui.appearance_panel.swatches_for = None;

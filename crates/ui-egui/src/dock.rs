@@ -82,6 +82,9 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
     let memoized = MEMOIZED.contains(&id) && !tests::shown_directly();
     #[cfg(not(test))]
     let memoized = MEMOIZED.contains(&id);
+    if id == "appearance" {
+        panels::appearance::put_popups_away_if_hidden(app, ui);
+    }
     let inputs = memoized.then(|| BodyInputs::of(app, ui.ctx(), id));
     let mut props = BodyProps { app, id, inputs };
     if !memoized {

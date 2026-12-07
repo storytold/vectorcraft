@@ -1431,6 +1431,37 @@ fn a_popover_does_not_come_back_when_the_hidden_appearance_flyout_shows_again() 
     }
 }
 
+/// The Appearance body replays, without running, while the pointer is elsewhere: that is not the panel hidden, and
+/// its popover is still open when the pointer comes back.
+#[test]
+fn a_popover_survives_the_pointer_leaving_the_appearance_flyout_and_returning() {
+    use egui::accesskit::Role;
+    for (role, label) in [(Role::Link, "Opacity:"), (Role::ColorWell, "Fill swatch")] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 120, "height": 100})).unwrap();
+        h.frames(2);
+        h.click(h.icon("appearance").expect("the Appearance icon is drawn").center());
+        h.frames(2);
+        let at = h
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role && node.label() == Some(label))
+            .find_map(|(_, node)| node.bounds())
+            .map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+            .unwrap_or_else(|| panic!("{label} is drawn"));
+        h.click(at);
+        h.frames(3);
+        let open = |h: &Harness| h.app.ui.appearance_panel.popup_row.is_some() || h.app.ui.appearance_panel.swatches_for.is_some();
+        assert!(open(&h), "{label}: the popover is open");
+        let away = h.canvas().center();
+        h.frame(vec![Event::PointerMoved(away)]);
+        h.frames(10);
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frames(3);
+        assert!(open(&h), "{label}: still open");
+    }
+}
+
 /// Right-click `panel`'s tab and return the label of each menu row drawn with the x of its first
 /// glyph, on the screen and within the row's bounds.
 fn tab_menu_texts(h: &mut Harness, panel: &str) -> Vec<(String, f32, f32)> {
