@@ -455,6 +455,180 @@ fn a_symbol_instance_with_a_transform_on_its_fill_is_measured_by_the_pathfinder_
     assert!(drawn.is_some_and(|b| b.x1 >= 400.0), "Rasterize's bounds of the instance take in the result out to x 400: {drawn:?}");
 }
 
+/// A 600×100 document whose layer clips: the clipping path covers x 0 to 50, and black rectangles
+/// cover x 0 to 100 and x 500 to 600. The layer carries Pathfinder effect `id`.
+fn clipping_layer_with(id: &str) -> Document {
+    let mut d = Document::new(600.0, 100.0);
+    let l = d.layers[0].id;
+    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    d.insert(Some(l), 0, clip).unwrap();
+    for (i, x) in [(0.0, 100.0), (500.0, 600.0)].into_iter().enumerate() {
+        let r = Node::path(d.alloc_id(), rect(Rect::new(x.0, 0.0, x.1, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        d.insert(Some(l), i + 1, r).unwrap();
+    }
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    if let NodeKind::Layer { clip, .. } = &mut layer.kind {
+        *clip = true;
+    }
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+    d
+}
+
+/// The columns of `r` with a pixel that is not transparent: the first and the one past the last.
+fn drawn_columns(r: &Rendered) -> Option<(f64, f64)> {
+    let drawn = |x: u32| (0..r.height).any(|y| r.pixel(x, y)[3] > 0);
+    let first = (0..r.width).find(|&x| drawn(x))?;
+    let last = (0..r.width).rev().find(|&x| drawn(x))?;
+    Some((f64::from(first), f64::from(last + 1)))
+}
+
+#[test]
+fn a_clipping_layers_pathfinder_result_is_measured_by_the_clip_and_the_art_it_draws() {
+    for (id, ..) in crate::effects::PATHFINDER_EFFECTS {
+        let d = clipping_layer_with(id);
+        assert!(d.layers[0].clips() && crate::effects::has_pathfinder(&d.layers[0]), "{id}: the layer clips and has the effect");
+        let whole = Renderer::new().render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
+        let drawn = drawn_columns(&whole);
+        // The bounds take in every column the result draws, and reach no further than those columns
+        // and the clipping path at x 0 to 50, give or take the column a stroke edge covers in part.
+        let fits = |b: Option<Rect>| match (b, drawn) {
+            (Some(b), Some((x0, x1))) => b.x0 <= x0 + 1.0 && b.x1 >= x1 - 1.0 && b.x0 >= -1.0 && b.x1 <= x1.max(50.0) + 1.0,
+            (Some(b), None) => b.x0 >= -1.0 && b.x1 <= 51.0,
+            (None, drawn) => drawn.is_none(),
+        };
+        let layer = d.layers[0].clone();
+        let symbols = d.symbol_boxes();
+        let effects = effect_bounds(&symbols, &layer);
+        assert!(fits(effects), "{id}: the effect bounds fit the columns drawn, {drawn:?}: {effects:?}");
+        let kept = Renderer::new().effect_bounds(&symbols, &layer);
+        assert!(fits(kept), "{id}: a renderer's effect bounds fit the columns drawn, {drawn:?}: {kept:?}");
+        let painted = painted_bounds(&d, &layer);
+        assert!(fits(painted), "{id}: the painted bounds fit the columns drawn, {drawn:?}: {painted:?}");
+        let rasterized = crate::bounds::drawn_bounds(&d, &layer);
+        assert!(fits(rasterized), "{id}: Rasterize's bounds fit the columns drawn, {drawn:?}: {rasterized:?}");
+        let art = crate::encode::art_bounds(&d);
+        assert!(fits(art), "{id}: an export's art bounds fit the columns drawn, {drawn:?}: {art:?}");
+        // Fit to Artwork Bounds counts the clipping layer as one object: an artboard at x 450 to 650
+        // takes it in only when the result draws there.
+        let far = drawn.is_some_and(|(_, x1)| x1 > 450.0);
+        let on = Renderer::new().art_bounds_on(&d, Rect::new(450.0, 0.0, 650.0, 100.0));
+        assert_eq!(on.is_some(), far, "{id}: an artboard at x 450 to 650 has art bounds only when the result draws there: {on:?}, {drawn:?}");
+    }
+}
+
+#[test]
+fn a_clipping_trap_layers_export_bounds_leave_out_a_retained_shaper_groups_source_art() {
+    let mut d = Document::new(600.0, 100.0);
+    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let source = Node::path(d.alloc_id(), rect(Rect::new(500.0, 10.0, 600.0, 90.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let mut sources = Node::group(d.alloc_id(), vec![Arc::new(source)]);
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    let face = Node::path(d.alloc_id(), rect(Rect::new(10.0, 10.0, 40.0, 90.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut shaper = Node::group(d.alloc_id(), vec![Arc::new(sources), Arc::new(face)]);
+    shaper.extras_mut().shaper = Some(Box::default());
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, clip).unwrap();
+    d.insert(Some(l), 1, shaper).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.set_clips(true);
+    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+
+    // The face is inside the clip; only the transparent source reaches past it.
+    let symbols = d.symbol_boxes();
+    let fits = |b: Option<Rect>| b.is_some_and(|b| b.x0 >= 0.0 && b.x0 <= 10.0 && b.x1 >= 40.0 && b.x1 <= 50.0);
+    let art = crate::encode::art_bounds(&d);
+    assert!(fits(art), "export bounds include the face and leave out the Shaper source art: {art:?}");
+    let kept = Renderer::new().effect_bounds(&symbols, &d.layers[0]);
+    assert!(fits(kept), "a renderer's effect bounds leave out the Shaper source art: {kept:?}");
+    let on = Renderer::new().art_bounds_on(&d, Rect::new(0.0, 0.0, 600.0, 100.0));
+    assert!(fits(on), "Fit to Artwork Bounds leaves out the Shaper source art: {on:?}");
+}
+
+#[test]
+fn a_view_of_only_the_art_a_clipping_layer_hides_draws_the_pathfinder_result_made_from_it() {
+    // Add unites the clipping path and both rectangles; Minus Back keeps the front rectangle at
+    // x 500 to 600 less the shapes behind it. Neither result is clipped by the layer's clip.
+    for (id, x) in [("pathfinder.add", 60.0), ("pathfinder.add", 520.0), ("pathfinder.minusBack", 520.0)] {
+        let d = clipping_layer_with(id);
+        let r = Renderer::new().render(&d, 40, 100, Affine::translate((-x, 0.0)), &RenderOptions::default());
+        assert_eq!(r.pixel(20, 50), BLACK, "{id}: a fresh renderer draws the result at x {}, past the clip", x + 20.0);
+    }
+}
+
+#[test]
+fn a_narrow_outline_view_draws_an_unpainted_pathfinder_result_past_a_layers_clip() {
+    let mut d = clipping_layer_with("pathfinder.divide");
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects[0].params = serde_json::json!({"removeUnpainted": false});
+    let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
+    Arc::make_mut(&mut children[2]).appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let layer = d.layers[0].clone();
+    let symbols = d.symbol_boxes();
+    let reaches = |b: Option<Rect>| b.is_some_and(|b| b.x1 >= 600.0);
+    assert!(reaches(crate::fx::cull_bounds(&symbols, &layer)), "viewport bounds include the unpainted result");
+    assert!(!reaches(crate::bounds::drawn_bounds(&d, &layer)), "Rasterize leaves out the unpainted result");
+    assert!(!reaches(crate::encode::drawn_bounds(&symbols, &layer)), "export bounds leave out the unpainted result");
+    assert!(!reaches(Renderer::new().art_bounds_on(&d, Rect::new(0.0, 0.0, 600.0, 100.0))), "artboard bounds leave out the unpainted result");
+
+    // The view crosses the far rectangle's left edge and excludes the clip and painted result.
+    let opts = RenderOptions { outline: true, background: None, ..Default::default() };
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &opts);
+    assert!((8..=11).any(|x| r.pixel(x, 10)[3] > 0), "the unpainted result's outline draws at x 500");
+    assert_eq!(r.pixel(3, 10), CLEAR, "the outline leaves the surrounding view transparent");
+}
+
+#[test]
+fn a_narrow_view_draws_a_path_guide_a_clipping_layers_pathfinder_result_keeps() {
+    let mut d = clipping_layer_with("pathfinder.trap");
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
+    let far = Arc::make_mut(&mut children[2]);
+    let NodeKind::Path { guide, .. } = &mut far.kind else { panic!("a path") };
+    *guide = true;
+    let symbols = d.symbol_boxes();
+    assert!(crate::fx::cull_bounds(&symbols, &d.layers[0]).is_some_and(|b| b.x1 >= 600.0), "viewport bounds include the retained guide");
+    let r = Renderer::new().render(&d, 20, 20, Affine::translate((-490.0, -40.0)), &RenderOptions { background: None, ..Default::default() });
+    assert!((8..=11).any(|x| (0..r.height).any(|y| r.pixel(x, y)[3] > 0)), "the retained path guide draws past the clip at x 500");
+}
+
+#[test]
+fn a_clipping_layer_reuses_its_pathfinder_result_between_bounds_and_drawing() {
+    let d = clipping_layer_with("pathfinder.add");
+    let symbols = d.symbol_boxes();
+    let mut measured = Renderer::new();
+    let bounds = measured.bounds_of(&symbols, &d.layers[0]);
+    assert!(bounds.is_some_and(|b| b.x1 >= 600.0), "the bounds include the far result");
+    assert_eq!(measured.live.evaluated, 1, "cold bounds measurement caches the layer's one Pathfinder result");
+
+    let mut renderer = Renderer::new();
+    let r = renderer.render(&d, 40, 100, Affine::translate((-520.0, 0.0)), &RenderOptions::default());
+    assert_eq!(r.pixel(20, 50), BLACK, "the result draws past the clip");
+    assert_eq!(renderer.live.evaluated, 1, "a cold render shares one Pathfinder evaluation between bounds and drawing");
+}
+
+#[test]
+fn a_clipping_layer_past_the_pathfinder_budget_is_measured_by_the_members_it_draws_unclipped() {
+    let mut d = clipping_layer_with("pathfinder.intersect");
+    // An unpainted line inside the clip with more segments than a live Pathfinder effect takes in
+    // (65,536): the layer draws its members as they are, without the clip.
+    let points = (0..=70_000).map(|i| Point::new(10.0 + f64::from(i) / 7_000.0, 50.0 + f64::from(i % 2))).collect::<Vec<_>>();
+    let line = PathData::single(SubPath::polyline(&points, false));
+    let line = Arc::unwrap_or_clone(path(&mut d, line, FillRule::NonZero));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 1, line).unwrap();
+    let whole = Renderer::new().render(&d, 600, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(whole.pixel(550, 50), BLACK, "the layer draws the far rectangle, past the clip");
+    let layer = d.layers[0].clone();
+    let symbols = d.symbol_boxes();
+    let reaches = |b: Option<Rect>| b.is_some_and(|b| b.x1 >= 600.0);
+    let effects = effect_bounds(&symbols, &layer);
+    assert!(reaches(effects), "the effect bounds take in the far rectangle: {effects:?}");
+    let rasterized = crate::bounds::drawn_bounds(&d, &layer);
+    assert!(reaches(rasterized), "Rasterize's bounds take in the far rectangle: {rasterized:?}");
+    let r = Renderer::new().render(&d, 40, 100, Affine::translate((-520.0, 0.0)), &RenderOptions::default());
+    assert_eq!(r.pixel(20, 50), BLACK, "a fresh renderer draws the far rectangle in a view of x 520 to 560");
+}
+
 #[test]
 fn clip_regions_are_cached_per_clipping_path() {
     let mut d = Document::new(100.0, 100.0);

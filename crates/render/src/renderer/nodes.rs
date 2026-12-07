@@ -64,9 +64,7 @@ impl Renderer {
             return None;
         }
         let b = match &a.kind {
-            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }
-                if !fx::has_object_fx(a) && (!*clip || effects::has_pathfinder(a)) =>
-            {
+            NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
@@ -88,24 +86,27 @@ impl Renderer {
                     }) {
                         return None;
                     }
-                    let items = self.live_expanded(symbols, a, true);
-                    let members: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
-                    for c in items.iter().filter(|c| c.visible) {
-                        let _mode = enter_layer(c);
-                        // Members are measured through `geom`, and the pieces the effect makes
-                        // without it, so that `geom` does not hold them.
-                        let b = if members.contains(&Arc::as_ptr(c)) {
-                            self.bounds_with_patch(symbols, c, patch)
-                        } else {
-                            brush_fx::cull_bounds(symbols, c)
-                        };
-                        acc = vectorcraft_geom::union_opt(acc, b);
-                        if patch.is_some_and(Frame::patch_rejected) {
-                            return None;
-                        }
+                    acc = self.pathfinder_result_bounds(symbols, a, children, acc, patch);
+                    if patch.is_some_and(Frame::patch_rejected) {
+                        return None;
                     }
                 }
                 acc
+            }
+            NodeKind::Layer { children, clip: true, .. } if effects::has_pathfinder(a) && !fx::has_object_fx(a) => {
+                if patch
+                    .is_some_and(|f| children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch())
+                {
+                    return None;
+                }
+                // The clip region and every visible result object contribute to viewport bounds.
+                let pad = brush_fx::pad(symbols, a);
+                let shown = fx::plain_cull_bounds(symbols, a).map(|b| b.inflate(pad, pad));
+                let b = self.pathfinder_result_bounds(symbols, a, children, shown, patch);
+                if patch.is_some_and(Frame::patch_rejected) {
+                    return None;
+                }
+                b
             }
             // A 3D effect's art, measured as this renderer draws and keeps it ([`Self::fx_art`]): one
             // build for the measure and the draw. Crop Marks and Vector Halftone draw other art, and
@@ -137,6 +138,29 @@ impl Renderer {
         };
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
         b
+    }
+
+    /// Unions `acc` with every visible object in the cached Pathfinder result of `a`.
+    fn pathfinder_result_bounds(
+        &mut self,
+        symbols: &SymbolBoxes,
+        a: &Arc<Node>,
+        children: &[Arc<Node>],
+        mut acc: Option<Rect>,
+        patch: Option<&Frame<'_>>,
+    ) -> Option<Rect> {
+        let items = self.live_expanded(symbols, a, true);
+        let members: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+        for c in items.iter().filter(|c| c.visible) {
+            let _mode = enter_layer(c);
+            // Members use cached bounds; generated pieces stay outside the geometry cache.
+            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            acc = vectorcraft_geom::union_opt(acc, b);
+            if patch.is_some_and(Frame::patch_rejected) {
+                return None;
+            }
+        }
+        acc
     }
 
     /// The kept path of long path or compound path `a` ([`KeptPath`]), made, or brought up to date

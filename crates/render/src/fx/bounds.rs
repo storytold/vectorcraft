@@ -396,7 +396,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             let art = art.as_ref().unwrap_or(n);
             if art.clips() { art.visual_bounds_with(symbols) } else { union(art) }
         }
-        NodeKind::Layer { clip, .. } | NodeKind::Group { clip, .. } if !*clip || effects::has_pathfinder(n) => {
+        NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
             let members = union(n);
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members (see [`cull_bounds_in`]).
@@ -408,6 +408,17 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
                     .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, painted_reach(symbols, c)))
             } else {
                 members
+            }
+        }
+        // A clipping layer with a Pathfinder effect: the region its clip shows, and the result's
+        // objects that paint past it (see [`cull_bounds_in`]).
+        NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
+            let shown = plain_shape_bounds(symbols, n);
+            match crate::bounds::container_result_members(symbols.document(), n) {
+                Some(items) => crate::bounds::container_result_pieces(n, &items)
+                    .filter(|c| crate::bounds::result_piece_paints(c))
+                    .fold(shown, |acc, c| vectorcraft_geom::union_opt(acc, painted_reach(symbols, c))),
+                None => shown,
             }
         }
         _ if has_fx(n) => {
@@ -453,12 +464,16 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
             let a = a.max(live_content_reach(symbols, n));
             Some(b.inflate(a, a))
         }
-        _ => {
-            let b = n.visual_bounds_with(symbols)?;
-            let a = art_effects_reach(symbols, n).max(live_content_reach(symbols, n));
-            Some(b.inflate(a, a))
-        }
+        _ => plain_shape_bounds(symbols, n),
     }
+}
+
+/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]), grown by
+/// how far the effects in a symbol instance's art and a live object's content paint past them.
+fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let b = n.visual_bounds_with(symbols)?;
+    let a = art_effects_reach(symbols, n).max(live_content_reach(symbols, n));
+    Some(b.inflate(a, a))
 }
 
 /// Is `n` a symbol instance whose active fill or stroke has geometry or raster effects that the
@@ -719,7 +734,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             }?;
             Some(with_own_raster_reach(symbols, n, b))
         }
-        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !*clip || effects::has_pathfinder(n) => {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
             let members = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, member(c)));
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
@@ -730,6 +745,16 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
                 crate::bounds::container_result_pieces(n, &items).fold(members, |acc, c| vectorcraft_geom::union_opt(acc, member(c)))
             } else {
                 members
+            }
+        }
+        // A clipping layer with a Pathfinder effect draws the effect's result without its clip: the
+        // region the clip shows, measured as for a clipping layer without one, and the result's
+        // visible objects, including unpainted paths in Outline view and path guides.
+        NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
+            let shown = plain_cull_bounds(symbols, n);
+            match crate::bounds::container_result_members(symbols.document(), n) {
+                Some(items) => items.iter().filter(|c| c.visible).fold(shown, |acc, c| vectorcraft_geom::union_opt(acc, member(c))),
+                None => shown,
             }
         }
         _ if has_fx(n) => visual_bounds(symbols, n),
@@ -788,16 +813,21 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             let a = live_content_reach(symbols, n);
             vectorcraft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
-        _ => {
-            let b = n.visual_bounds_with(symbols)?;
-            let b = match &n.kind {
-                NodeKind::Text(t) => vectorcraft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
-                _ => with_clip_region(symbols, n, b),
-            };
-            let a = live_content_reach(symbols, n);
-            Some(b.inflate(a, a))
-        }
+        _ => plain_cull_bounds(symbols, n),
     }
+}
+
+/// [`cull_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]): type with
+/// its glyph boxes, a clip group or clipping layer with the region its clipping path clips to
+/// ([`with_clip_region`]), grown by how far a live object's content paints past them.
+pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let b = n.visual_bounds_with(symbols)?;
+    let b = match &n.kind {
+        NodeKind::Text(t) => vectorcraft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+        _ => with_clip_region(symbols, n, b),
+    };
+    let a = live_content_reach(symbols, n);
+    Some(b.inflate(a, a))
 }
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping

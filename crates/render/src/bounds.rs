@@ -20,8 +20,9 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// still counts). A group or layer without effects of its own that does not clip is measured by
 /// its members, leaving out the transparent source art of a Shaper group as
 /// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
-/// also by the effect's result, which can draw past them. Symbol instances are measured by
-/// their art in `symbols`.
+/// also by the effect's result, which can draw past them. A clipping layer with a Pathfinder
+/// effect is measured by the region its clip shows and by the result's objects that paint past
+/// it. Symbol instances are measured by their art in `symbols`.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
@@ -53,9 +54,7 @@ pub(crate) fn effect_bounds_with(
     mut renderer: Option<&mut crate::Renderer>,
 ) -> Option<Rect> {
     match &n.kind {
-        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }
-            if !fx::has_object_fx(n) && (!*clip || crate::effects::has_pathfinder(n)) =>
-        {
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => {
             let members = children
                 .iter()
                 .skip(usize::from(n.extras().shaper.is_some()))
@@ -75,6 +74,28 @@ pub(crate) fn effect_bounds_with(
             } else {
                 members
             }
+        }
+        NodeKind::Layer { children, clip: true, .. } if crate::effects::has_pathfinder(n) && !fx::has_object_fx(n) => {
+            let shown = fx::plain_cull_bounds(symbols, n);
+            let items = match (renderer.as_deref_mut(), held) {
+                (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                _ => match container_result_members(symbols.document(), n) {
+                    Some(items) => Arc::new(items),
+                    None => return shown,
+                },
+            };
+            let retained: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+            // Kept members use their drawn art and cached bounds. Generated pieces omit unpainted paths.
+            container_result_pieces(n, &items).fold(shown, |acc, c| {
+                let bounds = if retained.contains(&Arc::as_ptr(c)) {
+                    effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())
+                } else if result_piece_paints(c) {
+                    fx::cull_bounds(symbols, c)
+                } else {
+                    None
+                };
+                vectorcraft_geom::union_opt(acc, bounds)
+            })
         }
         _ => match (renderer, held) {
             // The renderer's bounds leave room for brush art when a Pathfinder result's source
@@ -105,10 +126,12 @@ pub(crate) fn container_result_members(doc: &Document, n: &Node) -> Option<Vec<A
 
 /// The visible objects among `items`, the evaluated members of the group or layer `n`
 /// ([`container_result_members`]), that are not members of `n` itself: the pieces its Pathfinder
-/// effect makes.
+/// effect makes. For a clipping layer, which draws its result without its clip, also the members
+/// the result keeps other than guides.
 pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> impl Iterator<Item = &'a Arc<Node>> + use<'a> {
+    let clips = n.clips();
     let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
-    items.iter().filter(move |c| c.visible && !retained.contains(&Arc::as_ptr(c)))
+    items.iter().filter(move |c| c.visible && if clips { !c.is_guide() } else { !retained.contains(&Arc::as_ptr(c)) })
 }
 
 /// Does `n`, a piece a Pathfinder effect made, draw anything Rasterize and exports measure: is it a path or
