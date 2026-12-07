@@ -6,11 +6,11 @@
 
 use std::borrow::Cow;
 
+use craft_geom::{Point, Rect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_render::Rendered;
 
 use super::super::flatten::{FlattenOptions, expand_transparent_tile_images, flatten_expanded};

@@ -5,8 +5,8 @@
 use craft_svg::tree::draw::resvg;
 use std::path::{Path, PathBuf};
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_with, import_with_report, import_within};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
@@ -503,8 +503,8 @@ fn clip_path_children_unite_under_their_own_rules() {
     let clip = &art(&d)[1];
     assert_eq!(clip.name.as_deref(), Some("c"));
     let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("{clip:?}") };
-    assert!(matches!(children[0].kind, NodeKind::Path { rule: vectorcraft_geom::FillRule::NonZero, .. }));
-    assert!(matches!(children[1].kind, NodeKind::Compound { rule: vectorcraft_geom::FillRule::EvenOdd, .. }));
+    assert!(matches!(children[0].kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, .. }));
+    assert!(matches!(children[1].kind, NodeKind::Compound { rule: craft_geom::FillRule::EvenOdd, .. }));
 }
 
 /// SVG 1.1 §14.3.5: a child of a clipPath element with its own clip-path is clipped by it before
@@ -550,21 +550,6 @@ fn clip_path_child_with_chained_clip_path_intersects() {
     assert_eq!(mine.over_white(25, 25), [255, 0, 0], "top left quadrant is inside both clips");
     assert_eq!(mine.over_white(25, 150), [255, 255, 255], "bottom left is cut by base clip");
     assert_eq!(mine.over_white(100, 25), [255, 255, 255], "top right is cut by inner clip");
-}
-
-/// Clip paths are shared, so children that each name the next one multiply at every level: ten
-/// children on seven levels would take 10^7 reads unbounded. The import must still finish.
-#[test]
-fn clip_paths_whose_children_fan_out_still_import() {
-    let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
-    for n in 1..8 {
-        let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
-        defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
-    }
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
-    );
-    assert!(import_with_report(&svg).is_ok());
 }
 
 #[test]

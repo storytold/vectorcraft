@@ -47,6 +47,11 @@ fn font(encoding: &str, hex: bool) -> Vec<u8> {
 
 /// [`font`] with subroutines `subrs` and, when given, charstring `a` for A.
 fn font_with(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>) -> Vec<u8> {
+    font_private(encoding, hex, subrs, a, b"")
+}
+
+/// [`font_with`] with `extra` in the encrypted part, after `Subrs` and before `CharStrings`.
+fn font_private(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>, extra: &[u8]) -> Vec<u8> {
     let square = a.unwrap_or_else(|| cs(&[(&[0, 600], 13), (&[100, 0], 21), (&[400, 0], 5), (&[0, 500], 5), (&[-400, 0], 5), (&[], 9), (&[], 14)]));
     let triangle = cs(&[(&[0, 500], 13), (&[0, 0], 21), (&[500, 0], 5), (&[-250, 400], 5), (&[], 9), (&[], 14)]);
     let notdef = cs(&[(&[0, 250], 13), (&[], 14)]);
@@ -61,7 +66,9 @@ fn font_with(encoding: &str, hex: bool, subrs: &[Vec<u8>], a: Option<Vec<u8>>) -
         private.extend(e);
         private.extend(b" NP\n");
     }
-    private.extend(b"readonly def\n2 index /CharStrings 4 dict dup begin\n");
+    private.extend(b"readonly def\n");
+    private.extend(extra);
+    private.extend(b"2 index /CharStrings 4 dict dup begin\n");
     for (name, glyph) in [(".notdef", &notdef), ("A", &square), ("B", &triangle), ("g1", &triangle)] {
         let e = encrypt(glyph, 4330);
         private.extend(format!("/{name} {} RD ", e.len()).into_bytes());
@@ -152,7 +159,7 @@ fn type_in_fonts_that_arent_available_is_named_in_a_warning() {
 
 /// The glyphs of type laid out in the document's fonts: each one's outline (text space) and origin,
 /// and whether a font the file carries draws it.
-fn laid_out(t: &TextObject) -> Vec<(vectorcraft_geom::Rect, f64, bool)> {
+fn laid_out(t: &TextObject) -> Vec<(craft_geom::Rect, f64, bool)> {
     use kurbo::Shape;
     let db = vectorcraft_text::FontDb::global();
     vectorcraft_text::layout(db, t).glyphs.iter().map(|g| (g.outline.bounding_box(), g.origin.x, db.is_file_font(g.font_id))).collect()
@@ -163,8 +170,13 @@ fn laid_out(t: &TextObject) -> Vec<(vectorcraft_geom::Rect, f64, bool)> {
 /// font's own advances (no tracking makes up for a stand-in's), not in the fallback font.
 #[test]
 fn embedded_type1_type_draws_with_the_files_glyphs() {
-    let r = program(OWN, false, "/TestOne findfont 50 scalefont setfont 10 20 moveto (AB) show");
-    let t = &texts(&r)[0];
+    draws_the_files_glyphs(&program(OWN, false, "/TestOne findfont 50 scalefont setfont 10 20 moveto (AB) show"));
+}
+
+/// "AB" in `/TestOne` drawn with the file's glyphs: the square and the triangle, B starting where
+/// A's 600 units end.
+fn draws_the_files_glyphs(r: &crate::Imported) {
+    let t = &texts(r)[0];
     assert!(t.file_fonts.is_some(), "{:?}", r.warnings);
     let glyphs = laid_out(t);
     assert_eq!(glyphs.len(), 2);
@@ -176,6 +188,24 @@ fn embedded_type1_type_draws_with_the_files_glyphs() {
     // B starts where A's 600 units end, with no tracking.
     assert!((glyphs[1].1 - glyphs[0].1 - 30.0).abs() < 0.05, "{glyphs:?}");
     assert!(t.runs.iter().all(|r| r.style.tracking == 0.0), "{:?}", t.runs);
+}
+
+/// The encrypted part's other definitions are stepped over whole when looking for its
+/// `CharStrings`: strings with escaped and nested parentheses, nested procedures holding comments
+/// and strings, comments, hexadecimal strings and dictionaries. `CharStrings` written inside a
+/// string or a comment, with a charstring of its own, isn't taken for the font's.
+#[test]
+fn the_encrypted_parts_other_definitions_are_stepped_over() {
+    let extra: &[u8] = b"/OtherSubrs [ { (a\\) } (b) {c) { % } ( {\n} } ] ND\n\
+        /p { {} (}) /CharStrings 2 dict dup begin /A 1 RD x ND end } def\n\
+        /x <0A 0b\n 1F> def\n\
+        /d << /k (() /CharStrings 2 dict) /m << >> >> def\n\
+        % /CharStrings 2 dict dup begin /A 1 RD x ND end\n\
+        (/CharStrings 2 \\( dict dup begin /A 1 RD x ND end) pop\n";
+    let head = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
+    let body = b"/TestOne findfont 50 scalefont setfont 10 20 moveto (AB) show\nshowpage\n%%EOF\n".to_vec();
+    let r = import(&[head, font_private(OWN, false, &[], None, extra), body].concat()).unwrap();
+    draws_the_files_glyphs(&r);
 }
 
 /// A family whose regular style the file carries but whose bold it only names: the regular is

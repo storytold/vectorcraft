@@ -1,7 +1,7 @@
 use craft::keymap::{Chord, CommandRef};
 
 use super::context::context_items;
-use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, spelling_item_label, unlock_item_label};
+use super::labels::{display_label, dynamic_label, effect_item_label, item_shortcut_in, lists_plugin, spelling_item_label, unlock_item_label};
 use super::slots::{recent_readable, recent_slot};
 use super::state::{command_shortcuts, shown_state};
 use super::tree::{Listed, menu_tree_named};
@@ -14,6 +14,8 @@ pub fn shown_label(app: &VectorcraftApp, id: &str, p: &Value, label: &str) -> St
     effect_item_label(id, p, crate::i18n::current())
         .or_else(|| unlock_item_label(app, id, p, crate::i18n::current()))
         .or_else(|| spelling_item_label(id, p))
+        // An installed plug-in's panel listed by its own name keeps it, whatever it says.
+        .or_else(|| lists_plugin(id, p).then(|| label.to_string()))
         .unwrap_or_else(|| display_label(app, id, label))
 }
 
@@ -76,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 30] = [
+const UI_STEP_COMMANDS: [&str; 31] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -100,6 +102,7 @@ const UI_STEP_COMMANDS: [&str; 30] = [
     "view.gradientAnnotator",
     "view.cornerWidget",
     "view.livePaintGaps",
+    "view.curvatureComb",
     "view.guides",
     "view.smartGuides",
     "view.grid",

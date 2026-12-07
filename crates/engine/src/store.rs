@@ -1319,11 +1319,13 @@ impl Session {
     }
 
     /// Installs what `load` has loaded so far, without waiting, in `turn`.
+    /// Records the installed plug-ins' event baseline now, or after an open interaction ends.
     fn install_plugin_load(&mut self, load: &mut PluginLoad, turn: &StoreTurn) {
         match load {
             PluginLoad::Stored(load) => self.install_stored_plugins(load, turn),
             PluginLoad::Folder(load) => crate::cmd::plugin::install_folder(self, load, turn),
         }
+        self.plugins_changed_for_events();
     }
 
     /// Ends `load` once [`PluginLoad::done`], in `turn` → its report.

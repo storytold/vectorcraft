@@ -2,12 +2,12 @@
 //! line types, scaling, rotation, encoded polylines, escapes around the instructions, what is
 //! skipped with a warning, which files are taken to be HP-GL, and hostile files.
 
+use craft_geom::FillRule;
 use kurbo::{BezPath, PathEl, Point, Shape as _};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeLayer};
-use vectorcraft_geom::FillRule;
 
-use super::plot::{FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TOO_MANY_POINTS, WINDOW};
+use super::plot::{FAR_AWAY, HATCHES, LABELS, PAGES, RASTER, SYMBOLS, TICKS, TOO_MANY_POINTS, WINDOW};
 use super::*;
 
 /// Points per millimeter.
@@ -131,7 +131,7 @@ fn pens_pick_colors_and_widths() {
     let i = plot("IN;SP1;PW1;PD0,0,10,0;PU;PW2,2;SP2;PD0,10,10,10;PU;SP1;PD0,20,10,20;PU;IN;SP1;PD0,30,10,30;");
     let widths: Vec<f64> = leaves(&i.document).iter().map(|n| stroke(n).width).collect();
     let want = [MM, 2.0 * MM, MM, 0.35 * MM];
-    assert!(widths.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{widths:?}");
+    assert!(widths.len() == want.len() && widths.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{widths:?}");
 }
 
 #[test]
@@ -379,6 +379,9 @@ fn labels_comments_and_unknown_instructions_are_skipped() {
     // Symbol mode's symbols aren't drawn, with a warning; its lines are.
     let i = plot("IN;SP1;SM*;PD100,0;SM;");
     assert_eq!((i.warnings.clone(), leaves(&i.document).len()), (vec![SYMBOLS.to_string()], 1));
+    // Tick marks aren't drawn, with one warning however many there are; the lines are drawn.
+    let i = plot("IN;SP1;PD100,0;XT;YT;PU;XT;");
+    assert_eq!((i.warnings.clone(), leaves(&i.document).len()), (vec![TICKS.to_string()], 1));
     // Later pages and the input window are warned about.
     let i = plot("IN;IW0,0,10,10;SP1;PD100,0;PU;PG;PD0,100;PG;");
     assert_eq!(i.warnings, [WINDOW, PAGES]);

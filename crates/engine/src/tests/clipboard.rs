@@ -1,10 +1,10 @@
 //! Copy and paste between documents (resources, swatch conflicts) and paste placement (M4.22,
 //! M4.23).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -640,7 +640,7 @@ fn a_graph_pasted_without_formatting_keeps_its_art() {
     let pasted = art(&s, p);
     let dx = pasted[0].2.unwrap().x0 - copied[0].2.unwrap().x0;
     let dy = pasted[0].2.unwrap().y0 - copied[0].2.unwrap().y0;
-    let moved: Vec<_> = copied.into_iter().map(|(k, f, b)| (k, f, b.map(|b| b + vectorcraft_geom::Vec2::new(dx, dy)))).collect();
+    let moved: Vec<_> = copied.into_iter().map(|(k, f, b)| (k, f, b.map(|b| b + craft_geom::Vec2::new(dx, dy)))).collect();
     assert_eq!(pasted.len(), moved.len());
     for (a, b) in pasted.iter().zip(&moved) {
         assert_eq!((&a.0, &a.1), (&b.0, &b.1));
@@ -1868,6 +1868,51 @@ fn front_and_back_beside_a_compound_paths_member_go_beside_the_compound_path() {
     sel(&mut s, &[before[0]]);
     let path = ids_of(&s.execute("edit.pasteInFront", &json!({})).unwrap());
     assert_eq!(members(&s), [before[0], path[0], before[1]]);
+}
+
+/// The ids of `n`, its members and its opacity-mask art, in depth.
+fn ids_in(n: &Node, out: &mut Vec<NodeId>) {
+    out.push(n.id);
+    n.children().into_iter().flatten().for_each(|c| ids_in(c, out));
+    if let Some(m) = n.extras().mask.as_deref() {
+        ids_in(&m.art, out);
+    }
+}
+
+#[test]
+fn a_copied_member_of_a_compound_path_pastes_with_its_transparency_and_opacity_mask() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    let b = rect(&mut s, 10.0, 0.0, 40.0, 40.0);
+    sel(&mut s, &[a, b]);
+    let c = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let art = rect(&mut s, 5.0, 5.0, 20.0, 20.0);
+    sel(&mut s, &[c, art]);
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.setOpacityMask", &json!({"ids": [c.0], "invert": true})).unwrap();
+    let set = json!({"ids": [c.0], "opacity": 30, "blend": "screen", "isolate": true, "knockout": "on"});
+    s.execute("object.setProps", &set).unwrap();
+    let member = node(&s, c).children().unwrap()[0].id;
+    copy(&mut s, &[member]);
+    s.execute("edit.paste", &json!({})).unwrap();
+    let pasted = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(pasted.len(), 1);
+    let p = node(&s, pasted[0]);
+    assert!(matches!(p.kind, NodeKind::Path { .. }), "the member pastes as a path");
+    assert!((p.opacity - 0.3).abs() < 1e-6, "opacity {}", p.opacity);
+    assert_eq!(p.blend, vectorcraft_color::BlendMode::Screen);
+    assert!(p.isolate, "Isolate Blending");
+    assert_eq!(p.knockout, vectorcraft_doc::Knockout::On, "Knockout Group");
+    let m = p.extras().mask.as_deref().expect("the pasted path has the compound path's opacity mask");
+    assert!(m.invert, "Invert Mask comes along");
+    assert_ne!(m.art.id, art, "the pasted mask art has an id of its own");
+    // Every id in the document, mask art included, is used once.
+    let mut ids = vec![];
+    doc(&s).layers.iter().for_each(|l| ids_in(l, &mut ids));
+    let count = ids.len();
+    ids.sort_by_key(|i| i.0);
+    ids.dedup();
+    assert_eq!(ids.len(), count, "ids are unique");
 }
 
 #[test]

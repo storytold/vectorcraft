@@ -5,11 +5,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::appearance::{AppearanceItem, StrokeLayer};
 use vectorcraft_doc::{AnchorRef, Appearance, Document, LockedArtboards, Node, NodeId, NodeKind, SegmentRef, TextObject};
-use vectorcraft_geom::{FillRule, PathData, SubPath};
 use vectorcraft_pathops as po;
 use vectorcraft_pathops::{BoolOp, PathfinderOp};
 
@@ -459,7 +459,7 @@ fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: 
         // line crosses between two samples, can be missed.
         let step = (within.width().min(within.height()) / 16.0).max(precision);
         let outline = clip.path.to_bezpath();
-        let outside = |q| !vectorcraft_geom::hit::fill_contains(&outline, clip.rule, q);
+        let outside = |q| !craft_geom::hit::fill_contains(&outline, clip.rule, q);
         match super::draw2::erase_outline(&open, step, &outside) {
             Some(pieces) => subs.extend(pieces.into_iter().flat_map(|p| p.subpaths)),
             None => subs.extend(open.subpaths),
@@ -1563,6 +1563,12 @@ pub fn auto_simplify_level(s: &Session) -> Result<f64> {
 fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.path.simplify";
     let (auto, given_level, given_tolerance) = (switch_or(p, "auto", false, C)?, number_given(p, "level", C)?, length_given(p, "tolerance", C)?);
+    if given_tolerance.is_some_and(|t| t < 0.0) {
+        return Err(bad(C, "`tolerance` must be 0 or more"));
+    }
+    if given_level.is_some_and(|l| !(0.0..=100.0).contains(&l)) {
+        return Err(bad(C, "`level` must be from 0 to 100"));
+    }
     let corner_angle = number_given(p, "cornerAngle", C)?.unwrap_or(30.0).clamp(0.0, 180.0);
     let (straight_lines, whole) = (switch_or(p, "straightLines", false, C)?, switch_or(p, "wholePaths", false, C)?);
     // With auto, the slider's level is Auto-Simplify's for the selection's size; otherwise it is the level given.
@@ -1675,7 +1681,7 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
     let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
     let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
     let (rows, cols) = (rows as usize, cols as usize);
-    let cells = po::split_into_grid(vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
+    let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
     if cells.is_empty() {
         return Err(too_small());
     }
