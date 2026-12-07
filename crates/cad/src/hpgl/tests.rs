@@ -379,19 +379,64 @@ fn labels_comments_and_unknown_instructions_are_skipped() {
     // Symbol mode's symbols aren't drawn, with a warning; its lines are.
     let i = plot("IN;SP1;SM*;PD100,0;SM;");
     assert_eq!((i.warnings.clone(), leaves(&i.document).len()), (vec![SYMBOLS.to_string()], 1));
-    // Later pages and the input window are warned about.
+    // The input window is warned about; later pages aren't.
     let i = plot("IN;IW0,0,10,10;SP1;PD100,0;PU;PG;PD0,100;PG;");
-    assert_eq!(i.warnings, [WINDOW, PAGES]);
+    assert_eq!(i.warnings, [WINDOW]);
     // A page advance raises the pen at the origin: nothing joins the pages.
     let i = plot("IN;SP1;PD100,0;PG;PA200,0;PD300,0;");
     let shapes = leaves(&i.document);
     assert_eq!(shapes.len(), 2);
     assert_eq!(ends(&bez(&shapes[1])).len(), 2, "the second page's line starts at (200, 0)");
     // A page advance at the end changes nothing.
-    assert!(plot("IN;SP1;PD100,0;PG;").warnings.is_empty());
+    let i = plot("IN;SP1;PD100,0;PG;");
+    assert!(i.warnings.is_empty() && i.document.artboards.len() == 1);
     // A file that draws nothing opens as a letter-size page.
     let i = plot("IN;SP1;PU100,100;");
     assert!(leaves(&i.document).is_empty() && i.document.artboards[0].rect.size() == kurbo::Size::new(612.0, 792.0));
+}
+
+/// Is `inner` inside `outer` (to a thousandth of a point)?
+fn inside(inner: kurbo::Rect, outer: kurbo::Rect) -> bool {
+    inner.x0 >= outer.x0 - 1e-3 && inner.y0 >= outer.y0 - 1e-3 && inner.x1 <= outer.x1 + 1e-3 && inner.y1 <= outer.y1 + 1e-3
+}
+
+#[test]
+fn each_page_has_its_own_artboard() {
+    // Three pages: an inch across, two inches up, and (after FR and a PG with nothing between
+    // them, which starts no page) a diagonal in pen 2.
+    let i = plot("IN;SP1;PD1016,0;PU;PG;PA0,0;PD0,2032;PU;FR;PG;SP2;PA0,0;PD508,508;PU;PG;");
+    assert!(i.warnings.is_empty(), "{:?}", i.warnings);
+    let doc = &i.document;
+    let boards: Vec<kurbo::Rect> = doc.artboards.iter().map(|a| a.rect).collect();
+    assert_eq!(boards.len(), 3, "{boards:?}");
+    let names: Vec<&str> = doc.artboards.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Artboard 1", "Artboard 2", "Artboard 3"]);
+    // A row from left to right, the gap apart, their tops aligned.
+    for w in boards.windows(2) {
+        assert!((w[1].x0 - w[0].x1 - vectorcraft_doc::ARTBOARD_GAP).abs() < 1e-9, "{boards:?}");
+        assert_eq!(w[1].y0, w[0].y0, "{boards:?}");
+    }
+    // Each page's art lies on its own artboard, at its size.
+    let shapes = leaves(doc);
+    assert_eq!(shapes.len(), 3);
+    for (n, (shape, board)) in shapes.iter().zip(&boards).enumerate() {
+        let b = shape.visual_bounds().expect("bounds");
+        assert!(inside(b, *board), "page {n}: {b:?} on {board:?}");
+        assert!(boards.iter().enumerate().all(|(k, o)| k == n || !o.overlaps(b)), "page {n}'s art reaches another artboard");
+    }
+    let length = |n: &Node| bez(n).perimeter(1e-9);
+    assert!((length(&shapes[0]) - 72.0).abs() < 1e-6 && (length(&shapes[1]) - 144.0).abs() < 1e-6);
+    assert!(boards[1].height() > boards[0].height() && boards[1].width() < boards[0].width());
+    assert_eq!(stroke(&shapes[2]).paint, rgb(255, 0, 0));
+
+    // Pages past the 1,000th go on the last artboard, with a warning.
+    let i = plot(&format!("IN;SP1;{}", "PA0,0;PD100,0;PU;PG;".repeat(1002)));
+    assert_eq!(i.document.artboards.len(), 1000);
+    assert_eq!(i.warnings, [PAGES]);
+    let last = i.document.artboards[999].rect;
+    let shapes = leaves(&i.document);
+    assert_eq!(shapes.len(), 1002);
+    assert!(shapes[999..].iter().all(|s| inside(s.visual_bounds().expect("bounds"), last)));
 }
 
 #[test]

@@ -36,7 +36,7 @@ pub(super) const SYMBOLS: &str = "symbols drawn at plotted points (symbol mode) 
 pub(super) const RASTER: &str = "raster images in the file were left out";
 pub(super) const HATCHES: &str = "hatched and patterned fills are filled solid";
 pub(super) const WINDOW: &str = "the input window doesn't clip the art";
-pub(super) const PAGES: &str = "the art of later pages is drawn over the first page";
+pub(super) const PAGES: &str = "the file has more than 1,000 pages: the art of the rest is drawn on the last artboard";
 pub(super) const FAR_AWAY: &str = "objects far outside the drawing were left out";
 pub(super) const TOO_MANY: &str = "the file has more than 1,048,576 objects: the rest are left out";
 pub(super) const TOO_MANY_POINTS: &str = "the file has more than 4,000,000 path points: the rest are left out";
@@ -300,8 +300,8 @@ pub(super) struct Plot {
     terminator: u8,
     /// Instructions of kinds the reader doesn't know.
     pub unknown: usize,
-    /// How many shapes there were at the first page advance.
-    page_end: Option<usize>,
+    /// How many shapes there were at each page advance that ended a page with art on it.
+    pub page_ends: Vec<usize>,
 }
 
 impl Plot {
@@ -341,7 +341,7 @@ impl Plot {
             run: None,
             terminator: ETX,
             unknown: 0,
-            page_end: None,
+            page_ends: vec![],
         };
         p.init();
         p
@@ -1198,7 +1198,10 @@ impl Plot {
             b"PG" | b"FR" => {
                 lex.params();
                 self.flush();
-                self.page_end.get_or_insert(self.shapes.len());
+                // A page advance with no art since the last one starts no new page.
+                if self.shapes.len() > self.page_ends.last().copied().unwrap_or(0) {
+                    self.page_ends.push(self.shapes.len());
+                }
                 // The next page starts with the pen up at the origin (FR also empties the
                 // polygon buffer).
                 (self.pos, self.down) = (Point::ZERO, false);
@@ -1310,11 +1313,6 @@ impl Plot {
     /// The plot's end: the last line drawn, and notes on what wasn't read.
     pub fn finish(mut self, raster: bool) -> Self {
         self.flush();
-        if let Some(n) = self.page_end
-            && self.shapes.len() > n
-        {
-            self.warn(PAGES);
-        }
         if raster {
             self.warn(RASTER);
         }

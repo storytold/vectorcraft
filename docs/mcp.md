@@ -13863,8 +13863,9 @@ without a picture with "the CGM file holds no picture". CGM can't be written: `d
 
 ## HP-GL import
 
-`document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer, with the
-artboard round the art. A file whose extension no other format reads opens as HP-GL when it starts with plotter
+`document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer. Each page
+(ended by a `PG` or `FR` page advance) gets its own artboard round its art, and the artboards stand in a row from left
+to right, 20 pt apart, their tops aligned. A file whose extension no other format reads opens as HP-GL when it starts with plotter
 instructions. Older HP-GL files are read by the HP-GL/2 rules for the instructions the two share. The reader follows
 the [HP-GL/2 and HP RTL Reference Guide](https://support.hp.com/sg-en/document/c01121263).
 
@@ -13876,11 +13877,11 @@ and width (`PW`, `WU`; 0.35 mm by default), with the line type (`LT`, `UL`) as a
 paths, and edged ones (`EA`, `ER`, `EW`, `EP`) become stroked paths. Encoded polylines (`PE`) are read, and printer
 escape sequences and PJL lines around the instructions are skipped.
 
-Two rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
-from the origin, so P2 lies there when the file sets no scaling points.
+These rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
+from the origin, so P2 lies there when the file sets no scaling points. A page advance with no art since the last one
+starts no page, and the art of pages past the 1,000th goes on the last artboard, with a warning.
 `SP0` draws nothing. Labels, the symbols of symbol mode (`SM`) and raster images are not drawn, the input window
-(`IW`) does not clip the art, the art of later pages is drawn over the first page, and hatched and patterned fills are
-filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
+(`IW`) does not clip the art, and hatched and patterned fills are filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
 instructions is refused with "not an HP-GL file".
 
 ```json

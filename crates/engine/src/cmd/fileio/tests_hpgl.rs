@@ -57,6 +57,25 @@ fn file_place_places_a_plot_file_as_one_group() {
 }
 
 #[test]
+fn a_plot_of_two_pages_opens_on_two_artboards_and_places_whole() {
+    let two_pages = b"IN;SP1;PA0,0;PD1016,0;PU;PG;PA0,0;PD0,1016;PU;";
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "pages.plt", "dataBase64": b64(two_pages)})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 2);
+    let (first, second) = (doc.artboards[0].rect, doc.artboards[1].rect);
+    assert!(second.x0 > first.x1, "{first:?} {second:?}");
+    // File › Place brings in both pages' art as one group.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let r = s.execute("file.place", &json!({"name": "pages.plt", "dataBase64": b64(two_pages)})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let group = doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    let NodeKind::Group { children, .. } = &group.kind else { panic!("a group, got {:?}", group.kind) };
+    assert_eq!(children.len(), 2);
+}
+
+#[test]
 fn files_that_are_not_hpgl_are_refused() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();

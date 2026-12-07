@@ -6,14 +6,16 @@
 //! pattern and the line attributes as caps and joins. Circles, arcs, wedges, rectangles and Bézier
 //! curves are drawn as curves (the chord angle isn't used). Filled rectangles, wedges and polygons
 //! (polygon mode, FP) become filled paths, edged ones stroked paths. Plotter units (1016 to the
-//! inch, y up) become points, through user units (SC, IP, IR) and the rotation (RO). The artboard
-//! is the bounds of what the art paints, its strokes included.
+//! inch, y up) become points, through user units (SC, IP, IR) and the rotation (RO). Each page
+//! (PG and FR end one) has an artboard: the bounds of what its art paints, its strokes included.
+//! The artboards stand in a row from left to right.
 //!
 //! VectorCraft's own rules where the device decides: before the first SP the pen is pen 1 (a
 //! device draws nothing until SP), and the hard-clip limits are 11 × 8.5 in from the origin, so
-//! P2 lies there when the file sets no scaling points. SP0 draws nothing. Labels, symbol mode's symbols and raster
-//! images (HP RTL) aren't drawn, the input window doesn't clip, hatched fills are filled solid,
-//! and the art of every page goes on one artboard; each comes back as a warning. Printer escape
+//! P2 lies there when the file sets no scaling points. SP0 draws nothing. A page advance with no
+//! art since the last one starts no page, and pages past the 1,000th go on the last artboard.
+//! Labels, symbol mode's symbols and raster images (HP RTL) aren't drawn, the input window doesn't
+//! clip, and hatched fills are filled solid; each comes back as a warning. Printer escape
 //! sequences and PJL lines around the instructions are skipped.
 //!
 //! [`export`] writes the visible art over a region as an HP-GL or HP-GL/2 plot, and
@@ -32,7 +34,9 @@ pub use write::{HpglOptions, HpglOutput, Origin, Version, export, export_regions
 use std::sync::Arc;
 
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{
+    ARTBOARD_GAP, Appearance, AppearanceItem, Artboard, Dash, Document, FillLayer, LayerColor, Node, NodeId, NodeKind, StrokeLayer,
+};
 use vectorcraft_geom::{Affine, PathData, Rect};
 
 use crate::Imported;
@@ -43,6 +47,9 @@ use plot::Plot;
 const PT_PER_PLU: f64 = 72.0 / 1016.0;
 /// The weight of a zero-width pen (one device dot), in points.
 const THINNEST: f64 = 0.25;
+/// The most artboards a plot's pages make (VectorCraft's own limit): the art of later pages goes
+/// on the last one.
+const MAX_PAGES: usize = 1000;
 
 /// Instructions the reader knows and draws nothing for (their parameters are read and dropped).
 const IGNORED: &[[u8; 2]] = &[
@@ -154,22 +161,51 @@ fn rgb(c: [u8; 3]) -> Paint {
     Paint::solid(Color::rgb8(c[0], c[1], c[2]))
 }
 
-/// The plot's shapes as paths on one layer, the artboard round what they paint.
-fn build(plot: Plot) -> Imported {
+/// The plot's shapes as paths on one layer. Each page (up to a `PG` or `FR` page advance) gets an
+/// artboard round what its art paints, the artboards in a row from left to right, [`ARTBOARD_GAP`]
+/// apart, their tops aligned.
+fn build(mut plot: Plot) -> Imported {
     // Plotter units, y up, to points, y down.
     let flip = Affine::scale_non_uniform(PT_PER_PLU, -PT_PER_PLU);
     let mut nodes: Vec<Node> = plot.shapes.iter().map(|s| node(s, flip)).collect();
+    // Where each page's shapes end. A page advance after the last art starts no page.
+    let mut ends: Vec<usize> = plot.page_ends.iter().copied().filter(|&e| e < nodes.len()).collect();
+    if ends.len() >= MAX_PAGES {
+        ends.truncate(MAX_PAGES - 1);
+        plot.warn(plot::PAGES);
+    }
+    ends.push(nodes.len());
     // The strokes' caps and miter joins included.
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
-    let frame = nodes.iter().filter_map(Node::visual_bounds).filter(finite).reduce(|a, b| a.union(b)).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
-    let mut doc = Document::new(frame.width().max(1.0), frame.height().max(1.0));
+    let mut doc = Document::new(1.0, 1.0);
     doc.layers.clear();
-    let shift = Affine::translate(-frame.origin().to_vec2());
-    for n in &mut nodes {
-        n.id = doc.alloc_id();
-        if let NodeKind::Path { path, .. } = &mut n.kind {
-            path.transform(shift);
+    doc.artboards.clear();
+    let (mut start, mut x) = (0, 0.0);
+    for (i, &end) in ends.iter().enumerate() {
+        let page = &mut nodes[start..end];
+        let frame = page.iter().filter_map(Node::visual_bounds).filter(finite).reduce(|a, b| a.union(b)).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+        let shift = Affine::translate((x - frame.x0, -frame.y0));
+        for n in page.iter_mut() {
+            n.id = doc.alloc_id();
+            if let NodeKind::Path { path, .. } = &mut n.kind {
+                path.transform(shift);
+            }
         }
+        let rect = Rect::new(x, 0.0, x + frame.width().max(1.0), frame.height().max(1.0));
+        doc.artboards.push(Artboard {
+            id: i as u32 + 1,
+            name: format!("Artboard {}", i + 1),
+            rect,
+            locked: false,
+            show_center_mark: false,
+            show_cross_hairs: false,
+            show_video_safe_areas: false,
+            video_ruler_pixel_aspect_ratio: 1.0,
+            color: None,
+            guide_label: None,
+        });
+        x = rect.x1 + ARTBOARD_GAP;
+        start = end;
     }
     let mut layer = Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
     if let Some(c) = layer.children_mut() {
