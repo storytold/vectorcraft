@@ -330,8 +330,14 @@ impl CanvasTool for SessionTool<'_> {
         }
         // Text typed into a panel's field (its preview) goes to the object it edits before the press can select another.
         if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
+            let shown_stop = app.session.previews_stop().then(|| app.session.shown_stop());
             if let Err(e) = app.session.commit_interaction() {
                 app.ui.status = e.to_string();
+            } else if let Some(index) = shown_stop {
+                // The tool press acts on the stop shown by the panel's preview.
+                if let Err(e) = app.run("gradient.selectStop", json!({"index": index})) {
+                    app.ui.status = e.to_string();
+                }
             }
             app.sync_views();
             app.canvas.committed_preview = true;
