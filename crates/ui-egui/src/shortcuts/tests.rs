@@ -650,6 +650,20 @@ fn zoom_to_selection_centres_the_selection_from_the_keyboard() {
     assert_eq!(app.view().unwrap().center, selected, "Ctrl+= brings the selection to the middle");
 }
 
+/// Cmd+= still zooms while a dialog holds the canvas open, and no text field has the keys.
+#[test]
+fn zoom_keys_work_while_a_dialog_holds_the_canvas_open() {
+    let mut app = app_with_a_selected_rectangle();
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    app.run("file.close", json!({})).unwrap();
+    key_frame(&mut app, &ctx, vec![]);
+    assert!(app.any_dialog_open(), "the close prompt is open");
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Equals, cmd()));
+    assert!(zoom(&mut app) > before, "Cmd+= zooms while the dialog holds the canvas open");
+}
+
 /// Cmd+- zooms out and brings the selected object to the middle, with the canvas focused.
 #[test]
 fn zoom_out_centres_the_selection_from_the_keyboard() {

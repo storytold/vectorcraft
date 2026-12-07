@@ -388,8 +388,10 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         .collect();
     let Build { mut states, refs, mut checks, .. } = build;
 
-    // The catalog is built again only when what its rows are made from changed; edits and selection changes change
-    // the rows' states alone.
+    // The catalog is built again when what its rows are made from changed, including whether type is selected:
+    // that moves Cmd+Shift+= between Superscript and Zoom In. Other edits and selection changes only change the rows'
+    // states.
+    let type_style = crate::panels::character::text_style(app).is_some();
     let inputs = CatalogInputs {
         snapshot: crate::shortcut_editor::snapshot(),
         platform: crate::keymap::platform(),
@@ -397,8 +399,8 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) {
         refs,
         overrides: app.shortcut_overrides.clone(),
         tools: ToolIcons::of(&app.session.prefs),
-        type_style: crate::panels::character::text_style(app).is_some(),
-        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs), crate::panels::character::text_style(app).is_some()),
+        type_style,
+        generation: generation(&listed, &[], &[], ToolIcons::of(&app.session.prefs), type_style),
     };
     let rows = match app.menus.rows.take().filter(|rows| rows.accepted && rows.inputs == inputs) {
         Some(rows) => rows,
