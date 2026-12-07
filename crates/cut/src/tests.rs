@@ -1024,6 +1024,37 @@ fn a_graphtec_gpgl_job_selects_its_tool_condition_and_sets_its_speed_force_and_a
 }
 
 #[test]
+fn a_gpgl_plan_encoded_in_the_silhouette_dialect_keeps_its_speed() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let tooling = Tooling { speed: Some(5), ..Tooling::default() };
+    let options = Options { language: Language::Gpgl, tooling, machine: machine("generic-gpgl"), ..Options::default() };
+    let mut plan = plan(&[&line], &options).unwrap();
+    plan.language = Language::Silhouette(Generation::Cameo4);
+    let lines = program(&plan).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l == "!5,1"), "{lines:?}");
+    // A speed in cm/s, or one past what the Silhouette machines take, is not carried over; a speed
+    // given on the operation is used as it is.
+    let fc = Options { tooling: Tooling { speed: Some(30), ..Tooling::default() }, machine: machine("graphtec-fc9000-100"), ..options.clone() };
+    let fast = Options { tooling: Tooling { speed: Some(100), ..Tooling::default() }, machine: None, ..options };
+    for options in [fc, fast] {
+        let mut plan = super::plan(&[&line], &options).unwrap();
+        plan.language = Language::Silhouette(Generation::Cameo4);
+        assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("planned for GP-GL")));
+        plan.job.operations[0].settings.speed = Some(3);
+        let lines = program(&plan).unwrap().0.transcript();
+        assert!(lines.iter().any(|l| l == "!3,1"), "{lines:?}");
+    }
+    // A plan made for Silhouette whose speed was taken out of the job sets none.
+    let auto = Tooling { tool: Tool::AutoBlade, ..tooling };
+    let cameo =
+        Options { language: Language::Silhouette(Generation::Cameo4), tooling: auto, machine: machine("silhouette-cameo-4"), ..Options::default() };
+    let mut plan = super::plan(&[&line], &cameo).unwrap();
+    plan.job.operations[0].settings.speed = None;
+    let lines = program(&plan).unwrap().0.transcript();
+    assert!(!lines.iter().any(|l| l.starts_with('!')), "{lines:?}");
+}
+
+#[test]
 fn a_graphtec_machine_takes_only_its_own_speeds_forces_accelerations_and_conditions() {
     let sq = square(1, 0.0, 0.0, 10.0);
     let with = |id: &str, language: Language, tooling: Tooling| {

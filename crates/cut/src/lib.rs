@@ -304,6 +304,8 @@ pub struct Plan {
     pub tooling: Tooling,
     /// The machine takes its speeds in cm/s ([`Conditions`]): plain GP-GL writes 100 plus the cm/s.
     pub speed_in_cm_s: bool,
+    /// The job was planned for plain GP-GL, so its operations leave out the speed in `tooling`.
+    pub speed_in_tooling: bool,
     /// Media millimeters to document points, for the first copy: other copies map beside the art.
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
@@ -479,6 +481,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         two_holders: options.machine.is_some_and(|m| m.holders > 1),
         tooling: *tooling,
         speed_in_cm_s: options.machine.is_some_and(|m| m.conditions.is_some()),
+        speed_in_tooling: options.language == Language::Gpgl,
         to_document,
         toolpaths,
         travel,
@@ -551,7 +554,35 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
         Language::Silhouette(generation) => {
             let (area_right_mm, area_down_mm) = silhouette_area(plan)?;
             let setup = silhouette::Setup { generation, two_holders: plan.two_holders, area_down_mm, area_right_mm, ..silhouette::Setup::default() };
-            Ok((silhouette::encode(&setup, &plan.job)?, Vec::new()))
+            // A plan made for plain GP-GL holds its speed in the tooling, not in the job. Operations
+            // with no speed of their own take it, when it is a speed every Silhouette machine of
+            // the generation accepts: a speed in cm/s, or one past that range, is refused.
+            let inherited = plan.tooling.speed.filter(|_| plan.speed_in_tooling && plan.job.operations.iter().any(|o| o.settings.speed.is_none()));
+            if let Some(speed) = inherited {
+                let top = MACHINES
+                    .iter()
+                    .filter(|m| m.languages.contains(&Language::Silhouette(generation)))
+                    .filter_map(|m| m.speed.as_ref().map(|r| *r.end()))
+                    .min()
+                    .unwrap_or(0);
+                if plan.speed_in_cm_s || !(1..=top).contains(&speed) {
+                    return Err(Error::Invalid(format!(
+                        "the speed {speed} was planned for {}: plan the job for {} or give each operation its speed",
+                        Language::Gpgl.name(),
+                        plan.language.name()
+                    )));
+                }
+            }
+            let job = if inherited.is_some() {
+                let mut job = plan.job.clone();
+                for operation in &mut job.operations {
+                    operation.settings.speed = operation.settings.speed.or(plan.tooling.speed);
+                }
+                std::borrow::Cow::Owned(job)
+            } else {
+                std::borrow::Cow::Borrowed(&plan.job)
+            };
+            Ok((silhouette::encode(&setup, &job)?, Vec::new()))
         }
     }
 }

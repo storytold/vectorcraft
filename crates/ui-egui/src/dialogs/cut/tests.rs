@@ -271,6 +271,37 @@ fn a_speed_set_with_a_machine_is_kept_even_when_it_equals_the_speed_before() {
 }
 
 #[test]
+fn a_speed_set_in_an_earlier_request_holds_only_while_the_machine_stays_the_same() {
+    let ce = json!({"field": "machine", "value": "graphtec-ce8000-60"});
+    let speed = json!({"field": "toolSpeed", "value": 4});
+    // The first request gives the speed the field holds or another, alone or with the CE8000-60; the
+    // second, with no frame between, only chooses the CE8000-60. The speed holds only when the second
+    // request chooses the machine the first one did.
+    let other = json!({"field": "toolSpeed", "value": 5});
+    for (first, want) in [(json!([speed]), 6), (json!([other]), 6), (json!([ce, speed]), 4)] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "generic-gpgl", "presets": {
+            "generic-gpgl": {"toolSpeed": 4},
+            "graphtec-ce8000-60": {"toolSpeed": 6},
+        }});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        assert_eq!(fields(&app).int("toolSpeed"), Some(4));
+        let ctx = app.ui_ctx.clone().unwrap();
+        for list in [first.clone(), json!([ce])] {
+            let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": list}));
+            let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.set answered later") };
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        app.run("ui.cutDryRun", json!({})).unwrap();
+        assert_eq!(fields(&app).int("toolSpeed"), Some(want), "{first}");
+        assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolSpeed"], want, "{first}");
+    }
+}
+
+#[test]
 fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
     let failed = json!({"ok": false, "message": "the cutter stopped answering", "sent": 512, "total": 2048});
     assert_eq!(

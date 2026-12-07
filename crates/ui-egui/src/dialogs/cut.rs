@@ -273,6 +273,9 @@ pub(crate) struct Open {
     tools: DialogFields,
     /// The fields a `ui.dialog.set` request wrote since `machine` was last checked ([`note_set`]).
     written: Vec<String>,
+    /// The machine the last `ui.dialog.set` request that chose one chose since `machine` was last
+    /// checked ([`note_set`]).
+    written_machine: Option<String>,
     /// The send that runs, if one does.
     sending: Option<Sending>,
 }
@@ -534,7 +537,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, written: Vec::new(), sending: None });
+    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, written: Vec::new(), written_machine: None, sending: None });
     Ok(Value::Null)
 }
 
@@ -851,6 +854,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
         open.machine = machine;
         open.tools = tools_of(&out);
         open.written.clear();
+        open.written_machine = None;
     }
     (out, chosen)
 }
@@ -863,9 +867,30 @@ pub(crate) fn note_set(app: &mut VectorcraftApp, params: &Value) {
     if !dialogs.with(|host| craft::automation::dialogs::dialog_id(host, params)).is_ok_and(|id| id == dialog_id(KIND)) {
         return;
     }
+    let now = fields_of(app);
     let Some(open) = app.cut_dialog.as_mut() else { return };
-    let named = params["fields"].as_array().map_or_else(|| vec![&params["field"]], |list| list.iter().map(|f| &f["field"]).collect());
-    open.written.extend(named.into_iter().filter_map(Value::as_str).map(str::to_string));
+    let pairs = params["fields"].as_array().map_or_else(|| vec![params], |list| list.iter().collect());
+    let named: Vec<String> = pairs.iter().filter_map(|f| f["field"].as_str()).map(str::to_string).collect();
+    // A request that chooses another machine keeps only its own settings: those an earlier request
+    // wrote since the last check, changed or not, give way to the machine's preset. Choosing the
+    // same machine again keeps them.
+    let chosen = pairs.iter().rev().find(|f| f["field"] == "machine").and_then(|f| f["value"].as_str()).map(str::to_string);
+    if let Some(chosen) = chosen {
+        if Some(&chosen) != open.written_machine.as_ref().or(open.machine.as_ref()) {
+            for key in std::mem::take(&mut open.written) {
+                if TOOL_KEYS.contains(&key.as_str()) && !named.contains(&key) {
+                    match now.as_ref().and_then(|f| f.get(&key)) {
+                        Some(v) => open.tools.set(&key, v.clone()),
+                        None => {
+                            open.tools.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        open.written_machine = Some(chosen);
+    }
+    open.written.extend(named);
 }
 
 /// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
