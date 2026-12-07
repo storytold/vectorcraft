@@ -84,6 +84,8 @@ pub struct CanvasCache {
     pub hand: Option<craft::ui::canvas::HandTool>,
     /// The selected Zoom tool keeps its press and drag rectangle between canvas passes.
     pub zoom_tool: Option<craft::ui::canvas::ZoomTool>,
+    /// The selected Rotate View tool keeps its press angle and view between canvas passes.
+    pub(crate) rotate_view_tool: Option<canvas::RotateViewCanvasTool>,
     /// [`VectorcraftApp::selection_box`] for (document uid, revision, Use Preview Bounds and
     /// Measure Type by Glyph Bounds).
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
