@@ -498,7 +498,7 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
             && *doc == (st.uid, st.revision)
             && *isolation == st.isolation
             && *fill_active == s.fill_active
-            && *stop == s.selected_stop()
+            && *stop == s.shown_stop()
             && *tolerance == s.prefs.selection_tolerance
             && *eyedropper == s.prefs.eyedropper
             && *guides == (view.guides, s.guides_locked())
@@ -520,7 +520,7 @@ fn eyedropper_hover_object(app: &mut VectorcraftApp, at: Point, mods: Mods, view
         options: app.session.tool_options(),
         paint: app.session.paint.clone(),
         fill_active: app.session.fill_active,
-        stop: app.session.selected_stop(),
+        stop: app.session.shown_stop(),
         tolerance: app.session.prefs.selection_tolerance,
         eyedropper: app.session.prefs.eyedropper,
         guides: (view.guides, app.session.guides_locked()),

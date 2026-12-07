@@ -714,6 +714,7 @@ impl Session {
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
             gradient_marks,
+            shown_stop: None,
         });
         Ok(())
     }

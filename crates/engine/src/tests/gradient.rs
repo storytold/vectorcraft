@@ -373,6 +373,211 @@ fn select_stop_is_validated_and_shared() {
     assert!(s.execute("gradient.selectStop", &json!({"index": 0})).is_err());
 }
 
+/// A rectangle filled with white, gray and black stops at 0, 50 and 100 %, stop 0 selected, and an interaction whose
+/// preview moves the white stop to 75 %, past the gray one, which `paint.editGradient` sorts to index 1.
+fn previewing_a_moved_stop() -> Session {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.begin_interaction("Gradient").unwrap();
+    let moved = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    s
+}
+
+/// A stop shown during a preview is found at its new index after a later preview of the same interaction adds a stop
+/// before it, and no stop is shown once a later preview changes it, rather than the stop now at its index.
+#[test]
+fn a_previewed_stop_follows_a_later_preview() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    let added = json!([
+        {"offset": 0.25, "color": "#ff0000"}, {"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": added})).unwrap();
+    assert_eq!(s.shown_stop(), Some(2), "the white stop is shown where the later preview put it");
+    let back = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": back})).unwrap();
+    assert_eq!(s.shown_stop(), None, "the gray stop now at index 1 is not shown");
+}
+
+/// A later preview that changes the shown stop itself loses it, as the Gradient panel's Location gesture loses it: no
+/// stop is shown, and the selected stop stays as it was.
+#[test]
+fn a_previewed_stop_changed_by_a_later_preview_is_not_shown() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    let recolored = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(s.shown_stop(), None, "the recolored stop is lost");
+    assert_eq!(s.selected_stop(), Some(0), "the selected stop stays as it was");
+}
+
+/// A stop shown among stops equal to it is not found again once a later preview changes the stops: its twin is not
+/// shown in its place.
+#[test]
+fn a_previewed_stop_with_a_twin_is_not_passed_to_the_twin() {
+    let mut s = previewing_a_moved_stop();
+    let twins = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": twins})).unwrap();
+    assert!(s.preview_stop(Some(1)));
+    assert_eq!(s.shown_stop(), Some(1), "shown among the stops it was shown among");
+    let recolored = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.5, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": recolored})).unwrap();
+    assert_eq!(s.shown_stop(), None, "the twin left at index 0 is not shown");
+}
+
+/// A stop shown as selected during a preview is the stop the Color panel and the Gradient tool act on until the
+/// interaction ends, and the selected stop stays as it was: a cancel shows the stop selected before the interaction.
+/// A preview that shows no stop shows none until then.
+#[test]
+fn a_previewed_stop_is_shown_until_the_interaction_ends() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)), "the preview's stop is shown");
+    assert_eq!((s.shown_stop(), s.selected_stop()), (Some(1), Some(0)), "shown during the preview");
+    s.cancel_interaction().unwrap();
+    assert_eq!((s.shown_stop(), s.selected_stop()), (Some(0), Some(0)), "a cancel shows the stop selected before");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.commit_interaction().unwrap();
+    assert_eq!((s.shown_stop(), s.selected_stop()), (Some(0), Some(0)), "the commit leaves the selection to the caller");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(None));
+    assert_eq!((s.shown_stop(), s.selected_stop()), (None, Some(0)), "a preview that shows no stop");
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.shown_stop(), Some(0), "the cancel shows the stop selected before");
+}
+
+/// A stop selected during the preview replaces the stop shown; a stop shown on another gradient is not shown on the
+/// one in front, and only an open interaction and an existing stop can be shown.
+#[test]
+fn a_previewed_stop_gives_way_to_a_selection_and_to_another_gradient() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    assert_eq!(s.shown_stop(), Some(2), "a stop selected during the preview is shown");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.execute("paint.toggleActive", &json!({})).unwrap();
+    assert!(!s.fill_active, "the stroke proxy is in front");
+    assert_eq!(s.shown_stop(), None, "the stroke shows no stop shown on the fill's gradient");
+
+    let mut s = previewing_a_moved_stop();
+    assert!(!s.preview_stop(Some(3)), "no stop 3");
+    assert_eq!(s.shown_stop(), Some(0));
+    s.commit_interaction().unwrap();
+    assert!(!s.preview_stop(Some(1)), "no interaction");
+    assert_eq!(s.shown_stop(), Some(0));
+}
+
+#[test]
+fn a_previewed_stop_gives_way_to_a_selection_outside_a_tool_interaction() {
+    let mut s = previewing_a_moved_stop();
+    s.active_mut().unwrap().interaction.as_mut().unwrap().tool = true;
+    assert!(s.preview_stop(Some(1)));
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    assert!(s.in_interaction(), "the tool interaction stays open");
+    assert!(s.active().unwrap().interaction.as_ref().unwrap().by_tool());
+    assert_eq!(s.shown_stop(), Some(2), "the selected stop is shown after the tool interaction is put back");
+    assert_eq!(s.selected_stop(), Some(2));
+    assert!(!s.previews_stop(), "the explicit selection clears the preview's stop choice");
+}
+
+/// `color.contrast` measures the stop a preview shows as selected: the white stop the preview moved to index 1, not
+/// the gray stop now at the selected stop's index.
+#[test]
+fn color_contrast_measures_the_stop_a_preview_shows() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "{r}");
+    assert!((r["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-3, "the white stop against the white artboard: {r}");
+}
+
+/// An Eyedropper pick armed for a stop of the gradient the Shape Builder paints with samples into the stop a preview
+/// shows as selected, and while a preview shows no stop the pick has no stop to sample into.
+#[test]
+fn an_armed_stop_pick_samples_into_the_stop_a_preview_shows() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let source = s.paint.fill.clone();
+    rect(&mut s, 150.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let v = crate::ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed for the tool's stop");
+    let pick = |s: &mut Session| s.with_tool_cx(v, |_, cx| (cx.gradient_stop, cx.tool_paints));
+    s.begin_interaction("Gradient").unwrap();
+    assert!(s.preview_stop(Some(2)));
+    assert_eq!(pick(&mut s), (Some(2), true), "the stop the preview shows");
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    let before = g.gradient.stops.clone();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 50.0, 50.0), v).unwrap();
+        assert!(s.in_interaction(), "the click keeps the panel interaction open");
+    }
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    assert_eq!(Paint::solid(g.gradient.stops[2].color), source, "the previewed stop takes the source color");
+    assert_eq!(g.gradient.stops[0], before[0], "the selected stop keeps its color");
+    let sampled = g.gradient.stops.clone();
+    assert_eq!(s.tool_id(), "eyedropper", "the pick is still the Eyedropper's");
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed again for the tool's stop");
+    assert!(s.preview_stop(None));
+    assert_eq!(pick(&mut s), (None, true), "no stop while the preview shows none");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 175.0, 50.0), v).unwrap();
+        assert!(s.in_interaction(), "the click keeps the panel interaction open");
+    }
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the tool's fill is not a gradient") };
+    assert_eq!(g.gradient.stops, sampled, "a click with no previewed stop keeps every stop");
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    s.cancel_interaction().unwrap();
+    assert_eq!(pick(&mut s), (Some(0), true), "the selected stop after the cancel");
+}
+
+/// An Eyedropper pick armed for a stop of the Shape Builder's fill gradient has no stop to sample into once the
+/// active proxy shows the stroke's gradient, even while a preview shows a stop of that stroke gradient.
+#[test]
+fn an_armed_stop_pick_ignores_a_previewed_stop_of_another_gradient() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    let v = crate::ViewInfo::default();
+    s.select_tool("shapeBuilder", v).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "stops": stops})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "linear"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "stops": stops})).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("stop", &json!("shapeBuilder"));
+    assert!(s.stop_pick.is_some(), "the pick is armed for the fill gradient's stop");
+    let armed = s.gradient_owner();
+    s.fill_active = false;
+    assert_ne!(s.gradient_owner(), armed, "the active proxy shows the stroke's gradient");
+    let pick = |s: &mut Session| s.with_tool_cx(v, |_, cx| (cx.gradient_stop, cx.tool_paints));
+    s.begin_interaction("Gradient").unwrap();
+    assert!(s.preview_stop(Some(1)));
+    assert_eq!(s.shown_stop(), Some(1), "the preview shows a stroke stop");
+    assert_eq!(pick(&mut s), (None, true), "the pick armed for the fill gradient has no stroke stop to sample into");
+}
+
 #[test]
 fn annotator_gestures_edit_the_gradient_as_single_undo_steps() {
     let (mut s, id) = annotated();

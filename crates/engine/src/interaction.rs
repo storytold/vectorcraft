@@ -76,6 +76,8 @@ pub struct Interaction {
     /// The selected gradient stop, midpoint and freeform point for the interaction's document baseline: the undo step
     /// keeps them. Rebasing onto an outside command's document also takes the marks that command left.
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
+    /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
+    pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
 }
 
 impl Interaction {
