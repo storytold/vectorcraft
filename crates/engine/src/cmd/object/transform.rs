@@ -433,7 +433,7 @@ pub(super) fn move_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// <https://community.adobe.com/t5/illustrator-discussions/arrow-keys-and-ruler-guides-not-adjusted-when-using-rotate-view/m-p/12489564>).
 pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
     // Whole turns are the page's axes, exactly; quarter turns are exact too.
-    let Some(axes) = vectorcraft_geom::constrain_axes(deg) else { return (dx, dy) };
+    let Some(axes) = craft_geom::constrain_axes(deg) else { return (dx, dy) };
     let v = axes * Point::new(dx, dy);
     (v.x, v.y)
 }
@@ -506,7 +506,7 @@ pub(super) fn rotate(s: &mut Session, p: &Value) -> Result<Value> {
     let o = origin_of(s, p, &ids)?;
     let mut angle = f64_or(p, "angle", 0.0);
     if bool_or(p, "absolute", false) {
-        angle = vectorcraft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
+        angle = craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&ids));
     }
     // Angles are counter-clockwise; y is down, so negate.
     let a = about(o, Affine::rotate(-angle.to_radians()));

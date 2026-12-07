@@ -2,10 +2,10 @@
 //! written as the canvas's filled outlines or art, aligned strokes are clipped or masked, and open
 //! paths stroke centred. Checked by rendering the exported SVG with resvg.
 
+use craft_geom::{PathData, Point, SubPath, shapes};
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, Document, LineCap, LineJoin, Node, StrokeAlign, StrokeLayer, WidthProfile};
-use vectorcraft_geom::{PathData, Point, SubPath, shapes};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 

@@ -7,7 +7,7 @@ use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
     /// The document point at the centre of the canvas.
-    pub center: vectorcraft_geom::Point,
+    pub center: craft_geom::Point,
     /// The zoom is 1 at the window's displayed 100%.
     pub zoom: f64,
     /// The camera uses this scale at the window's displayed 100%.
@@ -33,11 +33,11 @@ impl WindowView {
 
     /// The part of the document the canvas shows: the box around its four corners, which a
     /// rotated view turns.
-    pub fn visible(&self) -> vectorcraft_geom::Rect {
+    pub fn visible(&self) -> craft_geom::Rect {
         let (sin, cos) = self.rotation.to_radians().sin_cos();
         let (w, h) = (self.size[0] / self.zoom / 2.0, self.size[1] / self.zoom / 2.0);
         let (x, y) = (w * cos.abs() + h * sin.abs(), w * sin.abs() + h * cos.abs());
-        vectorcraft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
+        craft_geom::Rect::new(self.center.x - x, self.center.y - y, self.center.x + x, self.center.y + y)
     }
 }
 
@@ -254,7 +254,7 @@ struct OutsideLivePaint {
 pub struct Moved {
     pub from: std::sync::Weak<Document>,
     pub to: std::sync::Weak<Document>,
-    pub by: vectorcraft_geom::Vec2,
+    pub by: craft_geom::Vec2,
     /// The selection the move was made with, which is also the selection after it.
     pub selection: Selection,
 }

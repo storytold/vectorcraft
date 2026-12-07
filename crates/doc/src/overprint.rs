@@ -415,7 +415,7 @@ fn clear(a: &mut Arc<Node>, images: bool) {
 mod tests {
     use super::*;
     use crate::{Appearance, CharStyle, TextObject};
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
 
     fn cmyk(c: f32, m: f32, y: f32, k: f32) -> Paint {
         Paint::solid(Color::cmyk(c, m, y, k))
@@ -585,7 +585,7 @@ mod tests {
             key: "pic".into(),
             width: 1,
             height: 1,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,

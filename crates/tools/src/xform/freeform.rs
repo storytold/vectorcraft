@@ -12,12 +12,12 @@
 //! the object ends it; clicking an existing point first starts the line from it. Delete or
 //! Backspace removes the selected point.
 
+use craft_geom::{Point, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::LineHit;
 use vectorcraft_color::{Color, Freeform, FreeformMode, FreeformPoint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::hit::{HitOptions, hit_test, hit_test_visible_skipping};
-use vectorcraft_geom::{Point, Shape, Vec2};
 
 use super::paint_owner;
 use crate::{Action, Cursor, Overlay, ToolContext, ToolKey};
@@ -98,7 +98,7 @@ impl Annotator {
         if let Some(i) = self.selected(cx) {
             let (r, handle) = self.ring(cx, i);
             if r > 0.0 {
-                let path = vectorcraft_geom::kurbo::Circle::new(f.points[i].at, r).to_path(cx.tol(0.25));
+                let path = craft_geom::kurbo::Circle::new(f.points[i].at, r).to_path(cx.tol(0.25));
                 o.push(Overlay::Path { path, color: LINE, width: 1.0, dashed: true });
             }
             o.push(Overlay::Handle { p: handle, color: LINE });
@@ -113,10 +113,10 @@ impl Annotator {
 }
 
 /// The segment a click at `to` would add to the line drawn from point `from`.
-fn rubber_band(f: &Freeform, from: usize, to: Point) -> vectorcraft_geom::BezPath {
+fn rubber_band(f: &Freeform, from: usize, to: Point) -> craft_geom::BezPath {
     let mut f = f.clone();
     let i = f.add_point(FreeformPoint::new(to, Color::BLACK));
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     if let Some(c) = f.connect(from, i).and_then(|l| f.segments(l).into_iter().find(|c| c.p0 == to || c.p3 == to)) {
         bp.move_to(c.p0);
         bp.curve_to(c.p1, c.p2, c.p3);
@@ -190,9 +190,8 @@ fn on_art(cx: &ToolContext, p: Point) -> bool {
 fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     let Some(n) = cx.doc.node(id) else { return false };
     let ancestry = cx.doc.ancestry(id).unwrap_or_default();
-    let contains = |shapes: &[(vectorcraft_geom::BezPath, vectorcraft_geom::FillRule)]| {
-        shapes.iter().any(|(bp, rule)| vectorcraft_geom::hit::fill_contains(bp, *rule, p))
-    };
+    let contains =
+        |shapes: &[(craft_geom::BezPath, craft_geom::FillRule)]| shapes.iter().any(|(bp, rule)| craft_geom::hit::fill_contains(bp, *rule, p));
     // A mask with a live effect clips by the effect's result, which the hit test below measures.
     let plain = |clip: &vectorcraft_doc::Node| {
         let mut effects = false;
@@ -502,7 +501,7 @@ mod tests {
         let (mut d, s) = doc(FreeformMode::Lines);
         // Unselected art over the object's lower right corner and past it.
         let (l, top) = (d.layers[0].id, d.alloc_id());
-        let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(160.0, 160.0, 230.0, 230.0));
+        let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(160.0, 160.0, 230.0, 230.0));
         d.insert(Some(l), 1, vectorcraft_doc::Node::path(top, rect, vectorcraft_doc::Appearance::default_art())).unwrap();
         let p = paint();
         let mut cx = cx(&d, &s, &p);
@@ -571,8 +570,7 @@ mod tests {
         let l = d.layers[0].id;
         let (group, clip, id) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
         obj.id = id;
-        let mask =
-            Node::path(clip, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
+        let mask = Node::path(clip, craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
         d.insert(Some(l), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), Arc::new(obj)], clip: true })).unwrap();
         let mut s = Selection::default();
         s.add(id);

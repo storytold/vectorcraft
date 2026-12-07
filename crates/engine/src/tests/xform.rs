@@ -1,9 +1,9 @@
 //! Transform & utility tools driven through `Session::pointer`, and their commands.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_tools::distort::perspective::{self as persp, Plane};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
@@ -927,7 +927,7 @@ fn placed_image(s: &mut Session) -> NodeId {
             key: "pic".into(),
             width: 2,
             height: 2,
-            xf: vectorcraft_geom::Affine::scale(50.0),
+            xf: craft_geom::Affine::scale(50.0),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -1158,8 +1158,8 @@ fn a_transform_after_a_warp_moves_a_distorted_image_once() {
         for layer in &s.doc().unwrap().doc.layers {
             layer.walk(&mut |n| {
                 if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
-                    let r = im.xf.transform_rect_bbox(vectorcraft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)));
-                    images = Some(images.map_or(r, |b: vectorcraft_geom::Rect| b.union(r)));
+                    let r = im.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)));
+                    images = Some(images.map_or(r, |b: craft_geom::Rect| b.union(r)));
                 }
             });
         }
@@ -2237,7 +2237,7 @@ fn several_artboards_move_and_delete_together() {
     assert_eq!(d.artboards[0].rect, before[0]);
     assert_eq!(
         (d.artboards[1].rect, d.artboards[2].rect),
-        (before[1] + vectorcraft_geom::Vec2::new(10.0, 20.0), before[2] + vectorcraft_geom::Vec2::new(10.0, 20.0))
+        (before[1] + craft_geom::Vec2::new(10.0, 20.0), before[2] + craft_geom::Vec2::new(10.0, 20.0))
     );
     assert_eq!(d.node(r).unwrap().geometric_bounds().unwrap().x0, 1060.0, "the art on artboard 2 moved with it");
     s.execute("edit.undo", &json!({})).unwrap();

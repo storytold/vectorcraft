@@ -170,7 +170,7 @@ fn art_too_large_for_f64_gets_no_effect_image() {
     assert_eq!(image_transforms(&d), Vec::<[f64; 6]>::new());
     let mut d = (*s.doc().unwrap().doc).clone();
     let NodeKind::Path { path, live, .. } = &mut d.node_mut(r).unwrap().kind else { panic!("a path") };
-    (*path, *live) = (vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(-1e300, -1e300, 1e300, 1e300)), None);
+    (*path, *live) = (craft_geom::shapes::rectangle(craft_geom::Rect::new(-1e300, -1e300, 1e300, 1e300)), None);
     assert_eq!(image_transforms(&d), Vec::<[f64; 6]>::new());
     // Expand Appearance of it by id, with nothing selected, puts no image into the document (the
     // rectangle at its own size gets one).
@@ -269,7 +269,7 @@ fn rasterize_takes_the_document_settings_as_defaults() {
 
 /// An image Object › Rasterize or Expand Appearance made, `n` or the image in its clip group:
 /// (width, height, where its pixels lie, its PNG, the clipping path's geometry).
-fn rasterized(d: &Document, n: &vectorcraft_doc::Node) -> (u32, u32, vectorcraft_geom::Affine, Vec<u8>, Option<vectorcraft_geom::PathData>) {
+fn rasterized(d: &Document, n: &vectorcraft_doc::Node) -> (u32, u32, craft_geom::Affine, Vec<u8>, Option<craft_geom::PathData>) {
     let (image, clip) = match &n.kind {
         NodeKind::Group { children, clip: true } => (&*children[1], children[0].path_data().cloned()),
         _ => (n, None),
@@ -370,14 +370,13 @@ fn expand_rasterize_then_transform_matches_canvas() {
     let od = &o.doc().unwrap().doc;
     let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
     // About the center of the rectangle's path.
-    let about =
-        |m: vectorcraft_geom::Affine| vectorcraft_geom::Affine::translate((70.5, 65.25)) * m * vectorcraft_geom::Affine::translate((-70.5, -65.25));
+    let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
     let cases = [
-        (json!({"scaleH": 200, "scaleV": 200}), about(vectorcraft_geom::Affine::scale(2.0))),
-        (json!({"rotate": 30}), about(vectorcraft_geom::Affine::rotate(-30f64.to_radians()))),
+        (json!({"scaleH": 200, "scaleV": 200}), about(craft_geom::Affine::scale(2.0))),
+        (json!({"rotate": 30}), about(craft_geom::Affine::rotate(-30f64.to_radians()))),
         (
             json!({"rotate": 30, "moveH": 10, "strokes": true}),
-            vectorcraft_geom::Affine::translate((10.0, 0.0)) * about(vectorcraft_geom::Affine::rotate(-30f64.to_radians())),
+            craft_geom::Affine::translate((10.0, 0.0)) * about(craft_geom::Affine::rotate(-30f64.to_radians())),
         ),
     ];
     for (params, map) in cases {
@@ -391,7 +390,9 @@ fn expand_rasterize_then_transform_matches_canvas() {
             assert_eq!((w2, h2), (w, h), "{what} {params}");
             assert!(png2 == png, "{what} {params}: the same pixels");
             let want = map * xf;
-            assert!(xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{what} {params}: {xf2:?} {want:?}");
+            let diffs: Vec<f64> = xf2.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "{what} {params}: {xf2:?} {want:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "{what} {params}: {xf2:?} {want:?}");
         };
         let flat = crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
         check(&flat, &flat.layers[0].children().unwrap()[0], "PDF export");
@@ -422,11 +423,10 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
     let made = id(&o.execute("object.rasterize", &json!({"ppi": 72, "background": "white", "addAround": 2})).unwrap());
     let od = &o.doc().unwrap().doc;
     let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
-    let about =
-        |m: vectorcraft_geom::Affine| vectorcraft_geom::Affine::translate((70.5, 65.25)) * m * vectorcraft_geom::Affine::translate((-70.5, -65.25));
-    let turn = |deg: f64| about(vectorcraft_geom::Affine::rotate(-deg.to_radians()));
+    let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
+    let turn = |deg: f64| about(craft_geom::Affine::rotate(-deg.to_radians()));
     let cases = [
-        (json!({"moveH": 50, "copies": 2}), [vectorcraft_geom::Affine::translate((100.0, 0.0)), vectorcraft_geom::Affine::translate((50.0, 0.0))]),
+        (json!({"moveH": 50, "copies": 2}), [craft_geom::Affine::translate((100.0, 0.0)), craft_geom::Affine::translate((50.0, 0.0))]),
         (json!({"rotate": 30, "copies": 2}), [turn(60.0), turn(30.0)]),
     ];
     for (params, [lowest, middle]) in cases {
@@ -439,12 +439,14 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
             let NodeKind::Group { children, clip: false } = &n.kind else { panic!("{what} {params}: a group, {:?}", n.kind_label()) };
             assert_eq!(children.len(), 3, "{what} {params}");
             let mut keys = std::collections::HashSet::new();
-            for (c, map) in children.iter().zip([lowest, middle, vectorcraft_geom::Affine::IDENTITY]) {
+            for (c, map) in children.iter().zip([lowest, middle, craft_geom::Affine::IDENTITY]) {
                 let (w2, h2, xf2, png2, _) = rasterized(d, c);
                 assert_eq!((w2, h2), (w, h), "{what} {params}");
                 assert!(png2 == png, "{what} {params}: the same pixels");
                 let want = map * xf;
-                assert!(xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6), "{what} {params}: {xf2:?} {want:?}");
+                let diffs: Vec<f64> = xf2.as_coeffs().iter().zip(want.as_coeffs()).map(|(a, b)| (a - b).abs()).collect();
+                assert_eq!(diffs.len(), 6, "{what} {params}: {xf2:?} {want:?}");
+                assert!(diffs.iter().all(|&d| d < 1e-6), "{what} {params}: {xf2:?} {want:?}");
                 if let NodeKind::Image(im) = &c.kind {
                     keys.insert(im.key.clone());
                 }
@@ -584,7 +586,7 @@ fn a_gradient_exports_at_the_resolution_the_file_opens_with() {
         s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}, "ids": [r.0]})).unwrap();
         reopen_with_ppi(&mut s, saved);
         // EMF writes the gradient as an image at the raster effects resolution: 720 pt at 1 ppi.
-        let region = vectorcraft_geom::Rect::new(0.0, 0.0, 720.0, 720.0);
+        let region = craft_geom::Rect::new(0.0, 0.0, 720.0, 720.0);
         let out = vectorcraft_metafile::export(&s.doc().unwrap().doc, region, vectorcraft_metafile::Kind::Emf).unwrap();
         let mut sizes = vec![];
         vectorcraft_metafile::import(&out.bytes).unwrap().document.walk(|n| {

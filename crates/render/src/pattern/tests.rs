@@ -1,8 +1,8 @@
 use super::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::{PatternEdit, RepeatSpec, pattern_paint};
 use vectorcraft_doc::{Appearance, NodeId, NodeKind};
-use vectorcraft_geom::shapes;
 
 /// A 20×20 tile with a red 10×10 square in its top-left corner.
 fn doc_with_pattern(tt: TileType) -> Document {
@@ -652,10 +652,7 @@ fn draft_can_change_finds_3d_effects_behind_type_paints_and_opacity_masks() {
     d.patterns.push(PatternDef::new("Solid", vec![Arc::new(solid.clone())]));
     let text = |fill: Paint, stroke: Paint| {
         let style = vectorcraft_doc::text::CharStyle { fill, stroke, ..Default::default() };
-        Arc::new(Node::new(
-            NodeId(911),
-            NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(0.0, 10.0), "A", style))),
-        ))
+        Arc::new(Node::new(NodeId(911), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "A", style)))))
     };
     let masked = |art: Node| Arc::new(rect(912, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)))));
     assert!(draft_can_change(&d, &[text(pattern_paint("Solid"), Paint::None)]), "a character fill");
