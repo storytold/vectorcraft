@@ -454,6 +454,12 @@ impl Panel {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
     }
 
+    /// Whether the control of `role` named `name` takes input, where nodes of other roles share the name (a field's
+    /// caption).
+    pub(crate) fn enabled_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+        !self.fixture.tree().is_disabled_key(self.look_role(name, role).node)
+    }
+
     /// Where the control named `name` is.
     pub(crate) fn rect(&self, name: &str) -> Rect {
         self.look(name).rect
