@@ -268,3 +268,25 @@ trust closure: all of `.github/` and `packaging/`, including `packaging/env.sh`,
 | 2026-10-14 | minor | RPM glibc floor names libm's `GLIBC_2.35`: RHEL 9's glibc 2.34 provides libc's through backports |
 | 2026-10-12 | minor | RPM dependencies use 64-bit runtime capabilities and enforce glibc 2.35 (#1275); real distro install/start-up checks remain pending |
 | 2026-10-12 | minor | Portable mode (#1366): the Windows portable zip ships `portable.txt`; where the marker goes on macOS and Linux, and what Flatpak can't do |
+## Language-data cutover checks
+
+[VectorCraft #9387](https://github.com/storytold/vectorcraft/issues/9387) tracks
+the remaining language-data cutover. The current text engine uses local English
+rules and local patterns for eleven Indic language tags: as, bn, gu, hi, kn,
+ml, mr, or, pa, ta and te. It already uses shared rules for bg, ru and tr,
+and shared embedded patterns for de, it, pl and pt when present. Keep the
+local paths until the corresponding shared rules and data preserve current
+language coverage and document layout. Do not enable another language as part
+of the cleanup unless that change is explicit.
+
+For a packed test run, set CRAFT_I18N_DIR to the pinned craft-i18n checkout,
+set CRAFT_I18N_REQUIRED=1, set VECTORCRAFT_EXPECT_PROOF_PATTERNS=1, and run
+cargo test -p vectorcraft-text pattern_languages_break_at_their_own_patterns.
+The explicit expectation makes the test fail if any of the four expected
+patterns are missing. Also run the vectorcraft-text hyphenation tests in the
+normal no-data build (with those variables unset) to check the fallback.
+
+Before a release cutover, confirm native and web builds use the intended data,
+compare their compressed artifacts to builds without it, and record any
+intentional break-point changes as parity exceptions. Existing release jobs
+are not changed by this test.
