@@ -485,3 +485,27 @@ fn the_documented_tool_options_requests_set_the_tool_options() {
         assert_eq!(app.session.tool_options_of(tool)[field].as_f64(), value.as_f64(), "{tool}: confirm sets `{field}`");
     }
 }
+
+/// The reference point of the Arc and grid tools' Tool Options in docs/control-protocol.md.
+const CONTROL_TOOL_REFERENCE: [&str; 1] = ["the arc's and the grids' `reference` is an index from 0 to 8, row by row from the top left"];
+
+/// The Arc and grid Tool Options list `reference` as the documented index, and confirm keeps the index set.
+#[test]
+fn the_documented_tool_options_reference_is_an_index() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_TOOL_REFERENCE);
+    for tool in ["arc", KIND, "polarGrid"] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool, "values": {"reference": 2}})).unwrap();
+        app.run("tool.options", json!({"tool": tool})).unwrap();
+        super::tests::frame(&mut app, vec![]);
+        let ctx = app.ui_ctx.clone().expect("the app has a window");
+        let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Tool Options is listed");
+        assert_eq!(listed["fields"]["reference"], json!(2), "{tool} Tool Options lists the saved reference index: {listed}");
+        for (method, params) in [("ui.dialog.set", json!({"field": "reference", "value": 8})), ("ui.dialog.confirm", json!({}))] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{tool}: {method} {params} is refused: {r}");
+        }
+        assert_eq!(app.session.tool_options_of(tool)["reference"], json!(8), "{tool}: confirm keeps the bottom right");
+    }
+}
