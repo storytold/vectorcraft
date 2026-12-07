@@ -30,9 +30,9 @@ mod stroke;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Rect, Shape};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, TraceView};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect, Shape};
 use vello_cpu::kurbo;
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext, Resources};
@@ -63,6 +63,21 @@ type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
 /// was last drawn in.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64);
+
+/// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
+/// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
+/// (`fractional`) and whether they made its lower-resolution whole-object raster again (`rebuilt`).
+struct InkPanReuse {
+    fractional: [bool; 2],
+    rebuilt: [bool; 2],
+}
+
+impl InkPanReuse {
+    /// Whether one plane drew the kept raster resampled while the other made it again.
+    fn splits_planes(&self) -> bool {
+        (self.fractional[0] && self.rebuilt[1]) || (self.fractional[1] && self.rebuilt[0])
+    }
+}
 
 /// Reusable renderer (keeps the render context, geometry and glyph caches between frames; decoded
 /// images are shared by all renderers, see [`set_image_cache_budget`]).
@@ -157,6 +172,14 @@ pub struct Renderer {
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
     pixel_fx: PtrMap<(usize, usize, Ink), fx::PixelEntry>,
+    /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
+    /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
+    /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and
+    /// the other rebuilds it, both passes draw again at the current sampling phase (`Self::ink_retry`).
+    ink_pan_reuse: Option<PtrMap<(usize, usize), InkPanReuse>>,
+    /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
+    /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
+    ink_retry: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
     type_edges: FrameCache<(usize, Ink), TypeEdgeEntry>,

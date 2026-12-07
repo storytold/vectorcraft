@@ -589,9 +589,9 @@ fn tint_or_solid(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: 
     tint_at(tints, spot).cloned().unwrap_or_else(|| Paint::solid(color_of(color)))
 }
 
-/// What a cell carries when dragged.
-fn drag_payload(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: Srgba) -> PanelDrag {
-    PanelDrag::paint(tint_or_solid(tints, spot, color))
+/// What a cell of document `source` (its uid) carries when dragged.
+fn drag_payload(tints: &[(usize, Paint)], spot: Option<(usize, usize)>, color: Srgba, source: Option<u64>) -> PanelDrag {
+    PanelDrag::paint_from(tint_or_solid(tints, spot, color), source)
 }
 
 /// `ui.colorGuideLimit {library}`: limit the panel's colours to a swatch library (an id or name),
@@ -735,7 +735,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tint_colors: Vec<(usize, Srgba)> = tints.iter().filter_map(|(col, p)| Some((*col, srgba(&p.color()?)))).collect();
     let limit = model.palette.as_ref().map(|l| l.shown.as_slice()).filter(|s| !s.is_empty());
     let has_cells = !model.picked.cells().is_empty();
-    let doc = app.session.active().is_some();
+    let source = app.session.active().map(|st| st.uid);
+    let doc = source.is_some();
     let can_save_swatches = crate::menus::enabled(app, "swatch.new");
     let can_save_group = crate::menus::enabled(app, "swatch.newGroup");
     let (tip, limited) = limit_tip(app);
@@ -767,7 +768,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     Some((0, column)) => tint_colors.iter().find(|(col, _)| *col == column).map_or(c.color, |(_, s)| *s),
                     _ => c.color,
                 })
-                .drag_payload(move |c: &GuideCell| Some(drag_payload(&payload_tints, grid_spot(c.at), c.color)));
+                .drag_payload(move |c: &GuideCell| Some(drag_payload(&payload_tints, grid_spot(c.at), c.color, source)));
             if let Some(palette) = limit {
                 panel = panel.limit(palette);
             }
@@ -1723,13 +1724,13 @@ mod tests {
         let c = guide_of(&app).centre();
         let tints = spot_paints(&app, app.ui.color_guide_panel.rule);
         let (spot, color) = cell_at(&guide_of(&app), grid(0, c + 1));
-        let PanelDrag::Paint { paint, .. } = drag_payload(&tints, spot, color) else { panic!("a paint drag") };
+        let PanelDrag::Paint { paint, .. } = drag_payload(&tints, spot, color, None) else { panic!("a paint drag") };
         let Paint::Solid { swatch, tint, .. } = &paint else { panic!("a solid paint: {paint:?}") };
         assert_eq!(swatch.as_deref(), Some("Ink"));
         assert!((tint - expected_tint(&app, 1.0, 1)).abs() < 1e-4);
         // A cell outside the tint row carries its color alone.
         let (spot, color) = cell_at(&guide_of(&app), grid(0, c - 1));
-        assert!(matches!(drag_payload(&tints, spot, color), PanelDrag::Paint { paint: Paint::Solid { swatch: None, .. }, .. }));
+        assert!(matches!(drag_payload(&tints, spot, color, None), PanelDrag::Paint { paint: Paint::Solid { swatch: None, .. }, .. }));
         app.run("swatch.new", paint_params(&paint)).unwrap();
         let newest = app.session.doc().unwrap().doc.swatches.last().cloned().expect("a swatch");
         let (base, made) = newest.tint_of().unwrap_or_else(|| panic!("a tint swatch: {newest:?} {}", app.ui.status));

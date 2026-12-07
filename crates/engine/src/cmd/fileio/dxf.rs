@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_cad::{ColorDepth, DxfOptions, DxfPreset, DxfVersion, Preserve, RasterFormat};
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
 
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 use super::{ArtboardPick, Encoded, FormatOption};

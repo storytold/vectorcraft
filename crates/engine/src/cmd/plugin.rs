@@ -320,7 +320,7 @@ impl FilterRun {
         let parent = st.insertion_parent();
         let bounds = st.doc.bounds_of(&inputs, false);
         let board = bounds.and_then(|b| st.doc.artboard_at(b.center())).and_then(|i| st.doc.artboards.get(i)).or(st.doc.artboards.first());
-        let rect = |r: vectorcraft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
+        let rect = |r: craft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
         // What the plug-in keeps with the document, as it last wrote it.
         let data = st.doc.plugin_data(&m.id).filter(|_| may.contains(&Permission::State)).cloned().unwrap_or(Value::Null);
         params["_context"] = json!({"mode": "filter", "bounds": bounds.map(rect), "artboard": board.map(|a| rect(a.rect)), "documentData": data});
@@ -1007,6 +1007,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Distribute"),
     (&["Object"], "Lock"),
     (&["Object"], "Hide"),
+    (&["Object"], "Cutting"),
     (&["Object"], "Slice"),
     (&["Object"], "Path"),
     (&["Object"], "Shape"),

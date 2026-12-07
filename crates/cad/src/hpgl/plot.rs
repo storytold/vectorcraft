@@ -5,9 +5,9 @@
 
 use std::collections::HashMap;
 
+use craft_geom::FillRule;
 use kurbo::{Affine, BezPath, PathEl, Point, Shape as _, Vec2};
 use vectorcraft_doc::{LineCap, LineJoin};
-use vectorcraft_geom::FillRule;
 
 use super::lex::{ETX, Lexer, Pe, PeItem};
 
@@ -33,6 +33,7 @@ const MAX_PENS: i64 = 32_768;
 
 pub(super) const LABELS: &str = "labels were left out";
 pub(super) const SYMBOLS: &str = "symbols drawn at plotted points (symbol mode) were left out";
+pub(super) const TICKS: &str = "tick marks (XT, YT) were left out";
 pub(super) const RASTER: &str = "raster images in the file were left out";
 pub(super) const HATCHES: &str = "hatched and patterned fills are filled solid";
 pub(super) const WINDOW: &str = "the input window doesn't clip the art";
@@ -1180,6 +1181,10 @@ impl Plot {
             b"LB" | b"BL" | b"WD" => {
                 lex.label(self.terminator);
                 self.warn(LABELS);
+            }
+            b"XT" | b"YT" => {
+                lex.params();
+                self.warn(TICKS);
             }
             b"DT" => {
                 self.terminator = lex.char().unwrap_or(ETX);

@@ -77,7 +77,11 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
         let exact = |e: &ShadowEntry| {
-            e.linear == linear && e.node.is(n) && e.inputs == inputs && (interacting || !e.moved) && e.view.is_none_or(|v| v.serves(f.view, screen))
+            e.linear == linear
+                && e.node.is(n)
+                && e.inputs == inputs
+                && (interacting || !e.moved)
+                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
@@ -148,7 +152,7 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
@@ -328,7 +332,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
@@ -1133,7 +1137,7 @@ mod tests {
     /// so the drop shadow before it is drawn with its own offset and blur, as the art stays.
     #[test]
     fn a_path_paints_from_the_transforms_that_moved_it() {
-        use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
+        use craft_geom::{Anchor, PathData, Point, SubPath};
         let anchors = (0..=30_000)
             .map(|i| {
                 let x = 2.0 * f64::from(i);
@@ -1172,6 +1176,7 @@ mod tests {
         let opts = RenderOptions::default();
         let frame = Frame {
             mt: false,
+            exact_pans: true,
             patch: None,
             doc: &doc,
             symbols: &symbols,

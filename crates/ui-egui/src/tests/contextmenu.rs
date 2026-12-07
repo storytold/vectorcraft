@@ -2,11 +2,11 @@
 //! applies to the selection.
 
 use craft::menu::Node;
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::{VectorcraftApp, canvas, menus};
 
@@ -224,7 +224,7 @@ fn shift_f10_with_the_artboard_tool_keeps_the_selected_artboard() {
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
     }
-    let boards: Vec<vectorcraft_geom::Rect> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let boards: Vec<craft_geom::Rect> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
     let centre = view_centre(&app);
     let away = boards.iter().position(|r| !r.contains(centre)).unwrap();
     app.select_tool("artboard");

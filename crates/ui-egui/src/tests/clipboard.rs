@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::addons::dialogs::tests as host;
 use crate::{Services, VectorcraftApp, dialogs, menus};

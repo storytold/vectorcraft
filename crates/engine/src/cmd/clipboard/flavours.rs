@@ -7,9 +7,9 @@
 //! the system clipboard into the internal clipboard with the `clipboard.import*` commands. These
 //! commands only convert, so agents can drive them headless.
 
+use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageObject, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Point};
 
 use super::super::place::pt_per_px;
 use super::super::{fileio, links};
@@ -284,7 +284,7 @@ impl Clipboard {
 
     /// The objects as a document whose one artboard is their visual bounds (`None` when there are
     /// none or they have no extent).
-    fn cropped(&self) -> Option<(Document, vectorcraft_geom::Rect)> {
+    fn cropped(&self) -> Option<(Document, craft_geom::Rect)> {
         let b = self.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
         Some((fileio::with_single_artboard(self.to_document(), b, "Clipboard"), b))
     }

@@ -208,7 +208,7 @@ pub struct VectorcraftApp {
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
-    pub hover_doc: Option<vectorcraft_geom::Point>,
+    pub hover_doc: Option<craft_geom::Point>,
     /// Text to copy to the system clipboard next (`flush_clipboard_out`) and what came with a
     /// paste (a Paste event's text, a picture or file the host read: [`Self::paste_from_host`]).
     clipboard_out: Option<String>,
@@ -310,6 +310,8 @@ pub struct VectorcraftApp {
     pub(crate) three_d: panels::three_d::Model,
     /// The open export option dialogs and what runs after each.
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
+    /// The open Cut dialog's last preview, while the dialog is open.
+    pub(crate) cut_dialog: Option<dialogs::cut::Open>,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.

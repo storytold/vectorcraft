@@ -20,6 +20,8 @@ const ORIGIN: Pos2 = pos2(100.0, 50.0);
 struct Window {
     /// Desktop rect of its content.
     rect: Rect,
+    tool_window: Option<bool>,
+    resizable: Option<bool>,
     events: Vec<Event>,
     /// The OS files held over it, as the OS sends them before a drop.
     hovered: Vec<egui::HoveredFile>,
@@ -94,6 +96,8 @@ impl Host {
             let rect = Rect::from_min_size(builder.position.unwrap_or_default(), builder.inner_size.unwrap_or(vec2(300.0, 200.0)));
             host.windows.entry(id).or_insert_with(|| Window {
                 rect,
+                tool_window: builder.tool_window,
+                resizable: builder.resizable,
                 events: Vec::new(),
                 hovered: Vec::new(),
                 dropped: Vec::new(),
@@ -108,6 +112,8 @@ impl Host {
             let (time, focused) = (host.time, host.focus == id);
             let Some(window) = host.windows.get_mut(&id) else { return };
             window.frames += 1;
+            window.tool_window = builder.tool_window;
+            window.resizable = builder.resizable;
             egui::RawInput {
                 viewport_id: id,
                 viewports,
@@ -231,6 +237,29 @@ impl egui::DroppedFile for MockDrop {
     fn bytes(&self) -> Result<Vec<u8>, String> {
         Ok(self.0.clone())
     }
+}
+
+/// A floating palette's OS window asks for the tool-window style and stays resizable, at the rect it was floated at,
+/// until it docks again.
+#[test]
+fn floating_palettes_request_tool_window_style_and_keep_their_geometry() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": "swatches", "x": 240, "y": 160, "width": 320, "height": 360})).unwrap();
+    h.frames(3);
+    let viewport = h.viewport("swatches");
+    let rect = {
+        let host = h.host.borrow();
+        let window = &host.windows[&viewport];
+        assert_eq!(window.tool_window, Some(true));
+        assert_ne!(window.resizable, Some(false));
+        assert_eq!(window.rect, Rect::from_min_size(ORIGIN + vec2(240.0, 160.0), vec2(320.0, 360.0)));
+        window.rect
+    };
+    h.frames(3);
+    assert_eq!(h.host.borrow().windows[&viewport].rect, rect);
+    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    assert!(layout_of(&h.app.ui).floating.iter().all(|window| !window.panels().any(|panel| panel == "swatches")));
 }
 
 /// `window.panel.float` with a rect moves an OS window the panel already has, in each of the modes
@@ -488,7 +517,7 @@ fn art_dragged_from_the_canvas_onto_a_native_panel_window_drops_there() {
     let art = |h: &Harness| format!("{:?}", h.app.session.active().unwrap().doc.node(id).map(|n| &n.kind));
     let before = art(&h);
     let view = h.app.canvas_view().expect("the canvas was drawn");
-    let from = view.to_screen(vectorcraft_geom::Point::new(35.0, 30.0));
+    let from = view.to_screen(craft_geom::Point::new(35.0, 30.0));
     // The first style's tile, found by its name: the panel takes art dropped onto a style or between styles.
     let first = h.app.session.active().unwrap().doc.graphic_styles[0].name.clone();
     let to = {
@@ -699,7 +728,7 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
         let before = corner(&h);
         let undo = h.app.session.active().unwrap().history.undo.len();
         let view = h.app.canvas_view().expect("the canvas was drawn");
-        let from = view.to_screen(vectorcraft_geom::Point::new(310.0, 205.0));
+        let from = view.to_screen(craft_geom::Point::new(310.0, 205.0));
         let to = from + vec2(-40.0, 30.0);
         let window = h.host.borrow().windows[&viewport].rect.translate(-ORIGIN.to_vec2());
         assert!(view.rect.contains(from) && view.rect.contains(to), "{panel}: the move stays on the canvas");

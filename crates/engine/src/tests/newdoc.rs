@@ -1,9 +1,9 @@
 //! File → New (`file.new`, `file.newPresets*`): artboard layouts, orientation, bleed, colour mode,
 //! raster effects resolution, background, presets, Recent and Saved.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -556,6 +556,32 @@ fn align_new_objects_to_pixel_grid_follows_the_preset() {
     assert_eq!(presets(&mut old, "Saved")[0]["alignNewObjectsToPixelGrid"], false);
     old.execute("file.new", &json!({"preset": "My Web"})).unwrap();
     assert!(!align(&old));
+}
+
+/// A pixel preset made into an inch or millimeter document does not align new objects to the pixel
+/// grid (#11134): a rectangle with a 1 pt stroke drawn between guides stays on them, and a position
+/// typed for it stays as typed. In pixels, or with the setting given along with the units, new
+/// objects are still aligned.
+#[test]
+fn a_pixel_preset_in_other_units_does_not_align_new_objects() {
+    let align = |s: &Session| s.doc().unwrap().doc.setup.align_new_objects_to_pixel_grid;
+    let side = Unit::Millimeters.to_pt(50.0);
+    for units in ["Inches", "Millimeters"] {
+        let mut s = new_doc(json!({"preset": "Web 1920×1080", "units": units}));
+        assert!(!align(&s), "{units}");
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 72, "y": 72, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        let bounds = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        let b = bounds(&s);
+        assert!((b.x0 - 72.0).abs() < 1e-9 && (b.y0 - 72.0).abs() < 1e-9 && (b.width() - side).abs() < 1e-9, "{units}: {b:?}");
+        s.execute("object.setBounds", &json!({"x": 36, "y": 36, "reference": 0})).unwrap();
+        let b = bounds(&s);
+        assert!((b.x0 - 36.0).abs() < 1e-9 && (b.y0 - 36.0).abs() < 1e-9, "{units}: {b:?}");
+    }
+    assert!(align(&new_doc(json!({"preset": "Web 1920×1080"}))));
+    assert!(align(&new_doc(json!({"preset": "Web 1920×1080", "units": "Inches", "alignNewObjectsToPixelGrid": true}))));
+    // Units changed between two units other than pixels leave the setting as it is.
+    assert!(align(&new_doc(json!({"preset": "A4", "units": "Inches", "alignNewObjectsToPixelGrid": true}))));
 }
 
 #[test]

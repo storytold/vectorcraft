@@ -207,7 +207,7 @@ fn targa_files_open_and_place() {
         let tga = export(&mut s, json!({"format": "tga", "depth": depth}));
         let r = s.execute("document.open", &json!({"name": "art.tga", "dataBase64": b64(&tga)})).unwrap();
         assert_eq!((&r["format"], &r["warnings"]), (&json!("tga"), &json!([])), "{depth} bits: {r}");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(60.0, 40.0));
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(60.0, 40.0));
         let px = stored_pixels(&s);
         assert_eq!(px.dimensions(), (60, 40));
         let corner = if depth == 24 { [255; 4] } else { [0, 0, 0, 0] };

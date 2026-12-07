@@ -12,7 +12,7 @@
 //!
 //! The dialog lives on the window's dialog host. Its `show` gets no app, so [`pump`] gives it what
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
-//! for (a preset pick, an artboard rename, the export on OK).
+//! for (a preset pick, an artboard or asset rename, the export on OK).
 //!
 //! `document.exportForScreens` does more than the dialog shows (layers, the selection, file name
 //! patterns, a folder per item): those are for scripts and MCP.
@@ -485,6 +485,27 @@ fn rename_artboard(app: &mut VectorcraftApp, board: u32, text: &str) {
     }
 }
 
+/// Renames the asset with id `asset` to `text` (trimmed); an empty or unchanged name does nothing.
+fn rename_asset(app: &mut VectorcraftApp, asset: u64, text: &str) {
+    let name = text.trim();
+    let changed = active_doc(app).and_then(|doc| doc.assets.iter().find(|a| a.id == asset)).is_some_and(|a| a.name != name);
+    if changed
+        && !name.is_empty()
+        && let Err(err) = app.run("assets.rename", json!({"asset": asset, "name": name}))
+    {
+        app.status(err);
+    }
+}
+
+/// What a committed name in the left pane renames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Renamed {
+    /// The artboard with this id.
+    Artboard(u32),
+    /// The picture asset with this id.
+    Asset(u64),
+}
+
 /// A small rendering of artboard `i` of the active document, kept for the document's revision.
 pub(super) fn artboard_thumb(app: &mut VectorcraftApp, ctx: &Context, i: usize) -> Option<TextureHandle> {
     let st = app.session.active()?;
@@ -540,10 +561,10 @@ pub(crate) struct ExportForScreensDialog {
     pdf_presets: Vec<String>,
     /// What the format presets menu asked for, for the pump to run.
     pending: Option<PresetPick>,
-    /// The document an artboard rename began in, while it runs.
+    /// The document an artboard or asset rename began in, while it runs.
     renaming_in: Option<(u64, u64)>,
-    /// A committed artboard name: ((document uid, reverts), artboard id, name), for the pump to run.
-    rename: Option<((u64, u64), u32, String)>,
+    /// A committed artboard or asset name: ((document uid, reverts), what it names, name), for the pump to run.
+    rename: Option<((u64, u64), Renamed, String)>,
     /// The lead and anchor of the Artboards and the Assets view, by tab.
     leads: [Selection<u64>; 2],
     held: HeldAnswer<Map<String, Value>>,
@@ -634,7 +655,7 @@ impl ExportForScreensDialog {
         if let Some((key, name)) = picks.renamed
             && let Ok(board) = u32::try_from(key)
         {
-            self.rename = Some((self.renaming_in.take().unwrap_or((shown.key.0, shown.reverts)), board, name));
+            self.rename = Some((self.renaming_in.take().unwrap_or((shown.key.0, shown.reverts)), Renamed::Artboard(board), name));
         }
         if on != boards(doc.artboards.len(), fields) {
             set_select(fields, if on.iter().all(|b| *b) { "all" } else { "range" });
@@ -643,10 +664,11 @@ impl ExportForScreensDialog {
         }
     }
 
-    /// The Assets tab: each picture asset's thumbnail with its checkbox and name.
+    /// The Assets tab: each picture asset's thumbnail with its checkbox and name. A name committed in
+    /// the rename editor goes to the pump with the document it was typed in, as an artboard's does.
     fn asset_items(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let Some(shown) = &self.doc else { return };
-        let (key, doc) = (shown.key, &*shown.doc);
+        let (key, reverts, doc) = (shown.key, shown.reverts, &*shown.doc);
         let assets = picture_assets(doc);
         let mut on = checked_assets(Some(doc), fields);
         let items = Items(assets.iter().map(|a| (a.id, a.name.clone())).collect());
@@ -660,6 +682,12 @@ impl ExportForScreensDialog {
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
         let shelf = Shelf { items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1]);
+        if picks.rename_began {
+            self.renaming_in = Some((key.0, reverts));
+        }
+        if let Some((id, name)) = picks.renamed {
+            self.rename = Some((self.renaming_in.take().unwrap_or((key.0, reverts)), Renamed::Asset(id), name));
+        }
         for id in picks.toggled {
             if on.contains(&id) {
                 on.retain(|a| *a != id);
@@ -721,7 +749,7 @@ struct Picks {
 struct Shelf<'a> {
     items: &'a Items<u64>,
     enabled: bool,
-    /// The item to scroll to. Renaming is offered for the artboards, which have none.
+    /// The item to scroll to.
     reveal: Option<u64>,
     caption: &'a dyn Fn(usize) -> String,
     checked: &'a dyn Fn(usize) -> bool,
@@ -735,27 +763,24 @@ impl Shelf<'_> {
     fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>) -> Picks {
         let Shelf { items, enabled, reveal, caption, checked, paint } = self;
         let mut picks = Picks::default();
-        let rename = reveal.is_none();
         let at = |key: &u64| items.index_of(key).unwrap_or(usize::MAX);
         let state = |at: usize| if checked(at) { ToggleState::On } else { ToggleState::Off };
         let mut selection = Selection::new((0..items.len()).filter(|at| checked(*at)).map(|at| items.key(at)).collect(), lead.lead, lead.anchor);
         if list {
             let columns =
                 vec![ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
-            let mut view = List::<u64>::new(tl!("Export for Screens"))
+            let view = List::<u64>::new(tl!("Export for Screens"))
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
                 .header(false)
                 .space(SpaceAction::ToggleCell)
                 .columns(columns)
-                .rename(rename)
+                .rename(true)
+                .rename_column(NAME)
                 .enabled(enabled)
                 .min_rows(LIST_ROWS)
                 .max_rows(LIST_ROWS)
                 .selection(Bind::bound(&mut selection));
-            if rename {
-                view = view.rename_column(NAME);
-            }
             let out = view.show_items(ui, items, &mut |key, icx| {
                 let at = at(key);
                 let name = caption(at);
@@ -779,7 +804,7 @@ impl Shelf<'_> {
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
                 .checks(true)
-                .rename(rename)
+                .rename(true)
                 .enabled(enabled)
                 .min_rows(GRID_ITEMS)
                 .max_rows(GRID_ITEMS)
@@ -1060,10 +1085,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         });
     }
     // A name typed in another drawing or in content discarded by File Revert is dropped.
-    if let Some((origin, board, name)) = rename
+    if let Some((origin, renamed, name)) = rename
         && contents == Some(origin)
     {
-        rename_artboard(app, board, &name);
+        match renamed {
+            Renamed::Artboard(board) => rename_artboard(app, board, &name),
+            Renamed::Asset(asset) => rename_asset(app, asset, &name),
+        }
     }
     if let Some(fields) = filed {
         // OK validated its selection against the loaded contents shown before refreshing.

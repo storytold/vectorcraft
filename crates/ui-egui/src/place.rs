@@ -19,11 +19,11 @@ use craft::ui::popover::WholeWindow;
 use craft::ui::primitives::textures::Revision;
 use craft::ui::runtime::drag::{DropMark, DropTarget as FilesTarget, OsFile, OsFiles, WindowDropTarget};
 use craft::ui::style::{ComponentStyle, StyleCx};
+use craft_geom::Point;
 use egui::{Response, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_geom::Point;
 
 use crate::file_asks::Owner;
 use crate::{VectorcraftApp, io};

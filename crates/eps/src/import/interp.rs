@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use vectorcraft_geom::Affine;
+use craft_geom::Affine;
 
 use super::data::Stream;
 use super::graphics::{GState, Out};

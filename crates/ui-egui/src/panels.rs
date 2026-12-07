@@ -85,12 +85,12 @@ use craft::ui::runtime::commands::CommandStates;
 use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::text::{NumberField, link_toggle};
+use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{LiveCorners, LiveShape, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_engine::inspect::StrokeMixed;
-use vectorcraft_geom::shapes::CornerKind;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -1050,7 +1050,7 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
-        .drags([Some(PanelDrag::paint(fill)), Some(PanelDrag::paint(stroke))])
+        .drags([Some(PanelDrag::paint_from(fill, current.map(|c| c.0))), Some(PanelDrag::paint_from(stroke, current.map(|c| c.0)))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui);
     proxy_events(app, &out);
@@ -1522,7 +1522,7 @@ mod tests {
                 unlinked_process_color: false,
                 held: Default::default(),
             };
-            PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None }
+            PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None, source: None }
         };
         app.run("swatch.edit", json!({"name": name, "color": "#00ff00"})).unwrap();
         let held = drag(&app);
@@ -1559,7 +1559,7 @@ mod tests {
             unlinked_process_color: true,
             held: Default::default(),
         };
-        let drag = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
+        let drag = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None, source: None };
         app.run("swatch.edit", json!({"name": name, "color": "#ff8800"})).unwrap();
         drop_paint(&mut app, Well::Primary, &drag);
         assert_eq!(current_paints(&app).0, app.session.active().unwrap().doc.swatch(name).unwrap().paint);
@@ -1595,7 +1595,7 @@ mod tests {
                     unlinked_process_color: false,
                     held: Default::default(),
                 };
-                let drag = PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None };
+                let drag = PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None, source: None };
                 if different_drawing {
                     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
                 }

@@ -13,10 +13,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
-use vectorcraft_geom::{Point, Rect};
 
 use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -202,7 +202,7 @@ pub struct DocSettings {
     pub preview_mode: PreviewMode,
     /// Align New Objects to Pixel Grid ([`vectorcraft_doc::DocSetup::align_new_objects_to_pixel_grid`]):
     /// on in the Mobile and Web presets, off in the others and in a saved or Recent preset from
-    /// before it.
+    /// before it. Changing the units from pixels to other units turns it off ([`Self::set_units`]).
     pub align_new_objects_to_pixel_grid: bool,
     /// The New Document profile the document starts from (a built-in category's name): the
     /// category of a built-in preset, kept by the saved and Recent presets made from it; `None`:
@@ -241,6 +241,16 @@ pub const MAX_ARTBOARDS: u32 = 1000;
 pub const RASTER_PPI: [(f64, &str); 3] = [(72.0, "Screen (72 ppi)"), (150.0, "Medium (150 ppi)"), (300.0, "High (300 ppi)")];
 
 impl DocSettings {
+    /// Set the document's units. Changing from pixels to other units turns Align New Objects to
+    /// Pixel Grid off: a pixel preset made into an inch or millimeter document does not move what is
+    /// drawn in it to whole and half points.
+    pub fn set_units(&mut self, units: Unit) {
+        if self.units == Unit::Pixels && units != Unit::Pixels {
+            self.align_new_objects_to_pixel_grid = false;
+        }
+        self.units = units;
+    }
+
     /// The rows a grid by column with `rows` uses, at most one for each artboard.
     fn grid_rows(&self) -> Option<usize> {
         (self.layout == ArtboardLayout::GridByColumn && self.rows > 0).then(|| (self.rows as usize).min(self.artboards.max(1) as usize))
@@ -306,7 +316,7 @@ impl DocSettings {
     fn with_params_inner(mut self, p: &Value, cmd: &str, replaying: bool) -> Result<Self> {
         if let Some(u) = p.get("units").filter(|v| !v.is_null()) {
             let u = u.as_str().unwrap_or("");
-            self.units = Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?;
+            self.set_units(Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?);
         }
         // Numbers are points; strings may carry their unit ("210 mm"), else the document's.
         let length = |k: &str, units: Unit| -> Result<Option<f64>> {

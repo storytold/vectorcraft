@@ -1,9 +1,9 @@
 //! Gradients through commands: lossless, validated params (M3.14), transforms (M3.15), the active
 //! proxy and type (M3.16) and the interactive annotator (M3.17).
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -247,8 +247,8 @@ fn free_distort_maps_gradients_once() {
     // An affine distort (a sheared parallelogram) maps the gradient exactly like object.transform.
     s.execute("object.distort", &json!({"corners": [[20, 0], [120, 0], [100, 100], [0, 100]]})).unwrap();
     let g = fill_geom(&s, id);
-    let mut want = GradientGeom::fit(GradientKind::Linear, vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
-    want.transform(vectorcraft_geom::Affine::new([1.0, 0.0, -0.2, 1.0, 20.0, 0.0]), GradientKind::Linear);
+    let mut want = GradientGeom::fit(GradientKind::Linear, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), 0.0);
+    want.transform(craft_geom::Affine::new([1.0, 0.0, -0.2, 1.0, 20.0, 0.0]), GradientKind::Linear);
     assert!(g.start.distance(want.start) < 1e-6 && g.end.distance(want.end) < 1e-6, "{g:?} vs {want:?}");
 }
 
@@ -610,6 +610,821 @@ fn annotator_gestures_edit_the_gradient_as_single_undo_steps() {
     assert!(s.doc().unwrap().doc.node(id).is_some());
 }
 
+/// [`annotated`] with white, two grays and black at 0, 40, 60 and 100 %, and stop `select` selected.
+fn annotated_four_stops(select: usize) -> (Session, NodeId) {
+    let (mut s, id) = annotated();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": select})).unwrap();
+    (s, id)
+}
+
+/// The selected stop's color and location in percent.
+fn selected_stop(s: &Session, id: NodeId) -> Option<(String, f64)> {
+    let stops = fill_gradient(s, id).gradient.stops;
+    let stop = stops.get(s.selected_stop()?)?;
+    Some((stop.color.to_hex(), (f64::from(stop.offset) * 100.0).round()))
+}
+
+fn stop(hex: &str, percent: f64) -> Option<(String, f64)> {
+    Some((hex.to_owned(), percent))
+}
+
+/// Undo of a stop dragged past a neighbor on the annotator selects the stop selected before the drag, and Redo the
+/// stop selected before the Undo, each at the index the step puts it.
+#[test]
+fn undo_and_redo_of_an_annotator_stop_drag_select_the_stops_selected_before() {
+    let (mut s, id) = annotated_four_stops(0);
+    gesture(
+        &mut s,
+        &[(PointerKind::Down, 140.0, 160.0), (PointerKind::Drag, 160.0, 160.0), (PointerKind::Drag, 180.0, 160.0), (PointerKind::Up, 180.0, 160.0)],
+    );
+    assert_eq!(selected_stop(&s, id), stop("#808080", 80.0), "the drag moves the 40 % stop to 80 % and keeps it selected");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "undo selects the dragged stop back at 40 %");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 80.0), "redo selects the dragged stop at 80 % again");
+    // The 60 % stop, selected after the drag: Undo selects the dragged stop, and Redo the 60 % stop again.
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#404040", 60.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "undo selects the dragged stop, as before the drag");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#404040", 60.0), "redo selects the 60 % stop, as before the undo");
+}
+
+/// Undo of a stop added on the annotator selects the stop selected before the click, not the stop that takes the
+/// added stop's index; Redo selects the added stop again.
+#[test]
+fn undo_and_redo_of_an_added_stop_select_the_stops_selected_before() {
+    let (mut s, id) = annotated_four_stops(0);
+    gesture(&mut s, &[(PointerKind::Down, 190.0, 150.0), (PointerKind::Up, 190.0, 150.0)]);
+    assert_eq!(stop_count(&s, id), 5);
+    assert_eq!(s.selected_stop(), Some(3), "the click adds a stop at 90 % and selects it");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stop_count(&s, id), 4);
+    assert_eq!(selected_stop(&s, id), stop("#ffffff", 0.0), "undo selects the 0 % stop, as before the click");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.selected_stop(), Some(3), "redo selects the added stop again");
+}
+
+/// Undo of a deleted stop selects that stop again, even when another stop was selected after the deletion, and Redo
+/// selects the stop that was selected before the Undo.
+#[test]
+fn undo_and_redo_of_a_deleted_stop_select_the_stops_selected_before() {
+    let (mut s, id) = annotated_four_stops(1);
+    s.tool_key(ToolKey::Delete, Mods::default(), crate::ViewInfo::default()).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#404040", 60.0), "Delete removes the 40 % stop and selects the 60 % stop");
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stop_count(&s, id), 4);
+    assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "undo selects the deleted stop again");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#ffffff", 0.0), "redo selects the 0 % stop, as before the undo");
+}
+
+/// Undo of a script run that moved the selected stop past a neighbor and selected it at its new index selects the
+/// stop that was selected before the run.
+#[test]
+fn undo_of_a_script_run_selects_the_stop_selected_before_the_run() {
+    let (mut s, id) = annotated_four_stops(1);
+    let source = "vc.run('paint.editGradient', {stops: [{offset: 0, color: '#ffffff'}, {offset: 0.6, color: '#404040'}, \
+                  {offset: 0.8, color: '#808080'}, {offset: 1, color: '#000000'}]}); vc.run('gradient.selectStop', {index: 2});";
+    s.execute("script.run", &json!({"source": source, "name": "t.js"})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 80.0), "the script moves the 40 % stop to 80 % and selects it");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "undo selects the moved stop back at 40 %");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 80.0), "redo selects it at 80 % again");
+}
+
+/// A batch that fails after undoing a stop move puts back the stop selection it started with, along with the stops.
+#[test]
+fn a_failed_batch_puts_back_the_selected_stop() {
+    let (mut s, id) = annotated_four_stops(0);
+    gesture(
+        &mut s,
+        &[(PointerKind::Down, 140.0, 160.0), (PointerKind::Drag, 160.0, 160.0), (PointerKind::Drag, 180.0, 160.0), (PointerKind::Up, 180.0, 160.0)],
+    );
+    assert_eq!(selected_stop(&s, id), stop("#808080", 80.0));
+    let steps = json!([{"command": "edit.undo", "params": {}}, {"command": "gradient.selectStop", "params": {"index": 99}}]);
+    assert!(s.execute("command.batch", &json!({"commands": steps})).is_err());
+    assert_eq!(selected_stop(&s, id), stop("#808080", 80.0), "the moved stop is selected again, at 80 %");
+}
+
+/// Undo in another document leaves the stop selected in this one as it is.
+#[test]
+fn undo_in_another_document_keeps_the_stop_selected_in_this_one() {
+    let (mut s, id) = annotated_four_stops(1);
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#ffffff", 0.0), "the 0 % stop stays selected");
+}
+
+/// Undo restores the saved stop selection when the current stop belongs to a closed document.
+#[test]
+fn undo_restores_the_selected_stop_after_another_document_closes() {
+    let (mut s, id) = annotated_four_stops(1);
+    s.execute("paint.editGradient", &json!({"angle": 45})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("paint.setFill", &json!({"gradient": {}})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("file.close", &json!({"index": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(selected_stop(&s, id), stop("#808080", 40.0), "the saved 40 % stop is selected again");
+}
+
+/// Undo of a document step leaves a stop selected on the paint defaults as it is: the step does not put the defaults
+/// back.
+#[test]
+fn undo_of_a_document_step_keeps_a_stop_selected_on_the_paint_defaults() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("select.none", &json!({})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let Paint::Gradient(g) = &s.paint.fill else { panic!("the default fill stays a gradient") };
+    assert_eq!(g.gradient.stops.len(), 3, "undo leaves the defaults as they are");
+    assert_eq!(s.selected_stop(), Some(1), "the defaults' 40 % stop stays selected");
+}
+
+/// `gradient.selectMidpoint` selects the midpoint after a stop and clears the selected stop; it refuses an index with
+/// no stop after it.
+#[test]
+fn select_midpoint_selects_the_midpoint_after_a_stop() {
+    let (mut s, _) = annotated_four_stops(1);
+    assert_eq!(s.execute("gradient.selectMidpoint", &json!({"index": 2})).unwrap()["index"], json!(2));
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (None, Some(2)));
+    let e = s.execute("gradient.selectMidpoint", &json!({"index": 3})).unwrap_err().to_string();
+    assert!(e.contains("no midpoint after stop 3"), "{e}");
+    s.execute("gradient.selectMidpoint", &json!({"index": null})).unwrap();
+    assert_eq!(s.selected_gradient_midpoint(), None);
+}
+
+/// Selecting a midpoint or stop in another document preserves the opposite selection in the first document.
+#[test]
+fn selecting_a_gradient_mark_in_another_document_keeps_the_first_documents_other_mark() {
+    for (first, second) in [("gradient.selectStop", "gradient.selectMidpoint"), ("gradient.selectMidpoint", "gradient.selectStop")] {
+        let (mut s, _) = annotated_four_stops(1);
+        s.execute(first, &json!({"index": 1})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        s.execute("paint.setFill", &json!({"gradient": {}})).unwrap();
+        s.execute(second, &json!({"index": 0})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let selected = if first == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+        assert_eq!(selected, Some(1), "{second} in the other document preserves {first} here");
+    }
+}
+
+/// `gradient.selectMidpoint` refuses an index past the last midpoint, the largest one too, and keeps the selection.
+#[test]
+fn select_midpoint_refuses_a_huge_index() {
+    let (mut s, _) = annotated_four_stops(1);
+    let e = s.execute("gradient.selectMidpoint", &json!({"index": u64::MAX})).unwrap_err();
+    assert!(matches!(e, EngineError::BadParams { .. }), "{e}");
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (Some(1), None));
+}
+
+/// `gradient.selectStop` with an index clears the selected midpoint; clearing the stop or a refused index leaves it.
+#[test]
+fn select_stop_clears_the_selected_midpoint_only_with_an_index() {
+    let (mut s, _) = annotated_four_stops(1);
+    s.execute("gradient.selectMidpoint", &json!({"index": 2})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": null})).unwrap();
+    assert_eq!(s.selected_gradient_midpoint(), Some(2));
+    assert!(s.execute("gradient.selectStop", &json!({"index": 99})).is_err());
+    assert_eq!(s.selected_gradient_midpoint(), Some(2));
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (Some(1), None));
+}
+
+/// An object's freeform gradient with automatic points refuses a midpoint selection and keeps its selected stop.
+#[test]
+fn select_midpoint_refuses_freeform_art_with_automatic_points() {
+    let (mut s, id) = annotated();
+    let mut gradient = fill_gradient(&s, id);
+    gradient.gradient.kind = GradientKind::Freeform;
+    gradient.freeform = None;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance.set_fill(Paint::Gradient(Box::new(gradient)));
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    assert!(fill_gradient(&s, id).freeform.is_none());
+    let e = s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap_err().to_string();
+    assert!(e.contains("a freeform gradient has no midpoints"), "{e}");
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (Some(0), None));
+}
+
+/// A default freeform fill on a regular tool shows point controls instead of midpoint diamonds.
+#[test]
+fn select_midpoint_refuses_a_default_freeform_fill_on_a_regular_tool() {
+    let mut s = session();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    let e = s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap_err().to_string();
+    assert!(e.contains("a freeform gradient has no midpoints"), "{e}");
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (Some(0), None));
+}
+
+/// `gradient.selectMidpoint` refuses an object's freeform gradient and selects a midpoint on a tool's default ramp.
+#[test]
+fn select_midpoint_refuses_freeform_art_and_allows_the_tool_defaults() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    assert!(fill_gradient(&s, id).freeform.is_some());
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    let e = s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap_err().to_string();
+    assert!(e.contains("a freeform gradient has no midpoints"), "{e}");
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (Some(0), None));
+    s.execute("gradient.selectMidpoint", &json!({"index": null})).unwrap();
+    for tool in ["livePaintBucket", "shapeBuilder"] {
+        s.select_tool(tool, crate::ViewInfo::default()).unwrap();
+        s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+        s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+        assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (None, Some(0)), "{tool}");
+        assert!(fill_gradient(&s, id).freeform.is_some(), "the object's freeform fill stays in place");
+    }
+}
+
+/// Undo of a step that kept a stop selected in one document leaves a stop selected since in another as it is.
+#[test]
+fn undo_keeps_another_documents_stop_even_when_the_step_saved_a_stop() {
+    let (mut s, _) = annotated_four_stops(1);
+    s.execute("paint.editGradient", &json!({"angle": 45})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let b = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    let selected = selected_stop(&s, b);
+    assert!(selected.is_some());
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("document.activate", &json!({"index": 1})).unwrap();
+    assert_eq!(selected_stop(&s, b), selected, "the stop on B's own art stays selected");
+}
+
+/// Undo of a step that kept a stop selected on an object leaves a stop selected since on a tool's default fill as it
+/// is, since the step does not put the defaults back.
+#[test]
+fn undo_keeps_default_marks_even_when_the_step_saved_an_object_mark() {
+    let (mut s, _) = annotated_four_stops(1);
+    s.execute("paint.editGradient", &json!({"angle": 45})).unwrap();
+    s.select_tool("shapeBuilder", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selected_stop(), Some(0), "the step does not restore the tool's default fill");
+}
+
+/// Undo of a color-mode step restores its object's selected stop when it changes another document's marked default fill.
+#[test]
+fn undo_restores_an_object_stop_when_another_documents_default_mark_is_invalidated() {
+    let (mut s, id) = annotated_four_stops(1);
+    let selected = selected_stop(&s, id);
+    assert!(selected.is_some());
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_stop(), Some(0));
+    let marked_fill = s.paint.fill.clone();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.paint.fill, marked_fill, "Undo replaces the default fill marked in the other document");
+    assert_eq!(selected_stop(&s, id), selected, "the object's stop selected before the color-mode step returns");
+    assert_eq!(s.selected_gradient_midpoint(), None);
+}
+
+/// A color-mode step undone (or redone) after the default fill changed without a step keeps no stop selection on
+/// that changed fill for the Redo (or Undo) that puts another fill back.
+#[test]
+fn reverse_history_discards_default_marks_for_a_different_paint_snapshot() {
+    for (command, reverse) in [("edit.undo", "edit.redo"), ("edit.redo", "edit.undo")] {
+        let mut s = session();
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+        ]);
+        s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+        s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+        if command == "edit.redo" {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+        s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+        s.execute(command, &json!({})).unwrap();
+        assert_eq!(s.selected_stop(), Some(if command == "edit.undo" { 0 } else { 2 }));
+        s.execute(reverse, &json!({})).unwrap();
+        let Paint::Gradient(g) = &s.paint.fill else { panic!("the snapshot restores a gradient") };
+        assert_eq!(g.gradient.stops.len(), 3);
+        assert_eq!(s.selected_stop(), None, "{reverse} must not select a stop from the unrelated two-stop ramp");
+    }
+}
+
+/// Undo and Redo keep a default fill stop for the reverse step when only the default stroke changed.
+#[test]
+fn reverse_history_keeps_default_fill_marks_when_only_the_stroke_changed() {
+    for (command, reverse) in [("edit.undo", "edit.redo"), ("edit.redo", "edit.undo")] {
+        let mut s = session();
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+        ]);
+        s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+        s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+        if command == "edit.redo" {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let fill = s.paint.fill.clone();
+        s.execute("paint.setStroke", &json!({"color": "#ff0000", "focus": false})).unwrap();
+        assert_eq!(s.paint.fill, fill);
+        s.execute(command, &json!({})).unwrap();
+        assert_eq!(s.selected_stop(), Some(if command == "edit.undo" { 0 } else { 2 }));
+        s.execute(reverse, &json!({})).unwrap();
+        assert_eq!(s.selected_stop(), Some(if command == "edit.undo" { 2 } else { 0 }), "{reverse} keeps the unchanged fill's stop");
+    }
+}
+
+/// Undo of a group restores the default ramp and its stop or midpoint from group start, even when the ramp changed
+/// before the first document edit. Redo restores the ramp and mark left by the group.
+#[test]
+fn undo_group_restores_default_gradient_marks_from_group_start() {
+    for explicit in [true, false] {
+        for command in ["gradient.selectStop", "gradient.selectMidpoint"] {
+            let mut s = session();
+            let stops = json!([
+                {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+            ]);
+            s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+            s.execute(command, &json!({"index": 1})).unwrap();
+            let before = s.paint.fill.clone();
+            if explicit {
+                s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+            } else {
+                s.begin_undo_group();
+            }
+            let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+            s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+            s.execute(command, &json!({"index": 0})).unwrap();
+            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+            let after = s.paint.fill.clone();
+            if explicit {
+                s.execute("edit.undoGroup.end", &json!({})).unwrap();
+            } else {
+                s.end_undo_group(false);
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.paint.fill, before);
+            let selected = if command == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+            assert_eq!(selected, Some(1), "the mark matches the ramp at group start");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.paint.fill, after);
+            let selected = if command == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+            assert_eq!(selected, Some(0), "the mark matches the ramp the group left");
+        }
+    }
+}
+
+/// Undo of a group restores the selected stop on the object selected before its first edit, even when the group opened on another object.
+#[test]
+fn undo_group_restores_art_marks_from_the_first_edit() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"ids": [a.0, b.0], "stops": stops})).unwrap();
+    let before = fill_gradient(&s, b);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.begin_undo_group();
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    let mut moved = stops;
+    moved[1]["offset"] = json!(0.7);
+    s.execute("paint.editGradient", &json!({"stops": moved})).unwrap();
+    s.end_undo_group(false);
+    assert_ne!(fill_gradient(&s, b).gradient, before.gradient, "the group moves B's stop");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+    assert_eq!(fill_gradient(&s, b), before);
+    assert_eq!(selected_stop(&s, b), stop("#808080", 40.0), "Undo selects B's restored stop");
+}
+
+/// Undo of an edit made with a midpoint selected on a lower fill row selects that midpoint again after the selection
+/// moved to another object in between.
+#[test]
+fn undo_selects_a_midpoint_on_a_lower_fill_row_again() {
+    let mut s = session();
+    let other = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+    assert_eq!(s.selected_gradient_midpoint(), Some(1), "the lower fill's midpoint");
+}
+
+/// A group that opens with a midpoint selected on the Shape Builder's default fill, and whose first edit starts with a
+/// midpoint selected on the object's stroke, keeps both: Undo puts back the one on the gradient the proxy in front shows.
+#[test]
+fn undo_group_keeps_a_default_mark_beside_the_first_edits_art_mark() {
+    for fill_in_front in [true, false] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        let stops = json!([
+            {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+        ]);
+        s.execute("paint.editGradient", &json!({"ids": [id.0], "stroke": true, "stops": stops})).unwrap();
+        s.select_tool("shapeBuilder", crate::ViewInfo::default()).unwrap();
+        s.fill_active = true;
+        s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+        s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+        s.begin_undo_group();
+        s.fill_active = false;
+        s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.end_undo_group(false);
+        s.fill_active = fill_in_front;
+        s.execute("edit.undo", &json!({})).unwrap();
+        let want = if fill_in_front { Some(1) } else { Some(0) };
+        assert_eq!(s.selected_gradient_midpoint(), want, "fill in front: {fill_in_front}");
+        // Redo and Undo again keep both marks.
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.fill_active = !fill_in_front;
+        s.execute("edit.undo", &json!({})).unwrap();
+        let want = if fill_in_front { Some(0) } else { Some(1) };
+        assert_eq!(s.selected_gradient_midpoint(), want, "after Redo, fill in front: {}", !fill_in_front);
+    }
+}
+
+/// Marks made on different Appearance rows put no row back: Undo leaves the top fill in front with its midpoint.
+#[test]
+fn undo_puts_back_no_row_when_the_marks_were_made_on_different_rows() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 2, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"angle": 45})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None);
+    assert_eq!(s.selected_gradient_midpoint(), Some(1), "the top fill's midpoint");
+}
+
+/// A midpoint selected on the Live Paint Bucket's default ramp after an art edit stays selected through its Undo.
+#[test]
+fn undo_of_a_lower_row_edit_keeps_a_default_midpoint_selected() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selected_gradient_midpoint(), Some(1), "the bucket's midpoint");
+}
+
+/// A midpoint left on the Live Paint Bucket's default ramp by a document that has since closed does not keep Undo in
+/// another document from putting back the lower fill row its restored stop was selected on.
+#[test]
+fn undo_puts_back_a_lower_row_beside_a_closed_documents_default_midpoint() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.execute("file.close", &json!({"index": 1})).unwrap();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0), "the lower fill row is active again");
+    assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
+}
+
+/// A midpoint selected on the Live Paint Bucket's default ramp in another open document does not keep Undo in this
+/// document from putting back the lower fill row its restored stop was selected on.
+#[test]
+fn undo_puts_back_a_lower_row_beside_another_open_documents_default_midpoint() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    assert!(s.set_active(0), "the first document is active again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0), "the lower fill row is active again");
+    assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
+}
+
+/// Undo puts back no row when a midpoint it restores on the Live Paint Bucket's default stroke was selected with no
+/// row active, so the midpoint still shows when the Stroke proxy comes forward.
+#[test]
+fn undo_keeps_a_restored_default_stroke_midpoint_instead_of_putting_back_a_row() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.fill_active = false;
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.begin_undo_group();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None, "no row is put back");
+    s.fill_active = false;
+    assert_eq!(s.selected_gradient_midpoint(), Some(1), "the bucket's stroke midpoint");
+}
+
+/// A stop on the Live Paint Bucket's default stroke that Undo drops for a restored stop on a lower art fill does not
+/// keep that fill's row from coming back.
+#[test]
+fn undo_puts_back_a_lower_row_over_a_dropped_default_stroke_stop() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.fill_active = false;
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 2})).unwrap();
+    s.begin_undo_group();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), Some(0), "the lower fill row is active again");
+    assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
+}
+
+/// Undo of a group that opened with a midpoint selected on the Live Paint Bucket's default ramp, and whose marks on
+/// art were made on a lower fill row, puts back no row while the bucket's ramp is in front: its midpoint is selected.
+#[test]
+fn undo_keeps_a_restored_default_midpoint_instead_of_putting_back_a_row() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.begin_undo_group();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None, "no row is put back");
+    assert_eq!(s.selected_gradient_midpoint(), Some(1), "the bucket's midpoint");
+}
+
+/// Selecting a midpoint while a preview shows a stop as selected replaces that stop, as selecting a stop does.
+#[test]
+fn selecting_a_midpoint_during_a_preview_clears_the_shown_stop() {
+    let mut s = previewing_a_moved_stop();
+    assert!(s.preview_stop(Some(1)));
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    assert_eq!(s.shown_stop(), None, "no stop is shown beside the midpoint");
+    assert_eq!(s.selected_gradient_midpoint(), Some(0));
+}
+
+/// Selecting a midpoint on the stroke's gradient leaves the stop a preview shows on the fill's gradient as it is.
+#[test]
+fn selecting_a_midpoint_on_another_gradient_keeps_the_shown_stop() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 100.0, 100.0);
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 0.5, "color": "#808080"}, {"offset": 1, "color": "#000000"}]);
+    s.execute("paint.setFill", &json!({"gradient": {"stops": stops}})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "stops": stops})).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.begin_interaction("Gradient").unwrap();
+    let moved = json!([{"offset": 0.5, "color": "#808080"}, {"offset": 0.75, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    s.preview("paint.editGradient", &json!({"stroke": false, "stops": moved})).unwrap();
+    assert!(s.preview_stop(Some(1)));
+    s.fill_active = false;
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    s.fill_active = true;
+    assert_eq!(s.shown_stop(), Some(1), "the fill preview's stop is still shown");
+}
+
+/// A midpoint selected on another open document's art stays through Undo, so the restored default-paint midpoint
+/// does not keep Undo from putting back the lower fill row its restored stop was selected on.
+#[test]
+fn undo_puts_back_a_row_when_another_documents_midpoint_stays() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.begin_undo_group();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.select_tool("selection", crate::ViewInfo::default()).unwrap();
+    assert_eq!(s.appearance_item(), Some(0), "the lower fill row is active again");
+    assert_eq!(s.selected_stop(), Some(1), "the lower fill's stop");
+}
+
+/// Undo that keeps a stop selected on another open document's art puts back no Appearance row for the stop it does
+/// not restore.
+#[test]
+fn undo_puts_back_no_row_for_a_stop_it_does_not_restore() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.appearance_item(), None, "the top fill stays the target");
+}
+
+/// Redo does not bring a default-paint midpoint back beside a stop selected later on the same default ramp, so the
+/// next Undo selects the stop alone.
+#[test]
+fn redo_does_not_recover_a_default_midpoint_beside_a_newer_stop() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"ids": [id.0], "stroke": true, "stops": stops})).unwrap();
+    s.select_tool("shapeBuilder", crate::ViewInfo::default()).unwrap();
+    s.fill_active = true;
+    s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.begin_undo_group();
+    s.fill_active = false;
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.end_undo_group(false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.fill_active = true;
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((s.selected_stop(), s.selected_gradient_midpoint()), (Some(0), None), "the stop alone on the default fill");
+}
+
+/// A failed batch puts back the Appearance panel's active row that an Undo among its steps put back.
+#[test]
+fn a_failed_batch_puts_back_the_active_appearance_row() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+    ]);
+    s.execute("paint.editGradient", &json!({"item": 2, "stops": stops})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 1})).unwrap();
+    s.execute("paint.editGradient", &json!({"item": 0, "angle": 45})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    let steps = json!([{"command": "edit.undo", "params": {}}, {"command": "gradient.selectStop", "params": {"index": 99}}]);
+    let e = s.execute("command.batch", &json!({"commands": steps})).unwrap_err().to_string();
+    assert!(e.contains("batch step 1 (`gradient.selectStop`) failed: "), "{e}");
+    assert_eq!(s.appearance_item(), None, "no row is active, as before the batch");
+    assert_eq!(s.selected_gradient_midpoint(), Some(0), "the top fill's midpoint");
+}
+
+/// Undo and Redo of a color-mode step put back the stop or midpoint selected on a tool's default ramp with the defaults.
+#[test]
+fn undo_and_redo_restore_tool_default_gradient_marks_with_the_paints() {
+    for tool in ["livePaintBucket", "shapeBuilder"] {
+        for command in ["gradient.selectStop", "gradient.selectMidpoint"] {
+            let mut s = session();
+            rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+            s.select_tool(tool, crate::ViewInfo::default()).unwrap();
+            let stops = json!([
+                {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+            ]);
+            s.execute("paint.editGradient", &json!({"stops": stops})).unwrap();
+            s.execute(command, &json!({"index": 1})).unwrap();
+            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+            s.execute(command, &json!({"index": 0})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            let selected = if command == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+            assert_eq!(selected, Some(1), "{tool}: {command} before the color mode change");
+            s.execute("edit.redo", &json!({})).unwrap();
+            let selected = if command == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+            assert_eq!(selected, Some(0), "{tool}: {command} before Undo");
+        }
+    }
+}
+
 #[test]
 fn the_selected_stop_belongs_to_its_gradient() {
     let (mut s, a) = annotated();
@@ -890,7 +1705,7 @@ fn a_conic_gradient_is_set_edited_transformed_and_saved() {
     let g = fill_geom(&s, id);
     let before = g.param_at(GradientKind::Conic, p);
     s.execute("object.rotate", &json!({"angle": 30, "origin": [200, 150]})).unwrap();
-    let r = vectorcraft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
+    let r = craft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
     let after = fill_geom(&s, id).param_at(GradientKind::Conic, r * p);
     assert!((after - before).abs() < 1e-9, "{before} vs {after}");
     // The params give it back, and the native format keeps it.
@@ -1071,7 +1886,7 @@ fn a_diamond_gradient_is_set_edited_transformed_and_saved() {
     // A rotation carries it along.
     let before = m.param_at(GradientKind::Diamond, p);
     s.execute("object.rotate", &json!({"angle": 30, "origin": [200, 150]})).unwrap();
-    let r = vectorcraft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
+    let r = craft_geom::Affine::rotate_about(-30f64.to_radians(), Point::new(200.0, 150.0));
     let after = fill_geom(&s, id).param_at(GradientKind::Diamond, r * p);
     assert!((after - before).abs() < 1e-9, "{before} vs {after}");
     // The params give it back, and the native format keeps it.
@@ -1293,4 +2108,168 @@ fn a_padding_gradient_matches_whatever_count_it_keeps() {
     assert_eq!(fill_gradient(&s, a).gradient.repeats, 5);
     assert_eq!(s.active_saved_gradient_preset(), Some("Plain"));
     assert!(!unused(&mut s), "the gradient paints as the swatch does");
+}
+
+/// Restoring defaults through Undo, Redo or group cancellation keeps another tab's default stop or midpoint only
+/// when its own fill or stroke stays the same, including tool defaults while art is selected.
+#[test]
+fn restoring_defaults_checks_other_documents_default_marks() {
+    for restore in ["edit.undo", "edit.redo", "cancel"] {
+        for tool in [None, Some("livePaintBucket")] {
+            for stroke in [false, true] {
+                for command in ["gradient.selectStop", "gradient.selectMidpoint"] {
+                    for unchanged in [false, true] {
+                        let mut s = session();
+                        let ramp = json!({"gradient": {"stops": [
+                            {"offset": 0, "color": "#ffffff"}, {"offset": 0.4, "color": "#808080"}, {"offset": 1, "color": "#000000"}
+                        ]}, "focus": false});
+                        s.execute("paint.setFill", &ramp).unwrap();
+                        s.execute("paint.setStroke", &ramp).unwrap();
+                        let before = s.paint.clone();
+                        if restore == "cancel" {
+                            s.begin_undo_group();
+                        }
+                        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+                        let after = s.paint.clone();
+                        if restore == "edit.redo" {
+                            s.execute("edit.undo", &json!({})).unwrap();
+                        }
+                        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+                        if let Some(tool) = tool {
+                            rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+                            s.select_tool(tool, crate::ViewInfo::default()).unwrap();
+                        }
+                        let target = if restore == "edit.redo" { &after } else { &before };
+                        s.paint = target.clone();
+                        let change_fill = if unchanged { stroke } else { !stroke };
+                        let change = if change_fill { "paint.setFill" } else { "paint.setStroke" };
+                        s.execute(
+                            change,
+                            &json!({"gradient": {"stops": [
+                            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}
+                        ]}, "focus": false}),
+                        )
+                        .unwrap();
+                        if s.fill_active == stroke {
+                            s.execute("paint.toggleActive", &json!({})).unwrap();
+                        }
+                        s.execute(command, &json!({"index": 0})).unwrap();
+                        s.execute("document.activate", &json!({"index": 0})).unwrap();
+                        let same = if stroke { s.paint.stroke == target.stroke } else { s.paint.fill == target.fill };
+                        assert_eq!(same, unchanged, "the marked paint matches the restore target only in the unchanged case");
+                        if restore == "cancel" {
+                            s.end_undo_group(true);
+                        } else {
+                            s.execute(restore, &json!({})).unwrap();
+                        }
+                        assert_eq!(s.paint.fill, target.fill, "the restore puts back the target fill");
+                        assert_eq!(s.paint.stroke, target.stroke, "the restore puts back the target stroke");
+                        s.execute("document.activate", &json!({"index": 1})).unwrap();
+                        let selected = if command == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+                        assert_eq!(selected, unchanged.then_some(0), "{restore}, {tool:?}, stroke: {stroke}, {command}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Canceling groups in several documents keeps another document's default mark when the final paint matches the paint before cancellation.
+#[test]
+fn canceling_multiple_groups_compares_default_marks_with_the_final_paints() {
+    for command in ["gradient.selectStop", "gradient.selectMidpoint"] {
+        let mut s = session();
+        s.execute("paint.setFill", &json!({"gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})).unwrap();
+        let intermediate = s.paint.clone();
+        s.begin_undo_group();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        s.execute("paint.setFill", &json!({"gradient": {"stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}})).unwrap();
+        let restored = s.paint.clone();
+        assert_ne!(intermediate.fill, restored.fill, "the groups restore different default fills");
+        s.begin_undo_group();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        s.paint = restored.clone();
+        s.execute(command, &json!({"index": 0})).unwrap();
+        s.end_undo_group(true);
+        assert_eq!(s.paint.fill, restored.fill, "the final default fill matches the one selected before cancellation");
+        let selected = if command == "gradient.selectStop" { s.selected_stop() } else { s.selected_gradient_midpoint() };
+        assert_eq!(selected, Some(0), "{command} survives the intermediate paint restored by the first group");
+    }
+}
+
+/// Canceling groups restores a saved art stop even when a later document has a stop selected after its group edit.
+#[test]
+fn canceling_multiple_groups_restores_an_art_stop_before_clearing_another_documents_stop() {
+    let (mut s, a) = annotated_four_stops(1);
+    let selected = selected_stop(&s, a);
+    assert!(selected.is_some());
+    s.begin_undo_group();
+    s.execute("paint.editGradient", &json!({"angle": 45})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let b = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": null})).unwrap();
+    let b_before = fill_gradient(&s, b);
+    s.begin_undo_group();
+    s.execute("paint.editGradient", &json!({"angle": 90})).unwrap();
+    assert_ne!(fill_gradient(&s, b), b_before, "B's group records an edit");
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    assert!(selected_stop(&s, b).is_some());
+    s.end_undo_group(true);
+    assert_eq!(fill_gradient(&s, b), b_before, "the cancel puts B's gradient back");
+    assert_eq!(s.selected_stop(), None, "B has no saved stop to restore");
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(selected_stop(&s, a), selected, "A's saved stop is restored after both groups are canceled");
+}
+
+/// Canceling an art-only group in another document keeps the default stop restored by the first canceled group.
+#[test]
+fn canceling_multiple_groups_keeps_a_restored_default_stop() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 1})).unwrap();
+    let fill = s.paint.fill.clone();
+    s.begin_undo_group();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    assert_ne!(s.paint.fill, fill, "the first group changes the default fill");
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("gradient.selectStop", &json!({"index": null})).unwrap();
+    let opacity = node(&s, id).opacity;
+    s.begin_undo_group();
+    s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+    assert_ne!(s.paint.fill, fill, "canceling restores a different default fill");
+    s.end_undo_group(true);
+    assert_eq!(node(&s, id).opacity, opacity, "the second group's art edit is canceled");
+    assert_eq!(s.paint.fill, fill, "the first group's default fill is restored");
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_stop(), Some(1), "the second group's restore keeps the first document's restored stop");
+}
+
+/// Canceling a color-mode group and an art-only group keeps a default midpoint selected after the art-only group began.
+#[test]
+fn canceling_an_art_only_group_keeps_its_current_default_midpoint() {
+    let mut s = session();
+    s.execute("paint.setFill", &json!({"gradient": {"stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}})).unwrap();
+    let restored = s.paint.clone();
+    s.begin_undo_group();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    assert_ne!(s.paint.fill, restored.fill, "the first group changes default paints");
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.select_tool("livePaintBucket", crate::ViewInfo::default()).unwrap();
+    s.paint = restored.clone();
+    s.execute("gradient.selectMidpoint", &json!({"index": null})).unwrap();
+    let opacity = node(&s, id).opacity;
+    s.begin_undo_group();
+    s.execute("object.setProps", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+    s.execute("gradient.selectMidpoint", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_gradient_midpoint(), Some(0));
+    assert_eq!(s.paint.fill, restored.fill, "the selected default fill matches the final restored fill");
+    s.end_undo_group(true);
+    assert_eq!(node(&s, id).opacity, opacity, "the art-only edit is canceled");
+    assert_eq!(s.paint.fill, restored.fill);
+    assert_eq!(s.selected_gradient_midpoint(), Some(0), "the art-only group keeps the current default midpoint");
 }
