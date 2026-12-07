@@ -518,6 +518,23 @@ fn rotate_view_tool_drag_on_the_canvas_turns_the_view() {
     assert_eq!(art(&w), before_art, "turning the view leaves the art where it is");
 }
 
+/// An arrow key with the Rotate View tool selected moves the selected art, as with the other tools,
+/// and leaves the view's angle as it is.
+#[test]
+fn arrow_key_with_the_rotate_view_tool_moves_the_selection() {
+    let mut w = Window::new();
+    let id = rectangle(&mut w.app, 20.0);
+    let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
+    let art = |w: &Window| w.app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    let (before, angle) = (art(&w), w.rotation());
+    w.after(0.0, key(egui::Key::ArrowRight, false));
+    w.after(0.0, vec![]);
+    assert_ne!(art(&w), before, "the arrow moves the selected art");
+    assert_eq!(w.rotation(), angle, "the arrow leaves the view's angle");
+}
+
 /// An Escape that ends the path the Pen, the Smart Pen or the Curvature tool is drawing leaves the
 /// view as it is, with the rubber band shown or not; the next Escape resets it.
 #[test]

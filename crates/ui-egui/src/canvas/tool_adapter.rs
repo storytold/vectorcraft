@@ -531,28 +531,7 @@ impl CanvasTool for SessionTool<'_> {
                 if self.send_key(k, tool_mods(*mods, space)) || self.busy_key(k) {
                     return true;
                 }
-                // An arrow an application command is bound to runs it, as production's keymap ran it first: the
-                // canvas takes every arrow, so no shortcut runs it otherwise. One it leaves moves the selection, with
-                // Backtick held only its pattern paint. A panel's own arrows (a page preview's) are not the canvas's.
-                let chord = Chord::new(*mods, arrow);
-                let ctx = self.app().ui_ctx.clone();
-                let bound = ctx.as_ref().and_then(craft::ui::runtime::commands::keymap).and_then(|keymap| {
-                    let global = |command: &craft::keymap::CommandRef| {
-                        keymap.bindable(command).is_some_and(|def| keymap.scopes().kind(&def.scope) == craft::keymap::ScopeKind::Application)
-                    };
-                    match keymap.lookup_where(&chord, false, &craft::keymap::Active::NONE, &[], &global) {
-                        craft::keymap::Lookup::Run(command) => Some(command),
-                        // The key's own press fires the group's first tool, as here.
-                        craft::keymap::Lookup::Cycle(commands) => commands.into_iter().next(),
-                        _ => None,
-                    }
-                });
-                match ctx.zip(bound) {
-                    Some((ctx, command)) => {
-                        craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
-                    }
-                    None => crate::shortcuts::nudge(&mut self.app(), *direction, *mods, with.contains(&Key::Backtick)),
-                }
+                canvas_arrow(&mut self.app(), *direction, *mods, arrow, with.contains(&Key::Backtick));
                 true
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
@@ -657,11 +636,38 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
+/// An arrow key the canvas took and the tool left. An arrow an application command is bound to runs it, as
+/// production's keymap ran it first: the canvas takes every arrow, so no shortcut runs it otherwise. One it leaves
+/// moves the selection, with Backtick held (`patterns_only`) only its pattern paint. A panel's own arrows (a page
+/// preview's) are not the canvas's.
+fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, arrow: Key, patterns_only: bool) {
+    let chord = Chord::new(mods, arrow);
+    let ctx = app.ui_ctx.clone();
+    let bound = ctx.as_ref().and_then(craft::ui::runtime::commands::keymap).and_then(|keymap| {
+        let global = |command: &craft::keymap::CommandRef| {
+            keymap.bindable(command).is_some_and(|def| keymap.scopes().kind(&def.scope) == craft::keymap::ScopeKind::Application)
+        };
+        match keymap.lookup_where(&chord, false, &craft::keymap::Active::NONE, &[], &global) {
+            craft::keymap::Lookup::Run(command) => Some(command),
+            // The key's own press fires the group's first tool, as here.
+            craft::keymap::Lookup::Cycle(commands) => commands.into_iter().next(),
+            _ => None,
+        }
+    });
+    match ctx.zip(bound) {
+        Some((ctx, command)) => {
+            craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
+        }
+        None => crate::shortcuts::nudge(app, direction, mods, patterns_only),
+    }
+}
+
 /// The selected Rotate View tool: the framework's [`craft::ui::canvas::RotateViewTool`] turns the view under a drag,
 /// and Escape goes to the app, which first ends pattern editing, isolation mode or Global Edit and only then resets the
-/// view (`shortcuts::escape_ends_one_thing`).
+/// view (`shortcuts::escape_ends_one_thing`). An arrow key is kept for the app, which runs it after the pass as it runs
+/// an arrow with the other tools ([`canvas_arrow`]).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool);
+pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool, Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>);
 
 impl CanvasTool for RotateViewCanvasTool {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
@@ -692,8 +698,18 @@ impl CanvasTool for RotateViewCanvasTool {
         self.0.claims()
     }
 
-    fn key(&mut self, _key: &ToolKey, _cx: &mut ToolContext<'_>) -> bool {
-        false
+    fn key(&mut self, key: &ToolKey, _cx: &mut ToolContext<'_>) -> bool {
+        let ToolKey::Nudge { direction, mods, held, .. } = key else {
+            return false;
+        };
+        let arrow = match (direction.x.abs() > direction.y.abs(), direction.x < 0.0, direction.y < 0.0) {
+            (true, true, _) => Key::Left,
+            (true, false, _) => Key::Right,
+            (false, _, true) => Key::Up,
+            (false, _, false) => Key::Down,
+        };
+        self.1.push((*direction, *mods, arrow, held.contains(&Key::Backtick)));
+        true
     }
 
     fn paint(&self, draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>) {
@@ -790,6 +806,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
                 let response = host_run(app, ui, pass, &mut rotate);
+                for (direction, mods, arrow, patterns_only) in std::mem::take(&mut rotate.1) {
+                    canvas_arrow(app, direction, mods, arrow, patterns_only);
+                }
                 app.canvas.rotate_view_tool = Some(rotate);
                 response
             }
