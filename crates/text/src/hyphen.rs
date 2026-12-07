@@ -368,12 +368,10 @@ mod tests {
             (["pt", "pt-BR"], Patterns::pt(), "computador", vec![3, 5, 7]),
             (["it", "it-CH"], Patterns::it(), "montagna", vec![3, 5]),
         ] {
-            if expect_patterns {
-                assert!(!patterns.is_empty(), "{} patterns were not embedded", tags[0]);
-            }
             for tag in tags {
                 let got = hyphen_points_for_language(word, &open(), Some(tag));
                 if patterns.is_empty() {
+                    assert!(!expect_patterns, "{tag}: patterns were not embedded for the packed test");
                     assert!(got.is_empty(), "{tag}: {word}: no patterns embedded, no English fallback: {got:?}");
                 } else {
                     assert_eq!(got, points, "{tag}: {word}");
