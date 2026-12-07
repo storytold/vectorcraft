@@ -22,7 +22,7 @@ pub mod conceptvector;
 pub(crate) mod create;
 mod css;
 mod cut;
-mod cutjob;
+pub mod cutjob;
 pub(crate) mod dimension;
 pub(crate) mod distortcmds;
 mod docinfo;

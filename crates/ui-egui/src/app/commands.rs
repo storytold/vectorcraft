@@ -327,10 +327,15 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
+                // `cut.export` lists its encoding's warnings, which a cut file written once the
+                // replace question is answered reports here.
+                let listed = (id == "cut.export")
+                    .then(|| v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+                    .filter(|w| !w.is_empty());
                 let warning = if matches!(id, "command.batch" | "plugin.panelEvent") {
                     panels::command_warning(v)
                 } else {
-                    v.get("warning").and_then(Value::as_str)
+                    v.get("warning").and_then(Value::as_str).or(listed.as_deref())
                 };
                 if let Some(w) = warning {
                     self.set_command_warning(id, w);

@@ -2,9 +2,12 @@
 //! speed and force ranges and tools.
 //!
 //! The rows follow the machine table of storytold/stencilcraft (`crates/machine/machines.toml`,
-//! Apache-2.0), which gives the source of each value. The GCC rows take their cutting widths from
-//! GCC's product pages ([`crate::gcc`]). No row has been checked on the machine itself
-//! ([`Machine::verified`]).
+//! Apache-2.0), which gives the source of each value. For the Graphtec machines that table gives the
+//! widest media each one loads ([`Machine::media_load_mm`]), and the widest cut
+//! ([`Machine::media_width_mm`]) comes from Graphtec's specifications (CE7000 User Manual, Main
+//! Specifications, "Max. Cut Area"; CE6000 series datasheet, "Maximum cutting area"). The GCC rows
+//! take their cutting widths from GCC's product pages ([`crate::gcc`]). No row has been checked on
+//! the machine itself ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
@@ -86,6 +89,9 @@ pub struct Machine {
     pub languages: &'static [Language],
     /// The widest media it cuts across, mm; `None` when not published.
     pub media_width_mm: Option<f64>,
+    /// The widest media it loads, mm, where that is wider than it cuts ([`Machine::media_width_mm`]);
+    /// `None`: the same.
+    pub media_load_mm: Option<f64>,
     /// The longest cut along the feed, mm; `None` when not published.
     pub media_length_mm: Option<f64>,
     /// The speeds a program may set, in the machine's own steps; `None`: set on the machine's panel.
@@ -138,13 +144,15 @@ const CAMEO4_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, T
 const GRAPHTEC_NOTES: &str =
     "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps). Force and speed are set on the machine's panel.";
 
-/// A Graphtec cutting plotter of media width `width` mm.
-const fn graphtec(id: &'static str, name: &'static str, width: f64) -> Machine {
+/// A Graphtec cutting plotter that cuts at most `width` mm across and loads media up to `loads` mm
+/// wide.
+const fn graphtec(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
     Machine {
         id,
         name,
         languages: HPGL_GPGL,
         media_width_mm: Some(width),
+        media_load_mm: Some(loads),
         media_length_mm: None,
         speed: None,
         force: None,
@@ -165,6 +173,7 @@ const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
         name,
         languages: HPGL,
         media_width_mm: Some(width),
+        media_load_mm: None,
         media_length_mm: None,
         speed: None,
         force: None,
@@ -194,6 +203,7 @@ const fn silhouette(
         name,
         languages,
         media_width_mm: Some(width),
+        media_load_mm: None,
         media_length_mm: Some(length),
         speed: Some(1..=max_speed),
         force: Some(1..=33),
@@ -212,6 +222,7 @@ pub static MACHINES: [Machine; 43] = [
         name: "Generic HP-GL cutter",
         languages: HPGL,
         media_width_mm: None,
+        media_load_mm: None,
         media_length_mm: None,
         speed: None,
         force: None,
@@ -226,6 +237,7 @@ pub static MACHINES: [Machine; 43] = [
         name: "Generic GP-GL cutter",
         languages: GPGL,
         media_width_mm: None,
+        media_load_mm: None,
         media_length_mm: None,
         speed: Some(1..=10),
         force: None,
@@ -235,13 +247,13 @@ pub static MACHINES: [Machine; 43] = [
         verified: false,
         notes: "Any GP-GL cutter at 0.1 mm steps. Speed 1 to 10 is a share of the machine's top speed; force is set on its panel. Give the loaded media's size.",
     },
-    graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 484.0),
-    graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 712.0),
-    graphtec("graphtec-ce6000-120", "Graphtec CE6000-120", 1346.0),
-    graphtec("graphtec-ce7000-40", "Graphtec CE7000-40", 484.0),
-    graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 712.0),
-    graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1372.0),
-    graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1626.0),
+    graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 375.0, 484.0),
+    graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 603.0, 712.0),
+    graphtec("graphtec-ce6000-120", "Graphtec CE6000-120", 1213.0, 1346.0),
+    graphtec("graphtec-ce7000-40", "Graphtec CE7000-40", 375.0, 484.0),
+    graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 603.0, 712.0),
+    graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1270.0, 1372.0),
+    graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1524.0, 1626.0),
     silhouette("silhouette-portrait", "Silhouette Portrait", LEGACY, 206.0, 3000.0, 10, 1, RATCHET_PEN, 0x1123),
     silhouette("silhouette-portrait-2", "Silhouette Portrait 2", LEGACY, 203.0, 3000.0, 10, 1, AUTOBLADE_PEN, 0x1132),
     silhouette("silhouette-portrait-3", "Silhouette Portrait 3", CAMEO4, 203.0, 18290.0, 30, 1, PORTRAIT3_TOOLS, 0x113a),
