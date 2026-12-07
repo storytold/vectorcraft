@@ -150,14 +150,24 @@ struct SessionTool<'a> {
     /// The canvas's context and layer: a window over the canvas (a floating document's) hides it from the pointer.
     ctx: egui::Context,
     layer: egui::LayerId,
+    /// The canvas's id, which has the keys when it has the focus.
+    canvas: egui::Id,
     /// The drag samples of this pass for a tool that takes every position the pointer passed, handed to the session
     /// together by [`Self::send_samples`].
     samples: RefCell<Vec<PointerEvent>>,
 }
 
 impl<'a> SessionTool<'a> {
-    fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &Ui) -> Self {
-        Self { app: RefCell::new(app), view, carrying: Cell::new(false), ctx: ui.ctx().clone(), layer: ui.layer_id(), samples: RefCell::new(vec![]) }
+    fn new(app: &'a mut VectorcraftApp, view: ViewInfo, ui: &Ui, canvas: egui::Id) -> Self {
+        Self {
+            app: RefCell::new(app),
+            view,
+            carrying: Cell::new(false),
+            ctx: ui.ctx().clone(),
+            layer: ui.layer_id(),
+            canvas,
+            samples: RefCell::new(vec![]),
+        }
     }
 
     /// Keeps `ev`, a drag or the release, for [`Self::send_samples`] when the tool takes every position the pointer
@@ -506,11 +516,7 @@ impl CanvasTool for SessionTool<'_> {
         // A lone Alt while the canvas has the keys is the tools' modifier let go without a click: the canvas takes it,
         // so it does not give the menu bar the keys and the next tool letter still chooses its tool. F10 and Alt with
         // a letter still reach the bar, and a lone Alt in a field or the bar keeps the framework's rule.
-        let canvas_has_keys = app
-            .ui_ctx
-            .as_ref()
-            .is_some_and(|ctx| !ctx.egui_wants_keyboard_input() && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx));
-        if canvas_has_keys || claim(&mut app, EngineKey::AltTap) {
+        if canvas_has_keys(&app, self.canvas) || claim(&mut app, EngineKey::AltTap) {
             claims = claims.alt_tap();
         }
         claims
@@ -636,6 +642,14 @@ impl CanvasTool for SessionTool<'_> {
     }
 }
 
+/// Whether the canvas `canvas` has the keys: nothing has the focus or the canvas itself has it (after a click on it),
+/// and the menu bar is neither focused nor open.
+fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
+    app.ui_ctx.as_ref().is_some_and(|ctx| {
+        ctx.memory(|m| m.focused()).is_none_or(|id| id == canvas) && !craft::ui::menu::bar::is_focused(ctx) && !craft::ui::menu::bar::is_open(ctx)
+    })
+}
+
 /// An arrow key the canvas took and the tool left. An arrow an application command is bound to runs it, as
 /// production's keymap ran it first: the canvas takes every arrow, so no shortcut runs it otherwise. One it leaves
 /// moves the selection, with Backtick held (`patterns_only`) only its pattern paint. A panel's own arrows (a page
@@ -665,9 +679,10 @@ fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::ke
 /// The selected Rotate View tool: the framework's [`craft::ui::canvas::RotateViewTool`] turns the view under a drag,
 /// and Escape goes to the app, which first ends pattern editing, isolation mode or Global Edit and only then resets the
 /// view (`shortcuts::escape_ends_one_thing`). An arrow key is kept for the app, which runs it after the pass as it runs
-/// an arrow with the other tools ([`canvas_arrow`]).
+/// an arrow with the other tools ([`canvas_arrow`]). While the canvas has the keys (the last field), a lone Alt is the
+/// canvas's, as with the other tools, so it does not give the menu bar the keys.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool, Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>);
+pub(crate) struct RotateViewCanvasTool(craft::ui::canvas::RotateViewTool, Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>, bool);
 
 impl CanvasTool for RotateViewCanvasTool {
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
@@ -695,7 +710,7 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 
     fn claims(&self) -> ToolClaims {
-        self.0.claims()
+        if self.2 { self.0.claims().alt_tap() } else { self.0.claims() }
     }
 
     fn key(&mut self, key: &ToolKey, _cx: &mut ToolContext<'_>) -> bool {
@@ -805,6 +820,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
                 app.canvas.hand = None;
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();
+                rotate.2 = canvas_has_keys(app, pass.id);
                 let response = host_run(app, ui, pass, &mut rotate);
                 for (direction, mods, arrow, patterns_only) in std::mem::take(&mut rotate.1) {
                     canvas_arrow(app, direction, mods, arrow, patterns_only);
@@ -830,7 +846,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         app.canvas.hand = None;
         app.canvas.zoom_tool = None;
         app.canvas.rotate_view_tool = None;
-        let mut tool = SessionTool::new(app, view_info, ui);
+        let mut tool = SessionTool::new(app, view_info, ui, pass.id);
         let response = host_run_session(&mut tool, ui, pass);
         tool.send_samples();
         drop(tool);

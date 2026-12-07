@@ -535,6 +535,27 @@ fn arrow_key_with_the_rotate_view_tool_moves_the_selection() {
     assert_eq!(w.rotation(), angle, "the arrow leaves the view's angle");
 }
 
+/// A lone Alt tap with the Rotate View tool selected and the canvas holding the keys leaves the
+/// menu bar unfocused, as with the other tools. The window runs as on Windows, where an unclaimed
+/// Alt tap focuses the menu bar.
+#[test]
+fn alt_tap_with_the_rotate_view_tool_keeps_the_keys_on_the_canvas() {
+    let mut w = Window::new();
+    craft::ui::testing::windows::set_os(&w.ctx, craft::host::target::Os::Windows);
+    w.app.select_tool("rotateView");
+    w.after(0.0, vec![]);
+    for clicked in [false, true] {
+        if clicked {
+            let center = w.app.canvas_view().unwrap().rect.center();
+            w.click(0.5, egui::PointerButton::Primary, center);
+        }
+        w.after(0.5, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT)]);
+        w.after(0.0, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        w.after(0.0, vec![]);
+        assert!(!craft::ui::menu::bar::is_focused(&w.ctx), "the Alt tap is the canvas's (after a click on the canvas: {clicked})");
+    }
+}
+
 /// An Escape that ends the path the Pen, the Smart Pen or the Curvature tool is drawing leaves the
 /// view as it is, with the rubber band shown or not; the next Escape resets it.
 #[test]
