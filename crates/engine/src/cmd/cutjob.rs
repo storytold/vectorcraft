@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_cut::marks::{self, Mark};
@@ -18,7 +19,6 @@ use vectorcraft_cut::{
     Generation, Language, Layout, Limits, MACHINES, MM_PER_PT, Machine, MarkSystem, Marks, Options, Origin, Plan, PrintAndCut, Tool, Tooling,
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
 
 use super::panelcmds::artboard_at;
 use super::{
