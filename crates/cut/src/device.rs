@@ -489,10 +489,10 @@ impl Port for FilePort {
         false
     }
     fn close(&mut self) -> io::Result<()> {
-        // A write still running keeps its own share of the claim.
+        // The claim covers the handle until it is closed; a write still running keeps its own share.
+        let flushed = self.file.take().map_or(Ok(()), |mut file| file.flush());
         self.busy = None;
-        let Some(mut file) = self.file.take() else { return Ok(()) };
-        file.flush()
+        flushed
     }
 }
 
