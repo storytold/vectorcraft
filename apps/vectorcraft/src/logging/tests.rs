@@ -336,6 +336,24 @@ fn attaching_to_an_unusable_directory_reports_an_error_and_keeps_logging() {
 /// backtrace the crash log beside it.
 #[test]
 fn a_panic_on_a_thread_is_written_to_the_log_and_the_crash_log() {
+    // `install` reads `RUST_LOG` and sets the process-wide logger and panic hook: run in a child
+    // process with its own filter, so the caller's `RUST_LOG` and other tests do not affect it.
+    const CHILD: &str = "VECTORCRAFT_PANIC_LOG_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "logging::tests::a_panic_on_a_thread_is_written_to_the_log_and_the_crash_log", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated panic log test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
     let panic_on_a_thread = |name: &str, message: &'static str| {
         let worker = std::thread::Builder::new().name(name.into()).spawn(move || panic!("{message}")).expect("spawn");
         assert!(worker.join().is_err(), "the worker panicked");
