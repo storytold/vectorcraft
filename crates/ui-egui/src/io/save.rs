@@ -1247,18 +1247,38 @@ pub(crate) fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
-    let name = fileio::file_name(path);
-    let message = crate::i18n::fmt(tl!("Replace “{name}”, the file this document was opened from?"), &[("name", &name)]);
-    let detail = crate::i18n::fmt(
-        tl!("Opening it left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Save under another name to keep it."),
-        &[("what", &what)],
-    );
+    let (message, detail) = losing_question(path, &what);
     let mut params = acknowledged(params);
     if command != "file.save" {
         params["path"] = json!(path);
     }
     dialogs::confirm::ask_in_document(app, &message, &detail, command, params);
     Some(json!({ "pending": dialogs::confirm::KIND }))
+}
+
+/// [`ask_before_losing`] for bytes already made from the document `uid`, which need not be the
+/// active one: OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing
+/// is lost or the document is closed.
+pub(crate) fn ask_before_losing_then(app: &mut VectorcraftApp, uid: u64, path: &str, params: &Value, then: dialogs::confirm::Then) -> Option<Value> {
+    let st = app.session.documents().iter().find(|st| st.uid == uid)?;
+    let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
+    #[cfg(not(target_arch = "wasm32"))]
+    app.saves.release(uid);
+    let (message, detail) = losing_question(path, &what);
+    dialogs::confirm::ask_then(app, &message, &detail, then);
+    Some(json!({ "pending": dialogs::confirm::KIND }))
+}
+
+/// The question asked before writing `path` over the file a document was read from, whose reading
+/// left out `what`.
+fn losing_question(path: &str, what: &str) -> (String, String) {
+    let name = fileio::file_name(path);
+    let message = crate::i18n::fmt(tl!("Replace “{name}”, the file this document was opened from?"), &[("name", &name)]);
+    let detail = crate::i18n::fmt(
+        tl!("Opening it left out what VectorCraft can't read yet ({what}), so replacing it loses that for good. Save under another name to keep it."),
+        &[("what", what)],
+    );
+    (message, detail)
 }
 
 /// Does a save (`mode`) to a picked file of format `f` ask for its options first? Native and `.ai`

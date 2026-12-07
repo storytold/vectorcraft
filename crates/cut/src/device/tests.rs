@@ -108,7 +108,7 @@ fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
     // The handshake: the late reply has arrived before it is discarded.
     let mut first = [0u8; 1];
     stream.try_clone().unwrap().peek(&mut first).unwrap();
-    let mut port = NetworkPort { stream: Some(stream) };
+    let mut port = NetworkPort { stream: Some(stream), _busy: Connected::claim(&[]).unwrap() };
     port.discard_input().unwrap();
     peer.write_all(b"now\x03").unwrap();
     let (mut buf, mut got) = ([0u8; 16], Vec::new());
@@ -134,6 +134,17 @@ fn a_network_port_sends_the_bytes_and_closes() {
     // The read ends only once the port has closed.
     peer.read_to_end(&mut got).unwrap();
     assert_eq!(got, b"IN;PU0,0;");
+}
+
+#[test]
+fn a_network_address_stays_taken_while_a_port_to_it_is_open() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let open = || Connection::Network { address: address.clone() }.open().map_err(|e| e.kind());
+    let port = open().unwrap();
+    assert_eq!(open().map(drop), Err(io::ErrorKind::ResourceBusy), "a second send while the first port is open");
+    drop(port);
+    assert!(open().is_ok());
 }
 
 #[test]
@@ -176,5 +187,21 @@ fn a_file_is_taken_by_every_path_that_leads_to_it() {
     std::fs::hard_link(&new, dir.join("new-hard.plt")).unwrap();
     assert_eq!(open(&dir.join("new-hard.plt")), Err(io::ErrorKind::ResourceBusy));
     drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-dangling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, link) = (dir.join("job.plt"), dir.join("link.plt"));
+    // A link to a file not made yet: the two paths are taken as different places.
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let (by_link, by_path) = (InUse::claim(&link).unwrap(), InUse::claim(&path).unwrap());
+    let made = OpenOptions::new().write(true).create(true).truncate(false).open(&link).unwrap();
+    by_link.opened(&made).unwrap();
+    let same = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(by_path.opened(&same).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -71,26 +71,30 @@ impl Connection {
                 Ok(Box::new(SerialPort { port: Some(port) }))
             }
             Self::Network { address } => {
-                let stream = connect(&socket_addresses(address)?)?;
+                let addresses = socket_addresses(address)?;
+                // Held until the port is dropped: a second send to the same cutter waits for it.
+                let busy = Connected::claim(&addresses)?;
+                let stream = connect(&addresses)?;
                 stream.set_read_timeout(Some(READ_TIMEOUT))?;
                 stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-                Ok(Box::new(NetworkPort { stream: Some(stream) }))
+                Ok(Box::new(NetworkPort { stream: Some(stream), _busy: busy }))
             }
             Self::File { path } => {
                 if path.as_os_str().is_empty() {
                     return Err(invalid("no file was given"));
                 }
-                // Held until the port and every open or write it started have ended.
-                let busy = Arc::new(InUse::claim(path)?);
-                // A device file is opened as it is; a regular file is written over, from the first
-                // write on, so that a job refused before then leaves it as it was.
+                // Resolved, taken and opened within the time limit, so a folder on a mount that
+                // does not answer fails the send. The claim is held until the port and every open
+                // or write it started have ended. A device file is opened as it is; a regular file
+                // is written over, from the first write on, so that a job refused before then
+                // leaves it as it was.
                 let path = path.clone();
-                let held = Arc::clone(&busy);
-                let (file, regular) = bounded(WRITE_TIMEOUT, move || {
+                let (file, regular, busy) = bounded(WRITE_TIMEOUT, move || {
+                    let busy = Arc::new(InUse::claim(&path)?);
                     let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
                     let file = OpenOptions::new().write(true).create(regular).open(&path)?;
-                    held.opened(&file);
-                    Ok((file, regular))
+                    busy.opened(&file)?;
+                    Ok((file, regular, busy))
                 })?;
                 Ok(Box::new(FilePort { file: Some(file), write_over: regular, busy: Some(busy) }))
             }
@@ -155,23 +159,59 @@ impl InUse {
         let target = Target::of(path);
         let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
         if held.iter().any(|(_, t)| t.same(&target)) {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "an earlier send to this file or device has not finished: try again once it has",
-            ));
+            return Err(busy("file or device"));
         }
         let claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
         held.push((claim, target));
         Ok(Self(claim))
     }
 
-    /// Records the file `file` opened for this claim, for a file the open made.
-    fn opened(&self, file: &File) {
-        let Some(id) = file.metadata().ok().as_ref().and_then(identity) else { return };
+    /// Records the file `file` opened for this claim, for a file the open made, or an error when
+    /// another claim holds that file: two paths that were not files yet, such as a dangling link
+    /// and the file it names, can lead to one file once it is made.
+    fn opened(&self, file: &File) -> io::Result<()> {
+        let Some(id) = file.metadata().ok().as_ref().and_then(identity) else { return Ok(()) };
         let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|(c, t)| *c != self.0 && t.file == Some(id)) {
+            return Err(busy("file or device"));
+        }
         if let Some((_, target)) = held.iter_mut().find(|(c, _)| *c == self.0) {
             target.file = Some(id);
         }
+        Ok(())
+    }
+}
+
+/// The error for a `what` an earlier send still holds.
+fn busy(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, format!("an earlier send to this {what} has not finished: try again once it has"))
+}
+
+/// The network addresses a send has a connection open to, or is connecting to, each with the
+/// number of its claim.
+static CONNECTED: Mutex<Vec<(u64, Vec<SocketAddr>)>> = Mutex::new(Vec::new());
+
+/// The addresses taken for one network send: another send to any of them is refused until this is
+/// dropped, so a cutter never takes two jobs at once, as when Cut reopens while a canceled send's
+/// last write or status read has not returned.
+#[derive(Debug)]
+struct Connected(u64);
+
+impl Connected {
+    fn claim(addresses: &[SocketAddr]) -> io::Result<Self> {
+        let mut held = CONNECTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|(_, taken)| taken.iter().any(|a| addresses.contains(a))) {
+            return Err(busy("network address"));
+        }
+        let claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        held.push((claim, addresses.to_vec()));
+        Ok(Self(claim))
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        CONNECTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(c, _)| *c != self.0);
     }
 }
 
@@ -357,7 +397,12 @@ impl Port for SerialPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let port = self.port.as_mut().ok_or_else(closed)?;
         port.write_all(bytes)?;
-        port.flush()
+        let drained = drain_output(port.as_ref());
+        if drained.is_err() {
+            // A drain still held up keeps its own copy of the port; this one is closed now.
+            self.port = None;
+        }
+        drained
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let port = self.port.as_mut().ok_or_else(closed)?;
@@ -367,13 +412,22 @@ impl Port for SerialPort {
         self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
     }
     fn close(&mut self) -> io::Result<()> {
-        let Some(mut port) = self.port.take() else { return Ok(()) };
-        port.flush()
+        let Some(port) = self.port.take() else { return Ok(()) };
+        drain_output(port.as_ref())
     }
+}
+
+/// Waits, at most [`WRITE_TIMEOUT`], for what `port` holds queued to go out: a port that stopped
+/// sending fails the send instead of holding it, and Cancel Send, for good.
+fn drain_output(port: &dyn serialport::SerialPort) -> io::Result<()> {
+    let mut copy = port.try_clone().map_err(io::Error::from)?;
+    bounded(WRITE_TIMEOUT, move || copy.flush())
 }
 
 struct NetworkPort {
     stream: Option<TcpStream>,
+    /// The cutter's addresses, taken until the port is dropped.
+    _busy: Connected,
 }
 
 impl Port for NetworkPort {

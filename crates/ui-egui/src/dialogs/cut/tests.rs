@@ -340,6 +340,78 @@ fn an_encoding_warning_reaches_the_status_line_when_the_replace_question_allows_
     assert!(app.ui.status.contains("older HP-GL devices"), "{}", app.ui.status);
 }
 
+/// A document read from `source.plt` with losses, and the bytes OK would write for it now.
+fn lossy_source(app: &mut VectorcraftApp, dir: &vectorcraft_testkit::TempDir) -> (std::path::PathBuf, Vec<u8>) {
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(file.to_string_lossy().to_string());
+    st.import_losses = vec!["hidden type".into()];
+    let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+    let p = params(&catalog, &fields(app));
+    let exported = app.run("cut.export", p).unwrap();
+    (file, vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap())
+}
+
+/// The open replace question.
+fn question(app: &VectorcraftApp) -> craft::ui::dialog::DialogId {
+    with(app, |h| h.open_dialogs())
+        .into_iter()
+        .find(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND))
+        .expect("the replace question is asked")
+        .id
+}
+
+#[test]
+fn the_replace_question_s_ok_writes_the_program_made_before_the_selection_changed() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-selection");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    let picked = file.to_string_lossy().to_string();
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+    let asked = question(&app);
+    // Another object becomes the selection while the question is open.
+    app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 30, "height": 20})).unwrap();
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[test]
+fn the_replace_question_checks_the_document_the_program_was_made_from() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-other-document");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    // Picked without its extension, which the save adds: the file is there, so the save asks
+    // whether to replace it first.
+    let picked = dir.join("source").to_string_lossy().to_string();
+    let there = file.to_string_lossy().to_string();
+    app.services.exists = Some(Arc::new(move |p: &str| p == there));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("source.plt"));
+    // Another document, read without losses, is active when that question is answered.
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    crate::tests_picks::answer_replace(&mut app, true);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let asked = question(&app);
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_file_or_device_name_is_sent_to_as_typed() {
+    let mut f = DialogFields::from_pairs([("connection", "file"), ("devicePath", "job.plt ")]);
+    assert_eq!(connection(&f), Ok(vectorcraft_cut::device::Connection::File { path: "job.plt ".into() }));
+    f.set("devicePath", "  ");
+    assert_eq!(connection(&f), Err("enter the file or device to send the job to".to_string()));
+}
+
 #[test]
 fn ok_does_not_write_over_a_lossy_source_picked_in_the_save_panel() {
     let mut app = opened();
@@ -402,6 +474,32 @@ fn click(fixture: &mut craft::ui::testing::Fixture, label: &str) {
     fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]).frame(vec![button(false)]);
 }
 
+/// The connection the running send makes to `listener`. A send that ends without connecting fails
+/// the test with its result instead of leaving it waiting.
+fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let accept = || match listener.accept() {
+        Ok((cutter, _)) => {
+            cutter.set_nonblocking(false).unwrap();
+            Some(cutter)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(e) => panic!("{e}"),
+    };
+    loop {
+        if let Some(cutter) = accept() {
+            return cutter;
+        }
+        // A send the dialog shows as ended, or whose thread has returned, may have connected just
+        // before it ended.
+        let sending = app.cut_dialog.as_ref().and_then(|o| o.sending.as_ref());
+        if sending.is_none_or(|s| s.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished)) {
+            return accept().unwrap_or_else(|| panic!("no send connected: {:?}", fields_of(app).and_then(|f| f.get(SENT).cloned())));
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
     use std::io::Read as _;
@@ -422,12 +520,7 @@ fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
         vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap()
     };
     click(&mut fixture, "Send");
-    {
-        let app = app.borrow();
-        let started = app.cut_dialog.as_ref().unwrap().sending.is_some() || fields(&app).get(SENT).is_some();
-        assert!(started, "Send started a send");
-    }
-    let (mut cutter, _) = listener.accept().unwrap();
+    let mut cutter = accept_send(&app.borrow(), &listener);
     let mut got = Vec::new();
     // The read ends once the port is closed, which is what runs the job on some machines.
     cutter.read_to_end(&mut got).unwrap();
@@ -548,10 +641,11 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     set(&mut app, "connection", json!("network"));
     set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
     send_pressed(&mut app);
-    // The handshake: the send has connected and initialized the machine.
-    let (mut cutter, _) = listener.accept().unwrap();
+    // The handshake: the send has connected and initialized the machine. A send that stops closes
+    // the connection, which ends the read.
+    let mut cutter = accept_send(&app, &listener);
     let mut init = [0u8; 2];
-    cutter.read_exact(&mut init).unwrap();
+    cutter.read_exact(&mut init).expect("the send initialized the machine");
     let dir = vectorcraft_testkit::TempDir::new("cut-export-while-sending");
     let file = dir.join("job.studio");
     set(&mut app, PATH, json!(file.to_string_lossy()));

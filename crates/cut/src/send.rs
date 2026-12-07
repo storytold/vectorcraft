@@ -231,10 +231,15 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
             asked = true;
             len = 0;
         }
-        len = read_reply(port, &mut reply, len).map_err(SendError::Read)?;
-        // A read that timed out has waited already; the query is still unanswered, and the part
-        // of its reply read so far is kept.
-        if len < reply.len() && !reply.get(..len).is_some_and(|got| got.contains(&craft_plotter::gpgl::ETX)) {
+        len = read_reply(port, &mut reply, len, control)?;
+        if !reply.get(..len).is_some_and(|got| got.contains(&craft_plotter::gpgl::ETX)) {
+            // A reply as long as the longest one and still not ended is not a status reply: the
+            // rest of it may still be arriving, so no other query can be sent.
+            if len == reply.len() {
+                return Err(SendError::Read(io::Error::new(io::ErrorKind::InvalidData, "the cutter's status reply did not end")));
+            }
+            // A read that timed out has waited already; the query is still unanswered, and the
+            // part of its reply read so far is kept.
             continue;
         }
         asked = false;
@@ -248,10 +253,13 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
 }
 
 /// Reads one reply into `buf` after the `len` bytes of it already read: until its ETX, until `buf`
-/// is full, or until a read times out. The length read so far.
-fn read_reply<P: Port>(port: &mut P, buf: &mut [u8], mut len: usize) -> io::Result<usize> {
+/// is full, or until a read times out. The length read so far. A cancel is seen before each read.
+fn read_reply<P: Port>(port: &mut P, buf: &mut [u8], mut len: usize, control: &Control) -> Result<usize, SendError> {
     while let Some(rest) = buf.get_mut(len..).filter(|rest| !rest.is_empty()) {
-        let n = port.read(rest)?;
+        if control.canceled() {
+            return Err(SendError::Canceled);
+        }
+        let n = port.read(rest).map_err(SendError::Read)?;
         if n == 0 {
             break;
         }

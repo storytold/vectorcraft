@@ -27,6 +27,8 @@ struct Mock {
     files: bool,
     /// Cancels this control after its first write.
     cancel_after_write: Option<std::sync::Arc<Control>>,
+    /// Cancels this control after its first read.
+    cancel_after_read: Option<std::sync::Arc<Control>>,
     /// A reply that arrives after the first read that times out, and waits to be read.
     late: Option<&'static [u8]>,
     /// What has arrived and not been read.
@@ -70,6 +72,9 @@ impl Port for &mut Mock {
             self.arrived = self.late.take();
         }
         buf[..reply.len()].copy_from_slice(reply);
+        if let Some(control) = &self.cancel_after_read {
+            control.cancel();
+        }
         Ok(reply.len())
     }
     fn discard_input(&mut self) -> io::Result<()> {
@@ -227,6 +232,32 @@ fn no_status_query_is_sent_while_an_earlier_one_is_unanswered() {
         Event::Closed,
     ];
     assert_eq!(port.events, expected);
+}
+
+#[test]
+fn a_status_reply_that_fills_the_buffer_without_ending_stops_the_send() {
+    let program = marked(None);
+    let control = Control::default();
+    // As long as the longest reply, with a ready digit in it, and no ETX.
+    let mut long = vec![b' '; silhouette::MAX_REPLY_LEN];
+    long[silhouette::MAX_REPLY_LEN - 1] = b'0';
+    let mut port = Mock::answering(&[long.leak()]);
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+    assert!(matches!(&sent, Err(SendError::Read(e)) if e.kind() == io::ErrorKind::InvalidData), "{sent:?}");
+    assert_eq!(port.writes(), [INIT, STATUS], "no program and no second query");
+    assert_eq!(port.events.last(), Some(&Event::Closed));
+}
+
+#[test]
+fn a_cancel_is_seen_between_the_pieces_of_a_status_reply() {
+    let program = marked(None);
+    let control = std::sync::Arc::new(Control::default());
+    // A reply that keeps arriving a byte at a time.
+    let mut port = Mock { forever: Some(b" "), cancel_after_read: Some(std::sync::Arc::clone(&control)), ..Mock::default() };
+    let sent = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control);
+    assert!(matches!(sent, Err(SendError::Canceled)), "{sent:?}");
+    assert_eq!(port.count(&Event::Read), 1, "no read after the cancel");
+    assert_eq!(port.events.last(), Some(&Event::Closed));
 }
 
 #[test]

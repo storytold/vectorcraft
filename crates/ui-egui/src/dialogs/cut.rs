@@ -389,7 +389,11 @@ fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connecti
             Ok(Connection::Serial { path, baud })
         }
         "network" => Ok(Connection::Network { address: text("address").ok_or("enter the cutter's network address")? }),
-        "file" => Ok(Connection::File { path: text("devicePath").ok_or("enter the file or device to send the job to")?.into() }),
+        // A file name may start or end with spaces: only a blank one is refused.
+        "file" => {
+            let path = fields.text("devicePath").filter(|p| !p.trim().is_empty()).ok_or("enter the file or device to send the job to")?;
+            Ok(Connection::File { path: path.into() })
+        }
         other => Err(format!("unknown connection {other:?}")),
     }
 }
@@ -568,15 +572,24 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         p["path"] = json!(path);
         io::run_to_file(app, "cut.export", &ext, p, exported)?;
     } else {
-        // Encoded before the save panel opens, so a refused setting keeps the dialog open.
+        // Encoded before the save panel opens, so a refused setting keeps the dialog open. The
+        // document it was made from is the one whose source file is checked, and the bytes encoded
+        // now are the ones written: the panel and the question can answer after another document,
+        // or another selection, is active.
+        let uid = app.session.active().map(|st| st.uid).ok_or("no document")?;
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
         let bytes = io::export::take_output(&mut reply)?;
         io::save::target_path(app, None, &ext, move |app, picked| {
-            if let Some(asked) = io::save::ask_before_losing(app, &picked, "cut.export", &p) {
+            let write = move |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value| {
+                io::save::write_reporting(app, &picked, bytes)?;
+                exported(app, picked, reply)
+            };
+            let (later, path) = ((bytes.clone(), reply.clone()), picked.clone());
+            let then: crate::dialogs::confirm::Then = Box::new(move |app| write(app, path, &later.0, later.1));
+            if let Some(asked) = io::save::ask_before_losing_then(app, uid, &picked, &p, then) {
                 return Ok(asked);
             }
-            io::save::write_reporting(app, &picked, &bytes)?;
-            exported(app, picked, reply)
+            write(app, picked, &bytes, reply)
         })?;
     }
     remember(app, catalog, fields);
