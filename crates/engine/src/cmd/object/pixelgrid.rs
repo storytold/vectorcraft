@@ -145,13 +145,20 @@ pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) {
 /// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
 /// path is read at the parent's place, without looking either object up by id.
 pub(crate) fn keep_compound_aligned_at(d: &mut Document, path: &[usize], sc: Scaling) {
-    let Some((_, up)) = path.split_last() else { return };
-    if up.is_empty() || !d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned) {
+    if !in_aligned_compound(d, path) {
         return;
     }
-    if let Some(n) = d.node_mut_at(up) {
+    if let Some(n) = path.split_last().and_then(|(_, up)| d.node_mut_at(up)) {
         snap_object(n, sc);
     }
+}
+
+/// Whether the object at `path` in `d`'s tree is a path of a pixel-aligned compound path, which
+/// [`keep_compound_aligned_at`] snaps after a transform of the path.
+pub(crate) fn in_aligned_compound(d: &Document, path: &[usize]) -> bool {
+    path.split_last().is_some_and(|(_, up)| {
+        !up.is_empty() && d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned)
+    })
 }
 
 /// After any edit ([`Session::edit`]): snap each pixel-aligned object that the edit changed or added
