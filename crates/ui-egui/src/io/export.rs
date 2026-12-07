@@ -350,6 +350,8 @@ fn write_output(
     path: Option<String>,
     then: impl FnOnce(&mut VectorcraftApp, String, Value) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    // The document the bytes are made from: the save panel can answer after another one is active.
+    let uid = app.session.active().map(|st| st.uid);
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     // `file.print` past its `maxPages` composes nothing: its `{pages, format}` is the answer and no
     // file is written.
@@ -363,7 +365,18 @@ fn write_output(
     };
     match path {
         Some(p) => write(app, p),
-        None => target_path(app, None, ext, write),
+        // A picked file that is the one the document was read from, when reading it left things
+        // out, is refused as a given path is: writing over it would lose them for good.
+        None => target_path(app, None, ext, move |app, picked| {
+            let source = app.session.documents().iter().find(|st| Some(st.uid) == uid);
+            if let Some(losses) = source.and_then(|st| fileio::overwrite_losses(st, &picked, &params)) {
+                let what = fileio::losses_summary(losses);
+                return Err(format!(
+                    "{picked} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead"
+                ));
+            }
+            write(app, picked)
+        }),
     }
 }
 

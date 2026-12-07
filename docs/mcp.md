@@ -14020,7 +14020,8 @@ of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
 to save and runs `cut.export`; a refused setting keeps the dialog open, and so does a path naming the file the document
-was read from when reading it left things out. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
+was read from when reading it left things out. When that file is picked in the save panel, OK asks before writing over
+it. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
 first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
 preferences, the tool settings and media size under the machine.
 

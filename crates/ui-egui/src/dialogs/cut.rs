@@ -315,7 +315,11 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         Param::section(tl!("Layout")),
         choice_param("origin", tl!("Place By:"), [("corner", "Top-Left Corner"), ("center", "Center")]),
         number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
-        number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
+        number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2).tooltip(if language.id == "hpgl" {
+            tl!("Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.")
+        } else {
+            tl!("Distance from the media's top edge.")
+        }),
         number("scale", tl!("Scale (%):"), 100.0, (1.0, 10_000.0), 1),
         Param::new("rotation", tl!("Rotation:"), ParamKind::angle_in(-360.0, 360.0, 0.0, 1)),
         check_param("mirrorHorizontal", tl!("Mirror Horizontally")),
@@ -468,6 +472,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let catalog = catalog.with_ports();
     let catalog = Arc::new(catalog);
     let fields = opening(app, &catalog);
+    // The machine whose tool settings the fields opened with: choosing another before the first
+    // frame still loads that machine's settings.
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
     let tools = tools_of(&fields);
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
@@ -793,7 +799,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint_after(SEND_REDRAW);
     }
     let p = params(&catalog, &fields);
-    let Some(key) = preview_key(app, &p) else { return };
+    let Some(key) = preview_key(app, &p) else {
+        // No document: what was shown belonged to the one that closed.
+        if let Some(open) = app.cut_dialog.as_mut() {
+            open.shown = None;
+            open.transcript = None;
+        }
+        set_field(app, PREVIEW, None);
+        set_field(app, TRANSCRIPT, None);
+        return;
+    };
     let Some(open) = app.cut_dialog.as_mut() else { return };
     // A program shown from other settings, art or selection is no longer the one OK would write, even
     // when the preview shown is still the current one.

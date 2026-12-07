@@ -413,8 +413,10 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
             let setup = silhouette::Setup {
                 generation,
                 two_holders: plan.two_holders,
-                area_down_mm: plan.media_length_mm.unwrap_or(plan.bounds_mm[3] + plan.job.origin_down_mm),
-                area_right_mm: plan.media_width_mm.unwrap_or(plan.bounds_mm[2] + plan.job.origin_right_mm),
+                // craft-plotter adds the job's origin offsets to every point, so the cut reaches
+                // that much farther.
+                area_down_mm: plan.media_length_mm.unwrap_or(plan.bounds_mm[3] + plan.job.origin_down_mm.max(0.0)),
+                area_right_mm: plan.media_width_mm.unwrap_or(plan.bounds_mm[2] + plan.job.origin_right_mm.max(0.0)),
                 ..silhouette::Setup::default()
             };
             Ok((silhouette::encode(&setup, &plan.job)?, Vec::new()))

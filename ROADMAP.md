@@ -99,7 +99,7 @@ Weights, evidence and the missing items per area: [target-app-parity.md](docs/ta
 | Spanish | `es` | full | 100% |
 | Hindi | `hi` | catalog complete; machine-assisted draft, native review pending | complete under the scanner |
 | Gujarati | `gu` | 4,673 contributor-reviewed catalog rows; 11 corrections applied to the 387 additions | menus, dialogs, status and error messages (messages machine-assisted, review pending) |
-| Arabic | `ar` | none (no right-to-left interface) | 0% |
+| Arabic | `ar` | 12,865 catalog rows, not reviewed by a native speaker; the window layout stays left to right | menus, dialogs, tooltips, status and error messages |
 | French | `fr` | full | 100% |
 | Portuguese (Brazil) | `pt-br` | full | 100% |
 | Indonesian | `id` | 6,947 catalog rows; status and error messages partial | most dialogs and tooltips |

@@ -439,6 +439,21 @@ fn encoded(plan: &Plan, language: Language) -> (Vec<u8>, Vec<String>) {
 }
 
 #[test]
+fn the_silhouette_region_without_a_media_size_covers_the_job_origin_offsets() {
+    // 25.4 mm right with no media size, moved 10 mm right and 3 mm down by the job's origin.
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let options = Options { language: Language::Silhouette(Generation::Cameo4), ..Options::default() };
+    let mut plan = plan(&[&line], &options).unwrap();
+    (plan.job.origin_right_mm, plan.job.origin_down_mm) = (10.0, 3.0);
+    let lines = program(&plan).unwrap().0.transcript();
+    let region = lines.iter().find_map(|l| l.strip_prefix('Z')).unwrap_or_else(|| panic!("{lines:?}"));
+    let (down, right) = region.split_once(',').unwrap();
+    let step = plan.language.step_mm();
+    let (down, right) = (down.parse::<f64>().unwrap() * step, right.parse::<f64>().unwrap() * step);
+    assert!(down >= 3.0 - 1e-9 && right >= 35.4 - 1e-9, "{lines:?}");
+}
+
+#[test]
 fn the_silhouette_dialect_sets_the_tool_and_announces_the_media() {
     // 25.4 mm right, for a CAMEO 4 with a speed, a force and a blade offset.
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
