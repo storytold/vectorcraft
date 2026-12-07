@@ -144,7 +144,7 @@ fn pci_ids(sys_dev_char: &std::path::Path, device: u64) -> Option<(u32, u32)> {
         let s = match std::fs::read_to_string(&p) {
             Ok(s) => s,
             Err(e) => {
-                log::debug!("{}: {e}", p.display());
+                log::debug!("compositor gpu: reading a PCI id failed: {:?}", e.kind());
                 return None;
             }
         };

@@ -199,7 +199,7 @@ fn invalid(why: &str) -> io::Error {
 fn read_endpoint(path: &Path) -> Option<Endpoint> {
     let mut text = String::new();
     if let Err(e) = fs::File::open(path).and_then(|f| f.take(MAX_MESSAGE).read_to_string(&mut text)) {
-        log::debug!("{}: {e}", path.display());
+        log::debug!("single instance: reading the endpoint file failed: {:?}", e.kind());
         return None;
     }
     let v: Value = serde_json::from_str(&text).ok()?;

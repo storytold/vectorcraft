@@ -460,14 +460,14 @@ fn copied_file_within(paths: Vec<PathBuf>, mimes: &[&'static str], limit: usize)
             Ok(m) if m.is_file() => {}
             Ok(_) => return None,
             Err(e) => {
-                log::debug!("clipboard file {}: {e}", path.display());
+                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
                 return None;
             }
         }
         let mut file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(e) => {
-                log::debug!("clipboard file {}: {e}", path.display());
+                log::debug!("clipboard: reading a copied file failed: {:?}", e.kind());
                 return None;
             }
         };

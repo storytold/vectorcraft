@@ -155,7 +155,7 @@ pub fn theme_missing() -> bool {
         |p| match std::fs::read_to_string(p) {
             Ok(text) => Some(text),
             Err(e) => {
-                log::debug!("cursor theme file {}: {e}", p.display());
+                log::debug!("cursor theme: reading a theme file failed: {:?}", e.kind());
                 None
             }
         },

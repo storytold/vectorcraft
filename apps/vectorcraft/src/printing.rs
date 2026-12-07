@@ -241,7 +241,7 @@ mod system {
         match std::fs::canonicalize(path) {
             Ok(p) => Some(p.to_string_lossy().into_owned()),
             Err(e) => {
-                log::debug!("{path}: {e}");
+                log::debug!("printing: resolving a CUPS socket path failed: {:?}", e.kind());
                 None
             }
         }
@@ -316,7 +316,7 @@ mod system {
             use std::io::Read as _;
             let mut text = String::new();
             if let Err(e) = std::fs::File::open(&path).and_then(|f| f.take(1 << 16).read_to_string(&mut text)) {
-                log::debug!("{}: {e}", path.display());
+                log::debug!("printing: reading a CUPS client config failed: {:?}", e.kind());
                 return None;
             }
             client_conf_server_name(&text)

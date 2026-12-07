@@ -87,7 +87,7 @@ fn atomic_write_no_follow(path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         // The rename is durable once its folder is.
         if let Err(e) = handle.sync_all() {
-            log::warn!("couldn't sync the folder of {}: {e}", path.display());
+            log::warn!("nightly session: couldn't sync the folder: {:?}", e.kind());
         }
     }
     written
