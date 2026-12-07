@@ -545,6 +545,15 @@ fn grow(sp: &mut SubPath, n: usize) {
     }
 }
 
+/// Whether every anchor of `sp`, handles included, sits at one point (a one-click path).
+fn is_point(sp: &SubPath) -> bool {
+    let mut it = sp.anchors.iter();
+    match it.next() {
+        Some(f) => f.h_in == f.p && f.h_out == f.p && it.all(|a| a.p == f.p && a.h_in == f.p && a.h_out == f.p),
+        None => true,
+    }
+}
+
 fn lerp_anchor(x: &Anchor, y: &Anchor, t: f64) -> Anchor {
     Anchor { p: x.p.lerp(y.p, t), h_in: x.h_in.lerp(y.h_in, t), h_out: x.h_out.lerp(y.h_out, t), kind: if t < 0.5 { x.kind } else { y.kind } }
 }
@@ -955,6 +964,13 @@ impl PathPair {
             let m = sa.anchors.len().max(sb.anchors.len());
             grow(&mut sa, m);
             grow(&mut sb, m);
+            // A key that is a single point has no segments to keep open or closed, so it takes the
+            // other key's: every step of a closed path blended to a point keeps its closing segment.
+            match (is_point(&sa), is_point(&sb)) {
+                (true, false) => sa.closed = sb.closed,
+                (false, true) => sb.closed = sa.closed,
+                _ => {}
+            }
             if closed && !explicit {
                 let r = best_rotation(&sa, &sb);
                 if r != 0 {
@@ -2918,6 +2934,29 @@ mod tests {
         // Clicked start points win over the automatic match.
         let pair = PathPair::new(&a, &b, (Some(0), Some(0)));
         assert!(pair.at(0.5).bounds().unwrap().height() < 1e-6, "the clicked anchors pair up");
+    }
+
+    /// A closed path blended to a single point keeps its closing segment in every step, whichever
+    /// key the point is and however many anchors it has.
+    #[test]
+    fn closed_path_blended_to_a_point_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let point = |count: usize| PathData::single(SubPath::new(vec![Anchor::corner(Point::new(100.0, 20.0)); count], false));
+        let step = |a: &PathData, b: &PathData, t: f64| {
+            let p = lerp_path(a, b, t);
+            assert_eq!(p.subpaths.len(), 1, "one subpath at {t}");
+            (p.subpaths[0].closed, p.subpaths[0].segment_count())
+        };
+        // The point as the second key: the steps nearer it were open, one segment short.
+        assert_eq!(step(&circle, &point(1), 0.75), (true, n), "a one-anchor point as key b");
+        // The point as the first key: the steps nearer it.
+        assert_eq!(step(&point(1), &circle, 0.25), (true, n), "a one-anchor point as key a");
+        // A zero-length two-anchor path counts as a point too.
+        assert_eq!(step(&circle, &point(2), 0.75), (true, n), "a zero-length two-anchor key");
+        // An open line blended to a point stays open.
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0)], false));
+        assert_eq!(step(&line, &point(1), 0.75), (false, 1), "an open line keeps its open steps");
     }
 
     /// A blend between two gradients that repeat steps the count; one between a gradient that
