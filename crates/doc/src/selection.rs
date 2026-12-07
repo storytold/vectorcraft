@@ -165,6 +165,23 @@ impl Selection {
             self.key_anchor = None;
         }
     }
+    /// Leave path `id` selected whole, without its direct-selected anchors and segments or a key
+    /// anchor on it, after an edit numbered its anchors again.
+    pub fn select_path_whole(&mut self, id: NodeId) {
+        self.anchors.remove(&id);
+        self.segments.remove(&id);
+        self.renumber_key_anchor(id, |_| None);
+    }
+    /// Point a key anchor on path `id` at `to` of its (subpath, anchor): where the same point is
+    /// after an edit numbered the path's anchors again, or `None` to clear it when the point is
+    /// gone.
+    pub fn renumber_key_anchor(&mut self, id: NodeId, to: impl FnOnce(AnchorRef) -> Option<AnchorRef>) {
+        if let Some((key, r)) = self.key_anchor
+            && key == id
+        {
+            self.key_anchor = to(r).map(|r| (id, r));
+        }
+    }
     /// [`Self::remove`] for each of `ids`, going through the selected objects once.
     pub fn remove_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         let ids: HashSet<NodeId> = ids.into_iter().collect();

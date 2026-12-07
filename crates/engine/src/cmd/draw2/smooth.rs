@@ -997,20 +997,22 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
             let np = PathData::new(subs);
             before += pd.anchor_count();
             after += np.anchor_count();
-            plan.push((id, np));
+            let key = st.selection.key_anchor.filter(|(k, _)| *k == id).and_then(|(_, r)| crate::cmd::pathops::refitted_key(&pd, &np, r));
+            plan.push((id, np, key));
         }
     }
     if plan.is_empty() {
         return Ok(json!({ "ids": [], "before": 0, "after": 0 }));
     }
-    let ids: Vec<NodeId> = plan.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<NodeId> = plan.iter().map(|(id, _, _)| *id).collect();
     s.edit("Smooth", |d, sel| {
-        for (id, np) in plan {
+        for (id, np, key) in plan {
             *path_mut(d, id)? = np;
             // The smoothed path has new anchors, so the old anchor and segment indices are
             // dropped and the path stays selected whole.
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |_| key);
         }
         Ok(())
     })?;

@@ -109,8 +109,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut gone: Vec<NodeId> = vec![];
         for (id, pieces) in plan {
             let selected = selected_ids.contains(&id);
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
+            sel.select_path_whole(id);
             let made = replace_with_pieces(d, &mut beside, id, pieces)?;
             // The pieces of a selected path are selected; what was not selected stays so.
             if made.is_empty() {

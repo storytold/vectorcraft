@@ -113,18 +113,33 @@ pub fn simplify_keep_shape(path: &PathData, tolerance: f64, protect_corners: boo
     if !(tolerance > 0.0 && tolerance.is_finite()) {
         return path.clone();
     }
-    PathData::new(path.subpaths.iter().map(|sp| Reducer::new(sp, protect_corners).run(tolerance)).collect())
+    PathData::new(path.subpaths.iter().map(|sp| Reducer::new(sp, protect_corners).run(tolerance).0).collect())
 }
 
 /// [`simplify_keep_shape`] on subpath `sp` where only the anchors `may_go` marks (one flag per
 /// anchor, by index) may go: what the Anchor Eraser Brush passes over. Open ends always stay. An
 /// infinite tolerance removes every marked anchor that can go.
 pub fn simplify_anchors_keep_shape(sp: &SubPath, tolerance: f64, may_go: &[bool]) -> SubPath {
-    if tolerance.is_nan() || tolerance <= 0.0 {
-        return sp.clone();
-    }
+    simplify_anchors_keep_shape_with_origin(sp, tolerance, may_go).0
+}
+
+/// Reduce `sp` and return the original index of each surviving anchor.
+pub fn simplify_anchors_keep_shape_with_origin(sp: &SubPath, tolerance: f64, may_go: &[bool]) -> (SubPath, Vec<usize>) {
     let mut r = Reducer::new(sp, false);
+    if tolerance.is_nan() || tolerance <= 0.0 {
+        return (r.cur, r.origin);
+    }
     r.kept = (0..sp.anchors.len()).map(|i| !may_go.get(i).copied().unwrap_or(false)).collect();
+    r.run(tolerance)
+}
+
+/// Reduce `sp` and return the original index of each surviving anchor, protecting sharp corners
+/// when requested. Invalid tolerances leave every anchor in place.
+pub fn simplify_keep_shape_with_origin(sp: &SubPath, tolerance: f64, protect_corners: bool) -> (SubPath, Vec<usize>) {
+    let r = Reducer::new(sp, protect_corners);
+    if !(tolerance > 0.0 && tolerance.is_finite()) {
+        return (r.cur, r.origin);
+    }
     r.run(tolerance)
 }
 
@@ -153,12 +168,12 @@ impl<'a> Reducer<'a> {
 
     /// Each pass removes the anchors whose removal strays least, no two side by side (so each
     /// segment measured is the one that results), until none can go.
-    fn run(mut self, tolerance: f64) -> SubPath {
+    fn run(mut self, tolerance: f64) -> (SubPath, Vec<usize>) {
         if self.cur.anchors.len() <= min_anchors(self.original) || !finite(self.original) {
-            return self.cur;
+            return (self.cur, self.origin);
         }
         while self.pass(tolerance) {}
-        self.cur
+        (self.cur, self.origin)
     }
 
     /// The original segments between original anchors `from` and `to`, round the end of a closed

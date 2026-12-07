@@ -493,8 +493,7 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             // anchors out again: anchors and segments selected on the old layout would name others,
             // or none.
             if star_relaid(old, new) {
-                sel.anchors.remove(id);
-                sel.segments.remove(id);
+                sel.select_path_whole(*id);
             }
         }
         for id in &ids {
@@ -521,7 +520,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(k) => k.clone(),
                 None => c.picked(partial.as_deref()),
             };
-            recut(path, live, partial, &picked, radius, kind);
+            let mut key = sel.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
+            recut(path, live, partial, &mut key, &picked, radius, kind);
+            sel.renumber_key_anchor(*id, |_| key);
         }
         // The snap to the pixel grid moves the patterns of a carried shape when the carry did.
         for id in &ids {
@@ -538,22 +539,53 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The anchor as drawn after an edit that stands for anchor `r` as drawn before it. `before` and
+/// `after` list, for each anchor as drawn (per subpath), the anchor of the uncut outline it comes
+/// from ([`LiveCorners::sources`]), and `k` is the outline anchor `r` comes from, numbered as after
+/// the edit. When that outline anchor is drawn with as many anchors as before, `r` keeps its place
+/// among them (the same end of a cut corner); otherwise it goes to the first of them. `None` when
+/// the outline anchor is not drawn after the edit.
+pub(in crate::cmd) fn same_corner_anchor(before: &[Vec<usize>], r: AnchorRef, after: &[Vec<usize>], k: usize) -> Option<AnchorRef> {
+    // The anchors drawn for `k` in the order the path runs through them: a corner cut at a closed
+    // subpath's start is drawn with its last anchor and its first, in that order.
+    fn drawn(sources: &[Vec<usize>], k: usize) -> Vec<AnchorRef> {
+        let mut out = vec![];
+        for (si, v) in sources.iter().enumerate() {
+            let n = v.len();
+            let at: Vec<usize> = (0..n).filter(|&ai| v[ai] == k).collect();
+            let from = at.iter().position(|&ai| v[(ai + n - 1) % n] != k).unwrap_or(0);
+            out.extend(at[from..].iter().chain(&at[..from]).map(|&ai| (si, ai)));
+        }
+        out
+    }
+    let was = drawn(before, *before.get(r.0)?.get(r.1)?);
+    let now = drawn(after, k);
+    let nth = was.iter().position(|a| *a == r)?;
+    if was.len() == now.len() { now.get(nth).copied() } else { now.first().copied() }
+}
+
 /// [`set_corners`] with the Direct-Selected corners (`partial`, the path's selected anchors)
-/// staying selected as they gain or lose anchors.
+/// staying selected as they gain or lose anchors, and the path's key anchor `key` moving to the
+/// anchor its corner is drawn with ([`same_corner_anchor`]).
 pub(in crate::cmd) fn recut(
     path: &mut PathData,
     live: &mut Option<Box<LiveShape>>,
     partial: Option<&mut BTreeSet<AnchorRef>>,
+    key: &mut Option<AnchorRef>,
     picked: &BTreeSet<usize>,
     radius: Option<f64>,
     kind: Option<CornerKind>,
 ) {
     let before = LiveCorners::new(path, live.as_deref()).map(|c| (partial.as_deref().map(|a| c.corners_of(a)), c.sources().to_vec()));
     set_corners(path, live, picked, radius, kind);
-    if let (Some(anchors), Some((Some(selected), layout))) = (partial, before)
+    if let Some((selected, layout)) = before
         && let Some(c) = LiveCorners::new(path, live.as_deref())
         && c.sources() != layout
     {
-        *anchors = c.anchors_of(&selected);
+        if let (Some(anchors), Some(selected)) = (partial, selected) {
+            *anchors = c.anchors_of(&selected);
+        }
+        // Cutting corners leaves the outline's anchors as they are numbered.
+        *key = key.and_then(|r| same_corner_anchor(&layout, r, c.sources(), *layout.get(r.0)?.get(r.1)?));
     }
 }

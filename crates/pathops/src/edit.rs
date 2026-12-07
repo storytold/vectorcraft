@@ -824,8 +824,11 @@ pub struct SimplifiedPart {
     pub path: PathData,
     /// The segments of the simplified runs, as (subpath, segment) in `path`.
     pub segments: BTreeSet<(usize, usize)>,
-    /// Where each anchor of the original path that is still there went: (subpath, anchor) in the
-    /// original → in `path`. Anchors inside a simplified run are gone; every other anchor is kept.
+    /// Where each surviving anchor of the original path goes: (subpath, anchor) in the original
+    /// maps to its place in `path`. Inside a partially simplified subpath, anchors within a
+    /// refitted run are gone; every other anchor is kept. A subpath simplified whole keeps its
+    /// open ends and anchors at exactly matching points, matched in order without sharing a new
+    /// anchor. An unchanged subpath keeps every anchor.
     pub anchors: BTreeMap<(usize, usize), (usize, usize)>,
 }
 
@@ -850,6 +853,7 @@ pub fn simplify_part(path: &PathData, segments: &BTreeSet<(usize, usize)>, opts:
             subpaths.push(sp.clone());
         } else if !picked.contains(&false) {
             if let Some(s) = simplify_subpath(sp, opts) {
+                anchors.extend(refitted_anchors(sp, &s).into_iter().enumerate().filter_map(|(ai, to)| to.map(|i| ((si, ai), (ni, i)))));
                 runs.extend((0..s.segment_count()).map(|i| (ni, i)));
                 subpaths.push(s);
             }
@@ -861,6 +865,63 @@ pub fn simplify_part(path: &PathData, segments: &BTreeSet<(usize, usize)>, opts:
         }
     }
     SimplifiedPart { path: PathData::new(subpaths), segments: runs, anchors }
+}
+
+/// The new index of each anchor after a subpath refit. An unchanged subpath keeps every index;
+/// otherwise open ends keep their places and other anchors match exact points in order, cyclically
+/// on closed subpaths. Each new anchor matches at most once.
+pub fn refitted_anchors(old: &SubPath, new: &SubPath) -> Vec<Option<usize>> {
+    if old == new {
+        return (0..old.anchors.len()).map(Some).collect();
+    }
+    let mut mapped = vec![None; old.anchors.len()];
+    if old.anchors.is_empty() || new.anchors.is_empty() {
+        return mapped;
+    }
+    let point = |p: Point| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits()];
+    let mut places: HashMap<[u64; 2], Vec<usize>> = HashMap::new();
+    for (i, anchor) in new.anchors.iter().enumerate().rev() {
+        places.entry(point(anchor.p)).or_default().push(i);
+    }
+    // Closed paths scan once around the loop, starting at the first surviving old anchor.
+    let rotation = if old.closed {
+        old.anchors.iter().find_map(|a| places.get(&point(a.p)).and_then(|v| v.last()).copied()).unwrap_or(0)
+    } else {
+        if let Some(first) = mapped.first_mut() {
+            *first = Some(0);
+        }
+        if old.anchors.len() > 1
+            && new.anchors.len() > 1
+            && let Some(last) = mapped.last_mut()
+        {
+            *last = Some(new.anchors.len() - 1);
+        }
+        0
+    };
+    places.clear();
+    let (start, end) = if old.closed { (0, new.anchors.len()) } else { (1, new.anchors.len().saturating_sub(1)) };
+    for offset in (start..end).rev() {
+        let i = (rotation + offset) % new.anchors.len();
+        if let Some(anchor) = new.anchors.get(i) {
+            places.entry(point(anchor.p)).or_default().push(offset);
+        }
+    }
+    let mut next = start;
+    let count = if old.closed { old.anchors.len() } else { old.anchors.len().saturating_sub(2) };
+    for (ai, anchor) in old.anchors.iter().enumerate().skip(start).take(count) {
+        let Some(indices) = places.get_mut(&point(anchor.p)) else { continue };
+        while let Some(offset) = indices.pop() {
+            let i = (rotation + offset) % new.anchors.len();
+            if offset >= next && new.anchors.get(i).is_some_and(|a| a.p == anchor.p) {
+                if let Some(at) = mapped.get_mut(ai) {
+                    *at = Some(i);
+                }
+                next = offset + 1;
+                break;
+            }
+        }
+    }
+    mapped
 }
 
 /// [`simplify_part`] for a subpath with some but not all segments `picked`: → (the subpath, the

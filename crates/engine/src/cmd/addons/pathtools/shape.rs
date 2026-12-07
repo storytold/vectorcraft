@@ -148,6 +148,18 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let scales = carry(&old, &shape).is_some_and(|xf| Scaling::factor(xf).is_some());
         let base = if scales { object::scaling(s, p) } else { Scaling::default() };
         let sc = Scaling { patterns: object::transform_patterns(s, p, &[id])?, ..base };
+        // A key anchor keeps its index when the shape's vertices keep their roles and layout.
+        let (was, now) = (old.path(), shape.path());
+        let stays = |(si, ai): (usize, usize)| {
+            let (Some(was), Some(now)) = (&was, &now) else { return false };
+            old.kind == shape.kind
+                && (!old.kind.counted() || old.count == shape.count)
+                && ((!old.sliced() && !shape.sliced()) || (old.slice_start == shape.slice_start && old.slice_end == shape.slice_end))
+                && (!old.kind.rounds() || (old.radius == 0.0) == (shape.radius == 0.0))
+                && was.subpaths.len() == now.subpaths.len()
+                && was.subpaths.iter().zip(&now.subpaths).all(|(a, b)| a.anchors.len() == b.anchors.len() && a.closed == b.closed)
+                && now.subpaths.get(si).is_some_and(|sp| ai < sp.anchors.len())
+        };
         s.edit(EDIT, |d, sel| {
             reshape(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &old, &shape, sc, C)?;
             if let Some((i, m, was)) = keep
@@ -165,6 +177,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |r| stays(r).then_some(r));
             Ok(())
         })?;
         // The numbers the edit committed (an object attached to a path is put back on it); none
