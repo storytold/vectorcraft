@@ -577,6 +577,17 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
                     )));
                 }
             }
+            // A force planned for another language is refused when a Silhouette machine of the
+            // generation does not take it.
+            let strongest = MACHINES
+                .iter()
+                .filter(|m| m.languages.contains(&Language::Silhouette(generation)))
+                .filter_map(|m| m.force.as_ref().map(|r| *r.end()))
+                .min()
+                .unwrap_or(0);
+            if let Some(force) = plan.job.operations.iter().filter_map(|o| o.settings.force).find(|f| !(1..=strongest).contains(f)) {
+                return Err(Error::Invalid(format!("the force {force} is outside 1 to {strongest}, the forces {} takes", plan.language.name())));
+            }
             let job = if inherited.is_some() {
                 let mut job = plan.job.clone();
                 for operation in &mut job.operations {

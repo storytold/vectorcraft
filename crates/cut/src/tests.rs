@@ -1055,6 +1055,21 @@ fn a_gpgl_plan_encoded_in_the_silhouette_dialect_keeps_its_speed() {
 }
 
 #[test]
+fn a_gpgl_force_past_what_silhouette_takes_is_refused() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let encode = |force: u32| {
+        let tooling = Tooling { force: Some(force), acceleration: Some(8), ..Tooling::default() };
+        let options = Options { language: Language::Gpgl, tooling, machine: machine("graphtec-fc9000-100"), ..Options::default() };
+        let mut plan = plan(&[&line], &options).unwrap();
+        plan.language = Language::Silhouette(Generation::Cameo4);
+        program(&plan).map(|p| p.0.transcript())
+    };
+    assert!(matches!(encode(48), Err(Error::Invalid(m)) if m.contains("force 48")));
+    let lines = encode(20).unwrap();
+    assert!(lines.iter().any(|l| l.starts_with("FX20")), "{lines:?}");
+}
+
+#[test]
 fn a_graphtec_machine_takes_only_its_own_speeds_forces_accelerations_and_conditions() {
     let sq = square(1, 0.0, 0.0, 10.0);
     let with = |id: &str, language: Language, tooling: Tooling| {
