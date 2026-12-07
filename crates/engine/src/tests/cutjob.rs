@@ -945,6 +945,31 @@ fn a_machine_sets_the_language_and_media_and_checks_the_tool() {
 }
 
 #[test]
+fn a_graphtec_machine_lists_its_tool_conditions_and_a_gpgl_job_sets_them() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let listed = s.execute("cut.machines", &json!({})).unwrap();
+    let ce = listed["machines"].as_array().unwrap().iter().find(|m| m["id"] == "graphtec-ce6000-60").unwrap().clone();
+    assert_eq!(ce["conditions"], 8);
+    assert_eq!(ce["acceleration"], json!([1, 3]));
+    assert_eq!(ce["speeds"].as_array().unwrap().last(), Some(&json!(64)));
+    let gpgl = listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == "gpgl").unwrap().clone();
+    assert_eq!((gpgl["setsAcceleration"].clone(), gpgl["setsCondition"].clone()), (json!(true), json!(true)));
+    let params = json!({
+        "ids": [l], "machine": "graphtec-ce6000-60", "language": "gpgl",
+        "toolCondition": 2, "toolSpeed": 40, "toolForce": 18, "toolAcceleration": 2,
+    });
+    let dry = s.execute("cut.dryRun", &params).unwrap();
+    assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J2"), json!("!140,2"), json!("*2,18,2")]);
+    // A speed the machine does not take, and a force without an acceleration, are refused.
+    for (key, value) in [("toolSpeed", json!(41)), ("toolAcceleration", Value::Null)] {
+        let mut p = params.clone();
+        p[key] = value;
+        assert!(s.execute("cut.dryRun", &p).is_err(), "{p}");
+    }
+}
+
+#[test]
 fn dry_run_gives_the_program_cut_export_writes_as_text_and_writes_nothing() {
     let mut s = session();
     let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);

@@ -169,6 +169,23 @@ fn choosing_a_machine_loads_its_tool_settings() {
 }
 
 #[test]
+fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("graphtec-ce8000-60"));
+    set(&mut app, "language", json!("gpgl"));
+    for (key, value) in [("toolCondition", 4), ("toolSpeed", 25), ("toolForce", 15), ("toolAcceleration", 2)] {
+        set(&mut app, key, json!(value));
+    }
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J4"), json!("!125,4"), json!("*2,15,4")], "{dry}");
+    assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], 4);
+    // HP-GL sets none of them: they are left out of its job.
+    set(&mut app, "language", json!("hpgl"));
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert_eq!(dry["transcript"][0], "IN;", "{dry}");
+}
+
+#[test]
 fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
     let mut app = opened();
     set(&mut app, "machine", json!("silhouette-cameo-4"));
