@@ -2858,7 +2858,7 @@ fn pickers_name_file_types_in_the_interface_language() {
 /// (context, English source) of the labels [`untranslated_report`] lists for a language without
 /// their rows: the file dialogs' filter names, the status bar's timings, New Document's preset
 /// name, the contributor tooltips, the gradient kind in a swatch's description, the printer mark
-/// styles and the label of the 3D gizmo's light.
+/// styles, the label of the 3D gizmo's light and Preflight's Screen output.
 const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("file-filter", "All readable files"),
     ("file-filter", "All placeable files"),
@@ -2886,4 +2886,5 @@ const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("mark-style", "Japanese"),
     ("", "Roman"),
     ("lighting", "Light"),
+    ("preflight-output", "Screen"),
 ];
