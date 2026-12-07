@@ -1175,6 +1175,79 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     compare(&mut app, "the Curvature tool", &same);
 }
 
+/// How many stroked lines in `shapes` reach further than four line widths and a point from their own points, as the
+/// frame tessellates them: a corner drawn as a miter spike.
+fn spikes(shapes: &[egui::Shape], ctx: &egui::Context) -> usize {
+    let options = ctx.tessellation_options(|options| *options);
+    let spiked = |shape: &egui::Shape| {
+        let egui::Shape::Path(path) = shape else { return false };
+        if path.stroke.width <= 0.0 || path.points.is_empty() {
+            return false;
+        }
+        let mut tessellator = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+        let reach = Rect::from_points(&path.points).expand(4.0 * path.stroke.width + 1.0);
+        mesh.vertices.iter().any(|vertex| !reach.contains(vertex.pos))
+    };
+    shapes.iter().filter(|shape| spiked(shape)).count()
+}
+
+// A closed path with a corner that turns back almost on itself (0.09°) is outlined without a spike: under the
+// Selection tool, with Direct Selection, with a segment selected, and with a path thickness set on the anchors layer.
+#[test]
+fn a_corner_that_turns_back_draws_no_spike_when_selected() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let sliver = id_of(&app.run("path.create", json!({"d": "M100 100 L300 100 L100 100.3 Z"})).unwrap());
+    let ctx = crate::testing::ui_context();
+    let check = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+        canvas_frame(app, &ctx, vec![]);
+        if let Some(marks) = app.canvas.selection_marks.as_mut() {
+            change(&mut marks.anchors);
+        }
+        let shapes = canvas_shapes(app, &ctx, false);
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Path(_))), "{case}: the outline is drawn");
+        assert_eq!(spikes(&shapes, &ctx), 0, "{case}: no line reaches past its corners");
+    };
+    let same = |_: &mut Anchors| {};
+    app.run("select.set", json!({"ids": [sliver.0]})).unwrap();
+    app.select_tool("selection");
+    check(&mut app, "the Selection tool", &same);
+    app.select_tool("directSelection");
+    check(&mut app, "Direct Selection", &same);
+    app.session.active_mut().unwrap().selection.segments.insert(sliver, [(0, 0)].into_iter().collect());
+    app.canvas.selection_marks = None;
+    check(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.canvas.selection_marks = None;
+    check(&mut app, "a path thickness", &|anchors| anchors.options.thickness = Some(3.0));
+}
+
+// Each selected path is stroked once, by the selection's outline: the anchors layer draws no second line over it.
+#[test]
+fn a_selected_path_is_outlined_once() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    // A triangle, so the bounding box does not trace it too.
+    let triangle = id_of(&app.run("path.create", json!({"d": "M100 100 L200 100 L150 200 Z"})).unwrap());
+    app.run("select.set", json!({"ids": [triangle.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        let shapes = canvas_shapes(&mut app, &ctx, false);
+        let view = app.canvas_view().unwrap();
+        let corners = [(100.0, 100.0), (200.0, 100.0), (150.0, 200.0)].map(|(x, y)| view.to_screen(Point::new(x, y)));
+        let traces = |shape: &&egui::Shape| {
+            let egui::Shape::Path(path) = shape else { return false };
+            path.stroke.width > 0.0 && corners.iter().all(|corner| path.points.iter().any(|p| p.distance(*corner) < 0.5))
+        };
+        assert_eq!(shapes.iter().filter(traces).count(), 1, "{tool}: one line traces the triangle");
+    }
+}
+
 // The canvas tessellates the anchor marks once and paints the kept mesh while nothing they show changes: frames that
 // change nothing tessellate none, and a new selection, a scroll of the view and a new zoom each tessellate them once.
 #[test]
