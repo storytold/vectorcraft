@@ -277,19 +277,16 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
-/// presents, and whether the Type tool edits text.
-fn gate_state(app: &VectorcraftApp) -> (bool, bool, bool) {
-    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3, app.session.tool_wants_text())
+/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, and whether the app
+/// presents.
+fn gate_state(app: &VectorcraftApp) -> (bool, bool) {
+    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3)
 }
 
-/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, only
-/// Presentation Mode's own toggle while presenting, and neither panels toggle while the Type tool edits text, where
-/// Tab types a tab. Workaround for craft-libs#4783: the framework also sends the Tab the Type tool keeps to the panels
-/// toggle. The craft-libs pin bump that includes #4783 removes the third rule.
-fn gate_open(&(blocked, presenting, typing): &(bool, bool, bool), command: &CommandRef) -> bool {
-    let panels_toggle = matches!(ChromeCommand::from_ref(command), Some(ChromeCommand::TogglePanels | ChromeCommand::TogglePanelsKeepTools));
-    !blocked && (!presenting || command.id == "view.presentation") && !(typing && panels_toggle)
+/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, and only
+/// Presentation Mode's own toggle while presenting.
+fn gate_open(&(blocked, presenting): &(bool, bool), command: &CommandRef) -> bool {
+    !blocked && (!presenting || command.id == "view.presentation")
 }
 
 /// [`gate_open`] for `command` in the app's state now.

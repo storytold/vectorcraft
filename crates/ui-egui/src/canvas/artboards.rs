@@ -61,13 +61,18 @@ pub(super) fn frames(app: &VectorcraftApp, st: &vectorcraft_engine::DocState, vi
         .collect()
 }
 
-/// A line round each artboard in Outline, the drop shadow in Preview, and no border in Overprint Preview (and
-/// Separations Preview, which turns it on).
-pub(super) fn border(outline: bool) -> PageBorder {
+/// Normal Preview respects Show Artboard Shadows. Other view modes keep their own border treatment.
+pub(super) fn border(app: &VectorcraftApp, outline: bool) -> PageBorder {
     if outline {
         PageBorder::Line
     } else if vectorcraft_render::proof::overprint_preview_on() {
         PageBorder::None
+    } else if !app.session.prefs.show_artboard_shadows
+        && !app.ui.view.pixel_preview
+        && !app.ui.view.trim_view
+        && vectorcraft_render::proof::active_proof().is_none()
+    {
+        PageBorder::Line
     } else {
         PageBorder::DropShadow
     }
@@ -108,8 +113,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let outline = view.outline;
     let list = frames(app, st, view, outline);
     // The pasteboard's colour is the canvas's (`Canvas::pasteboard`).
-    let out =
-        Pasteboard::new("Artboards", &list).border(border(outline)).artboard_edge(ArtboardEdge::Plain).shows_outside().show_at(ui, space.view.rect);
+    let out = Pasteboard::new("Artboards", &list)
+        .border(border(app, outline))
+        .artboard_edge(ArtboardEdge::Plain)
+        .shows_outside()
+        .show_at(ui, space.view.rect);
     match kind {
         BodyKind::Live => apply(app, &out),
         BodyKind::Pane => None,
