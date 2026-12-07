@@ -230,17 +230,26 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
     // A double root of the speed is where the curve pauses without turning back. Rounding can
     // split it into two roots whose points lie a hair apart along the line; the trace leaves
     // those out and keeps any two turns farther apart, or past either end by more than half the
-    // tolerance.
-    let (s_from, s_end) = (0.0_f64.min(s[s.len() - 1]), 0.0_f64.max(s[s.len() - 1]));
+    // tolerance. Each end is measured from its own point, so a turn just past `end` keeps its
+    // distance when `from` is far away and rounds coarsely. A cubic whose steps a, b and c give
+    // b² ≤ ac never turns back, so its two roots are rounding however far past an end they land.
+    let forward = if s[s.len() - 1] < 0.0 { -1.0 } else { 1.0 };
     let between = |p: Point| {
-        let at = (p - from).dot(along);
-        at >= s_from - tolerance / 2.0 && at <= s_end + tolerance / 2.0
+        let past_end = (p - end).dot(along) * forward;
+        let before_from = (p - from).dot(along) * forward;
+        past_end <= tolerance / 2.0 && before_from >= -tolerance / 2.0
+    };
+    let turns_back = match el {
+        PathEl::CurveTo(p1, p2, p3) => {
+            let (a, b, c) = ((p1 - from).dot(along), (p2 - p1).dot(along), (p3 - p2).dot(along));
+            b * b > a * c
+        }
+        PathEl::QuadTo(..) | PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => true,
     };
     if let [p, q] = trace[..]
         && end != from
         && (p - q).dot(along).abs() <= (length * 1e-9).min(tolerance / 2.0)
-        && between(p)
-        && between(q)
+        && (!turns_back || (between(p) && between(q)))
     {
         trace.clear();
     }

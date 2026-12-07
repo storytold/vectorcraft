@@ -188,8 +188,14 @@ fn a_straight_curve_with_coincident_ends_keeps_its_turns() {
 
 #[test]
 fn a_straight_curve_keeps_turns_at_large_coordinates() {
-    // The third turns back 16 pt past its end, where rounding gives both its turns one point.
-    for (start, p1, p2, end, reach) in [(-1e21, 1e14, 0.0, 0.0, 1.0), (0.0, 0.0, 1e154, 1.0, 1e153), (6.77e16, 1.00000161e17, 1e17, 1e17, 1e17)] {
+    // The third and fourth turn back 16 pt past their end, where rounding gives both turns one
+    // point; the fourth starts far enough away that its start rounds to steps of 131,072 pt.
+    for (start, p1, p2, end, reach) in [
+        (-1e21, 1e14, 0.0, 0.0, 1.0),
+        (0.0, 0.0, 1e154, 1.0, 1e153),
+        (6.77e16, 1.00000161e17, 1e17, 1e17, 1e17),
+        (-1e21, 1.00165e17, 9.99999999964e16, 1e17, 1e17),
+    ] {
         let mut cubic = BezPath::new();
         cubic.move_to((start, 0.0));
         cubic.curve_to((p1, 0.0), (p2, 0.0), (end, 0.0));
@@ -198,6 +204,15 @@ fn a_straight_curve_keeps_turns_at_large_coordinates() {
         assert!(lines[0].iter().any(|p| p.x > reach), "{lines:?}");
         assert_eq!(lines[0].last(), Some(&Point::new(end, 0.0)));
     }
+}
+
+#[test]
+fn a_straight_curve_that_never_turns_back_stays_one_line_at_large_coordinates() {
+    // Rounding puts both roots of this curve's speed 16 pt past its end, though it never turns.
+    let mut cubic = BezPath::new();
+    cubic.move_to((-1e21, 0.0));
+    cubic.curve_to((100016500000000000.0, 0.0), (99999999999727776.0, 0.0), (1e17, 0.0));
+    assert_eq!(collect::flatten(&cubic, 1.0, 2), Ok(vec![vec![Point::new(-1e21, 0.0), Point::new(1e17, 0.0)]]));
 }
 
 #[test]
