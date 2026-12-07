@@ -68,7 +68,7 @@ jobs:
         vectorcraft-ui-egui
         vectorcraft-ui-egui
         vectorcraft-engine
-        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask
+        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
         (rest)
       # The dependency cache also keeps the compiled workspace crates and their library and binary
       # test executables (not the integration tests' executables), so a pull request's build

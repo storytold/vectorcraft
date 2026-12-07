@@ -42,6 +42,7 @@ impl Session {
             cmd::settle_interaction(self)?;
         }
         let menu = self.menu.clone();
+        let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
@@ -177,7 +178,7 @@ impl Session {
                         Some(l) if *l.selection == before_sel => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
-                    st.push_undo(label.to_string(), before, selection);
+                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
                 }
                 Ok(v)
             }
@@ -469,8 +470,8 @@ impl Session {
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
-    /// again. Otherwise a tool drag starts from the document the command left and from its own
-    /// selection, without the objects the command removed, hid or locked. The preview that
+    /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
+    /// and a tool drag starts from that document and from its own selection, without the objects the command removed, hid or locked. The preview that
     /// Real-time Drawing showed is applied to it again. The warning or the error of that preview goes to
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
@@ -531,6 +532,7 @@ impl Session {
             }
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
+        let gradient_marks = self.gradient_marks();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -579,6 +581,7 @@ impl Session {
             return;
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
+        it.gradient_marks = gradient_marks;
         st.revision += 1;
         it.revision = st.revision;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
@@ -675,6 +678,7 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
+        let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
             return Ok(());
@@ -709,6 +713,7 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            gradient_marks,
             shown_stop: None,
         });
         Ok(())

@@ -187,6 +187,9 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,

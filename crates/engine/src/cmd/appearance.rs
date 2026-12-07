@@ -218,6 +218,16 @@ impl Session {
         (a.index < n.appearance.items.len()).then_some(a.index)
     }
 
+    /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
+    /// restored gradient mark was selected on. Nothing changes when the object has no such item.
+    pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
+        let Some(st) = self.active() else { return };
+        let objects = st.selection.subjects().to_vec();
+        if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
+        }
+    }
+
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {

@@ -422,11 +422,14 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
         })
         .collect();
     paths.push(vec![(10.0, 10.0), (35.0, 10.0), (35.0, 35.0), (10.0, 35.0), (10.0, 10.0)]);
+    // A ring around the far square, painted before it: both still wait when the picks run out.
+    paths.insert(0, vec![(4007.0, 10.0), (4030.0, 10.0), (4030.0, 35.0), (4007.0, 35.0), (4007.0, 10.0)]);
     let (ordered, warning) = order(paths.clone());
     assert_eq!(warning, Some(order::UNSORTED));
     assert_eq!(ordered.len(), paths.len());
     let at = |start: (f64, f64)| ordered.iter().position(|p| p[0] == start).unwrap();
     assert!(at((20.0, 20.0)) < at((10.0, 10.0)), "the square inside the ring is cut before it");
+    assert!(at((4010.0, 20.0)) < at((4007.0, 10.0)), "past the picks, the far square is cut before the ring painted first");
     // The nearest-first picks start at the near end of the row and run out before the far end;
     // from there the rest keep paint order, right to left.
     let far = at((20.0 + 399.0 * 10.0, 20.0));
@@ -480,6 +483,23 @@ fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
     assert!((plan.travel_length_in(Language::Gpgl) - opening(Language::Gpgl) - plan.travel_length_mm - closing).abs() < 1e-9);
     let more = opening(Language::Gpgl) + closing - opening(Language::Hpgl);
     assert!((plan.estimated_seconds(10.0, Language::Gpgl) - plan.estimated_seconds(10.0, Language::Hpgl) - more / 10.0).abs() < 1e-9);
+    // The Silhouette dialect parks the head with its last move, in 0.05 mm steps from the offsets,
+    // and adds the end feed as it is, a negative one included.
+    let silhouette = Language::Silhouette(Generation::Cameo4);
+    for end_feed in [4.0, -1.0] {
+        plan.job.end_feed_mm = end_feed;
+        let program = encoded(&plan, silhouette).0;
+        let last = program.split(|&b| b == 0x03).rfind(|c| c.starts_with(b"M")).unwrap();
+        let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
+        let (down, right) = last.split_once(',').unwrap();
+        let parked = (right.parse::<f64>().unwrap() / 20.0 - 2.0, down.parse::<f64>().unwrap() / 20.0 - 3.0);
+        let [from, to] = plan.closing_move(silhouette).unwrap();
+        assert!(near(from, end), "{from:?} {end:?}");
+        assert!(near(to, parked), "{end_feed} {to:?} {parked:?}");
+        let opening = plan.opening_move(silhouette).map_or(0.0, |[a, b]| dist(a, b));
+        let length = plan.travel_length_in(silhouette) - opening - plan.travel_length_mm;
+        assert!((length - dist(from, to)).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -493,20 +513,30 @@ fn travel_starts_where_each_program_starts_the_head() {
     let first = plan.toolpaths[0][0];
     // The first command after the set-up moves the head up from the program's origin, in the
     // language's units, which the first travel move must match.
-    let first_move = |language: Language, units_per_mm: f64| {
-        let program = String::from_utf8(encoded(&plan, language).0).unwrap();
+    let first_move = |plan: &Plan, language: Language, units_per_mm: f64| {
+        let program = String::from_utf8(encoded(plan, language).0).unwrap();
         let coords = program.split(['\n', '\x03']).find_map(|c| c.strip_prefix("PU").or_else(|| c.strip_prefix('M'))).unwrap();
         let (a, b) = coords.trim_end_matches(';').split_once(',').unwrap();
         a.parse::<f64>().unwrap().hypot(b.parse::<f64>().unwrap()) / units_per_mm
     };
-    for (language, units_per_mm) in [(Language::Hpgl, 40.0), (Language::Gpgl, 10.0)] {
+    let silhouette = Language::Silhouette(Generation::Cameo4);
+    for (language, units_per_mm) in [(Language::Hpgl, 40.0), (Language::Gpgl, 10.0), (silhouette, 20.0)] {
         let [from, to] = plan.opening_move(language).unwrap();
         assert!(near(to, first), "{language:?} {to:?} {first:?}");
         assert_eq!(plan.travel_in(language)[0], [from, to]);
-        let program = first_move(language, units_per_mm);
+        let program = first_move(&plan, language, units_per_mm);
         assert!((dist(from, to) - program).abs() < 1e-9, "{language:?} {from:?} {program}");
     }
     assert!((dist(plan.opening_move(Language::Hpgl).unwrap()[0], first) - 1000.0).abs() < 1e-9);
+    // A print-and-cut job starts the head at the first registration mark, which the Silhouette
+    // program measures from once the machine has found the marks: the square is 40 mm right of it
+    // and 50 mm down.
+    let sq = self::square(1, pt(50.0), pt(60.0), pt(10.0));
+    let marked = super::plan(&[&sq], &page_at(0.0, 0.0, MarkSystem::Silhouette)).unwrap();
+    let [from, to] = marked.opening_move(silhouette).unwrap();
+    assert!(near(to, (40.0, 50.0)), "{to:?}");
+    let program = first_move(&marked, silhouette, 20.0);
+    assert!((dist(from, to) - program).abs() < 1e-9, "{from:?} {program}");
 }
 
 #[test]
@@ -716,6 +746,209 @@ fn a_layout_past_the_machine_limits_is_refused() {
     assert!(matches!(plan(&[&sq], &passes), Err(Error::PastLimits(_))));
 }
 
+/// A4 portrait, mm.
+const A4: (f64, f64) = (210.0, 297.0);
+
+/// `mm` in points.
+fn pt(mm: f64) -> f64 {
+    mm / MM_PER_PT
+}
+
+#[test]
+fn registration_marks_lie_the_margin_in_from_the_page_edges() {
+    use marks::Mark;
+    let three = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.0).unwrap();
+    assert_eq!((three.origin_mm(), three.width_mm(), three.length_mm()), ((10.0, 10.0), 190.0, 277.0));
+    // A filled square at the top-left corner, corner marks top-right and bottom-left, arms inward.
+    assert_eq!(
+        three.marks(),
+        vec![
+            Mark::Square([10.0, 10.0, 15.0, 15.0]),
+            Mark::Corner([(180.0, 10.0), (200.0, 10.0), (200.0, 30.0)]),
+            Mark::Corner([(30.0, 287.0), (10.0, 287.0), (10.0, 267.0)]),
+        ]
+    );
+    let four = Marks::on_page(MarkSystem::SilhouetteFour, A4.0, A4.1, 10.0).unwrap();
+    let marks = four.marks();
+    assert_eq!(marks.len(), 4);
+    assert_eq!(marks[0], Mark::Corner([(30.0, 10.0), (10.0, 10.0), (10.0, 30.0)]));
+    assert_eq!(marks[3], Mark::Corner([(180.0, 287.0), (200.0, 287.0), (200.0, 267.0)]));
+    // Bad margins and pages too small for the marks are refused.
+    assert!(matches!(Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, -1.0), Err(Error::Invalid(_))));
+    assert!(matches!(Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 0.1), Err(Error::Invalid(_))));
+    assert!(Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 0.25).is_ok());
+    assert!(matches!(Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, f64::NAN), Err(Error::Invalid(_))));
+    assert!(matches!(Marks::on_page(MarkSystem::Silhouette, 60.0, A4.1, 10.0), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn marks_read_back_from_where_they_lie_follow_a_moved_mark() {
+    use marks::Mark;
+
+    for system in MarkSystem::ALL {
+        let placed = Marks::on_page(system, A4.0, A4.1, 12.0).unwrap();
+        let mut shapes = placed.marks();
+        shapes.reverse();
+        assert_eq!(Marks::from_marks(&shapes).unwrap(), placed, "{system:?}");
+    }
+    // The top-right mark moved 5 mm right: the marks span 5 mm more across.
+    let placed = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.0).unwrap();
+    let mut shapes = placed.marks();
+    if let Mark::Corner(pts) = &mut shapes[1] {
+        for p in pts {
+            p.0 += 5.0;
+        }
+    }
+    let moved = Marks::from_marks(&shapes).unwrap();
+    assert_eq!((moved.origin_mm(), moved.width_mm(), moved.length_mm()), ((10.0, 10.0), 195.0, 277.0));
+    // Two marks, or marks dragged on top of each other, are not registration marks.
+    assert!(matches!(Marks::from_marks(&shapes[..2]), Err(Error::Invalid(_))));
+    let piled = [shapes[0].clone(), shapes[0].clone(), shapes[0].clone()];
+    assert!(matches!(Marks::from_marks(&piled), Err(Error::Invalid(_))));
+    // Three of the four corners, without the square, match no mark system; nor does a square
+    // anywhere but the top-left, or a square among four marks.
+    let four = Marks::on_page(MarkSystem::SilhouetteFour, A4.0, A4.1, 10.0).unwrap().marks();
+    assert!(matches!(Marks::from_marks(&four[..3]), Err(Error::Invalid(_))));
+    let mut square_elsewhere = placed.marks();
+    square_elsewhere[0] = four[0].clone();
+    square_elsewhere[2] = Mark::Square([10.0, 282.0, 15.0, 287.0]);
+    assert!(matches!(Marks::from_marks(&square_elsewhere), Err(Error::Invalid(_))));
+    let mut four_with_square = four.clone();
+    four_with_square[0] = placed.marks()[0].clone();
+    assert!(matches!(Marks::from_marks(&four_with_square), Err(Error::Invalid(_))));
+    // Resizing or reversing a mark's arms no longer matches the printed mark system.
+    for (index, mark) in [
+        (0, Mark::Square([10.0, 10.0, 16.0, 15.0])),
+        (1, Mark::Corner([(185.0, 10.0), (200.0, 10.0), (200.0, 30.0)])),
+        (1, Mark::Corner([(220.0, 10.0), (200.0, 10.0), (200.0, -10.0)])),
+    ] {
+        let mut shapes = placed.marks();
+        shapes[index] = mark;
+        assert!(matches!(Marks::from_marks(&shapes), Err(Error::Invalid(_))));
+    }
+    // A mark moved out of line with the first is not where the machine searches for it: the
+    // top-right mark 5 mm down, the bottom-left 5 mm right, or a fourth mark 5 mm up.
+    for (index, mark) in
+        [(1, Mark::Corner([(180.0, 15.0), (200.0, 15.0), (200.0, 35.0)])), (2, Mark::Corner([(35.0, 287.0), (15.0, 287.0), (15.0, 267.0)]))]
+    {
+        let mut shapes = placed.marks();
+        shapes[index] = mark;
+        let refused = Marks::from_marks(&shapes);
+        assert!(matches!(&refused, Err(Error::Invalid(m)) if m.contains("out of line")), "{refused:?}");
+    }
+    let mut lifted = four.clone();
+    lifted[3] = Mark::Corner([(180.0, 282.0), (200.0, 282.0), (200.0, 262.0)]);
+    let refused = Marks::from_marks(&lifted);
+    assert!(matches!(&refused, Err(Error::Invalid(m)) if m.contains("out of line")), "{refused:?}");
+}
+
+/// Print-and-cut options for an A4 page at (`x`, `y`) points with 10 mm marks of `system`.
+fn page_at(x: f64, y: f64, system: MarkSystem) -> Options {
+    let marks = Marks::on_page(system, A4.0, A4.1, 10.0).unwrap();
+    Options { print_and_cut: Some(PrintAndCut { page_origin_pt: (x, y), marks }), ..Options::default() }
+}
+
+#[test]
+fn a_print_and_cut_job_cuts_the_art_where_it_lies_measured_from_the_first_mark() {
+    // A 10 mm square 50 mm right and 60 mm down the page, on a page that starts at (100, 200) pt.
+    let sq = square(1, 100.0 + pt(50.0), 200.0 + pt(60.0), pt(10.0));
+    let plan = plan(&[&sq], &page_at(100.0, 200.0, MarkSystem::Silhouette)).unwrap();
+    let reg = plan.job.registration.unwrap();
+    assert_eq!((reg.origin_right_mm, reg.origin_down_mm, reg.width_mm, reg.length_mm), (10.0, 10.0, 190.0, 277.0));
+    assert!(reg.search && !reg.quad);
+    // The machine measures from the first mark, 10 mm in from the page's corner.
+    let start = plan.toolpaths[0][0];
+    assert!(near(start, (40.0, 50.0)), "{start:?}");
+    assert!(near((plan.bounds_mm[0], plan.bounds_mm[1]), (40.0, 50.0)), "{:?}", plan.bounds_mm);
+    // The preview draws the toolpath over the art.
+    let back = plan.to_document * Point::new(start.0, start.1);
+    assert!((back - Point::new(100.0 + pt(50.0), 200.0 + pt(60.0))).hypot() < 1e-9, "{back:?}");
+    let four = super::plan(&[&sq], &page_at(100.0, 200.0, MarkSystem::SilhouetteFour)).unwrap();
+    assert!(four.job.registration.is_some_and(|r| r.quad));
+}
+
+#[test]
+fn a_print_and_cut_job_refuses_art_outside_the_marks_and_a_layout() {
+    // 5 mm in from the page's left edge: left of the marks.
+    let outside = square(1, pt(5.0), pt(50.0), pt(10.0));
+    assert!(matches!(plan(&[&outside], &page_at(0.0, 0.0, MarkSystem::Silhouette)), Err(Error::PastLimits(_))));
+    let inside = square(1, pt(50.0), pt(50.0), pt(10.0));
+    let scaled = Options { layout: Layout { scale: 2.0, ..Layout::default() }, ..page_at(0.0, 0.0, MarkSystem::Silhouette) };
+    assert!(matches!(plan(&[&inside], &scaled), Err(Error::Invalid(_))));
+    assert!(plan(&[&inside], &page_at(0.0, 0.0, MarkSystem::Silhouette)).is_ok());
+    // The art fits 100 mm media, but the marks' strokes reach 200.25 mm across and 287.25 mm down.
+    let media = |w: f64, l: f64| Options {
+        limits: Limits { media_width_mm: Some(w), media_length_mm: Some(l), ..Limits::default() },
+        ..page_at(0.0, 0.0, MarkSystem::Silhouette)
+    };
+    assert!(matches!(plan(&[&inside], &media(100.0, 300.0)), Err(Error::PastLimits(_))));
+    assert!(matches!(plan(&[&inside], &media(210.0, 100.0)), Err(Error::PastLimits(_))));
+    assert!(matches!(plan(&[&inside], &media(200.0, 297.0)), Err(Error::PastLimits(_))));
+    assert!(matches!(plan(&[&inside], &media(210.0, 287.0)), Err(Error::PastLimits(_))));
+    assert!(plan(&[&inside], &media(200.25, 287.25)).is_ok());
+    assert!(plan(&[&inside], &media(210.0, 297.0)).is_ok());
+}
+
+#[test]
+fn a_marked_silhouette_plan_refuses_media_whose_cutting_region_ends_short_of_the_marks() {
+    // The right mark's stroke reaches 190.26 mm across a page 200.01 mm wide.
+    let marks = Marks::on_page(MarkSystem::Silhouette, 200.01, A4.1, 10.0).unwrap();
+    let inside = square(1, pt(50.0), pt(50.0), pt(10.0));
+    let options = |width: f64| Options {
+        language: Language::Silhouette(Generation::Cameo4),
+        limits: Limits { media_width_mm: Some(width), ..Limits::default() },
+        print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }),
+        ..Options::default()
+    };
+    // 190.27 mm of media rounds to a 190.25 mm region: the plan, and so the preview, refuses it.
+    let short = plan(&[&inside], &options(190.27));
+    assert!(matches!(&short, Err(Error::PastLimits(m)) if m.contains("cutting region")), "{short:?}");
+    let fits = plan(&[&inside], &options(190.30)).unwrap();
+    assert!(encode(&fits).is_ok());
+}
+
+#[test]
+fn the_silhouette_program_searches_for_the_marks_and_waits_before_the_cut() {
+    let sq = square(1, pt(50.0), pt(60.0), pt(10.0));
+    let silhouette = Language::Silhouette(Generation::Cameo4);
+    let plan = plan(&[&sq], &page_at(0.0, 0.0, MarkSystem::Silhouette)).unwrap();
+    let marked = program(&Plan { language: silhouette, ..plan.clone() }).unwrap().0;
+    let at = wait_at_byte(&marked).unwrap();
+    let bytes = marked.to_stream();
+    let (before, after) = bytes.split_at(at);
+    let before = String::from_utf8_lossy(before);
+    // The announced region reaches the marks on the page, not just the cut from the first mark.
+    let area = before.split('\x03').find_map(|c| c.strip_prefix('Z')).unwrap();
+    let (down, right) = area.split_once(',').unwrap();
+    let down = down.parse::<f64>().unwrap() * 0.05;
+    let right = right.parse::<f64>().unwrap() * 0.05;
+    let marks = plan.marks.unwrap();
+    assert!(right >= marks.extent()[2], "{area}");
+    assert!(down >= marks.extent()[3], "{area}");
+    // An automatic three-mark search of the marks' span, 0.05 mm steps, ending the first part.
+    assert!(before.ends_with("TB123,5540,3800,0,0\x03"), "{before:?}");
+    // The cut comes after the search: the square's first corner, 40 mm right and 50 mm down the marks.
+    let after = String::from_utf8_lossy(after);
+    assert!(!after.contains("TB12"), "{after:?}");
+    assert!(after.contains("M1000,800\x03"), "{after:?}");
+    // No cutting command goes to the machine before the search, and the cut follows it.
+    let cuts = |s: &str| s.split('\x03').filter(|c| c.starts_with('D') || c.starts_with("BZ")).count();
+    assert_eq!(cuts(&before), 0, "{before:?}");
+    assert!(cuts(&after) > 0, "{after:?}");
+    // Four marks search with the four-mark command.
+    let four = super::plan(&[&sq], &page_at(0.0, 0.0, MarkSystem::SilhouetteFour)).unwrap();
+    assert!(String::from_utf8_lossy(&encoded(&four, silhouette).0).contains("TB124,"));
+    // Without marks the program has no search and no wait.
+    let plain = super::plan(&[&sq], &Options::default()).unwrap();
+    let unmarked = program(&Plan { language: silhouette, ..plain }).unwrap().0;
+    assert_eq!(wait_at_byte(&unmarked), None);
+    assert!(!String::from_utf8_lossy(&unmarked.to_stream()).contains("TB12"));
+    // HP-GL and plain GP-GL have no search command: a job with marks is refused in them.
+    for language in [Language::Hpgl, Language::Gpgl] {
+        assert!(matches!(encode(&Plan { language, ..plan.clone() }), Err(Error::Invalid(_))), "{language:?}");
+    }
+}
+
 #[test]
 fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     let pt = |mm: f64| mm / MM_PER_PT;
@@ -749,6 +982,97 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     assert!(matches!(export(&along(1.025), length(1.025), silhouette), Err(Error::PastLimits(_))));
     // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
     assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
+    // The Silhouette dialect rounds across as it rounds along the feed.
+    assert!(matches!(export(&across(1.08), width(1.08), silhouette), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.06), width(1.06), silhouette).is_ok());
+}
+
+#[test]
+fn marks_read_with_their_stroke_widths_reach_as_far_as_the_strokes() {
+    let placed = Marks::on_page(MarkSystem::SilhouetteFour, A4.0, A4.1, 10.0).unwrap();
+    let shapes = placed.marks();
+    assert_eq!(Marks::from_stroked_marks(&shapes, &[0.5; 4]).unwrap(), placed);
+    let wider = Marks::from_stroked_marks(&shapes, &[0.5, 0.5, 0.5, 0.508]).unwrap();
+    assert!((wider.extent()[2] - placed.extent()[2] - 0.004).abs() < 1e-9, "{:?}", wider.extent());
+    assert_eq!((wider.origin_mm(), wider.width_mm(), wider.length_mm()), (placed.origin_mm(), placed.width_mm(), placed.length_mm()));
+    assert!(matches!(Marks::from_stroked_marks(&shapes, &[0.5; 3]), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn toolpaths_past_the_point_limit_with_passes_and_overcut_are_refused_before_they_are_made() {
+    // 100,000 points in a zigzag: every corner is sharp, so an overcut adds two points at each.
+    let zigzag: Vec<(f64, f64)> = (0..100_000).map(|i| (f64::from(i) * 0.1, f64::from(i % 2))).collect();
+    let line = poly(1, &zigzag, false);
+    // 5 mm in from the media's corner, so the overcut past the top corners stays on the media.
+    let layout = Layout { position_mm: (5.0, 5.0), ..Layout::default() };
+    let with = |passes: u8, overcut_mm: f64| plan(&[&line], &Options { passes, overcut_mm, layout, ..Options::default() });
+    // Ten passes of the plain path hold a million points: a job with several passes is still taken.
+    let ten = with(10, 0.0).unwrap();
+    assert_eq!(ten.toolpaths.iter().map(Vec::len).sum::<usize>(), 1_000_000);
+    // With the overcut each pass holds about 300,000 points: ten of them pass the limit.
+    assert_eq!(with(10, 0.5), Err(Error::TooManyToolpathPoints));
+    assert!(with(6, 0.5).is_ok());
+}
+
+#[test]
+fn the_silhouette_region_taken_from_the_marks_is_rounded_out_to_reach_them() {
+    // On A4 with a 10.03 mm margin, the top-right corner's stroke reaches 200.22 mm across.
+    let marks = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.03).unwrap();
+    let options = Options { print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }), ..Options::default() };
+    let sq = square(1, pt(50.0), pt(60.0), pt(10.0));
+    let silhouette = Language::Silhouette(Generation::Cameo4);
+    let plan = plan(&[&sq], &options).unwrap();
+    let bytes = encoded(&plan, silhouette).0;
+    let program = String::from_utf8_lossy(&bytes);
+    let area = program.split('\x03').find_map(|c| c.strip_prefix('Z')).unwrap();
+    let (down, right) = area.split_once(',').unwrap();
+    let (down, right) = (down.parse::<f64>().unwrap(), right.parse::<f64>().unwrap());
+    assert!(right * 0.05 >= marks.extent()[2] && down * 0.05 >= marks.extent()[3], "{area} for {:?}", marks.extent());
+    assert_eq!(right, 4005.0, "{area}");
+    // A media width given is announced as it is.
+    let given = Options { limits: Limits { media_width_mm: Some(201.0), ..Limits::default() }, ..options };
+    let bytes = encoded(&super::plan(&[&sq], &given).unwrap(), silhouette).0;
+    let program = String::from_utf8_lossy(&bytes);
+    let area = program.split('\x03').find_map(|c| c.strip_prefix('Z')).unwrap();
+    assert!(area.ends_with(",4020"), "{area}");
+}
+
+#[test]
+fn a_media_size_that_rounds_short_of_the_marks_is_refused() {
+    // The top-right corner's stroke reaches 200.22 mm across: a 200.22 mm media width fits it, but
+    // the region announced in 0.05 mm steps would end at 200.20 mm.
+    let marks = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.03).unwrap();
+    let sq = square(1, pt(50.0), pt(60.0), pt(10.0));
+    let with = |width: f64, length: f64| {
+        let limits = Limits { media_width_mm: Some(width), media_length_mm: Some(length), ..Limits::default() };
+        let language = Language::Silhouette(Generation::Cameo4);
+        let options = Options { print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }), limits, language, ..Options::default() };
+        plan(&[&sq], &options).and_then(|plan| encode(&plan))
+    };
+    let [_, _, right, down] = marks.extent();
+    assert!(matches!(with(right, 300.0), Err(Error::PastLimits(e)) if e.contains("across") && e.contains("200.25")));
+    assert!(matches!(with(220.0, down), Err(Error::PastLimits(e)) if e.contains("along the feed")));
+    // A media size on the step that reaches the marks is taken.
+    assert!(with(200.25, 300.0).is_ok());
+}
+
+#[test]
+fn marks_read_back_a_rounding_error_short_of_the_least_span_are_taken() {
+    let placed = Marks::on_page(MarkSystem::Silhouette, 61.0, 61.0, 10.0).unwrap();
+    let short = |by: f64| {
+        let mut shapes = placed.marks();
+        for mark in &mut shapes[1..] {
+            if let marks::Mark::Corner(pts) = mark {
+                for p in pts.iter_mut() {
+                    p.0 -= by;
+                    p.1 -= by;
+                }
+            }
+        }
+        Marks::from_marks(&shapes)
+    };
+    assert!(short(1e-14).is_ok());
+    assert!(matches!(short(0.001), Err(Error::Invalid(_))));
 }
 
 #[test]

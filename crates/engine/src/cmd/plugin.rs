@@ -1007,6 +1007,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Object"], "Distribute"),
     (&["Object"], "Lock"),
     (&["Object"], "Hide"),
+    (&["Object"], "Cutting"),
     (&["Object"], "Slice"),
     (&["Object"], "Path"),
     (&["Object"], "Shape"),
