@@ -257,6 +257,7 @@ fn the_logger_filters_records_and_writes_them_to_the_attached_file() {
 
 /// After a graphics fallback restart, the run that failed keeps its log as `vectorcraft.1.log`
 /// (`docs/development.md`), even while it still runs beside the new one (Windows).
+#[cfg(feature = "wgpu")]
 #[test]
 fn a_restart_moves_the_failed_runs_log_to_the_first_previous_log() {
     use log::Log;
@@ -264,9 +265,13 @@ fn a_restart_moves_the_failed_runs_log_to_the_first_previous_log() {
     let failed = AppLogger::new(NAMES, Filter::parse("info"), false);
     failed.attach_dir(&dir).expect("attach");
     failed.log(&log::Record::builder().level(log::Level::Warn).target("vectorcraft::gpu").args(format_args!("the window failed")).build());
-    hand_over_from(&failed);
+    // The replacement starts from inside the launch, while the failed run still holds its log.
     let next = AppLogger::new(NAMES, Filter::parse("info"), false);
-    assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join("vectorcraft.log"));
+    let started = crate::gpu::restart_with("", false, Some(&failed), |_| {
+        assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join("vectorcraft.log"));
+        Ok(())
+    });
+    assert!(started.is_ok(), "{started:?}");
     let previous = read(&dir.join("vectorcraft.1.log"));
     assert!(previous.contains("vectorcraft::gpu: the window failed"), "{previous}");
     drop((failed, next));
@@ -275,13 +280,14 @@ fn a_restart_moves_the_failed_runs_log_to_the_first_previous_log() {
 
 /// When the restart fails to start, the run that goes on keeps `vectorcraft.log`: the next start
 /// writes `vectorcraft-<pid>.log` beside it.
+#[cfg(feature = "wgpu")]
 #[test]
 fn a_failed_restart_keeps_the_live_log() {
     let dir = temp_dir("failed-restart");
     let failed = AppLogger::new(NAMES, Filter::parse("info"), false);
     failed.attach_dir(&dir).expect("attach");
-    hand_over_from(&failed);
-    take_back_from(&failed);
+    let started = crate::gpu::restart_with("", false, Some(&failed), |_| Err(std::io::Error::other("no executable")));
+    assert!(started.is_err());
     let next = AppLogger::new(NAMES, Filter::parse("info"), false);
     assert_eq!(next.attach_dir(&dir).expect("attach again"), dir.join(format!("vectorcraft-{}.log", std::process::id())));
     assert!(!dir.join("vectorcraft.1.log").exists(), "the live log stays in place");

@@ -1135,24 +1135,42 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
 /// its files mounted), and this returns only on failure; on Windows it starts beside this one,
 /// which then exits.
 fn restart(skip: &str, software: bool) -> std::io::Result<()> {
+    restart_with(skip, software, crate::logging::installed(), |c| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            Err(c.exec())
+        }
+        #[cfg(not(unix))]
+        {
+            c.spawn().map(|_| ())
+        }
+    })
+}
+
+/// [`restart`] with `logger` (the installed one, if any) and `launch`, which starts `c`.
+pub(crate) fn restart_with(
+    skip: &str,
+    software: bool,
+    logger: Option<&craft::platform::logs::AppLogger>,
+    launch: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     log::logger().flush();
     let mut c = std::process::Command::new(std::env::current_exe()?);
     // The new app moves this run's log to `vectorcraft.1.log` (`docs/development.md`).
-    crate::logging::hand_over();
+    if let Some(logger) = logger {
+        crate::logging::hand_over_from(logger);
+    }
     c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
     if software {
         c.envs(fallback_env().iter().copied());
     }
-    #[cfg(unix)]
-    let started = {
-        use std::os::unix::process::CommandExt as _;
-        Err(c.exec())
-    };
-    #[cfg(not(unix))]
-    let started = c.spawn().map(|_| ());
-    if started.is_err() {
+    let started = launch(&mut c);
+    if started.is_err()
+        && let Some(logger) = logger
+    {
         // This run goes on writing its log: keep the next start from moving it away.
-        crate::logging::take_back();
+        crate::logging::take_back_from(logger);
     }
     started
 }

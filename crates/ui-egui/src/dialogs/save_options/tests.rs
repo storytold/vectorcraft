@@ -514,10 +514,12 @@ fn eps_save_transparency_follows_the_color_preview() {
 }
 
 /// The open dialog's labelled controls with their bounds, as a screen reader is told them, after a few frames of a
-/// 1440x900 window.
+/// 1440x900 window. Text fields are left out: the Range field carries the Range choice's name, and the nodes come in
+/// no fixed order, so a lookup by name could return the field.
 fn labelled_controls(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
     accessible_nodes(app)
         .iter()
+        .filter(|(_, node)| node.role() != egui::accesskit::Role::TextInput)
         .filter_map(|(_, node)| {
             let b = node.bounds()?;
             Some((node.label()?.to_string(), egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))))

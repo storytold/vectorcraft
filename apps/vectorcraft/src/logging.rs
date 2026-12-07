@@ -23,7 +23,7 @@ pub use craft::platform::logs::timestamp;
 /// `warn,vectorcraft*=info` when `RUST_LOG` is unset or blank.
 pub const NAMES: LogNames = LogNames::new("vectorcraft");
 
-/// The logger [`install`] installed, for [`hand_over`].
+/// The logger [`install`] installed, for [`installed`].
 static INSTALLED: OnceLock<&'static AppLogger> = OnceLock::new();
 
 /// Install the logger; `None` when another logger was installed first. Call
@@ -35,31 +35,24 @@ pub fn install() -> Option<&'static AppLogger> {
     Some(logger)
 }
 
-/// Before the app starts again in this one's place (`gpu::restart`): the new instance moves this
-/// run's log to `vectorcraft.1.log` instead of writing `vectorcraft-<pid>.log` beside it, which on
-/// Windows, where it starts beside this one, it would otherwise do. No-op without a logger.
-pub fn hand_over() {
-    if let Some(logger) = INSTALLED.get() {
-        hand_over_from(logger);
-    }
+/// The logger [`install`] installed, if any.
+#[cfg(feature = "wgpu")]
+pub fn installed() -> Option<&'static AppLogger> {
+    INSTALLED.get().copied()
 }
 
-/// [`hand_over`] for `logger`.
-fn hand_over_from(logger: &AppLogger) {
+/// Before the app starts again in this one's place (`gpu::restart`): the new instance moves this
+/// run's log to `vectorcraft.1.log` instead of writing `vectorcraft-<pid>.log` beside it, which on
+/// Windows, where it starts beside this one, it would otherwise do.
+#[cfg(feature = "wgpu")]
+pub(crate) fn hand_over_from(logger: &AppLogger) {
     logger.hand_over();
 }
 
-/// Starting the app again after [`hand_over`] failed: lock `vectorcraft.log` again, so the next
-/// start writes `vectorcraft-<pid>.log` instead of moving this run's live log away. No-op without
-/// a logger.
-pub fn take_back() {
-    if let Some(logger) = INSTALLED.get() {
-        take_back_from(logger);
-    }
-}
-
-/// [`take_back`] for `logger`.
-fn take_back_from(logger: &AppLogger) {
+/// Starting the app again after [`hand_over_from`] failed: lock `vectorcraft.log` again, so the
+/// next start writes `vectorcraft-<pid>.log` instead of moving this run's live log away.
+#[cfg(feature = "wgpu")]
+pub(crate) fn take_back_from(logger: &AppLogger) {
     if !logger.take_back() {
         log::warn!("another instance took the log over; the next start moves this run's log to vectorcraft.1.log");
     }
