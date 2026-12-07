@@ -709,13 +709,16 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 
 /// Keep `full` (a file's pixels) as image `key` of `d`, unless pixels are there already; a
 /// preview there is kept, and a linked image gets the one `full` carries ([`readable`] makes it
-/// when the file is read). Nothing is decoded here.
+/// when the file is read). A linked image's preview keeps the file's clipping path
+/// ([`fileio::preview_with_clip`]), a preview kept from a document saved without it included.
+/// Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
     let blob = match d.images.get(key) {
         Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
         old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
     };
+    let blob = if linked { fileio::preview_with_clip(blob) } else { blob };
     d.images.insert(key.to_string(), blob);
 }
 
@@ -837,9 +840,10 @@ type FileClip = (PathData, FillRule);
 
 /// The clipping path the file of image content `blob` draws it through, in its pixel space, as it
 /// was kept when the file was read: a DCS file's ([`ImageBlob::separated_clip`]) or a PSD or PSB
-/// file's ([`fileio::image_clip`]).
+/// file's ([`fileio::image_clip`]). While `blob` is a saved preview, the path is the one it keeps
+/// ([`fileio::preview_with_clip`]).
 fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
-    if let Some(path) = blob.separated_clip() {
+    if let Some(path) = blob.separated_clip().or_else(|| fileio::preview_dcs_clip(blob)) {
         return Some((path, FillRule::NonZero));
     }
     fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd))

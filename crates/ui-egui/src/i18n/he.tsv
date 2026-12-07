@@ -3207,10 +3207,10 @@ digits	Malayalam	מליאלאם
 	Stops the Pen tool from deleting the anchor you click on a selected path, or adding one where you click its segment.	מונע מכלי העט למחוק נקודת עוגן בלחיצה עליה בנתיב נבחר, או להוסיף נקודה בלחיצה על המקטע שלו.
 	Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on.	כלי ציור מציגים סמן כוונת צלב במקום הסמל שלהם; מקש Caps Lock עושה זאת כל עוד הוא פועל.
 	Shows a tip when the pointer rests on a button or field that has one.	מציג טיפ כאשר הסמן נח על לחצן או שדה שיש להם טיפ.
-	Shows a warning before a script you choose runs.	מציג אזהרה לפני הפעלת סקריפט שבחרת.
+	Shows a warning before a script you choose runs.	מציג אזהרה לפני הפעלת סקריפט שנבחר.
 	Smooths the edges of artwork on the canvas.	מחליק את הקצוות של הגרפיקה על משטח העבודה.
 	Select › Same › Fill Color, Stroke Color and Fill & Stroke match only the same tint of a global or spot swatch, not any tint of it.	בחירה › זהה › צבע מילוי, צבע קו מתאר ומילוי וקו מתאר מתאימים רק לאותו גוון בהיר של דוגמית צבע גלובלית או דוגמית ספוט, ולא לכל גוון שלה.
-	Shows the Home screen when no document is open; off, the window stays empty until you click Home.	מציג את מסך הבית כשאין מסמך פתוח; כשהאפשרות כבויה, החלון נשאר ריק עד שתלחץ על מסך הבית.
+	Shows the Home screen when no document is open; off, the window stays empty until you click Home.	מציג את מסך הבית כשאין מסמך פתוח; כשהאפשרות כבויה, החלון נשאר ריק עד ללחיצה על מסך הבית.
 	Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.	מודד אובייקטים יחד עם קווי המתאר שלהם ואפקטים משני-צורה עבור גודל, מיקום ויישור; צללים, זוהרים וטשטושים אינם נמדדים.
 	At 100% zoom, one inch of the document takes 96 screen points instead of 72.	בתקריב של 100%, אינץ' אחד של המסמך תופס 96 נקודות מסך במקום 72.
 	Double-clicking a group, path or image with the Selection tool opens it in isolation mode.	לחיצה כפולה על קבוצה, נתיב או תמונה באמצעות כלי הבחירה פותחת אותם במצב בידוד.
@@ -4716,9 +4716,9 @@ theme	Appearance	מראה
 	A Script Is Running	סקריפט פועל
 	Script Alert	התראת סקריפט
 	Script File Access	גישת סקריפט לקבצים
-	The script asks to read a file you choose.	הסקריפט מבקש לקרוא קובץ שתבחר.
-	The script asks to read and write a file you choose.	הסקריפט מבקש לקרוא ולכתוב קובץ שתבחר.
-	The script asks to read and write a folder you choose, with everything in it.	הסקריפט מבקש לקרוא ולכתוב תיקייה שתבחר, על כל תכולתה.
+	The script asks to read a file you choose.	הסקריפט מבקש לקרוא קובץ שייבחר.
+	The script asks to read and write a file you choose.	הסקריפט מבקש לקרוא ולכתוב קובץ שייבחר.
+	The script asks to read and write a folder you choose, with everything in it.	הסקריפט מבקש לקרוא ולכתוב תיקייה שתיבחר, על כל תכולתה.
 	Allow Once	אישור חד-פעמי
 	Always Allow This Script	מתן אישור קבוע לסקריפט זה
 	Deny	דחייה
