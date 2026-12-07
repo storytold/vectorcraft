@@ -720,6 +720,38 @@ fn a_settings_object_keeps_the_options_it_leaves_out() {
     }
 }
 
+/// The Save PDF key, fields and values in docs/control-protocol.md that the test's requests use.
+const CONTROL_PDF: [&str; 4] =
+    ["Save PDF dialog (`pdf-export`", "`artboards` (`all` or `range`) and `range`", "`section` (`general`, `compression`, `marks`", "`bleedLinked`"];
+
+#[test]
+fn the_documented_artboards_section_and_bleed_link_fields_set_save_pdf() {
+    let doc = include_str!("../../../../../docs/control-protocol.md").split_whitespace().collect::<Vec<_>>().join(" ");
+    for name in CONTROL_PDF {
+        assert!(doc.contains(name), "docs/control-protocol.md: missing {name}; the test's requests must be updated with the docs");
+    }
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "Uneven", "bleed": {"useDocument": false, "top": 3, "bottom": 5, "left": 7, "right": 9}})).unwrap();
+    app.run("ui.savePdfDialog", json!({"preset": "Uneven"})).unwrap();
+    let before = bleed_sides(&app);
+    assert_eq!(before, [3.0, 5.0, 7.0, 9.0].map(Value::from));
+    assert_eq!(fget(&app, "bleed.useDocument"), false);
+    assert_eq!(fget(&app, "bleedLinked"), false);
+    for (field, value) in [("artboards", json!("range")), ("range", json!("1,3")), ("section", json!("marks")), ("bleedLinked", json!(true))] {
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["ok"], true, "ui.dialog.set {field} {value} is refused: {r}");
+    }
+    assert!(bleed_sides(&app).iter().all(|side| side == &before[0]), "linking gives every side the top value");
+    let ctx = app.ui_ctx.clone().unwrap();
+    let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Save PDF is listed");
+    assert_eq!(listed["key"], PDF_KEY, "{listed}");
+    let f = &listed["fields"];
+    assert_eq!(
+        (f["artboards"].clone(), f["range"].clone(), f["section"].clone(), f["bleedLinked"].clone()),
+        (json!("range"), json!("1,3"), json!("marks"), json!(true))
+    );
+}
+
 /// A dialog over Save PDF whose held OK the app accepted closes at the next pass. Until then `"top"` names Save PDF,
 /// so a Custom… flattener option and a settings object set on `"top"` reach it, but Save PDF is not confirmed or
 /// canceled.
