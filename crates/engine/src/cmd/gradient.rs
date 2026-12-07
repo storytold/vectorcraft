@@ -126,6 +126,22 @@ fn select_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     if index.is_some() && s.gradient_stop.is_some_and(|(_, owner)| owner == StopOwner::of(s)) {
         s.gradient_stop = None;
     }
+    // A midpoint selected while previews run replaces the stop they show as selected.
+    if index.is_some() {
+        let owner = StopOwner::of(s);
+        let same = |shown: &mut Option<ShownStop>| {
+            if shown.as_ref().is_some_and(|shown| shown.owner == owner) {
+                *shown = None;
+            }
+        };
+        if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+            same(&mut it.shown_stop);
+        }
+        let uid = s.active().map(|st| st.uid);
+        if let Some(held) = s.held_interaction.as_mut().filter(|held| Some(held.uid) == uid) {
+            same(&mut held.interaction.shown_stop);
+        }
+    }
     s.select_gradient_midpoint(index);
     Ok(json!({ "index": index }))
 }
@@ -173,6 +189,15 @@ impl GradientMarks {
         let (stop, stop_d) = if now_stop_d.is_some() { (now.stop, now_stop_d) } else { pair(now.stop, stop, stop_d) };
         let (mid, mid_d) = if now_mid_d.is_some() { (now.mid, now_mid_d) } else { pair(now.mid, mid, mid_d) };
         let (point, point_d) = if now_point_d.is_some() { (now.point, now_point_d) } else { pair(now.point, point, point_d) };
+        // A stop and a midpoint are never selected on one gradient: a recovered mark gives way to a newer mark of the
+        // other kind on the same gradient.
+        let owners = |a: Option<(usize, StopOwner)>, b: Option<(usize, StopOwner)>| [a, b].into_iter().flatten().map(|(_, o)| o).collect::<Vec<_>>();
+        let (now_stops, now_mids) = (owners(now.stop, now_stop_d), owners(now.mid, now_mid_d));
+        let recovered = |m: Option<(usize, StopOwner)>, kept: [Option<(usize, StopOwner)>; 2], other: &[StopOwner]| {
+            m.filter(|(_, o)| kept.contains(&m) || !other.contains(o))
+        };
+        let (stop, stop_d) = (recovered(stop, [now.stop, now_stop_d], &now_mids), recovered(stop_d, [now.stop, now_stop_d], &now_mids));
+        let (mid, mid_d) = (recovered(mid, [now.mid, now_mid_d], &now_stops), recovered(mid_d, [now.mid, now_mid_d], &now_stops));
         Self { stop, mid, point, defaults: [stop_d, mid_d, point_d], undone: None }
     }
 
@@ -249,14 +274,27 @@ impl Session {
         let on_selection = |o: &StopOwner| {
             st.is_some_and(|st| o.doc == Some(st.uid) && o.object == st.selection.objects.first().copied()) && o.fill == self.fill_active && !o.part
         };
-        let restored: Vec<StopOwner> = [marks.stop, marks.mid, marks.point].into_iter().filter(|m| ours(m)).flatten().map(|(_, o)| o).collect();
-        let kept_default = [self.gradient_stop, self.gradient_mid, self.freeform_point]
-            .into_iter()
-            .flatten()
-            .any(|(_, o)| !ours(&Some((0, o))) && (o.source.is_none() || o.painter.is_some()));
+        let current = [self.gradient_stop, self.gradient_mid, self.freeform_point];
+        // A kind whose current mark stays (on another open document's gradient) does not take a restored one.
+        let stays = |now: &Option<(usize, StopOwner)>| {
+            now.is_some_and(|(_, o)| o.doc.is_none_or(|doc| self.docs.iter().any(|st| st.uid == doc))) && !ours(now)
+        };
+        let restored: Vec<StopOwner> = current
+            .iter()
+            .zip([marks.stop, marks.mid, marks.point])
+            .filter(|(now, m)| !stays(now) && ours(m))
+            .filter_map(|(_, m)| m.map(|(_, o)| o))
+            .collect();
+        // Marks left on a closed document's gradients are dropped below, so they keep nothing here.
+        let kept_default = current.iter().any(|now| stays(now) && now.is_some_and(|(_, o)| o.source.is_none() || o.painter.is_some()));
+        // A restored default-paint mark on the gradient behind the proxy now would stop matching it once a row is active.
+        let defaults: Vec<StopOwner> =
+            current.iter().zip(marks.defaults).filter(|(now, m)| !stays(now) && ours(m)).filter_map(|(_, m)| m.map(|(_, o)| o)).collect();
+        let restored_default = !defaults.is_empty() && defaults.contains(&StopOwner::of(self));
         let item = restored.first().and_then(|o| o.item).filter(|i| restored.iter().all(|o| on_selection(o) && o.item == Some(*i)));
         if let Some(item) = item
             && !kept_default
+            && !restored_default
             && self.appearance_item().is_none()
         {
             self.reactivate_appearance_item(item);
