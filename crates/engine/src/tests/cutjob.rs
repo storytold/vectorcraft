@@ -713,6 +713,29 @@ fn the_media_is_checked_against_the_marks_where_they_lie() {
 }
 
 #[test]
+fn a_corner_stroke_within_the_width_tolerance_is_measured_at_its_own_width() {
+    let mut s = session();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+    let marks = s.execute("cut.marks", &json!({"system": "silhouette-4"})).unwrap();
+    let media = 800.0 * 25.4 / 72.0 - 10.0 + 0.252;
+    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": media})).is_ok());
+    // A 0.508 mm stroke is taken, and its edge reaches 0.004 mm past the 0.5 mm stroke's edge.
+    s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+    s.execute("stroke.set", &json!({"id": ids_of(&marks)[3], "weight": pt(0.508)})).unwrap();
+    assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_ok());
+    let error = s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": media})).unwrap_err().to_string();
+    assert!(error.contains("past the media's width"), "{error}");
+    // Marks 0.25 mm in from the artboard's edges: the wider stroke crosses the edge.
+    let mut s = session();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+    let marks = s.execute("cut.marks", &json!({"system": "silhouette-4", "margin": 0.25})).unwrap();
+    s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+    s.execute("stroke.set", &json!({"id": ids_of(&marks)[3], "weight": pt(0.508)})).unwrap();
+    let error = s.execute("cut.preview", &json!({"ids": [r]})).unwrap_err().to_string();
+    assert!(error.contains("do not lie on one artboard"), "{error}");
+}
+
+#[test]
 fn marks_at_the_least_span_on_a_moved_artboard_are_read_back() {
     let mut s = session();
     // 61 mm wide, 200 pt from the origin: the marks lie exactly 41 mm apart across.

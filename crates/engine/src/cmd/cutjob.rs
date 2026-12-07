@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Preview Cut",
             [],
             None,
-            "{ids?: [object ids] (default: the selection), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000; unchecked when left out), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, and the others are refused; travel starts at the language's origin, the bottom-left corner for hpgl, the top-left for gpgl and silhouette, and the first registration mark for silhouette with marks, and gpgl and silhouette end with a head-up move below the cut, counted in travel), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] media mm, warnings}",
+            "{ids?: [object ids] (default: the selection), tolerance?: mm (0.05; from 0.005 to 1; how far a flattened curve may lie from the curve on the media), origin?: \"corner\"|\"center\" (corner; the point of the laid-out design's box that position places), position?: [x, y] mm from the media's top-left corner (x right and y down; default [0, 0]), scale?: 1 (from 0.01 to 100), rotation?: degrees clockwise (0; from -360 to 360), mirrorHorizontal?: false, mirrorVertical?: false, copies?: 1 (from 1 to 1000), columns?: copies in a row (default: every copy in one row; from 1 to 1000), spacing?: mm between copies (5; from 0 to 10000), passes?: 1 (from 1 to 10), overcut?: mm past sharp corners (0; from 0 to 2), mediaWidth?: mm (from 1 to 100000; unchecked when left out), mediaLength?: mm (as mediaWidth), maxPasses?: the most passes the machine takes (from 1 to 10; unchecked when left out), maxOvercut?: the largest overcut the machine takes in mm (from 0 to 2; unchecked when left out), language?: \"hpgl\"|\"gpgl\"|\"silhouette\" (hpgl; with registration marks: silhouette, and the others are refused; travel starts at the language's origin, the bottom-left corner for hpgl, the top-left for gpgl and silhouette, and the first registration mark for silhouette with marks, and gpgl and silhouette end with a head-up move below the cut, counted in travel), speed?: mm per second for the time estimate (100; from 1 to 10000)} how the visible paths among the objects would be cut, laid out on the media; changes nothing → {paths: [[[x, y]…]…] the toolpaths in cut order (document points; each pass and the overcut included), travel: [[[x, y], [x, y]]…] the head-up moves (document points), pathCount, cutLength: mm, travelLength: mm, seconds, bounds: [x0, y0, x1, y1] mm from the media's top-left corner, or with registration marks from the first mark's top-left corner, registration: {system, origin: [x, y] mm of the first mark from the artboard's top-left corner, width: mm, length: mm}, or null without registration marks, warnings}",
             has_doc,
             preview
         ),
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Registration Marks",
             ["Object", "Cutting"],
             None,
-            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); the marks already on the marks layer are replaced, and the layer is shown, printed and not a template, as one undo step, and identical marks make no step. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse the layout keys and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
+            "{system?: \"silhouette\"|\"silhouette-4\" (silhouette: a 5 mm filled square at the top-left corner and 20 mm corner marks at the top-right and bottom-left; silhouette-4: 20 mm corner marks at all four corners, for machines with a four-mark search), margin?: mm from each artboard edge to the marks (10; from 0.25 to 100), artboard?: index (default the active artboard)} adds registration marks for print and cut around the artboard, in [Registration], on the locked top-level marks layer this command made, or on a new layer named Registration Marks above the others when there is none (another layer of that name is left alone and cut as art); everything on the marks layer, not only the marks, is replaced, and the layer is locked, shown, printed and not a template, as one undo step; no step is made only when the layer is already locked, shown, printed, not a template, not clipping, at full opacity in the Normal blending mode without an enabled opacity mask or effects, kept for the same artboard, and holds the same marks. While that layer is visible and holds marks, cut.preview and cut.export cut the art where it lies on the marks' artboard (the one they were put around while it still holds them), measured from the first mark, never cut the marks, and refuse layout keys set to anything but their defaults and art outside the marks; moving the marks moves the registration, and deleting them or hiding the layer clears it; a marks layer moved inside another layer, or a second one such as a duplicate, is an error in this command and the cut commands → {layer: id, ids, system, origin: [x, y] mm from the artboard's top-left corner, width: mm between the marks across, length: mm between the marks down, changed}",
             has_doc,
             add_marks
         ),
@@ -270,6 +270,8 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
         return Err(bad(cmd, "the Registration Marks layer has an effect, which changes the printed marks"));
     }
     let mut found = Vec::with_capacity(children.len());
+    // The width of each mark's widest printed stroke, mm: a square's is 0.
+    let mut strokes_mm = Vec::with_capacity(children.len());
     for child in children {
         match &child.kind {
             NodeKind::Path { path, guide: false, .. } if child.visible => {
@@ -342,6 +344,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                     {
                         return Err(bad(cmd, "a registration square must have four axis-aligned sides"));
                     }
+                    strokes_mm.push(0.0);
                     Mark::Square([b.x0, b.y0, b.x1, b.y1])
                 } else if !sp.closed && anchors.len() == 3 {
                     if child.appearance.has_drawn_fill() {
@@ -383,6 +386,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                     {
                         return Err(bad(cmd, "a registration corner must have a solid stroke: no dashes, width profile or brush"));
                     }
+                    strokes_mm.push(child.appearance.painted_strokes().map(|s| s.width.max(0.0) * MM_PER_PT).fold(0.0, f64::max));
                     Mark::Corner([(anchors[0].p.x, anchors[0].p.y), (anchors[1].p.x, anchors[1].p.y), (anchors[2].p.x, anchors[2].p.y)])
                 } else {
                     return Err(bad(cmd, "a registration mark must be a closed four-anchor square or an open three-anchor corner"));
@@ -395,13 +399,14 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
     }
     let all = found
         .iter()
-        .map(|mark| {
+        .zip(&strokes_mm)
+        .map(|(mark, stroke_mm)| {
             let b = mark.bounds();
             let r = Rect::new(b[0], b[1], b[2], b[3]);
             match mark {
                 Mark::Square(_) => r,
                 Mark::Corner(_) => {
-                    let half_stroke = marks::STROKE_MM / MM_PER_PT / 2.0;
+                    let half_stroke = stroke_mm / MM_PER_PT / 2.0;
                     r.inflate(half_stroke, half_stroke)
                 }
             }
@@ -431,7 +436,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
             Mark::Corner(pts) => Mark::Corner(pts.map(mm)),
         })
         .collect();
-    let marks = Marks::from_marks(&found).map_err(|e| bad(cmd, e.to_string()))?;
+    let marks = Marks::from_stroked_marks(&found, &strokes_mm).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(Some(PrintAndCut { page_origin_pt: (page.x0, page.y0), marks }))
 }
 

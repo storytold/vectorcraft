@@ -434,12 +434,14 @@ pub fn encode(plan: &Plan, language: Language) -> Result<Encoded, Error> {
 pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded, Error> {
     use craft_plotter::gpgl::silhouette::{SU_PER_MM, Setup, encode};
     check_rounded(plan, Language::Silhouette)?;
+    // The cut reaches as far as the encoder writes it, the job's origin offsets added.
+    let (cut_right, cut_down) = (plan.bounds_mm[2] + plan.job.origin_right_mm, plan.bounds_mm[3] + plan.job.origin_down_mm);
     let (right, down) = match plan.marks {
         Some(m) => {
             let extent = m.extent();
-            ((plan.bounds_mm[2] + m.origin_mm.0).max(extent[2]), (plan.bounds_mm[3] + m.origin_mm.1).max(extent[3]))
+            ((cut_right + m.origin_mm.0).max(extent[2]), (cut_down + m.origin_mm.1).max(extent[3]))
         }
-        None => (plan.bounds_mm[2].max(0.0), plan.bounds_mm[3].max(0.0)),
+        None => (cut_right.max(0.0), cut_down.max(0.0)),
     };
     // An extent taken from the cut and the marks is rounded out to the next 0.05 mm step, so the
     // region the encoder announces reaches all of it. A media size given is passed on as it is.
@@ -473,7 +475,8 @@ pub fn encode_silhouette(plan: &Plan, generation: Generation) -> Result<Encoded,
 }
 
 /// An error when the plan's box, with each coordinate rounded as `language` writes it, reaches
-/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. A
+/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. GP-GL and
+/// the Silhouette dialect round each coordinate with the job's origin offsets added. A
 /// print-and-cut plan's coordinates are rounded from the first mark, then placed on the page.
 fn check_rounded(plan: &Plan, language: Language) -> Result<(), Error> {
     let per_mm = match language {
@@ -484,17 +487,21 @@ fn check_rounded(plan: &Plan, language: Language) -> Result<(), Error> {
     let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm);
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
     let [x0, y0, x1, y1] = plan.bounds_mm;
-    let (top, bottom) = match language {
+    let (left, top, right, bottom) = match language {
         // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
         // the width is checked.
         Language::Hpgl => match plan.media_length_mm {
-            Some(from) => (from - q(from - y0), from - q(from - y1)),
-            None => (y0, y1),
+            Some(from) => (q(x0), from - q(from - y0), q(x1), from - q(from - y1)),
+            None => (q(x0), y0, q(x1), y1),
         },
-        Language::Gpgl | Language::Silhouette => (q(y0), q(y1)),
+        // craft-plotter adds the job's origin offsets to every point, then rounds it.
+        Language::Gpgl | Language::Silhouette => {
+            let (r, d) = (plan.job.origin_right_mm, plan.job.origin_down_mm);
+            (q(x0 + r), q(y0 + d), q(x1 + r), q(y1 + d))
+        }
     };
     let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
-    check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
+    check_media(&[left + ox, top + oy, right + ox, bottom + oy], &limits)
 }
 
 /// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and

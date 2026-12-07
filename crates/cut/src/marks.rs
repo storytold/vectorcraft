@@ -111,7 +111,7 @@ impl Marks {
             length_mm: length_mm - 2.0 * margin_mm,
             printed_mm: [0.0; 4],
         };
-        marks.printed_mm = printed(&marks.marks());
+        marks.printed_mm = printed(&marks.marks(), std::iter::repeat(STROKE_MM));
         marks.check().map_err(|_| {
             Error::Invalid(format!(
                 "the page is too small for registration marks {margin_mm} mm in from its edges: they need {} mm between them on each side",
@@ -119,6 +119,18 @@ impl Marks {
             ))
         })?;
         Ok(marks)
+    }
+
+    /// [`Marks::from_marks`] for marks printed with the strokes `strokes_mm`, one width for each
+    /// mark in `marks` (a square's is not read): the printed extent takes in those strokes rather
+    /// than [`STROKE_MM`]. The registration is still measured from the marks' centerlines.
+    pub fn from_stroked_marks(marks: &[Mark], strokes_mm: &[f64]) -> Result<Self, Error> {
+        if strokes_mm.len() != marks.len() || !strokes_mm.iter().all(|w| w.is_finite() && *w >= 0.0) {
+            return Err(Error::Invalid("each registration mark needs one finite stroke width".into()));
+        }
+        let mut read = Self::from_marks(marks)?;
+        read.printed_mm = printed(marks, strokes_mm.iter().copied());
+        Ok(read)
     }
 
     /// Read the marks' shapes and positions in page millimeters, in any order.
@@ -175,7 +187,7 @@ impl Marks {
             origin_mm: (first[0], first[1]),
             width_mm: boxes[right][2] - first[0],
             length_mm: boxes[below][3] - first[1],
-            printed_mm: printed(marks),
+            printed_mm: printed(marks, std::iter::repeat(STROKE_MM)),
         };
         marks.check()?;
         // The machine searches for the other marks in line with the first: the top-right mark at
@@ -231,11 +243,12 @@ impl Marks {
     }
 }
 
-/// The printed extent of `marks`, the corners' strokes included: `[x0, y0, x1, y1]`.
-fn printed(marks: &[Mark]) -> [f64; 4] {
-    marks.iter().fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, mark| {
+/// The printed extent of `marks`, the corners' strokes `strokes_mm` wide included:
+/// `[x0, y0, x1, y1]`.
+fn printed(marks: &[Mark], strokes_mm: impl Iterator<Item = f64>) -> [f64; 4] {
+    marks.iter().zip(strokes_mm).fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, (mark, stroke)| {
         let [x0, y0, x1, y1] = mark.bounds();
-        let grow = if matches!(mark, Mark::Corner(_)) { STROKE_MM / 2.0 } else { 0.0 };
+        let grow = if matches!(mark, Mark::Corner(_)) { stroke / 2.0 } else { 0.0 };
         [b[0].min(x0 - grow), b[1].min(y0 - grow), b[2].max(x1 + grow), b[3].max(y1 + grow)]
     })
 }

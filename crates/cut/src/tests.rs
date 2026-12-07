@@ -685,6 +685,39 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
 }
 
 #[test]
+fn the_job_origin_offsets_count_where_the_cut_is_checked_and_the_region_announced() {
+    let line = poly(1, &[(0.0, 0.0), (30.4 / MM_PER_PT, 0.0)], false);
+    let limits = Limits { media_width_mm: Some(31.0), ..Limits::default() };
+    let mut on_media = plan(&[&line], &Options { limits, ..Options::default() }).unwrap();
+    for language in [Language::Gpgl, Language::Silhouette] {
+        assert!(encode(&on_media, language).is_ok(), "{language:?}");
+    }
+    // Moved 2 mm right, the line is written to 32.4 mm across, past the 31 mm media.
+    on_media.job.origin_right_mm = 2.0;
+    for language in [Language::Gpgl, Language::Silhouette] {
+        assert!(matches!(encode(&on_media, language), Err(Error::PastLimits(_))), "{language:?}");
+    }
+    // Without a media size, the region announced reaches the cut where it is written.
+    let mut free = plan(&[&line], &Options::default()).unwrap();
+    (free.job.origin_right_mm, free.job.origin_down_mm) = (2.0, 3.0);
+    let bytes = encode(&free, Language::Silhouette).unwrap().bytes;
+    let program = String::from_utf8_lossy(&bytes);
+    let area = program.split('\x03').find_map(|c| c.strip_prefix('Z')).unwrap();
+    assert_eq!(area, "60,648", "{area}");
+}
+
+#[test]
+fn marks_read_with_their_stroke_widths_reach_as_far_as_the_strokes() {
+    let placed = Marks::on_page(MarkSystem::SilhouetteFour, A4.0, A4.1, 10.0).unwrap();
+    let shapes = placed.marks();
+    assert_eq!(Marks::from_stroked_marks(&shapes, &[0.5; 4]).unwrap(), placed);
+    let wider = Marks::from_stroked_marks(&shapes, &[0.5, 0.5, 0.5, 0.508]).unwrap();
+    assert!((wider.extent()[2] - placed.extent()[2] - 0.004).abs() < 1e-9, "{:?}", wider.extent());
+    assert_eq!((wider.origin_mm, wider.width_mm, wider.length_mm), (placed.origin_mm, placed.width_mm, placed.length_mm));
+    assert!(matches!(Marks::from_stroked_marks(&shapes, &[0.5; 3]), Err(Error::Invalid(_))));
+}
+
+#[test]
 fn toolpaths_past_the_point_limit_with_passes_and_overcut_are_refused_before_they_are_made() {
     // 100,000 points in a zigzag: every corner is sharp, so an overcut adds two points at each.
     let zigzag: Vec<(f64, f64)> = (0..100_000).map(|i| (f64::from(i) * 0.1, f64::from(i % 2))).collect();

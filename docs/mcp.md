@@ -14005,9 +14005,12 @@ print on every plate. `system` picks the marks:
 
 The shapes follow the published layout of these marks in the
 [inkscape-silhouette mark renderer](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/render_silhouette_regmarks.py),
-and the arm length and stroke are the ones the program announces to the machine. Running `cut.marks` again replaces
-the marks on that layer and shows the layer, turns Print on and turns Template off, as one undo step; the same marks
-again on a shown, printed layer make no step. An artboard too small to keep the
+and the arm length and stroke are the ones the program announces to the machine. Running `cut.marks` again clears
+everything on that layer, not only the marks, so move any other art off it first. It writes the marks, locks and
+shows the layer, turns Print on and turns Template off, as one undo step. It makes no step only when the layer is
+locked and shown, Print is on, Template and clipping are off, the layer is at 100% opacity in the Normal blending mode
+with no enabled opacity mask and no effects, it belongs to the requested artboard, and every mark matches the
+requested layout in everything but its id. An unlocked layer with the same marks is rewritten. An artboard too small to keep the
 marks 41 mm apart on each side with the margin is an error. The reply gives `layer`, `ids`, `system`, `origin` (the
 first mark's top-left corner, mm from the artboard's top-left corner), `width` and `length` (mm from that corner to
 the corners of the top-right and bottom-left marks) and `changed`.
@@ -14026,9 +14029,10 @@ them. Anything else is an error, and so is a layer that does not print (Print of
 layer, a square with a drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke
 that is not centered. `cut.marks` clears the layer's clipping when it writes the marks, and puts the layer back at
 full opacity in the Normal blending mode without an enabled opacity mask or effects. The marks where they lie, with
-the corners' strokes, and the art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it
-lies on that artboard, not laid out, so the layout keys (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
-`columns`, `spacing`) are refused. The program `cut.export` writes measures the toolpaths from the first mark, as the
+the corners' strokes at their own width, and the art must also fit `mediaWidth` and `mediaLength` when they are given. The art is cut where it
+lies on that artboard, not laid out, so a layout key (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
+`columns`, `spacing`) set to anything but its default is refused; a default value such as `mirrorHorizontal: false`
+is accepted. The program `cut.export` writes measures the toolpaths from the first mark, as the
 machine measures once it has found the marks, and `bounds` is in millimeters from the first mark too. The `paths` and
 `travel` of `cut.preview` stay in document points and lie over the art, so they need no offset for the mark. Art
 that reaches outside the marks is refused. Nothing on the
