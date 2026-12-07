@@ -15,6 +15,7 @@ mod ico;
 mod layers;
 mod pdf_deps;
 mod pngsuite;
+mod rustc_lock;
 mod script_corpus;
 mod sha256;
 mod shards;
@@ -56,7 +57,7 @@ commands:
   ci archive      build every shard's tests once and write shard k's nextest archive to
                   $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for k from 1 to $GATE_SHARDS; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file
-  ci doctests     the doctests of each shard's crates, one cargo command per shard
+  ci doctests     the doctests of the crates whose library tests the shards run, in one cargo command
   ci after-archive
                   ci doctests, then the tests built without the bundled fonts
                   (no-bundled-fonts-tests), for the gate's build job
@@ -87,6 +88,9 @@ commands:
 ";
 
 fn main() -> ExitCode {
+    if let Some(lock) = std::env::var_os(rustc_lock::LOCK_ENV).filter(|l| !l.is_empty()) {
+        return rustc_lock::wrap(Path::new(&lock), &std::env::args_os().skip(1).collect::<Vec<_>>());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let result = match args.first().map(String::as_str) {
@@ -461,20 +465,19 @@ fn cmd_ci_shard() -> Result<(), String> {
 }
 
 /// `cargo xtask ci archive`: the shared gate's `build` job (`archive-command` with
-/// `shard-archives`). After the shard checks it builds the tests of each shard's run, with the
-/// cargo commands of [`archive_builds`], then writes the tests of shard k's run (1-based,
+/// `shard-archives`). After the shard checks it builds the tests of every shard with one cargo
+/// command ([`archive_build`]), then writes the tests of shard k's run (1-based,
 /// [`archived_runs`]) to the nextest archive `$NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME` for
-/// every k up to `GATE_SHARDS`, with the run's package and target selection, so the archive's own
-/// build finds them built. A split's later parts run the same binaries as part 1, so their archive
-/// is a copy of part 1's.
+/// every k up to `GATE_SHARDS` ([`archive_command`]). Each archive command selects the same
+/// packages and targets as the build, so it finds every test built, and keeps the run's test
+/// binaries with a filterset. A split's later parts run the same binaries as part 1, so their
+/// archive is a copy of part 1's.
 ///
-/// One command per run keeps the library test harnesses of vectorcraft-engine and
-/// vectorcraft-ui-egui (about 13 and 10 GiB of memory each to compile) in different commands. A
-/// shard's library tests and its binary tests build in separate commands with the same packages:
-/// Cargo reports a dev-dependency that only integration tests use as unused when one command
-/// builds both.
+/// The build runs its compiles through [`rustc_lock`], so the library test harnesses of
+/// vectorcraft-engine and vectorcraft-ui-egui (about 13 and 10 GiB of memory each to compile)
+/// each compile alone, and the build fits in the 16 GB hosted runner.
 ///
-/// In a leg that saves the cache, the builds record their units in `CRAFT_CACHE_UNITS`
+/// In a leg that saves the cache, the build records its units in `CRAFT_CACHE_UNITS`
 /// (xtask/src/cache_units.rs), xtask's own build included, except the integration tests'
 /// executables. Once the archives are written this deletes those executables, so the saved entry
 /// holds every unit the tests build with and none of them.
@@ -490,11 +493,11 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
-    let mut integration = Vec::new();
-    for (build, r) in archive_builds(&checked) {
-        let (c, what) = test_build(&r, build);
-        if build == Build::Integration { integration.extend(cache_units::run_split(c, &what)?) } else { cache_units::run(c, &what)? }
-    }
+    let all = archived_crates(&archived);
+    let lock = rustc_lock::lock_file();
+    let built = archive_build(&all, &lock).and_then(|(c, what)| cache_units::run_split(c, &what));
+    let _ = std::fs::remove_file(&lock);
+    let integration = built?;
     for (i, (shard, r)) in checked.iter().zip(archived).enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
         let parent = file.parent().unwrap_or(&dir);
@@ -507,9 +510,7 @@ fn cmd_ci_archive() -> Result<(), String> {
             eprintln!("ci archive: shard {} runs part {} of shard {}'s archive", i + 1, p.index, i + 2 - p.index);
             continue;
         }
-        let mut c = cargo();
-        c.args(["nextest", "archive"]).args(shards::select(&r.crates)).args(r.targets.args()).arg("--archive-file").arg(&file);
-        let what = format!("cargo nextest archive {} ({}) --archive-file {}", r.targets.shown(), shards::names(&r.crates), file.display());
+        let (c, what) = archive_command(&all, r, &file);
         run(c, &what)?;
     }
     cache_units::drop_units(&integration);
@@ -533,52 +534,45 @@ fn archived_runs(shards: &[shards::Shard]) -> Result<Vec<&shards::Run>, String> 
         .collect()
 }
 
-/// The tests one of [`archive_builds`]' commands builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Build {
-    /// The library tests (`--lib`).
-    Lib,
-    /// The binary tests (`--bins`).
-    Bins,
-    /// The integration tests (`--test '*'`).
-    Integration,
-}
-
-/// The builds `ci archive` runs before it writes the archives, in order: the library tests of each
-/// run of the first part of each shard whose crates have a library, then the binary tests of each
-/// such run whose crates have a binary (none for a run of integration tests alone, whose crate has
-/// its library and binary tests in a run on another shard), then each such run's integration
-/// tests.
-fn archive_builds(shards: &[shards::Shard]) -> Vec<(Build, shards::Run)> {
-    let runs: Vec<&shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| &s.runs).collect();
-    let units = runs.iter().filter(|r| r.targets != shards::Targets::Integration);
-    let lib = units.clone().filter(|r| r.crates.iter().any(|m| m.lib)).map(|r| (Build::Lib, (*r).clone()));
-    let bins = units.filter(|r| r.crates.iter().any(|m| m.bins)).map(|r| (Build::Bins, (*r).clone()));
-    let integration = runs.iter().filter(|r| r.targets != shards::Targets::Units).map(|r| (Build::Integration, (*r).clone()));
-    lib.chain(bins).chain(integration).collect()
-}
-
-/// The `cargo test --no-run` command that builds `build`'s tests of a run, and its description.
-fn test_build(r: &shards::Run, build: Build) -> (Command, String) {
-    let (args, shown): (&[&str], &str) = match build {
-        Build::Lib => (&["--lib"], "--lib"),
-        Build::Bins => (&["--bins"], "--bins"),
-        Build::Integration => (shards::Targets::Integration.args(), shards::Targets::Integration.shown()),
-    };
-    let mut c = cargo();
-    c.arg("test").args(shards::select(&r.crates)).args(args).arg("--no-run");
-    (c, format!("cargo test {shown} --no-run ({})", shards::names(&r.crates)))
-}
-
-/// `cargo xtask ci doctests`: the doctests of each shard's crates, one cargo command per shard
-/// with the crates `ci shard` runs them for, after `ci archive`. Every command runs before the
-/// first error is returned.
-fn cmd_ci_doctests() -> Result<(), String> {
-    let mut result = Ok(());
-    for s in shards::assigned()?.iter().filter(|s| s.part.is_none_or(|p| p.is_first())) {
-        result = result.and(doctest_packages(&shards::unit_crates(&s.runs)));
+/// The crates of `runs`, each once, in the order the runs name them.
+fn archived_crates(runs: &[&shards::Run]) -> Vec<shards::Member> {
+    let mut all: Vec<shards::Member> = Vec::new();
+    for m in runs.iter().flat_map(|r| &r.crates) {
+        if !all.contains(m) {
+            all.push(m.clone());
+        }
     }
-    result
+    all
+}
+
+/// The `cargo test --no-run` command that builds the library, binary and integration tests of
+/// `crates` (every shard's), with its compiles going through [`rustc_lock`] and the lock file
+/// `lock`, and its description.
+fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, String), String> {
+    let all = shards::Targets::All;
+    let mut c = cargo();
+    c.arg("test").args(shards::select(crates)).args(all.args()).arg("--no-run");
+    rustc_lock::locked(&mut c, lock)?;
+    Ok((c, format!("cargo test {} --no-run ({} crates)", all.shown(), crates.len())))
+}
+
+/// The `cargo nextest archive` command that writes the tests of run `r` to `file`: the package and
+/// target selection of [`archive_build`] over `crates`, with a filterset that keeps `r`'s
+/// targets of `r`'s crates; and its description.
+fn archive_command(crates: &[shards::Member], r: &shards::Run, file: &Path) -> (Command, String) {
+    let filter = shards::filterset(r);
+    let mut c = cargo();
+    c.args(["nextest", "archive"]).args(shards::select(crates)).args(shards::Targets::All.args()).arg("-E").arg(&filter);
+    c.arg("--archive-file").arg(file);
+    (c, format!("cargo nextest archive {} ({} crates) -E '{filter}' --archive-file {}", shards::Targets::All.shown(), crates.len(), file.display()))
+}
+
+/// `cargo xtask ci doctests`: the doctests of the crates whose library tests the shards run, with
+/// one cargo command after `ci archive`, whose build selected every one of them.
+fn cmd_ci_doctests() -> Result<(), String> {
+    let shards = shards::assigned()?;
+    let runs: Vec<shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| s.runs.iter().cloned()).collect();
+    doctest_packages(&archived_crates(&runs.iter().filter(|r| r.targets != shards::Targets::Integration).collect::<Vec<_>>()))
 }
 
 /// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
@@ -775,65 +769,65 @@ mod tests {
     use shards::{Group, Split, Targets};
 
     #[test]
-    fn the_archive_builds_each_run_once_library_tests_then_binary_tests_then_integration_tests() {
-        let m = |name: &str, lib: bool, bins: bool| shards::Member {
-            name: name.into(),
-            id: format!("path+file:///w/{name}#0.1.0"),
-            version: "0.1.0".into(),
-            doctests: true,
-            lib,
-            bins,
-        };
+    fn one_build_compiles_every_shard_s_tests_and_each_archive_selects_what_it_built() {
+        let m =
+            |name: &str| shards::Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true };
         static SPLIT: Split = Split { crates: &["a"], pinned: &[&[], &[]] };
         let groups = [
             Group::Part(&SPLIT, 1),
             Group::Part(&SPLIT, 2),
             Group::Targets(&[(Targets::Units, &["b"])]),
-            Group::Targets(&[(Targets::All, &["c"]), (Targets::Integration, &["b"])]),
+            Group::Targets(&[(Targets::Integration, &["b"])]),
             Group::Rest,
         ];
-        let shards = shards::assign(&groups, &[m("a", true, false), m("b", true, true), m("c", false, true), m("d", true, true)]).unwrap();
-        let builds: Vec<(Vec<String>, String)> = archive_builds(&shards)
+        let members = [m("a"), m("b"), m("c"), m("d")];
+        let shards = shards::assign(&groups, &members).unwrap();
+        let archived = archived_runs(&shards).unwrap();
+        let all = archived_crates(&archived);
+        assert_eq!(all, members, "every crate once, from the runs that name it");
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let lock = Path::new("/tmp/rustc.lock");
+        let (build, what) = archive_build(&all, lock).unwrap();
+        // Its compiles go through xtask's lock, which keeps the largest test harnesses apart.
+        let env = |key: &str| build.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
+        assert_eq!(env(rustc_lock::LOCK_ENV), Some(lock.as_os_str()));
+        assert_eq!(env("RUSTC_WRAPPER"), Some(std::env::current_exe().unwrap().as_os_str()));
+        let build = args(&build);
+        assert_eq!(what, "cargo test --lib --bins --tests --no-run (4 crates)");
+        assert_eq!(build.iter().filter(|a| *a == "-p").count(), members.len());
+        let selection = &build[1..build.len() - 1];
+        let file = Path::new("/archives/1/a.tar.zst");
+        let filters: Vec<String> = archived
             .iter()
-            .map(|(build, r)| {
-                let (c, what) = test_build(r, *build);
-                (c.get_args().map(|a| a.to_string_lossy().into_owned()).collect(), what)
+            .map(|r| {
+                let c = args(&archive_command(&all, r, file).0);
+                assert_eq!(c[..2], ["nextest", "archive"]);
+                // The archive's own cargo build selects what the build built, so it finds it fresh.
+                assert_eq!(&c[2..2 + selection.len()], selection, "{c:?}");
+                assert_eq!(c[2 + selection.len()..], ["-E".to_owned(), shards::filterset(r), "--archive-file".into(), file.display().to_string()]);
+                shards::filterset(r)
             })
             .collect();
-        let shown: Vec<&str> = builds.iter().map(|(_, what)| what.as_str()).collect();
         assert_eq!(
-            shown,
-            [
-                "cargo test --lib --no-run (a)",
-                "cargo test --lib --no-run (b)",
-                // `c` has no library, and `cargo test --lib` fails when no selected package has one.
-                "cargo test --lib --no-run (d)",
-                // `a` has no binary, and Cargo warns that `--bins` matches nothing.
-                "cargo test --bins --no-run (b)",
-                "cargo test --bins --no-run (c)",
-                "cargo test --bins --no-run (d)",
-                "cargo test --test '*' --no-run (a)",
-                "cargo test --test '*' --no-run (c)",
-                "cargo test --test '*' --no-run (b)",
-                "cargo test --test '*' --no-run (d)",
-            ]
+            filters,
+            ["(package(=a))", "(package(=a))", "(package(=b)) & !kind(test)", "(package(=b)) & kind(test)", "(package(=c) | package(=d))"]
         );
-        assert_eq!(builds[1].0, ["test", "-p", "path+file:///w/b#0.1.0", "--lib", "--no-run"]);
-        assert_eq!(builds[3].0, ["test", "-p", "path+file:///w/b#0.1.0", "--bins", "--no-run"]);
-        assert_eq!(builds[8].0, ["test", "-p", "path+file:///w/b#0.1.0", "--test", "*", "--no-run"]);
-        // No command builds a package's library tests and binary tests together.
-        assert!(builds.iter().all(|(args, _)| !(args.iter().any(|a| a == "--lib") && args.iter().any(|a| a == "--bins"))));
-        let two = archived_runs(&shards).unwrap_err();
-        assert!(two.contains("shard 4 makes 2 runs"), "{two}");
         let real = shards::assigned().unwrap();
         let archived = archived_runs(&real).unwrap();
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
-        let ws = shards::members(&metadata().unwrap()).unwrap();
-        let kinds = |name: &str| ws.iter().find(|m| m.name == name).map(|m| (m.lib, m.bins));
-        assert_eq!(kinds("vectorcraft-cli"), Some((false, true)));
-        assert_eq!(kinds("vectorcraft-engine"), Some((true, false)));
-        assert_eq!(kinds("vectorcraft-thumbnail-handler"), Some((true, false)));
+        assert_eq!(archived_crates(&archived).len(), shards::members(&metadata().unwrap()).unwrap().len());
+    }
+
+    #[test]
+    fn a_shard_with_two_runs_has_no_single_archive() {
+        let m =
+            |name: &str| shards::Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true };
+        let groups =
+            [Group::Targets(&[(Targets::Units, &["b"])]), Group::Targets(&[(Targets::All, &["c"]), (Targets::Integration, &["b"])]), Group::Rest];
+        let shards = shards::assign(&groups, &[m("b"), m("c"), m("d")]).unwrap();
+        let two = archived_runs(&shards).unwrap_err();
+        assert!(two.contains("shard 2 makes 2 runs"), "{two}");
     }
 
     #[test]
