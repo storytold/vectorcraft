@@ -55,7 +55,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::gradient::{MAX_REPEATS, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{Color, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
-use vectorcraft_engine::StopOwner;
+use vectorcraft_engine::{GradientSelections, StopOwner};
 use vectorcraft_tools::params::stops_json;
 
 // PLAN: assumed hub-w2's `panels::{proxy(app, ui), part_hidden(app, key), set_part_hidden(app, key, on), live_run, Live}` (co.A2, op.A5).
@@ -123,12 +123,18 @@ pub(crate) struct RampGesture {
     owner: StopOwner,
     /// The stop or midpoint the ramp shows selected, which lands when the gesture's preview commits.
     selected: Option<StopRef>,
-    /// The session's selected stop when the ramp last refreshed.
-    session_selected: Option<usize>,
-    /// The session's stop selection counter when the ramp last refreshed.
+    /// The session's selected-stop write count when the ramp last refreshed.
+    stop_writes: u64,
+    /// The selected stop and its gradient when the ramp last refreshed.
+    stop_mark: Option<(usize, StopOwner)>,
+    /// The session's selected-midpoint write count when the ramp last refreshed.
+    midpoint_writes: u64,
+    /// The selected midpoint and its gradient when the ramp last refreshed.
+    mid_mark: Option<(usize, StopOwner)>,
+    /// Stop and midpoint selection commands on the gesture's gradient.
+    selection_watch: GradientSelections,
+    /// The watched selection count when the ramp last refreshed.
     selections: u64,
-    /// The session's selected midpoint when the ramp last refreshed.
-    session_mid: Option<usize>,
     /// The gradient's stops after the ramp's last preview.
     stops: Vec<GradientStop>,
     /// Whether [`crate::edits::end_removed`] committed the gesture's preview.
@@ -143,9 +149,7 @@ pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) 
         app.ui.gradient_panel.begun = None;
         if ramp.committed_on_removal
             && app.session.gradient_owner() == ramp.owner
-            && app.session.selected_stop() == ramp.session_selected
-            && app.session.gradient_stop_selections() == ramp.selections
-            && app.session.selected_gradient_midpoint() == ramp.session_mid
+            && ramp.selection_watch.count() == ramp.selections
             && let Some(g) = current(app)
         {
             let selected = match ramp.selected {
@@ -158,7 +162,19 @@ pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) 
                     .map(StopRef::Color),
                 _ => None,
             };
-            select_ramp_stop(app, selected);
+            // A pending stop or midpoint settles only while its selection slot and write count stay unchanged.
+            let unchanged = match selected {
+                Some(StopRef::Color(_)) => {
+                    app.session.gradient_stop_writes() == ramp.stop_writes && app.session.selected_stop_mark() == ramp.stop_mark
+                }
+                Some(StopRef::Midpoint(..)) => {
+                    app.session.gradient_midpoint_writes() == ramp.midpoint_writes && app.session.selected_midpoint_mark() == ramp.mid_mark
+                }
+                _ => true,
+            };
+            if unchanged {
+                select_ramp_stop(app, selected);
+            }
         }
     }
 }
@@ -1547,13 +1563,17 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     for event in events.iter() {
         if let EditEvent::Begin { id, .. } = event {
             app.ui.gradient_panel.begun = Some(stops.clone());
+            let owner = app.session.gradient_owner();
             app.ui.gradient_panel.ramp = Some(RampGesture {
                 id: *id,
-                owner: app.session.gradient_owner(),
+                owner,
                 selected: out.selected,
-                session_selected: app.session.selected_stop(),
-                selections: app.session.gradient_stop_selections(),
-                session_mid: app.session.selected_gradient_midpoint(),
+                stop_writes: app.session.gradient_stop_writes(),
+                stop_mark: app.session.selected_stop_mark(),
+                midpoint_writes: app.session.gradient_midpoint_writes(),
+                mid_mark: app.session.selected_midpoint_mark(),
+                selection_watch: app.session.gradient_selections_on(owner),
+                selections: 0,
                 stops: stops.clone(),
                 committed_on_removal: false,
             });
@@ -1581,9 +1601,11 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut()
     {
         ramp.selected = out.selected;
-        ramp.session_selected = app.session.selected_stop();
-        ramp.selections = app.session.gradient_stop_selections();
-        ramp.session_mid = app.session.selected_gradient_midpoint();
+        ramp.stop_writes = app.session.gradient_stop_writes();
+        ramp.stop_mark = app.session.selected_stop_mark();
+        ramp.midpoint_writes = app.session.gradient_midpoint_writes();
+        ramp.mid_mark = app.session.selected_midpoint_mark();
+        ramp.selections = ramp.selection_watch.count();
         ramp.stops = g.gradient.stops;
     }
     if let Some(request) = &out.color_requested {

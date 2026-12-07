@@ -1057,6 +1057,8 @@ fn a_removed_ramp_gesture_settles_its_reordered_stop_only_when_committed() {
 fn a_removed_ramp_gesture_keeps_its_reordered_selection_when_replaced_before_removal() {
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let owner = app.session.gradient_owner();
+    let selection_watch = app.session.gradient_selections_on(owner);
     let before = fill(&app).gradient.stops;
     let app = Rc::new(RefCell::new(app));
     let shown = Rc::clone(&app);
@@ -1084,7 +1086,7 @@ fn a_removed_ramp_gesture_keeps_its_reordered_selection_when_replaced_before_rem
         assert_eq!(ramp.selected, Some(StopRef::Color(2)), "the ramp selects the dragged stop after crossing");
         let stops = fill(&app).gradient.stops;
         assert_eq!(stops[2].color, before[1].color, "the dragged stop moves past its neighbor");
-        (ramp.id, app.session.preview_count(), app.session.gradient_stop_selections(), stops)
+        (ramp.id, app.session.preview_count(), selection_watch.count(), stops)
     };
 
     replacement.set(true);
@@ -1092,7 +1094,7 @@ fn a_removed_ramp_gesture_keeps_its_reordered_selection_when_replaced_before_rem
     let mut app = rig.app();
     assert!(app.session.in_interaction(), "drawing the replacement leaves the held preview open");
     assert_eq!(app.session.preview_count(), previews, "the replacement emits no preview update");
-    assert_eq!(app.session.gradient_stop_selections(), selections, "the replacement makes no explicit selection");
+    assert_eq!(selection_watch.count(), selections, "the replacement makes no explicit selection");
     assert_eq!(app.session.selected_stop(), Some(1), "the session selection waits for removal");
     let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the held ramp stays tracked until removal");
     assert_eq!(ramp.id, id, "the replacement begins no gesture");
@@ -1198,6 +1200,322 @@ fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
     assert!(!app.session.in_interaction(), "removal commits the ramp preview");
     assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved stops");
     assert_eq!(app.session.selected_stop(), Some(1), "the explicitly selected neighbor stays selected");
+}
+
+/// A midpoint selection command run during a ramp drag counts as a newer selection, even one that leaves the selected
+/// stop as it is: removal keeps the stop index selected then.
+#[test]
+fn a_removed_ramp_gesture_preserves_the_selection_after_a_midpoint_command() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let mut rig = Rig::new(app);
+    let from = rig.at("Color stop 2 of 4");
+    let span = rig.at("Color stop 3 of 4").x - from.x;
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 0.5, 0.0))]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
+    assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert_eq!(ramp.selected, Some(StopRef::Color(2)), "the ramp selects the dragged stop after crossing");
+    let id = ramp.id;
+    assert_eq!(app.session.selected_stop(), Some(1), "the stored selection waits for the ramp to end");
+    app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+    assert_eq!(app.session.selected_stop(), Some(1), "clearing the midpoint leaves the selected stop");
+
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the ramp preview");
+    assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved stops");
+    assert_eq!(app.session.selected_stop(), Some(1), "the selection made by the midpoint command stays");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "no midpoint is selected");
+}
+
+/// A midpoint selected on the stroke leaves the fill ramp's pending selection to settle on removal. A stop selected on
+/// the stroke replaces the fill's selected stop, and removal keeps that newer selection.
+#[test]
+fn a_removed_ramp_gesture_after_selection_commands_on_another_gradient() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    for command in ["gradient.selectMidpoint", "gradient.selectStop"] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("paint.setStroke", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        app.session.fill_active = true;
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fill(&app).gradient.stops;
+        let mut rig = Rig::new(app);
+        let from = rig.at("Color stop 2 of 4");
+        let span = rig.at("Color stop 3 of 4").x - from.x;
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+        rig.fixture.frame(vec![button(from, true)]);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 0.5, 0.0))]);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.5, 0.0))]);
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(shown[2].color, before[1].color, "the dragged fill stop moves past its neighbor: {command}");
+        let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+        assert_eq!(ramp.selected, Some(StopRef::Color(2)), "the ramp selects the dragged fill stop after crossing: {command}");
+        let id = ramp.id;
+        app.session.fill_active = false;
+        app.run(command, json!({"index": 0})).unwrap();
+        app.session.fill_active = true;
+
+        crate::edits::end_removed(&mut app, &[id]);
+
+        assert!(!app.session.in_interaction(), "removal commits the fill ramp preview: {command}");
+        assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved fill stops: {command}");
+        if command == "gradient.selectMidpoint" {
+            assert_eq!(app.session.selected_stop(), Some(2), "the stroke midpoint leaves the dragged fill stop selected at its new index");
+        } else {
+            assert_eq!(app.session.selected_stop(), None, "the newer stroke stop selection replaces the fill's");
+            app.session.fill_active = false;
+            assert_eq!(app.session.selected_stop(), Some(0), "the stroke stop stays selected");
+        }
+    }
+}
+
+/// Removing a fill midpoint drag preserves a newer midpoint selection on the stroke.
+#[test]
+fn a_removed_ramp_gesture_preserves_a_newer_midpoint_on_another_gradient() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("paint.setStroke", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.session.fill_active = true;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    let mut rig = Rig::new(app);
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(5.0, 0.0))]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
+    let mut app = rig.app();
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert!(matches!(ramp.selected, Some(StopRef::Midpoint(..))), "the ramp has a pending midpoint selection");
+    let id = ramp.id;
+    assert!(app.session.in_interaction(), "the fill midpoint preview is open before selecting the stroke midpoint");
+    app.session.fill_active = false;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    app.session.fill_active = true;
+
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the fill midpoint preview");
+    app.session.fill_active = false;
+    assert_eq!(app.session.selected_gradient_midpoint(), Some(0), "the newer stroke midpoint stays selected");
+}
+
+/// Removing a fill midpoint drag after its selection is cleared preserves a newer midpoint selection on the stroke.
+#[test]
+fn a_removed_ramp_gesture_preserves_a_newer_midpoint_after_clearing_on_another_gradient() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("paint.setStroke", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.session.fill_active = true;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    let mut rig = Rig::new(app);
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(5.0, 0.0))]);
+    {
+        let mut app = rig.app();
+        app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+    }
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert!(matches!(ramp.selected, Some(StopRef::Midpoint(..))), "the ramp has a pending midpoint selection after refreshing");
+    let id = ramp.id;
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "the fill midpoint selection stays cleared after the ramp refreshes");
+    app.session.fill_active = false;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    app.session.fill_active = true;
+
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the fill midpoint preview");
+    assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved fill midpoint");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "removal leaves the fill midpoint selection cleared");
+    app.session.fill_active = false;
+    assert_eq!(app.session.selected_gradient_midpoint(), Some(0), "the newer stroke midpoint stays selected");
+}
+
+#[test]
+fn a_removed_ramp_gesture_preserves_a_reselected_midpoint_on_another_gradient() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("paint.setStroke", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.session.fill_active = true;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    let mut rig = Rig::new(app);
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(5.0, 0.0))]);
+    {
+        let mut app = rig.app();
+        app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+        app.session.fill_active = false;
+        app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+        app.session.fill_active = true;
+    }
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert!(matches!(ramp.selected, Some(StopRef::Midpoint(..))), "the ramp has a pending midpoint selection after refreshing");
+    let id = ramp.id;
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "the fill midpoint selection stays cleared after the ramp refreshes");
+    app.session.fill_active = false;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    app.session.fill_active = true;
+
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the fill midpoint preview");
+    assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved fill midpoint");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "removal leaves the fill midpoint selection cleared");
+    app.session.fill_active = false;
+    assert_eq!(app.session.selected_gradient_midpoint(), Some(0), "the reselected stroke midpoint stays selected");
+}
+
+/// Removing a fill midpoint drag preserves a stroke midpoint cleared by selecting a stroke stop.
+#[test]
+fn a_removed_ramp_gesture_preserves_a_midpoint_cleared_on_another_gradient() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("paint.setStroke", json!({"gradient": {"stops": four_stops()}})).unwrap();
+    app.session.fill_active = true;
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+    let mut rig = Rig::new(app);
+    let from = rig.at("Midpoint 1");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(5.0, 0.0))]);
+    {
+        let mut app = rig.app();
+        app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+        app.session.fill_active = false;
+        app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
+        app.session.fill_active = true;
+    }
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert!(matches!(ramp.selected, Some(StopRef::Midpoint(..))), "the refreshed ramp has a pending fill midpoint selection");
+    let id = ramp.id;
+    app.session.fill_active = false;
+    assert_eq!(app.session.selected_gradient_midpoint(), Some(0), "the stroke midpoint is selected at the ramp's last refresh");
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "selecting a stroke stop clears its midpoint");
+    app.session.fill_active = true;
+
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the fill midpoint preview");
+    assert_eq!(fill(&app).gradient.stops, shown, "removal keeps the moved fill midpoint");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "removal leaves the fill midpoint selection cleared");
+    app.session.fill_active = false;
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "removal preserves the cleared stroke midpoint");
+    assert_eq!(app.session.selected_stop(), Some(0), "the selected stroke stop stays selected");
+}
+
+/// Removing a ramp preserves the stop selection restored by canceling an undo scope during its preview.
+#[test]
+fn a_removed_ramp_gesture_preserves_a_stop_restored_by_canceling_an_undo_scope() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    let scope = app.session.begin_undo_scope().expect("the panel gesture opens an undo scope");
+    app.run("paint.editGradient", json!({"angle": 20})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let mut rig = Rig::new(app);
+    let from = rig.at("Color stop 1 of 4");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from - vec2(2.0, 0.0))]);
+    let mut app = rig.app();
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert_eq!(ramp.selected, Some(StopRef::Color(0)), "the ramp has a pending selection of the dragged stop");
+    let id = ramp.id;
+    let writes = app.session.gradient_stop_writes();
+    assert_eq!(fill(&app).gradient.stops, before, "the dragged stop returns to its original position");
+    assert_eq!(app.session.selected_stop(), Some(0), "the scope's stop is selected before cancellation");
+    assert!(app.session.in_interaction(), "the ramp preview stays open before cancellation");
+
+    app.session.end_undo_scope(scope, true);
+
+    assert!(app.session.in_interaction(), "canceling the scope leaves the ramp preview open");
+    assert_eq!(app.session.selected_stop(), Some(2), "canceling the scope restores the earlier stop selection");
+    assert_eq!(app.session.gradient_stop_writes(), writes, "restoring the selection does not run a selection command");
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the ramp preview after scope cancellation");
+    assert!(app.ui.gradient_panel.ramp.is_none(), "removal clears the ramp's pending selection");
+    assert_eq!(app.session.selected_stop(), Some(2), "removal preserves the stop selection restored by cancellation");
+}
+
+/// Removing a color stop drag preserves a midpoint restored by canceling an undo scope during its preview.
+#[test]
+fn a_removed_ramp_gesture_preserves_a_midpoint_restored_by_canceling_an_undo_scope() {
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    let scope = app.session.begin_undo_scope().expect("the panel gesture opens an undo scope");
+    app.run("gradient.selectMidpoint", json!({"index": 1})).unwrap();
+    app.run("paint.editGradient", json!({"angle": 20})).unwrap();
+    app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+    let before = fill(&app).gradient.stops;
+    let mut rig = Rig::new(app);
+    let from = rig.at("Color stop 1 of 4");
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from)]);
+    rig.fixture.frame(vec![button(from, true)]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(10.0, 0.0))]);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from - vec2(2.0, 0.0))]);
+    let mut app = rig.app();
+    let ramp = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection");
+    assert_eq!(ramp.selected, Some(StopRef::Color(0)), "the ramp has a pending selection of the dragged color stop");
+    let id = ramp.id;
+    let writes = app.session.gradient_stop_writes();
+    let midpoint_writes = app.session.gradient_midpoint_writes();
+    let selections = ramp.selection_watch.count();
+    assert_eq!(fill(&app).gradient.stops, before, "the dragged stop returns to its original position");
+    assert_eq!(app.session.selected_stop(), Some(0), "pressing the stop selects it");
+    assert_eq!(app.session.selected_gradient_midpoint(), None, "the scope clears the midpoint before the drag");
+    assert!(app.session.in_interaction(), "the ramp preview stays open before cancellation");
+
+    app.session.end_undo_scope(scope, true);
+
+    assert!(app.session.in_interaction(), "canceling the scope leaves the ramp preview open");
+    assert_eq!(app.session.selected_stop(), None, "canceling the scope clears the stop selected inside it");
+    assert_eq!(app.session.selected_gradient_midpoint(), Some(1), "canceling the scope restores the fill midpoint");
+    assert_eq!(app.session.gradient_stop_writes(), writes, "restoring the midpoint does not write the stop slot through a command");
+    assert_eq!(app.session.gradient_midpoint_writes(), midpoint_writes, "restoring the midpoint does not run a midpoint selection command");
+    assert_eq!(
+        app.ui.gradient_panel.ramp.as_ref().unwrap().selection_watch.count(),
+        selections,
+        "restoring the midpoint leaves the ramp's selection watch unchanged"
+    );
+    crate::edits::end_removed(&mut app, &[id]);
+
+    assert!(!app.session.in_interaction(), "removal commits the ramp preview after scope cancellation");
+    assert!(app.ui.gradient_panel.ramp.is_none(), "removal clears the ramp's pending selection");
+    assert_eq!(app.session.selected_gradient_midpoint(), Some(1), "removal preserves the fill midpoint restored by cancellation");
+    assert_eq!(app.session.selected_stop(), None, "removal leaves the restored midpoint without a selected color stop");
 }
 
 /// A ramp keeps an unchanged duplicate's index but cannot identify it by value after a direct edit changes the list.
