@@ -1939,8 +1939,9 @@ document's art before the step it undoes, and Redo the ones that were selected b
 document's art, and on the paint defaults (the Live Paint Bucket's and the Shape Builder's included) unless the step
 puts those back, stay as they are. When the step puts back a different default fill or stroke, a selection made on it
 in another document is cleared. Selecting a stop clears the selected midpoint, and selecting a midpoint clears the
-selected stop. `gradient.selectMidpoint` refuses a freeform gradient unless the proxy in front shows the Live Paint
-Bucket's default paint or the Shape Builder's default fill:
+selected stop. `gradient.selectMidpoint` with `null` clears the midpoint on a gradient of any kind (both forms are still refused while an object of a symbol instance's art is selected, unless the proxy in front shows a painting tool's default paint); with an index it refuses a
+freeform gradient unless the proxy in front shows the Live Paint Bucket's default paint or the Shape Builder's default
+fill:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setFill","params":{"gradient":{"start":[100,150],"end":[200,150]}}}}
