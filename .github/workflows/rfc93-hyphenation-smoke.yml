@@ -16,13 +16,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@fbffb606de3d4809dea44ae6a855c4a65288a533
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b381e74c17a9dd25f
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
+      - name: Set up Rust using the hosted runner's rustup
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup override set "$TOOLCHAIN"
       - name: Install Linux text build dependencies
         run: |
           sudo apt-get update -qq
@@ -41,8 +44,8 @@ jobs:
           DATA_MODE: ${{ matrix.data }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = c48697262f4c01351c54737b4f15f57c9b7e4fe5
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/rfc93-hyphenation-smoke.yml
+          test "$(git rev-parse HEAD~2)" = c48697262f4c01351c54737b4f15f57c9b7e4fe5
+          test "$(git diff --name-only HEAD~2 HEAD)" = .github/workflows/rfc93-hyphenation-smoke.yml
           unset CRAFT_I18N_DIR CRAFT_I18N_REQUIRED CRAFT_PROOF_EMBED VECTORCRAFT_EXPECT_PROOF_PATTERNS
           if [[ "$DATA_MODE" == "packed" ]]; then
             test "$(git -C rfc93-language-data rev-parse HEAD)" = 217f4130d7d3dbb21a160f23f6b0021918906cc0
