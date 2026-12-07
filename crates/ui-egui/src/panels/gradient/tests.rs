@@ -1712,7 +1712,7 @@ fn a_removed_location_gesture_commits_a_replacement_scrubs_preview() {
     }
 }
 
-/// Removing a Location gesture commits its moved stop when its replacement has only begun.
+/// Removing a Location gesture commits its moved stop, and its replacement continues as a separate undo step.
 #[test]
 fn a_removed_location_gesture_commits_before_a_replacement_scrub_writes() {
     let first = GestureId::default();
@@ -1737,8 +1737,25 @@ fn a_removed_location_gesture_commits_before_a_replacement_scrub_writes() {
     assert!(!app.session.in_interaction(), "removing the first gesture commits its preview");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "the first scrub commits as one undo step");
     assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the first gesture's moved stop stays selected");
+
+    let mut events = EditEvents::new();
+    events.push(EditEvent::update(replacement, Some(90.0)));
+    apply_location(&mut app, &events, true);
+    assert!(app.session.in_interaction(), "the replacement opens its own preview");
+    assert!(app.edit_previews.contains_key(&replacement), "the replacement records its own preview");
+    let mut events = EditEvents::new();
+    events.push(EditEvent::commit(replacement, Mixed::Same(Some(80.0)), Some(90.0)));
+    apply_location(&mut app, &events, true);
+
+    let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (90.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+    assert!(!app.session.in_interaction(), "the replacement commits its own preview");
+    assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the replacement moves the stop and keeps it selected");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 2, "the replacement adds a separate undo step");
+
     app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(fill(&app).gradient.stops, before, "one undo restores the stop before the first scrub");
+    assert_eq!(fill(&app).gradient.stops, shown, "one undo restores the first gesture's moved stop");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(fill(&app).gradient.stops, before, "two undos restore the stop before either scrub");
     app.run("edit.redo", json!({})).unwrap();
     assert_eq!(fill(&app).gradient.stops, shown, "one redo restores the first gesture's moved stop");
 }

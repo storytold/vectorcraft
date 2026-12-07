@@ -309,8 +309,24 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
         if may_select {
             select_location_scrub_stop(app);
         }
+        let stops = current(app).map(|g| g.gradient.stops).unwrap_or_default();
+        let at = app.session.selected_stop().filter(|i| may_select && *i < stops.len());
         if let Some(s) = app.ui.gradient_panel.location_scrub.as_mut() {
-            s.retired = true;
+            if let Some(at) = at {
+                s.interaction = None;
+                s.opened = false;
+                s.from = at;
+                s.origin = Some(stops[at].clone());
+                s.start = at;
+                s.at = at;
+                s.stop = stops[at].clone();
+                s.began = stops.clone();
+                s.stops = stops;
+                s.inherited = None;
+                s.previous_preview = None;
+            } else {
+                s.retired = true;
+            }
         }
     }
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| removed.contains(&s.id)) {
