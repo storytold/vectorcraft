@@ -1445,6 +1445,9 @@ struct StoryEdits {
     text: Vec<u8>,
     through: usize,
     edits: u64,
+    /// The newest undo step's serial ([`vectorcraft_engine::HistoryEntry::serial`]) when the text
+    /// was read, 0 for none.
+    step: u64,
 }
 
 thread_local! {
@@ -1458,7 +1461,19 @@ thread_local! {
 /// deleting or inserting text that repeats the text next to it counts, also where the edit was
 /// after `through`. The count starts at 0 for another story or document. With `doc` set (no
 /// typing preview is read) and the same as the last read's, the text is not read again.
-fn story_edits<'a>(key: (u64, NodeId), doc: Option<&Arc<vectorcraft_doc::Document>>, parts: impl FnOnce() -> Vec<&'a [u8]>, through: usize) -> u64 {
+/// When the text reads the same as the last read's, an undo step made since that is not the first
+/// one is checked as well ([`story_text_changed_between`]): when the story's text differed in the
+/// state it keeps, edits between the reads canceled out in the text (deleting a paragraph and
+/// typing it back), and that counts as an edit too. One step that only reflows or formats the text
+/// does not count.
+fn story_edits<'a>(
+    key: (u64, NodeId),
+    doc: Option<&Arc<vectorcraft_doc::Document>>,
+    history: &vectorcraft_engine::History,
+    parts: impl FnOnce() -> Vec<&'a [u8]>,
+    through: usize,
+) -> u64 {
+    let step = history.undo.last().map_or(0, vectorcraft_engine::HistoryEntry::serial);
     STORY_EDITS.with_borrow_mut(|kept| {
         if let Some(k) = kept.as_mut().filter(|k| k.key == key)
             && let (Some(was), Some(doc)) = (&k.doc, doc)
@@ -1473,8 +1488,12 @@ fn story_edits<'a>(key: (u64, NodeId), doc: Option<&Arc<vectorcraft_doc::Documen
             Some(k) if k.key == key => {
                 let same = k.text.len() == len && parts.iter().flat_map(|part| part.iter()).eq(k.text.iter());
                 if same {
+                    if step != k.step && story_text_changed_between(history, k.step, key.1, &k.text) {
+                        k.edits += 1;
+                    }
                     k.through = through;
                     k.doc = doc.map(Arc::downgrade);
+                    k.step = step;
                     return k.edits;
                 }
                 let new = parts.iter().flat_map(|part| part.iter());
@@ -1484,8 +1503,37 @@ fn story_edits<'a>(key: (u64, NodeId), doc: Option<&Arc<vectorcraft_doc::Documen
             }
             _ => 0,
         };
-        *kept = Some(StoryEdits { key, doc: doc.map(Arc::downgrade), text: parts.concat(), through, edits });
+        *kept = Some(StoryEdits { key, doc: doc.map(Arc::downgrade), text: parts.concat(), through, edits, step });
         edits
+    })
+}
+
+/// Whether a state kept by an undo step made after the step `since` (by serial, 0 for none), other
+/// than the first such step, holds the story that starts at frame `first` with text other than
+/// `text`. The first step's state is the one the panel read last, or that state without its
+/// unapplied typing, so it is not checked. → `false` when `since` is no longer in the undo history
+/// (it was undone or trimmed).
+fn story_text_changed_between(history: &vectorcraft_engine::History, since: u64, first: NodeId, text: &[u8]) -> bool {
+    let start = if since == 0 {
+        0
+    } else {
+        match history.undo.iter().rposition(|e| e.serial() == since) {
+            Some(i) => i + 1,
+            None => return false,
+        }
+    };
+    history.undo.iter().skip(start + 1).any(|entry| {
+        let doc = &entry.doc;
+        let parts: Vec<&[u8]> = doc
+            .story_of(first)
+            .into_iter()
+            .filter_map(|frame| match doc.node(frame).map(|node| &node.kind) {
+                Some(NodeKind::Text(t)) => Some(t.runs.iter().map(|run| run.text.as_bytes())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        parts.iter().map(|part| part.len()).sum::<usize>() != text.len() || !parts.iter().flat_map(|part| part.iter()).eq(text.iter())
     })
 }
 
@@ -1589,7 +1637,7 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
         let first_frame = story.first().copied().unwrap_or(id);
         // Without a typing preview, the story's text changes only with the document.
         let doc = (!typing).then_some(&st.doc);
-        story_edit_count = story_edits((st.uid, first_frame), doc, all, through.unwrap_or(usize::MAX));
+        story_edit_count = story_edits((st.uid, first_frame), doc, &st.history, all, through.unwrap_or(usize::MAX));
         Some((first_frame, first, last))
     });
     let target = format_target(app, editing);
