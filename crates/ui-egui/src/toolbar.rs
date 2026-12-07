@@ -2,8 +2,8 @@
 //! Draw, Modify, Type, Navigate, Color). Window → Toolbars → Advanced shows every tool group; the
 //! double arrow at the top (or Window → Toolbars → Double Column, `window.toolbarColumns`) lays the
 //! tools out in one or two columns.
-//! Bottom: fill/stroke proxy, colour/gradient/none, drawing modes, screen mode; the rail's own Edit
-//! Toolbar button opens the All Tools drawer (`edit_toolbar`).
+//! Bottom: fill/stroke proxy, colour/gradient/none, drawing modes, screen mode, Search and Edit
+//! Toolbar. Edit opens the native All Tools drawer (`edit_toolbar`).
 //!
 //! The dock draws the rail ([`rail_view`]) for the Tools panel, for each toolbar made with New
 //! Toolbar and for each group torn off either of them (a `strip:` panel).
@@ -263,12 +263,13 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
 }
 
-/// The dock grid of the rail panel `owner`: a cell for each of its slots and its Edit Toolbar button. Its rail draws at
-/// the chrome's density, so the dock resolves the grid's steps in its own.
+/// The dock grid of the rail panel `owner`: a cell for each tool slot and a custom toolbar's Edit Toolbar button.
+/// The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
 pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     let cells = match owner {
         Owner::Strip(parent, first) => strip_tools(app, parent, first).len(),
-        _ => groups_of(app, owner).len() + 1,
+        Owner::Tools => groups_of(app, owner).len(),
+        Owner::Toolbar(_) => groups_of(app, owner).len() + 1,
     };
     DockGrid::rail(cells).density(rail_density(app, owner))
 }
@@ -293,11 +294,17 @@ pub(crate) fn is_floating(app: &VectorcraftApp, toolbar: Option<&str>, key: &str
     strips(app, toolbar).iter().any(|g| g.first() == Some(&key))
 }
 
-/// Float the group `first` of `owner` as a strip at `at` (none: the canvas's corner).
+/// Float the group `first` of `owner` as a strip at `at`. Without `at` the strip opens at the canvas's corner, or,
+/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's.
 fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<Pos2>) -> Result<(), String> {
-    let at = at.unwrap_or_else(|| app.canvas_view().map_or(Pos2::ZERO, |v| v.rect.min));
+    let id = strip_id(owner, first);
+    let at = at
+        .or_else(|| app.canvas_view().map(|v| v.rect.min))
+        .or_else(|| crate::panel_docking::float_origin_beside(app, &id, &owner.panel()))
+        .or_else(|| crate::panel_docking::float_origin_beside(app, &id, TOOLS))
+        .unwrap_or(Pos2::ZERO);
     // A width of 0 leaves the window's width to the panel's grid.
-    crate::panel_docking::place_floating(app, &strip_id(owner, first), at, 0.0)
+    crate::panel_docking::place_floating(app, &id, at, 0.0)
 }
 
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
@@ -461,7 +468,10 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         rail = rail.footer_scrolls();
     }
     if own_bar {
-        rail = rail.tear_off().edit_toolbar(tl!("Edit Toolbar"));
+        rail = rail.tear_off();
+        if !tools_panel {
+            rail = rail.edit_toolbar(tl!("Edit Toolbar"));
+        }
     }
     if editing(app, &owner) {
         rail = rail.editing();
@@ -471,9 +481,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         _ => None,
     };
     let measured = matches!(at, GroupAt::Measure(_));
+    let mut tools_edit = None;
     let footer = |ui: &mut Ui, footer: RailFooter| {
         if tools_panel {
             bottom_controls(app, ui, footer);
+            tools_edit = search_and_edit_buttons(app, ui, footer);
         } else if let Some(id) = bar {
             crate::custom_toolbars::add_menu(app, ui, id, footer, measured);
         }
@@ -482,7 +494,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         GroupAt::Measure(width) => return rail.measure_rail(ui, width, footer).y,
         GroupAt::Show(rect) => rect,
     };
-    let out = rail.show_rail(ui, footer);
+    let mut out = rail.show_rail(ui, footer);
+    if tools_panel {
+        // The native footer opener follows the same drawer, focus and customization path.
+        out.edit_toolbar = tools_edit;
+    }
     if let Some(tool) = out.select.as_deref().filter(|tool| *tool != app.session.tool_id()) {
         // Not an error to report: a tool the command refuses stays unselected.
         app.run("tool.select", json!({ "tool": tool })).ok();
@@ -491,7 +507,8 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         // Tools without options answer with an error; a double click on one does nothing more.
         app.run("tool.options", json!({ "tool": tool })).ok();
     }
-    if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) {
+    // A measuring pass of the rail reports the same click as the pass that shows it, and the command toggles the drawer.
+    if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) && !craft::ui::runtime::measure::active(ui.ctx()) {
         let params = match &owner {
             Owner::Toolbar(id) => json!({ "toolbar": bar_of(&app.ui, *id).map(|bar| bar.name.clone()) }),
             _ => json!({}),
@@ -883,5 +900,33 @@ fn puppet_warp_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 pub(crate) mod card;
+/// Search and Edit Toolbar share a row in a wide rail. A one-column rail shows Edit Toolbar alone, so the default
+/// rail still fits a 1000 pt window; Search Commands stays in the title bar, the Help menu and on its shortcut.
+fn search_and_edit_buttons(app: &VectorcraftApp, ui: &mut Ui, footer: RailFooter) -> Option<egui::Response> {
+    let enabled = !crate::panel_docking::modal_window_up(app);
+    let wide = footer.columns > 1;
+    let mut edit = None;
+    let buttons = |ui: &mut Ui, _: &mut BodyCx<'_>| {
+        if wide {
+            IconButton::command(IconId::new("search"), "help.commandPalette")
+                .label(tl!("Search commands"))
+                .tooltip(tl!("Search commands, tools, panels and effects"))
+                .selected(app.ui.palette_open)
+                .enabled(enabled)
+                .show(ui);
+        }
+        edit = Some(
+            IconButton::new(IconId::new("more"))
+                .label(tl!("Edit Toolbar"))
+                .selected(editing(app, &Owner::Tools))
+                .enabled(crate::menus::enabled(app, "window.editToolbar"))
+                .show(ui)
+                .response,
+        );
+    };
+    Row::new().gap(Gap::Tight).id_salt("tools-footer-actions").show(ui, buttons);
+    edit
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

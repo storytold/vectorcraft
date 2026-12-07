@@ -6,6 +6,10 @@
 //! `object.setLiveShape`'s `sides` in one undo step, and none when the count ends where it began.
 //! The Selection tool and the shape tools that show the box hit the widget, and the canvas draws it
 //! from the same geometry.
+//!
+//! A live star shows the same widget
+//! (<https://helpx.adobe.com/illustrator/desktop/draw-shapes-and-paths/modify-live-shapes/add-or-remove-sides-from-stars.html>):
+//! its drag sends `points`, from 3 to 20, with the same rule for a count past either end.
 
 use serde_json::json;
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, OrientedBox, Selection};
@@ -27,35 +31,45 @@ pub const STEP_PX: f64 = 12.0;
 pub const MIN_SIDES: u32 = 3;
 /// The most sides a drag gives.
 pub const MAX_SIDES: u32 = 11;
+/// The fewest points a drag gives a star.
+pub const MIN_POINTS: u32 = 3;
+/// The most points a drag gives a star.
+pub const MAX_POINTS: u32 = 20;
 
-/// The side widget of a selection that is exactly one editable live polygon.
+/// The side widget of a selection that is exactly one editable live polygon or star.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SideWidget {
     pub id: NodeId,
     /// Center in document coordinates.
     pub at: Point,
-    /// The polygon's side count.
+    /// The polygon's side count, or the star's point count.
     pub sides: u32,
+    /// The shape is a star: the drag sets its points (3 to 20) instead of a polygon's sides.
+    pub star: bool,
 }
 
 impl SideWidget {
     /// The widget beside `bx`, the selection's bounding box, at `zoom` (screen px per document
-    /// point). None unless the selection is one whole editable live polygon, with no anchors or
-    /// segments of it selected.
+    /// point). None unless the selection is one whole editable live polygon or star, with no
+    /// anchors or segments of it selected.
     pub fn of(doc: &Document, selection: &Selection, bx: &OrientedBox, zoom: f64) -> Option<Self> {
         let [id] = selection.objects[..] else { return None };
         if !selection.anchors.is_empty() || selection.segments.contains_key(&id) || !zoom.is_finite() || zoom <= 0.0 {
             return None;
         }
         let NodeKind::Path { live, .. } = &doc.node(id)?.kind else { return None };
-        let Some(LiveShape::Polygon { sides, .. }) = live.as_deref() else { return None };
+        let (sides, star) = match live.as_deref() {
+            Some(LiveShape::Polygon { sides, .. }) => (*sides, false),
+            Some(LiveShape::Star { points, .. }) => (*points, true),
+            _ => return None,
+        };
         // After the kind: on a locked artboard it measures the art of the layer object holding `id`.
         if !doc.is_editable(id) {
             return None;
         }
         let r = bx.rect;
         let at = bx.to_doc() * Point::new(r.x1 + OFFSET_PX / zoom, r.center().y);
-        (at.x.is_finite() && at.y.is_finite()).then_some(Self { id, at, sides: *sides })
+        (at.x.is_finite() && at.y.is_finite()).then_some(Self { id, at, sides, star })
     }
 
     /// The widget the tool can drag (its bounding box and the shape widgets showing).
@@ -82,15 +96,35 @@ pub fn over_widget(cx: &ToolContext, p: Point) -> bool {
 /// The side count a drag of `steps` (down positive) gives a polygon of `from` sides: within 3 to 11,
 /// and `from` itself while a polygon of more than 11 sides has not been dragged up.
 pub fn sides_after(from: u32, steps: i64) -> u32 {
-    let (min, max) = (i64::from(MIN_SIDES), i64::from(MAX_SIDES));
-    let to = if from <= MAX_SIDES {
-        i64::from(from).saturating_add(steps)
-    } else if steps >= 0 {
-        return from;
+    count_after(from, steps, MIN_SIDES, MAX_SIDES)
+}
+
+/// The point count a drag of `steps` (down positive) gives a star of `from` points: within 3 to 20,
+/// and `from` itself while a star of more than 20 points has not been dragged up, or a star of
+/// fewer than 3 has not been dragged down.
+pub fn points_after(from: u32, steps: i64) -> u32 {
+    count_after(from, steps, MIN_POINTS, MAX_POINTS)
+}
+
+/// A count a drag of `steps` gives from `from`, within `min` to `max`. A count past `max` stays
+/// until the drag goes up a step, which gives `max`; one below `min` stays until it goes down a
+/// step, which gives `min`.
+fn count_after(from: u32, steps: i64, min: u32, max: u32) -> u32 {
+    let (lo, hi) = (i64::from(min), i64::from(max));
+    let to = if from > max {
+        if steps >= 0 {
+            return from;
+        }
+        (hi + 1).saturating_add(steps)
+    } else if from < min {
+        if steps <= 0 {
+            return from;
+        }
+        (lo - 1).saturating_add(steps)
     } else {
-        (max + 1).saturating_add(steps)
+        i64::from(from).saturating_add(steps)
     };
-    to.clamp(min, max) as u32
+    to.clamp(lo, hi) as u32
 }
 
 /// Dragging the side widget.
@@ -139,7 +173,7 @@ impl SideDrag {
             return vec![];
         }
         // The cast saturates: an infinite count of steps becomes i64::MAX or i64::MIN.
-        let sides = sides_after(self.widget.sides, steps as i64);
+        let sides = if self.widget.star { points_after(self.widget.sides, steps as i64) } else { sides_after(self.widget.sides, steps as i64) };
         if sides == self.sides {
             return vec![];
         }
@@ -149,7 +183,8 @@ impl SideDrag {
             out.push(Action::Begin("Live Shape".into()));
         }
         self.sides = sides;
-        out.push(Action::Preview("object.setLiveShape".into(), json!({ "id": self.widget.id.0, "sides": sides })));
+        let key = if self.widget.star { "points" } else { "sides" };
+        out.push(Action::Preview("object.setLiveShape".into(), json!({ "id": self.widget.id.0, key: sides })));
         out
     }
 
@@ -172,7 +207,8 @@ impl SideDrag {
         if !self.moved || !cx.measurement_labels {
             return vec![];
         }
-        vec![Overlay::Measure { p: self.at, text: format!("Sides: {}", self.sides) }]
+        let label = if self.widget.star { "Points" } else { "Sides" };
+        vec![Overlay::Measure { p: self.at, text: format!("{label}: {}", self.sides) }]
     }
 }
 
@@ -188,7 +224,17 @@ mod tests {
     /// A document holding a live polygon of `sides` sides and radius 100 placed by `xf`, and a
     /// selection of it.
     fn polygon_doc(sides: u32, xf: Affine) -> (Document, NodeId, Selection) {
-        let live = LiveShape::Polygon { radius: 100.0, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
+        shape_doc(LiveShape::Polygon { radius: 100.0, sides, xf, radii: vec![], kinds: vec![], radii_relative: false })
+    }
+
+    /// A document holding a live star of `points` points, radii 100 and 50, placed by `xf`, and a
+    /// selection of it.
+    fn star_doc(points: u32, xf: Affine) -> (Document, NodeId, Selection) {
+        shape_doc(LiveShape::Star { r1: 100.0, r2: 50.0, points, xf, radii: vec![], kinds: vec![], radii_relative: false })
+    }
+
+    /// A document holding the live shape `live`, and a selection of it.
+    fn shape_doc(live: LiveShape) -> (Document, NodeId, Selection) {
         let mut d = Document::new(800.0, 800.0);
         let l = d.layers[0].id;
         let id = d.alloc_id();
@@ -224,6 +270,42 @@ mod tests {
         assert_eq!(sides_after(40, -1), 11);
         assert_eq!(sides_after(40, -2), 10);
         assert_eq!(sides_after(1000, -100), 3);
+    }
+
+    #[test]
+    fn a_star_s_counts_stay_within_three_and_twenty() {
+        assert_eq!(points_after(5, 1), 6);
+        assert_eq!(points_after(5, 100), 20);
+        assert_eq!(points_after(5, -100), 3);
+        assert_eq!(points_after(20, i64::MAX), 20);
+        // Over 20: unchanged until the drag goes up, which gives 20.
+        assert_eq!(points_after(40, 3), 40);
+        assert_eq!(points_after(40, -1), 20);
+        // Under 3 (a two-point star): unchanged until the drag goes down, which gives 3.
+        assert_eq!(points_after(2, 0), 2);
+        assert_eq!(points_after(2, -4), 2);
+        assert_eq!(points_after(2, 1), 3);
+        assert_eq!(points_after(2, 2), 4);
+        assert_eq!(points_after(2, i64::MIN), 2);
+    }
+
+    /// A live star shows the widget, and dragging it down a step gives the star a point, in one
+    /// undo step, with the count beside the pointer.
+    #[test]
+    fn dragging_a_star_s_widget_down_adds_a_point() {
+        let (d, id, s) = star_doc(5, Affine::translate((300.0, 300.0)));
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let (w, _) = SideWidget::for_tool(&c).expect("a widget on a live star");
+        assert_eq!((w.id, w.sides, w.star), (id, 5, true));
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, w.at));
+        let to = w.at + vectorcraft_geom::Vec2::new(0.0, STEP_PX + 1.0);
+        let out = t.pointer(&c, &ev(PointerKind::Drag, to));
+        assert_eq!(out[0], Action::Begin("Live Shape".into()));
+        assert!(matches!(&out[1], Action::Preview(cmd, v) if cmd == "object.setLiveShape" && *v == json!({ "id": id.0, "points": 6 })), "{out:?}");
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { text, .. } if text == "Points: 6")));
+        assert_eq!(t.pointer(&c, &ev(PointerKind::Up, to)), vec![Action::Commit]);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::picks::{answer_dialog, open_dialogs};
+use super::picks::{answer_dialog, cancel_dialog, open_dialogs};
 use crate::{Services, VectorcraftApp};
 
 /// A fresh folder for one test.
@@ -153,6 +153,45 @@ fn an_svg_is_whole_once_its_root_ends() {
     assert!(!whole(&doc[..doc.find("<rect").unwrap() + 40]), "cut after a child");
     assert!(!whole(&format!("{doc}<!-- unfinished")), "an unfinished comment after it");
     assert!(whole(&format!("{doc}<?app text <?nested?>")), "an instruction whose content holds `<?`");
+    let open = r#"<svg xmlns="http://www.w3.org/2000/svg">"#;
+    assert!(
+        whole(&format!(
+            "<?xml version=\"1.0\"?>{open}<!-- <?in-comment --></svg>
+<?app done?>"
+        )),
+        "a comment that holds `<?`"
+    );
+    assert!(!whole(&format!(r#"{open}<svg width="1" height="1"/>"#)), "a nested svg ended, the root hasn't");
+    assert!(!whole(&format!("{open}<svg><rect/></svg>")), "a nested svg closed, the root hasn't");
+    assert!(!whole(&format!("{open}<style><![CDATA[ a > b </svg> ")), "a closing tag inside an unfinished CDATA section");
+    assert!(whole(&format!("{open}<style><![CDATA[ a > b </svg> ]]></style></svg>")));
+    assert!(whole(&format!(r#"{open}<text data-note="a > b, </svg>">x</text></svg>"#)), "markup inside a quoted value");
+    let doctype = r#"<!DOCTYPE svg [ <!-- it's > here --> <!ENTITY ns "http://www.w3.org/2000/svg"> ]>"#;
+    assert!(whole(&format!("{doctype}{doc}")) && !whole(doctype), "a DOCTYPE with an internal subset");
+}
+
+// Cancel keeps the unsaved changes: the same bytes written again are not asked about a second
+// time, and a different version is.
+#[test]
+fn a_version_asked_about_is_not_asked_about_again() {
+    let d = dir("declined");
+    let file = d.join("art.svg").to_string_lossy().into_owned();
+    std::fs::write(&file, svg(1)).unwrap();
+    let mut app = app_with(&file);
+    rect(&mut app);
+    let edited = objects(&app);
+    write_elsewhere(&file, svg(4));
+    frames(&mut app);
+    let id = open_dialogs(&app).pop().unwrap().id;
+    cancel_dialog(&mut app, id);
+    assert!(!asking(&app));
+    write_elsewhere(&file, svg(4));
+    frames(&mut app);
+    assert!(!asking(&app), "the same bytes again");
+    assert_eq!(objects(&app), edited, "the changes are kept");
+    write_elsewhere(&file, svg(5));
+    frames(&mut app);
+    assert!(asking(&app), "another version");
 }
 
 // A PDF is whole once `%%EOF` is near its end. An EPS isn't held to that: its editing data or

@@ -341,7 +341,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
 /// guide kind's ruler, and both glyphs are in the app's icon set.
 #[test]
 fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -355,7 +355,7 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
     };
     let (across, down) = (icon_of(false), icon_of(true));
     assert_ne!(across, down, "the two kinds of guide rows look alike");
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     for icon in [&across, &down] {
         assert!(has_icon(icon), "{icon:?} is in no icon set, so the row draws nothing");
     }
@@ -1570,4 +1570,57 @@ fn the_order_revision_follows_what_the_display_order_reads() {
     assert_ne!(closed, left, "closing a row moves it");
     name_row(&mut app, a, "A");
     assert_ne!(order(&app), closed, "an edit moves it");
+}
+
+/// The Layers panel beside the Swatches panel, for comparing their footer icons.
+fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    show(app, ui);
+    crate::panels::swatches::show(app, ui);
+}
+
+/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
+    shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
+                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no icon drawn in {rect:?}"))
+}
+
+/// Create New Layer shows the icon the other panels' new-item buttons show (here New Swatch), and Create New
+/// Sublayer shows a different one, so the generic new-item glyph adds a layer rather than a sublayer. A click on
+/// each makes a layer directly above the current one and a sublayer inside it.
+#[test]
+fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
+    use crate::tests::panel_harness::Panel;
+
+    let (app, layer, _) = two_rects();
+    let mut panel = Panel::new(app, layers_and_swatches);
+    let (shapes, _) = panel.paint_at(2.0);
+    let new_item = icon_texture(&shapes, panel.rect("New Swatch"));
+    let new_layer = icon_texture(&shapes, panel.rect("Create New Layer"));
+    let new_sublayer = icon_texture(&shapes, panel.rect("Create New Sublayer"));
+    assert_eq!(new_layer, new_item, "Create New Layer shows the new-item icon");
+    assert_ne!(new_sublayer, new_item, "Create New Sublayer does not show the new-item icon");
+
+    panel.click("Create New Layer");
+    let added = {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let ids: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 2, "a top-level layer is added");
+        assert_eq!(ids[0], layer, "directly above the current layer");
+        assert!(doc.node(layer).unwrap().children().into_iter().flatten().all(|c| !c.is_layer()), "and not inside it");
+        ids[1]
+    };
+    panel.click("Create New Sublayer");
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
+    assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
 }

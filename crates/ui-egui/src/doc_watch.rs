@@ -5,34 +5,31 @@
 //! once it is in front, and Cancel keeps the changes until the file changes again.
 //!
 //! - **VectorCraft's own reads and writes** (open, save, Revert, a reload) are recorded with the
-//!   watcher ([`FileWatch::known_now`]), so they never count as a change, and a version found before
+//!   watcher (`Saves::known_now`), so they never count as a change, and a version found before
 //!   them is dropped.
 //! - **A version with the same contents** (`touch`, a sync tool's attributes, a checkout of
-//!   identical bytes) is not a change: the hash of the contents VectorCraft last read or wrote is
-//!   kept, taken off the UI thread.
+//!   identical bytes) is not a change: its digest is compared with the one Save keeps of the bytes
+//!   VectorCraft last read or wrote (`Saves::holds`), and with the version last asked about.
 //! - **A half-written file** isn't read: the watcher reads a version once it has stopped changing,
-//!   and an SVG must then end its root element (comments and processing instructions may follow),
-//!   a PDF (or a `.ai` that holds one) have `%%EOF` near its end, and an EPS have ended any editing
-//!   data it began. The writer's next version is looked at again.
+//!   and an SVG must then have ended its root element and whatever follows it, a PDF (or a `.ai`
+//!   that holds one) have `%%EOF` near its end, and an EPS have ended any editing data it began.
+//!   The writer's next version is looked at again.
 //! - **Not while busy:** nothing is applied while a dialog is open, during a drag, while a script
 //!   runs, or while a save of any document is being written; the next frame after looks again.
 //! - Documents restored by Data Recovery aren't watched: their file isn't what they hold. The web
 //!   build has no files, so this module is desktop only.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 use craft::host::Wake;
-use craft::platform::watch::{Changed, FileStamp, ReadPolicy};
+use craft::platform::watch::{Changed, ReadPolicy};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use vectorcraft_engine::cmd::fileio;
 
 use crate::{VectorcraftApp, dialogs};
-
-/// The hash of a version of a document's file: what VectorCraft last read or wrote there.
-type Contents = Arc<Mutex<HashMap<u64, (FileStamp, u64)>>>;
 
 /// What the app keeps for its open documents' files.
 #[derive(Default)]
@@ -42,7 +39,9 @@ pub(crate) struct DocWatch {
     /// Each watched document's [`DocState::reverts`](vectorcraft_engine::DocState::reverts) when last
     /// seen: a change means its file was read again (Revert, a reload).
     reverts: HashMap<u64, u64>,
-    contents: Contents,
+    /// The digest of the version of each document's file last found that the document doesn't
+    /// show: one asked about, or one that couldn't be read. The same bytes again are not news.
+    seen: HashMap<u64, [u8; 32]>,
     /// Changes waiting for their document, which has unsaved changes, to come to the front.
     ask: HashMap<u64, Changed<u64>>,
 }
@@ -80,10 +79,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
-fn rfind(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).rposition(|w| w == needle)
-}
-
 /// A PDF (a `.pdf`, or a `.ai` that holds one) is whole once `%%EOF` is in its last KiB, where the
 /// format puts it. PostScript has no such end: an EPS may keep editing data or a preview after
 /// `%%EOF`, or have none, so it is whole once it stopped changing, unless it began editing data
@@ -100,61 +95,64 @@ fn pdf_or_postscript_is_whole(bytes: &[u8]) -> bool {
     }
 }
 
-/// Whether an SVG's last tag, after any whitespace, comments and processing instructions, ends
-/// its root: `</svg>` (or a prefixed `</x:svg>`), or a root `<svg …/>` with no content. A nested
-/// `<svg/>` that a writer paused after looks the same; its reload then fails and is reported, and
-/// the writer's next version reloads.
+/// Whether an SVG's root element has ended, and nothing after it is cut off. The markup is walked
+/// from the start, counting the elements that are open: comments, processing instructions, CDATA
+/// sections, the DOCTYPE and quoted attribute values are stepped over whole, so a `<`, a `>` or a
+/// tag inside one of them is not taken for markup, and a nested `<svg>` that ended is not taken
+/// for the root. A file that is not well formed in another way counts as whole: reading it says why.
 fn svg_is_whole(bytes: &[u8]) -> bool {
-    let mut end = bytes.trim_ascii_end();
-    loop {
-        let start = if end.ends_with(b"-->") {
-            rfind(end, b"<!--")
-        } else if end.ends_with(b"?>") {
-            // An instruction's content may hold `<?` but no `?>`: it starts at the first `<?`
-            // after the `?>` before it.
-            let body = end.get(..end.len() - 2).unwrap_or_default();
-            let after = rfind(body, b"?>").map_or(0, |i| i + 2);
-            find(body.get(after..).unwrap_or_default(), b"<?").map(|i| after + i)
+    let (mut rest, mut open, mut rooted) = (bytes, 0usize, false);
+    while let Some(at) = rest.iter().position(|b| *b == b'<') {
+        rest = rest.get(at..).unwrap_or_default();
+        let after = |from: usize, close: &[u8]| find(rest.get(from..).unwrap_or_default(), close).map(|i| from + i + close.len());
+        let (end, element) = if rest.starts_with(b"<!--") {
+            (after(4, b"-->"), false)
+        } else if rest.starts_with(b"<![CDATA[") {
+            (after(9, b"]]>"), false)
+        } else if rest.starts_with(b"<?") {
+            (after(2, b"?>"), false)
         } else {
-            break;
+            (tag_end(rest), !rest.starts_with(b"<!"))
         };
-        let Some(start) = start else { return false };
-        end = end.get(..start).unwrap_or_default().trim_ascii_end();
-    }
-    let Some(start) = end.iter().rposition(|b| *b == b'<') else { return false };
-    let tag = end.get(start + 1..).unwrap_or_default();
-    let (name, closing) = match tag.strip_prefix(b"/") {
-        Some(name) => (name, true),
-        None => (tag, false),
-    };
-    let name = name.split(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>').next().unwrap_or_default();
-    let is_svg = name == b"svg" || name.ends_with(b":svg");
-    is_svg && end.ends_with(b">") && (closing || end.ends_with(b"/>"))
-}
-
-fn hash(bytes: &[u8]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
-}
-
-/// VectorCraft just read or wrote `uid`'s file at `path`: keep the hash of its contents, so a later
-/// version with the same bytes isn't taken for a change. Read off the UI thread (in tests on it);
-/// a file that changes meanwhile gets no hash, and its next version counts as a change.
-pub(crate) fn note_contents(app: &VectorcraftApp, uid: u64, path: &Path) {
-    let Some(stamp) = FileStamp::at(path) else { return };
-    let (contents, path) = (Arc::clone(&app.doc_watch.contents), path.to_path_buf());
-    let read = move || {
-        let Ok(bytes) = std::fs::read(&path) else { return };
-        if FileStamp::at(&path) == Some(stamp) {
-            contents.lock().unwrap_or_else(PoisonError::into_inner).insert(uid, (stamp, hash(&bytes)));
+        // Cut inside a tag, a comment, an instruction or a CDATA section.
+        let Some(end) = end else { return false };
+        let tag = rest.get(..end).unwrap_or_default();
+        if tag.starts_with(b"</") {
+            open = open.saturating_sub(1);
+        } else if element {
+            rooted = true;
+            if !tag.ends_with(b"/>") {
+                open += 1;
+            }
         }
-    };
-    if cfg!(test) {
-        read();
-    } else if std::thread::Builder::new().name("vectorcraft-doc-hash".into()).spawn(read).is_err() {
-        log::debug!("doc watch: no thread to hash the document's file");
+        rest = rest.get(end..).unwrap_or_default();
     }
+    rooted && open == 0
+}
+
+/// Where the tag (or DOCTYPE) that `tag` starts with ends, after its `>`: a `>` in a quoted value
+/// or in a DOCTYPE's internal subset (`[ … ]`, whose comments are stepped over) doesn't end it.
+/// `None` when it is cut off.
+fn tag_end(tag: &[u8]) -> Option<usize> {
+    let (mut quote, mut subset, mut i) = (None, 0usize, 0usize);
+    while let Some(b) = tag.get(i).copied() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if subset > 0 && tag.get(i..).is_some_and(|t| t.starts_with(b"<!--")) => {
+                i += 4 + find(tag.get(i + 4..)?, b"-->")? + 2;
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => subset += 1,
+                b']' => subset = subset.saturating_sub(1),
+                b'>' if subset == 0 => return Some(i + 1),
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    None
 }
 
 impl VectorcraftApp {
@@ -170,15 +168,15 @@ impl VectorcraftApp {
             .filter_map(|d| Some((d.uid, d.path.clone()?)))
             .collect();
         for (uid, path) in reread {
-            self.saves.watch.known_now(uid, Path::new(&path));
-            note_contents(self, uid, Path::new(&path));
+            self.saves.known_now(uid, Path::new(&path));
+            self.doc_watch.seen.remove(&uid);
             self.doc_watch.ask.remove(&uid);
         }
         let docs = self.session.documents();
         self.doc_watch.reverts = docs.iter().map(|d| (d.uid, d.reverts)).collect();
         let open = |uid: &u64| docs.iter().any(|d| d.uid == *uid);
         self.doc_watch.ask.retain(|uid, _| open(uid));
-        self.doc_watch.contents.lock().unwrap_or_else(PoisonError::into_inner).retain(|uid, _| open(uid));
+        self.doc_watch.seen.retain(|uid, _| open(uid));
         let watched: Vec<(u64, std::path::PathBuf)> =
             docs.iter().filter(|d| !d.recovered).filter_map(|d| Some((d.uid, d.path.as_deref()?.into()))).collect();
         self.saves.watch.set(watched);
@@ -199,22 +197,30 @@ impl VectorcraftApp {
     /// changes.
     fn file_changed(&mut self, change: Changed<u64>) {
         let Some(st) = self.session.documents().iter().find(|d| d.uid == change.key) else { return };
-        let Some(path) = st.path.clone() else { return };
+        let (Some(path), dirty) = (st.path.clone(), st.is_dirty()) else { return };
         let Some(bytes) = change.bytes.as_deref() else { return };
         // Still being written (a writer that paused): its next version is looked at.
         if !is_whole(&path, bytes) {
             return;
         }
-        let new = hash(bytes);
-        {
-            let mut contents = self.doc_watch.contents.lock().unwrap_or_else(PoisonError::into_inner);
-            let same = contents.get(&change.key).is_some_and(|(_, h)| *h == new);
-            contents.insert(change.key, (change.stamp, new));
-            if same {
-                return;
-            }
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        // The bytes the document was read from or saved as: nothing changed, and a version that
+        // waited to be asked about is gone from the disk.
+        if self.saves.holds(change.key, &change.path, &digest) {
+            self.doc_watch.seen.remove(&change.key);
+            self.doc_watch.ask.remove(&change.key);
+            return;
         }
-        if st.is_dirty() {
+        // The bytes last asked about again: the question, if it still waits, is about this version.
+        if self.doc_watch.seen.insert(change.key, digest) == Some(digest) {
+            if let Some(waiting) = self.doc_watch.ask.get_mut(&change.key) {
+                *waiting = change;
+            }
+            return;
+        }
+        // An older version that waited to be asked about is no longer the file's.
+        self.doc_watch.ask.remove(&change.key);
+        if dirty {
             self.doc_watch.ask.insert(change.key, change);
             return;
         }
@@ -230,7 +236,9 @@ impl VectorcraftApp {
         match fileio::reload_with(&mut self.session, index, bytes) {
             Ok(_) => {
                 // This version is the document's own now (Save no longer asks about it).
-                self.saves.watch.known_as(change.key, &change.path, Some(change.stamp));
+                if let Some(digest) = self.doc_watch.seen.remove(&change.key) {
+                    self.saves.loaded(change.key, &change.path, change.stamp, digest);
+                }
                 if let Some(st) = self.session.document_mut(change.key) {
                     self.doc_watch.reverts.insert(change.key, st.reverts);
                 }

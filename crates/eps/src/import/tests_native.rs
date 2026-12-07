@@ -2240,6 +2240,38 @@ fn ai_variable_bindings_bind_the_objects_they_name() {
     assert!(!r.warnings.iter().any(|w| w.contains("variable library")), "{:?}", r.warnings);
 }
 
+/// Hidden, locked type whose style comes in as a group of its drawn look and the type (the look has
+/// its own transparency) is hidden and locked on that group. A visibility variable bound to the
+/// type binds the group, so showing it shows the type; a text variable still binds the type.
+#[test]
+fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, t: &str| {
+        let uid = "/XMLUIDREF : (type_x5F_1) ;";
+        let attributes = [("trait", XmlValue::Str(t)), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(uid))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let declared = vec![declare("v_shown", "visibility"), declare("v_text", "textcontent")];
+    let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+    let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let drawing = "0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
+    // The look at half opacity; the type hidden (`1 Xw`) and locked (`1 A`), with its XML id.
+    let look = format!("0 Ae\nu\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{drawing}\nU\n0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let own: String = text_object(0).lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("{look}1 Xw\n1 A\n{own}{}1 (Unlisted) XW\n0 Xw\n0 A\n", named("type_x5F_1"));
+    let art = native_with_text(&(library + &layer("Art", true, &styled)), &doc);
+    let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+    let a = d.layers[0].children().unwrap();
+    let [group] = a.as_slice() else { panic!("one group of the look and the type: {a:#?} {notes:?}") };
+    assert!(matches!(group.kind, NodeKind::Group { .. }) && !group.visible && group.locked, "{group:#?}");
+    let type_id = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.id);
+    assert!(type_id.is_some(), "{group:#?}");
+    let vars = &d.variables;
+    assert_eq!(vars.objects_of("v_shown"), [group.id], "the hidden group, not the type in it: {notes:?}");
+    assert_eq!(vars.objects_of("v_text").first().copied(), type_id, "{notes:?}");
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
@@ -3341,6 +3373,180 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
     let [.., e, f] = b.xf.as_coeffs();
     assert!((e - 50.0).abs() < 1e-6 && (f - 50.0).abs() < 1e-6, "{:?}", b.xf);
     assert!(!r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
+}
+
+#[test]
+fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
+    let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let mut doc = text_document(&stories)
+        .replacen(
+            "/0 << /1 ",
+            r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 /9 false >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+            1,
+        )
+        .replacen("/5 << /0 0 >> /6 0", "/5 << /0 0 /2 19 >> /6 1", 1);
+    // Keep ASCII85's end marker on one line after inserting the style definitions.
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let art = native_with_text(&layers, &doc);
+    let result = import(&eps(&page_square(10, 10), &art)).unwrap();
+    assert_eq!(names(&result.document), ["Back", "Spare"], "{:?}", result.warnings);
+    let catalog = &result.document.para_styles;
+    let heading = catalog.iter().find(|style| style.name == "Heading").expect("the named sheet is in the document catalog");
+    assert_eq!(heading.attrs["left_indent"], serde_json::json!(8.0));
+    assert_eq!(heading.attrs["space_before"], serde_json::json!(3.0));
+    assert_eq!(heading.attrs["hyphenate"], serde_json::json!(false));
+    let texts = text_of(&result.document.layers[1]);
+    assert_eq!(texts.len(), 2);
+    assert_eq!(texts[0].para.style_name.as_deref(), Some("Heading"));
+    assert_eq!(texts[0].para.left_indent, 19.0);
+    assert_eq!(texts[0].para.space_before, 3.0);
+    assert!(!texts[0].para.hyphenate);
+    assert!(texts[1].para.style_name.is_none(), "source Normal keeps normal paragraph identity");
+}
+
+/// The file of [`editing_data_keeps_named_paragraph_styles_and_local_overrides`] with one point type
+/// story per `(scale, text)` in `stories`, each story's frame matrix scaled by its scale and its
+/// paragraph linked to Heading (left indent 8, space before 3) with no local attributes. The
+/// document's catalog and the text objects it keeps, in order.
+fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::TextStyleDef>, Vec<vectorcraft_doc::TextObject>) {
+    let scales: Vec<f64> = stories.iter().map(|(s, _)| *s).collect();
+    let stories: Vec<Story<'_>> =
+        stories.iter().enumerate().map(|(i, (_, text))| (*text, 0, (8200.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
+    let mut doc = text_document(&stories).replacen(
+        "/0 << /1 ",
+        r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+        1,
+    );
+    // Each replacement takes the next frame, story and paragraph still as `text_document` writes
+    // them: frame `i` gets scale `scales[i]`, and story `i` flows through frame `i`.
+    for (i, s) in scales.iter().enumerate() {
+        doc = doc
+            .replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {s:?} 0 0 {s:?} "), 1)
+            .replacen("/1 << /0 [ << /0 0 >> ] /2 [", &format!("/1 << /0 [ << /0 {i} >> ]  /2 ["), 1)
+            .replacen("/5 << /0 0 >> /6 0", "/5 << /0 0 >> /6 1", 1);
+    }
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let objects: String = (0..scales.len()).map(|i| text_object(i as u32)).collect();
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let result = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&result.document.layers[1]).into_iter().cloned().collect();
+    (result.document.para_styles.iter().cloned().collect(), texts)
+}
+
+/// Type stored with a frame matrix that scales it takes that scale on its paragraphs' indents and
+/// spacing, and the paragraph style it links is defined at the same scale: the linked paragraph
+/// matches its style (no overrides), so applying the style with overrides cleared keeps its
+/// spacing. Type stored at scale 1 keeps the definition at scale 1 (#11046).
+#[test]
+fn paragraph_styles_are_defined_at_the_scale_of_the_type_that_links_them() {
+    let heading =
+        |catalog: &[vectorcraft_doc::TextStyleDef]| catalog.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog").attrs.clone();
+    let styled = "Styled\r";
+    let (catalog, texts) = heading_type_at_scales(&[(2.0, styled)]);
+    assert_eq!(texts.len(), 1);
+    let para = &texts[0].para;
+    assert_eq!(para.style_name.as_deref(), Some("Heading"));
+    assert_eq!((para.left_indent, para.space_before), (16.0, 6.0));
+    assert_eq!(heading(&catalog), para.style_attrs(), "the linked paragraph has no overrides");
+
+    let (catalog, texts) = heading_type_at_scales(&[(1.0, styled)]);
+    assert_eq!((texts[0].para.left_indent, texts[0].para.space_before), (8.0, 3.0));
+    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+
+    // Type at several scales: the style takes the scale most of it has; a tie goes to scale 1.
+    let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (0.5, styled), (0.5, styled)]);
+    assert_eq!(texts.len(), 3);
+    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
+    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(4.0));
+    let (catalog, texts) = heading_type_at_scales(&[(0.5, styled), (1.0, styled)]);
+    assert_eq!(heading(&catalog), texts[1].para.style_attrs());
+    assert_eq!(heading(&catalog)["left_indent"], serde_json::json!(8.0));
+
+    // Blank point type makes no text object, so its scale doesn't count.
+    let (catalog, texts) = heading_type_at_scales(&[(1.0, styled), (2.0, "  \r"), (2.0, "  \r")]);
+    assert_eq!(texts.len(), 1);
+    assert_eq!(heading(&catalog), texts[0].para.style_attrs());
+}
+
+/// Threaded area type holds its story's paragraphs in its first frame: the frames after it, empty,
+/// hold no Heading paragraph, so their scale doesn't count for Heading.
+#[test]
+fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
+    let frame =
+        |x: f64, matrix: &str| format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 {matrix} >> >> >>", canvas_rect(x, 60.0, x + 20.0, 80.0));
+    // Twice the size, about the frame's own corner on the canvas.
+    let twice = |x: f64| {
+        let (cx, cy) = canvas(x, 80.0);
+        format!("/2 [ 2 0 0 2 {} {} ]", -cx, -cy)
+    };
+    let frames = [frame(10.0, ""), frame(40.0, &twice(40.0)), frame(70.0, &twice(70.0))];
+    // "Normal text\r" (12 characters) in Normal, then "Heading\r" (8) linked to Heading.
+    let story = "<< /0 << /0 (Normal text\\rHeading\\r) /5 << /0 [ << /0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >> /1 12 >> \
+                 << /0 << /0 << /0 () /5 << /0 0 >> /6 1 >> >> /1 8 >> ] >> \
+                 /6 << /0 [ << /0 << /0 << /0 () /5 0 /6 << /1 10.0 >> >> >> /1 20 >> ] >> >> /1 << /0 [ << /0 0 >> << /0 1 >> << /0 2 >> ] >> >>";
+    let mut doc = document_of(&frames, &[story.to_string()]).replacen(
+        "/0 << /1 ",
+        r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+        1,
+    );
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let objects = frame_object(0, 0) + &frame_object(0, 1) + &frame_object(0, 2);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 3, "{:?}", r.warnings);
+    let heading_para = texts[0].para_at(1);
+    assert_eq!(heading_para.style_name.as_deref(), Some("Heading"));
+    let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+    assert_eq!(heading.attrs, heading_para.style_attrs(), "the linked paragraph has no overrides");
+}
+
+/// The type a live envelope holds counts for the scale of the paragraph style it links, as the text
+/// object it takes the place of: two envelopes of Heading type at scale 1 outnumber one Heading text
+/// object at scale 2, so Heading is defined at scale 1.
+#[test]
+fn paragraph_styles_count_the_type_of_live_envelopes_at_its_scale() {
+    let Some(family) = installed_family() else { return };
+    let scales = [1.0, 1.0, 2.0];
+    let stories: Vec<Story<'_>> = (0..3).map(|i| ("FLUX\r", 0, (8170.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})")).replacen(
+        "/0 << /1 ",
+        r"/0 << /6 << /0 [ << /0 << /0 (Normal) /5 << /4 3 >> >> >>
+         << /0 << /0 (\376\377\000H\000e\000a\000d\000i\000n\000g) /5 << /2 8 >> /6 0 >> >> ] >> /1 ",
+        1,
+    );
+    for (i, s) in scales.iter().enumerate() {
+        doc = doc
+            .replacen("/2 [ 1 0 0 1 ", &format!("/2 [ {s:?} 0 0 {s:?} "), 1)
+            .replacen("/1 << /0 [ << /0 0 >> ] /2 [", &format!("/1 << /0 [ << /0 {i} >> ]  /2 ["), 1)
+            .replacen("/5 << /0 0 >> /6 0", "/5 << /0 0 >> /6 1", 1);
+    }
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let (mut envelopes, mut pages) = (String::new(), String::new());
+    for story in 0..2 {
+        let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type_of(&doc, story), 30.0));
+        envelopes += &type_envelope_of(story, &arc_keys(0.3), &drawn, "");
+        pages += &format!("\n{page}");
+    }
+    let art = native_with_text(&(layer("Art", true, &format!("{}\n{envelopes}", square(10, 10))) + &layer("Spare", false, &text_object(2))), &doc);
+    let r = import(&eps(&format!("{}{pages}", page_square(10, 10)), &art)).unwrap();
+    let (live, loose) = envelopes_and_type(&r.document);
+    assert_eq!(live.len(), 2, "{:?}", r.warnings);
+    assert_eq!(loose, [("FLUX".to_string(), true)], "{:?}", r.warnings);
+    let heading = r.document.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
+    assert_eq!(heading.attrs["left_indent"], serde_json::json!(8.0));
 }
 
 /// A run that sets no colour of its own takes its character style's (here `[Normal Character
@@ -8238,6 +8444,7 @@ fn type_with_a_distort_effect_comes_in_as_type_with_it_live() {
     // An angle that isn't a number: the drawing as paths, and no effect on the type.
     let (texts, paths) = open("Adobe Twirl", "NaN /Real (angle) ,\n");
     assert_eq!(paths, 1, "{texts:?}");
+    assert_eq!(texts.len(), 1, "{texts:?}");
     assert!(texts.iter().all(|(_, effects)| effects.is_empty()), "{texts:?}");
 }
 
@@ -8662,6 +8869,361 @@ fn trusted_editing_data_keeps_an_artboard_taller_than_its_pdf_page() {
     assert!(!read, "default import still rejects the size mismatch: {w:?}");
     let (_, w, read) = crate::layered_ai(&private(&art), Document::new(12000.0, 14400.0), vec![], false, true, 1.0);
     assert!(!read, "the uncapped dimension must still match: {w:?}");
+}
+
+/// A locked layer as the format writes it.
+fn locked_layer(name: &str, body: &str) -> String {
+    format!("%AI5_BeginLayer\n1 1 0 1 0 0 1 0 79 128 255 0 50 0 Lb\n({name}) Ln\n{body}\nLB\n%AI5_EndLayer--\n")
+}
+
+#[test]
+fn ai_locked_layers_and_groups_preserve_locks() {
+    let art_locked_group = format!("1 A\nu\n{}\nU\n0 A", square(10, 10));
+    let plain_layer = layer("Unlocked Layer", true, &square(0, 0));
+    let locked_l = locked_layer("Locked Layer", &art_locked_group);
+    let n = native(&format!("{plain_layer}{locked_l}"));
+    let file = private(&n);
+    let (doc, notes, read) = crate::layered_ai(&file, pdf_part(10.0, 86.0), vec![], false, true, 1.0);
+    assert!(read, "{notes:?}");
+    let unlocked = doc.layers.iter().find(|l| l.name.as_deref() == Some("Unlocked Layer")).unwrap();
+    let locked = doc.layers.iter().find(|l| l.name.as_deref() == Some("Locked Layer")).unwrap();
+    assert!(!unlocked.locked, "Unlocked Layer is not locked");
+    assert!(locked.locked, "Locked Layer retains locked == true");
+    let group = locked.children().and_then(|c| c.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })));
+    assert!(group.is_some_and(|g| g.locked), "group with 1 A retains locked == true");
+}
+
+#[test]
+fn ai_fallback_to_pdf_part_preserves_private_stream_layer_and_group_locks() {
+    use std::sync::Arc;
+    let art_locked_group = format!("1 A\nu\n{}\nU\n%_/ArtDictionary :\n%_(Locked Subgroup) /String (AIArtName) ,\n%_;\n0 A", square(10, 10));
+    let locked_l = locked_layer("Map Layer", &art_locked_group);
+    let n = native(&locked_l);
+    let file = private(&n);
+    let mut pdf = Document::new(100.0, 100.0);
+    pdf.layers.clear();
+    let mut vis_layer = Node::layer(pdf.alloc_id(), "Map Layer", LayerColor::Preset(0));
+    vis_layer.locked = false;
+    let mut vis_group = Node::group(pdf.alloc_id(), vec![]);
+    vis_group.name = Some("Locked Subgroup".to_string());
+    vis_group.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_group));
+    }
+    pdf.layers.push(Arc::new(vis_layer));
+
+    let layers = crate::AiLayers::decode(&file);
+    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default());
+    assert!(!read, "falls back to PDF part");
+    let map_layer = doc.layers.iter().find(|l| l.name.as_deref() == Some("Map Layer")).unwrap();
+    assert!(map_layer.locked, "Map Layer preserved locked == true from private stream metadata");
+    let subgroup = map_layer.children().and_then(|c| c.iter().find(|n| n.name.as_deref() == Some("Locked Subgroup"))).unwrap();
+    assert!(subgroup.locked, "Locked Subgroup preserved locked == true from private stream metadata");
+}
+
+#[test]
+fn ai_duplicate_group_names_under_different_layers_preserve_individual_lock_states() {
+    use std::sync::Arc;
+    let art_locked_group = format!("1 A\nu\n{}\nU\n%_/ArtDictionary :\n%_(SharedGroup) /String (AIArtName) ,\n%_;\n0 A", square(10, 10));
+    let art_unlocked_group = format!("0 A\nu\n{}\nU\n%_/ArtDictionary :\n%_(SharedGroup) /String (AIArtName) ,\n%_;\n0 A", square(10, 10));
+    let layer_a = layer("Layer A", true, &art_locked_group);
+    let layer_b = layer("Layer B", true, &art_unlocked_group);
+    let n = native(&format!("{layer_a}{layer_b}"));
+    let file = private(&n);
+
+    let mut pdf = Document::new(100.0, 100.0);
+    pdf.layers.clear();
+    let mut vis_a = Node::layer(pdf.alloc_id(), "Layer A", LayerColor::Preset(0));
+    let mut vis_grp_a = Node::group(pdf.alloc_id(), vec![]);
+    vis_grp_a.name = Some("SharedGroup".to_string());
+    vis_grp_a.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_a.kind {
+        children.push(Arc::new(vis_grp_a));
+    }
+
+    let mut vis_b = Node::layer(pdf.alloc_id(), "Layer B", LayerColor::Preset(1));
+    let mut vis_grp_b = Node::group(pdf.alloc_id(), vec![]);
+    vis_grp_b.name = Some("SharedGroup".to_string());
+    vis_grp_b.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_b.kind {
+        children.push(Arc::new(vis_grp_b));
+    }
+    pdf.layers.push(Arc::new(vis_a));
+    pdf.layers.push(Arc::new(vis_b));
+
+    let layers = crate::AiLayers::decode(&file);
+    let (doc, _notes, read) = crate::layered_ai_from(layers, pdf, vec![], false, false, 1.0, crate::NameEncoding::default());
+    assert!(!read, "falls back to PDF part");
+
+    let l_a = doc.layers.iter().find(|l| l.name.as_deref() == Some("Layer A")).unwrap();
+    let l_b = doc.layers.iter().find(|l| l.name.as_deref() == Some("Layer B")).unwrap();
+    let grp_a = l_a.children().and_then(|c| c.iter().find(|n| n.name.as_deref() == Some("SharedGroup"))).unwrap();
+    let grp_b = l_b.children().and_then(|c| c.iter().find(|n| n.name.as_deref() == Some("SharedGroup"))).unwrap();
+
+    assert!(grp_a.locked, "Layer A's SharedGroup is locked");
+    assert!(!grp_b.locked, "Layer B's SharedGroup remains unlocked");
+}
+
+#[test]
+fn ai_reordered_mixed_named_and_unnamed_children_preserve_locks() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
+    let mut priv_unnamed = Node::group(doc.alloc_id(), vec![]);
+    priv_unnamed.locked = false;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_unnamed));
+        children.push(Arc::new(priv_roads));
+    }
+
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    vis_roads.locked = false;
+    let mut vis_unnamed = Node::group(doc.alloc_id(), vec![]);
+    vis_unnamed.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads));
+        children.push(Arc::new(vis_unnamed));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let roads = visible_layers[0].children().unwrap()[0].clone();
+    let unnamed = visible_layers[0].children().unwrap()[1].clone();
+    assert_eq!(roads.name.as_deref(), Some("Roads"));
+    assert!(roads.locked, "Roads matched by unique name and preserved locked == true");
+    assert!(!unnamed.locked, "unnamed child matched to unlocked private child");
+}
+
+#[test]
+fn ai_reordered_three_children_roads_triangle_circle_preserve_locks() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    // Private children: [Roads (unlocked), locked triangle (unnamed), unlocked circle (unnamed)]
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = false;
+    let mut priv_triangle = Node::group(doc.alloc_id(), vec![]);
+    priv_triangle.locked = true;
+    let mut priv_circle = Node::group(doc.alloc_id(), vec![]);
+    priv_circle.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+        children.push(Arc::new(priv_triangle));
+        children.push(Arc::new(priv_circle));
+    }
+
+    // Visible children: [triangle (unnamed), circle (unnamed), Roads]
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut vis_triangle = Node::group(doc.alloc_id(), vec![]);
+    vis_triangle.locked = false;
+    let mut vis_circle = Node::group(doc.alloc_id(), vec![]);
+    vis_circle.locked = false;
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    vis_roads.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_triangle));
+        children.push(Arc::new(vis_circle));
+        children.push(Arc::new(vis_roads));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let vis_tri = visible_layers[0].children().unwrap()[0].clone();
+    let vis_circ = visible_layers[0].children().unwrap()[1].clone();
+    let vis_rd = visible_layers[0].children().unwrap()[2].clone();
+
+    assert!(!vis_tri.locked, "unnamed triangle does not pair blindly with private triangle");
+    assert!(!vis_circ.locked, "unnamed circle remains unlocked");
+    assert!(!vis_rd.locked, "Roads matched to unlocked private Roads by unique name");
+}
+
+/// The PDF part's one layer, named for its page because the PDF part has no layers, isn't the
+/// editing data's one layer: nothing says the art on it is that layer's, so the layer's lock and
+/// those of what it holds stay out of it.
+#[test]
+fn ai_fallback_with_generated_page_name_does_not_take_private_layer_lock() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Map", LayerColor::Preset(0));
+    priv_layer.locked = true;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+    }
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Page 1", LayerColor::Preset(0));
+    let mut vis_roads = Node::group(doc.alloc_id(), vec![]);
+    vis_roads.name = Some("Roads".to_string());
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    assert!(!visible_layers[0].locked, "the page's layer doesn't take the editing data's layer lock");
+    assert!(!visible_layers[0].children().unwrap()[0].locked, "nor does what it holds");
+}
+
+/// An editing copy that doesn't fit the PDF part (a stale copy of another page size) is set aside,
+/// and the PDF part without layers comes in on one layer named for its page: the editing copy's
+/// locked layer doesn't lock that art, which nothing ties to it.
+#[test]
+fn a_stale_editing_copy_does_not_lock_the_pdf_parts_page_layer() {
+    let art = native(&locked_layer("Map", &square(10, 10)));
+    let mut page = Document::new(300.0, 300.0);
+    std::sync::Arc::make_mut(&mut page.layers[0]).name = Some("Page 1".into());
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    assert!(!read, "the editing copy of another page size is set aside: {w:?}");
+    assert_eq!(names(&d), ["Page 1"], "{w:?}");
+    assert!(!d.layers[0].locked, "the page's layer isn't locked: {w:?}");
+}
+
+#[test]
+fn ai_unnamed_visible_child_does_not_pair_with_private_node() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut priv_unnamed = Node::group(doc.alloc_id(), vec![]);
+    priv_unnamed.locked = false;
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_unnamed));
+        children.push(Arc::new(priv_roads));
+    }
+
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut vis_first = Node::group(doc.alloc_id(), vec![]);
+    vis_first.locked = false;
+    let mut vis_second = Node::group(doc.alloc_id(), vec![]);
+    vis_second.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_first));
+        children.push(Arc::new(vis_second));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let first = visible_layers[0].children().unwrap()[0].clone();
+    let second = visible_layers[0].children().unwrap()[1].clone();
+    assert!(!first.locked, "first unnamed visible group is unlocked");
+    assert!(!second.locked, "second unnamed visible group does not pair positionally with locked Roads group");
+}
+
+#[test]
+fn ai_multi_page_unlayered_pdf_does_not_blindly_pair_with_private_layers() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_1 = Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
+    priv_1.locked = true;
+    let mut priv_2 = Node::layer(doc.alloc_id(), "Layer 2", LayerColor::Preset(0));
+    priv_2.locked = false;
+
+    let vis_1 = Node::layer(doc.alloc_id(), "Page 1", LayerColor::Preset(0));
+    let vis_2 = Node::layer(doc.alloc_id(), "Page 2", LayerColor::Preset(0));
+
+    let mut visible_layers = vec![Arc::new(vis_1), Arc::new(vis_2)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_1), super::native::layers::LockTree::from_node(&priv_2)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    assert!(!visible_layers[0].locked, "Page 1 does not pair with private Layer 1");
+    assert!(!visible_layers[1].locked, "Page 2 does not pair with private Layer 2");
+}
+
+#[test]
+fn ai_duplicate_visible_name_does_not_lock_multiple_from_single_private_node() {
+    use std::sync::Arc;
+    let mut doc = Document::new(100.0, 100.0);
+    let mut priv_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut priv_roads = Node::group(doc.alloc_id(), vec![]);
+    priv_roads.name = Some("Roads".to_string());
+    priv_roads.locked = true;
+    let mut priv_buildings = Node::group(doc.alloc_id(), vec![]);
+    priv_buildings.name = Some("Buildings".to_string());
+    priv_buildings.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut priv_layer.kind {
+        children.push(Arc::new(priv_roads));
+        children.push(Arc::new(priv_buildings));
+    }
+
+    let mut vis_layer = Node::layer(doc.alloc_id(), "Layer", LayerColor::Preset(0));
+    let mut vis_roads1 = Node::group(doc.alloc_id(), vec![]);
+    vis_roads1.name = Some("Roads".to_string());
+    vis_roads1.locked = false;
+    let mut vis_roads2 = Node::group(doc.alloc_id(), vec![]);
+    vis_roads2.name = Some("Roads".to_string());
+    vis_roads2.locked = false;
+    if let NodeKind::Layer { children, .. } = &mut vis_layer.kind {
+        children.push(Arc::new(vis_roads1));
+        children.push(Arc::new(vis_roads2));
+    }
+
+    let mut visible_layers = vec![Arc::new(vis_layer)];
+    let private_layers = vec![super::native::layers::LockTree::from_node(&priv_layer)];
+    super::native::layers::apply_private_layer_locks(&mut visible_layers, &private_layers);
+
+    let r1 = visible_layers[0].children().unwrap()[0].clone();
+    let r2 = visible_layers[0].children().unwrap()[1].clone();
+    assert!(!r1.locked, "ambiguous duplicate visible name does not receive private lock");
+    assert!(!r2.locked, "second duplicate visible name remains unlocked");
+}
+
+/// #9176: a file with more text objects than the page's type can be matched with each, all but one
+/// of them made from its text document, opens with its layers, and what is locked in it stays
+/// locked. Only the one text object whose type isn't made is matched with the page's type; the made
+/// ones are weighed by where they lie. (Our own minimized copy of the reported file's structure:
+/// about two thousand text objects whose type the text document makes, a few it can't, and as many
+/// pieces of type on the page, with locked groups.)
+#[test]
+fn a_file_with_many_made_text_objects_and_one_unread_keeps_its_layers_and_locks() {
+    // Every text object against every piece of the page's type is past `MAX_PAIRS` (four million).
+    let many = 2050;
+    let doc =
+        last_frame_unread(&text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Odd\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)]));
+    let locked_group = format!("1 A\nu\n{}\nU\n0 A\n", square(10, 10));
+    let art = native_with_text(&layer("Map", true, &(locked_group + &text_object(0).repeat(many) + &text_object(1))), &doc);
+    // The PDF part: the square, the made type where the text document puts it, once per text object,
+    // and as many small pieces of type apart from one another, which the one text object whose type
+    // isn't made takes.
+    let mut page = pdf_part(10.0, 86.0);
+    let layer_id = page.layers[0].id;
+    let put = |page: &mut Document, at: (f64, f64), text: &str, size: f64| {
+        let style = vectorcraft_doc::CharStyle { size, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(at.0, at.1), text, style);
+        let id = page.alloc_id();
+        let end = page.layers[0].children().map_or(0, |c| c.len());
+        page.insert(Some(layer_id), end, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+    };
+    for _ in 0..many {
+        put(&mut page, (58.5, 38.5), "Hi there", 14.0);
+    }
+    for k in 0..many {
+        // Down each column, so that no two pieces painted one after the other are on one line.
+        put(&mut page, (1.0 + (k / 46) as f64 * 2.1, 1.0 + (k % 46) as f64 * 2.1), "o", 1.0);
+    }
+    let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
+    assert!(read, "{w:?}");
+    assert_eq!(names(&d), ["Map"], "{w:?}");
+    let group = d.layers[0].children().and_then(|c| c.iter().find(|n| matches!(n.kind, NodeKind::Group { .. })));
+    assert!(group.is_some_and(|g| g.locked), "the group locked in the file stays locked: {w:?}");
+    assert!(all_texts(&d).iter().filter(|t| *t == "Hi there").count() >= many, "{w:?}");
 }
 
 /// The page's "2014" drawn as one piece 20 points across the art, and two text objects "20" and

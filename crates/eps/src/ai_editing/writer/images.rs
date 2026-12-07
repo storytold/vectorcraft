@@ -430,7 +430,7 @@ impl Writer<'_> {
 }
 
 /// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
-fn matrix(m: Affine) -> String {
+pub(super) fn matrix(m: Affine) -> String {
     let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
     format!("[{}]", n.join(" "))
 }

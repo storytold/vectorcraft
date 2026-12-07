@@ -15,6 +15,8 @@
 //! as one of its alternates in its word. A glyph no feature reaches whose name does not belong to
 //! another letter is applied as a glyph choice, which may not join. Other glyphs are drawn dimmed,
 //! and their notes say why they cannot be applied to the selection.
+//! A right-click on a character offers Insert Glyph. A right-click on a glyph without a
+//! character offers Apply Alternate. Both use the same text target as double-click or Enter.
 //! With Show East Asian Options, the panel menu sets the selected characters' East Asian glyph
 //! form ([`menu_rows`]).
 //! After the framework's categories, the Show menu lists the OpenType categories the browsed font
@@ -22,12 +24,13 @@
 //! as Entire Font shows them.
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphSource, GlyphsPanel, GlyphsWords};
+use craft::font_manager::glyphs::{CATEGORIES, CellInfo, GlyphCell, GlyphCellMenu, GlyphSource, GlyphsPanel, GlyphsWords};
 use craft::keymap::CommandRef;
-use craft::ui::contract::Bind;
-use craft::ui::menu::PanelRow;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
+use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use egui::{Color32, ColorImage, Ui};
@@ -297,11 +300,11 @@ fn insert(app: &mut VectorcraftApp, ch: char) -> bool {
 /// character, all read when it is made, so it borrows nothing from the app. Every method uses the
 /// held face whatever family and style it is given: the face of the canvas row or of the selected
 /// text can be an instance of variable axes that no family and style name reaches.
-pub(crate) struct VcGlyphs<'a> {
-    db: &'a FontDb,
+pub(crate) struct VcGlyphs {
     family: String,
     style: String,
     face: Option<Arc<FontFace>>,
+    revision: u64,
     /// What a glyph no character maps can do to the selected character; none for a face without one
     /// and in Alternates for Selection.
     fit: Option<Fit>,
@@ -311,7 +314,7 @@ pub(crate) struct VcGlyphs<'a> {
     empty: Option<String>,
 }
 
-impl VcGlyphs<'static> {
+impl VcGlyphs {
     /// The source of the panel: the browsed face, or the face of the selected character's alternates
     /// in Alternates for Selection.
     pub(crate) fn of(app: &mut VectorcraftApp) -> Self {
@@ -319,44 +322,42 @@ impl VcGlyphs<'static> {
         if app.ui.glyphs_panel.category == ALTERNATES {
             return match alternates_listing(app) {
                 Ok(listing) => VcGlyphs {
-                    db: FontDb::global(),
                     family: listing.face.family.clone(),
                     style: listing.face.style.clone(),
                     face: Some(listing.face.clone()),
+                    revision: listing.revision(),
                     fit: None,
                     listing: Some(listing),
                     empty: None,
                 },
-                Err(note) => VcGlyphs { db: FontDb::global(), family, style, face: None, fit: None, listing: None, empty: Some(note) },
+                Err(note) => VcGlyphs { family, style, face: None, revision: 0, fit: None, listing: None, empty: Some(note) },
             };
         }
         let fit = face.as_ref().map(|f| Fit::of(app, f));
         let empty = face.is_none().then(|| tl!("No fonts are available.").to_string());
-        VcGlyphs { db: FontDb::global(), family, style, face, fit, listing: None, empty }
+        let revision = face.as_ref().map_or(0, |face| u64::from(face.id()));
+        VcGlyphs { family, style, face, revision, fit, listing: None, empty }
     }
 
     /// The source of `face` alone: it draws glyphs and describes nothing about the selection.
     fn bare(face: Arc<FontFace>) -> Self {
         VcGlyphs {
-            db: FontDb::global(),
             family: face.family.clone(),
             style: face.style.clone(),
+            revision: u64::from(face.id()),
             face: Some(face),
             fit: None,
             listing: None,
             empty: None,
         }
     }
-}
-
-impl VcGlyphs<'_> {
     /// The family and style the panel shows.
     fn font(&self) -> (&str, &str) {
         (&self.family, &self.style)
     }
 }
 
-impl GlyphSource for VcGlyphs<'_> {
+impl GlyphSource for VcGlyphs {
     fn cells(&self, _family: &str, _style: &str, category: &str) -> Vec<GlyphCell> {
         let Some(face) = &self.face else { return vec![] };
         if category == ALTERNATES {
@@ -396,7 +397,9 @@ impl GlyphSource for VcGlyphs<'_> {
     }
 
     fn revision(&self) -> u64 {
-        self.db.generation()
+        // The grid uses this for both cached cells and open glyph-ID menus. Changes
+        // elsewhere in the font catalog leave the displayed face and its glyph IDs valid.
+        self.revision
     }
 
     fn categories(&self, _family: &str, _style: &str) -> Vec<(String, String)> {
@@ -483,12 +486,30 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if out.font_changed {
         app.ui.glyphs_font = Some((family, style));
     }
-    if let Some(cell) = out.activated {
+    let menu_cell = out.menu.as_ref().filter(|menu| !out.font_changed && cell_menu(ui, &source, can_insert, menu)).map(|menu| menu.cell);
+    if let Some(cell) = menu_cell.or(out.activated) {
         activate(app, cell);
     }
     if let Some(pick) = out.alternate {
         pick_alternate(app, pick.cell, pick.glyph);
     }
+}
+
+/// Offer the action for the clicked cell using the grid's face and text context for this pass.
+fn cell_menu(ui: &mut Ui, source: &VcGlyphs, can_insert: bool, menu: &GlyphCellMenu) -> bool {
+    let Some(face) = &source.face else { return false };
+    let (label, enabled) = match menu.cell {
+        GlyphCell::Char(c) => (tl!("Insert Glyph"), source.listing.is_none() && gid_of(face, c).is_some()),
+        GlyphCell::Glyph(gid) => {
+            let applies = match &source.listing {
+                Some(listing) => listing.variants.iter().any(|variant| variant.gid == gid),
+                None => source.fit.as_ref().is_some_and(|fit| fit.pick(face, gid).is_some()),
+            };
+            (tl!("Apply Alternate"), applies)
+        }
+        _ => return false,
+    };
+    Menu::context(label, &menu.opener).show(ui, |ui, _| MenuItem::new(label).enabled(can_insert && enabled).show(ui).ran).inner.unwrap_or(false)
 }
 
 /// A double-click or Enter on `cell`: insert the character (its letter for an Arabic presentation
@@ -621,6 +642,17 @@ struct Listing {
 }
 
 impl Listing {
+    /// The visible alternates can change at another text target in the same face.
+    fn revision(&self) -> u64 {
+        let mut revision = DefaultHasher::new();
+        (self.face.id(), self.id, self.bytes, self.variants.len()).hash(&mut revision);
+        for variant in &self.variants {
+            variant.gid.hash(&mut revision);
+        }
+        // Face-only revisions are u32 IDs. Keep a listing in a separate range.
+        revision.finish() | (1 << 63)
+    }
+
     /// Draw the character with glyph `gid` of the listing, as one undo step.
     fn apply(&self, app: &mut VectorcraftApp, gid: u32) {
         if let Some(variant) = self.variants.iter().find(|v| v.gid == gid) {
@@ -748,7 +780,7 @@ impl OnCanvas {
     }
 
     /// The source that draws the offered glyphs ([`Self::face`]).
-    pub fn source(&self) -> VcGlyphs<'static> {
+    pub fn source(&self) -> VcGlyphs {
         VcGlyphs::bare(self.face.clone())
     }
 

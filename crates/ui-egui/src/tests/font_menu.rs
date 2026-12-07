@@ -30,9 +30,9 @@ fn recent_fonts_follow_committed_choices_and_the_count_preference() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({})).unwrap();
     let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "Recent fonts", "font": "Inter"})).unwrap()["id"].clone();
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.recent_fonts().is_empty());
-    apply_preview(&mut app, owner(), Preview::Ended);
+    apply_preview(&mut app, owner(), Preview::Ended, None);
     assert!(app.recent_fonts().is_empty());
     apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     app.run("text.setStyle", json!({"font": "Inter"})).unwrap();
@@ -75,6 +75,84 @@ fn samples_show_the_text_in_the_family_or_a_generic_sample() {
     assert_eq!(texts.iter().filter(|t| t.text == "Sample").count(), 2, "both runs are the generic sample: {texts:?}");
 }
 
+/// A face with no hinting instructions draws a sample in a context the app has adopted, as the font list and the
+/// font picker draw each family's sample in its own face (a document face of the context): a Hebrew letter that is a
+/// bar 20 by 700 thousandths of an em. The context hints text in both themes, so the sample goes through skrifa's
+/// automatic hinter, whose long blue-zone search for such a letter ends with the vendored skrifa 0.44 from craft-libs
+/// (the `skrifa` entry in the workspace's `[patch.crates-io]`). The face is served to the fixture's context only, so the font database other tests read does not change. The
+/// sample is one rasterized glyph from that face. It is drawn on a thread of its own, and the test fails when it has
+/// not ended after 300 s.
+#[test]
+fn a_face_without_hinting_instructions_draws_its_sample() {
+    use std::sync::{Arc, Mutex};
+
+    use craft::ui::fonts::{FaceBytes, FaceState};
+    use craft::ui::primitives::{ContentPainterCx, DocRun, DocText, FacesCx as _};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::style::{DataColor, SurfaceKind};
+    use craft::ui::testing::Fixture;
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let mut glyph = FileGlyph { ch: '\u{5d1}', outline: Default::default(), advance: 300.0 };
+    glyph.outline.move_to((0.0, 0.0));
+    glyph.outline.line_to((0.0, 700.0));
+    glyph.outline.line_to((20.0, 700.0));
+    glyph.outline.line_to((20.0, 0.0));
+    glyph.outline.close_path();
+    let info = FileFontInfo { family: "Unhinted Bar".into(), style: "Regular".into(), ..Default::default() };
+    let bytes: Arc<[u8]> = Arc::from(build_file_font(&info, &[glyph]).unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let sample = Arc::new(Mutex::new((false, false)));
+        let drawn_sample = Arc::clone(&sample);
+        let mut fixture = Fixture::new(move |ui| {
+            *drawn_sample.lock().unwrap() = (false, false);
+            let env = Env::of(ui);
+            let cx = ContentPainterCx::new(ui.painter().clone(), &env, SurfaceKind::Panel.ink());
+            let state = cx.document_face("font-sample/Unhinted Bar/Regular", || {
+                let bytes = Arc::clone(&bytes);
+                move || Some(FaceBytes::new(bytes, 0))
+            });
+            let FaceState::Ready(font) = state else { return };
+            let color = DataColor::new(egui::Color32::BLACK);
+            let runs = [DocRun::new("\u{5d1}", font, 16.0, color)];
+            let layout = cx.layout(&DocText::new(&runs));
+            let fixture_has_glyph = layout
+                .galley
+                .job
+                .sections
+                .first()
+                .is_some_and(|section| ui.ctx().fonts_mut(|fonts| fonts.has_glyph(&section.format.font_id, '\u{5d1}')));
+            let mut glyphs = layout.galley.rows.iter().flat_map(|row| row.glyphs.iter());
+            let nonempty_glyph =
+                glyphs.next().is_some_and(|glyph| glyph.chr == '\u{5d1}' && glyph.uv_rect.size.x > 0.0 && glyph.uv_rect.size.y > 0.0)
+                    && glyphs.next().is_none();
+            *drawn_sample.lock().unwrap() = (fixture_has_glyph, nonempty_glyph);
+            cx.painter.galley(ui.max_rect().min, layout.galley.clone(), color.0);
+        });
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.adopt_context(fixture.ctx());
+        fixture.settle();
+        let texts = fixture.texts().iter().map(|t| t.text.clone()).collect::<Vec<_>>();
+        let (fixture_has_glyph, nonempty_glyph) = *sample.lock().unwrap();
+        let ctx = fixture.ctx();
+        let hinting = [
+            ctx.global_style().visuals.text_options.font_hinting,
+            ctx.style_of(egui::Theme::Light).visuals.text_options.font_hinting,
+            ctx.style_of(egui::Theme::Dark).visuals.text_options.font_hinting,
+        ];
+        tx.send((texts, hinting, fixture_has_glyph, nonempty_glyph)).ok()
+    });
+    let (texts, [hinting, light_hinting, dark_hinting], fixture_has_glyph, nonempty_glyph) =
+        rx.recv_timeout(std::time::Duration::from_secs(300)).unwrap_or_else(|e| panic!("drawing the sample: {e}"));
+    assert!(texts.iter().any(|t| t == "\u{5d1}"), "the sample is the letter, in the face: {texts:?}");
+    assert!(hinting, "a context the app adopts hints text");
+    assert!(light_hinting, "the light theme hints text");
+    assert!(dark_hinting, "the dark theme hints text");
+    assert!(fixture_has_glyph, "the sample's face maps U+05D1");
+    assert!(nonempty_glyph, "the sample is one rasterized glyph for U+05D1");
+}
+
 #[test]
 fn preview_changes_the_text_live_and_only_a_choice_is_a_step() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -84,22 +162,40 @@ fn preview_changes_the_text_live_and_only_a_choice_is_a_step() {
     let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
     assert_eq!(sample_text(&app).as_deref(), Some("Gagaku"));
     let before = steps(&app);
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert_eq!(font_of(&app, id), "Source Serif 4", "previewed on the text");
     assert_eq!(
         crate::panels::character::values(&mut app).family.as_deref(),
         Some("Inter"),
         "the picker must still be able to commit the previewed row"
     );
-    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Sans 3".into()), None);
     assert_eq!(font_of(&app, id), "Source Sans 3");
-    apply_preview(&mut app, owner(), Preview::Ended);
+    apply_preview(&mut app, owner(), Preview::Ended, None);
     assert_eq!((font_of(&app, id), steps(&app)), ("Inter".to_string(), before), "the preview leaves nothing behind");
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     apply_family(&mut app, set("Inter", "Source Serif 4"), None);
     assert_eq!((font_of(&app, id), steps(&app)), ("Source Serif 4".to_string(), before + 1), "one step");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(font_of(&app, id), "Inter");
+}
+
+/// #10798: a style row under the pointer previews the type in that style; the family row after it previews the family
+/// in its own style, and the end of the preview puts the type back.
+#[test]
+fn a_style_row_previews_its_style_on_the_text() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let styles = FontDb::global().styles("Inter");
+    let style = styles.iter().find(|s| *s != "Regular").unwrap_or_else(|| panic!("Inter has a style besides Regular: {styles:?}"));
+    apply_preview(&mut app, owner(), Preview::Shows("Inter".into()), Some(style));
+    let s = first_style(&app, id);
+    assert_eq!((s.font_family.as_str(), s.font_style.as_str()), ("Inter", style.as_str()), "the hovered style shows on the text");
+    apply_preview(&mut app, owner(), Preview::Shows("Inter".into()), None);
+    assert_eq!(first_style(&app, id).font_style, "Regular", "the family row shows the type's own style");
+    apply_preview(&mut app, owner(), Preview::Shows("Inter".into()), Some(style));
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert_eq!(first_style(&app, id).font_style, "Regular", "the preview leaves nothing behind");
 }
 
 /// A preview whose picker isn't shown any more (the text was deselected, the panel closed) is undone.
@@ -110,7 +206,7 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     let id = app.session.execute("text.create", &json!({"x": 20, "y": 50, "text": "Gagaku", "font": "Inter"})).unwrap()["id"].as_u64().unwrap();
     app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
     let steps = app.session.active().unwrap().history.undo.len();
-    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()));
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
     assert!(app.session.in_interaction());
     let previewer = app.font_preview_owner.expect("the app records who previews");
     end_previews(&mut app, &[previewer]);
