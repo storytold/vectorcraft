@@ -365,7 +365,7 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
 /// Area type resized by its bounding box: `xf` reshapes its frame (the type area) and the text
 /// reflows at its size. False for anything else (and type in perspective), which transforms as
 /// usual.
-fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
+pub(super) fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
     if n.extras().perspective.is_some() {
         return false;
     }
