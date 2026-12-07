@@ -165,7 +165,9 @@ fn upright_lines(panel: &mut Panel) -> Vec<[egui::Pos2; 2]> {
     shapes
         .iter()
         .filter_map(|s| match s {
-            egui::Shape::LineSegment { points, .. } if (points[0].x - points[1].x).abs() < 0.5 && (points[0].y - points[1].y).abs() > 1.0 => Some(*points),
+            egui::Shape::LineSegment { points, .. } if (points[0].x - points[1].x).abs() < 0.5 && (points[0].y - points[1].y).abs() > 1.0 => {
+                Some(*points)
+            }
             _ => None,
         })
         .collect()
@@ -190,7 +192,9 @@ fn align_controls_cut_off(place: Place) -> Vec<String> {
     let mut cut = shown.past_named(&ALIGN_ROW_ENDS);
     for name in ALIGN_ROW_ENDS {
         let full = wide.rects(name).first().map_or(0.0, |r| r.width());
-        cut.extend(shown.rects(name).into_iter().filter(|r| r.width() < full - 0.5).map(|r| format!("{name} at {r:?}, {full} pt wide in a wide panel")));
+        cut.extend(
+            shown.rects(name).into_iter().filter(|r| r.width() < full - 0.5).map(|r| format!("{name} at {r:?}, {full} pt wide in a wide panel")),
+        );
     }
     cut
 }
