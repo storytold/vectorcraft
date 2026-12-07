@@ -599,12 +599,12 @@ fn spot_channels(h: &Header<'_>) -> Result<Vec<(usize, String, Color)>, String> 
         return Ok(vec![]);
     };
     let records = display_info(data, versioned);
-    if !display_info(data, versioned).any(|record| record.kind == 2) {
-        return Ok(vec![]);
-    }
     let (header_len, stride) = if versioned { (4, 13) } else { (0, 14) };
     if data.len() != header_len + records.len() * stride {
         return Err("the PSD spot channel display information is incomplete".into());
+    }
+    if !display_info(data, versioned).any(|record| record.kind == 2) {
+        return Ok(vec![]);
     }
     let first = if records.len() == extras {
         colors

@@ -12229,7 +12229,10 @@ Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK
 clipping path when placed, linked, relinked, updated, or embedded. `file.place.info`, `image.info`, and `links.info`
 report CMYK for these images. VectorCraft's native CMYK limit is 67,108,864 pixels. Composites with transparency,
 images beyond that limit, and native samples beyond the allocation allowance use the RGB import path, subject to
-its allocation limit. Importing individual layers with `layers: true` retains its existing behavior.
+its allocation limit. When the merged image carries supported PSD spot channels, Open and Place keep the merged
+image and named plates even with `layers: true`. If the file contains layers, the reply warns that it used the
+merged image. When Embed rereads a linked image from its saved preview, its reply can include `warnings` about
+content left out of the file, such as damaged spot channels.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
 Placement first reuses an equal composite font with the same name (in any case) in the document, keeping its name.

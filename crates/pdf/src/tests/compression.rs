@@ -73,6 +73,39 @@ fn images_above_the_threshold_are_resampled_to_the_target_resolution() {
     assert!(text.contains("/Width 100") && text.contains("/DeviceGray"), "grey at 100 ppi");
 }
 
+#[test]
+fn separated_psd_process_and_spot_images_share_the_color_downsampling_grid() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let inks = vec![
+        InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64; 600 * 600] },
+        InkPlate { name: "Varnish".into(), cmyk: [0.0; 4], data: vec![128; 600 * 600] },
+    ];
+    let separated = Separated::new(600, 600, inks).unwrap();
+    let mut d = doc(vec![], "image/tiff");
+    d.images.insert("img".into(), ImageBlob::psd_separated_tiff(&separated, None, None, None).unwrap());
+    d.swatches.push(vectorcraft_color::Swatch {
+        name: "Varnish".into(),
+        paint: vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 0.0)),
+        global: true,
+        spot: true,
+    });
+
+    for (compression, expected) in [
+        (json!({}), vec![(600, 600); 2]),
+        (
+            json!({"color": {"downsample": "average", "ppi": 150, "abovePpi": 225}, "gray": {"downsample": "bicubic", "ppi": 72, "abovePpi": 144}}),
+            vec![(150, 150); 2],
+        ),
+    ] {
+        let settings = serde_json::from_value(json!({"compression": compression})).unwrap();
+        let r = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(r.bytes.windows(8).any(|w| w == b"/DeviceN"));
+        assert_eq!(image_sizes(&r.bytes), expected);
+    }
+}
+
 /// An image with clear pixels, resampled, keeps the color of its opaque pixels: the clear black
 /// beside them does not darken them.
 #[test]

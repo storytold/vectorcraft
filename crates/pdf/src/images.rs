@@ -728,6 +728,26 @@ pub(crate) fn coverage_sized(w: u32, h: u32, cover: Vec<u8>, size: (f64, f64), c
     Some((w, h, out.into_raw()))
 }
 
+/// The common grid for the color raster and every ink of a separated PSD. Use the color
+/// downsampling settings, so process and spot pixels line up even if gray settings differ.
+pub(crate) fn psd_grid(c: &CompressionSettings, dims: (u32, u32), size: (f64, f64)) -> (u32, u32) {
+    sized(&rule(c, Kind::Color), dims, size)
+}
+
+/// Resample process ink samples without treating the fourth channel as alpha.
+pub(crate) fn psd_process_sized(inks: Inks, c: &CompressionSettings, to: (u32, u32)) -> Option<Vec<u8>> {
+    resampled_inks(inks, None, &rule(c, Kind::Color), to).ok().map(|(samples, _)| samples)
+}
+
+/// Resample a named ink's coverage to the same grid and with the same filter as the process inks.
+pub(crate) fn psd_plate_sized(samples: Vec<u8>, (width, height): (u32, u32), c: &CompressionSettings, to: (u32, u32)) -> Option<Vec<u8>> {
+    if (width, height) == to {
+        return Some(samples);
+    }
+    let img = DynamicImage::ImageLuma8(image::GrayImage::from_raw(width, height, samples)?);
+    Some(resample_channels(img, &rule(c, Kind::Color), to).into_luma8().into_raw())
+}
+
 /// [`recode`] of CMYK image `blob` ([`ImageBlob::cmyk`]): a JPEG already as asked is kept as it
 /// is when its numbers are (`convert` is `None`); otherwise its ink amounts are resampled,
 /// converted by `convert` and compressed again. With `alpha` (one sample a pixel, see

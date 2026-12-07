@@ -353,9 +353,63 @@ fn a_linked_spot_psd_is_reported_and_embedded_as_a_psd() {
     assert_eq!(report["imageObjects"][0]["format"], row["format"]);
     assert_eq!(row["format"], "PSD");
     assert!(row.get("dcsTransparency").is_none());
-    assert_eq!(s.execute("links.embed", &json!({"ids":ids})).unwrap()["embedded"], *ids);
+    let embedded = s.execute("links.embed", &json!({"ids":ids})).unwrap();
+    assert_eq!(embedded["embedded"], *ids);
+    assert!(embedded.get("warnings").is_none(), "{embedded}");
     let pdf = exported(&mut s, json!({"format":"pdf","preserveEditing":false}));
     assert!(vectorcraft_pdf::import(&pdf).unwrap().swatch("TestBlue").is_some_and(|s| s.spot));
+}
+
+#[test]
+fn reembedding_a_preview_reports_spots_left_out_of_the_changed_psd() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-embed-damaged");
+    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+    let f = psd(1, 6, (400, 1), 8, 3, &[], &resources, &[], &raw(&[&[255; 400][..]; 6]));
+    let path = write_file(&dir, "spots.psd", &f);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+    let saved = dir.join("linked.vectorcraft");
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+    let mut damaged = f;
+    damaged.pop();
+    std::fs::write(&path, damaged).unwrap();
+
+    s.execute("prefs.set", &json!({"key": "updateLinks", "value": "askWhenModified"})).unwrap();
+    let reopened = s.execute("document.open", &json!({"path": saved})).unwrap();
+    assert_eq!(reopened["modifiedLinks"][0]["ids"], placed["ids"]);
+    assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["preview"], true);
+    let result = s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
+    assert_eq!(result["embedded"], placed["ids"]);
+    assert!(result["warnings"][0].as_str().is_some_and(|w| w.contains("spots.psd") && w.contains("PSD spot channels were left out")), "{result}");
+}
+
+#[test]
+fn automatic_psd_link_updates_and_embed_report_conflicting_swatches() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-auto-update-conflict");
+    let original = psd(1, 3, (400, 1), 8, 3, &[], &[], &[], &raw(&[&[255; 400][..]; 3]));
+    let path = write_file(&dir, "spots.psd", &original);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+    s.execute("swatch.new", &json!({"name": "TestBlue", "color": {"mode": "cmyk", "c": 0, "m": 0, "y": 1, "k": 0}})).unwrap();
+    let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+    let saved = dir.join("linked.vectorcraft");
+    s.execute("document.save", &json!({"path": saved})).unwrap();
+    std::fs::write(&path, spot_psd([127, 255])).unwrap();
+
+    s.execute("prefs.set", &json!({"key": "updateLinks", "value": "automatically"})).unwrap();
+    let result = s.execute("document.open", &json!({"path": saved})).unwrap();
+    assert_eq!(result["updatedLinks"][0]["ids"], placed["ids"]);
+    assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("TestBlue")), "{result}");
+    assert!(!s.doc().unwrap().doc.swatch("TestBlue").unwrap().spot);
+
+    s.execute("prefs.set", &json!({"key": "updateLinks", "value": "askWhenModified"})).unwrap();
+    s.execute("document.open", &json!({"path": saved})).unwrap();
+    assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["preview"], true);
+    let result = s.execute("links.embed", &json!({"ids": placed["ids"]})).unwrap();
+    assert_eq!(result["embedded"], placed["ids"]);
+    assert!(result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("TestBlue")), "{result}");
+    assert!(!s.doc().unwrap().doc.swatch("TestBlue").unwrap().spot);
 }
 
 #[test]
@@ -444,9 +498,31 @@ fn an_async_spot_psd_place_uses_the_destination_cmyk_profile() {
         s.execute("file.new", &new).unwrap();
         let read = s.prepare_place(&params).unwrap().read().unwrap();
         s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
-        s.place_read(read).unwrap();
-        assert_ne!(ink(&s), generic, "layers: {layers}; profile changed before adoption");
+        let error = s.place_read(read).unwrap_err().to_string();
+        assert!(error.contains("color settings changed"), "{error}");
+        assert!(s.doc().unwrap().doc.swatch("TestBlue").is_none());
+        s.execute("file.place", &params).unwrap();
+        assert_ne!(ink(&s), generic, "layers: {layers}; retried under the new profile");
     }
+}
+
+#[test]
+fn an_async_cmyk_psd_with_alpha_retries_if_the_profile_changed() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::an_async_cmyk_psd_with_alpha_retries_if_the_profile_changed") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let file = psd(1, 5, (1, 1), 8, 4, &[], &[], &layer_count(-1, false), &raw(&[&[0], &[255], &[255], &[255], &[128]]));
+    let mut s = Session::new();
+    s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
+    s.execute("file.new", &json!({"width": 24, "height": 24, "colorMode": "cmyk"})).unwrap();
+    let params = json!({"name": "alpha.psd", "dataBase64": vectorcraft_format::base64_encode(&file)});
+    let read = s.prepare_place(&params).unwrap().read().unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    let error = s.place_read(read).unwrap_err().to_string();
+    assert!(error.contains("color settings changed"), "{error}");
+    assert!(s.doc().unwrap().selection.objects.is_empty());
+    s.execute("file.place", &params).unwrap();
 }
 
 #[test]
@@ -531,6 +607,30 @@ fn placing_art_linked_to_a_spot_psd_uses_the_receiving_documents_cmyk_profile() 
     s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
     s.execute("file.place", &json!({"path": ai, "link": false})).unwrap();
     assert_eq!(print_planes(&s), assigned);
+
+    // Both editable art and linked documents must retry under the current profile.
+    for link in [false, true] {
+        s.execute("file.new", &new).unwrap();
+        let params = json!({"path": ai, "link": link});
+        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+        let error = s.place_read(read).unwrap_err().to_string();
+        assert!(error.contains("color settings changed"), "{error}");
+        assert!(s.doc().unwrap().selection.objects.is_empty());
+        s.execute("file.place", &params).unwrap();
+        if link {
+            let d = &s.doc().unwrap().doc;
+            let mut nested = vec![];
+            d.visit_placed(|_, placed| {
+                let blob = &d.images[&placed.key];
+                let source = vectorcraft_doc::placed_document::read(placed, &blob.bytes).unwrap();
+                nested.extend(source.doc.images.values().filter_map(|b| b.separated()));
+            });
+            assert_eq!(nested, assigned);
+        } else {
+            assert_eq!(print_planes(&s), assigned);
+        }
+    }
 }
 
 #[test]
@@ -602,6 +702,42 @@ fn a_spot_psd_leaves_out_a_clipping_path_it_cannot_store() {
 }
 
 #[test]
+fn a_psd_tiff_keeps_plates_when_its_clipping_path_needs_more_than_sixteen_mib_of_metadata() {
+    let points = vec![[0.123456789, 0.87654321]; 50_000];
+    let outline = saved_path(false, &[(true, points.as_slice()); 4]);
+    let resources =
+        [resource(2000, b"Outline", &outline), clipping_name(b"Outline"), spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue")].concat();
+    let f = psd(1, 6, (24, 24), 8, 3, &[], &resources, &[], &raw(&[&[255; 576], &[255; 576], &[255; 576], &[0; 576], &[255; 576], &[64; 576]]));
+    let parsed = clipping_path(&f).unwrap();
+    assert!((8 << 20..=16 << 20).contains(&serde_json::to_vec(&parsed).unwrap().len()));
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-unembed-large-clip");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+    let placed = s.execute("file.place", &json!({"name": "spots.psd", "dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
+    let path = dir.join("spots.tif");
+    s.execute("links.unembed", &json!({"id": placed["image"], "path": path})).unwrap();
+
+    let check = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let mut shown = 0;
+        d.visit_images(|_, im| {
+            let blob = d.image_blob(im).unwrap();
+            assert_eq!(blob.separated_clip().as_ref(), Some(&parsed));
+            assert_eq!(blob.separated().unwrap().spots().count(), 2);
+            shown += 1;
+        });
+        assert_eq!(shown, 1);
+    };
+    check(&s);
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    check(&s);
+    s.execute("file.new", &json!({"width": 24, "height": 24})).unwrap();
+    s.execute("file.place", &json!({"path": path})).unwrap();
+    check(&s);
+}
+
+#[test]
 fn process_equivalents_are_mixed_in_the_spot_psds_embedded_profile() {
     use vectorcraft_color::{
         Color,
@@ -644,12 +780,17 @@ fn process_equivalents_are_mixed_in_the_spot_psds_embedded_profile() {
     let doc = &s.doc().unwrap().doc;
     let names = vectorcraft_pdf::print_inks(doc, &settings).0;
     let print = vectorcraft_pdf::plan(doc, &vectorcraft_pdf::PrintOptions { settings, ..Default::default() }).unwrap();
+    assert_eq!(names.len(), cms::PROCESS_PLATES.len());
+    assert_eq!(print.plates.len(), names.len());
     for (index, (name, plate)) in names.iter().zip(&print.plates).enumerate() {
         assert_eq!(name.name, cms::PROCESS_PLATES[index]);
+        let mut images = 0;
         plate.visit_images(|_, im| {
             let samples = plate.image_blob(im).unwrap().coverage().unwrap().2;
             assert!(samples[0].abs_diff(expected[index]) <= 1 && samples[1].abs_diff(expected[4 + index]) <= 1, "{}", name.name);
+            images += 1;
         });
+        assert_eq!(images, 1, "{}", name.name);
     }
 }
 
@@ -694,6 +835,26 @@ fn psd_spot_channels_warn_when_only_the_composite_can_be_opened() {
         let result = s.execute(command, &json!({"name":"damaged.psd", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
         let warnings = result["warnings"].as_array().unwrap();
         assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("PSD spot channels were left out")), "{result}");
+    }
+}
+
+#[test]
+fn incomplete_psd_display_records_warn_but_saved_selections_do_not() {
+    let mut s = Session::new();
+    for (kind, len, damaged) in [(2, 12, true), (1, 13, false)] {
+        let mut display = 1u32.to_be_bytes().to_vec();
+        let mut record = [0; 13];
+        record[12] = kind;
+        display.extend_from_slice(&record[..len]);
+        let resources = resource(1077, b"", &display);
+        let f = psd(1, 4, (1, 1), 8, 3, &[], &resources, &[], &raw(&[&[255][..]; 4]));
+        let params = json!({"name": "display.psd", "dataBase64": vectorcraft_format::base64_encode(&f)});
+        for command in ["document.open", "file.place"] {
+            let result = s.execute(command, &params).unwrap();
+            let warnings = result["warnings"].as_array().unwrap();
+            assert_eq!(warnings.iter().any(|w| w.as_str().unwrap().contains("display information is incomplete")), damaged, "{result}");
+            assert_eq!(warnings.is_empty(), !damaged, "{result}");
+        }
     }
 }
 

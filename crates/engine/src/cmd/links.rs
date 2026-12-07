@@ -114,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Embed Image",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids]}",
+            "{ids?: [image or placed document ids] (default: the selected linked ones)} break the links (the Links panel's Break Link): images keep the linked files' pixels in the document; a placed document becomes an editable copy of its art, as placing its file without link gives (its symbols, patterns, swatches and images joining the document). An image whose file can't be found and that shows the saved preview, or a placed document whose file can't be read or changed, stays linked: relink or update it first. An image placed from a DCS file can't be embedded (an error, and nothing changes). An image changed by Perspective Distort or Free Distort keeps its corners. One undo step → {embedded: [ids], missing: [ids], warnings?: [spot swatch conflicts and notes about content left out]}",
             has_doc,
             embed
         ),
@@ -1813,10 +1813,17 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
             (Status::Modified, Some(mut f)) if update || unread => {
                 let force = unread.then_some(Preserve::Bounds);
                 let installed = read_for(&mut f, &g, "document.open", &mut image_reads).and_then(|read| {
+                    let mut warnings = spot_swatch_notes(d, std::iter::once(&read));
                     if let Read::Image((link, img)) = &read {
-                        add_image_note(&mut out.warnings, link, img);
+                        add_image_note(&mut warnings, link, img);
                     }
-                    install_read(d, &g.ids, read, force, Some(&g))
+                    install_read(d, &g.ids, read, force, Some(&g))?;
+                    for warning in warnings {
+                        if !out.warnings.contains(&warning) {
+                            out.warnings.push(warning);
+                        }
+                    }
+                    Ok(())
                 });
                 match installed {
                     Ok(()) if unread => {}
@@ -3042,19 +3049,21 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 Ok(read) => {
                     done.extend(&g.ids);
-                    reads.push((g.ids, read));
+                    reads.push((g.ids, Read::Image(read)));
                 }
                 Err(_) => missing.extend(g.ids),
             },
             _ => missing.extend(g.ids),
         }
     }
+    let mut warnings = spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read));
+    warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     drop(doc);
     if !done.is_empty() || !documents.is_empty() {
         s.edit("Embed", |d, _| {
             editing_brush_art(d, |d| {
                 for (ids, read) in reads {
-                    install(d, &ids, read, Some(Preserve::Bounds), None)?;
+                    install_read(d, &ids, read, Some(Preserve::Bounds), None)?;
                 }
                 for id in &done {
                     if let Some(Node { kind: NodeKind::Image(im), .. }) = d.stored_node_mut(*id) {
@@ -3066,7 +3075,11 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
     }
     done.extend(documents);
-    Ok(json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) }))
+    let mut out = json!({ "embedded": ids_json(&done), "missing": ids_json(&missing) });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// The raster formats Unembed writes, by extension.

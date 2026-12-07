@@ -322,11 +322,18 @@ fn is_modified(r: &Value) -> bool {
 }
 
 fn report(app: &mut VectorcraftApp, r: Result<Value, String>, done: impl FnOnce(&Value) -> String) {
-    let msg = match r {
-        Ok(v) => done(&v),
-        Err(e) => e,
-    };
-    app.status(msg);
+    match r {
+        Ok(v) => {
+            let mut status = done(&v);
+            let notes = crate::io::notes_of(&v);
+            if let Some(first) = notes.first() {
+                status.push_str(" — ");
+                status.push_str(first);
+            }
+            crate::io::show_with_notes(app, status, notes);
+        }
+        Err(e) => app.status(e),
+    }
 }
 
 /// The status bar's line for `n` relinked images.

@@ -163,7 +163,9 @@ impl Exporter<'_> {
             self.warn("the PSD spot plates could not be read and were left out");
             return false;
         };
-        let (width, height) = (separated.width, separated.height);
+        let source_size = (separated.width, separated.height);
+        let c = self.compression;
+        let (width, height) = crate::images::psd_grid(c, source_size, self.image_size(im));
         let mut colors = Vec::with_capacity(separated.plates.len());
         for plate in separated.spots() {
             if let Some((name, [c, m, y, k])) = self.spot_ink(&plate.name) {
@@ -175,7 +177,7 @@ impl Exporter<'_> {
             self.warn("a PSD plate without a matching spot swatch was converted to process inks");
         }
         let interpolate = self.interpolate && !pixelated;
-        let key = format!("{}\u{0}PSD process {interpolate}", im.key);
+        let key = format!("{}\u{0}PSD process {width}x{height} {interpolate}", im.key);
         let out = &self.out;
         let doc = self.doc;
         let intent = self.intent;
@@ -198,7 +200,8 @@ impl Exporter<'_> {
                         swatch.map_or(separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source_cmyk(&color, intent))
                     }
                 };
-                let samples = separated.process_inks(&own, &equivalent).data;
+                let inks = separated.process_inks(&own, &equivalent);
+                let samples = crate::images::psd_process_sized(inks, c, (width, height))?;
                 // Profile conversion can change the ink endpoints without changing their hard edges.
                 let interpolate = interpolate && !crate::images::bilevel_coverage(&samples);
                 // Existing documents kept fallback values in the document's CMYK space.
@@ -223,11 +226,12 @@ impl Exporter<'_> {
         let mut images = Vec::with_capacity(colors.len());
         for (plate, colorant) in colors {
             let interpolate = interpolate && !crate::images::bilevel_coverage(&plate.data);
-            let cache = format!("{}\u{0}PSD ink {} {interpolate}", im.key, plate.name);
+            let cache = format!("{}\u{0}PSD ink {} {width}x{height} {interpolate}", im.key, plate.name);
             let img = self.images.entry(cache).or_insert_with(move || {
+                let samples = crate::images::psd_plate_sized(plate.data.clone(), source_size, c, (width, height))?;
                 Image::from_custom(
                     Tinted {
-                        color: Arc::new(plate.data.clone()),
+                        color: Arc::new(samples),
                         alpha: None,
                         width,
                         height,
@@ -265,6 +269,11 @@ impl Exporter<'_> {
         let mut cache = if self.downsampled() { format!("{key}\u{0}{:.3}x{:.3}", size.0, size.1) } else { key.to_string() };
         if !interpolate && self.interpolate {
             cache.push_str("\u{0}pixelated");
+        }
+        // Visible RGB images in a CMYK document are counted when written. A mask's cache
+        // entry carries no such accounting, so a visible draw must get its own entry.
+        if self.image_left_out.is_some() && self.convert && self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk {
+            cache.push_str("\u{0}opacity mask");
         }
         if let Some(i) = self.images.get(&cache) {
             return i.clone();

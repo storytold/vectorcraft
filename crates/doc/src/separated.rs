@@ -281,7 +281,7 @@ const CLIP_MARK: &str = "VectorCraft clip ";
 const MAX_CLIP: usize = 16 << 20;
 
 /// The maximum first-directory description, including the path, ink and linked plate metadata.
-const MAX_DESCRIPTION: usize = MAX_CLIP * 2 + MAX_PLATES * (MAX_FILE_NAME * 2 + 48) + 128 * 1024;
+pub(crate) const MAX_DESCRIPTION: usize = MAX_CLIP * 2 + MAX_PLATES * (MAX_FILE_NAME * 2 + 48) + 128 * 1024;
 
 fn composite_description(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<String> {
     use tiff::tags::{Tag, Type};
@@ -382,25 +382,7 @@ impl ImageBlob {
 
     /// Whether the image stores named spot channels read from a PSD or PSB file.
     pub fn is_psd_separated(&self) -> bool {
-        use tiff::tags::{Tag, Type};
-
-        if self.mime != "image/tiff" {
-            return false;
-        }
-        let Some((_, mut d)) = crate::cmyk::tiff(&self.bytes) else { return false };
-        let mut ifd = d.image_ifd();
-        let Some(entry) = ifd.find_entry(Tag::ImageDescription) else { return false };
-        if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
-            return false;
-        }
-        let mut head = [0; PSD_MARK.len() + 1];
-        let Ok(Some(n)) = ifd.find_tag_bytes(Tag::ImageDescription, &mut head, 0) else { return false };
-        let header = &head[..n];
-        if header.strip_prefix(PSD_MARK.as_bytes()).is_some_and(|ending| matches!(ending, b"\0" | b"\n")) {
-            return true;
-        }
-        // Older PSDs with a clipping path put the marker after the path.
-        header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
+        self.mime == "image/tiff" && is_psd_separated_tiff(&self.bytes)
     }
 
     /// Does the image hold plates ([`ImageBlob::separated_tiff`]), at most [`MAX_PLATES`] of them?
@@ -480,6 +462,38 @@ impl ImageBlob {
             }
         })
     }
+}
+
+/// Whether these bytes of an ImageDescription contain the marker of a stored spot PSD.
+pub(crate) fn psd_description(bytes: &[u8]) -> bool {
+    let marker = PSD_MARK.as_bytes();
+    let mut lines = bytes.split(|&b| b == b'\n' || b == 0);
+    match lines.next() {
+        Some(line) if line == marker => true,
+        // Older PSDs with a clipping path put the marker after the path.
+        Some(line) if line.starts_with(CLIP_MARK.as_bytes()) => lines.any(|line| line == marker),
+        _ => false,
+    }
+}
+
+/// Whether the first directory identifies a TIFF as a stored PSD with spot channels.
+fn is_psd_separated_tiff(bytes: &[u8]) -> bool {
+    use tiff::tags::{Tag, Type};
+
+    let Some((_, mut d)) = crate::cmyk::tiff(bytes) else { return false };
+    let mut ifd = d.image_ifd();
+    let Some(entry) = ifd.find_entry(Tag::ImageDescription) else { return false };
+    if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+        return false;
+    }
+    let mut head = [0; PSD_MARK.len() + 1];
+    let Ok(Some(n)) = ifd.find_tag_bytes(Tag::ImageDescription, &mut head, 0) else { return false };
+    let header = &head[..n];
+    if header.strip_prefix(PSD_MARK.as_bytes()).is_some_and(|ending| matches!(ending, b"\0" | b"\n")) {
+        return true;
+    }
+    // Older PSDs with a clipping path put the marker after the path.
+    header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
 }
 
 /// The plates of TIFF `bytes`, each the size of its first image.
