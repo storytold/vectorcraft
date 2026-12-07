@@ -9,8 +9,9 @@
 //!   them is dropped.
 //! - **A version with the same contents** (`touch`, a sync tool's attributes, a checkout of
 //!   identical bytes) is not a change: the watcher compares the file with the digest it keeps of
-//!   the bytes VectorCraft last read or wrote ([`FileWatch::check_disk`], off the UI thread), and
-//!   the bytes last asked about, written again, are not asked about a second time.
+//!   the bytes VectorCraft last read or wrote ([`FileWatch::check_disk`], off the UI thread).
+//! - **A version that is no longer the file's** when its turn comes (a newer one was written, or
+//!   VectorCraft saved over it or to another file meanwhile) is dropped.
 //! - **A half-written file** isn't read: the watcher reads a version once it has stopped changing,
 //!   and an SVG must then have ended its root element and whatever follows it, a PDF (or a `.ai`
 //!   that holds one) have `%%EOF` near its end, and an EPS have ended any editing data it began.
@@ -21,12 +22,11 @@
 //!   build has no files, so this module is desktop only.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use craft::host::Wake;
-use craft::platform::watch::{Changed, DiskCheck, ReadPolicy};
+use craft::platform::watch::{Changed, DiskCheck, FileStamp, ReadPolicy};
 use serde_json::json;
 use vectorcraft_engine::cmd::fileio;
 
@@ -42,9 +42,6 @@ pub(crate) struct DocWatch {
     reverts: HashMap<u64, u64>,
     /// New versions being compared with the bytes their document came from.
     checking: HashMap<u64, (Changed<u64>, DiskCheck)>,
-    /// The hash of the version of each document's file last asked about: the same bytes again
-    /// are not asked about a second time.
-    asked: HashMap<u64, u64>,
     /// Changes waiting for their document, which has unsaved changes, to come to the front.
     ask: HashMap<u64, Changed<u64>>,
 }
@@ -173,23 +170,27 @@ impl VectorcraftApp {
         for (uid, path) in reread {
             self.saves.known_now(uid, Path::new(&path));
             self.doc_watch.checking.remove(&uid);
-            self.doc_watch.asked.remove(&uid);
             self.doc_watch.ask.remove(&uid);
         }
         let docs = self.session.documents();
         self.doc_watch.reverts = docs.iter().map(|d| (d.uid, d.reverts)).collect();
         let open = |uid: &u64| docs.iter().any(|d| d.uid == *uid);
         self.doc_watch.ask.retain(|uid, _| open(uid));
-        self.doc_watch.asked.retain(|uid, _| open(uid));
         self.doc_watch.checking.retain(|uid, _| open(uid));
         let watched: Vec<(u64, std::path::PathBuf)> =
             docs.iter().filter(|d| !d.recovered).filter_map(|d| Some((d.uid, d.path.as_deref()?.into()))).collect();
         self.saves.watch.set(watched);
         self.saves.watch.tick();
         // Not while a dialog may be working on a document, during a drag, while a script runs (it
-        // goes on with the document it started with), or while a save is being written (the
-        // watcher then learns of the new version first); the changes wait in the watcher.
-        if self.any_dialog_open() || self.session.in_interaction() || self.session.script_running() || self.saves.writing() {
+        // goes on with the document it started with), or while a save is being written, by its
+        // flow or by a background job (the watcher then learns of the new version first); the
+        // changes wait in the watcher.
+        if self.any_dialog_open()
+            || self.session.in_interaction()
+            || self.session.script_running()
+            || self.saves.writing()
+            || self.background.running(crate::background::Kind::Save)
+        {
             return;
         }
         for change in self.saves.watch.take_changes() {
@@ -206,8 +207,11 @@ impl VectorcraftApp {
     }
 
     /// A watched file has a new version: once it is whole, it is compared with the bytes its
-    /// document came from. A newer version replaces one still being compared.
+    /// document came from. An older version still being compared, or waiting to be asked about,
+    /// is no longer the file's.
     fn file_changed(&mut self, change: Changed<u64>) {
+        self.doc_watch.checking.remove(&change.key);
+        self.doc_watch.ask.remove(&change.key);
         let Some(st) = self.session.documents().iter().find(|d| d.uid == change.key) else { return };
         let Some(path) = st.path.as_deref() else { return };
         // Still being written (a writer that paused): its next version is looked at.
@@ -218,28 +222,27 @@ impl VectorcraftApp {
         self.doc_watch.checking.insert(change.key, (change, check));
     }
 
+    /// Whether `change` is still the version of its document's file: the document still uses that
+    /// file (no Save As since), and the file hasn't been written since, by another app (the
+    /// watcher reports that version next) or by a save of VectorCraft's.
+    fn still_the_files(&self, change: &Changed<u64>) -> bool {
+        let uses = self.session.documents().iter().any(|d| d.uid == change.key && d.path.as_deref().map(Path::new) == Some(change.path.as_path()));
+        uses && FileStamp::at(&change.path) == Some(change.stamp)
+    }
+
     /// The comparison of a new version answered: reload its document, or ask first when it has
-    /// unsaved changes. An older version that waited to be asked about is no longer the file's.
+    /// unsaved changes.
     fn file_compared(&mut self, change: Changed<u64>, differs: bool) {
-        self.doc_watch.ask.remove(&change.key);
         // The bytes the document was read from or saved as (a `touch`, a sync tool): no change.
-        if !differs {
-            self.doc_watch.asked.remove(&change.key);
+        if !differs || !self.still_the_files(&change) {
             return;
         }
         let Some(st) = self.session.documents().iter().find(|d| d.uid == change.key) else { return };
-        if !st.is_dirty() {
-            self.reload_changed(change);
+        if st.is_dirty() {
+            self.doc_watch.ask.insert(change.key, change);
             return;
         }
-        let Some(bytes) = change.bytes.as_deref() else { return };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        bytes.hash(&mut hasher);
-        let hash = hasher.finish();
-        // Cancel kept the unsaved changes over these bytes already.
-        if self.doc_watch.asked.insert(change.key, hash) != Some(hash) {
-            self.doc_watch.ask.insert(change.key, change);
-        }
+        self.reload_changed(change);
     }
 
     /// Replaces the document with the version `change` of its file.
@@ -252,7 +255,6 @@ impl VectorcraftApp {
             Ok(_) => {
                 // This version is the document's own now (Save no longer asks about it).
                 self.saves.watch.known_as(change.key, &change.path, Some(change.stamp));
-                self.doc_watch.asked.remove(&change.key);
                 if let Some(st) = self.session.document_mut(change.key) {
                     self.doc_watch.reverts.insert(change.key, st.reverts);
                 }
@@ -272,6 +274,9 @@ impl VectorcraftApp {
         let Some(st) = self.session.active() else { return };
         let (uid, dirty, name) = (st.uid, st.is_dirty(), st.title());
         let Some(change) = self.doc_watch.ask.remove(&uid) else { return };
+        if !self.still_the_files(&change) {
+            return;
+        }
         if !dirty {
             self.reload_changed(change);
             return;

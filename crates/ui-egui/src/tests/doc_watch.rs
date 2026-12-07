@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::picks::{answer_dialog, cancel_dialog, open_dialogs};
+use super::picks::{answer_dialog, open_dialogs};
 use crate::{Services, VectorcraftApp};
 
 /// A fresh folder for one test.
@@ -24,10 +24,13 @@ fn svg(n: usize) -> String {
     format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">{rects}</svg>"#)
 }
 
-/// Another app writes `file`, late enough that its stamp moves even on coarse file systems.
+/// Another app writes `file`: its modification time moves on by two seconds, so its stamp
+/// changes on every file system, whatever the bytes and however soon after the last write.
 fn write_elsewhere(file: &str, bytes: impl AsRef<[u8]>) {
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    let before = std::fs::metadata(file).unwrap().modified().unwrap();
     std::fs::write(file, bytes).unwrap();
+    let written = std::fs::File::options().write(true).open(file).unwrap();
+    written.set_modified(before + std::time::Duration::from_secs(2)).unwrap();
 }
 
 /// An app that reads and writes real files, with `file` open; its watcher looks once a frame.
@@ -169,30 +172,6 @@ fn an_svg_is_whole_once_its_root_ends() {
     assert!(whole(&format!(r#"{open}<text data-note="a > b, </svg>">x</text></svg>"#)), "markup inside a quoted value");
     let doctype = r#"<!DOCTYPE svg [ <!-- it's > here --> <!ENTITY ns "http://www.w3.org/2000/svg"> ]>"#;
     assert!(whole(&format!("{doctype}{doc}")) && !whole(doctype), "a DOCTYPE with an internal subset");
-}
-
-// Cancel keeps the unsaved changes: the same bytes written again are not asked about a second
-// time, and a different version is.
-#[test]
-fn a_version_asked_about_is_not_asked_about_again() {
-    let d = dir("declined");
-    let file = d.join("art.svg").to_string_lossy().into_owned();
-    std::fs::write(&file, svg(1)).unwrap();
-    let mut app = app_with(&file);
-    rect(&mut app);
-    let edited = objects(&app);
-    write_elsewhere(&file, svg(4));
-    frames(&mut app);
-    let id = open_dialogs(&app).pop().unwrap().id;
-    cancel_dialog(&mut app, id);
-    assert!(!asking(&app));
-    write_elsewhere(&file, svg(4));
-    frames(&mut app);
-    assert!(!asking(&app), "the same bytes again");
-    assert_eq!(objects(&app), edited, "the changes are kept");
-    write_elsewhere(&file, svg(5));
-    frames(&mut app);
-    assert!(asking(&app), "another version");
 }
 
 // A PDF is whole once `%%EOF` is near its end. An EPS isn't held to that: its editing data or
