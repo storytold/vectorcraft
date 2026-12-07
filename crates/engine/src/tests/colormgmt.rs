@@ -540,7 +540,7 @@ fn mixed_freeform_points_store_through_the_documents_own_profiles() {
         return;
     }
     use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
-    use vectorcraft_geom::{Point, Rect};
+    use craft_geom::{Point, Rect};
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
