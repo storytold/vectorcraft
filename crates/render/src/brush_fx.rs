@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_geom::{BezPath, PathEl, Point, Rect};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -271,9 +271,9 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Document, Node};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     use crate::{RenderOptions, Rendered, Renderer};
 

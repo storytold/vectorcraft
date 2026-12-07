@@ -2832,7 +2832,7 @@ fn an_eyedropper_canvas_press_samples_into_the_stop_shown_by_a_location_preview(
         assert_eq!(rig.app().session.selected_stop(), Some(1), "the preview keeps the starting selection");
         assert_eq!(hexes(&rig.app())[2], "#808080");
         assert!(rig.app().session.active().unwrap().interaction.as_ref().unwrap().keep_on_switch);
-        let at = rig.app().canvas_view().unwrap().to_screen(vectorcraft_geom::Point::new(30.0, 30.0));
+        let at = rig.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
         rig.fx.frame(vec![egui::Event::PointerMoved(at)]);
         rig.fx.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         assert!(rig.app().canvas.committed_preview, "the canvas press commits the field preview");

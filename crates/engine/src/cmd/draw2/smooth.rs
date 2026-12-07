@@ -1102,8 +1102,7 @@ fn trim_join(d: &vectorcraft_doc::Document, ids: &[NodeId], pts: &[Point], tol: 
                     let mut rest = y.kept.clone();
                     rest.reverse();
                     let (Some(last), Some(first)) = (joined.anchors.last_mut(), rest.anchors.first()) else { continue };
-                    *last =
-                        Anchor { p: last.p, h_in: last.h_in, h_out: first.h_out + (last.p - first.p), kind: vectorcraft_geom::AnchorKind::Corner };
+                    *last = Anchor { p: last.p, h_in: last.h_in, h_out: first.h_out + (last.p - first.p), kind: craft_geom::AnchorKind::Corner };
                     joined.anchors.extend(rest.anchors.into_iter().skip(1));
                     best = Some((trimmed, TrimJoin { a: (*ida, *sa), b: (*idb, *sb), joined }));
                 }

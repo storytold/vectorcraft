@@ -261,7 +261,7 @@ fn set_bounds_measures_the_snap_of_a_pixel_aligned_symbol_instance() {
     // The instance's position is the center of its art.
     assert!((left + 0.17 - e).abs() < 1e-9, "{left} {e}");
     // Its center at x = 12 + 2.52/1.9, at 1/1.9 of its natural width, inside the path's box.
-    let wanted = vectorcraft_geom::Affine::new([na / 1.9, 0.0, 0.0, nd, 12.0 + 2.52 / 1.9, f + 25.0 - top]);
+    let wanted = craft_geom::Affine::new([na / 1.9, 0.0, 0.0, nd, 12.0 + 2.52 / 1.9, f + 25.0 - top]);
     s.execute("select.set", &json!({"ids": [inst]})).unwrap();
     s.execute("object.transform", &json!({"matrix": (wanted * instance_xf(&s, inst).inverse()).as_coeffs()})).unwrap();
     let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
@@ -611,7 +611,7 @@ fn a_linked_opacity_mask_follows_a_snap() {
     s.execute("object.setPixelAligned", &json!({"ids": [o]})).unwrap();
     let to = s.doc().unwrap().doc.node(NodeId(o)).unwrap().geometric_bounds().unwrap();
     assert_eq!(points(&s, o), [(10.0, 21.0), (41.0, 21.0), (41.0, 30.0), (10.0, 30.0)]);
-    let at = |r: vectorcraft_geom::Rect, x: f64, y: f64| ((x - r.x0) / r.width(), (y - r.y0) / r.height());
+    let at = |r: craft_geom::Rect, x: f64, y: f64| ((x - r.x0) / r.width(), (y - r.y0) / r.height());
     let after = mask_bounds(&s);
     assert!(close(at(to, after.x0, after.y0), at(from, mask.x0, mask.y0)), "{after:?} from {mask:?}");
     assert!(close(at(to, after.x1, after.y1), at(from, mask.x1, mask.y1)), "{after:?} from {mask:?}");
@@ -1350,7 +1350,7 @@ fn not_aligned_to_pixel_grid_leaves_out_meshes_placed_documents_and_guides_but_t
     let mut d = vectorcraft_doc::Document::new(50.0, 50.0);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.5, 0.5, 40.0, 40.0));
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.5, 0.5, 40.0, 40.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(20, 20, 230));
     let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0);
     d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, rect, look)).unwrap();
@@ -1405,7 +1405,7 @@ fn placed_points(s: &Session, inst: u64) -> Vec<(f64, f64)> {
 }
 
 /// The transform of symbol instance `inst`.
-fn instance_xf(s: &Session, inst: u64) -> vectorcraft_geom::Affine {
+fn instance_xf(s: &Session, inst: u64) -> craft_geom::Affine {
     match &s.doc().unwrap().doc.node(NodeId(inst)).unwrap().kind {
         NodeKind::SymbolInstance { xf, .. } => *xf,
         _ => panic!("{inst} is not a symbol instance"),
@@ -1577,7 +1577,7 @@ fn unlinked_mask_art_in_a_pixel_aligned_symbol_snaps_at_natural_size() {
     }
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
     let inst = s.execute("symbol.new", &json!({"name": "Px"})).unwrap()["id"].as_u64().unwrap();
-    assert_ne!(s.doc().unwrap().doc.symbol_natural_xf("Px"), vectorcraft_geom::Affine::IDENTITY);
+    assert_ne!(s.doc().unwrap().doc.symbol_natural_xf("Px"), craft_geom::Affine::IDENTITY);
     {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let sym = d.symbols.iter_mut().find(|x| x.name == "Px").unwrap();

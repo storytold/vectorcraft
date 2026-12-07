@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use craft_dxf::model::{self, EntityRecord};
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 /// The first bytes of a binary DXF file (its format's signature).
 pub const BINARY_SENTINEL: &[u8] = b"AutoCAD Binary DXF\r\n\x1a\x00";
@@ -85,8 +85,8 @@ pub(crate) struct RefImages {
 
 impl BlockDef<'_> {
     /// From the block's coordinates to its parent's, less its base point.
-    pub fn frame(&self) -> vectorcraft_geom::Affine {
-        vectorcraft_geom::Affine::scale(self.scale) * vectorcraft_geom::Affine::translate(-self.base.to_vec2())
+    pub fn frame(&self) -> craft_geom::Affine {
+        craft_geom::Affine::scale(self.scale) * craft_geom::Affine::translate(-self.base.to_vec2())
     }
 }
 
