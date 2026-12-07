@@ -975,7 +975,7 @@ font-technology	Variable	משתנה
 	Double-click to target the contents	לחיצה כפולה למיקוד בתוכן
 	Download	הורדה
 	Download:	הורדה:
-	Downloaded {what}	{what} הורד
+	Downloaded {what}	הורדת {what} הושלמה
 	Drag	גרירה
 	Drag a handle	גרירת ידית
 	Drag art here, or select it and click +. Hold Alt for one asset of several objects.	יש לגרור גרפיקה לכאן, או לבחור אותה וללחוץ על +. יש להחזיק Alt ליצירת נכס אחד ממספר אובייקטים.
@@ -3327,7 +3327,7 @@ digits	Malayalam	מליאלאם
 	The tool pointers VectorCraft draws grow and shrink with UI Scaling; off, they keep their size.	מצביעי הכלים ש-VectorCraft מצייר גדלים וקטנים עם קנה המידה של הממשק; כשכבוי, הם שומרים על גודלם.
 	The language of the interface; Auto uses the system's language. The dialog switches language as soon as you choose one.	שפת הממשק; אוטומטי משתמש בשפת המערכת. תיבת הדו-שיח מחליפה שפה מיד בעת בחירת שפה.
 	Animated Zoom works only while this is on; off, Animated Zoom is dimmed and zooming does not animate.	תקריב מונפש פועל רק כאשר אפשרות זו מופעלת; כשכבוי, תקריב מונפש עמום והתקריב אינו מונפש.
-	The wheel's zoom glides in, and the Zoom tool zooms as you drag sideways or hold it down; off, the Zoom tool zooms to the area you drag across.	התקריב בגלגלת מחליק פנימה, וכלי התקריב מגדיל/מקטין בגרירה הצידה או בהחזקה; כשכבוי, כלי התקריב מתקרב לאזור שנגרר.
+	The wheel's zoom glides in, and the Zoom tool zooms as you drag sideways or hold it down; off, the Zoom tool zooms to the area you drag across.	התקריב בגלגלת מחליק פנימה, וכלי התקריב מגדיל או מקטין בגרירה הצידה או בהחזקה; כשכבוי, כלי התקריב מתקרב לאזור שנגרר.
 	From the next start, the desktop version draws with this kind of graphics processor; Automatic prefers the one that drives the display. The web version does not use it.	מההפעלה הבאה, גרסת שולחן העבודה תצייר באמצעות סוג מעבד גרפי זה; אוטומטי מעדיף את זה שמניע את הצג. גרסת האינטרנט אינה משתמשת בו.
 	The most undo steps each document keeps; lowering it drops the oldest steps when you click OK. Steps can also go sooner when they use too much memory.	מספר שלבי הביטול המרבי שכל מסמך שומר; הנמכתו מסירה את השלבים הישנים ביותר בלחיצה על אישור. שלבים עשויים להימחק מוקדם יותר אם הם צורכים זיכרון רב מדי.
 	Shows the artwork changing while you drag; off, outlines follow the drag and the artwork changes when you release. A ruler guide always moves as you drag.	מציג את שינוי הגרפיקה בזמן הגרירה; כשכבוי, קווי מתאר עוקבים אחר הגרירה והגרפיקה מתעדכנת בשחרור. קו עזר של סרגל נע תמיד בזמן הגרירה.
@@ -4482,7 +4482,7 @@ effect	Points	נקודות
 	Zoom Out	הקטנת התצוגה
 	Zoom to Selection	התקרבות לבחירה
 	Zoom Tool	כלי שינוי תקריב
-	Zoom with Mouse Wheel	התקרבות/התרחקות עם גלגלת העכבר
+	Zoom with Mouse Wheel	שינוי תקריב בגלגלת העכבר
 	Scroll Sideways with Cmd/Ctrl + Wheel	גלילה לצדדים באמצעות Cmd/Ctrl + גלגלת
 	Scrub Numeric Fields by Dragging	שינוי שדות מספריים בגרירה
 @plural	{n} file in {folder} {note}. Show the package folder?|{n} files in {folder} {note}. Show the package folder?	{n} קובץ ב-{folder} {note}. להציג את תיקיית החבילה?|{n} קבצים ב-{folder} {note}. להציג את תיקיית החבילה?|{n} קבצים ב-{folder} {note}. להציג את תיקיית החבילה?
@@ -4915,7 +4915,7 @@ liquify-list-end	{0}, {1}	{0} ו{1}
 @msg	Divide Objects Below: select a path	חלוקת אובייקטים מתחת: יש לבחור נתיב
 @msg	select a path	יש לבחור נתיב
 @msg	Divide Objects Below: select exactly one path	חלוקת אובייקטים מתחת: יש לבחור נתיב אחד בדיוק
-@msg	Downloaded {what}	{what} הורד
+@msg	Downloaded {what}	הורדת {what} הושלמה
 @msg	Expand Appearance: the selection has a basic appearance	הרחבת מראה: לבחירה יש מראה בסיסי
 @msg	some raster effects were not made into images: they would take more than 1,024 images or 256 megapixels in all	חלק מאפקטי הרסטר לא הפכו לתמונות: הם היו דורשים יותר מ-1,024 תמונות או 256 מגה-פיקסל בסך הכול
 @msg	Expand: no brush strokes selected	הרחבה: לא נבחרו משיכות מברשת
