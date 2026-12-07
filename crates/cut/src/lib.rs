@@ -614,13 +614,9 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let (top, bottom) = match plan.language {
         // Without the media's length, HP-GL and DMPL measure up from the cut's own bottom edge,
         // and only the width is checked.
-        Language::Hpgl => match plan.media_length_mm {
-            Some(from) => (from - q(from - y0), from - q(from - y1)),
-            None => (y0, y1),
-        },
-        // DMPL's `y` is rounded with the encoder's own operation order, which can round one step
+        // `y` is rounded with the encoders' own operation order, which can round one step
         // differently from `from - y`.
-        Language::Dmpl => match plan.media_length_mm {
+        Language::Hpgl | Language::Dmpl => match plan.media_length_mm {
             Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
             None => (y0, y1),
         },

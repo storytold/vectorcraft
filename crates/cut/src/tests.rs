@@ -1184,13 +1184,27 @@ fn an_export_checks_the_media_with_the_job_origin_offsets() {
 
 #[test]
 fn a_dmpl_export_checks_the_media_length_with_the_encoders_rounding() {
-    // 4.1 mm along the feed, on media lengths around each half step of 0.001 in from 990 to 1010
-    // steps: whatever is accepted is written within the media.
+    // Media lengths around each half step of 0.001 in from 990 to 1010 steps.
+    let (accepted, refused) = media_length_rounding_sweep(Language::Dmpl, 990..1010);
+    assert!(accepted > 0 && refused > 0, "{accepted} accepted, {refused} refused");
+}
+
+#[test]
+fn an_hpgl_export_checks_the_media_length_with_the_encoders_rounding() {
+    // Media lengths around each half step of 0.025 mm from 800 to 810 steps.
+    let (accepted, refused) = media_length_rounding_sweep(Language::Hpgl, 800..810);
+    assert!(accepted > 0 && refused > 0, "{accepted} accepted, {refused} refused");
+}
+
+/// Exports a 4.1 mm line along the feed in `language` on media lengths 128 floating-point steps
+/// around each half unit `n + 0.5` for `n` in `steps`, and checks that every accepted program
+/// writes its `y` within the media. Returns how many lengths were accepted and refused.
+fn media_length_rounding_sweep(language: Language, steps: std::ops::Range<i32>) -> (usize, usize) {
     let line = poly(1, &[(0.0, 0.0), (0.0, 4.1 / MM_PER_PT)], false);
-    let base = plan(&[&line], &Options { language: Language::Dmpl, ..Options::default() }).unwrap();
-    let per_mm = Language::Dmpl.units_per_mm();
+    let base = plan(&[&line], &Options { language, ..Options::default() }).unwrap();
+    let per_mm = language.units_per_mm();
     let (mut accepted, mut refused) = (0, 0);
-    for n in 990..1010 {
+    for n in steps {
         let mut length = (f64::from(n) + 0.5) / per_mm;
         for _ in 0..64 {
             length = length.next_down();
@@ -1203,7 +1217,13 @@ fn a_dmpl_export_checks_the_media_length_with_the_encoders_rounding() {
             };
             accepted += 1;
             for line in written.transcript() {
-                let Some(coords) = line.strip_prefix('U').or_else(|| line.strip_prefix('D')) else { continue };
+                // DMPL writes `Ux,y` and `Dx,y,…`, HP-GL `PUx,y;` and `PDx,y,…;`.
+                let text = line.strip_prefix('P').unwrap_or(line.as_str());
+                let Some(coords) = text.strip_prefix('U').or_else(|| text.strip_prefix('D')) else { continue };
+                let coords = coords.trim_end_matches(';');
+                if coords.is_empty() {
+                    continue;
+                }
                 let values: Vec<f64> = coords.split(',').map(|v| v.parse().unwrap()).collect();
                 for y in values.chunks(2).map(|xy| xy[1]) {
                     assert!(y / per_mm <= length + 1e-6, "{line} on {length} mm");
@@ -1211,5 +1231,5 @@ fn a_dmpl_export_checks_the_media_length_with_the_encoders_rounding() {
             }
         }
     }
-    assert!(accepted > 0 && refused > 0, "{accepted} accepted, {refused} refused");
+    (accepted, refused)
 }
