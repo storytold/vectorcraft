@@ -846,7 +846,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
-    turned.gradient_marks = restored.map(|_| marks);
+    turned.gradient_marks = restored.map(|step| marks.undoing(step));
     turned.recost_paints();
     st.history.redo.push(turned);
     st.history.trim();
@@ -895,7 +895,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     turned.effect = e.effect;
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
-    turned.gradient_marks = restored.map(|_| marks);
+    turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.recost_paints();
     st.history.undo.push(turned);
     st.history.trim();

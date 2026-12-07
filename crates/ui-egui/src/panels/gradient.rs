@@ -490,6 +490,13 @@ fn select_midpoint(app: &mut VectorcraftApp, i: Option<usize>) {
     app.run("gradient.selectMidpoint", json!({ "index": i })).ok();
 }
 
+/// Can a midpoint diamond be selected? Not while a part of a symbol instance's art is picked, unless the proxy in
+/// front shows the default paint of the active painting tool. The ramp shows no diamonds while it cannot.
+fn midpoint_selectable(app: &VectorcraftApp) -> bool {
+    let s = &app.session;
+    s.tool_paints(!s.fill_active) || !s.active().is_some_and(|st| st.selection.symbol_part.is_some())
+}
+
 /// A colour dropped on the ramp: recolours stop `on` (fully opaque), or adds an opaque stop of
 /// that colour at `offset`, linked to `link` (a global swatch and tint) when given. Returns the
 /// stops and the index of the stop that took the colour.
@@ -1416,6 +1423,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(editor_stops(g)))
         .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
         .fields(false)
+        .midpoints(midpoint_selectable(app))
         .sampler(&sampler)
         .shared_selection(Bind::bound(&mut shared))
         .drop_target::<PanelDrag>()
@@ -1441,7 +1449,9 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     // A selection made mid-gesture lands with the gesture's commit, as the stops do.
     if out.selected != selected && (events.is_empty() || events.committed().is_some()) {
         match out.selected {
-            Some(StopRef::Midpoint(_, m)) => {
+            // The diamonds are hidden while `gradient.selectMidpoint` would refuse, and a gesture begun on a diamond
+            // before then selects nothing.
+            Some(StopRef::Midpoint(_, m)) if midpoint_selectable(app) => {
                 select_midpoint(app, Some(m));
             }
             Some(StopRef::Color(i)) if app.session.selected_stop() != Some(i) || app.session.selected_gradient_midpoint().is_some() => {

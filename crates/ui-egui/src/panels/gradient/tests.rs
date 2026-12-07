@@ -248,6 +248,29 @@ fn a_selected_diamond_shows_and_sets_its_midpoint_in_location() {
     assert_eq!(rig.number("Location"), Some(0.0), "the stop's location again");
 }
 
+/// With a part of a symbol instance's art picked, `gradient.selectMidpoint` refuses, so the ramp shows no diamond to
+/// click or focus and no error reaches the status bar; a painting tool's default ramp keeps its diamonds selectable.
+#[test]
+fn a_diamond_click_selects_nothing_while_a_symbol_part_is_picked() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let other = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    let symbol = app.run("symbol.new", json!({"name": "Pair", "type": "dynamic", "ids": [id.0, other]})).unwrap()["id"].clone();
+    app.run("symbol.instance.selectPart", json!({"id": symbol, "path": [0]})).unwrap();
+    app.ui.status.clear();
+    let mut rig = Rig::new(app);
+    assert!(rig.fixture.by_label("Midpoint 1").is_none(), "no diamond shows");
+    assert_eq!(rig.app().ui.status, "", "no refusal reaches the status bar");
+    {
+        let mut app = rig.app();
+        app.select_tool("livePaintBucket");
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    }
+    rig.fixture.settle();
+    rig.click("Midpoint 1");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the bucket's default ramp keeps its diamonds");
+}
+
 /// Clicking a stop in another document leaves the first document's midpoint selected.
 #[test]
 fn clicking_a_stop_in_another_document_keeps_the_first_documents_midpoint() {
