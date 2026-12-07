@@ -1435,7 +1435,7 @@ impl Tool for SelectionTool {
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         // Highlighted only where a press would take the bracket, not a nearer port.
         let drag = if let State::Bracket(b) = &self.state { Some(b) } else { None };
-        let mut o = pathtype::overlays(cx, self.bracket_hover.filter(|p| over_bracket(cx, *p)), drag);
+        let mut o = pathtype::overlays(cx, self.bracket_hover, |p, d| pathtype::beats_ports(cx, p, d), drag);
         if let Some(source) = cx.isolation.and_then(|id| cx.doc.node(id)).filter(|n| n.name.as_deref() == Some(vectorcraft_doc::shaper::SOURCES)) {
             for n in source.children().into_iter().flatten() {
                 if let Some(path) = n.path_data() {
