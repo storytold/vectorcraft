@@ -109,6 +109,27 @@ fn export_writes_the_program_to_a_file_or_returns_it() {
 }
 
 #[test]
+fn export_over_the_file_a_lossy_import_came_from_needs_acknowledge_loss() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0)]);
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-lossy");
+    let source = dir.join("art.eps");
+    std::fs::write(&source, b"%!PS").unwrap();
+    s.doc_mut().unwrap().imported_from = Some(source.to_string_lossy().into_owned());
+    s.doc_mut().unwrap().import_losses = vec!["hidden text".into()];
+    let e = s.execute("cut.export", &json!({"ids": [l], "path": source.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"%!PS");
+    // Another file, and no file at all, are written as before.
+    let other = dir.join("cut.plt");
+    s.execute("cut.export", &json!({"ids": [l], "path": other.to_string_lossy()})).unwrap();
+    assert!(other.exists());
+    s.execute("cut.export", &json!({"ids": [l]})).unwrap();
+    s.execute("cut.export", &json!({"ids": [l], "path": source.to_string_lossy(), "acknowledgeLoss": true})).unwrap();
+    assert!(std::fs::read(&source).unwrap().starts_with(b"IN;"));
+}
+
+#[test]
 fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     let mut s = session();
     // 25.4 mm right, then 25.4 mm down: GP-GL then moves 25.4 mm left to park below the cut.
@@ -140,6 +161,34 @@ fn gpgl_previews_and_times_its_closing_move_below_the_cut() {
     assert_eq!(export("gpgl"), gpgl["seconds"]);
     assert_eq!(export("hpgl"), hpgl["seconds"]);
     assert!(s.execute("cut.preview", &json!({"ids": [l], "language": "dxf"})).is_err());
+}
+
+#[test]
+fn silhouette_previews_and_times_its_closing_move_in_every_command() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let run = |s: &mut Session, cmd: &str, language: &str| s.execute(cmd, &json!({"ids": [l], "speed": 10, "language": language})).unwrap();
+    let hpgl = run(&mut s, "cut.preview", "hpgl");
+    let cameo = run(&mut s, "cut.preview", "silhouetteCameo4");
+    // Both start with a head-up move from their origin: HP-GL's is 25.4 mm below the cut's start,
+    // and the Silhouette dialect's is the media's top-left corner, where the cut starts. The
+    // Silhouette dialect also parks the head 25.4 mm left of where the cut ends, as GP-GL does.
+    for key in ["travel", "mediaTravel"] {
+        assert_eq!(cameo[key].as_array().unwrap().len(), hpgl[key].as_array().unwrap().len() + 1, "{key} {cameo}");
+    }
+    let length = |v: &Value| v["travelLength"].as_f64().unwrap();
+    assert!((length(&hpgl) - 25.4).abs() < 1e-3, "{hpgl}");
+    assert!((length(&cameo) - 25.4).abs() < 1e-3, "{cameo}");
+    let closing = &cameo["mediaTravel"].as_array().unwrap().last().unwrap();
+    let flat: Vec<f64> = (0..2).flat_map(|i| (0..2).map(move |j| closing[i][j].as_f64().unwrap())).collect();
+    for (got, want) in flat.iter().zip([25.4, 25.4, 0.0, 25.4]) {
+        assert!((got - want).abs() < 1e-3, "{cameo}");
+    }
+    assert!((cameo["seconds"].as_f64().unwrap() - hpgl["seconds"].as_f64().unwrap()).abs() < 1e-3, "{hpgl} {cameo}");
+    // Dry Run and Export give the same estimate as the preview.
+    assert_eq!(run(&mut s, "cut.dryRun", "silhouetteCameo4")["seconds"], cameo["seconds"]);
+    assert_eq!(run(&mut s, "cut.export", "silhouetteCameo4")["seconds"], cameo["seconds"]);
+    assert_eq!(run(&mut s, "cut.dryRun", "hpgl")["seconds"], hpgl["seconds"]);
 }
 
 #[test]
@@ -301,7 +350,7 @@ fn with_registration_marks_the_cut_follows_the_page_and_never_cuts_the_marks() {
 fn the_exported_program_searches_for_the_marks_before_it_cuts() {
     let mut s = session();
     let (r, _) = marked_page(&mut s);
-    let out = s.execute("cut.export", &json!({"ids": [r], "language": "silhouette"})).unwrap();
+    let out = s.execute("cut.export", &json!({"ids": [r], "language": "silhouetteCameo4"})).unwrap();
     let data = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
     let at = out["waitAtByte"].as_u64().unwrap() as usize;
     let (before, after) = data.split_at(at);
@@ -313,33 +362,39 @@ fn the_exported_program_searches_for_the_marks_before_it_cuts() {
     // HP-GL and plain GP-GL have no mark search.
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "hpgl"})).is_err());
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "gpgl"})).is_err());
-    // `generation` is for the Silhouette language only, and takes the generations it names.
-    assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouette", "generation": "cameo9"})).is_err());
-    assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouette", "generation": "legacy"})).is_ok());
+    // Every Silhouette generation searches for the marks.
+    for language in ["silhouetteLegacy", "silhouetteCameo3"] {
+        let out = s.execute("cut.export", &json!({"ids": [r], "language": language})).unwrap();
+        assert!(out["waitAtByte"].is_u64(), "{language}: {out}");
+    }
 }
 
 #[test]
 fn a_marked_job_without_a_language_is_cut_and_previewed_in_silhouette() {
     let mut s = session();
     let (r, _) = marked_page(&mut s);
-    let out = s.execute("cut.export", &json!({"ids": [r], "generation": "cameo3"})).unwrap();
-    assert_eq!(out["language"], "silhouette", "{out}");
+    let out = s.execute("cut.export", &json!({"ids": [r]})).unwrap();
+    assert_eq!(out["language"], "silhouetteCameo4", "{out}");
     assert!(out["waitAtByte"].is_u64(), "{out}");
+    // With a machine, its first Silhouette language.
+    let cameo3 = s.execute("cut.export", &json!({"ids": [r], "machine": "silhouette-cameo-3"})).unwrap();
+    assert_eq!(cameo3["language"], "silhouetteCameo3", "{cameo3}");
     // The preview's travel starts at the first mark, as the Silhouette program does.
     let omitted = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
-    let silhouette = s.execute("cut.preview", &json!({"ids": [r], "language": "silhouette"})).unwrap();
+    let silhouette = s.execute("cut.preview", &json!({"ids": [r], "language": "silhouetteCameo4"})).unwrap();
     assert_eq!(omitted, silhouette);
     let start = point(&omitted["travel"][0][0]);
     assert!((start.0 - pt(10.0)).abs() < 1e-3 && (start.1 - pt(10.0)).abs() < 1e-3, "{omitted}");
     for language in ["hpgl", "gpgl"] {
-        let error = s.execute("cut.preview", &json!({"ids": [r], "language": language})).unwrap_err().to_string();
-        assert!(error.contains("need the \"silhouette\" language"), "{language}: {error}");
+        for cut in ["cut.preview", "cut.dryRun"] {
+            let error = s.execute(cut, &json!({"ids": [r], "language": language})).unwrap_err().to_string();
+            assert!(error.contains("need a Silhouette language"), "{cut} {language}: {error}");
+        }
     }
-    // A job without marks still defaults to HP-GL, which takes no `generation`.
+    // A job without marks still defaults to HP-GL.
     let mut plain = session();
     let l = id_of(&plain.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap());
     assert_eq!(plain.execute("cut.export", &json!({"ids": [l]})).unwrap()["language"], "hpgl");
-    assert!(plain.execute("cut.export", &json!({"ids": [l], "generation": "cameo3"})).is_err());
 }
 
 #[test]
@@ -464,7 +519,7 @@ fn registration_marks_that_have_no_printed_appearance_are_refused() {
         } else if command == "paint.setStroke" && target == ids_of(&marks)[0] {
             s.execute("stroke.set", &json!({"id": target, "weight": 2})).unwrap();
         }
-        for (cut, p) in [("cut.preview", json!({"ids": [r]})), ("cut.export", json!({"ids": [r], "language": "silhouette"}))] {
+        for (cut, p) in [("cut.preview", json!({"ids": [r]})), ("cut.export", json!({"ids": [r], "language": "silhouetteCameo4"}))] {
             let error = s.execute(cut, &p).unwrap_err().to_string();
             assert!(error.contains(problem), "{command} {params}: {error}");
         }
@@ -663,7 +718,7 @@ fn a_duplicated_or_nested_marks_layer_is_refused() {
     let art_layer = s.doc().unwrap().doc.layer_of(NodeId(r)).unwrap().0;
     let refused = |s: &mut Session, wanted: &str| {
         for (cmd, p) in
-            [("cut.preview", json!({"ids": [r]})), ("cut.export", json!({"ids": [r], "language": "silhouette"})), ("cut.marks", json!({}))]
+            [("cut.preview", json!({"ids": [r]})), ("cut.export", json!({"ids": [r], "language": "silhouetteCameo4"})), ("cut.marks", json!({}))]
         {
             let err = s.execute(cmd, &p).unwrap_err().to_string();
             assert!(err.contains(wanted), "{cmd}: {err}");
@@ -745,7 +800,7 @@ fn marks_at_the_least_span_on_a_moved_artboard_are_read_back() {
     assert!((marks["width"].as_f64().unwrap() - 41.0).abs() < 1e-9, "{marks}");
     let out = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
     assert!((out["registration"]["width"].as_f64().unwrap() - 41.0).abs() < 1e-3, "{out}");
-    assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouette"})).is_ok());
+    assert!(s.execute("cut.export", &json!({"ids": [r], "language": "silhouetteCameo4"})).is_ok());
     // A span really short of it is refused.
     s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 172.0, "height": 400})).unwrap();
     assert!(s.execute("cut.marks", &json!({"artboard": 2})).is_err());
@@ -771,4 +826,50 @@ fn export_does_not_write_over_the_file_an_import_left_things_out_of() {
     assert!(s.execute("cut.export", &json!({"ids": [l]})).is_ok());
     s.execute("cut.export", &json!({"ids": [l], "path": source, "acknowledgeLoss": true})).unwrap();
     assert_ne!(std::fs::read(&source).unwrap(), b"original");
+}
+
+#[test]
+fn a_machine_sets_the_language_and_media_and_checks_the_tool() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let listed = s.execute("cut.machines", &json!({})).unwrap();
+    let cameo = listed["machines"].as_array().unwrap().iter().find(|m| m["id"] == "silhouette-cameo-4").unwrap().clone();
+    assert_eq!(cameo["verified"], false);
+    let out = s.execute("cut.preview", &json!({"ids": [l], "machine": "silhouette-cameo-4"})).unwrap();
+    // The machine's first language and its media size, from the list.
+    assert_eq!(out["language"], cameo["languages"][0]);
+    assert_eq!(out["mediaWidth"], cameo["mediaWidth"]);
+    assert_eq!(out["mediaLength"], cameo["mediaLength"]);
+    // The media paths are the document paths in media millimeters.
+    assert_eq!(out["mediaPaths"][0], json!([[0.0, 0.0], [25.4, 0.0]]));
+    // A machine id, a tool it does not hold and a speed past its range are refused.
+    for bad in [
+        json!({"machine": "plotter"}),
+        json!({"machine": "silhouette-cameo", "tool": "punch"}),
+        json!({"machine": "silhouette-cameo-4", "toolSpeed": 31}),
+    ] {
+        let mut p = bad.clone();
+        p["ids"] = json!([l]);
+        assert!(s.execute("cut.preview", &p).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn dry_run_gives_the_program_cut_export_writes_as_text_and_writes_nothing() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let undo = s.doc().unwrap().history.undo.len();
+    let params = json!({"ids": [l], "machine": "silhouette-cameo-4", "toolForce": 10, "toolSpeed": 5});
+    let dry = s.execute("cut.dryRun", &params).unwrap();
+    let out = s.execute("cut.export", &params).unwrap();
+    let bytes = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    // Each line is one command of the file, which ends every command with ETX.
+    let commands: Vec<String> = bytes.split(|&b| b == 0x03).filter(|c| !c.is_empty()).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+    let transcript: Vec<String> = dry["transcript"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(transcript, commands);
+    assert_eq!(dry["lines"], transcript.len());
+    assert_eq!(dry["bytes"], out["bytes"]);
+    assert!(transcript.contains(&"FX10,1".to_string()), "{transcript:?}");
+    assert_eq!(dry["language"], "silhouetteCameo4");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }

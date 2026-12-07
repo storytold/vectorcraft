@@ -114,6 +114,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("File Info…", "file.info"),
                 Sep,
                 c("Print…", "file.print"),
+                c("Cut…", "ui.cutDialog"),
                 Sep,
                 c("Exit", "app.quit").role(ItemRole::Quit),
             ],
