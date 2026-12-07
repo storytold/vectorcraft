@@ -4,10 +4,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 // The save panel's flow is the desktop's (craft-dialogs is native only); the web downloads.
 #[cfg(not(target_arch = "wasm32"))]
-use craft::dialogs::save::{Compare, SAVE_IN_PROGRESS, SaveDocument, SaveFlow, SaveStep, SaveTarget, is_mail_temp_copy};
+use craft::dialogs::save::{Compare, SAVE_IN_PROGRESS, SaveDocument, SaveFlow, SaveStep, SaveTarget, WriteId, is_mail_temp_copy};
 #[cfg(not(target_arch = "wasm32"))]
 use craft::host::Files;
 use craft::host::{FileFilter, PickRequest, Picked, Wake};
+#[cfg(not(target_arch = "wasm32"))]
+use craft::platform::watch::FileStamp;
 use craft::platform::watch::FileWatch;
 use craft::ui::dialog::DialogId;
 #[cfg(not(target_arch = "wasm32"))]
@@ -267,10 +269,20 @@ fn terminate(app: &mut VectorcraftApp, uid: u64, r: Result<Value, String>) {
 }
 
 /// A save's end: the flow is free again (and the watcher knows the new version of a file the
-/// document took, when the save's file-access `scope` may read it), and the caller that waits for
-/// it is told, unless a question or a fallback picker goes on with it.
+/// document took), and the caller that waits for it is told, unless a question or a fallback picker
+/// goes on with it. `id` is the flow's write the save ran, if any, and `stamp` the written file's
+/// stamp, taken on the thread that wrote it: the watcher records that version, so a change made
+/// between the write and this call is asked about by the next save in place. When the save's
+/// file-access `scope` may not read the file, the stamp alone is recorded, without a digest.
 #[cfg(not(target_arch = "wasm32"))]
-fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, scope: ScopeHandle, out: &Result<Value, String>) {
+fn finish(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    retargets: bool,
+    scope: ScopeHandle,
+    out: &Result<Value, String>,
+    (id, stamp): (Option<WriteId>, Option<FileStamp>),
+) {
     let written = out.as_ref().ok().filter(|v| v.get("cancelled").is_none() && v.get("pending").is_none());
     // A copy written over the document's own file is that file's new version too.
     let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
@@ -278,21 +290,21 @@ fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, scope: ScopeHandl
     let path = written.and_then(|v| v["path"].as_str());
     let is_own = path.zip(own.as_deref()).is_some_and(|(path, own)| same_file(Path::new(path), Path::new(own)));
     match path {
-        Some(path) if flow.is_busy() || retargets || is_own => {
-            let path = if is_own { own.as_deref().unwrap_or(path) } else { path };
-            if may_read(scope, Path::new(path)) {
-                flow.written(&mut app.saves.watch, uid, Path::new(path));
-            } else {
-                // The watcher's digest would read the file outside the save's scope: the version's
-                // stamp alone is recorded for the document's file, so the next save in place asks
-                // only when it changes.
-                flow.failed(&uid);
-                if retargets || is_own {
-                    app.saves.watch.known_stamp_only(uid, Path::new(path));
-                }
+        Some(path) if id.is_some() || retargets || is_own => {
+            let path = Path::new(if is_own { own.as_deref().unwrap_or(path) } else { path });
+            let compare = if may_read(scope, path) { Compare::Bytes } else { Compare::StampOnly };
+            match id {
+                Some(id) => flow.written_id_stamped(&mut app.saves.watch, id, uid, path, compare, stamp),
+                None if compare == Compare::Bytes => app.saves.watch.known_as(uid, path, stamp),
+                None => app.saves.watch.known_stamp_only_as(uid, path, stamp),
             }
         }
-        _ => flow.failed(&uid),
+        _ => {
+            // A save the flow did not run has no write in it to report.
+            if let Some(id) = id {
+                flow.failed_id(id);
+            }
+        }
     }
     if !matches!(out, Ok(v) if v.get("pending").is_some()) {
         // A comparison still pending belongs to the save this one ends (a save with an explicit path
@@ -1447,6 +1459,15 @@ fn write_plan(
     if app.background.busy_with(uid) {
         background::wait_all(app);
     }
+    // The flow's write this save runs, if any: its result is reported by the write's id.
+    #[cfg(not(target_arch = "wasm32"))]
+    let write_id = app.saves.flows.get(&uid).and_then(SaveFlow::running_write);
+    // The written file's stamp, taken on the thread that wrote it.
+    #[cfg(not(target_arch = "wasm32"))]
+    let (stamp, stamped) = {
+        let stamp = Arc::new(Mutex::new(None::<FileStamp>));
+        (Arc::clone(&stamp), stamp)
+    };
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
     // Refused before writing (#4933): told as a failed write is, in the reason's own words.
     let job = fileio::save_job(&mut app.session, plan).map_err(|e| {
@@ -1504,6 +1525,12 @@ fn write_plan(
             (_, _, Some(stream)) => job.write_streamed(&mut |p, fill| stream(p, fill).map_err(writer_error)),
             _ => job.write_unless(check, |p, b| write(p, b).map_err(writer_error)),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let (Ok(v), Some(path)) = (&r, job.plan().path.as_deref())
+            && v.get("replaces").is_none()
+        {
+            *stamped.lock().unwrap_or_else(PoisonError::into_inner) = FileStamp::at(Path::new(path));
+        }
         match r {
             // Nothing written: the file is as it was.
             Err(EngineError::Cancelled) => Ok(json!({ "cancelled": true })),
@@ -1586,7 +1613,8 @@ fn write_plan(
         // The desktop's flow ends with the write, unless the read-only fallback's picker took the save over.
         #[cfg(not(target_arch = "wasm32"))]
         if !handed.get() {
-            finish(app, uid, retargets, finish_scope.clone(), &out);
+            let stamp = stamp.lock().unwrap_or_else(PoisonError::into_inner).take();
+            finish(app, uid, retargets, finish_scope.clone(), &out, (write_id, stamp));
         }
         out
     };

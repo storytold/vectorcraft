@@ -773,6 +773,81 @@ fn a_copy_over_the_documents_own_file_is_not_a_change_on_disk() {
     assert_eq!(written, saved, "the save wrote the document");
 }
 
+/// An app that reads and writes real files and writes each save as a background job that runs in
+/// line: the job has written its file when the save's command returns, and the app takes the job's
+/// result at the next wait.
+fn app_writing_in_line() -> VectorcraftApp {
+    let mut app = app();
+    app.services.write_shared = Some(std::sync::Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    super::background::with_jobs(&mut app, std::sync::Arc::new(craft::host::InlineJobs));
+    app
+}
+
+/// A background Save As records the version it wrote: another app's change made after the write
+/// and before the app takes the save's result is asked about by the next File › Save.
+#[test]
+fn a_change_after_a_background_save_as_wrote_the_file_is_asked_about() {
+    let d = dir("changed-after-save-as");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let out = app.run("file.saveAs", json!({"path": path}));
+    let wrote = std::path::Path::new(&path).exists();
+    std::fs::write(&path, b"another app wrote this").unwrap();
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(out.unwrap()["background"], true, "the save runs as a background job");
+    assert!(wrote, "the job wrote the file before the app took its result");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(asked, "the changed-on-disk question is open");
+    assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
+}
+
+/// The same for a File › Save of the document's own file, which the save flow runs and which is
+/// reported to the flow by its write's id.
+#[test]
+fn a_change_after_a_background_save_wrote_the_file_is_asked_about() {
+    let d = dir("changed-after-save");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(io::save::wait_for_contents(&app).is_some(), "the saved file's baseline is recorded");
+    rect(&mut app);
+    let saving = objects(&app);
+    let first = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    let wrote = objects_in(&path);
+    std::fs::write(&path, b"another app wrote this").unwrap();
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first.is_ok(), "the first save starts: {first:?}");
+    assert_eq!(wrote, Some(saving), "the job wrote the file before the app took its result");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(asked, "the changed-on-disk question is open");
+    assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
+}
+
+/// The number of objects in the document file at `path`; `None` when it can't be read.
+fn objects_in(path: &str) -> Option<usize> {
+    vectorcraft_format::load(&std::fs::read(path).ok()?).ok().map(|d| d.node_count())
+}
+
 /// The test waits for a comparison's own wake: wakes from the test's thread or another watcher
 /// thread are not counted, so they cannot end the wait before the comparison's thread wakes.
 #[test]
