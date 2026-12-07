@@ -7664,6 +7664,100 @@ fn a_wheel_pan_under_a_resting_pointer_keeps_the_tool_cursor() {
     assert!(asks() > before, "once the view is still, the tool gives the cursor again");
 }
 
+/// A physical wheel over the pasteboard uses the point under the cursor. Ctrl instead
+/// scrolls sideways when Zoom with Mouse Wheel is off and the Ctrl-wheel preference is on.
+#[test]
+fn the_pasteboard_wheel_follows_the_pointer_and_the_horizontal_scroll_preference() {
+    let (mut app, ctx, _) = rectangle_tool();
+    app.session.prefs.zoom_with_mouse_wheel = true;
+    app.session.prefs.ctrl_wheel_scrolls_sideways = true;
+    let view = app.view_mut().unwrap();
+    // Inside the scroll bars' range, which a wheel pan keeps the view in.
+    view.center = Point::new(-150.0, -120.0);
+    view.zoom = 1.0;
+    view.fitted = true;
+    app_step(&mut app, &ctx, vec![]);
+    let before = app.canvas_view().unwrap();
+    let at = before.rect.center() + vec2(70.0, 60.0);
+    let anchor = before.to_doc(at);
+    assert!(anchor.x < 0.0 && anchor.y < 0.0);
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    let wheel = |modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    app_step(&mut app, &ctx, vec![wheel(egui::Modifiers::NONE)]);
+    let zoomed = app.canvas_view().unwrap();
+    assert!(zoomed.zoom > before.zoom);
+    assert!(zoomed.to_doc(at).distance(anchor) < 0.01);
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    // Animated Zoom eases a wheel zoom over the passes after its notch: let it finish before the sideways pan.
+    let mut passes = 0;
+    loop {
+        let zoom = app.canvas_view().unwrap().zoom;
+        app_step(&mut app, &ctx, vec![]);
+        if app.canvas_view().unwrap().zoom == zoom {
+            break;
+        }
+        passes += 1;
+        assert!(passes < 120, "the eased wheel zoom finishes");
+    }
+    let ctrl_zoomed = app.canvas_view().unwrap();
+    assert!(ctrl_zoomed.zoom > zoomed.zoom, "Ctrl-wheel zooms when Zoom with Mouse Wheel is on");
+
+    app.session.prefs.zoom_with_mouse_wheel = false;
+    app_step(&mut app, &ctx, vec![wheel(ctrl)]);
+    let panned = app.canvas_view().unwrap();
+    assert_ne!(panned.center.x, ctrl_zoomed.center.x);
+    assert_eq!((panned.center.y, panned.zoom), (ctrl_zoomed.center.y, ctrl_zoomed.zoom));
+    app.session.prefs.ctrl_wheel_scrolls_sideways = false;
+    assert!(!crate::app::view::navigation(&app.session.prefs).ctrl_wheel_sideways);
+}
+
+/// Alt+wheel notches keep the document point under the pointer still when the pointer is over art above the first
+/// artboard and over the empty pasteboard beside it, as they do over the artboard.
+#[test]
+fn alt_wheel_zoom_off_the_artboard_keeps_the_point_under_the_pointer() {
+    let alt_wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::ALT,
+        source: egui::MouseWheelSource::Wheel,
+    };
+    let cases = [("art above the artboard", -400.0, Point::new(150.0, -350.0)), ("pasteboard", 40.0, Point::new(-200.0, 50.0))];
+    for (case, art_y, pointer_doc) in cases {
+        let (mut app, ctx, _) = rectangle_tool();
+        for i in 0..10 {
+            app.session.execute("shape.rectangle", &json!({"x": f64::from(i) * 30.0, "y": art_y, "width": 20, "height": 20})).unwrap();
+        }
+        app.select_tool("selection");
+        let view = app.view_mut().unwrap();
+        view.center = Point::new(pointer_doc.x + 60.0, pointer_doc.y + 40.0);
+        view.zoom = 1.0;
+        view.fitted = true;
+        app_step(&mut app, &ctx, vec![]);
+        let at = app.canvas_view().unwrap().to_screen(pointer_doc);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        let before = app.canvas_view().unwrap();
+        let anchor = before.to_doc(at);
+        assert!(anchor.distance(pointer_doc) < 0.01, "{case}: the pointer starts over {pointer_doc:?}");
+        let mut zoom = before.zoom;
+        for notch in 0..3 {
+            app_step(&mut app, &ctx, vec![alt_wheel()]);
+            let now = app.canvas_view().unwrap();
+            assert!(now.zoom > zoom, "{case}: notch {notch} zooms in");
+            zoom = now.zoom;
+            let drift = now.to_doc(at).distance(anchor);
+            assert!(drift < 0.01, "{case}: notch {notch} moves the point under the pointer by {drift} pt");
+        }
+    }
+}
+
 /// Artboards made with no spacing touch, and the canvas paints every artboard's drop shadow before any artboard's
 /// paper, so the lower artboard's shadow does not darken the upper one along the shared edge.
 #[test]
