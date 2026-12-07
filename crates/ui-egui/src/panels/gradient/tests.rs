@@ -2369,6 +2369,33 @@ fn with_swatches(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
+/// The Gradient Fill thumbnail dragged onto the Swatches panel adds the gradient as a new swatch,
+/// without its placement, and leaves the fill as it was.
+#[test]
+fn the_gradient_fill_thumbnail_drags_onto_the_swatches_panel() {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let mut app = app(json!({"gradient": {"stops": stops}}));
+    app.run("swatch.new", json!({"name": "Drop Red", "color": "#ff0000"})).unwrap();
+    let gradients = |app: &VectorcraftApp| -> Vec<GradientPaint> {
+        let doc = &app.session.active().unwrap().doc;
+        doc.swatches_iter()
+            .filter_map(|w| match &w.paint {
+                Paint::Gradient(g) => Some((**g).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut rig = Rig::with(app, with_swatches);
+    let before = fill(&rig.app());
+    let count = gradients(&rig.app()).len();
+    rig.drag(rig.at("Gradient Fill"), rig.swatch("Drop Red"));
+    let after = gradients(&rig.app());
+    assert_eq!(after.len(), count + 1, "the drop adds one gradient swatch");
+    let added = after.iter().find(|g| g.gradient == before.gradient).expect("a swatch of the dragged gradient");
+    assert!(added.geom.is_none(), "a gradient swatch carries no placement");
+    assert_eq!(fill(&rig.app()), before);
+}
+
 /// A swatch tile dropped on the slider between two stops adds a stop of its colour; dropped on a
 /// stop it recolours it. A spot swatch dropped on a stop links it: editing the swatch recolours
 /// the stop.

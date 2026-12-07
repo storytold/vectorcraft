@@ -17,7 +17,9 @@ pub enum PanelDrag {
     /// panel's ramp takes its colour as a stop; the Swatches panel moves `rows`, or makes a swatch of a paint dragged from elsewhere.
     /// `library`: the Libraries panel colour it is (library id, colour name), which that panel
     /// moves to where it is dropped.
-    Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)> },
+    /// `source`: the uid of the document whose swatches the paint's links name, when it has any; in another
+    /// document the paint drops with its colors and without those links.
+    Paint { paint: Paint, params: serde_json::Value, rows: Option<SwatchRows>, library: Option<(String, String)>, source: Option<u64> },
     /// The Appearance panel's thumbnail: art it is dropped on takes object `0`'s appearance
     /// (`appearance.copyFrom`); the Graphic Styles panel makes a style of it, or with Alt held
     /// replaces the style it is dropped on with it (`graphicStyle.redefine`). `document` is the uid of the
@@ -79,12 +81,17 @@ impl PanelDrag {
     /// `paint` dragged from a Fill/Stroke proxy, a Recent Colors chip, a Color Guide color or the
     /// Gradient panel's thumbnail. A gradient carries no placement: it fits the art it lands on
     /// (freeform points are placed afresh there, coloured like the dragged ones).
-    pub fn paint(mut paint: Paint) -> Self {
+    pub fn paint(paint: Paint) -> Self {
+        Self::paint_from(paint, None)
+    }
+
+    /// [`Self::paint`] dragged from document `source` (its uid), whose swatches the paint's links name.
+    pub fn paint_from(mut paint: Paint, source: Option<u64>) -> Self {
         if let Paint::Gradient(g) = &mut paint {
             g.geom = None;
             g.freeform = None;
         }
-        Self::Paint { params: crate::panels::paint_params(&paint), paint, rows: None, library: None }
+        Self::Paint { params: crate::panels::paint_params(&paint), paint, rows: None, library: None, source }
     }
 
     /// The dragged colour (a solid paint's), which the Gradient panel's ramp takes.
@@ -108,11 +115,17 @@ impl PanelDrag {
         if self.stale_rows(destination) {
             return None;
         }
-        let Self::Paint { paint, params, rows, .. } = self else { return None };
+        let Self::Paint { paint, params, rows, source, .. } = self else { return None };
         if params.is_null() {
             return None;
         }
         let destination = destination.map(|d| d.0);
+        if let Some(source) = source
+            && destination.is_some_and(|uid| uid != *source)
+            && let Some(unlinked) = unlinked_params(paint)
+        {
+            return Some(unlinked);
+        }
         if let Some(rows) = rows.as_ref().filter(|rows| rows.unlinked_process_color)
             && destination.is_some_and(|uid| uid != rows.document)
             && let Some(color) = paint.color()
@@ -120,5 +133,28 @@ impl PanelDrag {
             return Some(json!({"color": crate::panels::color_json(&color), "keepModel": true}));
         }
         Some(params.clone())
+    }
+}
+
+/// The params of `paint` without the swatch links that name the source document's swatches, keeping the colors
+/// they show: a linked solid becomes its color, and a gradient's stops and the gradient itself lose their swatch
+/// names. Registration, which every document has, stays linked. None when nothing needs unlinking.
+fn unlinked_params(paint: &Paint) -> Option<Value> {
+    let local = |s: &Option<String>| s.as_deref().is_some_and(|n| n != vectorcraft_color::swatch::REGISTRATION);
+    match paint {
+        Paint::Solid { swatch, color, .. } if local(swatch) => Some(json!({"color": crate::panels::color_json(color), "keepModel": true})),
+        Paint::Gradient(g) if g.swatch.is_some() || g.gradient.stops.iter().any(|s| local(&s.swatch)) => {
+            let mut g = g.clone();
+            g.swatch = None;
+            for s in g.gradient.stops.iter_mut().filter(|s| local(&s.swatch)) {
+                s.swatch = None;
+                s.tint = 1.0;
+                s.plates = None;
+            }
+            let mut v = crate::panels::paint_params(&Paint::Gradient(g));
+            v["keepModel"] = json!(true);
+            Some(v)
+        }
+        _ => None,
     }
 }

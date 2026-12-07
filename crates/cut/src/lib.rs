@@ -12,12 +12,15 @@
 //!    lands at the given position, and repeated as copies in rows and columns.
 //! 3. [`order`] orders the paths: a path is cut only after every path inside it (a letter's counter
 //!    before the letter), and each next path is the nearest of those free to cut.
-//! 4. The result is checked against [`Limits`] (media size, passes and overcut a machine takes),
-//!    and becomes a [`craft_plotter::Job`]: one operation in tool holder 1.
+//! 4. The result is checked against [`Limits`] (media size, passes and overcut a machine takes)
+//!    and the [`Machine`] when one is given (its languages, tools, media size, speed and force
+//!    ranges), and becomes a [`craft_plotter::Job`]: one operation in tool holder 1, with the
+//!    [`Tooling`].
 //!
 //! Media coordinates are millimeters, `x` right and `y` down from the media's top-left corner, as
 //! craft-plotter takes them. [`Plan::to_document`] maps them back to document points, for drawing
-//! the toolpaths over the art. [`encode`] writes the program in a cutter language.
+//! the toolpaths over the art. [`program`] gives the program in the plan's cutter language, and
+//! [`encode`] its bytes.
 //!
 //! Nothing here reads or writes files or talks to a device.
 #![forbid(unsafe_code)]
@@ -25,6 +28,7 @@
 
 mod collect;
 mod layout;
+mod machines;
 mod order;
 
 #[cfg(test)]
@@ -32,10 +36,13 @@ mod tests;
 
 pub use collect::{Design, collect, ignored_appearance};
 pub use layout::{Layout, Origin};
+pub use machines::{MACHINES, Machine, Tool, machine};
 pub use order::order;
 
 use std::ops::RangeInclusive;
 
+use craft_plotter::Program;
+use craft_plotter::gpgl::silhouette::{self, Generation};
 use kurbo::Affine;
 use vectorcraft_doc::Node;
 
@@ -51,6 +58,11 @@ pub const PASSES: RangeInclusive<u8> = 1..=craft_plotter::MAX_PASSES;
 pub const OVERCUT_MM: RangeInclusive<f64> = 0.0..=craft_plotter::MAX_OVERCUT_MM;
 /// The media sizes taken as limits, mm.
 pub const MEDIA_MM: RangeInclusive<f64> = 1.0..=100_000.0;
+/// The blade offsets taken, mm.
+pub const BLADE_OFFSET_MM: RangeInclusive<f64> = 0.0..=2.0;
+/// The tool speeds and forces taken without a machine, in the machine's own steps: what one byte of
+/// a cutter command holds.
+pub const STEPS: RangeInclusive<u32> = 1..=255;
 /// How far a laid-out point may lie outside the media before the layout is refused, mm: what
 /// rounding leaves of a point placed on the edge.
 const EDGE_SLACK_MM: f64 = 1e-6;
@@ -89,6 +101,27 @@ pub struct Limits {
     pub max_overcut_mm: Option<f64>,
 }
 
+/// The tool a job cuts with and how it is driven.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tooling {
+    pub tool: Tool,
+    /// Speed in the machine's own steps; `None` leaves it to the machine's panel. Only the GP-GL
+    /// languages set it ([`Language::sets_speed`]).
+    pub speed: Option<u32>,
+    /// Force in the machine's own steps; `None` leaves it to the machine's panel. Only the
+    /// Silhouette dialect sets it ([`Language::sets_force`]).
+    pub force: Option<u32>,
+    /// Blade swivel offset, mm ([`BLADE_OFFSET_MM`]); `None` is craft-plotter's 0.9 mm. Only the
+    /// Silhouette dialect sets it ([`Language::sets_blade_offset`]), and a pen has none.
+    pub blade_offset_mm: Option<f64>,
+}
+
+impl Default for Tooling {
+    fn default() -> Self {
+        Self { tool: Tool::Blade, speed: None, force: None, blade_offset_mm: None }
+    }
+}
+
 /// Everything [`plan`] takes besides the objects.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -100,15 +133,30 @@ pub struct Options {
     /// Line-segment overcut at sharp corners, mm ([`OVERCUT_MM`]).
     pub overcut_mm: f64,
     pub limits: Limits,
+    /// The language the program is written in.
+    pub language: Language,
+    pub tooling: Tooling,
+    /// The machine the job is for: its languages, tools, ranges and media size are checked, and its
+    /// media size stands in for a limit left out.
+    pub machine: Option<&'static Machine>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { tolerance_mm: DEFAULT_TOLERANCE_MM, layout: Layout::default(), passes: 1, overcut_mm: 0.0, limits: Limits::default() }
+        Self {
+            tolerance_mm: DEFAULT_TOLERANCE_MM,
+            layout: Layout::default(),
+            passes: 1,
+            overcut_mm: 0.0,
+            limits: Limits::default(),
+            language: Language::default(),
+            tooling: Tooling::default(),
+            machine: None,
+        }
     }
 }
 
-/// A cutter language [`encode`] writes.
+/// A cutter language [`program`] writes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
     /// HP-GL (`IN`, `SP`, `PU`, `PD`), 40 units to the millimeter, y up.
@@ -116,16 +164,22 @@ pub enum Language {
     Hpgl,
     /// GP-GL (`M`, `D`), 0.1 mm steps, each command followed by ETX.
     Gpgl,
+    /// The GP-GL dialect of Silhouette cutters, 0.05 mm steps, with its setup preamble.
+    Silhouette(Generation),
 }
 
 impl Language {
-    pub const ALL: [Self; 2] = [Self::Hpgl, Self::Gpgl];
+    pub const ALL: [Self; 5] =
+        [Self::Hpgl, Self::Gpgl, Self::Silhouette(Generation::Legacy), Self::Silhouette(Generation::Cameo3), Self::Silhouette(Generation::Cameo4)];
 
     /// The `language` param value.
     pub fn id(self) -> &'static str {
         match self {
             Self::Hpgl => "hpgl",
             Self::Gpgl => "gpgl",
+            Self::Silhouette(Generation::Legacy) => "silhouetteLegacy",
+            Self::Silhouette(Generation::Cameo3) => "silhouetteCameo3",
+            Self::Silhouette(Generation::Cameo4) => "silhouetteCameo4",
         }
     }
 
@@ -134,12 +188,52 @@ impl Language {
         Self::ALL.into_iter().find(|l| l.id() == s)
     }
 
+    /// The language's English name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hpgl => "HP-GL",
+            Self::Gpgl => "GP-GL",
+            Self::Silhouette(Generation::Legacy) => "GP-GL, Silhouette",
+            Self::Silhouette(Generation::Cameo3) => "GP-GL, Silhouette CAMEO 3",
+            Self::Silhouette(Generation::Cameo4) => "GP-GL, Silhouette CAMEO 4 and later",
+        }
+    }
+
     /// The file extension a program in this language is saved with.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Hpgl => "plt",
-            Self::Gpgl => "gpgl",
+            Self::Gpgl | Self::Silhouette(_) => "gpgl",
         }
+    }
+
+    /// The length of one step of the program's coordinates, mm.
+    pub fn step_mm(self) -> f64 {
+        1.0 / self.units_per_mm()
+    }
+
+    /// The program's coordinate steps to the millimeter.
+    fn units_per_mm(self) -> f64 {
+        match self {
+            Self::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
+            Self::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
+            Self::Silhouette(_) => silhouette::SU_PER_MM,
+        }
+    }
+
+    /// Whether the program sets the tool's speed.
+    pub fn sets_speed(self) -> bool {
+        !matches!(self, Self::Hpgl)
+    }
+
+    /// Whether the program sets the tool's force.
+    pub fn sets_force(self) -> bool {
+        matches!(self, Self::Silhouette(_))
+    }
+
+    /// Whether the program sets the blade offset.
+    pub fn sets_blade_offset(self) -> bool {
+        matches!(self, Self::Silhouette(_))
     }
 }
 
@@ -148,6 +242,10 @@ impl Language {
 pub struct Plan {
     /// The job craft-plotter encodes.
     pub job: craft_plotter::Job,
+    /// The language [`program`] writes the job in.
+    pub language: Language,
+    /// The machine has a second tool holder, so the Silhouette dialect selects holder 1.
+    pub two_holders: bool,
     /// Media millimeters to document points, for the first copy: other copies map beside the art.
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
@@ -163,12 +261,11 @@ pub struct Plan {
     pub travel_length_mm: f64,
     /// The box of everything cut on the media, mm: `[x0, y0, x1, y1]`.
     pub bounds_mm: [f64; 4],
-    /// The media's length when the job was given one ([`Limits::media_length_mm`]): HP-GL measures
-    /// `y` up from it.
-    pub media_length_mm: Option<f64>,
-    /// The media's width when the job was given one ([`Limits::media_width_mm`]): [`encode`]
-    /// checks the rounded coordinates against it.
+    /// The media's width when the job was given one, or its machine has one.
     pub media_width_mm: Option<f64>,
+    /// The media's length when the job was given one, or its machine has one: HP-GL measures `y`
+    /// up from it.
+    pub media_length_mm: Option<f64>,
     /// What was left out or done only in part.
     pub warnings: Vec<String>,
 }
@@ -176,32 +273,32 @@ pub struct Plan {
 impl Plan {
     /// The head-up move `language` starts the job with, media mm: from the program's origin to the
     /// start of the first path. HP-GL's origin is the bottom-left corner that [`encode`] measures
-    /// `y` up from; GP-GL's is the media's top-left corner, less the job's origin offsets, which
-    /// craft-plotter adds to every point.
+    /// `y` up from; GP-GL's, and the Silhouette dialect's, is the media's top-left corner, less the
+    /// job's origin offsets, which craft-plotter adds to every point.
     pub fn opening_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let first = *self.toolpaths.iter().find_map(|p| p.first())?;
         let job = &self.job;
         let origin = match language {
             Language::Hpgl => (0.0, self.hpgl_bottom_mm()),
-            Language::Gpgl => (-job.origin_right_mm, -job.origin_down_mm),
+            Language::Gpgl | Language::Silhouette(_) => (-job.origin_right_mm, -job.origin_down_mm),
         };
         Some([origin, first])
     }
 
-    /// The head-up move `language` ends the job with, media mm: GP-GL parks the head below the cut
-    /// at the media's left edge, as craft-plotter writes it. HP-GL lifts the head where the last
-    /// path ends, so it has none.
+    /// The head-up move `language` ends the job with, media mm: GP-GL and the Silhouette dialect
+    /// park the head below the cut at the media's left edge, as craft-plotter writes it. HP-GL lifts
+    /// the head where the last path ends, so it has none.
     pub fn closing_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let end = *self.toolpaths.iter().rev().find_map(|p| p.last())?;
-        match language {
-            Language::Hpgl => None,
-            Language::Gpgl => {
-                // craft-plotter parks at `right` 0 and the box's bottom plus the down offset and the
-                // end feed, which GP-GL keeps from going negative.
-                let job = &self.job;
-                Some([end, (-job.origin_right_mm, self.bounds_mm[3] + job.end_feed_mm.max(0.0))])
-            }
-        }
+        let job = &self.job;
+        // craft-plotter adds the job's origin offsets to every media point, and parks at `right` 0
+        // and the box's bottom plus the offset and the end feed, which GP-GL keeps from going negative.
+        let end_feed_mm = match language {
+            Language::Hpgl => return None,
+            Language::Gpgl => job.end_feed_mm.max(0.0),
+            Language::Silhouette(_) => job.end_feed_mm,
+        };
+        Some([end, (-job.origin_right_mm, self.bounds_mm[3] + end_feed_mm)])
     }
 
     /// The head-up moves in `language`, media mm: [`Plan::opening_move`], [`Plan::travel`], then
@@ -231,6 +328,7 @@ impl Plan {
 /// Plans the cut of `nodes` (paint order) with `options`.
 pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     check_options(options)?;
+    let limits = machine_limits(options)?;
     let layout = &options.layout;
     // The tolerance holds on the media: the design is flattened finer when it is scaled up.
     let tolerance_pt = options.tolerance_mm / (MM_PER_PT * layout.scale);
@@ -240,16 +338,20 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let (paths, partly) = order(placed.paths);
     warnings.extend(partly.map(str::to_string));
     let path_count = paths.len();
+    let tooling = &options.tooling;
     let job = craft_plotter::Job {
         operations: vec![craft_plotter::Operation {
+            pen: tooling.tool.is_pen(),
             holder: 1,
             paths,
             settings: craft_plotter::ToolSettings {
                 passes: options.passes,
                 overcut_mm: options.overcut_mm,
+                speed: tooling.speed,
+                force: tooling.force,
+                blade_offset_mm: tooling.blade_offset_mm.unwrap_or(craft_plotter::ToolSettings::default().blade_offset_mm),
                 ..craft_plotter::ToolSettings::default()
             },
-            ..craft_plotter::Operation::default()
         }],
         ..craft_plotter::Job::default()
     };
@@ -257,7 +359,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     // The box of the toolpaths, overcut included: an overcut can reach past the laid-out paths.
     let (y0, x0, y1, x1) = prepared.bbox_mm;
     let bounds_mm = [x0, y0, x1, y1];
-    check_media(&bounds_mm, &options.limits)?;
+    check_media(&bounds_mm, &limits)?;
     let toolpaths: Vec<craft_plotter::Path> = prepared.operations.into_iter().flatten().collect();
     let (mut travel, mut at) = (Vec::with_capacity(toolpaths.len()), None);
     for path in &toolpaths {
@@ -273,6 +375,8 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let travel_length_mm = travel.iter().map(|[a, b]| dist(*a, *b)).sum();
     Ok(Plan {
         job,
+        language: options.language,
+        two_holders: options.machine.is_some_and(|m| m.holders > 1),
         to_document: placed.to_document,
         toolpaths,
         travel,
@@ -280,44 +384,67 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         cut_length_mm,
         travel_length_mm,
         bounds_mm,
-        media_length_mm: options.limits.media_length_mm,
-        media_width_mm: options.limits.media_width_mm,
+        media_width_mm: limits.media_width_mm,
+        media_length_mm: limits.media_length_mm,
         warnings,
     })
 }
 
-/// The program `plan` cuts, in `language`, as bytes and any warnings added by the encoding.
+/// The program that cuts `plan`, in its language, and any warnings added by the encoding.
 ///
 /// HP-GL is `y` up: its `y` is measured up from the media's bottom edge when the plan has the
 /// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
-/// edge. GP-GL keeps the media's own axes, feed first.
+/// edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces a cutting
+/// region of the media's size, or of the cut's reach where the plan has no media size.
 ///
 /// An error when a coordinate, rounded to the language's units, falls outside the media.
-pub fn encode(plan: &Plan, language: Language) -> Result<(Vec<u8>, Vec<String>), Error> {
-    check_rounded(plan, language)?;
-    match language {
+pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
+    check_rounded(plan)?;
+    match plan.language {
         Language::Hpgl => Ok(hpgl(plan)),
-        Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?.to_stream(), Vec::new())),
+        Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
+        Language::Silhouette(generation) => {
+            let setup = silhouette::Setup {
+                generation,
+                two_holders: plan.two_holders,
+                // craft-plotter adds the job's origin offsets to every point, so the cut reaches
+                // that much farther.
+                area_down_mm: plan.media_length_mm.unwrap_or(plan.bounds_mm[3] + plan.job.origin_down_mm.max(0.0)),
+                area_right_mm: plan.media_width_mm.unwrap_or(plan.bounds_mm[2] + plan.job.origin_right_mm.max(0.0)),
+                ..silhouette::Setup::default()
+            };
+            Ok((silhouette::encode(&setup, &plan.job)?, Vec::new()))
+        }
     }
 }
 
-/// An error when the plan's box, with each coordinate rounded as `language` writes it, reaches
-/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses.
-fn check_rounded(plan: &Plan, language: Language) -> Result<(), Error> {
-    let per_mm = match language {
-        Language::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
-        Language::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
-    };
+/// The bytes of [`program`], and its warnings.
+pub fn encode(plan: &Plan) -> Result<(Vec<u8>, Vec<String>), Error> {
+    program(plan).map(|(program, warnings)| (program.to_stream(), warnings))
+}
+
+/// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
+/// outside the media. HP-GL rounds `y` measured up from the bottom edge [`hpgl`] uses. Each
+/// coordinate is multiplied by the units to the millimeter and rounded, as the writers do. GP-GL and
+/// the Silhouette dialect add the job's origin offsets to every point first, as craft-plotter writes
+/// them; [`hpgl`] does not use them.
+fn check_rounded(plan: &Plan) -> Result<(), Error> {
+    let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
+    let (right, down) = match plan.language {
+        Language::Hpgl => (0.0, 0.0),
+        Language::Gpgl | Language::Silhouette(_) => (plan.job.origin_right_mm, plan.job.origin_down_mm),
+    };
     let [x0, y0, x1, y1] = plan.bounds_mm;
-    let (top, bottom) = match language {
+    let [x0, y0, x1, y1] = [x0 + right, y0 + down, x1 + right, y1 + down];
+    let (top, bottom) = match plan.language {
         // Without the media's length, HP-GL measures up from the cut's own bottom edge, and only
         // the width is checked.
         Language::Hpgl => match plan.media_length_mm {
             Some(from) => (from - q(from - y0), from - q(from - y1)),
             None => (y0, y1),
         },
-        Language::Gpgl => (q(y0), q(y1)),
+        Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
     let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
     check_media(&[q(x0), top, q(x1), bottom], &limits)
@@ -325,8 +452,8 @@ fn check_rounded(plan: &Plan, language: Language) -> Result<(), Error> {
 
 /// The plan's toolpaths as HP-GL: `IN;` and `SP1;`, then `PUx,y;` to each path's start and
 /// `PDx,y,…;` along it, then `PU;` and `SP0;`, one command per line, 40 units to the millimeter.
-fn hpgl(plan: &Plan) -> (Vec<u8>, Vec<String>) {
-    use craft_plotter::{Command, Framing, Program};
+fn hpgl(plan: &Plan) -> (Program, Vec<String>) {
+    use craft_plotter::{Command, Framing};
     const CLASSIC_RANGE: RangeInclusive<i64> = -32_768..=32_767;
     const PAST_CLASSIC_RANGE: &str =
         "the job has coordinates past 32,767 plotter units (about 819 mm) from the origin, which older HP-GL devices may not read";
@@ -347,7 +474,7 @@ fn hpgl(plan: &Plan) -> (Vec<u8>, Vec<String>) {
     commands.push(Command::Raw("PU;".into()));
     commands.push(Command::Raw("SP0;".into()));
     let warnings = if past_classic_range { vec![PAST_CLASSIC_RANGE.to_string()] } else { Vec::new() };
-    (Program { commands, framing: Framing::Newline, ..Program::default() }.to_stream(), warnings)
+    (Program { commands, framing: Framing::Newline, ..Program::default() }, warnings)
 }
 
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -384,7 +511,68 @@ fn check_options(o: &Options) -> Result<(), Error> {
     if let Some(max) = l.max_overcut_mm.filter(|&m| o.overcut_mm > m) {
         return Err(Error::PastLimits(format!("an overcut of {} mm is more than the machine takes ({max} mm)", o.overcut_mm)));
     }
+    check_tooling(o)
+}
+
+/// An error when the tooling sets what the language does not, or what the machine leaves to its
+/// panel, or a value outside the range taken.
+fn check_tooling(o: &Options) -> Result<(), Error> {
+    let (t, language) = (&o.tooling, o.language);
+    let name = language.name();
+    if let Some(m) = o.machine {
+        if !m.languages.contains(&language) {
+            return Err(Error::Invalid(format!("the {} does not read {name}", m.name)));
+        }
+        if !m.tools.contains(&t.tool) {
+            return Err(Error::Invalid(format!("the {} holds no {}", m.name, t.tool.name().to_lowercase())));
+        }
+    }
+    let steps = |value: Option<u32>, what: &str, sets: bool, range: Option<&RangeInclusive<u32>>| -> Result<(), Error> {
+        let Some(v) = value else { return Ok(()) };
+        if !sets {
+            return Err(Error::Invalid(format!("{name} sets no {what}: set it on the machine's panel")));
+        }
+        let range = match (o.machine, range) {
+            (Some(m), None) => return Err(Error::Invalid(format!("the {} takes its {what} from its panel", m.name))),
+            (_, Some(r)) => r.clone(),
+            (None, None) => STEPS,
+        };
+        if !range.contains(&v) {
+            return Err(Error::Invalid(format!("the {what} must be from {} to {}", range.start(), range.end())));
+        }
+        Ok(())
+    };
+    steps(t.speed, "speed", language.sets_speed(), o.machine.and_then(|m| m.speed.as_ref()))?;
+    steps(t.force, "force", language.sets_force(), o.machine.and_then(|m| m.force.as_ref()))?;
+    if let Some(offset) = t.blade_offset_mm {
+        if !language.sets_blade_offset() {
+            return Err(Error::Invalid(format!("{name} sets no blade offset: set it on the machine's panel")));
+        }
+        if t.tool.is_pen() {
+            return Err(Error::Invalid("a pen has no blade offset".to_string()));
+        }
+        if !BLADE_OFFSET_MM.contains(&offset) {
+            return Err(Error::Invalid("the blade offset must be from 0 to 2 mm".to_string()));
+        }
+    }
     Ok(())
+}
+
+/// The limits the job is checked against: the given ones, with the machine's media size standing
+/// in for a size left out. An error when a given size is past the machine's.
+fn machine_limits(o: &Options) -> Result<Limits, Error> {
+    let mut limits = o.limits;
+    let Some(m) = o.machine else { return Ok(limits) };
+    for (given, most, what) in [(&mut limits.media_width_mm, m.media_width_mm, "width"), (&mut limits.media_length_mm, m.media_length_mm, "length")] {
+        match (*given, most) {
+            (Some(v), Some(most)) if v > most + EDGE_SLACK_MM => {
+                return Err(Error::PastLimits(format!("a media {what} of {v} mm is more than the {} takes ({most} mm)", m.name)));
+            }
+            (None, most) => *given = most,
+            _ => {}
+        }
+    }
+    Ok(limits)
 }
 
 /// An error when the laid-out design reaches left of or above the media's top-left corner, or
