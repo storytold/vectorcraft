@@ -344,9 +344,10 @@ fn shown_paragraph(app: &VectorcraftApp, t: &TextObject) -> usize {
     super::character::text_editing(app).map_or(0, |(_, a, _)| t.paragraphs_in(a, a).start)
 }
 
-/// The edit target of the panel's fields for text `n`: the active document and its reverts, the
-/// selected objects, the Type tool's range and whether Select All took the threaded story, and the
-/// text and paragraph whose stops the panel shows.
+/// The edit target of the panel's fields for text `n`: the active document with how many times
+/// File › Revert and Undo or Redo and other rollbacks replaced its content (after which a node id
+/// can name another object), the selected objects, the Type tool's range and whether Select All took the threaded
+/// story, and the text and paragraph whose stops the panel shows.
 /// A value typed in a field is dropped when this changes before it is entered, so it does not set
 /// the stops of other text, even text whose stop holds the same values.
 fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
@@ -354,7 +355,7 @@ fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
         NodeKind::Text(t) => shown_paragraph(app, t),
         _ => 0,
     };
-    let document = app.session.active().map(|st| (st.uid, st.reverts, &st.selection.objects));
+    let document = app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks, &st.selection.objects));
     let typed = (super::character::text_editing(app), super::character::text_story(app));
     egui::IdSalt::new((document, typed, n.id, para))
 }
