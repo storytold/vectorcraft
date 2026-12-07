@@ -169,6 +169,64 @@ fn a_view_of_only_the_moved_clip_draws_a_clip_group_with_its_own_appearance() {
 }
 
 #[test]
+fn a_pathfinder_outline_reaches_past_a_fill_only_rectangle_on_every_side() {
+    let mut d = Document::new(100.0, 100.0);
+    let rectangle =
+        Node::path(d.alloc_id(), rect(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let geometry = rectangle.geometric_bounds().unwrap();
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(rectangle)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.outline".into(), params: serde_json::json!({}), visible: true });
+    let painted = crate::painted_bounds(&d, &group);
+    assert!(
+        painted.is_some_and(|b| b.x0 < geometry.x0 && b.y0 < geometry.y0 && b.x1 > geometry.x1 && b.y1 > geometry.y1),
+        "Outline's stroke is centered on the filled rectangle's edge and reaches past its geometric bounds on every side: {painted:?}, {geometry:?}"
+    );
+}
+
+#[test]
+fn a_view_of_only_the_art_a_clip_hides_draws_a_pathfinder_result_made_from_it() {
+    // A group whose Add effect unites a clip group: the clipping path covers x 0 to 50 and the art
+    // it clips x 0 to 100. Add takes every member, the hidden art included, so the result covers
+    // x 0 to 100. The view shows x 60 to 100, only the art the clip hides.
+    let shadow = vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 0, "y": 6, "blur": 0, "opacity": 100}),
+        visible: true,
+    };
+    for outer in [None, Some(shadow)] {
+        let mut d = Document::new(100.0, 100.0);
+        let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let art = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+        united.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        // The same inside a group with a Drop Shadow, which is measured by its evaluated members.
+        let top = match &outer {
+            Some(e) => {
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(united)]);
+                g.appearance.effects.push(e.clone());
+                g
+            }
+            None => united,
+        };
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, top).unwrap();
+        let what = if outer.is_some() { "in a group with a Drop Shadow" } else { "on its own" };
+        let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+        assert_eq!(whole.pixel(80, 50), BLACK, "the whole canvas draws the result over the hidden art ({what})");
+        let r = Renderer::new().render(&d, 40, 100, Affine::translate((-60.0, 0.0)), &RenderOptions::default());
+        assert_eq!(r.pixel(20, 50), BLACK, "x 80, where only the result over the hidden art shows ({what})");
+        let top = d.layers[0].children().unwrap()[0].clone();
+        let symbols = d.symbol_boxes();
+        let reaches = |b: Option<Rect>| b.is_some_and(|b| b.x1 >= 100.0);
+        assert!(reaches(painted_bounds(&d, &top)), "the painted bounds take in the result ({what}): {:?}", painted_bounds(&d, &top));
+        assert!(reaches(effect_bounds(&symbols, &top)), "the effect bounds take in the result ({what}): {:?}", effect_bounds(&symbols, &top));
+        let layer = d.layers[0].clone();
+        assert!(reaches(Renderer::new().effect_bounds(&symbols, &layer)), "a renderer's effect bounds take in the result ({what})");
+    }
+}
+
+#[test]
 fn clip_regions_are_cached_per_clipping_path() {
     let mut d = Document::new(100.0, 100.0);
     let clip = path(&mut d, rect(Rect::new(0.0, 0.0, 50.0, 100.0)), FillRule::NonZero);

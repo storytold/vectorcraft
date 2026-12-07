@@ -706,8 +706,23 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             }?;
             Some(with_own_raster_reach(symbols, n, b))
         }
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-            children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, member(c)))
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } if !*clip || effects::has_pathfinder(n) => {
+            let members = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, member(c)));
+            // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+            // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+            // and a placed document's file art can reach past its box.
+            if effects::has_pathfinder(n)
+                && let Some(art) = effects::evaluate_container(Some(symbols.document()), n)
+            {
+                let retained: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+                art.children()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| !retained.contains(&Arc::as_ptr(c)))
+                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, member(c)))
+            } else {
+                members
+            }
         }
         _ if has_fx(n) => visual_bounds(symbols, n),
         // The reshaped art (a symbol instance's reshaped art is made from its symbol's art; type's

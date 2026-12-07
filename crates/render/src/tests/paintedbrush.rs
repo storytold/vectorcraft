@@ -207,6 +207,71 @@ fn a_group_is_culled_by_its_members_brush_art() {
     }
 }
 
+/// Add takes the part of a brushed path a clip hides. Its result is culled with room for the full
+/// path's brush art, while effect bounds reach the full path without that room, also through a
+/// renderer.
+#[test]
+fn a_pathfinder_result_is_culled_by_its_brush_art_and_its_effect_bounds_leave_none() {
+    let mut d = document();
+    let member = brushed_path(&mut d);
+    // The clipping path covers the left half of the brushed path and hides the right half.
+    let mut clip = Node::path(
+        d.alloc_id(),
+        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
+        Appearance::basic(Paint::None, Paint::None, 0.0),
+    );
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member.clone())], clip: true });
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    g.appearance.effects = vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }];
+    let d = with(d, g);
+    let g = d.layers[0].children().unwrap()[0].clone();
+    let symbols = d.symbol_boxes();
+    let own = crate::brush_fx::cull_bounds(&symbols, &member).unwrap();
+    let painted = crate::painted_bounds(&d, &g);
+    assert!(painted.is_some_and(|b| b.union(own) == b), "{painted:?} holds {own:?}");
+    let effect = crate::effect_bounds(&symbols, &g);
+    assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "{effect:?}");
+    let geometry = member.geometric_bounds().unwrap();
+    assert!(effect.is_some_and(|b| b.union(geometry) == b), "{effect:?} holds the full path: {geometry:?}");
+    assert_eq!(Renderer::new().effect_bounds(&symbols, &g), effect);
+}
+
+/// Effect bounds of a group with a Drop Shadow exclude brush room from nested Pathfinder results.
+#[test]
+fn a_shadow_groups_effect_bounds_leave_no_brush_room_for_a_nested_pathfinder_result() {
+    let mut d = document();
+    let member = brushed_path(&mut d);
+    // The clipping path covers the left half of the brushed path and hides the right half.
+    let mut clip = Node::path(
+        d.alloc_id(),
+        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
+        Appearance::basic(Paint::None, Paint::None, 0.0),
+    );
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    let mut outer = Node::group(d.alloc_id(), vec![Arc::new(united)]);
+    outer.appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 0, "y": 6, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    let d = with(d, outer);
+    let outer = d.layers[0].children().unwrap()[0].clone();
+    let symbols = d.symbol_boxes();
+    assert_eq!(
+        Renderer::new().effect_bounds(&symbols, &outer),
+        crate::effect_bounds(&symbols, &outer),
+        "a renderer's effect bounds leave no brush room, as the effect bounds do"
+    );
+}
+
 /// A layer leaves the room its members' brushed strokes leave for brush art.
 #[test]
 fn a_layer_is_culled_by_its_members_brush_art() {

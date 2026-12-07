@@ -1,4 +1,4 @@
-use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, brush_fx, effects};
+use super::{Affine, AppearanceItem, Arc, Document, Node, NodeKind, Rect, StrokeLayer, SymbolBoxes, brush_fx, effects};
 
 /// Most pixels from the origin that a shape handed to the rasterizer may reach, or a stroke be
 /// wide. A document's art stays within 4 million points, 2.6 billion pixels at the closest zoom.
@@ -105,6 +105,21 @@ pub(crate) fn holds_placed_document(n: &Node) -> bool {
     let mut holds = false;
     n.walk(&mut |c| {
         holds |= matches!(c.kind, NodeKind::PlacedDocument(_)) || c.extras().mask.as_ref().is_some_and(|m| holds_placed_document(&m.art))
+    });
+    holds
+}
+
+/// Does `n` hold an object with a Pathfinder effect whose subtree holds a brushed stroke, a
+/// placed document or a symbol instance? Placed documents and symbols can hold brushed strokes
+/// or placed documents at any depth in their art.
+pub(crate) fn holds_brushed_pathfinder(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| {
+        if !holds && effects::has_pathfinder(c) {
+            c.walk(&mut |c| {
+                holds |= matches!(c.kind, NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. }) || brush_fx::pad(symbols, c) > 0.0;
+            });
+        }
     });
     holds
 }

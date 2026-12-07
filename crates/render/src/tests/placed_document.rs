@@ -16,9 +16,10 @@ use crate::*;
 /// bytes start with `plugin` also shows a 20×20 black square at its top left with live-effect
 /// plug-in [`PLACED_PLUGIN`] as its effect, one whose bytes start with `type ` also shows black
 /// 16 pt type in the family named by the rest of its first line, one whose bytes start with
-/// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, and one whose
-/// bytes start with
-/// `bad` can't be read.
+/// `extrude-low` or `extrude-high` gives the blue a rendered Extrude at that quality, one whose
+/// bytes start with `tall` also shows a black 10×40 rectangle at its top left that reaches 20
+/// points below the artboard, one whose bytes end with `clipped` has its art clipped to the
+/// artboard, and one whose bytes start with `bad` can't be read.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
@@ -103,10 +104,22 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         let t = TextObject::point(vectorcraft_geom::Point::new(2.0, 16.0), "Hamburg", style);
         children.push(Arc::new(Node::new(NodeId(8), NodeKind::Text(Box::new(t)))));
     }
+    if bytes.starts_with(b"tall") {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        children.push(Arc::new(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 40.0)), black)));
+    }
     if bytes.starts_with(b"loop") {
         d.images.insert(p.key.clone(), ImageBlob::new("application/json", bytes.to_vec()));
         let me = PlacedDocument { xf: Affine::translate((10.0, 5.0)) * Affine::scale(0.5), ..p.clone() };
         children.push(Arc::new(Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(me)))));
+    }
+    if bytes.ends_with(b"clipped") {
+        let mut c = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        if let NodeKind::Path { clipping, .. } = &mut c.kind {
+            *clipping = true;
+        }
+        children.insert(0, Arc::new(c));
+        return Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: true }), Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     Some((d, Node::new(NodeId(0), NodeKind::Group { children, clip: false }), Rect::new(0.0, 0.0, 40.0, 20.0)))
 }
@@ -697,6 +710,162 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     let after = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
     assert!(after != before, "the file's art shows");
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
+#[test]
+fn a_pathfinder_groups_bounds_contain_the_placed_box_before_its_file_is_read() {
+    let _serial = serial();
+    let mut d = doc_with("unread-add-bounds-1", b"unread add bounds");
+    let placed = d.remove(NodeId(50)).unwrap();
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let path = Node::path(NodeId(81), shapes::rectangle(Rect::new(60.0, 20.0, 80.0, 40.0)), black);
+    let mut group = Node::group(NodeId(80), vec![placed, Arc::new(path)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    let placed_box = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let effect = crate::effect_bounds(&d.symbol_boxes(), &group);
+    assert!(effect.is_some_and(|b| b.union(placed_box) == b), "the effect bounds contain the unread placed box: {effect:?}");
+    let painted = crate::painted_bounds(&d, &group);
+    assert!(painted.is_some_and(|b| b.union(placed_box) == b), "the painted bounds contain the unread placed box: {painted:?}");
+}
+
+/// A group whose Add effect unites a placed document whose file's art is clipped to its artboard,
+/// as files are read: Add takes the art the clip hides, which draws below the box, also in a view
+/// that shows only that art.
+#[test]
+fn a_group_uniting_a_placed_document_draws_the_art_its_file_clips_below_the_box_in_view() {
+    let _serial = serial();
+    // The box is (10, 10)–(90, 50), and the file's black art reaches down to (10, 50)–(30, 90).
+    let mut d = doc_with("below-add-1", b"tall add clipped");
+    let placed = d.remove(NodeId(50)).unwrap();
+    let mut group = Node::group(NodeId(80), vec![placed]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    // Exporting the document as PDF, SVG or EPS reads the file.
+    d.with_placed_art();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    // A view 55 points lower shows only the art below the box.
+    let lower = Affine::translate((0.0, -55.0));
+    let mut r = Renderer::new();
+    let whole = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(whole.pixel(20, 70), [0, 0, 0, 255], "Add draws the file's art below the box");
+    let fresh = Renderer::new().render(&d, 100, 100, lower, &opts);
+    assert_eq!(fresh.pixel(20, 15), [0, 0, 0, 255], "a new renderer draws it in a view that shows only that art");
+    assert!(r.render(&d, 100, 100, lower, &opts).pixels == fresh.pixels, "after a pan it draws as a new renderer draws it");
+}
+
+/// A renderer that drew a placed document before its file was read measures the art again once
+/// it is read: a view that shows only the file's art below the box draws it as a new renderer
+/// does, for a group whose Add effect unites the placed document or a symbol instance of it with
+/// another object, and for a placed document with an Offset Path effect.
+#[test]
+fn a_renderer_measures_a_placed_documents_art_again_once_its_file_is_read() {
+    let _serial = serial();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    // A view 55 points lower shows only the art below the box (10, 10)–(90, 50).
+    let lower = Affine::translate((0.0, -55.0));
+    for (i, (effect, symbol)) in [("pathfinder.add", false), ("pathfinder.add", true), ("path.offsetPath", false)].into_iter().enumerate() {
+        let mut d = doc_with(&format!("read-later-{i}"), b"tall later clipped");
+        if effect == "pathfinder.add" {
+            let placed = d.remove(NodeId(50)).unwrap();
+            let placed = if symbol {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: placed });
+                Arc::new(Node::new(NodeId(82), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY }))
+            } else {
+                placed
+            };
+            let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let other = Node::path(NodeId(81), shapes::rectangle(Rect::new(60.0, 20.0, 80.0, 40.0)), red);
+            let mut group = Node::group(NodeId(80), vec![placed, Arc::new(other)]);
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, group).unwrap();
+        } else {
+            let params = serde_json::json!({"offset": 30.0});
+            d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        }
+        // The first frame is drawn before the file is read; exporting the document reads it.
+        let mut r = Renderer::new();
+        r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        d.with_placed_art();
+        let fresh = Renderer::new().render(&d, 100, 100, lower, &opts);
+        let what = if symbol { format!("{effect} on a symbol instance") } else { effect.to_string() };
+        assert!(fresh.pixels.iter().any(|&p| p != 255), "{what}: a new renderer draws the file's art below the box");
+        assert!(r.render(&d, 100, 100, lower, &opts).pixels == fresh.pixels, "{what}: the renderer draws it as a new renderer does");
+    }
+}
+
+/// A renderer that measured a group whose Add effect unites a placed document measures it again
+/// when a plug-in used in the file is installed: the plug-in turns the file's square into a
+/// triangle that reaches below the box (10, 10)–(90, 50), and a view 60 points lower, which shows
+/// only that triangle, draws it as a new renderer does.
+#[test]
+fn a_group_uniting_a_placed_document_is_measured_again_when_a_plugin_in_its_file_is_installed() {
+    use vectorcraft_geom::{PathData, Point, SubPath};
+    use vectorcraft_plugins::wat as tpl;
+
+    let _serial = serial();
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let _plugins = vectorcraft_plugins::steady::steady_plugins();
+    let mut d = doc_with("pathfinder-plugin-reach-1", b"plugin pathfinder reach");
+    let placed = d.remove(NodeId(50)).unwrap();
+    let mut group = Node::group(NodeId(80), vec![placed]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    // Exporting the document as PDF, SVG or EPS reads the file.
+    d.with_placed_art();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), progressive_placed: false, ..Default::default() };
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(0.0, 150.0)], true));
+    let output = serde_json::json!({"objects": [{"path": triangle}]}).to_string();
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(PLACED_PLUGIN, "effect", "{}"), &output)).unwrap();
+    let lower = Affine::translate((0.0, -60.0));
+    for _ in 0..5 {
+        let mut r = Renderer::new();
+        let before = vectorcraft_text::layout_inputs();
+        let reads_before = vectorcraft_doc::placed_document::reads_revision();
+        let _ = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+        let pixels = r.render(&d, 100, 100, lower, &opts).pixels;
+        let fresh = Renderer::new().render(&d, 100, 100, lower, &opts).pixels;
+        assert!(vectorcraft_plugins::registry::remove(PLACED_PLUGIN), "the plug-in was installed");
+        // A change of fonts or of the placed files read also drops the measurements.
+        if before != vectorcraft_text::layout_inputs() || reads_before != vectorcraft_doc::placed_document::reads_revision() {
+            continue;
+        }
+        assert!(fresh.iter().any(|&p| p != 255), "a new renderer draws the triangle below the box");
+        assert!(pixels == fresh, "after the plug-in is installed the renderer draws the triangle as a new renderer does");
+        return;
+    }
+    panic!("the fonts or the placed files read changed during all 5 attempts");
+}
+
+/// A renderer's effect bounds of a group with a Drop Shadow holding a placed document with an
+/// Offset Path effect, measured before and after the file is read, take in the file's art below
+/// the box once it is read, as a new renderer measures it.
+#[test]
+fn standalone_effect_bounds_measure_a_placed_documents_art_again_once_its_file_is_read() {
+    let _serial = serial();
+    let mut d = doc_with("standalone-read-later-1", b"tall later clipped");
+    let mut placed = Arc::unwrap_or_clone(d.remove(NodeId(50)).unwrap());
+    let params = serde_json::json!({"offset": 30.0});
+    placed.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+    let mut outer = Node::group(NodeId(81), vec![Arc::new(placed)]);
+    outer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 0, "y": 6, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, outer).unwrap();
+    let outer = d.layers[0].children().unwrap()[0].clone();
+    let mut r = Renderer::new();
+    let before = r.effect_bounds(&d.symbol_boxes(), &outer);
+    d.with_placed_art();
+    let after = r.effect_bounds(&d.symbol_boxes(), &outer);
+    assert_ne!(before, after, "standalone effect bounds change when the placed file is read");
+    assert_eq!(after, Renderer::new().effect_bounds(&d.symbol_boxes(), &outer), "the bounds match a fresh measurement after the read");
+    assert!(after.is_some_and(|b| b.y1 > 50.0), "the effect bounds reach below the placed box: {after:?}");
 }
 
 #[test]

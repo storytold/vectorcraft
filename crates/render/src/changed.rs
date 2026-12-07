@@ -292,11 +292,15 @@ enum Side {
     New,
 }
 
-/// The members of a group or layer whose members draw each on their own: no clipping mask, and no
-/// effects of its own.
+/// The members of a group or layer whose members draw each on their own: no clipping mask, no
+/// effects of its own and no Pathfinder effect.
 fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !crate::fx::has_object_fx(n) => Some(children),
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+        {
+            Some(children)
+        }
         _ => None,
     }
 }

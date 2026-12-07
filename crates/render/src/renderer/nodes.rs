@@ -64,7 +64,9 @@ impl Renderer {
             return None;
         }
         let b = match &a.kind {
-            NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
+            NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }
+                if !fx::has_object_fx(a) && (!*clip || effects::has_pathfinder(a)) =>
+            {
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
                 let source = a.extras().trace.is_some().then(|| children.first()).flatten();
@@ -72,6 +74,32 @@ impl Renderer {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let _mode = enter_layer(c);
                         acc = vectorcraft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                        if patch.is_some_and(Frame::patch_rejected) {
+                            return None;
+                        }
+                    }
+                }
+                // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+                // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+                // and a placed document's file art can reach past its box.
+                if effects::has_pathfinder(a) {
+                    if patch.is_some_and(|f| {
+                        children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch()
+                    }) {
+                        return None;
+                    }
+                    let items = self.live_expanded(symbols, a, true);
+                    let members: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+                    for c in items.iter().filter(|c| c.visible) {
+                        let _mode = enter_layer(c);
+                        // Members are measured through `geom`, and the pieces the effect makes
+                        // without it, so that `geom` does not hold them.
+                        let b = if members.contains(&Arc::as_ptr(c)) {
+                            self.bounds_with_patch(symbols, c, patch)
+                        } else {
+                            brush_fx::cull_bounds(symbols, c)
+                        };
+                        acc = vectorcraft_geom::union_opt(acc, b);
                         if patch.is_some_and(Frame::patch_rejected) {
                             return None;
                         }
@@ -155,11 +183,32 @@ impl Renderer {
         })
     }
 
+    /// Drop the cached bounds of objects that hold a placed document or a symbol instance when a
+    /// placed file has been read or let go since the last check, along with kept live expansions
+    /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
+    /// that hold type, a placed document or a symbol instance when the fonts have changed
+    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before.
+    pub(crate) fn check_reads_and_fonts(&mut self) {
+        let reads = vectorcraft_doc::placed_document::reads_revision();
+        if reads != self.placed_reads {
+            self.placed_reads = reads;
+            self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+        }
+        let fonts = vectorcraft_text::layout_inputs();
+        if fonts != self.layout_fonts {
+            self.layout_fonts = fonts;
+            self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+        }
+    }
+
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
     /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
+        self.check_reads_and_fonts();
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
@@ -192,7 +241,7 @@ impl Renderer {
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
-    /// of symbol instances and of the objects that hold them, the regions of clipping paths that
+    /// of symbol instances and placed documents and of the objects that hold them, the regions of clipping paths that
     /// have one or hold one, and the art drawn for the effects of
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
@@ -217,7 +266,7 @@ impl Renderer {
         if stale {
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
-            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node));
+            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.

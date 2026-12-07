@@ -48,7 +48,7 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// [`Renderer::live_found`] found without finding a placed file or an image whose own fills or
 /// strokes follow its pixels.
 pub(crate) struct LiveCache {
-    expanded: FrameCache<usize, (Arc<Node>, Expanded, Found)>,
+    pub(crate) expanded: FrameCache<usize, (Arc<Node>, Expanded, Found)>,
     meshes: FrameCache<(usize, usize), MeshEntry>,
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
@@ -505,7 +505,10 @@ impl Renderer {
         (key, inputs, reads)
     }
 
-    fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
+    /// The objects live object `a`, or group or layer `a` with a Pathfinder effect, draws: its
+    /// Pathfinder result, else its evaluation, kept with `cache` while `a` and what it reads from
+    /// outside it stay the same.
+    pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
         let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
         // An evaluation the cache does not keep is made without the key, so the copy that

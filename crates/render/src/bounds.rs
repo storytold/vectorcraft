@@ -17,9 +17,11 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`painted_bounds`] of `n` without the room it leaves for brush art past the brushed strokes of
 /// `n` and of a symbol instance's art (the brush art of the objects in a blend, envelope or repeat
-/// still counts). A group or layer without effects of its own is measured by its members, leaving
-/// out the transparent source art of a Shaper group as [`Node::visual_bounds_with`] does. Symbol
-/// instances are measured by their art in `symbols`.
+/// still counts). A group or layer without effects of its own that does not clip is measured by
+/// its members, leaving out the transparent source art of a Shaper group as
+/// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
+/// also by the effect's result, which can draw past them. Symbol instances are measured by
+/// their art in `symbols`.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
@@ -29,8 +31,13 @@ impl crate::Renderer {
     /// (`Renderer::bounds_of`): a pass that measures the same objects again, over each
     /// artboard of an export, builds each solid once. What it keeps is measured with the symbol
     /// boxes it was first measured with, and found by the objects' addresses: give each document,
-    /// and each kind of `symbols`, its own renderer.
+    /// and each kind of `symbols`, its own renderer. What it keeps is measured again when placed
+    /// files are read or let go, the fonts change, or plug-ins are installed or removed.
     pub fn effect_bounds(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>) -> Option<Rect> {
+        self.check_reads_and_fonts();
+        if crate::effects::plugin_revision() != self.plugin_revision {
+            self.check_plugins(symbols.document());
+        }
         effect_bounds_with(symbols, n, Some(n), Some(self))
     }
 }
@@ -46,12 +53,43 @@ pub(crate) fn effect_bounds_with(
     mut renderer: Option<&mut crate::Renderer>,
 ) -> Option<Rect> {
     match &n.kind {
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(n) => children
-            .iter()
-            .skip(usize::from(n.extras().shaper.is_some()))
-            .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))),
+        NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }
+            if !fx::has_object_fx(n) && (!*clip || crate::effects::has_pathfinder(n)) =>
+        {
+            let members = children
+                .iter()
+                .skip(usize::from(n.extras().shaper.is_some()))
+                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, effect_bounds_with(symbols, c, Some(c), renderer.as_deref_mut())));
+            // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+            // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+            // and a placed document's file art can reach past its box.
+            if crate::effects::has_pathfinder(n) {
+                let items = match (renderer.as_deref_mut(), held) {
+                    (Some(r), Some(a)) => r.live_expanded(symbols, a, true),
+                    _ => match crate::effects::evaluate_container(Some(symbols.document()), n) {
+                        Some(art) => Arc::new(art.children().cloned().unwrap_or_default()),
+                        None => return members,
+                    },
+                };
+                let retained: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+                items
+                    .iter()
+                    .filter(|c| !retained.contains(&Arc::as_ptr(c)))
+                    .fold(members, |acc, c| vectorcraft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+            } else {
+                members
+            }
+        }
         _ => match (renderer, held) {
-            (Some(r), Some(a)) if brush_fx::pad(symbols, a) == 0.0 => r.bounds_of(symbols, a),
+            // The renderer's bounds leave room for brush art when a Pathfinder result's source
+            // subtree holds a brushed stroke, so they are used for objects without such results
+            // and for objects measured by their own 3D art.
+            (Some(r), Some(a))
+                if brush_fx::pad(symbols, a) == 0.0
+                    && (!crate::node_checks::holds_brushed_pathfinder(symbols, n) || crate::node_checks::measures_three_d(n)) =>
+            {
+                r.bounds_of(symbols, a)
+            }
             _ => fx::cull_bounds(symbols, n),
         },
     }
