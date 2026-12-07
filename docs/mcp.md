@@ -14029,9 +14029,10 @@ it has not been tried on a machine. The Connection rows choose where it goes: `c
 `first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
-progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine is
-asked for its status until it reports ready, and a job with registration marks waits for the machine to find them
-before the cut is sent; a file cannot answer, so it takes no such job. Send becomes Cancel Send while a job goes out;
+progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
+reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
+marks waits for the machine to find them before the cut is sent. A `file` cannot answer: a job sent there gets no
+status check, and a job with registration marks is refused. Send becomes Cancel Send while a job goes out;
 canceling, or closing the dialog, stops sending, and the machine may still cut what it received. The dialog reports
 the bytes sent or why the send stopped, with the encoding's warnings, and a file the document was read from with
 losses is not written over. Send is a button only: no command sends a job, so automation can preview, dry-run and

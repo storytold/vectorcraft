@@ -243,6 +243,8 @@ pub(crate) struct Open {
     transcript: Option<Made>,
     /// The machine whose tool settings the fields hold.
     machine: Option<String>,
+    /// The tool settings the fields held when `machine` was last checked ([`sync_machine`]).
+    tools: DialogFields,
     /// The send that runs, if one does.
     sending: Option<Sending>,
 }
@@ -466,6 +468,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let catalog = catalog.with_ports();
     let catalog = Arc::new(catalog);
     let fields = opening(app, &catalog);
+    let machine = catalog.machine(&fields).map(|m| m.id.clone());
+    let tools = tools_of(&fields);
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let rows_catalog = Arc::clone(&catalog);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
@@ -479,7 +483,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine: None, sending: None });
+    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None });
     Ok(Value::Null)
 }
 
@@ -513,8 +517,27 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 
 /// OK: encodes the program with `cut.export`, remembers the settings and writes the program to a
 /// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open.
+/// A machine chosen in the same request as OK has its tool settings loaded first ([`sync_machine`]).
+/// The file the document was read from, when reading it left things out, is refused when typed in
+/// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
+    let mut fields = synced(app, fields.clone()).0;
+    // The answer is taken before the frame's pump loads a machine chosen in the same request: the
+    // dialog, which the pump has brought up to date, holds that machine's tool settings.
+    if let Some(live) = fields_of(app).filter(|live| live.text("machine") == fields.text("machine")) {
+        for key in TOOL_KEYS {
+            match live.get(key) {
+                Some(v) => fields.set(key, v.clone()),
+                None => {
+                    fields.remove(key);
+                }
+            }
+        }
+    }
+    let fields = &fields;
     let mut p = params(catalog, fields);
+    let machine = catalog.machine(fields).cloned().unwrap_or_default();
+    let ext = catalog.language(&machine, fields).map_or_else(|| "plt".to_string(), |l| l.extension.clone());
     if let Some(path) = fields.text(PATH).filter(|p| !p.is_empty()) {
         // `io::run_to_file` writes the bytes itself, so `cut.export` never sees the path: the file the
         // document was read from, when reading it left things out, is refused here as `cut.export` refuses it.
@@ -525,20 +548,32 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
             ));
         }
         p["path"] = json!(path);
+        io::run_to_file(app, "cut.export", &ext, p, exported)?;
+    } else {
+        // Encoded before the save panel opens, so a refused setting keeps the dialog open.
+        let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
+        let bytes = io::export::take_output(&mut reply)?;
+        io::save::target_path(app, None, &ext, move |app, picked| {
+            if let Some(asked) = io::save::ask_before_losing(app, &picked, "cut.export", &p) {
+                return Ok(asked);
+            }
+            io::save::write_reporting(app, &picked, &bytes)?;
+            exported(app, picked, reply)
+        })?;
     }
-    let machine = catalog.machine(fields).cloned().unwrap_or_default();
-    let ext = catalog.language(&machine, fields).map_or_else(|| "plt".to_string(), |l| l.extension.clone());
-    io::run_to_file(app, "cut.export", &ext, p, |app, path, mut reply| {
-        // The encoding can add warnings the preview did not show: the status line reports them.
-        let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        if !warnings.is_empty() {
-            app.status(warnings.join("; "));
-        }
-        reply["path"] = json!(path);
-        Ok(reply)
-    })?;
     remember(app, catalog, fields);
     Ok(())
+}
+
+/// The reply of a cut file written to `path`: the encoding's warnings, which the preview did not
+/// show, go to the status line.
+fn exported(app: &mut VectorcraftApp, path: String, mut reply: Value) -> Result<Value, String> {
+    let warnings: Vec<&str> = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !warnings.is_empty() {
+        app.status(warnings.join("; "));
+    }
+    reply["path"] = json!(path);
+    Ok(reply)
 }
 
 /// The open dialog's fields.
@@ -675,30 +710,58 @@ fn wait_for_send(app: &mut VectorcraftApp) {
     }
 }
 
-/// Loads `machine`'s tool settings into the open dialog.
-fn load_machine(app: &VectorcraftApp, catalog: &Arc<Catalog>, machine: &str) {
-    let json = preset(app, catalog, machine);
-    let probe = DialogFields::from_pairs([("machine", machine)]);
-    let loaded = form::fields_of(&rows(catalog, &probe), &json);
+/// The tool settings in `fields`.
+fn tools_of(fields: &DialogFields) -> DialogFields {
+    let mut out = DialogFields::new();
     for key in TOOL_KEYS {
-        set_field(app, key, loaded.get(key).cloned());
+        if let Some(v) = fields.get(key) {
+            out.set(key, v.clone());
+        }
     }
+    out
 }
 
-/// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
-/// → the dialog's fields after that.
-fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields {
-    let Some(open) = app.cut_dialog.as_ref() else { return fields };
+/// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
+/// open dialog, and whether one was. A tool setting changed since the last call, in the same
+/// request as the machine, is kept.
+fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
+    let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
-    let chosen = open.machine.is_some() && machine != open.machine;
+    let mut out = fields;
+    let chosen = machine != open.machine;
     if chosen && let Some(id) = &machine {
-        load_machine(app, &catalog, id);
+        let json = preset(app, &catalog, id);
+        let probe = DialogFields::from_pairs([("machine", id.as_str())]);
+        let loaded = form::fields_of(&rows(&catalog, &probe), &json);
+        for key in TOOL_KEYS {
+            if out.get(key) != open.tools.get(key) {
+                continue;
+            }
+            let value = loaded.get(key).cloned();
+            match &value {
+                Some(v) => out.set(key, v.clone()),
+                None => {
+                    out.remove(key);
+                }
+            }
+            set_field(app, key, value);
+        }
     }
     if let Some(open) = app.cut_dialog.as_mut() {
         open.machine = machine;
+        open.tools = tools_of(&out);
     }
-    if chosen { fields_of(app).unwrap_or(fields) } else { fields }
+    (out, chosen)
+}
+
+/// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
+/// ([`synced`]) → the dialog's fields after that.
+fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields {
+    match synced(app, fields) {
+        (fields, true) => fields_of(app).unwrap_or(fields),
+        (fields, false) => fields,
+    }
 }
 
 /// Once per frame while Cut is open: answers Dry Run, loads a newly chosen machine's tool settings, and

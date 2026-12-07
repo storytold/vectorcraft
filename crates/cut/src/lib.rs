@@ -400,7 +400,8 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
 /// HP-GL is `y` up: its `y` is measured up from the media's bottom edge when the plan has the
 /// media's length, else from the lowest point the cut reaches, and its `x` from the media's left
 /// edge. GP-GL keeps the media's own axes, feed first. The Silhouette dialect announces a cutting
-/// region of the media's size, or of the cut's reach where the plan has no media size.
+/// region of the media's size, or of the cut's reach with the job's origin offsets added where the
+/// plan has no media size.
 ///
 /// An error when a coordinate, rounded to the language's units, falls outside the media.
 pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
@@ -412,8 +413,8 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
             let setup = silhouette::Setup {
                 generation,
                 two_holders: plan.two_holders,
-                area_down_mm: plan.media_length_mm.unwrap_or(plan.bounds_mm[3]),
-                area_right_mm: plan.media_width_mm.unwrap_or(plan.bounds_mm[2]),
+                area_down_mm: plan.media_length_mm.unwrap_or(plan.bounds_mm[3] + plan.job.origin_down_mm),
+                area_right_mm: plan.media_width_mm.unwrap_or(plan.bounds_mm[2] + plan.job.origin_right_mm),
                 ..silhouette::Setup::default()
             };
             Ok((silhouette::encode(&setup, &plan.job)?, Vec::new()))

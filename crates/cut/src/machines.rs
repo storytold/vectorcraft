@@ -2,8 +2,11 @@
 //! speed and force ranges and tools.
 //!
 //! The rows follow the machine table of storytold/stencilcraft (`crates/machine/machines.toml`,
-//! Apache-2.0), which gives the source of each value. No row has been checked on the machine
-//! itself ([`Machine::verified`]).
+//! Apache-2.0), which gives the source of each value, except the Graphtec widths: that table gives
+//! the widest media each one loads, and these rows give the widest cut, from Graphtec's
+//! specifications (CE7000 User Manual, Main Specifications, "Max. Cut Area"; CE6000 series
+//! datasheet, "Maximum cutting area"). No row has been checked on the machine itself
+//! ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
@@ -137,7 +140,7 @@ const CAMEO4_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, T
 const GRAPHTEC_NOTES: &str =
     "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps). Force and speed are set on the machine's panel.";
 
-/// A Graphtec cutting plotter of media width `width` mm.
+/// A Graphtec cutting plotter that cuts at most `width` mm across.
 const fn graphtec(id: &'static str, name: &'static str, width: f64) -> Machine {
     Machine {
         id,
@@ -214,13 +217,13 @@ pub static MACHINES: [Machine; 21] = [
         verified: false,
         notes: "Any GP-GL cutter at 0.1 mm steps. Speed 1 to 10 is a share of the machine's top speed; force is set on its panel. Give the loaded media's size.",
     },
-    graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 484.0),
-    graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 712.0),
-    graphtec("graphtec-ce6000-120", "Graphtec CE6000-120", 1346.0),
-    graphtec("graphtec-ce7000-40", "Graphtec CE7000-40", 484.0),
-    graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 712.0),
-    graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1372.0),
-    graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1626.0),
+    graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 375.0),
+    graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 603.0),
+    graphtec("graphtec-ce6000-120", "Graphtec CE6000-120", 1213.0),
+    graphtec("graphtec-ce7000-40", "Graphtec CE7000-40", 375.0),
+    graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 603.0),
+    graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1270.0),
+    graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1524.0),
     silhouette("silhouette-portrait", "Silhouette Portrait", LEGACY, 206.0, 3000.0, 10, 1, RATCHET_PEN, 0x1123),
     silhouette("silhouette-portrait-2", "Silhouette Portrait 2", LEGACY, 203.0, 3000.0, 10, 1, AUTOBLADE_PEN, 0x1132),
     silhouette("silhouette-portrait-3", "Silhouette Portrait 3", CAMEO4, 203.0, 18290.0, 30, 1, PORTRAIT3_TOOLS, 0x113a),

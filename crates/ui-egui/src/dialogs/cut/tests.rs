@@ -188,6 +188,44 @@ fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
 }
 
 #[test]
+fn a_machine_chosen_before_the_first_frame_loads_its_tool_settings() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    put(&mut app, "machine", json!("generic-gpgl"));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    assert_eq!(fields(&app).int("passes"), Some(3));
+    assert_eq!(app.ui.cut["presets"]["generic-gpgl"]["passes"], 3);
+}
+
+#[test]
+fn ok_with_a_machine_chosen_in_the_same_request_uses_that_machine_s_tool_settings() {
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-machine-ok");
+    for (speed, want) in [(None, &b"!4\x03"[..]), (Some(6), &b"!6\x03"[..])] {
+        let mut app = app();
+        app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-gpgl": {"toolSpeed": 4}}});
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+        crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+        frame(&mut app);
+        let file = dir.join(format!("square-{speed:?}.gpgl"));
+        // The machine, a speed given with it or not, and OK, before a frame runs.
+        put(&mut app, "machine", json!("generic-gpgl"));
+        if let Some(speed) = speed {
+            put(&mut app, "toolSpeed", json!(speed));
+        }
+        put(&mut app, PATH, json!(file.to_string_lossy()));
+        confirm(&mut app);
+        let written = std::fs::read(&file).unwrap();
+        assert!(written.starts_with(want), "{speed:?}: {:?}", String::from_utf8_lossy(&written));
+        assert_eq!(app.ui.cut["presets"]["generic-gpgl"]["toolSpeed"], speed.unwrap_or(4));
+        assert!(app.ui.cut["presets"]["generic-hpgl"].get("toolSpeed").is_none(), "{}", app.ui.cut);
+    }
+}
+
+#[test]
 fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
     let mut app = opened();
     assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
@@ -223,6 +261,26 @@ fn ok_does_not_write_over_the_file_a_lossy_open_read() {
     confirm(&mut app);
     assert!(!is_open(&app));
     assert!(other.exists());
+}
+
+#[test]
+fn ok_asks_before_the_save_panel_s_pick_writes_over_the_file_a_lossy_open_read() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-pick");
+    let file = dir.join("source.plt");
+    std::fs::write(&file, b"original").unwrap();
+    let path = file.to_string_lossy().to_string();
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some(path.clone());
+    st.import_losses = vec!["hidden type".into()];
+    let picked = path.clone();
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let open = with(&app, |h| h.open_dialogs());
+    assert!(open.iter().any(|d| d.key.as_deref() == Some(crate::dialogs::confirm::KIND)), "the replace question is asked");
 }
 
 #[test]

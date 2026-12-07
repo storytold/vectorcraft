@@ -130,6 +130,24 @@ fn export_over_the_file_a_lossy_import_came_from_needs_acknowledge_loss() {
 }
 
 #[test]
+fn export_through_a_hard_link_to_the_lossy_source_needs_acknowledge_loss() {
+    let mut s = session();
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0)]);
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-hardlink");
+    let source = dir.join("art.eps");
+    std::fs::write(&source, b"%!PS").unwrap();
+    let linked = dir.join("linked.plt");
+    std::fs::hard_link(&source, &linked).unwrap();
+    s.doc_mut().unwrap().imported_from = Some(source.to_string_lossy().into_owned());
+    s.doc_mut().unwrap().import_losses = vec!["hidden text".into()];
+    let e = s.execute("cut.export", &json!({"ids": [l], "path": linked.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("acknowledgeLoss"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"%!PS");
+    let e = crate::cmd::cutjob::program(&s, &json!({"ids": [l]}), Some(&linked.to_string_lossy())).unwrap_err().to_string();
+    assert!(e.contains("read from"), "{e}");
+}
+
+#[test]
 fn the_program_to_send_refuses_the_lossy_source_and_keeps_the_encoding_warnings() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 3000, "height": 600})).unwrap();

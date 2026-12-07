@@ -1620,10 +1620,29 @@ pub fn losses_summary(losses: &[String]) -> String {
     what
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a link)?
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
+        (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
         _ => a == b,
+    }
+}
+
+/// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
+/// and inode, on Windows by volume and file index.
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        ::same_file::is_same_file(a, b).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
     }
 }
