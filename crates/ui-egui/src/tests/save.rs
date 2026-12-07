@@ -632,6 +632,10 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
         app.any_dialog_open()
     };
 
+    // The unchanged stamp answers without a comparison thread.
+    assert!(!save(&mut app));
+    assert!(saved(&app));
+
     // Read from the file: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
     assert!(!save(&mut app));
@@ -711,10 +715,66 @@ fn a_save_whose_scope_may_not_read_the_file_takes_no_digest_of_it() {
     crate::background::wait_all(&mut app);
     let written = std::path::Path::new(&path).exists();
     let digest = io::save::wait_for_contents(&app);
+    // Its stamp is recorded: another app's change is asked about by the next save in place.
+    std::fs::write(&path, b"another app wrote this").unwrap();
+    rect(&mut app);
+    let next = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.save", json!({})));
+    let after = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_dir_all(d);
     assert!(out.is_ok(), "the save starts: {out:?}");
     assert!(written, "the file is written");
     assert!(digest.is_none(), "no digest is taken of a file the save's scope may not read");
+    assert_eq!(next.unwrap()["pending"], "changedOnDisk", "the next save asks about the changed file");
+    assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
+}
+
+/// File › Save a Copy written over the document's own file records that file's new version: the
+/// next File › Save writes without asking whether the file changed on disk.
+#[test]
+fn a_copy_over_the_documents_own_file_is_not_a_change_on_disk() {
+    let d = dir("copy-own-file");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut writer = app();
+    writer.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut writer);
+    writer.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut writer);
+    let mut app = app();
+    io::open_path(&mut app, &path).unwrap();
+    assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded");
+    rect(&mut app);
+    let copy = app.run("file.saveCopy", json!({"path": path, "format": "vectorcraft"}));
+    crate::background::wait_all(&mut app);
+    assert!(copy.is_ok(), "the copy is written: {copy:?}");
+    rect(&mut app);
+    let copy_path = format!("{}/./a.vectorcraft", d.display());
+    let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
+    crate::background::wait_all(&mut app);
+    let copied = objects(&app);
+    rect(&mut app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count();
+    let saved = objects(&app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(copy.is_ok(), "the copy is written: {copy:?}");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(!asked, "no changed-on-disk question about the app's own copy");
+    assert_ne!(written, copied, "the save replaced the copy");
+    assert_eq!(written, saved, "the save wrote the document");
+}
+
+/// The test waits for a comparison's own wake: wakes from the test's thread or another watcher
+/// thread are not counted, so they cannot end the wait before the comparison's thread wakes.
+#[test]
+fn only_a_comparisons_thread_counts_as_its_wake() {
+    let app = app();
+    let start = io::save::wake_from(&app, "craft-file-compare");
+    assert_eq!(io::save::wake_from(&app, "craft-file-watch"), start, "a watcher thread's wake is not a comparison's");
+    assert_eq!(io::save::wake_from(&app, "test"), start, "another thread's wake is not a comparison's");
+    assert_eq!(io::save::wake_from(&app, io::save::COMPARE_THREAD), start + 1, "a comparison's thread wake counts");
 }
 
 /// A comparison that answers after the document took another file does not ask about the old one.
