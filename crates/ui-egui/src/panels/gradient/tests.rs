@@ -901,6 +901,84 @@ fn a_removed_location_gesture_commits_the_preview_it_opened() {
     assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the removed preview keeps the moved stop, selected");
 }
 
+/// Removing a Location gesture leaves its preview open when another edit previewed into it after the gesture's last write.
+#[test]
+fn a_removed_location_gesture_leaves_a_later_preview_open() {
+    for owner_cancels in [true, false] {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        assert!(app.session.in_interaction(), "the Location gesture opens a preview");
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let later = json!([
+            {"offset": 0, "color": "#ffffff"},
+            {"offset": 0.4, "color": "#ff0000"},
+            {"offset": 0.6, "color": "#404040"},
+            {"offset": 1, "color": "#000000"},
+        ]);
+        app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": later})).unwrap();
+        crate::edits::end_removed(&mut app, &[GestureId::default()]);
+        assert!(app.session.in_interaction(), "the later preview stays open for the edit that ran it");
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "removing the gesture adds no undo step");
+        assert_eq!(app.session.selected_stop(), None, "the later preview drops the moved stop and clears its selection");
+        if owner_cancels {
+            app.session.cancel_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), Some(1), "canceling the later preview selects the original stop again");
+        } else {
+            app.session.commit_interaction().unwrap();
+            end_lost_location_scrub(&mut app);
+            assert_eq!(app.session.selected_stop(), None, "committing the later preview leaves the missing moved stop unselected");
+        }
+    }
+}
+
+/// A Location gesture whose stop another edit's later preview dropped writes nothing with its next value, and removing
+/// it then leaves that preview open for the edit that ran it.
+#[test]
+fn a_removed_location_gesture_after_a_value_that_writes_nothing_leaves_a_later_preview_open() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(app.session.in_interaction(), "the Location gesture opens a preview");
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let later = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#ff0000"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": later})).unwrap();
+    let shown = app.session.doc().unwrap().doc.clone();
+    let mut next = EditEvents::new();
+    next.push(EditEvent::update(GestureId::default(), Some(70.0)));
+    apply_location(&mut app, &next, true);
+    assert!(Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the value for the dropped stop writes nothing");
+    crate::edits::end_removed(&mut app, &[GestureId::default()]);
+    assert!(app.session.in_interaction(), "the later preview stays open for the edit that ran it");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "removing the gesture adds no undo step");
+}
+
+/// A Location gesture and a scoped gesture removed in the same frame stay two undo steps, the Location ID listed first.
+#[test]
+fn a_removed_location_gesture_commits_after_a_removed_scope_ends() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let scope = GestureId::new(7);
+    let mut moved = |app: &mut VectorcraftApp, dx: &f64, _: Live| {
+        app.run("object.move", json!({"dx": dx, "dy": 0})).unwrap();
+    };
+    crate::edits::apply_event(&mut app, &EditEvent::begin(scope, Mixed::Same(0.0), "Move".into(), None), &EditPath::Scope, &mut moved);
+    crate::edits::apply_event(&mut app, &EditEvent::update(scope, 5.0), &EditPath::Scope, &mut moved);
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert!(app.session.in_interaction(), "the Location gesture opens a preview");
+
+    crate::edits::end_removed(&mut app, &[GestureId::default(), scope]);
+    assert!(!app.session.in_interaction(), "removing the Location gesture commits its preview");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 2, "the move and the Location preview are a step each");
+}
+
 /// A Location scrub that begins inside another edit's preview and loses its stop before its first write leaves that
 /// preview open on its Commit.
 #[test]

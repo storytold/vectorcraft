@@ -2013,6 +2013,7 @@ impl Session {
                     // The snapshot of the interaction open before, which the tool's drag then joins.
                     let open = self.active().and_then(|st| st.interaction.as_ref()).map(|it| std::sync::Arc::as_ptr(&it.doc));
                     self.begin_interaction(&label)?;
+                    self.preview_count += 1;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
                         if open != Some(std::sync::Arc::as_ptr(&it.doc)) {
@@ -2031,10 +2032,12 @@ impl Session {
                         if let Some(it) = &mut st.interaction {
                             it.preview = Some((cmd, p));
                         }
+                        self.preview_count += 1;
                         continue;
                     }
                     if holds {
                         self.sampled_preview = Some((cmd, p));
+                        self.preview_count += 1;
                         continue;
                     }
                     // This preview replaces a held preview of the same command.
@@ -2160,6 +2163,7 @@ impl Session {
             let interaction_fields = (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed);
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
+        let preview_count = self.preview_count;
         let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
@@ -2185,6 +2189,8 @@ impl Session {
             }
         }
         self.pending_paint = paint;
+        // A measurement for canvas feedback leaves the preview count as it was.
+        self.preview_count = preview_count;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
     }
 }

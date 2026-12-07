@@ -49,6 +49,7 @@ impl Session {
         Self {
             docs: vec![],
             active: None,
+            preview_count: 0,
             prefs: Prefs::default(),
             caps_lock: false,
             artboard_deletion_guard: None,

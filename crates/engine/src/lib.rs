@@ -71,6 +71,7 @@ pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
+    preview_count: u64,
     pub prefs: Prefs,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,

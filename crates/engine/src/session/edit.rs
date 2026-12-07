@@ -714,8 +714,14 @@ impl Session {
         Ok(())
     }
 
+    /// Counts each preview run or queued and each tool drag that begins or joins an interaction.
+    pub fn preview_count(&self) -> u64 {
+        self.preview_count
+    }
+
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
         self.put_back_interaction();

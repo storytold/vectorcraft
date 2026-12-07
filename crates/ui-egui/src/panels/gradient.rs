@@ -192,14 +192,32 @@ fn location_scrub_may_select(app: &VectorcraftApp) -> bool {
     app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| !s.retired && (s.interaction.is_none() || owns_location_interaction(s, app)))
 }
 
+/// Whether removing the Location gesture `s` commits its preview: the gesture opened it, it is still the open
+/// interaction, and no other preview or tool drag wrote to it after the gesture's last write.
+fn removed_location_may_commit(s: &LocationScrub, app: &VectorcraftApp) -> bool {
+    s.opened && owns_location_interaction(s, app) && crate::edits::removed_preview_may_commit(app, s.id)
+}
+
 /// Selects the moved stop, or clears the selection if it cannot be identified, and drops the Location gesture's
 /// tracking when its gesture is among `removed`. When its recorded interaction is no longer open, only a uniquely
 /// identified moved stop replaces its starting selection. A retired gesture leaves selection unchanged. A preview the
-/// gesture opened and still owns is committed, as a removed preview keeps what it showed. A gesture that joined another
-/// edit's preview still open keeps its tracking and the selection while its moved stop is found.
+/// gesture opened is committed while [`removed_location_may_commit`] holds. A gesture that joined another
+/// edit's preview still open keeps its tracking and the selection while its moved stop is found, and so does a gesture
+/// whose preview another edit or a tool drag wrote to after the gesture's last write.
 pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[GestureId]) {
     retire_selected_location_scrub(app);
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| removed.contains(&s.id)) {
+        // A preview the gesture opened that another edit or a tool drag wrote to later stays open for that edit, as a
+        // joined preview does.
+        let continued = app
+            .ui
+            .gradient_panel
+            .location_scrub
+            .as_ref()
+            .is_some_and(|s| s.opened && owns_location_interaction(s, app) && !removed_location_may_commit(s, app));
+        if continued && let Some(s) = app.ui.gradient_panel.location_scrub.as_mut() {
+            s.opened = false;
+        }
         // A gesture that joined another edit's preview still open keeps its tracking and the selection while its moved
         // stop is found, so the selection follows that preview's commit or cancel; a lost stop clears the selection.
         let joined =
@@ -210,14 +228,14 @@ pub(crate) fn end_removed_location_scrub(app: &mut VectorcraftApp, removed: &[Ge
             }
             clear_joined_location_stop(app);
         } else if location_scrub_may_select(app) {
-            if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.opened && owns_location_interaction(s, app)) {
+            if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| removed_location_may_commit(s, app)) {
                 if let Err(e) = app.session.commit_interaction() {
                     app.ui.status = e.to_string();
                 }
                 app.sync_views();
             }
             select_location_scrub_stop(app);
-        } else if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.retired && s.opened && owns_location_interaction(s, app))
+        } else if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.retired && removed_location_may_commit(s, app))
             && !app.session.previews_stop()
         {
             if let Err(e) = app.session.commit_interaction() {
@@ -1200,7 +1218,8 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
     for event in events.iter() {
         retire_selected_location_scrub(app);
         if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.retired && event.id() == Some(s.id)) {
-            if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+            if let EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } = event {
+                crate::edits::forget_preview(app, *id);
                 if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.opened && owns_location_interaction(s, app))
                     && !app.session.previews_stop()
                 {
@@ -1219,7 +1238,8 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
         }
         let stops = current(app).filter(|_| is_grad).map(|g| g.gradient.stops).unwrap_or_default();
         if end_stale_location_scrub(app, event, &stops) {
-            if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+            if let EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. } = event {
+                crate::edits::forget_preview(app, *id);
                 app.ui.gradient_panel.location_scrub = None;
             }
             continue;
@@ -1346,8 +1366,11 @@ fn apply_location(app: &mut VectorcraftApp, events: &EditEvents<Option<f64>>, is
         };
         if !joined_cancel {
             apply_event(app, event, &EditPath::Preview, &mut apply);
-        } else if gesture == Some(None) && app.session.selected_stop().is_some() {
-            clear_joined_location_stop(app);
+        } else if let EditEvent::Cancel { id, .. } = event {
+            crate::edits::forget_preview(app, *id);
+            if gesture == Some(None) && app.session.selected_stop().is_some() {
+                clear_joined_location_stop(app);
+            }
         }
         if let EditEvent::Cancel { reason, .. } = event
             && was_in_interaction

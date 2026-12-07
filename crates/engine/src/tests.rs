@@ -380,6 +380,61 @@ fn clear_history_keeps_a_drag_in_progress_in_the_document() {
 }
 
 #[test]
+fn preview_count_increases_for_every_call_including_errors() {
+    let mut s = session();
+    let before = s.preview_count();
+    assert!(s.preview("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).is_err());
+    assert_eq!(s.preview_count(), before + 1, "a call without an interaction still counts");
+
+    s.begin_interaction("Rectangle").unwrap();
+    for x in [1, 2] {
+        let before = s.preview_count();
+        s.preview("shape.rectangle", &json!({"x": x, "y": 0, "width": 5, "height": 5})).unwrap();
+        assert_eq!(s.preview_count(), before + 1, "each successful call counts once");
+    }
+    let before = s.preview_count();
+    assert!(s.preview("nope", &json!({})).is_err());
+    assert_eq!(s.preview_count(), before + 1, "a failed command still counts");
+}
+
+#[test]
+fn preview_count_increases_for_deferred_pointer_previews() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    let id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.begin_interaction("Panel scrub").unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 35.0), v).unwrap();
+    for x in [60.0, 90.0] {
+        let before = s.preview_count();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, x, 35.0), v).unwrap();
+        assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "the drag queues a deferred preview");
+        assert!(s.preview_count() > before, "each queued preview increases the count");
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0, 10.0, "the move waits for release");
+    }
+    s.pointer(&PointerEvent::new(PointerKind::Up, 90.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0 > 10.0, "release applies the queued move");
+}
+
+#[test]
+fn preview_count_is_unchanged_by_deferred_preview_overlays() {
+    let mut s = session();
+    s.prefs.real_time_drawing = false;
+    rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.begin_interaction("Panel scrub").unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 30.0, 35.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 60.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().interaction.as_ref().unwrap().preview.is_some(), "the drag queues a deferred preview");
+
+    let before = s.preview_count();
+    assert!(!s.overlays(v).is_empty(), "the canvas draws feedback for the queued preview");
+    assert_eq!(s.preview_count(), before, "drawing the canvas leaves the preview count unchanged");
+}
+
+#[test]
 fn unknown_and_disabled() {
     let mut s = Session::new();
     assert!(matches!(s.execute("nope", &json!({})), Err(EngineError::UnknownCommand(_))));
