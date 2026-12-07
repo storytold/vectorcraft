@@ -351,7 +351,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
             Target::Point { index, color: f.points.get(index).map_or(Color::BLACK, |p| p.color) }
         }
         Paint::Gradient(g) => {
-            let i = app.session.selected_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
+            let i = app.session.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
             let (color, tint) = g.gradient.stops.get(i).map_or((Color::BLACK, None), |s| (s.color, Tint::of(app, s.swatch.as_deref(), s.tint)));
             Target::Stop { paint: p.clone(), index: i, color, tint }
         }
@@ -374,7 +374,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Liv
             if let Some(s) = stops.get_mut(*index) {
                 s.set_color(c, None);
             }
-            super::gradient::set_stops_keeping_models(app, &stops, None, phase);
+            recolor_stop(app, *index, |app| super::gradient::set_stops_keeping_models(app, &stops, None, phase));
         }
         Target::Point { index, .. } if !behind => {
             let p = json!({"index": index, "color": color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});
@@ -385,6 +385,21 @@ pub(crate) fn apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Liv
             // The panel's sliders work in the model picked there, even in a CMYK document.
             live_run(app, "Color", cmd, json!({"color": color_json(&c), "focus": !behind, "keepModel": true}), phase);
         }
+    }
+}
+
+/// Recolor stop `index` with `write`. When an open interaction's preview shows that stop (`Session::shown_stop`),
+/// or a Location gesture moves it, the recolor changes the stops they found it among, so both are pointed at the
+/// recolored stop after the write and later updates of the same drag keep editing it.
+fn recolor_stop(app: &mut VectorcraftApp, index: usize, write: impl FnOnce(&mut VectorcraftApp)) {
+    let shown = app.session.previews_stop() && app.session.shown_stop() == Some(index);
+    let moved = super::gradient::location_scrub_moves(app, index);
+    write(app);
+    if shown {
+        app.session.preview_stop(Some(index));
+    }
+    if moved {
+        super::gradient::follow_recolored_location_stop(app, index);
     }
 }
 
@@ -405,7 +420,7 @@ fn apply_tint(app: &mut VectorcraftApp, tgt: &Target, tint: &Tint, t: f32, phase
             if let Some(s) = stops.get_mut(*index) {
                 s.set_color(tint.base.tinted(t), Some((tint.swatch.clone(), t)));
             }
-            super::gradient::set_stops(app, &stops, None, phase);
+            recolor_stop(app, *index, |app| super::gradient::set_stops(app, &stops, None, phase));
         }
         _ => {
             let cmd = super::proxy_cmd(app, false);

@@ -20,9 +20,17 @@ use crate::*;
 /// bytes start with `tall` also shows a black 10×40 rectangle at its top left that reaches 20
 /// points below the artboard, one whose bytes end with `clipped` has its art clipped to the
 /// artboard, and one whose bytes start with `bad` can't be read.
+/// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"bad") {
         return None;
+    }
+    if bytes.starts_with(b"torn") {
+        let d = Document::new(400.0, 300.0);
+        let appearance = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)), appearance);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "sketch.tornEdges".into(), params: serde_json::json!({}), visible: true });
+        return Some((d, art, Rect::new(0.0, 0.0, 400.0, 300.0)));
     }
     let mut d = Document::new(40.0, 20.0);
     d.layers.clear();
@@ -128,7 +136,7 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
 const PLACED_PLUGIN: &str = "test.render.placed-art";
 
 /// A 100×100 document showing one placed file (`bytes` under `key`) in the box (10, 10)–(90, 50).
-fn doc_with(key: &str, bytes: &[u8]) -> Document {
+pub(crate) fn doc_with(key: &str, bytes: &[u8]) -> Document {
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
     d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
@@ -327,6 +335,37 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
     let r = render(&d, false);
     assert_eq!(&r.pixel(50, 30)[..3], &[0, 0, 255], "blue inside the box");
     assert_eq!(&r.pixel(95, 95)[..3], &[255, 255, 255], "nothing outside");
+}
+
+/// Two vector placements of one document filter its effect at their own device pixel phases.
+#[test]
+fn placed_vector_art_filters_kept_rasters_at_each_placements_pixel_phase() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "torn-vector-placements";
+    let mut d = Document::new(400.0, 300.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"torn vector placements".to_vec()));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, placed_node(50, key, 400.0, 300.0, Affine::IDENTITY)).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, progressive_placed: false, ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    let first = r.render(&d, 1280, 800, view, &opts);
+    assert!(first.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != first.pixel(0, 0)), "the view shows the torn edge");
+    assert_eq!(r.pixel_fx.len(), 1);
+    let image = r.pixel_fx.values().next().unwrap().image.clone();
+    assert!(
+        image.width() > 1280 && image.height() > 800 && f64::from(image.width()) < 200.0 * 64.0,
+        "the placed object keeps a lower-resolution whole-object raster"
+    );
+    let shifted = Affine::translate((0.5 / 64.0, 0.0));
+    d.insert(Some(layer), 1, placed_node(51, key, 400.0, 300.0, shifted)).unwrap();
+    let pixels = r.render(&d, 1280, 800, view, &opts).pixels;
+    assert!(
+        !r.pixel_fx.values().any(|e| Arc::ptr_eq(&image, &e.image)),
+        "the second placement filters at its own phase instead of resampling the first placement's raster"
+    );
+    assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the placements match a fresh renderer");
 }
 
 #[test]
