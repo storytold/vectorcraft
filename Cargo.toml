@@ -205,6 +205,12 @@ debug = "line-tables-only"
 lto = "thin"
 codegen-units = 1
 
+# Nightly builds (packaging/nightly-common.sh, packaging/windows/nightly.ps1 and packaging/linux/package.sh
+# in the nightly channel). Tagged releases keep [profile.release]. Binaries land in target/<triple>/nightly.
+[profile.nightly]
+inherits = "release"
+codegen-units = 16
+
 [patch.crates-io]
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "3cf0d83ecf83ebe1c9f820afeb2bacaf5472d560" }
 hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "3cf0d83ecf83ebe1c9f820afeb2bacaf5472d560" }
