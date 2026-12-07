@@ -1,6 +1,7 @@
 //! Placed documents (`file.place` of a VectorCraft document, a PDF, a `.ai` file or an EPS file
 //! from a file, with `link`): one locked object showing an artboard of the document, a page of the
-//! PDF or the EPS file's art, a [`PlacedDocument`].
+//! PDF or the EPS file's art, a [`PlacedDocument`]. An EPS file whose bytes a `.ai` file's editing
+//! data includes opens as one too, read from those bytes.
 //!
 //! The object keeps the file's bytes (in the document's images, like image data) and the link; the
 //! art it shows is read from them the way placing the file without Link reads it
@@ -177,6 +178,10 @@ fn opened_document_art(
         super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
     }
     l.doc.drop_edit_modes();
+    // Measure and crop in this source's composite fonts, not those of the front document.
+    // The existing thread-local loan restores its caller's context on every return or unwind.
+    let source_fonts = l.doc.composite_fonts.clone();
+    let _source_fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&source_fonts);
     // The native file does not store type's layout bounds. Measure them before cropping or
     // copying the art, so the placed group keeps the positions of aligned point type.
     for warning in crate::Session::refresh_text_bounds(&mut l.doc) {
@@ -223,6 +228,27 @@ impl Drop for Reading {
     }
 }
 
+std::thread_local! {
+    /// How many placed documents [`read_document`] is reading inside one another on this thread.
+    static DRAWING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A placed document being read for drawing ([`DRAWING`]): the count goes down when this goes.
+struct Drawing;
+
+impl Drawing {
+    /// `None` when [`MAX_NESTED_READS`] are being read.
+    fn enter() -> Option<Self> {
+        DRAWING.with(|d| (d.get() < MAX_NESTED_READS).then(|| d.set(d.get() + 1))).map(|()| Drawing)
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        DRAWING.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// `nodes` as one group, clipped to `clip` (its own ids: what drawing reads).
 fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
     let mut children: Vec<Arc<Node>> = nodes.into_iter().map(Arc::new).collect();
@@ -234,9 +260,20 @@ fn group(nodes: Vec<Node>, clip: Option<Rect>) -> Node {
 
 /// `p`'s file (`bytes`) read as the art it shows: how the document model reads placed documents
 /// ([`vectorcraft_doc::placed_document::set_loader`]).
+/// `None` past [`MAX_NESTED_READS`] placed documents read inside one another: opening a file can
+/// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    let _drawing = Drawing::enter()?;
+    #[cfg(test)]
+    DOCUMENT_READS.with(|n| n.set(n.get() + 1));
     let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
     Some((a.doc, group(a.nodes, a.clip), a.frame))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Placed documents read for drawing on this thread, for tests that count work.
+    pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p`'s file read again, while it is the file it was read from (how the document model gets it
@@ -511,7 +548,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
-    super::adopt::adopt(d, &a.doc, &mut nodes);
+    super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));

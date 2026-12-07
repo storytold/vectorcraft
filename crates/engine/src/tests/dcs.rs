@@ -56,7 +56,7 @@ fn single_file(plates: &[(&str, String)], extra: &str) -> Vec<u8> {
 }
 
 /// Cyan solid on the top row, PANTONE 185 C at 50% on the left column.
-fn two_plates() -> Vec<u8> {
+pub(crate) fn two_plates() -> Vec<u8> {
     single_file(
         &[("Cyan", plate_eps([0, 0, 255, 255])), ("PANTONE 185 C", plate_eps([127, 255, 127, 255]))],
         "%%DocumentCustomColors: (PANTONE 185 C)\n%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n",
@@ -267,6 +267,33 @@ fn update_and_relink_draw_the_files_clipping_path_through_a_distorted_images_cor
     assert_eq!(node(&s).image_corners().unwrap(), corners);
 }
 
+/// Place with Replace of an image changed by Perspective Distort or Free Distort by a DCS file puts
+/// the file's image between the corners and draws its clipping path through them.
+#[test]
+fn place_with_replace_draws_the_files_clipping_path_through_a_distorted_images_corners() {
+    let dir = temp_dir("replace-distorted-clip");
+    let path = write(&dir, "pic.eps", &two_plates());
+    let mut s = session();
+    let png = crate::tests_links::png(4, 4, [255, 0, 0]);
+    let r = s.execute("file.place", &json!({ "name": "a.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [100, 100] })).unwrap();
+    let old = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("object.distort", &json!({ "corners": [[100, 100], [160, 104], [150, 140], [96, 136]] })).unwrap();
+    let corners = s.doc().unwrap().doc.node(old).unwrap().image_corners().unwrap();
+    let r = s.execute("file.place", &json!({ "path": path, "replace": true })).unwrap();
+    let group = NodeId(r["ids"][0].as_u64().unwrap());
+    let id = NodeId(r["image"].as_u64().unwrap());
+    let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    assert!(node.is_distorted_image());
+    assert_eq!(node.image_corners().unwrap(), corners);
+    let NodeKind::Group { children, clip: true } = &s.doc().unwrap().doc.node(group).unwrap().kind else { panic!("a clipping group") };
+    let NodeKind::Path { path, clipping: true, .. } = &children[0].kind else { panic!("a clipping path") };
+    let anchors: Vec<_> = path.anchors().map(|(_, _, a)| a.p).collect();
+    // The left half of the 2 × 2 pixels, where the corners put it.
+    let map = node.image_map().unwrap();
+    let want = [(0.0, 0.0), (1.0, 0.0), (1.0, 2.0), (0.0, 2.0)].map(|(x, y)| map.apply(vectorcraft_geom::Point::new(x, y)).unwrap());
+    assert!(anchors.len() == want.len() && want.iter().all(|w| anchors.iter().any(|a| a.distance(*w) < 1e-6)), "{anchors:?} vs {want:?}");
+}
+
 #[test]
 fn update_link_clips_an_image_whose_file_gained_a_clipping_path() {
     let dir = temp_dir("update-gained-clip");
@@ -422,6 +449,72 @@ fn a_file_that_lost_its_clipping_path_unclips_the_image() {
         !matches!(doc.node(doc.parent_of(id).unwrap()).unwrap().kind, NodeKind::Group { clip: true, .. }),
         "a plain image isn't clipped by the DCS file's path"
     );
+}
+
+/// [`single_file`] of a Cyan and a spot plate wider than a preview, so a document saved without
+/// its linked files keeps a preview of the image; its composite is drawn through the left
+/// `clip_width` points of the page (`10` or `15`, so the plates stay where the header says).
+fn wide_plates(clip_width: u8) -> Vec<u8> {
+    let wide = |gray: u8| {
+        let hex = format!("{gray:02x}").repeat(300);
+        format!(
+            "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 20 10\n%%EndComments\n20 10 scale\n300 1 8 [300 0 0 -1 0 1] <{hex}> image\nshowpage\n%%Trailer\n%%EOF\n"
+        )
+    };
+    let file = single_file(&[("Cyan", wide(0)), ("PANTONE 185 C", wide(128))], "%%CMYKCustomColor: 0 .91 .76 0 (PANTONE 185 C)\n");
+    let text = String::from_utf8(file).unwrap();
+    text.replacen("10 0 lineto 10 10 lineto", &format!("{clip_width} 0 lineto {clip_width} 10 lineto"), 1).into_bytes()
+}
+
+/// A document saved without its linked files keeps a DCS image's preview. Reopened while that
+/// preview shows (the file changed or missing), Update Links and Relink still know the clip group
+/// of the file's clipping path as the file's: it takes the changed file's new clipping path, and
+/// it goes when the image is relinked to a plain image. A preview saved without the path gets it
+/// when the file is read again.
+#[test]
+fn a_dcs_image_shown_by_its_preview_keeps_the_files_clipping_path_for_the_links_commands() {
+    let dir = temp_dir("preview-clip");
+    let path = write(&dir, "pic.eps", &wide_plates(10));
+    let png = dir.join("plain.png");
+    image::RgbImage::from_pixel(2, 2, image::Rgb([9, 9, 9])).save(&png).unwrap();
+    let saved = dir.join("doc.vectorcraft").to_string_lossy().into_owned();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({ "path": path })).unwrap();
+    let (placed, id) = (NodeId(r["ids"][0].as_u64().unwrap()), image_of(&s, &r["ids"][0]).id);
+    let (width, _) = clip_size(&s.doc().unwrap().doc, placed);
+    let shows_preview = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { not_an_image() };
+        doc.images[&im.key].is_proxy()
+    };
+    // A preview without the path, as a document saved before previews kept it holds.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Image(im) = &doc.node(id).unwrap().kind else { not_an_image() };
+    let key = im.key.clone();
+    let blob = doc.images.get_mut(&key).unwrap();
+    *blob = vectorcraft_doc::ImageBlob { proxy: None, ..blob.clone() }.with_proxy();
+    s.execute("document.save", &json!({ "path": saved })).unwrap();
+    // Opened with the file there, then saved again.
+    s.execute("document.open", &json!({ "path": saved })).unwrap();
+    assert!(!shows_preview(&s), "the file is read");
+    s.execute("document.save", &json!({ "path": saved })).unwrap();
+    // Changed: the clip group of the old path takes the new one, and holds the image itself.
+    std::fs::write(&path, wide_plates(15)).unwrap();
+    s.execute("document.open", &json!({ "path": saved })).unwrap();
+    assert!(shows_preview(&s), "the saved preview shows");
+    s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(id), Some(placed), "the placed group holds the image itself");
+    let (new_width, _) = clip_size(doc, placed);
+    assert!((new_width - width * 1.5).abs() < 1e-6, "the new clipping path: {new_width} after {width}");
+    // Missing: relinked to a plain image, the placed group stays without the clip.
+    std::fs::remove_file(&path).unwrap();
+    let r = s.execute("document.open", &json!({ "path": saved })).unwrap();
+    assert_eq!(r["missingLinks"][0]["ids"], json!([id.0]), "{r}");
+    assert!(shows_preview(&s), "the saved preview shows");
+    s.execute("links.relink", &json!({ "ids": [id.0], "path": png.to_string_lossy() })).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(placed).and_then(plain_group_of_image), Some((false, true)), "the placed group stays, without the clip");
 }
 
 #[test]

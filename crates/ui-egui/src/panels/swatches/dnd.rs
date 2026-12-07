@@ -1,13 +1,19 @@
-use super::{Document, Paint, PanelDrag, REGISTRATION, Value, VectorcraftApp, json, name_of, swatch_params};
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Weak};
+
+use super::{Document, IndexCache, Paint, PanelDrag, REGISTRATION, Swatch, SwatchIndex, Value, VectorcraftApp, json, name_of, swatch_params};
 use crate::panel_drag::SwatchRows;
 use craft::color_ui::ui::SwatchKey;
 use craft::keymap::Mods;
 use craft::ui::contract::{DropAt, ReorderMove};
+use vectorcraft_color::SwatchGroup;
+use vectorcraft_engine::{DocState, History, HistoryEntry};
 
-/// Swatches take paints, and take swatch rows or canvas art from the current document.
+/// Swatches take paints, and take swatch rows or canvas art from the current document's current contents.
 pub(super) fn accepts(drag: &PanelDrag, document: u64, reverts: u64) -> bool {
     match drag {
-        PanelDrag::Paint { rows: Some(rows), .. } => rows.document == document,
+        PanelDrag::Paint { rows: Some(rows), .. } => (rows.document, rows.reverts) == (document, reverts),
         PanelDrag::Paint { .. } => true,
         _ => drag.artwork_for(document, reverts).is_some(),
     }
@@ -50,9 +56,10 @@ impl Drop {
     }
 }
 
-/// The drag a row of `key` starts, moving rows `names`. Colour groups have no paint of their own
-/// (the chip under the pointer draws Registration's mark for Registration).
-pub(super) fn drag_of(d: &Document, document: u64, key: &SwatchKey, names: Vec<String>) -> PanelDrag {
+/// The drag a row of `key` starts in document `start`, moving rows `names`. Colour groups have no
+/// paint of their own (the chip under the pointer draws Registration's mark for Registration).
+pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) -> PanelDrag {
+    let d = &start.doc;
     let name = name_of(key);
     let (paint, params, unlinked_process_color) = match key {
         SwatchKey::Swatch(_) if name == REGISTRATION => (Paint::registration(), swatch_params(d, name), false),
@@ -65,8 +72,243 @@ pub(super) fn drag_of(d: &Document, document: u64, key: &SwatchKey, names: Vec<S
         },
         _ => (Paint::None, Value::Null, false),
     };
-    let rows = SwatchRows { document, grabbed: name.to_string(), names, groups: matches!(key, SwatchKey::Group(_)), unlinked_process_color };
+    let held = Arc::new(start.rows(&names));
+    let groups = matches!(key, SwatchKey::Group(_));
+    let rows = SwatchRows { document: start.uid, reverts: start.reverts, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
     PanelDrag::Paint { paint, params, rows: Some(rows), library: None }
+}
+
+/// A row dragged from the list as it was when the drag started: its swatch or its colour group.
+#[derive(Clone, PartialEq)]
+enum HeldRow {
+    Swatch(Swatch),
+    Group(SwatchGroup),
+}
+
+impl HeldRow {
+    /// Row `name` of `d`: its swatch, else the color group of that name. With no index, looks directly in `d`.
+    fn of(d: &Document, index: Option<&SwatchIndex>, name: &str) -> Option<Self> {
+        match index.map_or_else(|| d.swatch(name), |index| index.swatch(d, name)) {
+            Some(w) => Some(HeldRow::Swatch(w.clone())),
+            None => index
+                .map_or_else(|| d.swatch_groups.iter().find(|g| g.name == name), |index| index.groups(d, name).next())
+                .cloned()
+                .map(HeldRow::Group),
+        }
+    }
+    /// Whether `d` holds this row unchanged. With no index, looks directly in `d`.
+    fn unchanged_in(&self, d: &Document, index: Option<&SwatchIndex>) -> bool {
+        match self {
+            HeldRow::Swatch(w) => index.map_or_else(|| d.swatch(&w.name), |index| index.swatch(d, &w.name)) == Some(w),
+            HeldRow::Group(g) => index.map_or_else(|| d.swatch_groups.iter().any(|x| x == g), |index| index.groups(d, &g.name).any(|x| x == g)),
+        }
+    }
+}
+
+/// The index that checks `rows` held rows against `d`: `index` when it holds the names of `d`, else an index of `d`
+/// from `cache` for more than one row, else none, so that a single row is looked up directly in `d`.
+fn checking_index(d: &Document, index: &Arc<SwatchIndex>, cache: &IndexCache, rows: usize) -> Option<Arc<SwatchIndex>> {
+    if index.of(d) {
+        Some(Arc::clone(index))
+    } else if rows > 1 {
+        Some(cache.get(d))
+    } else {
+        None
+    }
+}
+
+/// The newest undo step of `st` and the one under it, and the next redo step and the one under it
+/// ([`HistoryEntry::serial`]), 0 for none.
+fn steps(st: &DocState) -> [u64; 4] {
+    let serial = |list: &[HistoryEntry], back: usize| list.len().checked_sub(back).and_then(|i| list.get(i)).map_or(0, HistoryEntry::serial);
+    let h = &st.history;
+    [serial(&h.undo, 1), serial(&h.undo, 2), serial(&h.redo, 1), serial(&h.redo, 2)]
+}
+
+/// A document as a drag from the list finds it: its `uid` and its count of File › Revert
+/// ([`DocState::reverts`]), its state, its newest steps ([`steps`]) and the state undoing the newest
+/// undo step gives back (that step's document), with the names of the document's swatches and color groups.
+#[derive(Clone)]
+pub(super) struct DragStart {
+    uid: u64,
+    reverts: u64,
+    doc: Arc<Document>,
+    index: Arc<SwatchIndex>,
+    steps: [u64; 4],
+    back: Option<Arc<Document>>,
+}
+
+impl DragStart {
+    /// The start of a drag in `st`; `index` holds the names of `st`'s document, and a new one is built when it does not.
+    pub(super) fn of(st: &DocState, index: Arc<SwatchIndex>) -> Self {
+        let index = if index.of(&st.doc) { index } else { Arc::new(SwatchIndex::new(&st.doc)) };
+        let back = st.history.undo.last().map(|e| Arc::clone(&e.doc));
+        DragStart { uid: st.uid, reverts: st.reverts, doc: Arc::clone(&st.doc), index, steps: steps(st), back }
+    }
+
+    /// A version of this start in the document's `revision` ([`DocState::revision`]): it changes with
+    /// the document, its count of File › Revert and its newest undo and redo steps, which are what the
+    /// panel's row menu, drop rules and drag payload read.
+    pub(super) fn version(&self, revision: u64) -> u64 {
+        let mut h = DefaultHasher::new();
+        (self.uid, self.reverts, revision, self.steps).hash(&mut h);
+        h.finish()
+    }
+
+    /// Rows `names` as this document holds them.
+    fn rows(&self, names: &[String]) -> HeldRows {
+        let rows: Vec<_> = names.iter().map(|n| (n.clone(), HeldRow::of(&self.doc, Some(&self.index), n))).collect();
+        let count = rows.iter().filter(|(_, row)| row.is_some()).count();
+        let indexes = IndexCache::default();
+        let back = self.back.as_deref().map(|d| (d, checking_index(d, &self.index, &indexes, count)));
+        let back =
+            rows.iter().map(|(_, r)| r.as_ref().zip(back.as_ref()).is_some_and(|(r, (d, index))| r.unchanged_in(d, index.as_deref()))).collect();
+        HeldRows { uid: self.uid, reverts: self.reverts, doc: Arc::downgrade(&self.doc), steps: self.steps, rows, back }
+    }
+}
+
+/// The rows a drag from the list carries, in the order of its names, and the document (`uid`, and
+/// its count of File › Revert) and the state and undo history they were last checked against. A
+/// row is `None` once a state of the document since the drag started did not hold it unchanged:
+/// deleted, edited, or deleted and made again under its name, also with the same paint.
+#[derive(Clone, Default)]
+pub(crate) struct HeldRows {
+    uid: u64,
+    reverts: u64,
+    doc: Weak<Document>,
+    /// The newest undo step of the document and the one under it, and the next redo step and the
+    /// one under it ([`steps`]).
+    steps: [u64; 4],
+    rows: Vec<(String, Option<HeldRow>)>,
+    /// For each row, whether the document undoing the newest step gives back (that step's
+    /// document) holds it unchanged.
+    back: Vec<bool>,
+}
+
+impl PartialEq for HeldRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.uid == other.uid
+            && self.reverts == other.reverts
+            && self.doc.ptr_eq(&other.doc)
+            && self.steps == other.steps
+            && self.rows == other.rows
+            && self.back == other.back
+    }
+}
+
+impl std::fmt::Debug for HeldRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let held: Vec<(&str, bool)> = self.rows.iter().map(|(n, r)| (n.as_str(), r.is_some())).collect();
+        f.debug_struct("HeldRows").field("uid", &self.uid).field("steps", &self.steps).field("held", &held).finish_non_exhaustive()
+    }
+}
+
+/// `held` checked against every state document `st` passed through since it was last checked, and
+/// the current one. Those states are the ones the redo steps made since then keep (the states an
+/// undo left), and:
+/// - While the newest undo step of then is still in the history, the states the undo steps made
+///   since then keep.
+/// - After an undo of that step, or an edit merged into it, the state before that step and the
+///   states the undo steps made since then keep.
+///
+/// Otherwise (more than one step undone, or steps dropped past the history's limits) the states in
+/// between are not known, and every row is left out of the drop. The panel checks the rows on every
+/// pass and after every command the app runs ([`follow_drag`]), so only the steps of one command go
+/// unseen. One undo step is one change: the states between the commands of a `command.batch` are
+/// not kept, and a row the batch leaves as it found it stays in the drop. `index` holds the names of `st`'s document.
+fn checked(held: HeldRows, st: &DocState, index: &Arc<SwatchIndex>) -> HeldRows {
+    let now = steps(st);
+    let same = std::ptr::eq(held.doc.as_ptr(), Arc::as_ptr(&st.doc));
+    if same && held.steps == now {
+        return held;
+    }
+    let (undo, redo) = (&st.history.undo, &st.history.redo);
+    // Where the steps made after the step with `serial` start in `list`: 0 for none.
+    let after = |list: &[HistoryEntry], serial: u64| {
+        if serial == 0 { Some(0) } else { list.iter().rposition(|e| e.serial() == serial).map(|i| i + 1) }
+    };
+    let [newest, below, next, further] = held.steps;
+    // The redo steps made since: above the next redo step of then, or above the one under it once a
+    // redo took that step.
+    let left = redo.get(after(redo, next).or_else(|| after(redo, further)).unwrap_or(0)..).unwrap_or_default();
+    // The states in between, and whether they start with the state an undo of the newest step gave back.
+    let (between, undone) = match after(undo, newest) {
+        // With no step before it, the first step keeps the last checked state, unless steps were
+        // dropped past the history's limits, which leave at least that many steps.
+        Some(0) => {
+            let kept = same
+                || undo.len() < st.history.limit.min(History::MIN_STEPS)
+                || undo.first().is_none_or(|e| std::ptr::eq(held.doc.as_ptr(), Arc::as_ptr(&e.doc)));
+            (kept.then_some(undo.as_slice()), false)
+        }
+        Some(i) => (undo.get(i..), false),
+        None => (after(undo, below).and_then(|i| undo.get(i..)), true),
+    };
+    // Each state is looked at once for every row still held, and states with the same swatch lists share an index.
+    let mut kept: Vec<bool> = held.rows.iter().zip(&held.back).map(|((_, row), back)| row.is_some() && (*back || !undone)).collect();
+    let indexes = IndexCache::default();
+    match between {
+        Some(b) => {
+            for e in b.iter().chain(left) {
+                let count = kept.iter().filter(|&&keep| keep).count();
+                if count == 0 {
+                    break;
+                }
+                let at = checking_index(&e.doc, index, &indexes, count);
+                for ((_, row), keep) in held.rows.iter().zip(&mut kept) {
+                    *keep = *keep && row.as_ref().is_some_and(|r| r.unchanged_in(&e.doc, at.as_deref()));
+                }
+            }
+            for ((_, row), keep) in held.rows.iter().zip(&mut kept) {
+                *keep = *keep && row.as_ref().is_some_and(|r| r.unchanged_in(&st.doc, Some(index)));
+            }
+        }
+        None => kept.fill(false),
+    }
+    let rows: Vec<_> = held.rows.into_iter().zip(kept).map(|((name, row), keep)| (name, row.filter(|_| keep))).collect();
+    let count = rows.iter().filter(|(_, row)| row.is_some()).count();
+    let last = undo.last().filter(|_| count > 0).map(|e| (&*e.doc, checking_index(&e.doc, index, &indexes, count)));
+    let back = rows.iter().map(|(_, r)| r.as_ref().zip(last.as_ref()).is_some_and(|(r, (d, at))| r.unchanged_in(d, at.as_deref()))).collect();
+    HeldRows { uid: held.uid, reverts: held.reverts, doc: Arc::downgrade(&st.doc), steps: now, rows, back }
+}
+
+/// The names of drag `r` that the active document has held unchanged since the drag started
+/// ([`checked`]), in the drag's order. Empty when the drag started in another document, or before
+/// File › Revert replaced the document. The panel keeps what it found for the drag, so the next
+/// check starts from there.
+pub(super) fn follow(app: &mut VectorcraftApp, r: &SwatchRows) -> Vec<String> {
+    let Some(st) = app.session.active() else { return vec![] };
+    if st.uid != r.held.uid || st.reverts != r.held.reverts {
+        return vec![];
+    }
+    let index = app.ui.swatches_panel.index(&st.doc);
+    let kept = &mut app.ui.swatches_panel.drag;
+    let from = match kept {
+        Some((start, now)) if Arc::ptr_eq(start, &r.held) => now.clone(),
+        _ => (*r.held).clone(),
+    };
+    let now = checked(from, st, &index);
+    let names = if now.rows.len() == r.names.len() {
+        r.names
+            .iter()
+            .zip(&now.rows)
+            .filter(|(n, (h, row))| *n == h && row.as_ref().is_some_and(|row| row.unchanged_in(&st.doc, Some(&index))))
+            .map(|(n, _)| n.clone())
+            .collect()
+    } else {
+        vec![]
+    };
+    *kept = Some((Arc::clone(&r.held), now));
+    names
+}
+
+/// Checks the rows being dragged from the list against the active document after a command ran
+/// ([`follow`]), so that the commands after it cannot replace one unseen.
+pub(crate) fn follow_drag(app: &mut VectorcraftApp) {
+    let Some(ctx) = app.ui_ctx.clone() else { return };
+    if let Some(PanelDrag::Paint { rows: Some(r), .. }) = craft::ui::runtime::drag::active::<PanelDrag>(&ctx).as_deref() {
+        follow(app, r);
+    }
 }
 
 /// The row `at` names and whether the drop lands after it: onto a row it is that row; in a gap it is
@@ -123,13 +365,20 @@ pub(super) enum FooterTarget {
 
 /// Swatches or groups dragged from the list and released on a footer button (ap.AP8 `FooterDrop`):
 /// New Swatch duplicates the swatches among them, Delete Swatch asks to delete them as a click on
-/// the button does. Other drags are left to their own targets.
+/// the button does. Only rows the active document has held unchanged since the drag started count
+/// ([`follow`]): a row deleted, edited or replaced under its name meanwhile, and every row of a drag
+/// started in another document, is left alone. Other drags are left to their own targets.
 pub(super) fn on_footer_drop(app: &mut VectorcraftApp, target: FooterTarget, drag: &PanelDrag) {
     let PanelDrag::Paint { rows: Some(r), .. } = drag else { return };
-    if !app.session.active().is_some_and(|state| state.uid == r.document) {
+    if !app.session.active().is_some_and(|state| (state.uid, state.reverts) == (r.document, r.reverts)) {
         return;
     }
-    let rows = footer_rows(app, r);
+    let held = follow(app, r);
+    if held.is_empty() {
+        return;
+    }
+    // Rows of the drag must be unchanged since it started; selected rows the drag does not hold come with it.
+    let rows: Vec<String> = footer_rows(app, r).into_iter().filter(|n| !r.names.contains(n) || held.contains(n)).collect();
     match target {
         FooterTarget::Delete => {
             let names = super::actions::deletable(app, &rows);
@@ -156,9 +405,10 @@ fn footer_rows(app: &VectorcraftApp, r: &SwatchRows) -> Vec<String> {
     if !sel.contains(&r.grabbed) {
         return r.names.clone();
     }
-    super::shown_keys(&super::groups(app, super::Kind::All, ""))
+    let sel: HashSet<&str> = sel.iter().map(String::as_str).collect();
+    super::shown_keys(&super::groups(app, &super::index_of(app), super::Kind::All, ""))
         .iter()
-        .filter(|k| matches!(k, SwatchKey::Group(_)) == r.groups && sel.iter().any(|s| s == name_of(k)))
+        .filter(|k| matches!(k, SwatchKey::Group(_)) == r.groups && sel.contains(name_of(k)))
         .map(|k| name_of(k).to_string())
         .collect()
 }

@@ -54,6 +54,34 @@ fn the_align_panel_icons_fill_their_square() {
     assert_full_size(align::show, &names);
 }
 
+/// The colors the icon meshes inside `rect` are tinted with, sorted and without repeats.
+fn icon_tints(shapes: &[Shape], rect: Rect) -> Vec<[u8; 4]> {
+    let mut tints: Vec<[u8; 4]> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => Some(mesh),
+            _ => None,
+        })
+        .flat_map(|mesh| mesh.vertices.iter().map(|v| v.color.to_array()))
+        .collect();
+    tints.sort_unstable();
+    tints.dedup();
+    tints
+}
+
+#[test]
+fn the_shape_modes_dim_with_the_pathfinders_while_they_are_off() {
+    let mut app = app_with_rect();
+    run(&mut app, "select.none", json!({}));
+    let mut panel = Panel::new(app, pathfinder::show);
+    let (shapes, _) = panel.paint_at(2.0);
+    let off = icon_tints(&shapes, panel.rect("Divide"));
+    assert!(!off.is_empty(), "no icon drawn for Divide");
+    for (_, name, _) in pathfinder::SHAPE_MODES {
+        assert_eq!(icon_tints(&shapes, panel.rect(name)), off, "{name} is off and should be painted as the off Divide button is");
+    }
+}
+
 #[test]
 fn the_pathfinder_panel_icons_fill_their_square() {
     let names: Vec<&str> = pathfinder::SHAPE_MODES.iter().chain(&pathfinder::PATHFINDERS).map(|r| r.1).collect();

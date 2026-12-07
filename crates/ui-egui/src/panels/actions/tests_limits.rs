@@ -295,6 +295,35 @@ fn script_run_checks_recording_step_limit_on_completion() {
     }
 }
 
+/// A script that copies type in a family that is not installed, whose Copy's formats therefore
+/// have notes, and whose commands take a recording past 10,000 steps: the status bar keeps naming
+/// the limit once the formats are written. Without the recording the notes show.
+#[test]
+fn a_scripts_copy_notes_do_not_replace_the_recording_limit() {
+    let steps = "the action already has 10,000 steps";
+    let copy = "var t = vc.run('text.create', {x: 5, y: 20, text: 'Ab', font: 'Nonexistent Sans Probe'});\
+                vc.run('select.set', {ids: [t.id]}); app.copy();";
+    for frames in [false, true] {
+        for recording in [true, false] {
+            let services = crate::tests::sysclip::fake_clipboard_services();
+            let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+            let (mut app, _) = three_moves_in(app);
+            if recording {
+                recording_with(&mut app, files::MAX_ACTION_STEPS - 1);
+            }
+            app.ui.status.clear();
+            run_script(&mut app, copy, frames);
+            let _ = app.written_clipboard_text();
+            let what = format!("frames {frames}, recording {recording}");
+            if recording {
+                assert_eq!(app.ui.status, steps, "{what}: the limit stays in the status bar");
+            } else {
+                assert!(app.ui.status.starts_with("Copied with "), "{what}: {}", app.ui.status);
+            }
+        }
+    }
+}
+
 /// A script whose commands give the recording's set a file larger than 8 MiB keeps its edit,
 /// the status bar names the limit as the run ends, and Stop Playing/Recording keeps the steps
 /// that fit in a set that Load Actions… reads. One that fills the file exactly names no limit.
@@ -501,12 +530,9 @@ fn place_cursor_exec_checks_recording_step_limit_on_completion() {
             assert_ne!(app.ui.status, steps, "nothing is checked before the file is placed");
             // The read runs on the place lane; a frame after it ends places the file.
             let ctx = crate::testing::ui_context();
-            let t0 = std::time::Instant::now();
-            while !app.placing.pending.is_empty() && t0.elapsed().as_secs() < 60 {
-                craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
-                ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx())).textures_delta.clear();
-                std::thread::yield_now();
-            }
+            crate::placing::wait(&mut app);
+            craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
+            ctx.run_ui(egui::RawInput::default(), |ui| app.tick(ui.ctx())).textures_delta.clear();
             assert!(app.placing.pending.is_empty(), "a frame after the read places the file");
         }
         assert_eq!(app.session.journal.len(), journal + 1, "background {background}: the place journals one step");

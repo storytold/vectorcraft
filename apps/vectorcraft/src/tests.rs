@@ -1,5 +1,39 @@
 use super::*;
 
+#[test]
+fn desktop_shell_reports_the_backend_selected_for_docking() {
+    let wayland = desktop_shell_info(Backend::Wayland, false);
+    assert_eq!(wayland.backend, Backend::Wayland);
+    assert!(!wayland.window_positions(), "native Wayland keeps palettes inside the window");
+
+    for (detected, force_x11) in [(Backend::Wayland, true), (Backend::X11, false)] {
+        let x11 = desktop_shell_info(detected, force_x11);
+        assert_eq!(x11.backend, Backend::X11);
+        assert!(x11.window_positions(), "X11 and XWayland can place native palettes");
+    }
+}
+
+/// The main window's install spec hands each link the app opens to the link opener once: Help › Discord reaches it,
+/// and the window integration does not get the same request as well.
+#[test]
+fn help_links_open_through_the_main_windows_link_opener() {
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&opened);
+    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), Arc::new(craft::window::system::NoWindows), move |url: &str| {
+        seen.lock().unwrap().push(url.to_owned());
+        Ok(())
+    });
+    let mut frames = craft::ui::testing::Frames::uninstalled();
+    craft::ui::install(&frames.ctx, spec).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    frames.idle(2, |ui| app.tick(ui.ctx()));
+
+    app.open_link("help.discord");
+    frames.idle(2, |ui| app.tick(ui.ctx()));
+    assert_eq!(*opened.lock().unwrap(), ["https://discord.gg/artcraft"], "the opener gets the link once");
+    assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
+}
+
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
 fn legacy_ui(bytes: &[u8]) -> Option<vectorcraft_ui_egui::UiState> {
     vectorcraft_ui_egui::parse_legacy(bytes).ok().map(|(settings, _)| settings.ui)

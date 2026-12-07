@@ -13,10 +13,11 @@ The panel checks:
 - **Image Resolution:** effective resolution along both pixel axes at the image's placed size.
   Print includes the job's page transform, so enlarging the print can lower effective resolution.
 
-Click a finding to select and zoom to the affected artwork. A font finding can select several
-objects. A finding inside a symbol, pattern, brush or opacity mask locates its first visible
-canvas owner. If some artwork cannot be selected, the status bar reports it; any selectable
-objects are still located without unlocking artwork or artboards. **Find Font…**, **Relink…** and
+Click a finding to select and zoom to the affected artwork. Right-click a finding or press
+Shift+F10 on its focused row for **Select and Zoom** and any available repair action.
+A font finding can select several objects. A finding inside a symbol, pattern, brush or opacity
+mask locates its first visible canvas owner. If some artwork cannot be selected, the status bar
+reports it and the panel still locates any selectable objects. **Find Font…**, **Relink…** and
 **Update Link** open the existing repair workflows;
 they do not apply an automatic font substitution or change artwork just by checking it.
 
@@ -76,6 +77,9 @@ test suite and remaining CI stages were not completed. An additional
 WebAssembly Clippy run also encounters existing target-specific lints in unchanged `cmd/plugin.rs`
 (`drop_non_drop`) and `font_menu.rs` (`unnecessary_lazy_evaluations`); the WebAssembly typecheck and
 the native Clippy run above pass without source changes for those findings.
+
+The engine preflight tests now live in the `it` test binary. Run them with
+`cargo test -p vectorcraft-engine --test it preflight::`.
 
 ### Review follow-up on `main` at `ee60c51fd`
 

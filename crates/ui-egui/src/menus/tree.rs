@@ -299,7 +299,17 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Divide Objects Below", "object.path.divideObjectsBelow"),
                         c("Split Into Grid…", "object.path.splitIntoGrid"),
                         Sep,
-                        cp("Clean Up…", "object.path.cleanUp", json!({"strayPoints": true, "unpaintedObjects": true, "emptyTextPaths": true})),
+                        cp(
+                            "Clean Up…",
+                            "object.path.cleanUp",
+                            json!({
+                                "strayPoints": true,
+                                "unpaintedObjects": true,
+                                "emptyTextPaths": true,
+                                "hairlineSlivers": false,
+                                "sliverWidth": vectorcraft_engine::HAIRLINE_SLIVER_WIDTH
+                            }),
+                        ),
                     ],
                 ),
                 sub("Shape", vec![c("Convert to Shape", "object.shape.convertToShape"), c("Expand Shape", "object.expandShape")]),
@@ -388,6 +398,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Expand", "imageTrace.expand"),
                     ],
                 ),
+                // Opens the Concept to Vector panel for the selected image or Image Trace object.
+                c("Concept to Vector…", crate::panels::concept_vector::OPEN),
                 sub(
                     "Text Wrap",
                     vec![
@@ -580,6 +592,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Clipping Masks", "select.object.clippingMasks"),
                         c("Slices", "select.object.slices"),
                         c("Stray Points", "select.object.strayPoints"),
+                        cp("Hairline Slivers…", "select.object.hairlineSlivers", json!({"width": vectorcraft_engine::HAIRLINE_SLIVER_WIDTH})),
                         c("Open Paths", "select.object.openPaths"),
                         c("Not Aligned to Pixel Grid", "select.object.notAlignedToPixelGrid"),
                         Sep,
@@ -663,10 +676,12 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Hide Bounding Box", "view.boundingBox"),
                 c("Show Transparency Grid", "view.transparencyGrid"),
+                c("Show Missing Links", "view.showMissingLinks"),
                 c("Hide Text Threads", "view.textThreads"),
                 c("Hide Gradient Annotator", "view.gradientAnnotator"),
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
+                c("Show Curvature Comb", "view.curvatureComb"),
                 Sep,
                 sub(
                     "Guides",
@@ -759,6 +774,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Color Guide", "colorGuide"),
                 panel("Color Themes", "colorThemes"),
                 panel("Color Wheel", crate::panels::color_wheel::ID),
+                panel("Concept to Vector", crate::panels::concept_vector::ID),
                 panel("CSS Properties", crate::panels::css_properties::ID),
                 panel("Document Info", "docInfo"),
                 panel("Flattener Preview", crate::panels::flattener_preview::ID),
@@ -782,6 +798,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Separations Preview", "separations"),
                 panel("Stroke", "stroke"),
                 panel("SVG Interactivity", crate::panels::svg_interactivity::ID),
+                panel("Swatch Strip", crate::panels::swatch_strip::ID),
                 panel("Swatches", "swatches"),
                 panel("Symbols", "symbols"),
                 panel("Transform", "transform"),
@@ -812,6 +829,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             ];
             sort_by_localized_label(&mut lib_items, lang);
             window_items.extend(lib_items);
+            window_items.push(Sep);
+            window_items.push(sub("Plug-ins", crate::panels::plugin_panel::window_menu()));
             window_items
         }),
         (
@@ -847,6 +866,7 @@ pub(super) fn transform_items() -> Vec<Node> {
         c("Shear…", "object.shear"),
         Sep,
         c("Transform Each…", "object.transformEach"),
+        c("Step and Repeat…", "object.stepAndRepeat"),
         Sep,
         c("Reset Bounding Box", "object.resetBoundingBox"),
         cp("Rotate Bounding Box…", "object.rotateBoundingBox", json!({"angle": 0})),

@@ -193,12 +193,23 @@ pub(super) struct LayerRows {
     /// and not empty.
     #[plain_data(assume = "node ids are integers")]
     full: HashSet<NodeId>,
+    /// The nodes that hold a selected object below them ([`super::rows::holding`]).
+    #[plain_data(assume = "node ids are integers")]
+    holding: HashSet<NodeId>,
     /// The selected blends, in selection order.
     #[plain_data(assume = "node ids are integers")]
     blends: Vec<NodeId>,
     /// In isolation mode, the isolated node: the top row.
     #[plain_data(assume = "a node id is an integer")]
     root: Option<NodeId>,
+    /// What the display order is built from ([`LayerRows::order_of`]).
+    order: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`LayerRows::children`] was asked on this thread.
+    pub(super) static CHILDREN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`LayerRows`] with the editing state of their document, for the panel's host code in one pass.
@@ -240,7 +251,9 @@ impl LayerRows {
         let guide_rows = ruler.iter().enumerate().filter_map(|(i, g)| Some((g.id?, i))).collect();
         let blends = st.selection.objects.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. })));
         let selected: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
+        let root = st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id);
         Self {
+            order: Self::order_of(doc, &st.layers_open, app.ui.layers_panel.layers_only, root),
             doc: doc.clone(),
             opts: app.ui.layers_panel.clone(),
             xml_id: by_xml_id(app),
@@ -252,10 +265,21 @@ impl LayerRows {
             ruler,
             guide_rows,
             full: super::rows::full_layers(doc, &selected),
+            holding: super::rows::holding(doc, &selected),
             selected,
             blends: blends.collect(),
-            root: st.isolation.and_then(|i| isolated_root(doc, i)).map(|(n, ..)| n.id),
+            root,
         }
+    }
+
+    /// A hash of everything the display order reads ([`LayerTree::children`] and [`LayerTree::is_open`]): the
+    /// document, which an edit replaces and a selection change keeps (its ruler guides and an opacity mask being
+    /// edited are in it), the open rows, Show Layers Only and the isolated node. The selection, the highlighted rows,
+    /// the current layer, the names and the other Panel Options are not in it.
+    fn order_of(doc: &Arc<Document>, open: &OpenRows, layers_only: bool, root: Option<NodeId>) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (Arc::as_ptr(doc) as usize, open.generation(), layers_only, root).hash(&mut hasher);
+        hasher.finish()
     }
 
     /// What the rows of `st` are listed from: the document and its revision (which every edit and
@@ -308,6 +332,11 @@ impl LayerRows {
     /// empty.
     pub(super) fn is_full(&self, id: NodeId) -> bool {
         self.full.contains(&id)
+    }
+
+    /// Whether node `id` holds a selected object below it.
+    pub(super) fn holds_selected(&self, id: NodeId) -> bool {
+        self.holding.contains(&id)
     }
 
     /// The node ids a row menu's command acts on: every highlighted row when the menu's row is one of
@@ -452,6 +481,8 @@ impl LayerTree for LayerRows {
     /// The top rows are the layers (only the opacity mask's while one is edited), or in isolation
     /// mode the isolated layer, sublayer, group or object.
     fn children(&self, parent: Option<&RowId>) -> Vec<RowId> {
+        #[cfg(test)]
+        CHILDREN_CALLS.with(|c| c.set(c.get() + 1));
         match parent {
             None => match self.root {
                 Some(root) => vec![RowId::Node(root)],
@@ -480,6 +511,11 @@ impl LayerTree for LayerRows {
 
     fn effects_open(&self, _: &RowId) -> bool {
         false
+    }
+
+    /// The display order changes only with what [`LayerRows::order_of`] hashes: a selection change keeps it.
+    fn order_revision(&self) -> Option<u64> {
+        Some(self.order)
     }
 
     fn info(&self, id: &RowId) -> LayerInfo {

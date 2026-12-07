@@ -266,6 +266,52 @@ fn a_color_with_an_alpha_part_is_refused() {
     s.execute("object.rasterize", &json!({"ppi": 72, "background": "#ff0000"})).unwrap();
 }
 
+/// A color param with a component too large to store (past `f32::MAX`, which would be stored as an
+/// infinity) is refused and changes nothing, in every form a color is given in: CMYK, `[r, g, b]`,
+/// Gray, Lab and a color object. The ends of each range still set the color.
+#[test]
+fn a_color_with_a_component_too_large_to_store_is_refused() {
+    let mut s = session();
+    let id = rect(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    for bad in [
+        json!({"c": f64::MAX, "m": 0, "y": 0, "k": 0}),
+        json!({"c": 0, "m": 0, "y": 0, "k": 1e308}),
+        json!([1e300, 0, 0]),
+        json!([0, 0, -1e300]),
+        json!({"gray": 1e300}),
+        json!({"l": 1e300, "a": 0, "b": 0}),
+        json!({"l": 50, "a": 0, "b": -1e300}),
+        json!({"model": "rgb", "r": 1e300, "g": 0, "b": 0}),
+        json!({"model": "cmyk", "c": 0, "m": 1e300, "y": 0, "k": 0}),
+    ] {
+        for (cmd, p) in [
+            ("artboard.setProps", json!({"index": 0, "color": bad})),
+            ("artboard.new", json!({"color": bad})),
+            ("paint.setFill", json!({"ids": [id.0], "color": bad})),
+            ("paint.setStroke", json!({"ids": [id.0], "color": bad})),
+            ("swatch.new", json!({"name": "Far", "color": bad})),
+            ("swatch.new", json!({"colors": ["#00ff00", bad]})),
+            ("text.create", json!({"x": 10, "y": 10, "text": "a", "color": bad})),
+        ] {
+            assert!(s.execute(cmd, &p).is_err(), "{cmd} {p}");
+        }
+    }
+    assert_eq!(*s.doc().unwrap().doc, *before, "a color too large to store changes nothing");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "and records no undo step");
+    let fill = |s: &Session| node(s, id).appearance.fill_paint().color();
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": [1, 0, 0]})).unwrap();
+    assert_eq!(fill(&s).map(|c| c.to_hex()).as_deref(), Some("#ff0000"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"gray": 100}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::gray(1.0)));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": {"l": 100, "a": -128, "b": 127}})).unwrap();
+    assert_eq!(fill(&s), Some(Color::lab(100.0, -128.0, 127.0)));
+}
+
 /// The native format writes an artboard's background color and reads it back. An artboard without
 /// one is written as before, with no `color` key.
 #[test]
@@ -1088,6 +1134,30 @@ fn new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it() {
     s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
     assert_eq!(left(&s, pasted[0]), 1160.0);
     batches_and_isolation_keep_new_art_protected(&mut s, pasted);
+}
+
+/// A compound path pasted onto a locked artboard takes a path through node.move while it is still
+/// selected, and is refused as a destination once the selection leaves it out.
+#[test]
+fn node_move_into_new_compound_path_on_a_locked_artboard() {
+    let mut s = session();
+    let p = rect(&mut s);
+    let q = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let c = NodeId(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let e = NodeId(s.execute("shape.rectangle", &json!({"x": 340, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [c.0, e.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 400})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    let pasted = ids(&s.execute("edit.paste", &json!({"center": [1200, 200]})).unwrap()["ids"]);
+    assert_eq!(pasted.len(), 2);
+    let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>(), [compound], "the new compound path is selected");
+    s.execute("node.move", &json!({"id": p.0, "parent": compound, "index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(p), Some(NodeId(compound)), "new art takes the path");
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("node.move", &json!({"id": q.0, "parent": compound, "index": 0})).is_err(), "no longer new art");
+    assert_ne!(s.doc().unwrap().doc.parent_of(q), Some(NodeId(compound)));
 }
 
 /// The batch, isolation and group cases of [`new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it`],

@@ -165,6 +165,272 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
 }
 
 #[test]
+fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const TO_AREA: &str = "Convert To Area Type";
+    const TO_POINT: &str = "Convert To Point Type";
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let point = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    let area = app.run("text.create", json!({"x": 20, "y": 100, "text": "Area type", "area": {"width": 120, "height": 60}})).unwrap()["id"].clone();
+    let rectangle = app.run("shape.rectangle", json!({"x": 160, "y": 40, "width": 40, "height": 40})).unwrap()["id"].clone();
+
+    app.run("select.set", json!({"ids": [point.clone()]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click_menu_item(TO_AREA);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_POINT));
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    menu.click_menu_item(TO_POINT);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [point.clone(), area]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(menu.menu_item_enabled(TO_POINT));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": []})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle.clone()]})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle, point]})).unwrap();
+    let group = menu.app().run("object.group", json!({})).unwrap()["id"].clone();
+    menu.app().run("select.set", json!({"ids": [group]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+}
+
+/// The Window menu keeps one check column: the labels of checked and unchecked panels, of plain
+/// commands and of submenus all start at the same x.
+#[test]
+fn window_menu_labels_start_in_one_column() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let labels: Vec<String> = {
+        let ctx = crate::testing::ui_context();
+        model::refresh(&mut app, &ctx);
+        let window = app.menus.bar.menus.iter().find(|m| m.title == "Window").unwrap();
+        command_rows(&window.children).into_iter().filter(|(_, id, _)| *id == "window.panel").map(|(label, ..)| label.to_string()).collect()
+    };
+    let mut menu = Panel::new(app, draw);
+    menu.click("Window");
+    menu.frame();
+    // A row that is on and one that is off, by the state of their drawn check marks.
+    let state = |on: bool| labels.iter().find(|l| menu.shows(l) && menu.toggled(l) == Some(Mixed::Same(on))).cloned();
+    let (on, off) = (state(true).expect("a checked Window panel"), state(false).expect("an unchecked Window panel"));
+    let x = |label: &str, role: Role| {
+        let row = menu.rect_role(label, role);
+        menu.painted(label)
+            .into_iter()
+            .find(|r| row.contains(r.center()))
+            .map(|r| r.min.x)
+            .unwrap_or_else(|| panic!("{label} missing from its Window menu row in {:?}", menu.texts()))
+    };
+    let column = x(&on, Role::MENU_ITEM_CHECK_BOX);
+    for (label, role) in
+        [(off.as_str(), Role::MENU_ITEM_CHECK_BOX), ("New Window", Role::MENU_ITEM), ("Arrange", Role::MENU_ITEM), ("Workspace", Role::MENU_ITEM)]
+    {
+        let at = x(label, role);
+        assert!((at - column).abs() < 0.5, "{label:?} starts at {at}, the checked {on:?} at {column}");
+    }
+}
+
+/// An app with a new document whose installed fonts are cataloged, after the frames that build its first menus and the
+/// window's keymap. Each test that uses it runs in a process of its own ([`crate::testing::in_own_process`]): the menus'
+/// key holds the installed plug-ins' revision and the fonts' generation, which are the whole process's, so a plug-in
+/// that another test installs, or a font it adds, rebuilds this app's menus.
+fn settled_app() -> (VectorcraftApp, egui::Context) {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    // The scan of the installed fonts, which the app starts, changes the fonts' generation when it ends: wait for it.
+    vectorcraft_text::FontDb::global().family_list();
+    app.run("file.new", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    (app, ctx)
+}
+
+/// A key press that a dialog takes builds the menus' states again once: the frames after it, with no press, keep them.
+/// The same key with no dialog or field to take it keeps them.
+#[test]
+fn a_key_press_a_dialog_takes_rebuilds_the_menus_once() {
+    if !crate::testing::in_own_process("menus::tests::a_key_press_a_dialog_takes_rebuilds_the_menus_once") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    // F20 runs no command and changes nothing the menus show.
+    let press = |pressed| egui::Event::Key { key: egui::Key::F20, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let rebuilds = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let before = app.menus.rebuilds;
+        app_frame(app, &ctx, events);
+        for _ in 0..4 {
+            app_frame(app, &ctx, vec![]);
+        }
+        app.menus.rebuilds - before
+    };
+    assert_eq!(rebuilds(&mut app, vec![]), 0, "idle frames keep the menus");
+    assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 0, "a key nothing takes keeps the menus");
+    app.run("file.documentSetup", json!({})).unwrap();
+    rebuilds(&mut app, vec![]);
+    // No field of the dialog has the keys: the dialog itself takes them.
+    ctx.memory_mut(|m| {
+        if let Some(field) = m.focused() {
+            m.surrender_focus(field);
+        }
+    });
+    rebuilds(&mut app, vec![]);
+    assert!(app.any_dialog_open(), "Document Setup is open");
+    assert!(!craft::ui::runtime::windows::WindowHost::of(&ctx).typing(), "no text field has the keys");
+    assert_eq!(rebuilds(&mut app, vec![press(true), press(false)]), 1, "a key the dialog takes rebuilds the menus once");
+}
+
+/// Show or Hide Panels, which the framework runs itself (Tab) with no app command, takes the check marks off the Window
+/// menu's panel rows.
+#[test]
+fn hiding_the_panels_unchecks_the_window_rows() {
+    use craft::ui::runtime::commands::{ChromeCommand, CommandSet as _, CommandState, FireSource};
+    if !crate::testing::in_own_process("menus::tests::hiding_the_panels_unchecks_the_window_rows") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let checked_panels = |app: &VectorcraftApp| {
+        app.menus
+            .bar
+            .items()
+            .into_iter()
+            .filter(|it| it.command.id == "window.panel" && app.menus.states.get(&it.command).and_then(CommandState::is_checked) == Some(true))
+            .count()
+    };
+    assert!(checked_panels(&app) > 0, "a panel shows, and its Window row is checked");
+    let raw = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0))), ..Default::default() };
+    crate::testing::part_frame(&mut app, &ctx, raw(), |app, ui| {
+        craft::ui::runtime::commands::fire(ui.ctx(), CommandRef::new(ChromeCommand::TogglePanels.id()), FireSource::Menu);
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(!crate::panel_docking::panels_shown(&app), "the panels are hidden");
+    assert_eq!(checked_panels(&app), 0, "no Window row is checked while the panels are hidden");
+}
+
+/// A panel flyout opened or closed without a command or input updates its Window row's check mark.
+#[test]
+fn closing_a_panel_flyout_unchecks_its_window_row() {
+    use craft::ui::runtime::commands::CommandState;
+    if !crate::testing::in_own_process("menus::tests::closing_a_panel_flyout_unchecks_its_window_row") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let row = app
+        .menus
+        .bar
+        .items()
+        .into_iter()
+        .find(|it| {
+            it.command.id == "window.panel"
+                && it.command.params["panel"]
+                    .as_str()
+                    .is_some_and(|panel| crate::panel_docking::layout_of(&app.ui).opens_in_flyout(&panel.to_owned()))
+        })
+        .expect("the default layout has an iconic panel's Window row")
+        .command
+        .clone();
+    let checked = |app: &VectorcraftApp| app.menus.states.get(&row).and_then(CommandState::is_checked) == Some(true);
+    app.ui.open_panel = Some(row.params["panel"].as_str().unwrap().to_owned());
+    for _ in 0..2 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(checked(&app), "the Window row is checked while its panel shows in a flyout");
+    app.ui.open_panel = None;
+    for _ in 0..2 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(!checked(&app), "the Window row is unchecked after its panel's flyout closes");
+}
+
+/// A view turned by the canvas's navigation (a Shift+drag on the canvas), with no command and no document change, moves
+/// View › Rotate View's check to the angle it was turned to.
+#[test]
+fn a_view_turned_on_the_canvas_moves_the_rotate_view_check() {
+    use craft::ui::runtime::commands::CommandState;
+    if !crate::testing::in_own_process("menus::tests::a_view_turned_on_the_canvas_moves_the_rotate_view_check") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let rows: Vec<CommandRef> = app.menus.bar.items().into_iter().filter(|it| it.command.id == "view.rotate").map(|it| it.command.clone()).collect();
+    let angle = |row: &CommandRef| row.params["angle"].as_f64().unwrap_or(0.0);
+    let turned = rows.iter().find(|row| angle(row) != 0.0).expect("Rotate View lists an angle other than 0").clone();
+    let checked = |app: &VectorcraftApp, row: &CommandRef| app.menus.states.get(row).and_then(CommandState::is_checked) == Some(true);
+    assert!(!checked(&app, &turned), "the view starts unturned");
+    app.view_mut().expect("a view").rotation = angle(&turned);
+    for _ in 0..2 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert!(checked(&app, &turned), "the angle the view is turned to is checked");
+}
+
+/// A font added to the fonts the whole process shares builds the menus again with no input, Type › Font then lists it,
+/// and the idle frames after that keep the menus.
+#[test]
+fn a_new_font_rebuilds_the_menus() {
+    const FAMILY: &str = "Menurebuild Sans";
+    if !crate::testing::in_own_process("menus::tests::a_new_font_rebuilds_the_menus") {
+        return;
+    }
+    let (mut app, ctx) = settled_app();
+    let lists =
+        |app: &VectorcraftApp| app.menus.bar.items().into_iter().any(|it| it.command.id == "text.setStyle" && it.command.params["font"] == FAMILY);
+    assert!(!lists(&app));
+    let font = vectorcraft_text::test_fonts::named_copy(false, (FAMILY, "Regular", "Version 1.000", "MenurebuildSans-Regular"));
+    let before = app.menus.rebuilds;
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1);
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(app.menus.rebuilds > before, "the new font rebuilds the menus");
+    assert!(lists(&app), "Type › Font lists {FAMILY}");
+    let after = app.menus.rebuilds;
+    for _ in 0..3 {
+        app_frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(app.menus.rebuilds, after, "idle frames keep the menus");
+}
+
+#[test]
 fn help_f1_opens_discover_without_a_document() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     let help = menu_nodes("Help");
@@ -239,6 +505,21 @@ fn help_f1_opens_discover_without_a_document() {
     assert!(crate::panel_docking::showing(&app.ui, "discover"));
 }
 
+/// In Standard Screen Mode Tab hides the panels, the toolbars and the Control bar, and the next Tab
+/// shows them again.
+#[test]
+fn a_second_tab_shows_what_the_first_hid() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(false));
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(crate::panel_docking::tab_hidden(&app));
+    assert_eq!(app.run("window.dock", json!({})).unwrap(), json!(true), "the second Tab shows what the first hid");
+    app_frame(&mut app, &ctx, vec![]);
+    assert!(!crate::panel_docking::tab_hidden(&app));
+}
+
 /// With the toolbars hidden by Tab, choosing a tool in Help, or a tool's link in a tutorial Help
 /// shows, marks nothing and the status bar says why.
 #[test]
@@ -250,18 +531,10 @@ fn discover_says_why_a_tool_cannot_be_marked() {
     }
     fn texts(ctx: &egui::Context, app: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
         let out = pass(ctx, app, events);
-        fn collect(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
-                _ => {}
-            }
-        }
-        let mut texts = vec![];
-        for c in &out.shapes {
-            collect(&c.shape, &mut texts);
-        }
-        texts
+        crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect()))
+            .collect()
     }
     fn click(ctx: &egui::Context, app: &mut VectorcraftApp, label: &str) {
         texts(ctx, app, vec![]);
@@ -291,7 +564,7 @@ fn discover_says_why_a_tool_cannot_be_marked() {
     // Tab hides the toolbars in the shell's next pass.
     app.run("window.dock", json!({})).unwrap();
     app_frame(&mut app, &ctx, vec![]);
-    assert!(craft::ui::shell::chrome_state(&ctx, egui::ViewportId::ROOT).hidden);
+    assert!(crate::panel_docking::tab_hidden(&app));
     let reason = app.run("learn.locateTool", json!({"tool": "rectangle"})).unwrap()["reason"].as_str().unwrap().to_string();
 
     let found = app.run("help.discover.search", json!({"query": "rectangle"})).unwrap();
@@ -371,7 +644,7 @@ fn menu_entry_shown_paths_keep_script_folder_names() {
     let items = vec![sub("Scripts", vec![sub("File", folder), cp("Other Script…", "ui.runScript", Value::Null)])];
     let mut out = vec![];
     crate::i18n::set_current(de);
-    flatten(&app, vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
+    flatten(&app, &super::command_shortcuts(&app), vec!["File".into()], vec![crate::i18n::t("File").into()], &items, &mut out);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let script = out.iter().find(|e| e.command.as_deref() == Some(crate::scripts_menu::COMMAND)).unwrap();
     assert_eq!(script.path, ["File", "Scripts", "File"]);
@@ -560,6 +833,7 @@ fn last_effect_dialog_and_view_toggles() {
         ("view.textThreads", "Hide Text Threads", "Show Text Threads"),
         ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator"),
         ("view.livePaintGaps", "Show Live Paint Gaps", "Hide Live Paint Gaps"),
+        ("view.curvatureComb", "Show Curvature Comb", "Hide Curvature Comb"),
         ("type.hiddenCharacters", "Show Hidden Characters", "Hide Hidden Characters"),
         ("view.template", "Hide Template", "Show Template"),
     ] {
@@ -1015,6 +1289,66 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app.run("file.new", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app
+}
+
+#[test]
+fn graph_menu_requires_a_live_graph_and_explicit_ids_still_work() {
+    let mut app = app_with_a_rectangle();
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let commands = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+    assert!(enabled(&app, "graph.design"));
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120})).unwrap();
+    let graph = vectorcraft_doc::NodeId(graph["id"].as_u64().unwrap());
+    let state = app.session.active().unwrap();
+    let member = state.doc.node(graph).unwrap().children().unwrap()[0].id;
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.set", json!({"ids": [member.0]})).unwrap();
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.none", json!({})).unwrap();
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    let data = app.session.execute("graph.setData", &json!({"id": graph.0})).unwrap();
+    assert!(data["csv"].is_string());
+    assert_eq!(app.session.active().unwrap().selection.objects, [rectangle]);
+}
+
+/// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
+#[test]
+fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
+    use crate::tests::panel_harness::Panel;
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut menu = Panel::new(app_with_a_rectangle(), draw);
+    menu.click("Edit");
+    assert!(menu.shows("Undo Rectangle"), "the Undo row names the step");
+    assert!(!menu.shows("Undo"), "no bare Undo row");
+    menu.click("Edit");
+    menu.app().run("edit.undo", json!({})).unwrap();
+    menu.click("Edit");
+    assert!(menu.shows("Redo Rectangle"), "the Redo row names the step");
+}
+
+/// The canvas context menu's Undo and Redo rows name the step, as the Edit menu's do.
+#[test]
+fn the_context_menu_names_the_undo_and_redo_step() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app_with_a_rectangle();
+    let labels = |app: &VectorcraftApp| {
+        let mut nodes = context_items(app);
+        crate::menus::shown_labels(app, &mut nodes);
+        command_rows(&nodes).into_iter().map(|(label, id, _)| (id.to_string(), label.to_string())).collect::<Vec<_>>()
+    };
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.undo".to_string(), "Undo Rectangle".to_string())), "{shown:?}");
+    app.run("edit.undo", json!({})).unwrap();
+    let shown = labels(&app);
+    assert!(shown.contains(&("edit.redo".to_string(), "Redo Rectangle".to_string())), "{shown:?}");
 }
 
 /// Edit › Undo and Edit › Redo name a step named after a style as the History panel lists it:

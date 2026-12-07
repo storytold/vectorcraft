@@ -134,11 +134,12 @@ fn cancelling_browser_place_releases_the_picked_file_buffers() {
         crate::file_asks::poll(&mut app);
         assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
         assert_eq!(app.place.picked.len(), 1);
+        let source = app.place.picked[0].0.clone();
         // Cancelling a replacement file picker leaves the existing Place selection usable.
         app.run("file.place", json!({})).unwrap();
         picker.cancel();
         crate::file_asks::poll(&mut app);
-        assert_eq!(app.place.picked[0].0, name);
+        assert_eq!(app.place.picked[0].0, source);
         dismiss(&mut app);
         crate::place::pump(&mut app, &ctx);
         assert!(app.place.picked.is_empty(), "a cancelled Place selection no longer owns file bytes");
@@ -210,7 +211,7 @@ fn an_old_place_ok_cannot_consume_a_newer_dialogs_browser_bytes() {
     assert_eq!(app.ui.status, "new selection", "the retired OK reports no stale error");
     assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
     assert_eq!(app.place.picked.len(), 1);
-    assert_eq!(app.place.picked[0].0, "new.png");
+    assert_eq!(app.place.picked[0].1.as_slice(), bytes.as_slice());
     assert!(app.session.active().unwrap().doc.layers[0].children().unwrap().is_empty());
     answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
     assert!(app.place.picked.is_empty());
@@ -234,7 +235,7 @@ fn an_old_place_cancellation_keeps_a_newer_dialogs_browser_bytes() {
     crate::place::pump(&mut app, &ctx);
     assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
     assert_eq!(app.place.picked.len(), 1, "the replacement owns only its own source bytes");
-    assert_eq!(app.place.picked[0].0, "new.png");
+    assert_eq!(app.place.picked[0].1.as_slice(), bytes.as_slice());
     answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
     assert!(app.place.picked.is_empty(), "confirmation transfers the bytes out of the dialog cache");
     assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1, "the newer file still places");
@@ -321,6 +322,187 @@ fn selected_image(app: &VectorcraftApp) -> vectorcraft_doc::Node {
     let n = st.doc.node(st.selection.objects[0]).unwrap().clone();
     assert!(matches!(n.kind, NodeKind::Image(_)), "{:?}", n.kind);
     n
+}
+
+/// Browser file names are labels, not unique source identities. Both the bytes and the cursor
+/// thumbnail must follow each selection through cycling, placement and discarding another file.
+#[test]
+fn browser_place_keeps_same_named_files_and_their_cursor_thumbnails_distinct() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let (a, b) = (png(8, 5, 72.0), png(3, 2, 72.0));
+    let load = |app: &mut VectorcraftApp| {
+        app.run("file.place", json!({})).unwrap();
+        picker.answer_contents(&[("same.png", &a), ("same.png", &b)]);
+        poll(app, &ctx);
+        assert_eq!(
+            fields(app)["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["same.png", "same.png"]
+        );
+        answer(app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+        assert_eq!(app.session.tool_options()["count"], 2);
+    };
+    let thumbnail = |app: &VectorcraftApp| {
+        let options = app.session.tool_options();
+        let (source, image) = app.place.cursor_thumbnail(&options).expect("the selected entry has its own thumbnail");
+        (source, image.size)
+    };
+    let placed = |app: &VectorcraftApp, size| {
+        let node = selected_image(app);
+        assert_eq!(node.name.as_deref(), Some("same.png"));
+        let NodeKind::Image(image) = node.kind else { panic!("Place selects the raster just placed") };
+        assert_eq!((image.width, image.height), size);
+    };
+    load(&mut app);
+    let first = thumbnail(&app);
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Right);
+    let second = thumbnail(&app);
+    assert_eq!((first.0, second.0), (0, 1));
+    assert_ne!(first.1, second.1, "the distinct image proportions have distinct thumbnails");
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Left);
+    click(&mut app);
+    placed(&app, (8, 5));
+    assert_eq!(thumbnail(&app), second, "removing the first entry must not shift the thumbnail identity");
+    click(&mut app);
+    placed(&app, (3, 2));
+
+    load(&mut app);
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Escape);
+    assert_eq!(thumbnail(&app), second, "discarding the first entry preserves the second thumbnail");
+    click(&mut app);
+    placed(&app, (3, 2));
+}
+
+/// Each browser selection places its own bytes, in selection order, with its original name.
+#[test]
+fn browser_place_keeps_same_named_file_bytes_in_order() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let (a, b) = (png(8, 5, 72.0), png(3, 2, 72.0));
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("same.png", &a), ("same.png", &b)]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    for size in [(8, 5), (3, 2)] {
+        click(&mut app);
+        let node = selected_image(&app);
+        assert_eq!(node.name.as_deref(), Some("same.png"));
+        let NodeKind::Image(image) = node.kind else { panic!("Place selects the raster just placed") };
+        assert_eq!((image.width, image.height), size);
+    }
+}
+
+/// Automation already supplies each file's bytes directly; the same names retain their order too.
+#[test]
+fn an_automated_place_queue_keeps_same_named_file_bytes_in_order() {
+    let mut app = app();
+    let (a, b) = (png(8, 5, 72.0), png(3, 2, 72.0));
+    app.run(
+        "file.place.queue",
+        json!({"link": false, "files": [
+            {"name": "same.png", "dataBase64": vectorcraft_format::base64_encode(&a)},
+            {"name": "same.png", "dataBase64": vectorcraft_format::base64_encode(&b)}
+        ]}),
+    )
+    .unwrap();
+    for size in [(8, 5), (3, 2)] {
+        click(&mut app);
+        let NodeKind::Image(image) = selected_image(&app).kind else { panic!("Place selects the raster just placed") };
+        assert_eq!((image.width, image.height), size);
+    }
+}
+
+/// The loaded place cursor shows its current file's thumbnail beside the pointer on the canvas and, for a load of
+/// several files, the files left of the load: `3/3`, `2/3` once one is placed, `1/3` once another is discarded. A load
+/// of one file shows no count, and nothing shows off the canvas or once the cursor is empty.
+#[test]
+fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer() {
+    let mut app = app();
+    let ctx = window(&app);
+    ctx.enable_accesskit();
+    let canvas = laid_out(&mut app, &ctx);
+    let pointer = canvas.center();
+    let load = |app: &mut VectorcraftApp, names: &[&str]| {
+        let data = vectorcraft_format::base64_encode(&png(8, 5, 72.0));
+        let files: Vec<Value> = names.iter().map(|name| json!({"name": name, "dataBase64": data})).collect();
+        app.run("file.place.queue", json!({"link": false, "files": files})).unwrap();
+    };
+    // The thumbnails named `name` and the counts (`n/m`) shown on the canvas in one frame with the pointer at `at`.
+    let shown = |app: &mut VectorcraftApp, at: Option<Pos2>, name: &str| -> (Vec<egui::Rect>, Vec<(String, egui::Rect)>) {
+        let event = at.map_or(egui::Event::PointerGone, egui::Event::PointerMoved);
+        let out = crate::testing::app_frame(app, &ctx, raw_input(vec![event], vec![], vec![]));
+        let nodes: Vec<(String, egui::accesskit::Role, egui::Rect)> = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+                let label = n.label()?.to_string();
+                canvas.intersects(rect).then_some((label, n.role(), rect))
+            })
+            .collect();
+        let thumbs = nodes.iter().filter(|(l, role, _)| l == name && *role == egui::accesskit::Role::Image).map(|n| n.2).collect();
+        let is_count =
+            |l: &str| l.split_once('/').is_some_and(|(a, b)| [a, b].iter().all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())));
+        let counts = nodes.into_iter().filter(|(l, ..)| is_count(l)).map(|(l, _, r)| (l, r)).collect();
+        (thumbs, counts)
+    };
+    // Beside the pointer: below and to the right of it, inside the canvas, the count under the thumbnail.
+    let beside = |thumbs: &[egui::Rect], counts: &[(String, egui::Rect)], want: Option<&str>| {
+        assert_eq!(thumbs.len(), 1, "one thumbnail: {thumbs:?}");
+        let thumb = thumbs[0];
+        assert!(thumb.min.x >= pointer.x && thumb.min.y >= pointer.y && canvas.contains_rect(thumb), "{thumb:?} beside {pointer:?} in {canvas:?}");
+        match want {
+            Some(want) => {
+                assert_eq!(counts.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), [want]);
+                let count = counts[0].1;
+                assert!(count.min.y >= thumb.max.y && canvas.contains_rect(count), "{count:?} under {thumb:?}");
+            }
+            None => assert!(counts.is_empty(), "{counts:?}"),
+        }
+    };
+
+    load(&mut app, &["first.png", "second.png", "third.png"]);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "first.png");
+    beside(&thumbs, &counts, Some("3/3"));
+    // At the canvas's bottom-right corner they go above and to the left of the pointer, inside the canvas.
+    let corner = canvas.max - vec2(1.0, 1.0);
+    let (thumbs, counts) = shown(&mut app, Some(corner), "first.png");
+    assert_eq!((thumbs.len(), counts.len()), (1, 1), "{thumbs:?} {counts:?}");
+    let both = thumbs[0].union(counts[0].1);
+    assert!(canvas.contains_rect(both) && both.max.x < corner.x && both.max.y < corner.y, "{both:?} beside {corner:?} in {canvas:?}");
+    // Off the canvas the cursor shows nothing.
+    let (thumbs, counts) = shown(&mut app, None, "first.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "{thumbs:?} {counts:?}");
+    click(&mut app);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "second.png");
+    beside(&thumbs, &counts, Some("2/3"));
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Escape);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "third.png");
+    beside(&thumbs, &counts, Some("1/3"));
+    click(&mut app);
+    assert_ne!(app.session.tool_id(), "place", "the last file placed ends the cursor");
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "third.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "{thumbs:?} {counts:?}");
+
+    // One file: its thumbnail, no count.
+    load(&mut app, &["only.png"]);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
+    beside(&thumbs, &counts, None);
+
+    // A press on the canvas dragged across it keeps the thumbnail, and dragged off the canvas shows nothing.
+    let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
+    let (thumbs, _) = shown(&mut app, Some(pointer + vec2(10.0, 10.0)), "only.png");
+    assert_eq!(thumbs.len(), 1, "dragged on the canvas: {thumbs:?}");
+    let outside = egui::pos2(pointer.x, canvas.min.y - 4.0);
+    assert!(outside.y > 0.0, "{canvas:?} leaves room above it");
+    let (thumbs, counts) = shown(&mut app, Some(outside), "only.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "dragged off the canvas: {thumbs:?} {counts:?}");
 }
 
 /// A tiny SVG document.
@@ -1231,6 +1413,71 @@ const LINE_DXF: &[u8] = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n
 /// Two pages: 100 × 100 and 300 × 100.
 fn two_pages() -> [PdfPage; 2] {
     [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(300.0, 100.0, "1 0 0 rg 0 0 30 30 re f")]
+}
+
+/// Same-named PDFs keep their own click size when their page options change it.
+#[test]
+fn browser_place_same_named_pdfs_keep_each_click_at_full_size() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let first = pdf(&two_pages(), None);
+    let second = pdf(&[PdfPage::new(200.0, 100.0, "0 g 0 0 20 10 re f"), PdfPage::new(400.0, 100.0, "0 g 0 0 40 10 re f")], None);
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("same.pdf", &first), ("same.pdf", &second)]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(true))]);
+    for (width, center) in [(300.0, 60.0), (400.0, 110.0)] {
+        click(&mut app);
+        assert_eq!(dialog_kind(&app).as_deref(), Some(PDF_IMPORT));
+        answer(&mut app, &[("page", json!(2))]);
+        let st = app.session.active().unwrap();
+        let bounds = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
+        assert_eq!((bounds.width().round(), bounds.center()), (width, vectorcraft_geom::Point::new(center, 60.0)));
+    }
+}
+
+/// A deliberate drag keeps its box even when it equals that source's queued dimensions.
+#[test]
+fn browser_place_same_named_pdfs_keep_an_exact_size_drag_box() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let first = pdf(&two_pages(), None);
+    let second = pdf(&[PdfPage::new(200.0, 100.0, "0 g 0 0 20 10 re f"), PdfPage::new(400.0, 100.0, "0 g 0 0 40 10 re f")], None);
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("same.pdf", &first), ("same.pdf", &second)]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(true))]);
+    cursor_gesture(&mut app, vectorcraft_tools::Mods::default(), (110.0, 110.0));
+    assert_eq!(dialog_kind(&app).as_deref(), Some(PDF_IMPORT));
+    answer(&mut app, &[("page", json!(2))]);
+    let st = app.session.active().unwrap();
+    let bounds = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
+    assert_eq!((bounds.width().round(), bounds.center()), (100.0, vectorcraft_geom::Point::new(60.0, 60.0)));
+}
+
+/// A locked PDF must not make a same-named unlocked PDF discard its deliberate drag size.
+#[test]
+fn browser_place_same_named_pdfs_keep_password_checks_separate() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let first = pdf(&two_pages(), None);
+    let locked = pdf(&two_pages(), Some("pw"));
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("same.pdf", &first), ("same.pdf", &locked)]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    // The unlocked file's 100-by-100 drag is deliberate. It is not the locked file's click.
+    cursor_gesture(&mut app, vectorcraft_tools::Mods::default(), (110.0, 110.0));
+    assert_eq!(dialog_kind(&app), None);
+    assert_eq!(selected_width(&app).round(), 100.0);
+    click(&mut app);
+    assert!(dialog_kind(&app).is_some(), "the other source still asks for its password");
+    answer(&mut app, &[("password", json!("pw"))]);
+    assert_eq!(dialog_kind(&app), None);
+    assert_eq!(selected_width(&app).round(), 100.0);
 }
 
 #[test]

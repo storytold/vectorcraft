@@ -22,6 +22,8 @@ pub struct NodeExtras {
     /// Index of the graph series this generated group belongs to. Axes, the legend and other
     /// children leave it unset, so a series named "Legend" or "Axes" is not mistaken for them.
     pub series_index: Option<u32>,
+    /// This object is a generated copy of a graph column or marker design.
+    pub graph_design_art: bool,
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
@@ -96,6 +98,9 @@ pub struct NodeExtras {
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
     pub image_quad: Option<Box<[Point; 4]>>,
+    /// Generated art object: the generator plug-in and parameters its group's children were drawn
+    /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
+    pub generated: Option<Box<crate::generated::GeneratedArt>>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -105,6 +110,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     wrap: None,
     graph: None,
     series_index: None,
+    graph_design_art: false,
     type_outlines: false,
     pixelated: false,
     shaper: None,
@@ -129,6 +135,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     warp_piece: false,
     clip_pieces: false,
     image_quad: None,
+    generated: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

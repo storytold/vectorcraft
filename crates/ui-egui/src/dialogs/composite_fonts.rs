@@ -149,7 +149,8 @@ pub struct CompositeFontsDialog {
     entry_mode: EntryMode,
     /// The index of the character picked in the set picked.
     picked_char: Option<usize>,
-    /// Show Sample's fields ([`sample::defaults`]).
+    /// Show Sample's fields ([`sample::defaults`]). Zoom previews menu choices and restores its opening
+    /// percentage on cancellation; a later automation edit takes precedence over that older gesture.
     sample: Map<String, Value>,
     /// The view settings of the Composite Font row's picker and of the Character Set row's.
     pickers: (PresetState<String>, PresetState<String>),
@@ -603,7 +604,7 @@ impl CompositeFontsDialog {
                             }
                         })
                         .cell_field(STYLE, style, move |out| {
-                            if let Some(style) = out.value().cloned() {
+                            if let Some(style) = out.events.committed().cloned() {
                                 edits.borrow_mut().push((at, PartEdit::Style(style)));
                             }
                         });
@@ -718,7 +719,7 @@ fn percent<'r>(list: ListRow<'r>, spec: &Percent, value: f64, at: usize, edits: 
     let Percent { column, label, range, edit } = spec;
     let (edit, field) = (*edit, NumberField::new(*label, Bind::given(Some(value))).range((*range).clone()).unit("%"));
     list.cell_field(column.clone(), field, move |out| {
-        if let Some(Some(v)) = out.edit.value().copied() {
+        if let Some(Some(v)) = out.edit.events.landed().copied() {
             edits.borrow_mut().push((at, edit(v)));
         }
     })

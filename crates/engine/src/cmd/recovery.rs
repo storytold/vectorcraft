@@ -409,7 +409,7 @@ impl FolderStore {
     /// names that file.
     pub(crate) fn take(file: std::fs::File, path: &std::path::Path) -> std::result::Result<Lock, String> {
         match file.try_lock() {
-            Ok(()) if Self::still_named(&file, path) => Ok(Lock::Held(Box::new(file))),
+            Ok(()) if Self::still_named(&file, path) => Ok(Lock::Held(Box::new(crate::store::LockedFile::new(file)))),
             Ok(()) | Err(std::fs::TryLockError::WouldBlock) => Ok(Lock::Busy),
             // The lock file was removed meanwhile, and locking it failed instead.
             Err(std::fs::TryLockError::Error(_)) if !Self::still_named(&file, path) => Ok(Lock::Busy),
@@ -419,8 +419,9 @@ impl FolderStore {
 
     /// Does `path` still name `file`? On Unix the two must be the same file (device and inode); on
     /// Windows they must be the same file (volume serial number and file index); elsewhere `path`
-    /// must exist. When either file can't be read, it does not.
-    fn still_named(file: &std::fs::File, path: &std::path::Path) -> bool {
+    /// must exist. A link at `path` is not followed, so it names the link and not `file`. When
+    /// either file can't be read, it does not.
+    pub(crate) fn still_named(file: &std::fs::File, path: &std::path::Path) -> bool {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -431,8 +432,19 @@ impl FolderStore {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself rather than its target, and
+            // FILE_FLAG_BACKUP_SEMANTICS lets a folder be opened, as `same_file::Handle::from_path`
+            // opens one.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
             let opened = file.try_clone().and_then(same_file::Handle::from_file);
-            match (opened, same_file::Handle::from_path(path)) {
+            let named = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .and_then(same_file::Handle::from_file);
+            match (opened, named) {
                 (Ok(a), Ok(b)) => a == b,
                 _ => false,
             }
@@ -498,7 +510,9 @@ impl RecoveryStore for FolderStore {
         Self::lock_area(&dir)
     }
     fn still_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
-        let (Some(file), Ok(dir)) = (hold.downcast_ref::<std::fs::File>(), self.area(area)) else { return true };
+        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+            return true;
+        };
         let path = dir.join(LOCK_FILE);
         // Only a lock file or folder that is gone, or another one in its place, ends the hold. One
         // that can't be read now (a network folder that doesn't answer) still counts as held.
@@ -1183,6 +1197,7 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
         let plan = SavePlan {
             mode: SaveMode::Copy,
             path: st.path.clone(),
+            path_given: false,
             format: native,
             options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false))]),
             name: format!("{file}{DOC_EXT}"),

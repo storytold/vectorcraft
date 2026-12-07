@@ -1,0 +1,473 @@
+use std::sync::Arc;
+
+use kurbo::{Affine, BezPath, Point, Rect};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
+use vectorcraft_geom::{Anchor, FillRule, PathData, SubPath, shapes};
+
+use super::*;
+
+fn node(id: u64, kind: NodeKind) -> Node {
+    Node::new(NodeId(id), kind)
+}
+
+fn path_node(id: u64, path: PathData) -> Node {
+    node(id, NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false })
+}
+
+/// A polyline through `pts` (points), closed or open.
+fn poly(id: u64, pts: &[(f64, f64)], closed: bool) -> Node {
+    let anchors = pts.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    path_node(id, PathData::single(SubPath::new(anchors, closed)))
+}
+
+fn square(id: u64, x: f64, y: f64, side: f64) -> Node {
+    poly(id, &[(x, y), (x + side, y), (x + side, y + side), (x, y + side)], true)
+}
+
+fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+    (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+}
+
+fn first_points(paths: &[craft_plotter::Path]) -> Vec<(f64, f64)> {
+    paths.iter().map(|p| p[0]).collect()
+}
+
+#[test]
+fn paths_inside_groups_and_compound_paths_are_collected_and_other_kinds_are_named() {
+    let compound = node(
+        3,
+        NodeKind::Compound { children: vec![Arc::new(square(4, 0.0, 0.0, 10.0)), Arc::new(square(5, 2.0, 2.0, 4.0))], rule: FillRule::EvenOdd },
+    );
+    let mut hidden = square(6, 50.0, 50.0, 10.0);
+    hidden.visible = false;
+    let guide = node(
+        7,
+        NodeKind::Path { path: shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), rule: FillRule::NonZero, live: None, clipping: false, guide: true },
+    );
+    let symbol = node(8, NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    let group = Node::group(NodeId(2), vec![Arc::new(compound), Arc::new(hidden), Arc::new(guide), Arc::new(symbol)]);
+    let open = poly(9, &[(100.0, 0.0), (110.0, 0.0)], false);
+    let design = collect(&[&group, &open], 0.1).unwrap();
+    // The compound's two squares, in paint order, then the open path; closed paths end where they start.
+    assert_eq!(design.paths.len(), 3);
+    assert_eq!(design.paths[0].first(), design.paths[0].last());
+    assert_eq!(design.paths[1][0], Point::new(2.0, 2.0));
+    assert_eq!(design.paths[2], vec![Point::new(100.0, 0.0), Point::new(110.0, 0.0)]);
+    assert_eq!(design.warnings.len(), 1);
+    assert!(design.warnings[0].starts_with("symbols"), "{:?}", design.warnings);
+
+    let symbol = node(10, NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::IDENTITY });
+    assert_eq!(collect(&[&symbol], 0.1), Err(Error::NothingToCut));
+
+    // A clip group is cut whole, with a warning.
+    let clip = node(11, NodeKind::Group { children: vec![Arc::new(square(12, 0.0, 0.0, 10.0)), Arc::new(square(13, 5.0, 5.0, 20.0))], clip: true });
+    let design = collect(&[&clip], 0.1).unwrap();
+    assert_eq!(design.paths.len(), 2);
+    assert!(design.warnings.iter().any(|w| w.starts_with("clipping masks")), "{:?}", design.warnings);
+
+    // A compound shape is cut as its own paths, with a warning; a plain group has none.
+    let mut shape = Node::group(NodeId(18), vec![Arc::new(square(19, 0.0, 0.0, 10.0)), Arc::new(square(20, 5.0, 5.0, 10.0))]);
+    assert!(collect(&[&shape], 0.1).unwrap().warnings.is_empty());
+    shape.extras_mut().compound_shape = true;
+    let design = collect(&[&shape], 0.1).unwrap();
+    assert_eq!(design.paths.len(), 2);
+    assert!(design.warnings.iter().any(|w| w.starts_with("compound shapes")), "{:?}", design.warnings);
+
+    // A path with a live effect is cut along its own line, with a warning; a hidden effect counts for nothing.
+    let mut roughened = square(14, 0.0, 0.0, 10.0);
+    let effect = |visible| vectorcraft_doc::Effect { id: "distort.roughen".into(), params: serde_json::Value::Null, visible };
+    roughened.appearance = vectorcraft_doc::Appearance { effects: vec![effect(false)], ..Default::default() }.into();
+    assert!(collect(&[&roughened], 0.1).unwrap().warnings.is_empty());
+    roughened.appearance = vectorcraft_doc::Appearance { effects: vec![effect(true)], ..Default::default() }.into();
+    let design = collect(&[&roughened], 0.1).unwrap();
+    assert_eq!(design.paths.len(), 1);
+    assert!(design.warnings.iter().any(|w| w.starts_with("effects")), "{:?}", design.warnings);
+
+    // An enabled opacity mask leaves the path whole, with one warning for all masked paths.
+    let mut masked = square(15, 0.0, 0.0, 10.0);
+    let mut mask = vectorcraft_doc::OpacityMask::new(square(16, 2.0, 2.0, 4.0), true);
+    masked.extras_mut().mask = Some(Box::new(mask.clone()));
+    let mut other_masked = square(17, 20.0, 0.0, 10.0);
+    other_masked.extras_mut().mask = Some(Box::new(mask.clone()));
+    let design = collect(&[&masked, &other_masked], 0.1).unwrap();
+    assert_eq!(design.paths, collect(&[&square(15, 0.0, 0.0, 10.0), &square(17, 20.0, 0.0, 10.0)], 0.1).unwrap().paths);
+    assert_eq!(design.warnings.len(), 1);
+    assert!(design.warnings[0].starts_with("opacity masks"), "{:?}", design.warnings);
+    mask.disabled = true;
+    masked.extras_mut().mask = Some(Box::new(mask));
+    assert!(collect(&[&masked], 0.1).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn flattening_stops_once_the_points_pass_the_budget() {
+    let circle = shapes::ellipse(Rect::new(0.0, 0.0, 1000.0, 1000.0)).to_bezpath();
+    let lines = collect::flatten(&circle, 0.01, usize::MAX).unwrap();
+    let all = lines[0].len();
+    assert!(all > 100, "{all}");
+    assert_eq!(collect::flatten(&circle, 0.01, all).map(|l| l[0].len()), Ok(all));
+    assert_eq!(collect::flatten(&circle, 0.01, 50), Err(Error::TooManyPoints));
+}
+
+#[test]
+fn flattening_refuses_a_curve_too_fine_for_the_budget_before_flattening_it() {
+    // Flattening either curve within this tolerance would take more than 10^150 steps.
+    let circle = shapes::ellipse(Rect::new(0.0, 0.0, 1000.0, 1000.0)).to_bezpath();
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((500.0, 1000.0), (1000.0, 0.0));
+    for curve in [circle, quad] {
+        assert_eq!(collect::flatten(&curve, f64::MIN_POSITIVE, craft_plotter::MAX_POINTS), Err(Error::TooManyPoints));
+    }
+}
+
+#[test]
+fn a_straight_curve_is_not_charged_for_moves_the_flattener_does_not_make() {
+    // A cubic along a line, its parameter running unevenly: flattened, it is its two ends. At
+    // 0.005 mm on the media and a scale of 100, its second derivative alone suggests some 1,600
+    // moves, far past what two points left allow.
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((0.0, 0.0), (512.0, 0.0), (1536.0, 0.0));
+    let tolerance = 0.005 / (MM_PER_PT * 100.0);
+    assert_eq!(collect::flatten(&cubic, tolerance, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(1536.0, 0.0)]]));
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((1500.0, 0.0), (1536.0, 0.0));
+    assert_eq!(collect::flatten(&quad, tolerance, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(1536.0, 0.0)]]));
+}
+
+#[test]
+fn a_straight_curve_that_turns_back_is_traced_to_where_it_turns() {
+    // Along the x axis out past 76 and back to 10, and out to 50 and back to the start.
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((100.0, 0.0), (100.0, 0.0), (10.0, 0.0));
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((100.0, 0.0), (0.0, 0.0));
+    for bez in [cubic, quad] {
+        let seg = bez.segments().next().unwrap();
+        let farthest = (0..=10_000).map(|i| kurbo::ParamCurve::eval(&seg, f64::from(i) / 10_000.0).x).fold(f64::MIN, f64::max);
+        assert!(farthest > 50.0 - 1e-9, "{farthest}");
+        let lines = collect::flatten(&bez, 0.01, usize::MAX).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let reach = lines[0].iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!((reach - farthest).abs() < 0.01, "{reach} {farthest} {lines:?}");
+        assert!(lines[0].iter().all(|p| p.y == 0.0), "{lines:?}");
+        assert_eq!(lines[0].last(), Some(&kurbo::ParamCurve::end(&seg)));
+    }
+}
+
+#[test]
+fn a_single_point_left_out_does_not_count_against_the_budget() {
+    let mut open = BezPath::new();
+    open.move_to((0.0, 0.0));
+    open.line_to((10.0, 0.0));
+    open.move_to((20.0, 0.0));
+    let mut closed = open.clone();
+    closed.close_path();
+    for bez in [open, closed] {
+        assert_eq!(collect::flatten(&bez, 0.1, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0)]]));
+    }
+}
+
+#[test]
+fn collect_refuses_a_tolerance_that_is_not_a_positive_number() {
+    let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    assert!(collect(&[&circle], 0.1).is_ok());
+    // Zero last: without the check it asks the flattener for an unbounded number of points.
+    for tolerance in [-0.1, f64::NAN, f64::INFINITY, 0.0] {
+        assert!(matches!(collect(&[&circle], tolerance), Err(Error::Invalid(_))), "{tolerance}");
+    }
+}
+
+#[test]
+fn inner_paths_are_cut_first_and_then_the_nearest_path_next() {
+    // Paint order: the far square, the outer square, the near square, the square inside the outer one.
+    let far = square(1, 300.0, 0.0, 20.0);
+    let outer = square(2, 0.0, 0.0, 100.0);
+    let near_one = square(3, 150.0, 0.0, 20.0);
+    let inner = square(4, 40.0, 40.0, 20.0);
+    let plan = plan(&[&far, &outer, &near_one, &inner], &Options::default()).unwrap();
+    let mm = |x: f64, y: f64| (x * MM_PER_PT, y * MM_PER_PT);
+    let starts = first_points(&plan.toolpaths);
+    // The outer square starts nearest the origin, but waits for the square inside it.
+    let expected = [mm(40.0, 40.0), mm(0.0, 0.0), mm(150.0, 0.0), mm(300.0, 0.0)];
+    assert_eq!(starts.len(), expected.len());
+    for (got, want) in starts.iter().zip(expected) {
+        assert!(near(*got, want), "{starts:?}");
+    }
+    assert_eq!(plan.path_count, 4);
+    let [from, to] = plan.opening_move(Language::Gpgl).unwrap();
+    assert!(near(from, (0.0, 0.0)) && near(to, mm(40.0, 40.0)));
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+}
+
+#[test]
+fn an_open_path_is_cut_from_its_nearer_end() {
+    // Laid out at the media's corner, the line runs from 190 pt right of the origin back to it.
+    let line = poly(1, &[(200.0, 10.0), (10.0, 10.0)], false);
+    let plan = plan(&[&line], &Options::default()).unwrap();
+    assert!(near(plan.toolpaths[0][0], (0.0, 0.0)), "{:?}", plan.toolpaths);
+    assert!(near(plan.toolpaths[0][1], (190.0 * MM_PER_PT, 0.0)), "{:?}", plan.toolpaths);
+}
+
+#[test]
+fn curves_are_flattened_within_the_tolerance_on_the_media() {
+    // A circle of 72 pt radius (25.4 mm), cut at twice its size: 50.8 mm on the media.
+    let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 144.0, 144.0)));
+    let options = Options { layout: Layout { scale: 2.0, position_mm: (10.0, 10.0), ..Layout::default() }, ..Options::default() };
+    let plan = plan(&[&circle], &options).unwrap();
+    let (center, r) = ((60.8, 60.8), 50.8);
+    let radius = |p: (f64, f64)| (p.0 - center.0).hypot(p.1 - center.1);
+    // The four-curve circle lies within 0.03% of its radius of the true one.
+    let curve_error = r * 3e-4;
+    let points = &plan.toolpaths[0];
+    assert!(points.len() > 16, "{}", points.len());
+    for w in points.windows(2) {
+        assert!((radius(w[0]) - r).abs() <= curve_error, "{:?} is off the curve", w[0]);
+        let mid = ((w[0].0 + w[1].0) / 2.0, (w[0].1 + w[1].1) / 2.0);
+        assert!(r - radius(mid) <= options.tolerance_mm + curve_error, "a chord strays {} mm from the curve", r - radius(mid));
+    }
+}
+
+#[test]
+fn the_layout_scales_mirrors_turns_and_places_the_design() {
+    // A right angle: 25.4 mm across, then 12.7 mm down.
+    let pts = vec![vec![Point::new(0.0, 0.0), Point::new(72.0, 0.0), Point::new(72.0, 36.0)]];
+    let laid = |layout: Layout| layout.place(&pts).unwrap();
+    let check = |layout: Layout, want: [(f64, f64); 3]| {
+        let placed = laid(layout);
+        for (got, want) in placed.paths[0].iter().zip(want) {
+            assert!(near(*got, want), "{layout:?}: {:?}", placed.paths[0]);
+        }
+        // The first copy maps back onto the art.
+        let back = placed.to_document * Point::new(placed.paths[0][1].0, placed.paths[0][1].1);
+        assert!((back - Point::new(72.0, 0.0)).hypot() < 1e-9, "{layout:?}: {back:?}");
+    };
+    check(Layout::default(), [(0.0, 0.0), (25.4, 0.0), (25.4, 12.7)]);
+    check(Layout { scale: 2.0, mirror_horizontal: true, position_mm: (10.0, 20.0), ..Layout::default() }, [(60.8, 20.0), (10.0, 20.0), (10.0, 45.4)]);
+    check(Layout { mirror_vertical: true, ..Layout::default() }, [(0.0, 12.7), (25.4, 12.7), (25.4, 0.0)]);
+    // Clockwise on the media: the edge that ran right runs down.
+    check(Layout { rotation_deg: 90.0, ..Layout::default() }, [(12.7, 0.0), (12.7, 25.4), (0.0, 25.4)]);
+    check(Layout { origin: Origin::Center, position_mm: (100.0, 100.0), ..Layout::default() }, [(87.3, 93.65), (112.7, 93.65), (112.7, 106.35)]);
+}
+
+#[test]
+fn copies_follow_in_rows_of_the_given_columns() {
+    let pts = vec![vec![Point::new(0.0, 0.0), Point::new(72.0, 0.0), Point::new(72.0, 72.0)]];
+    let placed = Layout { copies: 3, columns: 2, spacing_mm: 5.0, position_mm: (1.0, 2.0), ..Layout::default() }.place(&pts).unwrap();
+    let starts = first_points(&placed.paths);
+    let want = [(1.0, 2.0), (31.4, 2.0), (1.0, 32.4)];
+    assert_eq!(starts.len(), 3);
+    for (got, want) in starts.iter().zip(want) {
+        assert!(near(*got, want), "{starts:?}");
+    }
+    // Without columns every copy is in one row.
+    let placed = Layout { copies: 3, ..Layout::default() }.place(&pts).unwrap();
+    assert_eq!(placed.paths.len(), 3);
+    assert!(placed.paths.iter().all(|p| p[0].1.abs() < 1e-9), "{:?}", first_points(&placed.paths));
+}
+
+#[test]
+fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first() {
+    // 400 small squares in a row, painted right to left, then a ring around the first of them.
+    let mut paths: Vec<craft_plotter::Path> = (0..400)
+        .rev()
+        .map(|i| {
+            let x = 20.0 + f64::from(i) * 10.0;
+            vec![(x, 20.0), (x + 5.0, 20.0), (x + 5.0, 25.0), (x, 25.0), (x, 20.0)]
+        })
+        .collect();
+    paths.push(vec![(10.0, 10.0), (35.0, 10.0), (35.0, 35.0), (10.0, 35.0), (10.0, 10.0)]);
+    let (ordered, warning) = order(paths.clone());
+    assert_eq!(warning, Some(order::UNSORTED));
+    assert_eq!(ordered.len(), paths.len());
+    let at = |start: (f64, f64)| ordered.iter().position(|p| p[0] == start).unwrap();
+    assert!(at((20.0, 20.0)) < at((10.0, 10.0)), "the square inside the ring is cut before it");
+    // The nearest-first picks start at the near end of the row and run out before the far end;
+    // from there the rest keep paint order, right to left.
+    let far = at((20.0 + 399.0 * 10.0, 20.0));
+    assert!(far > 0 && ordered[0][0] == (20.0, 20.0), "{:?}", &ordered[..3]);
+    assert!(far < ordered.len() / 2, "the far end is cut at {far} of {}", ordered.len());
+    // test-lint: allow all-unguarded the asserts above leave more than 200 paths from `far` on
+    assert!(ordered[far..].windows(2).all(|w| w[1][0].0 < w[0][0].0), "the rest keep paint order");
+}
+
+#[test]
+fn passes_are_traced_and_measured() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let options = Options { passes: 2, ..Options::default() };
+    let plan = plan(&[&line], &options).unwrap();
+    assert_eq!(plan.path_count, 1);
+    assert_eq!(plan.toolpaths.len(), 2);
+    assert!((plan.cut_length_mm - 50.8).abs() < 1e-9, "{}", plan.cut_length_mm);
+    // The second pass travels back from the end to the start.
+    assert!((plan.travel_length_mm - 25.4).abs() < 1e-9, "{}", plan.travel_length_mm);
+    assert!((plan.estimated_seconds(10.0, Language::Hpgl) - 7.62).abs() < 1e-9);
+}
+
+#[test]
+fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
+    // 25.4 mm right, then 25.4 mm down, placed 5 mm from the left edge and 8 mm from the top.
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let options = Options { layout: Layout { position_mm: (5.0, 8.0), ..Layout::default() }, ..Options::default() };
+    let mut plan = plan(&[&corner], &options).unwrap();
+    // Offsets and an end feed the program writes into the park, so the reading must take them off.
+    (plan.job.origin_right_mm, plan.job.origin_down_mm, plan.job.end_feed_mm) = (2.0, 3.0, 4.0);
+    let end = *plan.toolpaths.last().unwrap().last().unwrap();
+    // HP-GL lifts the head where the cut ends.
+    assert_eq!(plan.closing_move(Language::Hpgl), None);
+    let hpgl = plan.travel_in(Language::Hpgl);
+    assert_eq!(hpgl[1..], plan.travel[..]);
+    // GP-GL's last command moves the head to `M<down>,<right>`, in 0.1 mm steps from the offsets.
+    let program = encode(&plan, Language::Gpgl).unwrap().0;
+    let last = program.split(|&b| b == 0x03).rfind(|c| !c.is_empty()).unwrap();
+    let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
+    let (down, right) = last.split_once(',').unwrap();
+    let parked = (right.parse::<f64>().unwrap() / 10.0 - 2.0, down.parse::<f64>().unwrap() / 10.0 - 3.0);
+    let [from, to] = plan.closing_move(Language::Gpgl).unwrap();
+    assert!(near(from, end), "{from:?} {end:?}");
+    assert!(near(to, parked), "{to:?} {parked:?}");
+    let travel = plan.travel_in(Language::Gpgl);
+    assert_eq!(travel[1..=plan.travel.len()], plan.travel[..]);
+    assert_eq!(travel.len(), plan.travel.len() + 2);
+    let closing = dist(from, to);
+    assert!(closing > 0.0);
+    let opening = |l: Language| plan.opening_move(l).map_or(0.0, |[a, b]| dist(a, b));
+    assert!((plan.travel_length_in(Language::Gpgl) - opening(Language::Gpgl) - plan.travel_length_mm - closing).abs() < 1e-9);
+    let more = opening(Language::Gpgl) + closing - opening(Language::Hpgl);
+    assert!((plan.estimated_seconds(10.0, Language::Gpgl) - plan.estimated_seconds(10.0, Language::Hpgl) - more / 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn travel_starts_where_each_program_starts_the_head() {
+    // A square at the media's top-left corner, on media 1,000 mm long: HP-GL's origin is 1,000 mm
+    // below it.
+    let square = square(1, 0.0, 0.0, 72.0);
+    let options = Options { limits: Limits { media_length_mm: Some(1000.0), ..Limits::default() }, ..Options::default() };
+    let mut plan = plan(&[&square], &options).unwrap();
+    (plan.job.origin_right_mm, plan.job.origin_down_mm) = (2.0, 3.0);
+    let first = plan.toolpaths[0][0];
+    // The first command after the set-up moves the head up from the program's origin, in the
+    // language's units, which the first travel move must match.
+    let first_move = |language: Language, units_per_mm: f64| {
+        let program = String::from_utf8(encode(&plan, language).unwrap().0).unwrap();
+        let coords = program.split(['\n', '\x03']).find_map(|c| c.strip_prefix("PU").or_else(|| c.strip_prefix('M'))).unwrap();
+        let (a, b) = coords.trim_end_matches(';').split_once(',').unwrap();
+        a.parse::<f64>().unwrap().hypot(b.parse::<f64>().unwrap()) / units_per_mm
+    };
+    for (language, units_per_mm) in [(Language::Hpgl, 40.0), (Language::Gpgl, 10.0)] {
+        let [from, to] = plan.opening_move(language).unwrap();
+        assert!(near(to, first), "{language:?} {to:?} {first:?}");
+        assert_eq!(plan.travel_in(language)[0], [from, to]);
+        let program = first_move(language, units_per_mm);
+        assert!((dist(from, to) - program).abs() < 1e-9, "{language:?} {from:?} {program}");
+    }
+    assert!((dist(plan.opening_move(Language::Hpgl).unwrap()[0], first) - 1000.0).abs() < 1e-9);
+}
+
+#[test]
+fn export_writes_the_program_in_each_language() {
+    // 25.4 mm right, then 25.4 mm down.
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let plan = plan(&[&corner], &Options::default()).unwrap();
+    // HP-GL: 40 units to the millimeter, y up from the cut's bottom edge.
+    assert_eq!(encode(&plan, Language::Hpgl).unwrap().0, b"IN;\nSP1;\nPU0,1016;\nPD1016,1016,1016,0;\nPU;\nSP0;\n".to_vec());
+    // GP-GL: feed first, 0.1 mm steps, ETX after each command, parked below the cut.
+    assert_eq!(encode(&plan, Language::Gpgl).unwrap().0, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
+    // With the media's length, HP-GL's y is measured up from the media's bottom edge, so the
+    // layout's distance from the top is kept.
+    let placed = |y: f64| {
+        let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
+        let options = Options { layout: Layout { position_mm: (0.0, y), ..Layout::default() }, limits, ..Options::default() };
+        encode(&super::plan(&[&corner], &options).unwrap(), Language::Hpgl).unwrap().0
+    };
+    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU0,3600;\nPD1016,3600,1016,2584;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU0,3200;\nPD1016,3200,1016,2184;\nPU;\nSP0;\n".to_vec());
+}
+
+#[test]
+fn hpgl_warns_once_about_coordinates_past_the_classic_range() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let options = Options { layout: Layout { position_mm: (1000.0, 0.0), ..Layout::default() }, ..Options::default() };
+    let far = plan(&[&line], &options).unwrap();
+    let (bytes, warnings) = encode(&far, Language::Hpgl).unwrap();
+    assert!(String::from_utf8(bytes).unwrap().contains("PU40000,0;"));
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("older HP-GL devices may not read"), "{warnings:?}");
+    assert!(encode(&far, Language::Gpgl).unwrap().1.is_empty());
+
+    let near = plan(&[&line], &Options::default()).unwrap();
+    assert!(encode(&near, Language::Hpgl).unwrap().1.is_empty());
+
+    // The media's length can put the written y coordinates past the range even for a small cut.
+    let options = Options { limits: Limits { media_length_mm: Some(1000.0), ..Limits::default() }, ..Options::default() };
+    let long_media = plan(&[&line], &options).unwrap();
+    assert_eq!(encode(&long_media, Language::Hpgl).unwrap().1, warnings);
+}
+
+#[test]
+fn settings_outside_their_ranges_are_refused() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let refused = |o: Options| matches!(plan(&[&sq], &o), Err(Error::Invalid(_)));
+    let layout = |l: Layout| Options { layout: l, ..Options::default() };
+    assert!(refused(Options { tolerance_mm: 0.0, ..Options::default() }));
+    assert!(refused(Options { tolerance_mm: f64::NAN, ..Options::default() }));
+    assert!(refused(Options { passes: 0, ..Options::default() }));
+    assert!(refused(Options { passes: 11, ..Options::default() }));
+    assert!(refused(Options { overcut_mm: 2.5, ..Options::default() }));
+    assert!(refused(layout(Layout { scale: 0.0, ..Layout::default() })));
+    assert!(refused(layout(Layout { rotation_deg: f64::INFINITY, ..Layout::default() })));
+    assert!(refused(layout(Layout { position_mm: (f64::NAN, 0.0), ..Layout::default() })));
+    assert!(refused(layout(Layout { copies: 0, ..Layout::default() })));
+    assert!(refused(layout(Layout { columns: 1001, copies: 2, ..Layout::default() })));
+    assert!(refused(layout(Layout { spacing_mm: -1.0, ..Layout::default() })));
+    assert!(refused(Options { limits: Limits { media_width_mm: Some(0.0), ..Limits::default() }, ..Options::default() }));
+    assert!(refused(Options { limits: Limits { max_passes: Some(0), ..Limits::default() }, ..Options::default() }));
+    // The edges of each range are taken (away from the media's edge, which the overcut would cross).
+    let away = Layout { position_mm: (5.0, 5.0), ..Layout::default() };
+    assert!(plan(&[&sq], &Options { passes: 10, overcut_mm: 2.0, tolerance_mm: 0.005, layout: away, ..Options::default() }).is_ok());
+}
+
+#[test]
+fn a_layout_past_the_machine_limits_is_refused() {
+    // 25.4 mm square.
+    let sq = square(1, 0.0, 0.0, 72.0);
+    let with = |limits: Limits, layout: Layout| plan(&[&sq], &Options { limits, layout, ..Options::default() });
+    let width = |w: f64| Limits { media_width_mm: Some(w), ..Limits::default() };
+    assert!(with(width(25.4), Layout::default()).is_ok());
+    assert!(matches!(with(width(25.0), Layout::default()), Err(Error::PastLimits(_))));
+    assert!(matches!(with(width(30.0), Layout { position_mm: (5.0, 0.0), ..Layout::default() }), Err(Error::PastLimits(_))));
+    let length = Limits { media_length_mm: Some(40.0), ..Limits::default() };
+    assert!(matches!(with(length, Layout { copies: 2, columns: 1, ..Layout::default() }), Err(Error::PastLimits(_))));
+    assert!(matches!(with(Limits::default(), Layout { position_mm: (-1.0, 0.0), ..Layout::default() }), Err(Error::PastLimits(_))));
+    // The overcut counts: it reaches 1 mm past the square's corners.
+    let overcut = Options { overcut_mm: 1.0, limits: width(25.4), ..Options::default() };
+    assert!(matches!(plan(&[&sq], &overcut), Err(Error::PastLimits(_))));
+    let passes = Options { passes: 3, limits: Limits { max_passes: Some(2), ..Limits::default() }, ..Options::default() };
+    assert!(matches!(plan(&[&sq], &passes), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
+    let pt = |mm: f64| mm / MM_PER_PT;
+    let across = |mm: f64| poly(1, &[(0.0, 0.0), (pt(mm), 0.0)], false);
+    let along = |mm: f64| poly(1, &[(0.0, 0.0), (0.0, pt(mm))], false);
+    let export = |line: &Node, limits: Limits, language: Language| {
+        let plan = plan(&[line], &Options { limits, ..Options::default() }).unwrap();
+        encode(&plan, language).map(|_| ())
+    };
+    let width = |w: f64| Limits { media_width_mm: Some(w), ..Limits::default() };
+    let length = |l: f64| Limits { media_length_mm: Some(l), ..Limits::default() };
+    // GP-GL rounds 1.06 mm to 1.1 mm and 1.04 mm to 1.0 mm.
+    assert!(matches!(export(&across(1.06), width(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.04), width(1.04), Language::Gpgl).is_ok());
+    assert!(matches!(export(&along(1.06), length(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
+    assert!(export(&along(1.04), length(1.04), Language::Gpgl).is_ok());
+    // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
+    assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
+    assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
+    // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
+    assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
+}

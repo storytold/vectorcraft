@@ -719,6 +719,8 @@ pub(crate) fn shape_runs(
         if rr.start >= range.end {
             break;
         }
+        #[cfg(test)]
+        crate::layout::count_paragraph_run();
         let a = rr.start.max(range.start);
         let b = rr.end.min(range.end);
         if a >= b || text.get(a..b).is_none() {
@@ -1380,11 +1382,11 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         && ligatures_suppressed_by(*tracking) == ligatures_suppressed_by(b.tracking)
 }
 
-/// The characters of a grapheme cluster that need a glyph of their own, in the numeral system
+/// The characters of the text that need a glyph of their own, in the numeral system
 /// `digits`: not what the layout handles itself (tab, line and paragraph breaks), joiners or
 /// variation selectors.
-fn drawn_chars(cluster: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
-    craft::font_catalog::drawable_characters(cluster, move |c| digits.map(c))
+pub fn drawn_chars(text: &str, digits: Digits) -> impl Iterator<Item = char> + '_ {
+    craft::font_catalog::drawable_characters(text, move |c| digits.map(c))
 }
 
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
@@ -1572,6 +1574,8 @@ fn is_mark(c: char) -> bool {
 fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFeatures, out: &mut Vec<SGlyph>) {
     let Segment { db, range, runs, source_runs, st, face, small, level } = seg;
     let (range, small) = (range.clone(), *small);
+    #[cfg(test)]
+    crate::layout::count_layout_work(range.len());
     // The source runs the segment's bytes lie in (a span can hold many segments).
     let span = runs.get(source_runs.clone()).unwrap_or_default();
     let first = span.partition_point(|(r, _)| r.end <= range.start);

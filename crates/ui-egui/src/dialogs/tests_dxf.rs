@@ -1,4 +1,4 @@
-//! Export As → DXF Options, and DWG listed as unavailable, drawn headlessly.
+//! Export As → DXF Options and DWG Options, drawn headlessly.
 
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue};
 use serde_json::json;
@@ -152,6 +152,29 @@ fn include_placed_images_and_fill_hatches_follow_the_preset_and_a_change_shows_c
 }
 
 #[test]
+fn always_export_group_as_block_reference_writes_an_insert_and_stays_through_a_preset() {
+    let (mut app, written) = app(1);
+    app.run("object.group", json!({})).unwrap();
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();
+    frame(&mut app);
+    assert_eq!(fields(&app).bool("groupBlocks"), Some(false), "off by default");
+    set(&mut app, "groupBlocks", json!(true));
+    // A preset sets the fields it sets and leaves this one as it is.
+    set(&mut app, "dxfPreset", json!("cnc"));
+    frame(&mut app);
+    assert_eq!((show(&fields(&app), "dxfPreset"), fields(&app).bool("groupBlocks")), ("cnc".into(), Some(true)));
+    confirm(&mut app);
+    let dxf = text(&written.borrow()[0].1);
+    let start = dxf.find("\nENTITIES\n").unwrap();
+    let entities = &dxf[start..start + dxf[start..].find("\nENDSEC\n").unwrap()];
+    assert_eq!(entities.matches("\n  0\n").count(), 1, "the group alone, as one entity: {entities}");
+    assert!(entities.contains("\n  0\nINSERT\n"), "{entities}");
+    assert_eq!(app.ui.dxf_options["groupBlocks"].as_bool(), Some(true), "remembered for the next export");
+    crate::menus::invoke(&mut app, "ui.dxfOptionsDialog", json!({}));
+    assert_eq!(fields(&app).bool("groupBlocks"), Some(true));
+}
+
+#[test]
 fn bad_dxf_options_keep_the_dialog_open() {
     let (mut app, written) = app(1);
     app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();
@@ -175,17 +198,43 @@ fn bad_dxf_options_keep_the_dialog_open() {
     assert_eq!(names(&written), ["/out/a.dxf"]);
 }
 
+/// craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on aarch64.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
-fn dwg_is_listed_but_points_to_dxf() {
+fn export_as_dwg_shows_dwg_options_then_writes_a_dwg() {
+    vectorcraft_engine::dwg::allow_in_process();
     let (mut app, written) = app(1);
+    // A version used last that a DWG isn't written as: DWG Options start on 2018, the other options carry over.
+    app.ui.dxf_options = json!({"version": "R12", "unit": "Inches"});
     app.run("file.exportAs", json!({"format": "dwg"})).unwrap();
     assert_eq!(show(&fields(&app), "format"), "dwg");
     frame(&mut app);
-    let e = try_confirm(&mut app).unwrap_err();
-    assert!(e.contains("DWG") && e.contains("DXF"), "{e}");
-    assert_eq!(kind(&app).as_deref(), Some("exportAs"), "the dialog stays open to pick DXF");
-    set(&mut app, "format", json!("dxf"));
     confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("dxfOptions"), "DWG Options follow");
+    let d = fields(&app);
+    let shown = [show(&d, "format"), show(&d, "path"), show(&d, "version"), show(&d, "unit")];
+    assert_eq!(shown, ["dwg", "/out/Untitled-1.dwg", "2018", "Inches"]);
+    frame(&mut app);
+    // The version row offers the versions from 2000.
+    assert!(try_set(&mut app, "version", json!("R14")).is_err());
+    set(&mut app, "version", json!("2000"));
+    frame(&mut app);
+    confirm(&mut app);
+    assert!(kind(&app).is_none());
+    assert_eq!(names(&written), ["/out/Untitled-1.dwg"]);
+    assert_eq!(&written.borrow()[0].1[..6], b"AC1015");
+    assert_eq!(app.ui.dxf_options["version"].as_str(), Some("2000"), "DXF and DWG share the options");
+    // A version the command gives is kept, and OK refuses it.
+    app.run("ui.dxfOptionsDialog", json!({"format": "dwg", "version": "R13", "path": "/out/b.dwg"})).unwrap();
+    assert_eq!(show(&fields(&app), "version"), "R13");
+    let e = try_confirm(&mut app).unwrap_err();
+    assert!(e.contains("DWG version `R13`"), "{e}");
     assert_eq!(kind(&app).as_deref(), Some("dxfOptions"));
-    assert!(written.borrow().is_empty());
+    assert_eq!(written.borrow().len(), 1);
+    // DXF Options still offer every DXF version.
+    cancel(&mut app);
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/c.dxf"})).unwrap();
+    set(&mut app, "version", json!("R14"));
+    confirm(&mut app);
+    assert!(text(&written.borrow()[1].1).contains("AC1014"));
 }

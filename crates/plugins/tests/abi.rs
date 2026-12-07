@@ -78,6 +78,39 @@ fn example_desaturate_moves_every_colour_model_to_grey() {
     assert!(matches!(vectorcraft_plugins::objects::decode(&none), Err(Error::Failed(m)) if m.contains("Select some paths")));
 }
 
+/// A Desaturate run changes colours only: a live shape with fractional coordinates keeps its path
+/// exactly and stays live.
+#[test]
+fn example_desaturate_keeps_the_geometry_exactly() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LiveShape, Node, NodeKind};
+    use vectorcraft_geom::{Affine, PathData, Point, SubPath};
+    use vectorcraft_plugins::objects;
+    let p = Plugin::load(DESATURATE, Limits::default()).unwrap();
+    let mut d = Document::new(2000.0, 2000.0);
+    let layer = d.layers[0].id;
+    let points: Vec<Point> = (1..1000).map(|k| f64::from(k) * 1.234_567_890_123_456_7 / 7.0 + 0.1).map(|x| Point::new(x, x / 3.0)).collect();
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0);
+    let mut n = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&points, true)), red.clone());
+    if let NodeKind::Path { live, .. } = &mut n.kind {
+        *live = Some(Box::new(LiveShape::Rectangle {
+            w: 10.0 / 3.0,
+            h: 20.0 / 7.0,
+            radii: [0.0; 4],
+            radii_relative: false,
+            kinds: Default::default(),
+            xf: Affine::translate((0.1, 1.0 / 3.0)),
+        }));
+    }
+    let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let before = d.node(id).unwrap().kind.clone();
+    let out = p.run(&objects::encode_input(&d, &[id]), b"{}").unwrap();
+    objects::apply_output(&mut d, &[id], objects::decode(&out).unwrap(), None, &|fx, _| Ok(fx.to_vec())).unwrap();
+    let after = d.node(id).unwrap();
+    assert!(after.kind == before, "the path or its live shape changed");
+    assert!(after.appearance != red, "the fill was not desaturated");
+}
+
 #[test]
 fn input_and_params_reach_the_plugin_and_output_comes_back() {
     let p = Plugin::load(&build(&tpl::module(MANIFEST, tpl::ECHO, "", 1)), Limits::default()).unwrap();
@@ -121,8 +154,8 @@ fn hostile_modules_fail_within_their_budget() {
         ("manifest with a bad id", module(r#"{"id":"a b","name":"x","kind":"filter"}"#, "(i64.const 0)", ""), "plug-in manifest: invalid id \"a b\""),
         (
             "manifest of the wrong kind",
-            module(r#"{"id":"a","name":"x","kind":"panel"}"#, "(i64.const 0)", ""),
-            "plug-in manifest: manifest: unknown variant `panel`",
+            module(r#"{"id":"a","name":"x","kind":"brush"}"#, "(i64.const 0)", ""),
+            "plug-in manifest: manifest: unknown variant `brush`",
         ),
         ("start function loops", module(MANIFEST, "(i64.const 0)", "(func $spin (loop $l (br $l))) (start $spin)"), budget),
         (
@@ -635,7 +668,7 @@ fn hostile_manifest_sections_are_refused() {
         ("not JSON", with(br#"{"id":"test.plugin","#), "manifest"),
         ("empty", with(b""), "manifest"),
         ("a bad id", with(br#"{"id":"a b","name":"x","kind":"filter","abi":1}"#), "invalid id"),
-        ("an unknown kind", with(br#"{"id":"a","name":"x","kind":"panel","abi":1}"#), "manifest"),
+        ("an unknown kind", with(br#"{"id":"a","name":"x","kind":"brush","abi":1}"#), "manifest"),
     ] {
         match Plugin::load(&build(&src), Limits::default()) {
             Err(Error::Manifest(e)) => assert!(e.contains(says), "{name}: {e}"),
@@ -1212,6 +1245,96 @@ fn a_plugin_reaches_only_its_own_storage() {
     assert_eq!(p.run(INPUT.as_bytes(), b"{}").unwrap(), INPUT.as_bytes());
     registry::set_storage("test.storage.mine", None);
     registry::set_storage("test.storage.theirs", None);
+}
+
+/// The manifest of an event plug-in `id` that writes log lines and reacts to `events` (JSON list).
+fn reacting_manifest(id: &str, events: &str) -> String {
+    format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":["progress","events"],"events":{events}}}"#)
+}
+
+/// A module that lists `events` needs a `vc_event` export of the right type; one that lists none
+/// may leave it out.
+#[test]
+fn an_event_plugin_exports_vc_event() {
+    let manifest = reacting_manifest("test.events.export", r#"["selection.changed"]"#);
+    let e = Plugin::load(&build(&tpl::reporting(&manifest, "", INPUT)), Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("vc_event"), "{e}");
+    let wrong = format!(r#"{} (func (export "vc_event") (param i32) (result i32) (i32.const 0))"#, tpl::HOST_IMPORTS);
+    let e = Plugin::load(&build(&tpl::module(&manifest, tpl::ECHO, &wrong, 1)), Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("vc_event"), "{e}");
+    assert!(Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)), Limits::default()).is_ok());
+    assert!(Plugin::load(&ok_module(tpl::ECHO), Limits::default()).is_ok(), "no events, no vc_event");
+    // A module whose manifest is in its custom section is checked without being instantiated.
+    let section =
+        r#"{"id":"test.events.section","name":"T","kind":"filter","api":2,"permissions":["events"],"events":["selection.changed"],"abi":1}"#;
+    let e = Plugin::load(&build(&tpl::sectioned(section, tpl::ECHO, "", 1)), Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("vc_event"), "{e}");
+    let one_param = r#"(func (export "vc_event") (param i32) (result i32) (i32.const 0))"#;
+    let e = Plugin::load(&build(&tpl::sectioned(section, tpl::ECHO, one_param, 1)), Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("vc_event"), "{e}");
+    let handler = r#"(func (export "vc_event") (param i32 i32) (result i32) (i32.const 0))"#;
+    assert!(Plugin::load(&build(&tpl::sectioned(section, tpl::ECHO, handler, 1)), Limits::default()).is_ok());
+}
+
+/// `vc_event` is given the event JSON in its own memory and returns 0; anything else, a trap and a
+/// handler past its instruction budget fail it. A module without events runs no handler.
+#[test]
+fn vc_event_is_given_the_event_and_its_code_is_checked() {
+    let manifest = reacting_manifest("test.events.run", r#"["layer.changed"]"#);
+    let p = Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)), Limits::default()).unwrap();
+    let event = br#"{"type":"layer.changed","document":7}"#;
+    let (r, report) = p.run_event(event, None);
+    r.unwrap();
+    assert_eq!(report.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), [std::str::from_utf8(event).unwrap()]);
+    for (handler, says) in [
+        ("(i32.const 3)", "vc_event returned 3"),
+        ("unreachable", "trapped"),
+        // The instruction budget, or the time budget on a loaded machine.
+        ("(loop $l (br $l)) (i32.const 0)", "budget"),
+    ] {
+        let p = Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, handler)), Limits::default()).unwrap();
+        let e = p.run_event(event, None).0.unwrap_err().to_string();
+        assert!(e.contains(says), "{handler}: {e}");
+    }
+    let e = p.run_event(&vec![b' '; vectorcraft_plugins::events::MAX_EVENT_BYTES + 1], None).0.unwrap_err();
+    assert!(e.to_string().contains("event size"), "{e}");
+    let plain = Plugin::load(&ok_module(tpl::ECHO), Limits::default()).unwrap();
+    assert!(plain.run_event(event, None).0.is_err());
+    let limits = p.event_limits();
+    assert_eq!((limits.fuel_base, limits.wall_time_ms), (vectorcraft_plugins::events::EVENT_FUEL, vectorcraft_plugins::events::EVENT_WALL_TIME_MS));
+}
+
+/// The start function, `vc_alloc` and `vc_event` share one event budget: work that fits it in the
+/// handler alone fits it no longer when the start function has done as much first. The budget is
+/// 200,000 instructions, which run in far less than the 200 ms an event is given, so the run that
+/// fails is stopped by its instruction budget.
+#[test]
+fn a_handler_and_its_start_function_share_the_event_budget() {
+    let manifest = reacting_manifest("test.events.shared", r#"["layer.changed"]"#);
+    let burn = r#"(func $burn (param $k i32) (block $b (loop $l
+      (br_if $b (i32.eqz (local.get $k)))
+      (local.set $k (i32.sub (local.get $k) (i32.const 1)))
+      (br $l))))"#;
+    let plugin = |start: u32, handler: u32| {
+        let imports = format!("{} {burn} (func $s (call $burn (i32.const {start}))) (start $s)", tpl::HOST_IMPORTS);
+        let body = format!("(call $burn (i32.const {handler})) (i32.const 0)");
+        Plugin::load(&build(&tpl::reacting(&manifest, &imports, &body)), Limits { fuel_base: 200_000, ..Limits::default() }).unwrap()
+    };
+    let event = br#"{"type":"layer.changed","document":1}"#;
+    // The most loop turns, doubling, that fit the budget in the handler alone: twice as many run out
+    // of instructions.
+    let mut k = 1u32 << 8;
+    let e = loop {
+        match plugin(0, k * 2).run_event(event, None).0 {
+            Ok(()) => k *= 2,
+            Err(e) => break e.to_string(),
+        }
+        assert!(k < 1 << 30, "a handler that never runs out of its budget");
+    };
+    assert!(e.contains("instruction budget"), "{e}");
+    assert!(plugin(0, k).run_event(event, None).0.is_ok());
+    let e = plugin(k, k).run_event(event, None).0.unwrap_err().to_string();
+    assert!(e.contains("instruction budget"), "{e}");
 }
 
 /// A heavy filter installs once the user agrees, which loading a folder doesn't ask: it is skipped

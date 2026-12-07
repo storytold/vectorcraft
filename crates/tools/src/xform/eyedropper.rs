@@ -56,6 +56,8 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 pub struct EyedropperTool {
     /// Sampling for the selected gradient stop: the tool to switch back to afterwards.
     stop: Option<String>,
+    /// Sampling for the selected freeform point: the tool to switch back to afterwards.
+    point: Option<String>,
     /// The Type tool's highlighted range while sampling, including its selection overlay.
     text_selection: crate::text::TypeTool,
     /// Brush Options › Key Color (Hue Shift): sample into the dialog, then [`Self::stop`].
@@ -204,6 +206,8 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             *size.get_or_insert_with(|| s.symbol_nodes + doc.layers.iter().map(|l| l.count()).sum::<usize>())
         };
         s.spend(cost)?;
+        #[cfg(test)]
+        VISITED.with(|v| v.set(v.get() + s.symbol_nodes + doc.layers.iter().map(|l| l.count()).sum::<usize>()));
         let h = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id))?;
         if let Some(live) = drawn_live(doc, &h.ancestry) {
             if let Some(c) = live_color_at(s, levels, live, p) {
@@ -270,6 +274,9 @@ fn live_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: 
 thread_local! {
     /// The blends and envelopes [`live_color_at`] has evaluated on this thread.
     static EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The objects the hit tests of [`color_under`] may have visited on this thread: every object
+    /// of the document hit, and the symbols' art.
+    static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The color `n` shows at `p`: an image's pixels, a mesh's interpolated patch color, a symbol
@@ -562,7 +569,13 @@ impl Tool for EyedropperTool {
             }
             Click::Back(back) => {
                 self.stop = None;
+                self.point = None;
                 vec![Action::SwitchTool(back)]
+            }
+            Click::SamplePoint(color, _, index, back) => {
+                self.point = None;
+                let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
             }
             Click::MeshPoints(id, points, color) => {
                 let params = json!({ "id": id.0, "points": points, "color": color_json(&color), "keepModel": true });
@@ -600,6 +613,9 @@ impl Tool for EyedropperTool {
         let mut options = if selected.get("editing").is_some_and(|v| !v.is_null()) { selected } else { json!({}) };
         if let Some(o) = options.as_object_mut() {
             o.insert("stop".into(), json!(self.stop));
+            if let Some(back) = &self.point {
+                o.insert("freeformPoint".into(), json!(back));
+            }
             o.insert("brushKeyColor".into(), json!(self.brush_key_color));
             if let Some(binding) = &self.image_trace_ignore_color {
                 o.insert("imageTraceIgnoreColor".into(), binding.clone());
@@ -616,7 +632,18 @@ impl Tool for EyedropperTool {
     /// Type tool or a tool that picks mesh points.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
-            "stop" => self.stop = value.as_str().map(str::to_string),
+            "stop" => {
+                self.stop = value.as_str().map(str::to_string);
+                if self.stop.is_some() {
+                    self.point = None;
+                }
+            }
+            "freeformPoint" => {
+                self.point = value.as_str().map(str::to_string);
+                if self.point.is_some() {
+                    self.stop = None;
+                }
+            }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
             "imageTraceIgnoreColor" => self.image_trace_ignore_color = (!value.is_null()).then(|| value.clone()),
             "meshPoints" => self.mesh_points = crate::meshedit::points_of(value),
@@ -628,7 +655,7 @@ impl Tool for EyedropperTool {
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         use crate::option_check as c;
         match key {
-            "stop" => c::string_or_null(key, value),
+            "stop" | "freeformPoint" => c::string_or_null(key, value),
             "brushKeyColor" => c::boolean(key, value),
             "textSelection" => self.text_selection.check_option(key, value),
             _ => Err(c::unknown(key)),
@@ -658,6 +685,9 @@ impl Tool for EyedropperTool {
         if key != ToolKey::Escape || !self.picking() {
             return vec![];
         }
+        if let Some(back) = self.point.take() {
+            return vec![Action::SwitchTool(back)];
+        }
         if let Some(binding) = self.image_trace_ignore_color.take() {
             let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
             return vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "cancel": true })), Action::SwitchTool(back)];
@@ -673,7 +703,7 @@ impl Tool for EyedropperTool {
     }
 
     fn returns_to(&self) -> Option<&str> {
-        self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none())
+        self.point.as_deref().or_else(|| self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
     }
 
     /// Escape is the tool's while a pick is armed, so it switches back and ends nothing else.
@@ -692,9 +722,10 @@ enum Click {
     ImageTrace(Value),
     /// Brush Options › Key Color: this color, sampled from this object.
     BrushKeyColor(Color, NodeId),
-    /// A pick for a stop of the gradient a tool paints with (the Live Paint Bucket's, the Shape
-    /// Builder's fill) that is no longer selected switches back to that tool unsampled.
+    /// The pick's target is no longer valid. Return to the previous tool without sampling.
     Back(String),
+    /// This color, sampled from this object, goes to the armed freeform point.
+    SamplePoint(Color, NodeId, usize, String),
     /// The fill color goes to these points of this selected gradient mesh.
     MeshPoints(NodeId, Vec<usize>, Color),
     /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
@@ -710,19 +741,28 @@ impl Click {
     fn object(&self) -> Option<NodeId> {
         match self {
             Click::ImageTrace(_) | Click::Back(_) => None,
-            Click::BrushKeyColor(_, id) | Click::MeshPoints(id, ..) | Click::CopyFrom(id, _) | Click::Sample { source: id, .. } => Some(*id),
+            Click::BrushKeyColor(_, id)
+            | Click::SamplePoint(_, id, ..)
+            | Click::MeshPoints(id, ..)
+            | Click::CopyFrom(id, _)
+            | Click::Sample { source: id, .. } => Some(*id),
         }
     }
 }
 
 impl EyedropperTool {
-    /// Is a gradient stop, Brush Key Color or Image Trace Ignore Color pick armed?
+    /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
-        self.stop.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+        self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
     }
 
     /// What a click at `p` with `mods` does, or None when it does nothing.
     fn click(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Click> {
+        if let Some(back) = &self.point {
+            let Some(index) = cx.freeform_point else { return Some(Click::Back(back.clone())) };
+            let (color, source) = sample_at(cx, p)?;
+            return Some(Click::SamplePoint(color, source, index, back.clone()));
+        }
         if let Some(binding) = &self.image_trace_ignore_color {
             return Some(Click::ImageTrace(binding.clone()));
         }
@@ -1584,11 +1624,23 @@ mod tests {
             d.insert(Some(l), usize::MAX, Node::new(inst, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })).unwrap();
         }
         let (s, p) = (Selection::default(), paint());
-        let start = std::time::Instant::now();
+        let cx = cx(&d, &s, &p);
+        let opts = sample_options(&cx);
+        let symbol_nodes = d.symbols.iter().map(|s| s.art.count()).sum();
         for at in [Point::new(150.5, 150.5), Point::new(350.5, 350.5), Point::new(350.5, 50.5)] {
-            assert_eq!(sample_color_at(&cx(&d, &s, &p), at), None, "{at:?}");
+            assert_eq!(sample_color_at(&cx, at), None, "{at:?}");
+            // Sampled on this thread, so the count is this sample's. Each hit test counts the
+            // objects it may visit against the limit first, except the first one in the document,
+            // which a click makes anyway.
+            VISITED.with(|v| v.set(0));
+            let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
+            let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+            let c = color_under(&mut s, &d, &mut levels, at, opts);
+            assert!(c.is_none() || s.exhausted, "{at:?}");
+            let allowed = MAX_WORK + symbol_nodes + d.layers.iter().map(|l| l.count()).sum::<usize>();
+            let visited = VISITED.with(|v| v.get());
+            assert!(visited <= allowed, "{at:?}: hit tests may have visited {visited} objects, {allowed} allowed");
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
     }
 
     /// Each hit test in a tile's art may measure the art of every symbol, so it counts the symbols'

@@ -28,6 +28,18 @@ impl Gate {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+
+    /// Open the gate once this thread starts to wait for a background job ([`background::wait_until`]).
+    /// The flag returned says whether it did.
+    pub(crate) fn open_on_wait(&self) -> std::rc::Rc<std::cell::Cell<bool>> {
+        let (gate, opened) = (self.clone(), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let flag = opened.clone();
+        background::ON_WAIT.set(Some(Box::new(move || {
+            flag.set(true);
+            gate.open();
+        })));
+        opened
+    }
 }
 
 /// Gives `app` a window host over `jobs`, as the window installs it, so its background work runs
@@ -347,14 +359,10 @@ fn quitting_waits_for_background_saves() {
     let (mut app, files) = app(gate.clone());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     app.run("file.save", json!({"path": "/docs/q.vectorcraft"})).unwrap();
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     // Without waiting, the document would still count as modified and Quit would ask about it.
     let r: Value = app.run("app.quit", json!({})).unwrap();
-    release.join().unwrap();
+    assert!(waited.get(), "Quit waited for the save");
     assert!(r.is_null(), "{r}");
     assert_eq!(app.ui.status, "quit");
     assert_eq!(written(&files), ["/docs/q.vectorcraft"]);
@@ -362,19 +370,10 @@ fn quitting_waits_for_background_saves() {
 
 /// The status bar's texts in one headless frame.
 pub(super) fn status_bar_texts(app: &mut VectorcraftApp) -> Vec<String> {
-    fn texts(s: &egui::Shape, out: &mut Vec<String>) {
-        match s {
-            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let ctx = crate::testing::ui_context();
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::chrome::status_bar(app, ui));
     out.textures_delta.clear();
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_string()).collect()
 }
 
 #[test]
