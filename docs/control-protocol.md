@@ -654,6 +654,8 @@ holds it; `__canSteps` says whether `steps` is, which also needs
 one undo step. While the selection has an appearance Expand Appearance expands (effects, several fills or strokes, a
 brush: `object.expand.info`'s `appearance`), the menu item is dimmed with a tooltip to use Object → Expand Appearance
 first, and `ui.expandDialog` refuses with that message (#3089).
+These `__can*` fields update when the dialog next draws, so read them with `ui.inspect` after the next frame,
+not from the reply to `ui.dialog.set`.
 
 Attributes panel: `window.panel {panel: "attributes"}` (Cmd+F11) shows it; its controls run `attributes.set`,
 `path.reverse {reversed}` and `path.setFillRule {rule}`, and its Browser button runs the UI command
