@@ -9,11 +9,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, LineCap, LineJoin, StrokeLayer};
 use vectorcraft_doc::{Appearance, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 use super::buildcmds::TRACE_NAME;
 use super::edit::selected_roots;

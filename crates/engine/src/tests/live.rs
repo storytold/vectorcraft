@@ -1,10 +1,10 @@
 //! Live blends, envelopes and gradient meshes, driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{self, BlendOrientation, BlendSpacing, EnvelopeKind, PreserveShape};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -973,7 +973,7 @@ fn envelope_transform_moves_mesh_points() {
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
     s.edit("move", |d, _| {
-        d.node_mut(e).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 20.0)), false);
+        d.node_mut(e).unwrap().transform(craft_geom::Affine::translate((10.0, 20.0)), false);
         Ok(())
     })
     .unwrap();
@@ -1051,7 +1051,7 @@ fn mesh_point_colour_move_and_undo() {
     s.execute("object.mesh.movePoint", &json!({"id": a.0, "index": 3, "x": 120, "y": 130})).unwrap();
     assert_eq!(mesh_of(&s, a).points[3].p, Point::new(120.0, 130.0));
     s.execute("object.mesh.movePoint", &json!({"id": a.0, "index": 3, "x": 125, "y": 130, "handle": 1})).unwrap();
-    assert_eq!(mesh_of(&s, a).points[3].handles[1], vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(mesh_of(&s, a).points[3].handles[1], craft_geom::Vec2::new(5.0, 0.0));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(mesh_of(&s, a).points[3].p, Point::new(100.0, 100.0));
@@ -1079,7 +1079,7 @@ fn a_mesh_tool_click_keeps_a_stars_points() {
         let border = m.outline().to_bezpath();
         for anchor in &star.subpaths[0].anchors {
             assert!(m.points.iter().any(|q| q.p.distance(anchor.p) < 1e-6), "{:?} is not a mesh point", anchor.p);
-            assert!(vectorcraft_geom::Shape::bounding_box(&border).inflate(1e-6, 1e-6).contains(anchor.p));
+            assert!(craft_geom::Shape::bounding_box(&border).inflate(1e-6, 1e-6).contains(anchor.p));
         }
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(node(&s, a).path_data(), Some(&star));
@@ -1563,7 +1563,7 @@ fn two_colour_image(s: &mut Session, clear_right: bool, linked: bool) -> NodeId 
     s.edit("Place", |d, sel| {
         d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(png));
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((100.0, 50.0)) * vectorcraft_geom::Affine::scale(2.0);
+        let xf = craft_geom::Affine::translate((100.0, 50.0)) * craft_geom::Affine::scale(2.0);
         let link = linked.then(|| vectorcraft_doc::LinkInfo { path: "/tmp/pic.png".into(), ..Default::default() });
         let im = vectorcraft_doc::ImageObject { key: "pic".into(), width: 8, height: 4, xf, link, placement: Default::default(), pixels: None };
         d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(im))))?;

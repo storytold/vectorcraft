@@ -1,9 +1,9 @@
 //! File → Print › Advanced: simulated overprints print what Overprint Preview shows, Print as
 //! Bitmap prints images of the art, and a flattener preset flattens transparency first.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_pdf::PrintSettings;
 use vectorcraft_render::{RenderOptions, Renderer};
 

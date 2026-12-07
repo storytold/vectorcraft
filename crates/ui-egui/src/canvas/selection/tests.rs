@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::Shape as _;
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Shape as _;
 
 use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
@@ -34,7 +34,7 @@ fn scene() -> (VectorcraftApp, NodeId) {
 }
 
 /// The outlines as (colour, path boxes, key box, revision), for comparing before and after a change.
-type Seen = Vec<(Color32, Vec<vectorcraft_geom::Rect>, Option<vectorcraft_geom::Rect>, u64)>;
+type Seen = Vec<(Color32, Vec<craft_geom::Rect>, Option<craft_geom::Rect>, u64)>;
 
 fn seen(app: &VectorcraftApp) -> Seen {
     let st = app.session.active().unwrap();
@@ -189,11 +189,7 @@ fn a_selected_clip_group_shows_its_clipping_path_not_its_hidden_art() {
         app.select_tool(tool);
         app.run("select.set", json!({"ids": [group.0]})).unwrap();
         let shown = seen(&app);
-        assert_eq!(
-            shown.iter().map(|o| o.1.clone()).collect::<Vec<_>>(),
-            vec![vec![vectorcraft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)]],
-            "{tool}"
-        );
+        assert_eq!(shown.iter().map(|o| o.1.clone()).collect::<Vec<_>>(), vec![vec![craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)]], "{tool}");
     }
 }
 
@@ -202,7 +198,7 @@ fn the_art_a_clip_group_clips_shows_whole_when_picked() {
     let (mut app, _, wide) = clip_group();
     app.select_tool("groupSelection");
     app.run("select.set", json!({"ids": [wide.0]})).unwrap();
-    assert_eq!(seen(&app)[0].1, vec![vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0)]);
+    assert_eq!(seen(&app)[0].1, vec![craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0)]);
 }
 
 #[test]
@@ -216,11 +212,7 @@ fn a_clip_group_over_a_huge_path_shows_its_clipping_path() {
     let group = id_of(&app.run("object.clippingMask.make", json!({})).unwrap());
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [group.0]})).unwrap();
-    assert_eq!(
-        seen(&app)[0].1,
-        vec![vectorcraft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)],
-        "the square's outline, not the bounds of the huge art"
-    );
+    assert_eq!(seen(&app)[0].1, vec![craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)], "the square's outline, not the bounds of the huge art");
     assert_eq!(shown_paths(&marks(&app)).iter().map(|p| p.anchor_count()).sum::<usize>(), 4, "and its four anchors");
 }
 
@@ -371,7 +363,7 @@ fn the_overlay_limit_counts_crossing_lines_only_where_they_are_drawn() {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link,
             placement: Default::default(),
             pixels: None,
@@ -443,7 +435,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
     let shown = |app: &mut VectorcraftApp| {
         app.run("select.set", json!({"ids": [group.0]})).unwrap();
         let st = app.session.active().unwrap();
-        let outlined: Vec<vectorcraft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
+        let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
         let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
@@ -466,11 +458,11 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
 #[test]
 fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
     use super::super::outline::{node_outline, too_many_anchors, too_many_marks};
+    use craft_geom::SubPath;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, LayerColor, Node};
-    use vectorcraft_geom::SubPath;
-    let rect = |id: u64, r: vectorcraft_geom::Rect| Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(r), Appearance::default());
-    let path = Arc::new(rect(2, vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let rect = |id: u64, r: craft_geom::Rect| Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
+    let path = Arc::new(rect(2, craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
     let points: Vec<Point> = (0..=OVERLAY_MAX_ANCHORS).map(|i| Point::new(i as f64, 0.0)).collect();
     let mut many = Node::path(NodeId(3), PathData::single(SubPath::polyline(&points, false)), Appearance::default());
     let mut template = Node::layer(NodeId(4), "Template", LayerColor::Preset(1));
@@ -503,7 +495,7 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
     }
     assert!(wrong.is_empty(), "the marks count only what the view draws: {wrong:?}");
     // A compound path made into a guide draws every path, so each stays outlined while the guides are hidden.
-    let guide_rect = |id: u64, r: vectorcraft_geom::Rect| {
+    let guide_rect = |id: u64, r: craft_geom::Rect| {
         let mut n = rect(id, r);
         if let NodeKind::Path { guide, .. } = &mut n.kind {
             *guide = true;
@@ -514,10 +506,10 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
         NodeId(7),
         NodeKind::Compound {
             children: vec![
-                guide_rect(8, vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
-                guide_rect(9, vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0)),
+                guide_rect(8, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+                guide_rect(9, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0)),
             ],
-            rule: vectorcraft_geom::FillRule::EvenOdd,
+            rule: craft_geom::FillRule::EvenOdd,
         },
     );
     let contours = |hides| node_outline(&compound, &symbols, hides).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
@@ -529,16 +521,12 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
 #[test]
 fn the_overlay_limit_leaves_out_hidden_members() {
     use super::super::outline::{too_many_anchors, too_many_marks};
+    use craft_geom::SubPath;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, LayerColor, Node};
-    use vectorcraft_geom::SubPath;
     let points: Vec<Point> = (0..=OVERLAY_MAX_ANCHORS).map(|i| Point::new(i as f64, 0.0)).collect();
     let many = Arc::new(Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, false)), Appearance::default()));
-    let few = Arc::new(Node::path(
-        NodeId(3),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
-        Appearance::default(),
-    ));
+    let few = Arc::new(Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default()));
     let mut wrong = vec![];
     for visible in [true, false] {
         let mut member = (*many).clone();
@@ -708,19 +696,19 @@ const NO_KEYS: Mods = Mods { shift: false, alt: false, cmd: false, ctrl: false, 
 
 /// The box of the hover outline at `at` with `held` keys down, as the canvas finds it: the tool whose marks show
 /// (with Cmd, the selection tool a press there borrows), then that tool's outline.
-fn outline_box(app: &mut VectorcraftApp, at: Point, held: Mods) -> Option<vectorcraft_geom::Rect> {
+fn outline_box(app: &mut VectorcraftApp, at: Point, held: Mods) -> Option<craft_geom::Rect> {
     let view = app.view_info();
     let tool = app.session.hover_tool_at(Some(at), &held, view);
     hover_target(app, tool, at, held, 1.0, true).map(|h| h.path.bounding_box())
 }
 
 /// Whether two boxes agree to within a point.
-fn same_box(a: Option<vectorcraft_geom::Rect>, b: vectorcraft_geom::Rect) -> bool {
+fn same_box(a: Option<craft_geom::Rect>, b: craft_geom::Rect) -> bool {
     a.is_some_and(|a| (a.x0 - b.x0).abs() < 1.0 && (a.y0 - b.y0).abs() < 1.0 && (a.x1 - b.x1).abs() < 1.0 && (a.y1 - b.y1).abs() < 1.0)
 }
 
-fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> vectorcraft_geom::Rect {
-    vectorcraft_geom::Rect::new(x0, y0, x1, y1)
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> craft_geom::Rect {
+    craft_geom::Rect::new(x0, y0, x1, y1)
 }
 
 /// A rectangle filled with `color`, its id.
@@ -1289,7 +1277,7 @@ fn an_idle_frame_tessellates_no_anchor_marks() {
 
 /// What a press-drag and Tab presses did: the curve's bounds, its selected anchors, and the focused accessibility node
 /// after each Tab.
-type Reached = (vectorcraft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
+type Reached = (craft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
 
 /// What the canvas does with a press-drag from the curve's third anchor under `tool`, then Tab presses.
 fn press_and_tab(tool: &str, overlay: bool) -> Reached {
@@ -1345,7 +1333,7 @@ thread_local! {
 }
 
 /// The marks the canvas drew last, for comparing with what the builders give now.
-fn kept(app: &VectorcraftApp) -> (Vec<Vec<vectorcraft_geom::Rect>>, usize) {
+fn kept(app: &VectorcraftApp) -> (Vec<Vec<craft_geom::Rect>>, usize) {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
     let boxes = marks.outlines.iter().map(|o| o.paths.iter().map(|p| p.bounding_box()).collect()).collect();
     (boxes, all_selected(&marks.anchors.selection) + all_selected(&marks.anchors.plain_selection))

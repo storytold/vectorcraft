@@ -916,7 +916,7 @@ impl Session {
         // `keep_interaction` records no undo step): the last real transformation stands.
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
         // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
-        let moved = vectorcraft_geom::Vec2::new(
+        let moved = craft_geom::Vec2::new(
             preview.1.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
             preview.1.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
         );
@@ -951,7 +951,7 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
-            st.last_transform = Some(LastTransform::Matrix(vectorcraft_geom::Affine::translate(moved), options));
+            st.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
             st.last_perspective = None;
         } else if preview.0 == "object.transformEach" && changed {
             // Transform Again repeats it as it stood when OK was pressed.
@@ -1144,7 +1144,7 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
 /// order (Reverse Path Direction) or reshaped, or a subpath opened or closed. A path the command
 /// moved as a whole keeps its numbers.
 fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
-    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[vectorcraft_geom::SubPath]> {
+    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[craft_geom::SubPath]> {
         d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.as_slice())
     }
     selection.anchors.keys().chain(selection.segments.keys()).any(|&id| match (path(began, id), path(doc, id)) {
@@ -1156,16 +1156,14 @@ fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
 /// Whether the subpaths `now` are the subpaths `was` moved by one offset: the same number of each,
 /// each opened or closed as before, every anchor of the same kind, and every anchor and handle
 /// offset alike.
-fn moved_whole(was: &[vectorcraft_geom::SubPath], now: &[vectorcraft_geom::SubPath]) -> bool {
+fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool {
     if was.len() != now.len() || was.iter().zip(now).any(|(a, b)| a.closed != b.closed || a.anchors.len() != b.anchors.len()) {
         return false;
     }
     let mut pairs = was.iter().zip(now).flat_map(|(a, b)| a.anchors.iter().zip(b.anchors.iter()));
     let Some((a0, b0)) = pairs.next() else { return true };
     let (dx, dy) = (b0.p.x - a0.p.x, b0.p.y - a0.p.y);
-    let alike = |a: vectorcraft_geom::Point, b: vectorcraft_geom::Point| {
-        (b.x - a.x - dx).abs() <= vectorcraft_geom::EPS && (b.y - a.y - dy).abs() <= vectorcraft_geom::EPS
-    };
+    let alike = |a: craft_geom::Point, b: craft_geom::Point| (b.x - a.x - dx).abs() <= craft_geom::EPS && (b.y - a.y - dy).abs() <= craft_geom::EPS;
     std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
 }
 

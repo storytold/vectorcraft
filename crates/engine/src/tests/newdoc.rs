@@ -1,9 +1,9 @@
 //! File → New (`file.new`, `file.newPresets*`): artboard layouts, orientation, bleed, colour mode,
 //! raster effects resolution, background, presets, Recent and Saved.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 

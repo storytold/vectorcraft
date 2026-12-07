@@ -1868,13 +1868,7 @@ pub(crate) struct RotateViewPress {
 
 /// Rotate View belongs to the canvas, not the engine's placeholder tool. Keep its press view
 /// across requests so document-coordinate drags do not move again as the view turns underneath.
-fn rotate_view_pointer(
-    app: &mut VectorcraftApp,
-    kind: PointerKind,
-    position: vectorcraft_geom::Point,
-    screen: bool,
-    shift: bool,
-) -> Result<(), String> {
+fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: craft_geom::Point, screen: bool, shift: bool) -> Result<(), String> {
     let window = app.session.active().zip(crate::doc_windows::current(app)).map(|(d, w)| (d.uid, w.1)).ok_or("no document")?;
     let document_resets = app.session.tool_resets();
     let stored = if kind == PointerKind::Down { None } else { app.control_rotate_press };
@@ -1994,7 +1988,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, vectorcraft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
                 return err(e);
             }
             continue;
@@ -2005,7 +1999,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                 None => return err("no canvas yet"),
             }
         } else {
-            vectorcraft_geom::Point::new(x, y)
+            craft_geom::Point::new(x, y)
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {
@@ -2037,7 +2031,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
 /// artboards share one coordinate space: its document has one page, 0.
 fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<egui::Pos2> + use<> {
     let canvas = app.canvas_view();
-    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(vectorcraft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
+    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(craft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is

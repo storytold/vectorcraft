@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{AppearanceItem, FillLayer, PatternDef, StrokeLayer, TileType};
-use vectorcraft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
@@ -636,7 +636,7 @@ impl Writer<'_> {
         // The tile's box first, unpainted and marked as the box: the tile is that box.
         self.state(false, false);
         self.line("0 XR");
-        if let Some(sp) = vectorcraft_geom::shapes::rectangle(def.tile).subpaths.first() {
+        if let Some(sp) = craft_geom::shapes::rectangle(def.tile).subpaths.first() {
             crate::ai_ops::subpath(&mut self.body, self.to_art, sp);
         }
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");

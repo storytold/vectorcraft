@@ -70,7 +70,7 @@ fn control_rotate_view_gesture_turns_the_canvas_and_reset_restores_it() {
     let ctx = crate::testing::ui_context();
     super::synthetic::key_frame(&mut app, &ctx, vec![]);
     let view = app.view_mut().unwrap();
-    view.center = vectorcraft_geom::Point::new(200.0, 150.0);
+    view.center = craft_geom::Point::new(200.0, 150.0);
     view.zoom = 1.0;
     let revision = app.session.active().unwrap().revision;
     let send = super::synthetic::control;
@@ -89,7 +89,7 @@ fn control_rotate_view_gesture_turns_the_canvas_and_reset_restores_it() {
     );
     let view = app.view().unwrap();
     assert!((view.rotation - 90.0).abs() < 1e-3, "{}", view.rotation);
-    assert_eq!(view.center, vectorcraft_geom::Point::new(200.0, 150.0));
+    assert_eq!(view.center, craft_geom::Point::new(200.0, 150.0));
     assert_eq!(view.zoom, 1.0);
     assert_eq!(app.session.active().unwrap().revision, revision, "navigation does not edit the document");
     let reset = control_response(&mut app, &ctx, "engine.execute", json!({"command": "view.rotateReset", "params": {}}));
@@ -105,7 +105,7 @@ fn control_rotate_view_keeps_press_coordinates_and_shift_snapping_across_request
     let ctx = crate::testing::ui_context();
     super::synthetic::key_frame(&mut app, &ctx, vec![]);
     let view = app.view_mut().unwrap();
-    view.center = vectorcraft_geom::Point::new(200.0, 150.0);
+    view.center = craft_geom::Point::new(200.0, 150.0);
     view.zoom = 1.0;
     view.rotation = 30.0;
     let send = super::synthetic::control;
@@ -163,7 +163,7 @@ fn control_rotate_view_rejects_malformed_packets_without_leaving_a_press() {
         let ctx = crate::testing::ui_context();
         super::synthetic::key_frame(&mut app, &ctx, vec![]);
         let view = app.view_mut().unwrap();
-        view.center = vectorcraft_geom::Point::new(200.0, 150.0);
+        view.center = craft_geom::Point::new(200.0, 150.0);
         view.zoom = 1.0;
         super::synthetic::control(&mut app, &ctx, "ui.tool.select", json!({"tool": "rotateView"}));
         super::synthetic::control(&mut app, &ctx, "ui.pointer", json!({"events": [{"kind": "down", "x": 300, "y": 150}]}));
@@ -185,7 +185,7 @@ fn control_rotate_view_screen_events_require_a_live_press() {
     super::synthetic::key_frame(&mut app, &ctx, vec![]);
     let c = app.canvas_view().unwrap().rect.center();
     let view = app.view_mut().unwrap();
-    view.center = vectorcraft_geom::Point::new(1200.0, 900.0);
+    view.center = craft_geom::Point::new(1200.0, 900.0);
     view.zoom = 2.0;
     let send = super::synthetic::control;
     send(&mut app, &ctx, "ui.tool.select", json!({"tool": "rotateView"}));

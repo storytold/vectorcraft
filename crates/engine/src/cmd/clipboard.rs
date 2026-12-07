@@ -16,11 +16,11 @@ mod table;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use craft_geom::{PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
 use vectorcraft_color::Swatch;
 use vectorcraft_doc::{Document, GraphDesign, GraphicStyle, ImageBlob, Node, NodeId, NodeKind, PatternDef, Selection, Symbol, TextStyleDef};
-use vectorcraft_geom::{PathData, Rect};
 
 pub use flavours::{
     AI, BITMAP, DWG, DXF, EMF, EPS, FILE_HEAD, Flavour, HPGL, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour, is_address, names_a_picture,
@@ -153,7 +153,7 @@ impl SourceLayer {
 
 /// Indices of segments selected on `sp` (either explicitly or via incident anchors).
 pub(crate) fn subpath_selected_segments(
-    sp: &vectorcraft_geom::SubPath,
+    sp: &craft_geom::SubPath,
     si: usize,
     seg_refs: Option<&BTreeSet<(usize, usize)>>,
     anchor_refs: Option<&BTreeSet<(usize, usize)>>,
@@ -300,7 +300,7 @@ impl Clipboard {
         let mut nodes = vec![];
         let mut source_layers = vec![];
         // Each compound's bounds, measured once however many of its members are copied.
-        let mut compound_bounds: std::collections::HashMap<NodeId, Option<vectorcraft_geom::Rect>> = std::collections::HashMap::new();
+        let mut compound_bounds: std::collections::HashMap<NodeId, Option<craft_geom::Rect>> = std::collections::HashMap::new();
         for id in roots {
             let (Some(n), Some(anc)) = (d.node(*id), d.ancestry(*id)) else { continue };
             let source_layer = SourceLayer::of(d, &anc);

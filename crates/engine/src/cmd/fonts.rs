@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::Rect;
 
 use super::panelcmds::listed_artboards;
 use super::select::on_artboard;
@@ -2481,20 +2481,20 @@ mod dirty_tests {
         for i in 0..2000 {
             let art = Node::path(
                 d.alloc_id(),
-                vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)),
                 vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 0.0),
             );
             d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: format!("Filler {i}"), art: Arc::new(art) });
         }
         let art = Node::path(
             d.alloc_id(),
-            vectorcraft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)),
+            craft_geom::shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)),
             vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
         );
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
         let l = d.layers[0].id;
         for i in 0..300 {
-            let xf = vectorcraft_geom::Affine::translate((f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0));
+            let xf = craft_geom::Affine::translate((f64::from(i % 20) * 10.0, f64::from(i / 20) * 10.0));
             let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf });
             n.appearance.effects.push(vectorcraft_doc::Effect {
                 id: "stylize.dropShadow".into(),

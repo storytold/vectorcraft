@@ -93,7 +93,7 @@ fn moving_never_snaps_to_itself_or_the_art_it_carries() {
     let mut d = two_boards();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -120,7 +120,7 @@ fn moving_snaps_to_the_art_a_locked_artboard_keeps() {
     d.artboards.push(locked);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -513,7 +513,7 @@ fn scale_art_resizes_proportionally_without_snapping_to_its_art() {
     let mut d = two_boards();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(700.0, 50.0, 710.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(700.0, 50.0, 710.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);

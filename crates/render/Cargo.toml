@@ -9,7 +9,7 @@ description = "VectorCraft renderer: document to pixels (vello_cpu backend)"
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-text = { workspace = true }
