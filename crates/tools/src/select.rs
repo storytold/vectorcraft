@@ -816,15 +816,19 @@ const ANCHOR_BUDGET: usize = 20_000;
 
 /// The anchor of `n` nearest `p` within `reach`: of a path or of type on a path, or of the
 /// visible paths inside a group, a clip group or a compound path, at any depth (#11235). Guides
-/// and a Shaper Group's original shapes do not count. Looks at no more than `budget` anchors,
-/// and takes each anchor it looks at off `budget`.
-fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize) -> Option<Point> {
+/// and a Shaper Group's original shapes do not count, and neither does the object `skip` (one
+/// already searched). Looks at no more than `budget` anchors, and takes each anchor it looks at
+/// off `budget`.
+fn anchor_near(n: &vectorcraft_doc::Node, p: Point, reach: f64, budget: &mut usize, skip: Option<NodeId>) -> Option<Point> {
     use vectorcraft_doc::NodeKind;
     let mut best: Option<Point> = None;
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {
         if *budget == 0 {
             break;
+        }
+        if Some(n.id) == skip {
+            continue;
         }
         match &n.kind {
             NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => {
@@ -904,14 +908,20 @@ impl SelectionTool {
             return None;
         }
         let reach = cx.tol(HOVER_REACH);
-        let hit = hit_test(cx.doc, p, cx.selection_hit_options());
-        let under = hit.as_ref().map(|h| h.top_object(cx.isolation));
+        // The hit and the object that a press at `p` moves, found as the press finds them: a
+        // selected Shaper original shape while a mask or a pattern is edited
+        // ([`selected_source_hit`]), else the art under `p`.
+        let (hit, scope) = match selected_source_hit(cx, p) {
+            Some((h, sources)) => (Some(h), Some(sources)),
+            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+        };
+        let under = hit.as_ref().map(|h| h.top_object(scope));
         // The anchor of `n` (object `id`) near `p`: the hit path's first, when it is inside `id`,
-        // then any of the paths `id` holds.
+        // then any of the other paths `id` holds.
         let anchor_of = |id: NodeId, n: &vectorcraft_doc::Node| {
             let mut budget = ANCHOR_BUDGET;
             let leaf = hit.as_ref().filter(|h| h.leaf != id && h.ancestry.contains(&id)).and_then(|h| cx.doc.node(h.leaf));
-            leaf.and_then(|l| anchor_near(l, p, reach, &mut budget)).or_else(|| anchor_near(n, p, reach, &mut budget))
+            leaf.and_then(|l| anchor_near(l, p, reach, &mut budget, None)).or_else(|| anchor_near(n, p, reach, &mut budget, leaf.map(|l| l.id)))
         };
         // A press on an unselected object selects it alone: the selected ones stay behind. A press
         // on selected art inside it keeps the selection, and that art is the object grabbed.

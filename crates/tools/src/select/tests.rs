@@ -285,13 +285,54 @@ fn the_anchor_near_a_press_comes_from_nested_visible_paths_within_a_budget() {
     let g = Node::group(d.alloc_id(), vec![Arc::new(far), Arc::new(hidden), Arc::new(guide), Arc::new(inner)]);
     let p = Point::new(300.0, 300.0);
     let mut budget = 100;
-    assert_eq!(anchor_near(&g, p, 5.0, &mut budget), Some(Point::new(298.0, 298.0)));
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), Some(Point::new(298.0, 298.0)));
     // The two visible rectangles' 8 anchors; the hidden one and the guide are not looked at.
     assert_eq!(budget, 92);
     // With room for the first rectangle's anchors only, the nested one is not reached.
     let mut budget = 4;
-    assert_eq!(anchor_near(&g, p, 5.0, &mut budget), None);
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget, None), None);
     assert_eq!(budget, 0);
+}
+
+/// #11235: a press on a group's path that has more anchors than half the search budget, all far
+/// from the press, still finds the anchor of a later path in the group: the path hit is searched
+/// once, not again with the rest of the group.
+#[test]
+fn the_anchor_search_does_not_search_the_hit_path_twice() {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(600.0, 600.0);
+    let l = d.layers[0].id;
+    let c = Point::new(300.0, 300.0);
+    let n = ANCHOR_BUDGET * 3 / 4;
+    let ring: Vec<Point> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / n as f64;
+            Point::new(c.x + 100.0 * a.cos(), c.y + 100.0 * a.sin())
+        })
+        .collect();
+    let many = Node::path(d.alloc_id(), craft_geom::PathData::single(craft_geom::SubPath::polyline(&ring, true)), Appearance::default_art());
+    let near = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(304.0, 304.0, 380.0, 380.0)), Appearance::default_art());
+    let g = Node::group(d.alloc_id(), vec![std::sync::Arc::new(many), std::sync::Arc::new(near)]);
+    d.insert(Some(l), 0, g).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    assert_eq!(SelectionTool::hover_point(&cx(&d, &s, &p), c), Some((Point::new(304.0, 304.0), "anchor")));
+}
+
+/// #11235: while a mask is edited, a press on a selected Shaper original shape over the art the
+/// group shows grabs that shape by its own anchor, not by an anchor of the art shown.
+#[test]
+fn a_selected_shaper_source_is_grabbed_by_its_own_anchor() {
+    let (mut d, _, sources, _) = doc_with_shaper_group();
+    let rect = d.layers[0].children().unwrap()[0].id;
+    let layer = d.layers[0].id;
+    d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: rect, layer });
+    let ids: Vec<NodeId> = d.node(sources).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([ids[1]]);
+    let c = ToolContext { isolation: Some(layer), ..cx(&d, &s, &p) };
+    // (100, 300) is a corner of the art shown; the selected shape's corners are at x 50 and 150.
+    assert_eq!(SelectionTool::hover_point(&c, Point::new(99.0, 301.0)), None);
+    assert_eq!(SelectionTool::hover_point(&c, Point::new(149.0, 301.0)), Some((Point::new(150.0, 300.0), "anchor")));
 }
 
 /// A document with the rectangle of [`doc_with_rect`] (100..200 square) and a straight path from
