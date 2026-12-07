@@ -89,9 +89,6 @@ craft = { workspace = true, features = ["dialogs", "update", "automation-agents"
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
-# The digest of each open document's file, which Save compares with the file before asking whether to replace it
-# (`src/io/saved_contents.rs`). Already in Cargo.lock (the engine's and the plug-ins' digests).
-sha2 = { version = "0.10", default-features = false }
 # The USB, serial, network and file ports the Cut dialog's Send sends a job through.
 vectorcraft-cut = { workspace = true, features = ["device"] }
 
