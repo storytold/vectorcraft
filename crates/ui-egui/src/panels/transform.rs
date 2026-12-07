@@ -592,6 +592,18 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
     }
 }
 
+/// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. Lucide's flip icons are
+/// named for their mirror line: `flip-vertical-2` draws a vertical line (the left-right flip),
+/// `flip-horizontal-2` a horizontal one (top-bottom). The flips mirror along the selection's
+/// bounding box, which turns with rotated objects ([`vectorcraft_doc::Document::bbox_angle`]), so
+/// when the box is nearer a quarter turn than upright, Flip Horizontal mirrors top to bottom on the
+/// page and the two buttons swap icons.
+pub fn flip_icons(app: &mut VectorcraftApp) -> [IconId; 2] {
+    let angle = app.selection_box().map_or(0.0, |b| b.angle.to_radians());
+    let (left_right, top_bottom) = (IconId::new("flip-vertical-2"), IconId::new("flip-horizontal-2"));
+    if angle.sin().abs() > angle.cos().abs() { [top_bottom, left_right] } else { [left_right, top_bottom] }
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
         Text::new(tl!("No document")).shade(Shade::Muted).show(ui);
@@ -611,11 +623,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         shear_field(app, ui, ShearAxis::Horizontal);
     });
     shear_field(app, ui, ShearAxis::Vertical);
-    // Lucide's flip icons are named for their mirror line: flip-vertical-2 draws a vertical
-    // line (the left-right flip), flip-horizontal-2 a horizontal one (top-bottom).
     Row::new().show(ui, |ui, _| {
-        IconButton::command(IconId::new("flip-vertical-2"), FLIP_HORIZONTAL).show(ui);
-        IconButton::command(IconId::new("flip-horizontal-2"), FLIP_VERTICAL).show(ui);
+        let [horizontal, vertical] = flip_icons(app);
+        IconButton::command(horizontal, FLIP_HORIZONTAL).show(ui);
+        IconButton::command(vertical, FLIP_VERTICAL).show(ui);
     });
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)

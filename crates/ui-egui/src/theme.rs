@@ -156,6 +156,8 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
 /// icon buttons, 5-point control corners, 8-point menus and 10-point windows, 33-point panel tabs, 310-point dock
 /// columns with 14-point column bars and 38-point icon columns, 29-point menu rows, and dialogs 22 points inside their
 /// edge with 28-point buttons at least 72 points wide.
+/// Tool rail and icon column glyphs (`size.icon.lg`) are 20 points in the compact set and 22 in the comfortable set, in
+/// the framework's rail buttons (28-point tool buttons and 30-point icon cells in the compact set).
 /// Its type is the size the reference app draws: it set Inter at 92% of its nominal 13-point body, 12.5-point labels
 /// and 11.5-point captions, so they read at 12, 11.5 and 10.5 points, on the rows those nominal sizes gave.
 const SIZES: &[u8] = br#"{
@@ -170,13 +172,13 @@ const SIZES: &[u8] = br#"{
         "size.page.link": 24
     },
     "comfortable": {
-        "size.icon.lg": 26
+        "size.icon.lg": 22
     },
     "compact": {
         "size.control.md": 26,
         "size.button": 24,
         "size.icon.glyph_md": 16,
-        "size.icon.lg": 24,
+        "size.icon.lg": 20,
         "size.rail.width": 38,
         "size.dock.column": 310,
         "size.bar.column": 14,
