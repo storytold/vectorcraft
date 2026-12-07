@@ -105,6 +105,8 @@ pub struct GradientUi {
     /// `paint.editGradient` sorts the stops, so the gradient shown mid-gesture is the last preview
     /// re-sorted: the editor's tags name stops of this one.
     pub(crate) begun: Option<Vec<GradientStop>>,
+    /// The ramp gesture's pending selection and whether removal committed its preview.
+    pub(crate) ramp: Option<RampGesture>,
     /// The Location field's open gesture on the selected stop (a scrub or steps), from its `Begin` until its
     /// `Commit` or `Cancel`, or until the end of another edit's preview it joined. When its recorded interaction is
     /// no longer open, the record stays retired to discard the gesture's remaining events.
@@ -114,6 +116,74 @@ pub struct GradientUi {
     /// A Location gesture's stop was lost in another edit's preview it joined and the selection was cleared: the stop
     /// selected when it began, selected again if that preview is canceled or undone.
     pub(crate) location_restore: Option<LocationRestore>,
+}
+
+/// The ramp's open gesture, from its `Begin` until its `Commit`, `Cancel` or removal.
+#[derive(Clone, Debug)]
+pub(crate) struct RampGesture {
+    /// The gesture's id.
+    pub(crate) id: GestureId,
+    /// The gradient the gesture began on ([`vectorcraft_engine::Session::gradient_owner`]).
+    owner: StopOwner,
+    /// The stop or midpoint the ramp shows selected, which lands when the gesture's preview commits.
+    selected: Option<StopRef>,
+    /// The session's selected stop when the ramp last refreshed.
+    session_selected: Option<usize>,
+    /// The session's stop selection counter when the ramp last refreshed.
+    selections: u64,
+    /// The panel's selected midpoint when the ramp last refreshed.
+    mid_selected: Option<(usize, StopOwner)>,
+    /// The gradient's stops after the ramp's last preview.
+    stops: Vec<GradientStop>,
+    /// Whether [`crate::edits::end_removed`] committed the gesture's preview.
+    pub(crate) committed_on_removal: bool,
+}
+
+/// Clears a removed ramp gesture and settles its selection when its preview was committed and its owner is active.
+pub(crate) fn end_removed_ramp(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.ui.gradient_panel.ramp.as_ref().is_some_and(|ramp| removed.contains(&ramp.id))
+        && let Some(ramp) = app.ui.gradient_panel.ramp.take()
+    {
+        app.ui.gradient_panel.begun = None;
+        if ramp.committed_on_removal
+            && app.session.gradient_owner() == ramp.owner
+            && app.session.selected_stop() == ramp.session_selected
+            && app.session.gradient_stop_selections() == ramp.selections
+            && app.ui.gradient_panel.mid_selected == ramp.mid_selected
+            && let Some(g) = current(app)
+        {
+            let selected = match ramp.selected {
+                Some(_) if g.gradient.stops == ramp.stops => ramp.selected,
+                Some(StopRef::Color(i)) => ramp
+                    .stops
+                    .get(i)
+                    .filter(|stop| unique_stop_at(stop, &ramp.stops).is_some())
+                    .and_then(|stop| unique_stop_at(stop, &g.gradient.stops))
+                    .map(StopRef::Color),
+                _ => None,
+            };
+            select_ramp_stop(app, selected);
+        }
+    }
+}
+
+/// Selects the stop or midpoint `selected` names, as the ramp shows it; `None` leaves the selection unchanged.
+fn select_ramp_stop(app: &mut VectorcraftApp, selected: Option<StopRef>) {
+    match selected {
+        Some(StopRef::Midpoint(_, m)) => {
+            app.ui.gradient_panel.mid_selected = Some((m, app.session.gradient_owner()));
+            if app.session.selected_stop().is_some() {
+                select_stop(app, None);
+            }
+        }
+        Some(StopRef::Color(i)) => {
+            app.ui.gradient_panel.mid_selected = None;
+            if app.session.selected_stop() != Some(i) {
+                select_stop(app, Some(i));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The selection a Location gesture cleared in a joined preview, and the preview whose rollback restores it.
@@ -464,7 +534,12 @@ fn scrub_at(s: &LocationScrub, stops: &[GradientStop]) -> Option<usize> {
     if s.stops.iter().filter(|stop| matches(stop)).count() > 1 {
         return None;
     }
-    let mut found = stops.iter().enumerate().filter(|(_, stop)| matches(stop)).map(|(i, _)| i);
+    unique_stop_at(&s.stop, stops)
+}
+
+/// The index of the only stop equal to `stop`, or `None` when it is missing or ambiguous.
+fn unique_stop_at(stop: &GradientStop, stops: &[GradientStop]) -> Option<usize> {
+    let mut found = stops.iter().enumerate().filter(|(_, candidate)| *candidate == stop).map(|(i, _)| i);
     let at = found.next()?;
     found.next().is_none().then_some(at)
 }
@@ -1457,8 +1532,20 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         }
         return;
     }
-    if events.began() {
-        app.ui.gradient_panel.begun = Some(stops.clone());
+    for event in events.iter() {
+        if let EditEvent::Begin { id, .. } = event {
+            app.ui.gradient_panel.begun = Some(stops.clone());
+            app.ui.gradient_panel.ramp = Some(RampGesture {
+                id: *id,
+                owner: app.session.gradient_owner(),
+                selected: out.selected,
+                session_selected: app.session.selected_stop(),
+                selections: app.session.gradient_stop_selections(),
+                mid_selected: app.ui.gradient_panel.mid_selected,
+                stops: stops.clone(),
+                committed_on_removal: false,
+            });
+        }
     }
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
         let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
@@ -1466,24 +1553,23 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     });
     if matches!(events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. })) {
         app.ui.gradient_panel.begun = None;
+        app.ui.gradient_panel.ramp = None;
     }
     // A selection made mid-gesture lands with the gesture's commit, as the stops do.
     if out.selected != selected && (events.is_empty() || events.committed().is_some()) {
-        match out.selected {
-            Some(StopRef::Midpoint(_, m)) => {
-                app.ui.gradient_panel.mid_selected = Some((m, app.session.gradient_owner()));
-                if app.session.selected_stop().is_some() {
-                    select_stop(app, None);
-                }
-            }
-            Some(StopRef::Color(i)) => {
-                app.ui.gradient_panel.mid_selected = None;
-                if app.session.selected_stop() != Some(i) {
-                    select_stop(app, Some(i));
-                }
-            }
-            _ => {}
-        }
+        select_ramp_stop(app, out.selected);
+    }
+    if app.ui.gradient_panel.ramp.as_ref().is_some_and(|ramp| {
+        events.iter().any(|event| matches!(event, EditEvent::Begin { id, .. } | EditEvent::Update { id, .. } if *id == ramp.id))
+    })
+        && let Some(g) = current(app)
+        && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut()
+    {
+        ramp.selected = out.selected;
+        ramp.session_selected = app.session.selected_stop();
+        ramp.selections = app.session.gradient_stop_selections();
+        ramp.mid_selected = app.ui.gradient_panel.mid_selected;
+        ramp.stops = g.gradient.stops;
     }
     if let Some(request) = &out.color_requested {
         let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());

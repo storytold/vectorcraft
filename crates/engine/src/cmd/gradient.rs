@@ -79,6 +79,7 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     s.gradient_stop = index.map(|i| (i, StopOwner::of(s)));
+    s.gradient_stop_selections = s.gradient_stop_selections.wrapping_add(1);
     // A stop selected while previews run replaces the stop they show as selected.
     if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
         it.shown_stop = None;
@@ -206,6 +207,11 @@ impl Session {
     /// can remove stops).
     pub fn selected_stop(&self) -> Option<usize> {
         self.gradient_stop.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+    }
+
+    /// A counter that changes on every successful `gradient.selectStop`, including the same index or none.
+    pub fn gradient_stop_selections(&self) -> u64 {
+        self.gradient_stop_selections
     }
 
     /// Show stop `index` of the gradient behind the active proxy as the selected stop while the active document's
