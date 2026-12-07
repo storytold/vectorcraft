@@ -1103,8 +1103,9 @@ fn align_new_objects_reaches_grids_flares_and_add_on_shapes() {
 }
 
 /// A stroke weight below 1 pt on a pixel-aligned path is kept as it was set, by `stroke.set`, by
-/// Stroke Weight Down from 1 pt and for art drawn with it, and the path still snaps, its edges on
-/// whole points; a weight of 1 pt or more still becomes whole. Covers the lines of a rectangular
+/// Stroke Weight Down from 1 pt and for art drawn with it, and the path still snaps, its horizontal
+/// and vertical segments on whole points (the painted edges of the thin stroke fall between grid
+/// lines); a weight of 1 pt or more still becomes whole. Covers the lines of a rectangular
 /// grid drawn while Align New Objects to Pixel Grid is on (#11244).
 #[test]
 fn a_stroke_weight_below_one_point_is_kept() {
@@ -1112,6 +1113,7 @@ fn a_stroke_weight_below_one_point_is_kept() {
     s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
     let grid = s.execute("shape.rectangularGrid", &json!({"x": 10.3, "y": 20.6, "width": 100.4, "height": 50.7})).unwrap()["id"].as_u64().unwrap();
     let lines: Vec<u64> = s.doc().unwrap().doc.node(NodeId(grid)).unwrap().children().unwrap().iter().map(|c| c.id.0).collect();
+    assert!(lines.len() > 1, "the grid has a frame and dividers: {lines:?}");
     s.execute("select.set", &json!({"ids": [grid]})).unwrap();
     let steps = undo_len(&s);
     s.execute("stroke.set", &json!({"weight": 0.5})).unwrap();
