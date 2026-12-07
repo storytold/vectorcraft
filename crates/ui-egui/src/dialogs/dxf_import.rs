@@ -1363,9 +1363,9 @@ mod tests {
                 crate::placing::poll(app);
             }
             let st = app.session.doc().unwrap();
-            let mut out: Option<vectorcraft_geom::Rect> = None;
+            let mut out: Option<craft_geom::Rect> = None;
             st.doc.node(st.selection.objects[0]).unwrap().walk(&mut |c| {
-                if let Some(b) = c.path_data().and_then(vectorcraft_geom::PathData::bounds) {
+                if let Some(b) = c.path_data().and_then(craft_geom::PathData::bounds) {
                     out = Some(out.map_or(b, |o| o.union(b)));
                 }
             });

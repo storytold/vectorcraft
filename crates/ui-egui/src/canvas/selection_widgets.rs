@@ -16,8 +16,8 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Vec2};
-use vectorcraft_geom::{Point, Vec2 as DocVec};
 use vectorcraft_tools::{Action, Mods, PointerEvent, PointerKind, ToolContext};
 use vectorcraft_tools::{mirror, repeat_grid, repeat_radial, select, shaperwidget, trace_split};
 

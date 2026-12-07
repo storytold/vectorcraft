@@ -22,9 +22,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag;
@@ -295,10 +295,10 @@ impl TransformTool {
                 if v.hypot() < 1e-9 {
                     v = (frame.to_doc() * Point::new(0.0, 1.0)).to_vec2();
                 } else if shift {
-                    v = (frame.to_doc() * vectorcraft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
+                    v = (frame.to_doc() * craft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
                 }
                 let theta = v.y.atan2(v.x);
-                (reflect_matrix(o, theta), vectorcraft_geom::normalize_deg(-theta.to_degrees()), 0.0)
+                (reflect_matrix(o, theta), craft_geom::normalize_deg(-theta.to_degrees()), 0.0)
             }
             TransformKind::Scale => {
                 let d0 = local(start - o).to_vec2();
@@ -1057,12 +1057,8 @@ mod tests {
         let (mut d, id) = doc_with_rect();
         let l = d.layers[0].id;
         let other = d.alloc_id();
-        d.insert(
-            Some(l),
-            1,
-            Node::path(other, vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 260.0, 340.0, 300.0)), Appearance::default_art()),
-        )
-        .unwrap();
+        d.insert(Some(l), 1, Node::path(other, craft_geom::shapes::rectangle(Rect::new(300.0, 260.0, 340.0, 300.0)), Appearance::default_art()))
+            .unwrap();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();
@@ -1186,7 +1182,7 @@ mod tests {
             1,
             vectorcraft_doc::Node::path(
                 other,
-                vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0)),
+                craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0)),
                 vectorcraft_doc::Appearance::default_art(),
             ),
         )

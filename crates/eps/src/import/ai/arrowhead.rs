@@ -9,8 +9,8 @@
 //! unit is the head's weight as it is for VectorCraft's own heads. Art that paints nothing (the
 //! frame of the symbol's box, hidden or fully transparent art) is left out.
 
+use craft_geom::{Affine, FillRule, PathData, Point};
 use vectorcraft_doc::{AppearanceItem, CustomArrowhead, Node, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point};
 
 /// The most anchors an arrowhead symbol's art is read with, outlined strokes included, before its
 /// shapes are united.
@@ -184,9 +184,9 @@ fn sample_line(path: &PathData) -> Option<(f64, f64)> {
 mod tests {
     use std::sync::Arc;
 
+    use craft_geom::{PathData, Point, SubPath};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Node, NodeId, OpacityMask};
-    use vectorcraft_geom::{PathData, Point, SubPath};
 
     use super::head;
 

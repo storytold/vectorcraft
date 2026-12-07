@@ -11,10 +11,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, FillRule, Rect, Shape};
 
 use super::{Writer, Xy, blend_code, compound_path, hide};
 use crate::ai_ops;
@@ -142,7 +142,7 @@ fn brushed(n: &Node) -> bool {
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
-fn has_points(path: &vectorcraft_geom::PathData) -> bool {
+fn has_points(path: &craft_geom::PathData) -> bool {
     path.subpaths.iter().any(|sp| !sp.anchors.is_empty())
 }
 
@@ -942,7 +942,7 @@ impl Writer<'_> {
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
     /// (which its style's gradient fill is), placed on `fit` (the outline's bounds when `None`).
-    fn styled_outline(&mut self, orig: &Node, path: &vectorcraft_geom::PathData, rule: vectorcraft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
+    fn styled_outline(&mut self, orig: &Node, path: &craft_geom::PathData, rule: craft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
         let bounds = fit.unwrap_or_else(|| path.to_bezpath().bounding_box());
         let gradient = orig.appearance.items.iter().find_map(|i| match i {
             AppearanceItem::Fill(f) if matches!(f.paint, Paint::Gradient(_)) => Some(f),

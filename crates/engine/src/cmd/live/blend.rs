@@ -49,7 +49,7 @@ fn extend_spine(spec: &mut BlendSpec, old: &[Arc<Node>], old_spec: &BlendSpec, k
     let Some((mut path, anchors)) = live::pin_spine(old, old_spec) else { return };
     let Some(first) = old.first().and_then(|f| keys.iter().position(|k| k.id == f.id)) else { return };
     let Some(sp) = path.subpaths.first_mut().filter(|sp| !sp.closed) else { return };
-    let center = |k: &Arc<Node>| vectorcraft_geom::Anchor::corner(k.geometric_bounds().map(|b| b.center()).unwrap_or_default());
+    let center = |k: &Arc<Node>| craft_geom::Anchor::corner(k.geometric_bounds().map(|b| b.center()).unwrap_or_default());
     let before: Vec<_> = keys.iter().take(first).map(center).collect();
     let after: Vec<_> = keys.iter().skip(first + old.len()).map(center).collect();
     let shift = before.len();
@@ -179,7 +179,7 @@ fn edit_spine<T>(
     p: &Value,
     cmd: &str,
     label: &str,
-    f: impl FnOnce(&mut vectorcraft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>]) -> Result<T>,
+    f: impl FnOnce(&mut craft_geom::SubPath, &mut Vec<usize>, &mut [Arc<Node>]) -> Result<T>,
 ) -> Result<T> {
     let id = match crate::cmd::object_param(p, "id", cmd)? {
         Some(id) => id,

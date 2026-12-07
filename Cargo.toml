@@ -56,6 +56,10 @@ craft-codepage = { git = "https://github.com/storytold/craft-libs", rev = "d133a
 craft-pbr = { git = "https://github.com/storytold/craft-libs", rev = "d133aa765b2092bca1322314fac24a002dcdb219" }
 # The CPU rasterizer that draws a 3D effect's Render Settings › Rendered image: depth-buffered triangles, shadow maps.
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "d133aa765b2092bca1322314fac24a002dcdb219" }
+# The anchor-based path model, shape generators, hit testing and shape recognition over kurbo.
+craft-geom = { git = "https://github.com/storytold/craft-libs", rev = "d133aa765b2092bca1322314fac24a002dcdb219" }
+# Geometry assertions and proptest strategies for the path model (`geom` feature).
+craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "d133aa765b2092bca1322314fac24a002dcdb219", features = ["geom"] }
 # The framework facade (`craft::ui`, `craft::settings`, `craft::platform`, ...). No default features: each crate names
 # the members it imports.
 craft = { git = "https://github.com/storytold/craft-libs", rev = "d133aa765b2092bca1322314fac24a002dcdb219" }
@@ -67,7 +71,6 @@ craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "d1
 # Nightly profile isolation, launch protocol, and security fence.
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "d133aa765b2092bca1322314fac24a002dcdb219" }
 # internal
-vectorcraft-geom = { path = "crates/geom" }
 vectorcraft-color = { path = "crates/color" }
 vectorcraft-doc = { path = "crates/doc" }
 vectorcraft-pathops = { path = "crates/pathops" }
