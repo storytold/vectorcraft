@@ -422,15 +422,20 @@ impl FontDb {
     }
 
     /// The face of character style `st`: [`Self::face_version`] of its font, instanced at its
-    /// Variable Font settings ([`Self::instance`]).
+    /// Variable Font settings ([`Self::instance`]). Where type takes its face: when a host's font
+    /// index lists the face and it isn't drawn, it is asked of the host (RFC-0034). A lookup that
+    /// must ask nothing (a font menu's sample, a check) uses [`Self::face_version`].
     pub fn style_face(&self, st: &vectorcraft_doc::CharStyle) -> Option<Arc<FontFace>> {
         if let Some(id) = st.file_font_id
             && let Some(face) = self.read_file_faces().by_id.get(&id).and_then(std::sync::Weak::upgrade)
         {
             return Some(face);
         }
-        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref())?;
-        Some(self.instance(&face, &st.font_axes))
+        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref());
+        // Where type takes its face, a face a host's index lists is asked for (RFC-0034), also
+        // when the database has no face to draw it in meanwhile.
+        self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
+        Some(self.instance(&face?, &st.font_axes))
     }
 
     /// The em size characters of style `st` are set at, in `vertical` type or not: its size, or
