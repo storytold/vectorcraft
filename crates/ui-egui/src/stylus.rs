@@ -26,12 +26,10 @@ const ERASER: &str = "eraser";
 /// Gives the host's pen reader to the framework's pointer feed (`spec`) and to the app's
 /// [`Services::pen`], which [`sync_eraser_tool`] reads, so both read the same source. With no
 /// reader (`None`), neither has a pen.
-pub fn share_pen(spec: InstallSpec, services: &mut Services, pen: Option<PenSource>) -> InstallSpec {
+pub fn share_pen(mut spec: InstallSpec, services: &mut Services, pen: Option<PenSource>) -> InstallSpec {
     services.pen = pen.clone();
-    match pen {
-        Some(pen) => spec.pen(pen),
-        None => spec,
-    }
+    spec.pen = pen;
+    spec
 }
 
 /// What decides whether the active tool reads an airbrush pen's finger wheel ([`sync_wheel_use`]):
@@ -187,6 +185,10 @@ mod tests {
         let mut services = Services::default();
         let spec = share_pen(craft::ui::testing::install_spec(), &mut services, None);
         assert!(spec.pen.is_none() && services.pen.is_none(), "no reader, no pen");
+
+        let with_pen = craft::ui::testing::install_spec().pen(PenSource::default());
+        let spec = share_pen(with_pen, &mut services, None);
+        assert!(spec.pen.is_none() && services.pen.is_none(), "no reader clears a pen the spec already had");
     }
 
     #[test]
