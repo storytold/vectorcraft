@@ -42,6 +42,7 @@ impl Session {
             cmd::settle_interaction(self)?;
         }
         let menu = self.menu.clone();
+        let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
@@ -177,7 +178,7 @@ impl Session {
                         Some(l) if *l.selection == before_sel => l.selection.clone(),
                         _ => Arc::new(before_sel),
                     };
-                    st.push_undo(label.to_string(), before, selection);
+                    st.push_undo(label.to_string(), before, selection, Some(gradient_marks));
                 }
                 Ok(v)
             }
@@ -252,8 +253,64 @@ impl Session {
 
     fn select_unwatched(&mut self, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         self.active_appearance_item = None;
+        let uid = self.doc()?.uid;
+        self.select_document_unwatched(uid, f)
+    }
+
+    /// Change the selection in an open document without switching the active document.
+    pub fn select_in_document(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
+        if self.active().is_some_and(|st| st.uid == uid) {
+            return self.select(f);
+        }
+        self.select_document_unwatched(uid, f)
+    }
+
+    /// Give document `uid` back a selection it had, new art included, through the selection
+    /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
+    /// artboard that is not new art are left out. In the active document, outside a command and an
+    /// interaction, the journal records the selection that comes back, with the current layer kept,
+    /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
+    /// them (with New Art Has Basic Appearance on, a symbol part or an Objects on Path member does
+    /// not load its paints, as `symbol.instance.selectPart` and
+    /// `object.objectsOnPath.selectMember` do not), so a recorded action replays as it ran.
+    pub fn restore_selection(&mut self, uid: u64, selection: Selection) -> Result<()> {
+        let active = self.active().is_some_and(|st| st.uid == uid && st.interaction.is_none()) && self.depth == 0;
+        let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
+        let (made, layer) = (st.selection.clone(), st.active_layer);
+        st.selection_record = None;
+        st.selection = selection;
+        self.select_in_document(uid, |_, _| {})?;
+        if !active {
+            return Ok(());
+        }
+        let Some(st) = self.document_mut(uid) else { return Ok(()) };
+        if st.selection == made {
+            return Ok(());
+        }
+        let steps = selection_steps(&st.selection, &made, &st.doc, layer, &st.highlighted_rows());
+        // Only the selection commands load paints on replay: a symbol part comes back through
+        // `symbol.instance.selectPart` and an Objects on Path member through
+        // `object.objectsOnPath.selectMember`, which load none.
+        let loads = steps.iter().any(|(id, _)| id.starts_with("select.") || id == "layer.target");
+        let (from, grouped) = (self.journal.len(), self.undo_group_docs());
+        for step in steps {
+            self.journal.push(step);
+        }
+        self.journal_in_undo_groups(Some(uid), &grouped, from);
+        // As `Session::execute` does after a selection command, which starts without the marker
+        // of a defaults-only paint that ran before it.
+        self.defaults_only_ran = None;
+        self.inherit_new_art();
+        if loads {
+            self.load_selection_paints();
+        }
+        Ok(())
+    }
+
+    /// Apply the selection filters and update the editing state of document `uid`.
+    fn select_document_unwatched(&mut self, uid: u64, f: impl FnOnce(&Document, &mut Selection)) -> Result<()> {
         let menu = self.menu.clone();
-        let st = self.doc_mut()?;
+        let st = self.document_mut(uid).ok_or(EngineError::NoDocument)?;
         let before = st.selection.objects.clone();
         let new_art = st.selection.new_art.clone();
         let record = if st.selection_record().is_some() { st.selection_record.take() } else { None };
@@ -294,6 +351,7 @@ impl Session {
             st.layer_rows.clear();
         }
         st.revision += 1;
+        st.selections = st.selections.wrapping_add(1);
         // Puppet Warp pins belong to the art they were placed on: another selection starts afresh.
         if st.doc.puppet.as_ref().is_some_and(|p| p.ids != st.selection.objects) {
             cmd::distortcmds::drop_puppet_pins(st);
@@ -412,8 +470,8 @@ impl Session {
 
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
-    /// again. Otherwise a tool drag starts from the document the command left and from its own
-    /// selection, without the objects the command removed, hid or locked. The preview that
+    /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
+    /// and a tool drag starts from that document and from its own selection, without the objects the command removed, hid or locked. The preview that
     /// Real-time Drawing showed is applied to it again. The warning or the error of that preview goes to
     /// the command's result ([`Session::note_settled_warning`]); a preview that fails leaves the
     /// interaction with nothing to commit. An interaction whose document the command closed ends,
@@ -474,6 +532,7 @@ impl Session {
             }
         }
         let active = self.active().is_some_and(|d| d.uid == uid);
+        let gradient_marks = self.gradient_marks();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -522,6 +581,9 @@ impl Session {
             return;
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
+        it.gradient_marks = gradient_marks;
+        st.revision += 1;
+        it.revision = st.revision;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
@@ -616,6 +678,7 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
+        let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
             return Ok(());
@@ -650,6 +713,8 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            gradient_marks,
+            shown_stop: None,
         });
         Ok(())
     }
@@ -851,7 +916,7 @@ impl Session {
         // `keep_interaction` records no undo step): the last real transformation stands.
         let changed = !Arc::ptr_eq(&it.doc, &st.doc);
         // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
-        let moved = vectorcraft_geom::Vec2::new(
+        let moved = craft_geom::Vec2::new(
             preview.1.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
             preview.1.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
         );
@@ -886,7 +951,7 @@ impl Session {
                     options[key] = v.clone();
                 }
             }
-            st.last_transform = Some(LastTransform::Matrix(vectorcraft_geom::Affine::translate(moved), options));
+            st.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
             st.last_perspective = None;
         } else if preview.0 == "object.transformEach" && changed {
             // Transform Again repeats it as it stood when OK was pressed.
@@ -1079,7 +1144,7 @@ fn drag_targets(params: &mut Value, began: &Document, doc: &Document) -> bool {
 /// order (Reverse Path Direction) or reshaped, or a subpath opened or closed. A path the command
 /// moved as a whole keeps its numbers.
 fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
-    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[vectorcraft_geom::SubPath]> {
+    fn path(d: &Document, id: vectorcraft_doc::NodeId) -> Option<&[craft_geom::SubPath]> {
         d.node(id).and_then(|n| n.path_data()).map(|p| p.subpaths.as_slice())
     }
     selection.anchors.keys().chain(selection.segments.keys()).any(|&id| match (path(began, id), path(doc, id)) {
@@ -1091,16 +1156,14 @@ fn renumbered(selection: &Selection, began: &Document, doc: &Document) -> bool {
 /// Whether the subpaths `now` are the subpaths `was` moved by one offset: the same number of each,
 /// each opened or closed as before, every anchor of the same kind, and every anchor and handle
 /// offset alike.
-fn moved_whole(was: &[vectorcraft_geom::SubPath], now: &[vectorcraft_geom::SubPath]) -> bool {
+fn moved_whole(was: &[craft_geom::SubPath], now: &[craft_geom::SubPath]) -> bool {
     if was.len() != now.len() || was.iter().zip(now).any(|(a, b)| a.closed != b.closed || a.anchors.len() != b.anchors.len()) {
         return false;
     }
     let mut pairs = was.iter().zip(now).flat_map(|(a, b)| a.anchors.iter().zip(b.anchors.iter()));
     let Some((a0, b0)) = pairs.next() else { return true };
     let (dx, dy) = (b0.p.x - a0.p.x, b0.p.y - a0.p.y);
-    let alike = |a: vectorcraft_geom::Point, b: vectorcraft_geom::Point| {
-        (b.x - a.x - dx).abs() <= vectorcraft_geom::EPS && (b.y - a.y - dy).abs() <= vectorcraft_geom::EPS
-    };
+    let alike = |a: craft_geom::Point, b: craft_geom::Point| (b.x - a.x - dx).abs() <= craft_geom::EPS && (b.y - a.y - dy).abs() <= craft_geom::EPS;
     std::iter::once((a0, b0)).chain(pairs).all(|(a, b)| a.kind == b.kind && alike(a.p, b.p) && alike(a.h_in, b.h_in) && alike(a.h_out, b.h_out))
 }
 

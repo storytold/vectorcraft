@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use craft::platform::clock::monotonic_ms;
+use craft_geom::Affine;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::file_access::ScopeHandle;
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
 
 use crate::CacheKey;

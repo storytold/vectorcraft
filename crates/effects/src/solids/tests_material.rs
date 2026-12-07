@@ -1,7 +1,7 @@
+use craft_geom::BezPath;
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_doc::color::BlendMode;
-use vectorcraft_geom::BezPath;
 
 use super::*;
 
@@ -333,8 +333,8 @@ fn finite_art_colors(n: &Node, counts: &mut [usize; 2]) {
 
 #[test]
 fn issue_2126_bevel_facets_are_finite_and_continuous() {
+    use craft_geom::{Shape, kurbo::RoundedRect};
     use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
-    use vectorcraft_geom::{Shape, kurbo::RoundedRect};
 
     // #2126: a curved outline with a Classic bevel shape keeps finite colors and joined highlights.
     let path = PathData::from_bezpath(&RoundedRect::new(100.0, 100.0, 240.0, 200.0, 20.0).to_path(0.1));
@@ -374,7 +374,7 @@ fn a_shiny_material_screens_a_highlight_over_its_faces() {
 fn a_pattern_takes_no_material_highlight() {
     for id in TAKES {
         let mut n = square_node();
-        let paint = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let paint = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
         n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
         n.appearance.effects.push(crate::new_effect(id, &json!({ MATERIAL: {"roughness": 0.3, "metallic": 0.0} })).unwrap_or_else(|| panic!("{id}")));
         let art = if id == crate::REVOLVE { crate::revolve_art(&n) } else { solid_art(&n) };

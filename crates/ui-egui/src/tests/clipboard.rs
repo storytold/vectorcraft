@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::addons::dialogs::tests as host;
 use crate::{Services, VectorcraftApp, dialogs, menus};
@@ -273,6 +273,27 @@ fn a_paste_check_runs_in_line_when_the_probe_has_stopped() {
     assert!(until(&mut app, true), "the in-line check sees the bitmap");
     super::sysclip::copy_elsewhere(&board, vec![]);
     assert!(!until(&mut app, false), "and stops seeing it once it is gone");
+}
+
+/// While the probe thread runs, no frame asks the app's own clipboard handle whether Paste has
+/// something to take: that check can block for seconds on a slow clipboard owner.
+#[test]
+fn frames_leave_the_paste_check_to_a_running_probe() {
+    let (fake, board) = super::sysclip::fake();
+    let (probe_fake, probe_board) = super::sysclip::fake();
+    super::sysclip::copy_elsewhere(&probe_board, vec![(vectorcraft_engine::cmd::clipboard::PNG, super::sysclip::blue_png())]);
+    let services = Services {
+        clipboard: Some(Box::new(fake)),
+        clipboard_probe: Some(Box::new(move || -> Box<dyn ClipboardBackend> { Box::new(probe_fake) })),
+        ..Default::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services);
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    for _ in 0..20 {
+        super::sysclip::frame(&mut app, vec![]);
+    }
+    assert!(app.clipboard_probe.is_some(), "the probe is running");
+    assert_eq!(super::sysclip::has_calls(&board), 0, "no frame checked the clipboard in line");
 }
 
 #[test]

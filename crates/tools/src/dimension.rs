@@ -5,13 +5,13 @@
 //! drag on a path measures the whole path's width or height instead. Escape cancels without
 //! leaving any artwork.
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use craft_geom::{BezPath, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use vectorcraft_doc::{
     Node, NodeId, NodeKind,
     dimension::{self, Dimension, DimensionMode, DimensionOptions, DimensionSource, FreePoint, Orientation, PointRef, SegmentRef},
 };
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
 
 /// The three kinds of dimension the tool draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -214,7 +214,7 @@ const ANCHOR_REACH: f64 = 8.0;
 /// `at` as a Shift click picks it: the direction from `last` snapped to 45° steps (from the
 /// constrain angle), the distance kept.
 fn constrained(cx: &ToolContext, last: Point, at: Point) -> Point {
-    last + vectorcraft_geom::constrain_angle_from(at - last, 45.0, cx.constrain_angle)
+    last + craft_geom::constrain_angle_from(at - last, 45.0, cx.constrain_angle)
 }
 
 /// Nearest editable segment, with bounded work and no snapping to dimension artwork itself.
@@ -238,7 +238,7 @@ fn pick_among<'a>(cx: &ToolContext, p: Point, roots: impl Iterator<Item = &'a No
                         return;
                     }
                     *budget -= 1;
-                    use vectorcraft_geom::kurbo::ParamCurveNearest;
+                    use craft_geom::kurbo::ParamCurveNearest;
                     let near = sp.segment(i).nearest(p, 1e-4);
                     if near.distance_sq < *dist * *dist {
                         *dist = near.distance_sq.sqrt();
@@ -620,7 +620,7 @@ fn anchor_over_corner(cx: &ToolContext, p: Point, corner: &PreviewCorner, anchor
 /// an end here: it lies a few points off that point. Only with Smart Guides or Snap to Point on.
 /// Bounded work, and the topmost dimension wins a tie, as in [`anchor_under`].
 fn on_dimensions(cx: &ToolContext, p: Point) -> Option<(Point, bool)> {
-    use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveNearest};
+    use craft_geom::kurbo::{ParamCurve, ParamCurveNearest};
     #[derive(Default)]
     struct Best {
         end: Option<(f64, Point)>,
@@ -712,7 +712,7 @@ fn on_dimensions(cx: &ToolContext, p: Point) -> Option<(Point, bool)> {
 /// a geometry effect on it, on a part of it or on a group around it draws elsewhere is not taken
 /// where effects are drawn.
 fn dimension_under(cx: &ToolContext, p: Point) -> Option<(NodeId, f64)> {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     fn art(n: &Node, p: Point, budget: &mut usize, near: &mut f64) {
         if *budget == 0 || !n.visible {
             return;
@@ -889,14 +889,14 @@ fn line_level(levels: &[DimensionLine], d: &Dimension, p: Point, reach: f64) -> 
 
 /// The point of `edge` closest to `p`.
 fn nearest_on(cx: &ToolContext, edge: &SegmentRef, p: Point) -> Option<Point> {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     let sp = cx.doc.node(edge.node)?.path_data()?.subpaths.get(edge.subpath)?;
     if edge.segment >= sp.segment_count() {
         return None;
     }
     let c = sp.segment(edge.segment);
     let t = c.nearest(p, 1e-4).t;
-    use vectorcraft_geom::kurbo::ParamCurve;
+    use craft_geom::kurbo::ParamCurve;
     let q = c.eval(t);
     (q.x.is_finite() && q.y.is_finite()).then_some(q)
 }
@@ -1793,7 +1793,7 @@ mod tests {
         assert!(t.levels.is_empty(), "an angular dimension reads no lines");
         // A radius (dragged outwards from a circle) and a diameter (inwards) read none either.
         let circle = d.alloc_id();
-        let round = vectorcraft_geom::shapes::ellipse(Rect::new(400.0, 150.0, 500.0, 250.0));
+        let round = craft_geom::shapes::ellipse(Rect::new(400.0, 150.0, 500.0, 250.0));
         d.insert(Some(l), usize::MAX, Node::path(circle, round, vectorcraft_doc::Appearance::default_art())).unwrap();
         let c = cx(&d, &s, &p);
         for (to, mode) in [(530.0, "radius"), (470.0, "diameter")] {
@@ -2162,7 +2162,7 @@ mod tests {
         // A line of another path through the corner leaves the point held against the rectangle.
         let mut crossed = d.clone();
         let (l, line) = (crossed.layers[0].id, crossed.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
         crossed.insert(Some(l), 1, Node::path(line, path, vectorcraft_doc::Appearance::default_art())).expect("the line");
         let pending = pick(&ToolContext { preview_bounds: true, ..cx(&crossed, &s, &p) });
         assert!(near(pending.a, Point::new(99.5, 99.5)), "{:?}", pending.a);
@@ -2182,7 +2182,7 @@ mod tests {
         let mut compound = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, hole, part, whole) = (compound.layers[0].id, compound.alloc_id(), compound.alloc_id(), compound.alloc_id());
         let square = |id, a: f64, b: f64| {
-            std::sync::Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(a, a, b, b)), Default::default()))
+            std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(a, a, b, b)), Default::default()))
         };
         let children = vec![square(hole, 140.0, 160.0), square(part, 100.0, 200.0)];
         let mut n = Node::new(whole, NodeKind::Compound { children, rule: Default::default() });
@@ -2231,7 +2231,7 @@ mod tests {
         wide.stroke_mut().expect("a stroke").width = 40.0;
         d.node_mut(id).expect("the rectangle").appearance = wide.into();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 82.0), Point::new(95.0, 82.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 82.0), Point::new(95.0, 82.0)], false));
         d.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2247,7 +2247,7 @@ mod tests {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, hole, part, whole) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
         let square =
-            |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
+            |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
         let mut children = vec![square(hole, 140.0, 160.0), square(part, 100.0, 200.0)];
         for _ in 0..extra {
             children.push(square(d.alloc_id(), 150.0, 151.0));
@@ -2343,7 +2343,7 @@ mod tests {
         // An unstroked line whose end lies 2.5 points outside the corner.
         let mut other = d.clone();
         let (l, line) = (other.layers[0].id, other.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(97.0, 97.0), Point::new(50.0, 50.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(97.0, 97.0), Point::new(50.0, 50.0)], false));
         other.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&other, &s, &p) };
         let pending = pick(&c, [(97.5, 97.5), (199.0, 199.0)]);
@@ -2356,8 +2356,7 @@ mod tests {
         // anchor takes the point, not the rectangle's own anchor on the stroke's centerline.
         let mut beside = d.clone();
         let (l, line) = (beside.layers[0].id, beside.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(100.5, 100.0), Point::new(150.0, 50.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(100.5, 100.0), Point::new(150.0, 50.0)], false));
         beside.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let pending = pick(&ToolContext { preview_bounds: true, ..cx(&beside, &s, &p) }, [(100.0, 100.0), (199.0, 199.0)]);
         let Some(DimensionSource::Points { a: Some(a), .. }) = &pending.source else { panic!("{:?}", pending.source) };
@@ -2366,7 +2365,7 @@ mod tests {
         let pending = pick(&ToolContext { preview_bounds: true, ..cx(&d, &s, &p) }, [(101.0, 101.0), (199.0, 199.0)]);
         let Some(DimensionSource::Points { free_a: Some(free), .. }) = &pending.source else { panic!("{:?}", pending.source) };
         let mut moved = d.clone();
-        moved.node_mut(id).expect("the rectangle").transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+        moved.node_mut(id).expect("the rectangle").transform(craft_geom::Affine::translate((10.0, 0.0)), false);
         assert!(free.position(&moved).is_some_and(|q| near(q, Point::new(109.5, 99.5))), "{:?}", free.position(&moved));
         let mut wider = d.clone();
         let mut wide = vectorcraft_doc::Appearance::default_art();
@@ -2376,7 +2375,7 @@ mod tests {
         // Scaled 200% with Scale Strokes off, the point moves with the anchors and no longer sits
         // on the corner of the preview bounds, which the 1 point stroke puts at (199.5, 199.5).
         let mut scaled = d.clone();
-        scaled.node_mut(id).expect("the rectangle").transform(vectorcraft_geom::Affine::scale(2.0), false);
+        scaled.node_mut(id).expect("the rectangle").transform(craft_geom::Affine::scale(2.0), false);
         assert!(free.position(&scaled).is_some_and(|q| near(q, Point::new(199.0, 199.0))), "{:?}", free.position(&scaled));
     }
 
@@ -2391,7 +2390,7 @@ mod tests {
         let near = |a: Point, b: Point| a.distance(b) < 1e-9;
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, circle) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::shapes::ellipse(Rect::new(296.0, 296.0, 304.0, 304.0));
+        let path = craft_geom::shapes::ellipse(Rect::new(296.0, 296.0, 304.0, 304.0));
         d.insert(Some(l), 0, Node::path(circle, path, vectorcraft_doc::Appearance::default_art())).expect("the circle");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2403,8 +2402,7 @@ mod tests {
         // end, and a click nearer the corner picks the corner.
         let (mut d, id) = doc_with_rect();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(50.0, 20.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(50.0, 20.0)], false));
         d.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2415,7 +2413,7 @@ mod tests {
         // Another path's end right on the corner: a click on the rectangle's anchor picks that end.
         let (mut d, _) = doc_with_rect();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(99.5, 99.5), Point::new(50.0, 20.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(99.5, 99.5), Point::new(50.0, 20.0)], false));
         d.insert(Some(l), 0, Node::path(line, path, Default::default())).expect("the line");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         let mut t = DimensionTool::default();
@@ -2425,8 +2423,7 @@ mod tests {
         // click by it picks its anchor.
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, dot) = (d.layers[0].id, d.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(300.0, 300.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(300.0, 300.0)], false));
         let mut round = vectorcraft_doc::Appearance::default_art();
         let stroke = round.stroke_mut().expect("a stroke");
         (stroke.width, stroke.cap) = (10.0, vectorcraft_doc::LineCap::Round);
@@ -2450,7 +2447,7 @@ mod tests {
             } else {
                 let mut fresh = vectorcraft_doc::Document::new(500.0, 500.0);
                 let (l, part, whole) = (fresh.layers[0].id, fresh.alloc_id(), fresh.alloc_id());
-                let mut member = Node::path(part, vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+                let mut member = Node::path(part, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
                 member.appearance = wide.into();
                 let n = Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(member)], rule: Default::default() });
                 fresh.insert(Some(l), 0, n).expect("the compound path");
@@ -2465,11 +2462,11 @@ mod tests {
         // the corner its box puts there.
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, hole, part, whole) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let mut guide = Node::path(part, vectorcraft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+        let mut guide = Node::path(part, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
         if let NodeKind::Path { guide, .. } = &mut guide.kind {
             *guide = true;
         }
-        let small = Node::path(hole, vectorcraft_geom::shapes::rectangle(Rect::new(140.0, 140.0, 160.0, 160.0)), Default::default());
+        let small = Node::path(hole, craft_geom::shapes::rectangle(Rect::new(140.0, 140.0, 160.0, 160.0)), Default::default());
         let mut n =
             Node::new(whole, NodeKind::Compound { children: vec![std::sync::Arc::new(small), std::sync::Arc::new(guide)], rule: Default::default() });
         n.appearance = vectorcraft_doc::Appearance::default_art().into();
@@ -2481,7 +2478,7 @@ mod tests {
         // Two stroked rectangles sharing the edge x = 200; the right one is on top.
         let (mut d, left) = doc_with_rect();
         let (l, right) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 200.0));
+        let path = craft_geom::shapes::rectangle(Rect::new(200.0, 100.0, 300.0, 200.0));
         d.insert(Some(l), 1, Node::path(right, path, vectorcraft_doc::Appearance::default_art())).expect("the right rectangle");
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
         for (pointer, corner, holder) in [((200.4, 99.6), (200.5, 99.5), left), ((199.6, 99.6), (199.5, 99.5), right)] {
@@ -2505,7 +2502,7 @@ mod tests {
     fn a_point_is_held_for_a_corner_only_when_picked_on_it() {
         let (mut d, id) = doc_with_rect();
         let (l, line) = (d.layers[0].id, d.alloc_id());
-        let path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 99.5), Point::new(300.0, 99.5)], false));
         d.insert(Some(l), 1, Node::path(line, path, Default::default())).expect("the line");
         let (s, p) = (Selection::default(), paint());
         let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
@@ -2538,8 +2535,7 @@ mod tests {
     fn group_stroked_on_its_own() -> (vectorcraft_doc::Document, [NodeId; 2]) {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, small, square, group) = (d.layers[0].id, d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let path =
-            |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
+        let path = |id, a: f64, b: f64| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(Rect::new(a, a, b, b)), Default::default()));
         let mut g = Node::group(group, vec![path(small, 140.0, 160.0), path(square, 100.0, 200.0)]);
         let mut stroked = vectorcraft_doc::Appearance::default_art();
         let stroke = stroked.stroke_mut().expect("a stroke");
@@ -2572,8 +2568,7 @@ mod tests {
         // dimension, so it gives no corner, and the click picks the square's anchor.
         let mut held = d.clone();
         let (group, id, line) = (held.layers[0].children().and_then(|c| c.first()).map(|g| g.id), held.alloc_id(), held.alloc_id());
-        let rule =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false));
+        let rule = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(100.0, 300.0), Point::new(200.0, 300.0)], false));
         let mut drawn =
             Node::new(id, NodeKind::Group { children: vec![std::sync::Arc::new(Node::path(line, rule, Default::default()))], clip: false });
         let recipe = DimensionTool::default().recipe(DimensionMode::Linear, Point::new(100.0, 300.0), Point::new(200.0, 300.0), Point::ZERO, None);
@@ -2593,7 +2588,7 @@ mod tests {
             ..Default::default()
         };
         let mut t = vectorcraft_doc::TextObject::point(Point::new(300.0, 300.0), "Some words", style);
-        t.kind = vectorcraft_doc::TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 40.0)) };
+        t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 40.0)) };
         d.insert(Some(l), 1, Node::new(text, NodeKind::Text(Box::new(t)))).expect("the type");
         let c = ToolContext { preview_bounds: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
         let pending = linear_picks(&c, [(289.0, 289.0), (199.0, 199.0)]);
@@ -2620,7 +2615,7 @@ mod tests {
             let (mut d, [group, _]) = group_stroked_on_its_own();
             for _ in 0..extra {
                 let (id, at) = (d.alloc_id(), d.node(group).map_or(0, |g| g.children().map_or(0, Vec::len)));
-                let dot = Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(150.0, 150.0, 151.0, 151.0)), Default::default());
+                let dot = Node::path(id, craft_geom::shapes::rectangle(Rect::new(150.0, 150.0, 151.0, 151.0)), Default::default());
                 d.insert(Some(group), at, dot).expect("a member");
             }
             let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
@@ -2682,7 +2677,7 @@ mod tests {
         let near = |a: Point, b: Point| a.distance(b) < 1e-9;
         let moved = |by: (f64, f64)| {
             let mut m = d.clone();
-            m.node_mut(id).expect("the rectangle").transform(vectorcraft_geom::Affine::translate(by), false);
+            m.node_mut(id).expect("the rectangle").transform(craft_geom::Affine::translate(by), false);
             m
         };
         let click = |t: &mut DimensionTool, c: &ToolContext, (x, y): (f64, f64), shift: bool| {
@@ -2714,8 +2709,7 @@ mod tests {
         let mut gone = right.clone();
         gone.remove(id).expect("the rectangle");
         let (l, line) = (gone.layers[0].id, gone.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(400.0, 300.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 300.0), Point::new(400.0, 300.0)], false));
         gone.insert(Some(l), 0, Node::path(line, path, Default::default())).expect("the line");
         let mut t = DimensionTool::default();
         click(&mut t, &base(&d), (101.0, 101.0), false);
@@ -2751,8 +2745,7 @@ mod tests {
         // point keeps the segment it was picked on, where a pick there now finds the line.
         let mut covered = down.clone();
         let (l, line) = (covered.layers[0].id, covered.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(0.0, 120.0), Point::new(300.0, 120.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 120.0), Point::new(300.0, 120.0)], false));
         covered.insert(Some(l), 0, Node::path(line, path, Default::default())).expect("the line");
         let c = unbounded(&covered);
         let at = Point::new(150.0, 120.0);
@@ -2776,8 +2769,7 @@ mod tests {
     fn hovering_right_on_a_dimension_lines_end_shows_the_anchor_ring() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         let (l, id) = (d.layers[0].id, d.alloc_id());
-        let path =
-            vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(400.0, 300.0)], false));
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(400.0, 300.0)], false));
         let mut n = Node::path(id, path, Default::default());
         let recipe = DimensionTool::default().recipe(DimensionMode::Linear, Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::ZERO, None);
         n.extras_mut().dimension = Some(Box::new(recipe));
@@ -2812,14 +2804,14 @@ mod tests {
     /// compound path's own segments. A press there that moves a few pixels picks it too.
     #[test]
     fn an_anchor_under_another_objects_edge_is_picked() {
+        use craft_geom::Rect;
         use std::sync::Arc;
         use vectorcraft_doc::{Appearance, NodeKind};
-        use vectorcraft_geom::Rect;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let (outer, inner, compound) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
-        let mut path = vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
-        path.subpaths.extend(vectorcraft_geom::shapes::rectangle(Rect::new(150.0, 103.0, 180.0, 130.0)).subpaths);
+        let mut path = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+        path.subpaths.extend(craft_geom::shapes::rectangle(Rect::new(150.0, 103.0, 180.0, 130.0)).subpaths);
         let art = Node::path(compound, path, Appearance::default_art());
         let inner_group = Node::new(inner, NodeKind::Group { children: vec![Arc::new(art)], clip: false });
         let group = Node::new(outer, NodeKind::Group { children: vec![Arc::new(inner_group)], clip: false });
@@ -3043,8 +3035,8 @@ mod tests {
     /// point reaches. With Snap to Perpendicular and Snap to Tangent off it stays at the pointer.
     #[test]
     fn the_second_point_lands_square_to_a_segment_or_grazing_a_curve() {
+        use craft_geom::{Rect, shapes};
         use vectorcraft_doc::Appearance;
-        use vectorcraft_geom::{Rect, shapes};
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let (line, circle) = (d.alloc_id(), d.alloc_id());

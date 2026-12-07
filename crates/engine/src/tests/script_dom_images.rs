@@ -802,7 +802,7 @@ fn a_placed_items_file_binds_the_exact_id_of_the_image_placed() {
 /// it became is named by a fresh wrapper.
 #[test]
 fn a_stale_placed_item_is_refused_as_the_relative_object_of_move() {
-    let base = folder("stale-relative");
+    let base = folder("stale-relative-move");
     let a = base.join("main/a.png");
     std::fs::write(&a, gray_png(4, 4)).unwrap();
     let mut s = session();

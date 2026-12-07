@@ -180,7 +180,7 @@ pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
     if let Some(st) = index.and_then(|i| app.session.documents().get(i))
         && let Some(path) = &st.path
     {
-        app.saves.watch.known_now(st.uid, Path::new(path));
+        app.saves.known_now(st.uid, Path::new(path));
     }
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -298,6 +298,7 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Settings) => tl!("Keep settings of its own"),
         Some(permissions::Permission::Cache) => tl!("Keep a cache of its own, which you can clear"),
         Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
+        Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()

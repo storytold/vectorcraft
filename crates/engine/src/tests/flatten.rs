@@ -1,10 +1,10 @@
 //! Object → Flatten Transparency (M3.91): atomic regions with the composited colours, rasterized
 //! complex regions, the options and presets, undo and the look of the result.
 
+use craft_geom::{BezPath, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::{BezPath, Point, Rect, Shape};
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::tests_expand::{RANDOM_CASES, random_transforms};

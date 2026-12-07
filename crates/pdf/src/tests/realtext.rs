@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::text::{Bullet, NumberStyle, ParaList};
 use vectorcraft_doc::{CharStyle, Document, Effect, Node, NodeKind, ParaStyle, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, shapes};
 use vectorcraft_text::{FALLBACK_FAMILY, FontDb};
 
 use crate::*;
@@ -102,7 +102,7 @@ fn type_copied_by_a_transform_effect_is_written_as_text() {
 /// when `hyphenate` is set.
 fn hyphenated(text: &str, style: CharStyle, hyphenate: bool) -> TextObject {
     let mut t = TextObject::point(Point::ZERO, text, style);
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 140.0, 280.0)) };
     t.xf = Affine::IDENTITY;
     t.para.hyphenate = hyphenate;
     t
@@ -215,7 +215,7 @@ fn kashidas_are_not_written_as_hyphens() {
     };
     let text = "كتب ورد محمد";
     let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: face.family.clone(), ..style(20.0) });
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 320.0, 280.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 320.0, 280.0)) };
     t.xf = Affine::IDENTITY;
     t.para.justify = vectorcraft_doc::Justify::JustifyAll;
     t.para.kashida = vectorcraft_doc::text::Kashida::Medium;
@@ -1092,7 +1092,7 @@ fn mark_stream(bytes: &[u8]) -> (usize, Vec<String>, Vec<String>) {
 
 /// Every contour, including each dot and harakat, must stay at the outline export's position.
 fn mark_placement(real: &[u8], outlined: &[u8]) {
-    use vectorcraft_geom::{PathEl, Shape};
+    use craft_geom::{PathEl, Shape};
     let contours = |bytes: &[u8]| {
         let mut boxes = vec![];
         import_as(bytes, TextAs::Outlines).walk(|n| {

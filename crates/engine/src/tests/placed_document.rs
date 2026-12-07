@@ -3,10 +3,10 @@
 //! relinked when the file changes, and turned into an editable copy (Break Link, Expand). A PDF
 //! or `.ai` page places the same way.
 
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
 use crate::*;
@@ -34,7 +34,7 @@ fn star_source(path: &str, title: &str) {
     let art = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(BLUE));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: std::sync::Arc::new(art) });
     let id = d.alloc_id();
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
     write(path, &vectorcraft_format::save_file(&d));
 }
 
@@ -1417,8 +1417,8 @@ fn saved_for_older_apps_with_a_precision_the_placed_art_is_rounded_too() {
     let mut d = Document::new(100.0, 100.0);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let points = [(3.4876474632797176, 1.0), (90.0, 2.123456789), (40.0, 80.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::path::SubPath::polyline(&points, true));
+    let points = [(3.4876474632797176, 1.0), (90.0, 2.123456789), (40.0, 80.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let path = craft_geom::PathData::single(craft_geom::path::SubPath::polyline(&points, true));
     d.insert(Some(layer), 0, Node::path(id, path, look(BLUE))).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();
@@ -1471,9 +1471,9 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
     let star = Node::path(vectorcraft_doc::NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(BLUE));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Star".into(), art: std::sync::Arc::new(star) });
     let id = d.alloc_id();
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: vectorcraft_geom::Affine::IDENTITY })).unwrap();
-    let points = [(3.4876474632797176, 10.5), (96.5, 2.4876), (40.4876, 97.5)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let path = vectorcraft_geom::PathData::single(vectorcraft_geom::path::SubPath::polyline(&points, true));
+    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+    let points = [(3.4876474632797176, 10.5), (96.5, 2.4876), (40.4876, 97.5)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let path = craft_geom::PathData::single(craft_geom::path::SubPath::polyline(&points, true));
     let id = d.alloc_id();
     d.insert(Some(layer), 1, Node::path(id, path, look(RED))).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
@@ -1507,7 +1507,7 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
         n
     };
     let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
-    let older = vectorcraft_format::VERSION - 1;
+    let older = vectorcraft_format::PLACED_SINCE - 1;
     let old =
         vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": older})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&old), 0, "{}", old.unknown[vectorcraft_brush::DOC_KEY]);
@@ -1519,6 +1519,8 @@ fn saved_for_older_apps_placed_documents_in_brush_art_become_their_art() {
     let current = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap())).unwrap();
     assert_eq!(placed_in_brushes(&current), 2, "the current version keeps them placed");
     assert!(current.symbols.iter().all(|s| !s.name.starts_with(prefix)));
+    let v4 = vectorcraft_format::load(&decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": 4})).unwrap())).unwrap();
+    assert_eq!(placed_in_brushes(&v4), 2, "version 4 keeps them placed too");
     // With a precision, the preview shows the brushes' art as the file holds it, rounded.
     let file = decode(&s.execute("file.saveCopy", &json!({"version": older, "precision": 0, "preview": true})).unwrap());
     let saved = vectorcraft_format::load(&file).unwrap();
@@ -1882,7 +1884,11 @@ fn native_save_catalog_defaults_keep_placed_documents_editable() {
         // Native saves record a sibling link relative to the destination as well as its
         // absolute path. This is relocation metadata, not a change to the placed object.
         written.link.relative = Some("logo.vectorcraft".into());
-        assert!(matches!(&native.node(id).unwrap().kind, NodeKind::PlacedDocument(p) if **p == written), "source missing: {missing}");
+        assert!(
+            matches!(native.node(id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(p)) if **p == written),
+            "source missing: {missing}; saved: {:?}; expected: {written:?}",
+            native.node(id)
+        );
         assert_eq!(file_json(&bytes)["version"], vectorcraft_format::VERSION);
         assert_eq!(placed(&s, id), original, "saving does not rewrite the live link");
         let mut reopened = Session::new();

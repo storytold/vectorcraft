@@ -1,9 +1,9 @@
 //! The Symbolism Tools Options the commands take: Method and pen pressure in `symbol.adjust`, the
 //! Symbol Sizer's two options, the Symbol Sprayer's `attributes`, and `symbol.setDensity`.
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use crate::*;
 

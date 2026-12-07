@@ -60,12 +60,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
-use vectorcraft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 use vectorcraft_tools::params::gradient_params;
 
@@ -889,8 +889,7 @@ fn encloses(outline: &kurbo::BezPath) -> bool {
         let counts = |area: f64| area > 0.0 && area > floor;
         counts(kurbo::Shape::area(&sub).abs())
             || (!collinear(&sub)
-                && vectorcraft_pathops::try_area(&vectorcraft_geom::PathData::from_bezpath(&sub), vectorcraft_geom::FillRule::NonZero)
-                    .is_ok_and(counts))
+                && vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(&sub), craft_geom::FillRule::NonZero).is_ok_and(counts))
     })
 }
 
@@ -917,11 +916,11 @@ fn collinear(sub: &kurbo::BezPath) -> bool {
 /// Whether `outline` fills an area under `rule`: a subpath encloses an area ([`encloses`]) and the
 /// outline with its overlaps resolved, thin strips included, has an area. An outline the path
 /// operations refuse is judged by [`encloses`] alone.
-fn fills(outline: &kurbo::BezPath, rule: vectorcraft_geom::FillRule) -> bool {
+fn fills(outline: &kurbo::BezPath, rule: craft_geom::FillRule) -> bool {
     if !encloses(outline) {
         return false;
     }
-    match vectorcraft_pathops::try_area(&vectorcraft_geom::PathData::from_bezpath(outline), rule) {
+    match vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(outline), rule) {
         Ok(area) => area > 0.0,
         Err(_) => true,
     }
@@ -2572,8 +2571,8 @@ mod tests {
         eight.close_path();
         assert!(kurbo::Shape::area(&eight).abs() < 1e-9, "the loops cancel in the signed area");
         assert!(encloses(&eight), "each loop of the figure eight encloses an area");
-        assert!(fills(&eight, vectorcraft_geom::FillRule::NonZero));
-        assert!(fills(&eight, vectorcraft_geom::FillRule::EvenOdd));
+        assert!(fills(&eight, craft_geom::FillRule::NonZero));
+        assert!(fills(&eight, craft_geom::FillRule::EvenOdd));
         let mut line = kurbo::BezPath::new();
         line.move_to((0.0, 0.0));
         line.line_to((10.0, 10.0));

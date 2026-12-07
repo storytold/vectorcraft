@@ -293,7 +293,7 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
 }
 
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
-fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
+pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
     if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::resolution_of(&mut params);
@@ -434,18 +434,26 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let rows = effect_params(&open.cx, fields);
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
     params.retain(|k, v| open.opened.get(k) != Some(v));
-    // The Style row's companion says the user chose a style: the other targets keep their own
-    // Warp ids otherwise.
-    // Warp's Style row is `style` (`warp_effect::params`); the style is the effect's id, no parameter.
-    let warp = super::warp_effect::is_warp(&open.cx.id);
-    let style = (warp && fields.bool("styleChosen") == Some(true)).then(|| fields.text("style").map(str::to_string)).flatten();
-    if warp {
-        params.remove("style");
-    }
+    let style = take_warp_style(&open.cx.id, fields, &mut params);
     params.remove("styleChosen");
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
     params.remove("texturePath");
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// Takes the Style row's fields out of the `params` a Warp effect's rows gave (`id` another effect: nothing) and
+/// returns the style the user chose in `fields`, which `effect.setParams` takes as `warpStyle`. The dialog's OK and
+/// the Appearance panel's inline editor both send a Warp's rows this way.
+pub(crate) fn take_warp_style(id: &str, fields: &DialogFields, params: &mut Map<String, Value>) -> Option<String> {
+    if !super::warp_effect::is_warp(id) {
+        return None;
+    }
+    // Warp's Style row is `style` (`warp_effect::params`); the style is the effect's id, no parameter.
+    params.remove("style");
+    params.remove("styleChosen");
+    // The Style row's companion says the user chose a style: the other targets keep their own
+    // Warp ids otherwise.
+    (fields.bool("styleChosen") == Some(true)).then(|| fields.text("style").map(str::to_string)).flatten()
 }
 
 /// The command an effect dialog's OK runs with `params`: `effect.setParams` on the applied effect `index` (found by
@@ -705,6 +713,42 @@ mod tests {
 
     fn steps(app: &VectorcraftApp) -> usize {
         app.session.doc().unwrap().history.undo.len()
+    }
+
+    #[test]
+    fn drop_shadow_opacity_is_a_bounded_percentage() {
+        use crate::dialogs::tests::{frame, settle};
+
+        let mut app = app();
+        let node = rect(&mut app, 10);
+        app.run("select.all", json!({})).unwrap();
+        app.run("effect.dialog", json!({"effect": DROP_SHADOW})).unwrap();
+        settle(&mut app);
+        let output = frame(&mut app, vec![]);
+        let update = output.platform_output.accesskit_update.unwrap();
+        let (_, opacity) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|label| label.starts_with("Opacity")) && node.numeric_value() == Some(75.0))
+            .expect("the opacity number field");
+        assert!(opacity.value().is_some_and(|value| value.ends_with('%')));
+        assert_eq!((opacity.min_numeric_value(), opacity.max_numeric_value()), (Some(0.0), Some(100.0)));
+
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+        let original_offsets = (number(&mut app, "x"), number(&mut app, "blur"));
+        for (bound, outside) in [(0.0, -5.0), (100.0, 125.0)] {
+            set(&mut app, "opacity", json!(bound));
+            let result = app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "opacity", json!(outside)));
+            assert!(result.is_err(), "out-of-range opacity {outside}");
+            assert_eq!(number(&mut app, "opacity"), Some(bound));
+        }
+        set(&mut app, "opacity", json!(40.5));
+        ok(&mut app);
+        let stored = params(&app, node);
+        assert_eq!(stored["opacity"].as_f64(), Some(40.5));
+        assert_eq!((stored["x"].as_f64(), stored["blur"].as_f64()), original_offsets);
+        app.run("effect.dialog", json!({"effect": DROP_SHADOW, "index": 0})).unwrap();
+        assert_eq!(number(&mut app, "opacity"), Some(40.5));
     }
 
     #[test]

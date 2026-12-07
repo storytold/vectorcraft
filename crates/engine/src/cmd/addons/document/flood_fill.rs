@@ -3,10 +3,10 @@
 //! for these rectangles. The rectangles are editable art, unlike an artboard's background color
 //! (`artboard.setProps {color}`), which is a property of the artboard.
 
+use craft_geom::{Affine, FillRule};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, LiveShape, Node, NodeKind};
-use vectorcraft_geom::{Affine, FillRule};
 
 use super::super::super::layer::make_layer;
 use super::super::super::newart::NewArt;

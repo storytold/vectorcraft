@@ -22,6 +22,7 @@ pub mod conceptvector;
 pub(crate) mod create;
 mod css;
 mod cut;
+pub mod cutjob;
 pub(crate) mod dimension;
 pub(crate) mod distortcmds;
 mod docinfo;
@@ -126,11 +127,11 @@ pub mod webexport;
 mod wireframe;
 mod xform;
 
+use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Affine, Point};
 
 use crate::{EngineError, Result, Session};
 
@@ -418,6 +419,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(plugin_generated::specs());
         v.extend(scripts::specs());
         v.extend(cut::specs());
+        v.extend(cutjob::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
         v.extend(shortcutset::specs());

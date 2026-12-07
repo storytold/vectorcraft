@@ -814,7 +814,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.panel.float",
         "Float Panel",
         "",
-        "{panel: id or \"tools\", x?, y?, width?, height?, group?: bool, column?: bool or n, onto?: id, above?: id, below?: id, collapsed?: bool} float a panel (with `group`, its whole group; with `column`, its whole dock column or floating window) as a floating window with its top-left corner at x, y in window points (default: inside the dock area, cascaded), as dragging its tab out does; a whole floating window keeps its rect unless given one. Supplied geometry also moves or resizes an existing native window when the float takes the whole window (a panel alone in it, `column`, or `group` on a tab group that fills it); omitted components keep their current values. A panel that shares its native window floats into a new window instead, and the shared window keeps its other panels. `onto` makes it a tab of the floating group holding that panel instead; `above` / `below` a group of its own above or below the group holding that panel, in its floating window or dock column. `collapsed` then minimizes (true) or restores (false) its window or group. A hidden panel shows first. \"tools\" floats the Tools panel at x, y. Returns {layout, closed, floating}",
+        "{panel: id or \"tools\", x?, y?, width?, height?, group?: bool, column?: bool or n, onto?: id, above?: id, below?: id, collapsed?: bool} float a panel (with `group`, its whole group; with `column`, its whole dock column or floating window) as a floating window with its top-left corner at x, y in window points (default: inside the dock area, cascaded), as dragging its tab out does; a whole floating window keeps its rect unless given one. Supplied geometry also moves or resizes an existing native window when the float takes the whole window (a panel alone in it, `column`, or `group` on a tab group that fills it); omitted components keep their current values. A panel that shares its native window floats into a new window instead, and the shared window keeps its other panels. `onto` makes it a tab of the floating group holding that panel instead; `above` / `below` a group of its own above or below the group holding that panel, in its floating window or dock column. `collapsed` then minimizes (true) or restores (false) its window or group. A hidden panel shows first. \"tools\" floats the Tools panel at x, y. On Windows, native floating palettes use the tool-window style and stay outside Alt-Tab and FancyZones. Their position, size, and resizing controls remain available. Returns {layout, closed, floating}",
     ),
     (
         "window.panel.dock",
@@ -1254,6 +1254,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Saturate…",
         "",
         "{} open Saturate for the selection (dialog `saturate`, fields `intensity` −100..100, `preview`): previews live, OK runs edit.colors.saturate as one undo step",
+    ),
+    (
+        "window.pluginPanel",
+        "Plug-in Panel",
+        "",
+        "{id: a panel plug-in (plugin.list kind panel)} show the plug-in's panel as window.panel does (panel id `plugin:<id>`, which window.panel.* moves, docks and closes): floating the first time, else where it was, with its group when they were hidden together; one that shows is left be; refused in Presentation Mode. Window › Plug-ins lists them as window.panel {panel, toggle: true} items, which also hide them. Drawn for the first time since it opened (closed or hidden, it forgets what it showed), it sends the plug-in an open event (plugin.panelEvent) and shows its answer; its buttons, checkboxes, dropdowns and committed fields send events of their own → {open: id, panel}",
     ),
     (
         "ui.proofSetupDialog",
@@ -1812,6 +1818,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Find Linked Files in Folder…",
         "",
         "{folder?, ids?: [image or placed document ids]} the Links panel's Find in Folder…: asks for a folder (or takes folder), then opens Find Linked Files (dialog `findLinks`) looking in it and its subfolders for the files of linked objects `ids` (default: the selected linked images and placed documents, else every missing file; links.findFiles). An error when there is nothing to look for. Disabled where there is no folder picker (the web)",
+    ),
+    (
+        "ui.cutDialog",
+        "Cut…",
+        "",
+        "{} open Cut for the selected paths (dialog `cut`), over the settings of its last Export Cut File, Dry Run or Send. Fields: machine (a cut.machines id), language, tool, toolSpeed?, toolForce?, bladeOffset? (each shown only where the machine's language sets it; left out, toolSpeed and toolForce are set on the machine's panel, and a Silhouette job with a blade, not a pen, writes a blade offset of 0.9 mm), passes, overcut, origin (corner|center), positionX and positionY (mm from the media's top-left corner), scale (%), rotation (degrees), mirrorHorizontal, mirrorVertical, copies, columns? (left out: one row), spacing (mm), mediaWidth? and mediaLength? (left out: the machine's); on the desktop, connection (usb|serial|network|file), usbDevice (first, or a USB cutter listed when the dialog opened), serialPort and baud (9600), address (host or host:port; port 9100 when left out) and devicePath. Choosing a machine loads its tool settings from the last time it was used. The dialog draws the toolpaths on the media from cut.preview each time a field, the selection or the document changes, with the path count, lengths, time at 100 mm/s, warnings and the reason a setting is refused. OK (Export Cut File) asks where to save and runs cut.export; Dry Run (ui.cutDryRun) shows the program as text, its first 500 lines and then how many more lines it has; Send (desktop only, experimental, a button and not a command) sends the program cut.export would write to the connection in the background, with its progress and Cancel Send; only the person at the keyboard starts a send, and OK is refused while one runs. Each of OK, Dry Run and Send remembers the settings, and stores the tool settings under the machine's id",
+    ),
+    (
+        "ui.cutDryRun",
+        "Dry Run",
+        "",
+        "{} the open Cut dialog's Dry Run: runs cut.dryRun with its fields, shows the program's lines in the dialog and remembers the settings as OK does; nothing is written or sent → cut.dryRun's reply; an error when Cut is not open or a setting is refused",
     ),
     (
         "ui.packageDialog",

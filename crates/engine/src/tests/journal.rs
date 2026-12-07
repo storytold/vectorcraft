@@ -173,7 +173,7 @@ fn fit_steps_take_the_batchs_artboard_and_actions_leave_out_their_index() {
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 610, "height": 30})).unwrap();
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     let boards = |s: &Session| s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect::<Vec<_>>();
-    let (was, art) = (boards(&s), vectorcraft_geom::Rect::new(10.0, 10.0, 620.0, 40.0));
+    let (was, art) = (boards(&s), craft_geom::Rect::new(10.0, 10.0, 620.0, 40.0));
     let step = |command: &str, params: Value| json!({"command": command, "params": params});
     s.execute("command.batch", &json!({"artboard": 9, "commands": [step("artboard.fitToArt", json!({}))]})).unwrap();
     assert_eq!(boards(&s), [was[0], was[1], art], "artboard 3, the last one, for a batch's artboard past it");
@@ -193,7 +193,7 @@ fn fit_steps_take_the_batchs_artboard_and_actions_leave_out_their_index() {
 }
 
 /// A document of three artboards with art of its own on each → its artboards before any fit.
-fn three_artboards_with_art(s: &mut Session) -> Vec<vectorcraft_geom::Rect> {
+fn three_artboards_with_art(s: &mut Session) -> Vec<craft_geom::Rect> {
     s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 3, "created": null})).unwrap();
     for (x, h) in [(10, 30), (130, 20), (250, 40)] {
         s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 20, "height": h})).unwrap();
@@ -205,8 +205,8 @@ fn three_artboards_with_art(s: &mut Session) -> Vec<vectorcraft_geom::Rect> {
 }
 
 /// The artboards of [`three_artboards_with_art`], each fitted to its art.
-fn three_fitted_artboards() -> [vectorcraft_geom::Rect; 3] {
-    let rect = vectorcraft_geom::Rect::new;
+fn three_fitted_artboards() -> [craft_geom::Rect; 3] {
+    let rect = craft_geom::Rect::new;
     [rect(10.0, 10.0, 30.0, 40.0), rect(130.0, 10.0, 150.0, 30.0), rect(250.0, 10.0, 270.0, 50.0)]
 }
 
@@ -392,6 +392,30 @@ fn a_save_in_a_batch_records_its_date_and_replays_it() {
     let action = s.journal_for_action(0);
     assert_eq!(action[1].1["commands"][1]["params"], json!({ "path": path }));
     assert_eq!(action[1].1["commands"][0], steps[0]);
+}
+
+/// A batch with `fileAccess: false` refuses a step that writes a file and rolls back, its journal
+/// entry keeps the flag (a replay and an action run as confined), and a value other than a bool is
+/// refused before any step runs.
+#[test]
+fn a_batch_without_file_access_writes_no_file_and_journals_it() {
+    let dir = vectorcraft_testkit::TempDir::new("journal-batch-nofiles");
+    let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let rect = json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 50, "height": 40}});
+    let save = json!({"command": "document.save", "params": {"path": path}});
+    let nodes = s.doc().unwrap().doc.node_count();
+    assert!(s.execute("command.batch", &json!({"commands": [rect, save], "fileAccess": false})).is_err());
+    assert!(!dir.join("a.vectorcraft").exists(), "no file is written");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "the batch rolls back");
+    let e = s.execute("command.batch", &json!({"commands": [rect], "fileAccess": "no"})).unwrap_err();
+    assert!(e.to_string().contains("fileAccess"), "{e}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "a bad value runs no step");
+    s.execute("command.batch", &json!({"commands": [rect], "fileAccess": false})).unwrap();
+    let (id, p) = s.journal.last().unwrap().clone();
+    assert_eq!((id.as_str(), &p["fileAccess"]), ("command.batch", &json!(false)));
+    assert_eq!(s.journal_for_action(0).last().unwrap().1["fileAccess"], json!(false));
 }
 
 #[test]
