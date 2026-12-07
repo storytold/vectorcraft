@@ -1,8 +1,8 @@
 //! `document.open`: every readable format into a new document.
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::effects::pixel::LoadedTexture;
 
 use super::super::fileinfo::imported_title;
@@ -75,7 +75,7 @@ pub struct RasterImage {
     /// The clipping path its file draws it through, in the image's pixel space, with its fill rule:
     /// a DCS file's (nonzero, [`crate::cmd::place::dcs`]), or a PSD or PSB file's (even-odd,
     /// [`psdread::clipping_path`]).
-    pub clip: Option<(vectorcraft_geom::PathData, vectorcraft_geom::FillRule)>,
+    pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
     /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]).
     pub note: Option<String>,
@@ -1254,7 +1254,7 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
             let clip = psdread::clipping_path(bytes).and_then(|path| {
                 let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
                 native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
-                Some((path, vectorcraft_geom::FillRule::EvenOdd))
+                Some((path, craft_geom::FillRule::EvenOdd))
             });
             let data =
                 craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
@@ -1438,7 +1438,7 @@ pub(super) fn stored(bytes: Vec<u8>, mime: &'static str, (width, height): (u32, 
         return Err(err("the image is empty"));
     }
     let blob = ImageBlob::new(mime, bytes);
-    let clip = image_clip(&blob).map(|path| (path, vectorcraft_geom::FillRule::EvenOdd));
+    let clip = image_clip(&blob).map(|path| (path, craft_geom::FillRule::EvenOdd));
     Ok(RasterImage { key: blob.content_key(), blob, width, height, ppi, clip, note: None })
 }
 
@@ -1453,20 +1453,20 @@ const MAX_PNG_CLIP: usize = 16 << 20;
 /// image's pixel space (even-odd): the image keeps it, and its PNG keeps it in a text chunk, so the
 /// Links commands know a clip group of that path as the file's ([`png_clip`]). A path whose JSON is
 /// longer than [`MAX_PNG_CLIP`] is left out, and the image comes in unclipped.
-fn png_with_clip(mut img: RasterImage, clip: Option<vectorcraft_geom::PathData>) -> RasterImage {
+fn png_with_clip(mut img: RasterImage, clip: Option<craft_geom::PathData>) -> RasterImage {
     let Some(clip) = clip else { return img };
     let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP) else { return img };
     let png = vectorcraft_render::encode::png::with_text(img.blob.bytes.to_vec(), &[(CLIP_KEYWORD, json.into())]);
     img.blob = ImageBlob::new("image/png", png);
     img.key = img.blob.content_key();
-    img.clip = Some((clip, vectorcraft_geom::FillRule::EvenOdd));
+    img.clip = Some((clip, craft_geom::FillRule::EvenOdd));
     img
 }
 
 /// The clipping path a PNG made from a PSD or PSB file keeps ([`png_with_clip`]), in its pixel
 /// space; `None` for other images, and for a text chunk longer than [`MAX_PNG_CLIP`] or a path
-/// past [`vectorcraft_geom::path::MAX_READ_ANCHORS`]. Reads only the chunks before the image data.
-pub(crate) fn png_clip(png: &[u8]) -> Option<vectorcraft_geom::PathData> {
+/// past [`craft_geom::path::MAX_READ_ANCHORS`]. Reads only the chunks before the image data.
+pub(crate) fn png_clip(png: &[u8]) -> Option<craft_geom::PathData> {
     png_text_clip(png, CLIP_KEYWORD)
 }
 
@@ -1477,12 +1477,12 @@ const DCS_CLIP_KEYWORD: &str = "VectorCraft DCS clip";
 /// The clipping path a linked DCS image's preview keeps ([`preview_with_clip`]), in the file's
 /// pixel space, while `blob` is that preview; `None` for other images, and past the limits
 /// [`png_clip`] reads within.
-pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData> {
+pub(crate) fn preview_dcs_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     (blob.is_proxy() && blob.mime == "image/png").then(|| png_text_clip(&blob.bytes, DCS_CLIP_KEYWORD)).flatten()
 }
 
 /// The clipping path in PNG `png`'s text chunk of `keyword`, as [`png_clip`] reads it.
-fn png_text_clip(png: &[u8], keyword: &str) -> Option<vectorcraft_geom::PathData> {
+fn png_text_clip(png: &[u8], keyword: &str) -> Option<craft_geom::PathData> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
@@ -1493,11 +1493,11 @@ fn png_text_clip(png: &[u8], keyword: &str) -> Option<vectorcraft_geom::PathData
     if json.len() > MAX_PNG_CLIP {
         return None;
     }
-    vectorcraft_geom::path::with_anchor_budget(vectorcraft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
 /// The imported clipping-path marker in a stored PNG or CMYK TIFF, within the path budget.
-pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData> {
+pub(crate) fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     if blob.mime == "image/png" {
         return png_clip(&blob.bytes);
     }
@@ -1518,7 +1518,7 @@ pub(crate) fn image_clip(blob: &ImageBlob) -> Option<vectorcraft_geom::PathData>
     if json.len() > MAX_PNG_CLIP {
         return None;
     }
-    vectorcraft_geom::path::with_anchor_budget(vectorcraft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
+    craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
 /// `blob` with its preview keeping the clipping path its PNG or TIFF keeps ([`image_clip`]), in a
@@ -1569,14 +1569,14 @@ fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
 /// Image `image` of `d` clipped by `clip`, the clipping path its file names in the image's pixel
 /// space (a PSD or PSB file's, [`psdread::clipping_path`]): a clip group of that path (even-odd,
 /// with no paint) and the image. Without one the image stays as it is.
-pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<vectorcraft_geom::PathData>) -> Node {
+pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geom::PathData>) -> Node {
     let (Some(mut path), NodeKind::Image(im)) = (clip, &image.kind) else { return image };
     path.transform(im.xf);
     let none = vectorcraft_color::Paint::None;
     let mut clip = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::basic(none.clone(), none, 0.0));
     if let NodeKind::Path { clipping, rule, .. } = &mut clip.kind {
         *clipping = true;
-        *rule = vectorcraft_geom::FillRule::EvenOdd;
+        *rule = craft_geom::FillRule::EvenOdd;
     }
     Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(clip), std::sync::Arc::new(image)], clip: true })
 }
@@ -1642,10 +1642,29 @@ pub fn losses_summary(losses: &[String]) -> String {
     what
 }
 
-/// Do `a` and `b` name one file (spelled differently, or through a link)?
+/// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
 fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
+        (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
         _ => a == b,
+    }
+}
+
+/// Are the existing files `a` and `b` one file under two names (hard links)? On Unix by device
+/// and inode, on Windows by volume and file index.
+fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        ::same_file::is_same_file(a, b).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (a, b);
+        false
     }
 }

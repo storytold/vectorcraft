@@ -5,10 +5,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use vectorcraft_geom::corners::{Corner, cut_corners, fitted_radii, path_corners};
-use vectorcraft_geom::kurbo::ParamCurveNearest;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, ParamCurve, PathData, Point, Rect, SubPath};
+use craft_geom::corners::{Corner, cut_corners, fitted_radii, path_corners};
+use craft_geom::kurbo::ParamCurveNearest;
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, SubPath};
 
 use crate::node::{LiveShape, Node, NodeKind};
 use crate::selection::AnchorRef;
@@ -558,7 +558,7 @@ pub fn remove_corner_anchors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::{Point, SubPath};
+    use craft_geom::{Point, SubPath};
 
     fn set(v: &[usize]) -> BTreeSet<usize> {
         v.iter().copied().collect()

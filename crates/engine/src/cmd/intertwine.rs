@@ -22,9 +22,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Point, SubPath};
 use vectorcraft_pathops as po;
 use vectorcraft_tools::intertwine::{
     Face, drawn_order, face_at, faces_in, faces_of, in_intertwine, is_intertwine, nonempty, painted_areas, refused_member,

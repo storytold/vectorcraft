@@ -1,10 +1,10 @@
 //! Raster effects listed before a Transform effect follow it: the Transform effect transforms
 //! what they paint.
 
+use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, shapes};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
 use crate::pixel::{Light, StrokeDirection};
@@ -1106,7 +1106,7 @@ fn image(id: u64, effects: Vec<Effect>) -> Node {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,

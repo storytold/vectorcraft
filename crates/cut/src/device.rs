@@ -1,0 +1,500 @@
+//! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of the
+//! Graphtec and Silhouette vendor id, a serial port, a raw network socket (port 9100 by default),
+//! or a file such as a printer device.
+//!
+//! A stopgap, as [`crate::send`] is: the craft-libs pin bump that brings the shared machine layer
+//! (<https://github.com/storytold/stencilcraft/issues/216>) replaces this module.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use nusb::MaybeFuture as _;
+use nusb::descriptors::TransferType;
+use nusb::io::{EndpointRead, EndpointWrite};
+use nusb::transfer::{Bulk, Direction, In, Out};
+
+use crate::send::Port;
+
+/// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
+pub const USB_VENDOR: u16 = 0x0B4D;
+/// The network port when an address gives none: the raw printing port.
+pub const NETWORK_PORT: u16 = 9100;
+/// The serial speeds taken, bits per second.
+pub const BAUDS: RangeInclusive<u32> = 300..=921_600;
+/// How long a read waits for a reply.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a write, or opening a file or device, may take before it fails.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long connecting to a network address may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The USB transfer size.
+const USB_BUFFER: usize = 4096;
+/// The most unread input dropped before a status query.
+const DISCARD_BYTES: usize = 64 * 1024;
+
+/// Where a cut job is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// A USB cutter: the one at `location` (`bus-address`, as [`usb_cutters`] lists it), or the
+    /// first one found.
+    Usb { location: Option<String> },
+    /// A serial port at `baud` bits per second.
+    Serial { path: String, baud: u32 },
+    /// A raw socket at `host` or `host:port`.
+    Network { address: String },
+    /// A file, written over, or a device file.
+    File { path: PathBuf },
+}
+
+/// A connection found on this computer, with a name to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub connection: Connection,
+    pub name: String,
+}
+
+impl Connection {
+    /// Opens the port.
+    pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
+        match self {
+            Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            Self::Serial { path, baud } => {
+                check_baud(*baud)?;
+                let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
+                Ok(Box::new(SerialPort { port: Some(port) }))
+            }
+            Self::Network { address } => {
+                let addresses = socket_addresses(address)?;
+                // Held until the port is dropped: a second send to the same cutter waits for it.
+                let busy = Connected::claim(&addresses)?;
+                let stream = connect(&addresses)?;
+                stream.set_read_timeout(Some(READ_TIMEOUT))?;
+                stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+                Ok(Box::new(NetworkPort { stream: Some(stream), _busy: busy }))
+            }
+            Self::File { path } => {
+                if path.as_os_str().is_empty() {
+                    return Err(invalid("no file was given"));
+                }
+                // Resolved, taken and opened within the time limit, so a folder on a mount that
+                // does not answer fails the send. The claim is held until the port and every open
+                // or write it started have ended. A device file is opened as it is; a regular file
+                // is written over, from the first write on, so that a job refused before then
+                // leaves it as it was.
+                let path = path.clone();
+                let (file, regular, busy) = bounded(WRITE_TIMEOUT, move || {
+                    let busy = Arc::new(InUse::claim(&path)?);
+                    let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
+                    let file = OpenOptions::new().write(true).create(regular).open(&path)?;
+                    busy.opened(&file)?;
+                    Ok((file, regular, busy))
+                })?;
+                Ok(Box::new(FilePort { file: Some(file), write_over: regular, busy: Some(busy) }))
+            }
+        }
+    }
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
+}
+
+/// The files and devices a send has open, or an open or write that timed out still holds, each
+/// with the number of its claim.
+static IN_USE: Mutex<Vec<(u64, Target)>> = Mutex::new(Vec::new());
+/// The number of the next claim.
+static NEXT_CLAIM: AtomicU64 = AtomicU64::new(0);
+
+/// What a send to a path writes to: the path with its links resolved, and the file itself (its
+/// device and inode) once it exists, so that a symbolic or hard link to a file that is taken is
+/// taken too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    path: PathBuf,
+    file: Option<(u64, u64)>,
+}
+
+impl Target {
+    /// The target of `path`. A file not yet made is placed by its folder with links resolved.
+    fn of(path: &Path) -> Self {
+        let resolved = std::fs::canonicalize(path).ok().or_else(|| {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Some(std::fs::canonicalize(folder).ok()?.join(path.file_name()?))
+        });
+        Self { path: resolved.unwrap_or_else(|| path.to_path_buf()), file: std::fs::metadata(path).ok().as_ref().and_then(identity) }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.path == other.path || (self.file.is_some() && self.file == other.file)
+    }
+}
+
+/// The device and inode of a file, where the system gives them.
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// A file or device taken for one send: another send to it, by any path that leads to it, is
+/// refused until this is dropped.
+#[derive(Debug)]
+struct InUse(u64);
+
+impl InUse {
+    /// Takes `path`, or an error when a send, or an open or write that timed out, still holds it.
+    fn claim(path: &Path) -> io::Result<Self> {
+        let target = Target::of(path);
+        let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|(_, t)| t.same(&target)) {
+            return Err(busy("file or device"));
+        }
+        let claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        held.push((claim, target));
+        Ok(Self(claim))
+    }
+
+    /// Records the file `file` opened for this claim, for a file the open made, or an error when
+    /// another claim holds that file: two paths that were not files yet, such as a dangling link
+    /// and the file it names, can lead to one file once it is made.
+    fn opened(&self, file: &File) -> io::Result<()> {
+        let Some(id) = file.metadata().ok().as_ref().and_then(identity) else { return Ok(()) };
+        let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|(c, t)| *c != self.0 && t.file == Some(id)) {
+            return Err(busy("file or device"));
+        }
+        if let Some((_, target)) = held.iter_mut().find(|(c, _)| *c == self.0) {
+            target.file = Some(id);
+        }
+        Ok(())
+    }
+}
+
+/// The error for a `what` an earlier send still holds.
+fn busy(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, format!("an earlier send to this {what} has not finished: try again once it has"))
+}
+
+/// The network addresses a send has a connection open to, or is connecting to, each with the
+/// number of its claim.
+static CONNECTED: Mutex<Vec<(u64, Vec<SocketAddr>)>> = Mutex::new(Vec::new());
+
+/// The addresses taken for one network send: another send to any of them is refused until this is
+/// dropped, so a cutter never takes two jobs at once, as when Cut reopens while a canceled send's
+/// last write or status read has not returned.
+#[derive(Debug)]
+struct Connected(u64);
+
+impl Connected {
+    fn claim(addresses: &[SocketAddr]) -> io::Result<Self> {
+        let mut held = CONNECTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.iter().any(|(_, taken)| taken.iter().any(|a| addresses.contains(a))) {
+            return Err(busy("network address"));
+        }
+        let claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        held.push((claim, addresses.to_vec()));
+        Ok(Self(claim))
+    }
+}
+
+impl Drop for Connected {
+    fn drop(&mut self) {
+        CONNECTED.lock().unwrap_or_else(PoisonError::into_inner).retain(|(c, _)| *c != self.0);
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        IN_USE.lock().unwrap_or_else(PoisonError::into_inner).retain(|(c, _)| *c != self.0);
+    }
+}
+
+/// Runs `io` on a thread of its own and waits at most `limit` for it: a file or device that does
+/// not take a job fails the send with [`io::ErrorKind::TimedOut`]. The thread is left to finish on
+/// its own, holding its copy of the file, and the file's [`InUse`] claim, until the system returns.
+fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    let (tell, done) = mpsc::channel();
+    std::thread::Builder::new().name("vectorcraft-cut-file".into()).spawn(move || {
+        // The send may have stopped waiting, and the receiver with it.
+        let _ = tell.send(io());
+    })?;
+    match done.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "the file or device did not take the job in time")),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("writing to the file or device stopped")),
+    }
+}
+
+fn check_baud(baud: u32) -> io::Result<()> {
+    if BAUDS.contains(&baud) { Ok(()) } else { Err(invalid("the serial speed must be from 300 to 921,600 bits per second")) }
+}
+
+/// The socket addresses `host` or `host:port` resolves to, with [`NETWORK_PORT`] when no port is
+/// given.
+pub fn socket_addresses(address: &str) -> io::Result<Vec<SocketAddr>> {
+    let address = address.trim();
+    if address.is_empty() {
+        return Err(invalid("no network address was given"));
+    }
+    let resolve = |a: &str| a.to_socket_addrs().map(Iterator::collect::<Vec<_>>).unwrap_or_default();
+    // An IPv6 address without brackets holds colons but no port, and one in brackets with nothing
+    // after them has no port either.
+    let bracketed_alone = address.starts_with('[') && address.ends_with(']');
+    let bare = !address.contains(':') || (address.matches(':').count() > 1 && !address.starts_with('[')) || bracketed_alone;
+    let found = if bare { resolve(&format!("{}:{NETWORK_PORT}", bracketed(address))) } else { resolve(address) };
+    if found.is_empty() { Err(invalid("the network address is not a host or a host:port")) } else { Ok(found) }
+}
+
+/// A connection to the first of `addresses` that takes one, or the last one's error.
+fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut last = invalid("the network address is not a host or a host:port");
+    for address in addresses {
+        match TcpStream::connect_timeout(address, CONNECT_TIMEOUT) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn bracketed(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
+}
+
+/// The USB cutters connected, of [`USB_VENDOR`].
+pub fn usb_cutters() -> io::Result<Vec<Found>> {
+    let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
+    Ok(devices
+        .filter(|d| d.vendor_id() == USB_VENDOR)
+        .map(|d| {
+            let location = location(&d);
+            let product = d.product_string().map_or_else(|| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), str::to_string);
+            Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
+        })
+        .collect())
+}
+
+/// The serial ports on this computer, at `baud`.
+pub fn serial_ports(baud: u32) -> io::Result<Vec<Found>> {
+    let ports = serialport::available_ports().map_err(io::Error::from)?;
+    Ok(ports.into_iter().map(|p| Found { name: p.port_name.clone(), connection: Connection::Serial { path: p.port_name, baud } }).collect())
+}
+
+fn location(d: &nusb::DeviceInfo) -> String {
+    format!("{}-{}", d.bus_id(), d.device_address())
+}
+
+/// Bulk out and in on interface 0 of a USB cutter.
+struct UsbPort {
+    pipes: Option<(EndpointWrite<Bulk>, EndpointRead<Bulk>)>,
+}
+
+impl UsbPort {
+    fn open(at: Option<&str>) -> io::Result<Self> {
+        let info = nusb::list_devices()
+            .wait()
+            .map_err(io::Error::from)?
+            .filter(|d| d.vendor_id() == USB_VENDOR)
+            .find(|d| at.is_none_or(|l| location(d) == l))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
+        let device = info.open().wait().map_err(io::Error::from)?;
+        // The system may have bound a printer driver to the interface.
+        let interface = device.detach_and_claim_interface(0).wait().map_err(io::Error::from)?;
+        let (mut out, mut inward) = (None, None);
+        for ep in interface.descriptor().into_iter().flat_map(|d| d.endpoints().collect::<Vec<_>>()) {
+            if ep.transfer_type() != TransferType::Bulk {
+                continue;
+            }
+            match ep.direction() {
+                Direction::Out => out = out.or(Some(ep.address())),
+                Direction::In => inward = inward.or(Some(ep.address())),
+            }
+        }
+        let (Some(out), Some(inward)) = (out, inward) else {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the USB device has no bulk endpoints to send a job through"));
+        };
+        let writer = interface.endpoint::<Bulk, Out>(out).map_err(io::Error::from)?.writer(USB_BUFFER).with_write_timeout(WRITE_TIMEOUT);
+        let reader = interface.endpoint::<Bulk, In>(inward).map_err(io::Error::from)?.reader(USB_BUFFER).with_read_timeout(READ_TIMEOUT);
+        Ok(Self { pipes: Some((writer, reader)) })
+    }
+
+    fn pipes(&mut self) -> io::Result<&mut (EndpointWrite<Bulk>, EndpointRead<Bulk>)> {
+        self.pipes.as_mut().ok_or_else(closed)
+    }
+}
+
+fn closed() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the connection is closed")
+}
+
+/// Reads with `read` until it reads nothing. More than [`DISCARD_BYTES`] still arriving is an
+/// error, so that a peer that never stops sending cannot hold the send.
+fn drain(mut read: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
+    let mut dropped = 0usize;
+    loop {
+        let n = read()?;
+        if n == 0 {
+            return Ok(());
+        }
+        dropped = dropped.saturating_add(n);
+        if dropped > DISCARD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the cutter keeps sending data that is not a status reply"));
+        }
+    }
+}
+
+/// A read that timed out reads nothing.
+fn timed_out_is_empty(read: io::Result<usize>) -> io::Result<usize> {
+    match read {
+        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Ok(0),
+        other => other,
+    }
+}
+
+impl Port for UsbPort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let (writer, _) = self.pipes()?;
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let (_, reader) = self.pipes()?;
+        timed_out_is_empty(reader.read(buf))
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        let (_, reader) = self.pipes()?;
+        reader.set_read_timeout(Duration::ZERO);
+        let mut buf = [0u8; USB_BUFFER];
+        let drained = drain(|| timed_out_is_empty(reader.read(&mut buf)));
+        reader.set_read_timeout(READ_TIMEOUT);
+        drained
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some((mut writer, reader)) = self.pipes.take() else { return Ok(()) };
+        let flushed = writer.flush();
+        drop((writer, reader));
+        flushed
+    }
+}
+
+struct SerialPort {
+    port: Option<Box<dyn serialport::SerialPort>>,
+}
+
+impl Port for SerialPort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let port = self.port.as_mut().ok_or_else(closed)?;
+        port.write_all(bytes)?;
+        let drained = drain_output(port.as_ref());
+        if drained.is_err() {
+            // A drain still held up keeps its own copy of the port; this one is closed now.
+            self.port = None;
+        }
+        drained
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let port = self.port.as_mut().ok_or_else(closed)?;
+        timed_out_is_empty(port.read(buf))
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some(port) = self.port.take() else { return Ok(()) };
+        drain_output(port.as_ref())
+    }
+}
+
+/// Waits, at most [`WRITE_TIMEOUT`], for what `port` holds queued to go out: a port that stopped
+/// sending fails the send instead of holding it, and Cancel Send, for good.
+fn drain_output(port: &dyn serialport::SerialPort) -> io::Result<()> {
+    let mut copy = port.try_clone().map_err(io::Error::from)?;
+    bounded(WRITE_TIMEOUT, move || copy.flush())
+}
+
+struct NetworkPort {
+    stream: Option<TcpStream>,
+    /// The cutter's addresses, taken until the port is dropped.
+    _busy: Connected,
+}
+
+impl Port for NetworkPort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.as_mut().ok_or_else(closed)?.write_all(bytes)
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let stream = self.stream.as_mut().ok_or_else(closed)?;
+        timed_out_is_empty(stream.read(buf))
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        let stream = self.stream.as_mut().ok_or_else(closed)?;
+        stream.set_nonblocking(true)?;
+        let mut buf = [0u8; 512];
+        let drained = drain(|| timed_out_is_empty(stream.read(&mut buf)));
+        let blocking = stream.set_nonblocking(false);
+        drained.and(blocking)
+    }
+    fn close(&mut self) -> io::Result<()> {
+        let Some(stream) = self.stream.take() else { return Ok(()) };
+        match stream.shutdown(Shutdown::Both) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            other => other,
+        }
+    }
+}
+
+struct FilePort {
+    file: Option<File>,
+    /// A regular file not yet emptied: the first write empties it.
+    write_over: bool,
+    /// The file's claim, shared with every open or write still running on it; `None` once closed.
+    busy: Option<Arc<InUse>>,
+}
+
+impl Port for FilePort {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut file = self.file.as_ref().ok_or_else(closed)?.try_clone()?;
+        let write_over = std::mem::take(&mut self.write_over);
+        let bytes = bytes.to_vec();
+        let held = self.busy.clone();
+        let written = bounded(WRITE_TIMEOUT, move || {
+            let _held = held;
+            if write_over {
+                file.set_len(0)?;
+            }
+            file.write_all(&bytes)
+        });
+        if written.is_err() {
+            // A write still held up keeps its own copy of the file; this one is closed now.
+            self.file = None;
+        }
+        written
+    }
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Ok(0)
+    }
+    fn answers(&self) -> bool {
+        false
+    }
+    fn close(&mut self) -> io::Result<()> {
+        // The claim covers the handle until it is closed; a write still running keeps its own share.
+        let flushed = self.file.take().map_or(Ok(()), |mut file| file.flush());
+        self.busy = None;
+        flushed
+    }
+}
+
+#[cfg(test)]
+mod tests;

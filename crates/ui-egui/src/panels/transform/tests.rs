@@ -164,9 +164,9 @@ fn a_rectangle_shows_linked_and_unlinked_corner_types() {
 /// kind, on the corners `changed` marks, as one undo step.
 fn check_corner_kind_menu(draw: fn(&mut VectorcraftApp, &mut Ui), single: bool, menu: &str, changed: [bool; 4]) {
     use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
     use egui::{Key, Modifiers};
     use vectorcraft_doc::{LiveCorners, NodeId};
-    use vectorcraft_geom::shapes::CornerKind;
     let mut app = new_app();
     let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 120, "height": 80, "radius": 10})).unwrap()["id"].as_u64().unwrap();
     set_pref(&mut app, "singleCornerRadius", single);
@@ -270,9 +270,9 @@ fn star_corner_app() -> VectorcraftApp {
 #[test]
 fn corner_selects_are_as_wide_as_the_corner_radius_field() {
     use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
     use egui::{Key, Modifiers};
     use vectorcraft_doc::LiveCorners;
-    use vectorcraft_geom::shapes::CornerKind;
     type Draw = fn(&mut VectorcraftApp, &mut Ui);
     /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
     type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
@@ -310,7 +310,7 @@ fn corner_selects_are_as_wide_as_the_corner_radius_field() {
 /// its undo history as they are.
 #[test]
 fn a_rectangle_corner_kind_without_a_selected_rectangle_changes_nothing() {
-    use vectorcraft_geom::shapes::CornerKind::Chamfer;
+    use craft_geom::shapes::CornerKind::Chamfer;
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
     app.run("shape.polygon", json!({"cx": 150, "cy": 150, "radius": 40, "sides": 6})).unwrap();
@@ -327,7 +327,7 @@ fn a_rectangle_corner_kind_without_a_selected_rectangle_changes_nothing() {
 /// merge first, and sets the kind on the live rectangles selected after it.
 #[test]
 fn a_rectangle_corner_kind_applies_a_merge_on_another_thread_first() {
-    use vectorcraft_geom::shapes::CornerKind::Chamfer;
+    use craft_geom::shapes::CornerKind::Chamfer;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
@@ -337,14 +337,7 @@ fn a_rectangle_corner_kind_applies_a_merge_on_another_thread_first() {
     app.run("select.all", json!({})).unwrap();
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     let view = app.view_info();
-    let at = |kind| PointerEvent {
-        kind,
-        pos: vectorcraft_geom::Point::new(15.0, 10.0),
-        mods: Mods::default(),
-        pressure: 1.0,
-        backquote: false,
-        pen: None,
-    };
+    let at = |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
     app.session.tool_poll(view, true).unwrap();
     crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -724,10 +717,10 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
     ];
     // The registration point (the art's top-left) where the instance's transform puts it.
     let registration = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
-        NodeKind::SymbolInstance { xf, .. } => *xf * vectorcraft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
+        NodeKind::SymbolInstance { xf, .. } => *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
         k => panic!("not an instance: {k:?}"),
     };
-    let near = |a: vectorcraft_geom::Point, b: vectorcraft_geom::Point| (a - b).hypot() < 1e-6;
+    let near = |a: craft_geom::Point, b: craft_geom::Point| (a - b).hypot() < 1e-6;
     for (cmd, params) in &shapes {
         let case = format!("{cmd} {params}");
         let mut app = new_app();
@@ -741,7 +734,7 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
         assert_eq!((p.value("X position"), p.value("Y position")), (Some(pt(q.x)), Some(pt(q.y))), "{case}: X/Y at {q:?}");
         // A new X moves the registration point there.
         p.type_into("X position", &format!("{}", q.x - 40.0));
-        let q = vectorcraft_geom::Point::new(q.x - 40.0, q.y);
+        let q = craft_geom::Point::new(q.x - 40.0, q.y);
         assert!(near(registration(&p.app(), id), q), "{case}: moved to {q:?}, now {:?}", registration(&p.app(), id));
         // The rotation field turns it about the registration point.
         let angle = p.app().selection_box().unwrap().angle;
@@ -816,21 +809,98 @@ fn the_shear_field_takes_angles_from_minus_359_to_359() {
 /// rectangle as it is, record no undo step and put an error in the status bar.
 #[test]
 fn the_shear_field_shows_the_error_for_an_angle_with_no_shear() {
-    for typed in ["90", "-90", "270", "-270", "360", "400", "-400"] {
-        let (before, revision) = (shear_app().selection_box().unwrap(), 0);
-        let _ = revision;
-        let mut p = panel(shear_app());
-        let (rev, undo) = {
-            let app = p.app();
-            (app.session.active().unwrap().revision, app.session.doc().unwrap().history.undo.len())
-        };
-        p.type_into("Shear", typed);
-        let mut app = p.app();
-        assert!(!app.ui.status.is_empty(), "{typed}: an error shows");
-        assert_eq!(app.selection_box().unwrap(), before, "{typed}: nothing moved");
-        assert_eq!(app.session.active().unwrap().revision, rev, "{typed}: unchanged");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo, "{typed}: no undo step");
+    for field in ["Shear", "Vertical Shear"] {
+        for typed in ["90", "-90", "270", "-270", "360", "400", "-400"] {
+            let mut app = shear_app();
+            let before = app.selection_box().unwrap();
+            let (revision, undo) = (app.session.active().unwrap().revision, undo_depth(&app));
+            let mut p = panel(app);
+            p.type_into(field, typed);
+            let mut app = p.app();
+            assert!(!app.ui.status.is_empty(), "{field} {typed}: an error shows");
+            assert_eq!(app.selection_box().unwrap(), before, "{field} {typed}: nothing moved");
+            assert_eq!(app.session.active().unwrap().revision, revision, "{field} {typed}: unchanged");
+            assert_eq!(undo_depth(&app), undo, "{field} {typed}: no undo step");
+        }
     }
+}
+
+/// An asymmetric path selected with the top-left reference point at (30, 40).
+fn vertical_shear_app() -> (VectorcraftApp, vectorcraft_doc::NodeId) {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"anchors": [{"x": 30, "y": 40}, {"x": 90, "y": 60}, {"x": 65, "y": 115}], "closed": true})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    (app, vectorcraft_doc::NodeId(id))
+}
+
+fn shear_vertices(app: &VectorcraftApp, id: vectorcraft_doc::NodeId) -> Vec<Point> {
+    let node = app.session.doc().unwrap().doc.node(id).unwrap();
+    node.path_data().unwrap().subpaths[0].anchors.iter().map(|anchor| anchor.p).collect()
+}
+
+fn assert_vertical_shear(app: &VectorcraftApp, id: vectorcraft_doc::NodeId, before: &[Point], angle: f64) {
+    let after = shear_vertices(app, id);
+    let tangent = angle.to_radians().tan();
+    assert_eq!(after.len(), before.len());
+    for (got, start) in after.iter().zip(before) {
+        assert!((got.x - start.x).abs() < 1e-9);
+        assert!((got.y - start.y - (start.x - 30.0) * tangent).abs() < 1e-9);
+    }
+}
+
+/// Previews use the original reference even when a negative shear moves the bounding box's top.
+#[test]
+fn vertical_shear_previews_and_commits_about_the_selected_reference_point() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    for (typed, sign) in [("30", 1.0), ("-30", -1.0)] {
+        let (app, id) = vertical_shear_app();
+        let original = shear_vertices(&app, id);
+        let depth = undo_depth(&app);
+        let mut p = panel(app);
+        p.click_role("Vertical Shear", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text(typed);
+        p.frame();
+        {
+            let app = p.app();
+            assert_vertical_shear(&app, id, &original, 30.0 * sign);
+            assert_eq!(undo_depth(&app), depth);
+        }
+        p.type_text(".5");
+        p.key(Key::Enter, Modifiers::NONE);
+        let mut app = p.app();
+        assert_vertical_shear(&app, id, &original, 30.5 * sign);
+        assert!(!app.session.in_interaction());
+        assert_eq!(undo_depth(&app), depth + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(shear_vertices(&app, id), original);
+    }
+}
+
+#[test]
+fn vertical_shear_alt_enter_copies_the_path_once() {
+    let (app, id) = vertical_shear_app();
+    let original = shear_vertices(&app, id);
+    let depth = undo_depth(&app);
+    let mut p = panel(app);
+    p.type_into_with("Vertical Shear", "-30", egui::Modifiers::ALT);
+    let mut app = p.app();
+    let [copy] = app.session.doc().unwrap().selection.objects.as_slice() else { panic!("expected one selected copy") };
+    let copy = *copy;
+    assert_ne!(copy, id);
+    assert_eq!(shear_vertices(&app, id), original);
+    assert_vertical_shear(&app, copy, &original, -30.0);
+    assert_eq!(undo_depth(&app), depth + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    let st = app.session.doc().unwrap();
+    assert!(st.doc.node(copy).is_none());
+    assert_eq!(st.selection.objects, [id]);
+    assert_eq!(shear_vertices(&app, id), original);
 }
 
 /// The Align to Pixel Grid checkbox turns the selected paths' pixel-aligned property on, shows a
@@ -1232,7 +1302,7 @@ fn polygon_sides_slider_drag_is_one_undo_step() {
 }
 
 /// The selected live polygon's corner kind and fill.
-fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<vectorcraft_geom::shapes::CornerKind>, String) {
+fn polygon_corner_and_fill(app: &VectorcraftApp) -> (Option<craft_geom::shapes::CornerKind>, String) {
     let n = first_selected(app).unwrap();
     (crate::panels::corner_style(app, &n).1, format!("{:?}", n.appearance.fill()))
 }

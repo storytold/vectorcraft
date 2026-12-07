@@ -15,11 +15,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use craft_geom::hit::fill_contains;
+use craft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_pathops::{self as po, BoolOp};
 
 use crate::catalog::{EffectInfo, Lengths};
@@ -190,7 +190,7 @@ fn dot_sizes(kind: SpotKind) -> Vec<f64> {
 
 /// The area between the origin and `curves`, which run from the x axis to the y axis.
 fn curves_area(curves: &[CubicBez]) -> f64 {
-    use vectorcraft_geom::kurbo::ParamCurveArea;
+    use craft_geom::kurbo::ParamCurveArea;
     curves.iter().map(|c| c.signed_area()).sum()
 }
 
@@ -207,8 +207,8 @@ fn ellipse_arc(out: &mut Vec<CubicBez>, a: f64, b: f64, t0: f64, t1: f64) {
     for i in 0..n as usize {
         let (u0, u1) = (t0 + d * i as f64, t0 + d * (i as f64 + 1.0));
         let (p0, p3) = (at(u0), at(u1));
-        let c1 = p0 + k * vectorcraft_geom::Vec2::new(-a * u0.sin(), b * u0.cos());
-        let c2 = p3 - k * vectorcraft_geom::Vec2::new(-a * u1.sin(), b * u1.cos());
+        let c1 = p0 + k * craft_geom::Vec2::new(-a * u0.sin(), b * u0.cos());
+        let c2 = p3 - k * craft_geom::Vec2::new(-a * u1.sin(), b * u1.cos());
         out.push(CubicBez::new(p0, c1, c2, p3));
     }
 }
@@ -780,9 +780,9 @@ pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Shape;
+    use craft_geom::kurbo::PathEl;
     use vectorcraft_doc::Effect;
-    use vectorcraft_geom::Shape;
-    use vectorcraft_geom::kurbo::PathEl;
 
     /// A black square's samples: `side` points of black from (10, 10), white around it.
     fn black_square(side: f64, h: &Halftone) -> (Samples, Rect) {

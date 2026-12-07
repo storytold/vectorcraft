@@ -1,9 +1,9 @@
 //! SVG Options across each other: every styling, id mode and tspan mode reads back, and linked
 //! images are named after their bytes (and are formats browsers show).
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, ImageMode, ObjectIds, Styling, export, export_full, import};
 
 /// A red rectangle with an awkward name, point type and area type of two paragraphs each.

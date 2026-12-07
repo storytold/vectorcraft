@@ -336,7 +336,7 @@ fn picked_mesh_points_take_the_fill_opacity_and_drag_together() {
         let NodeKind::Mesh(g) = &s.doc().unwrap().doc.node(m).unwrap().kind else { panic!("not a mesh") };
         g.points[i].p
     };
-    let pointer = |s: &mut Session, kind: PointerKind, q: vectorcraft_geom::Point, shift: bool| {
+    let pointer = |s: &mut Session, kind: PointerKind, q: craft_geom::Point, shift: bool| {
         let mut ev = PointerEvent::new(kind, q.x, q.y);
         ev.mods.shift = shift;
         s.pointer(&ev, v).unwrap();
@@ -372,8 +372,8 @@ fn picked_mesh_points_take_the_fill_opacity_and_drag_together() {
     // Direct Selection: a marquee over the top-left patch picks its four points.
     s.select_tool("directSelection", v).unwrap();
     let corner = point(&s, 0);
-    pointer(&mut s, PointerKind::Down, corner - vectorcraft_geom::Vec2::new(8.0, 8.0), false);
-    let far = point(&s, 4) + vectorcraft_geom::Vec2::new(5.0, 5.0);
+    pointer(&mut s, PointerKind::Down, corner - craft_geom::Vec2::new(8.0, 8.0), false);
+    let far = point(&s, 4) + craft_geom::Vec2::new(5.0, 5.0);
     pointer(&mut s, PointerKind::Drag, far, false);
     pointer(&mut s, PointerKind::Up, far, false);
     assert_eq!(s.doc().unwrap().selection.objects, [m], "the marquee selects the mesh");
@@ -383,7 +383,7 @@ fn picked_mesh_points_take_the_fill_opacity_and_drag_together() {
     // A drag of one picked point moves all four by the same offset, in one step.
     let before: Vec<_> = (0..9).map(|i| point(&s, i)).collect();
     let undo = s.doc().unwrap().history.undo.len();
-    let d = vectorcraft_geom::Vec2::new(4.0, 6.0);
+    let d = craft_geom::Vec2::new(4.0, 6.0);
     pointer(&mut s, PointerKind::Down, before[4], false);
     pointer(&mut s, PointerKind::Drag, before[4] + d, false);
     pointer(&mut s, PointerKind::Up, before[4] + d, false);

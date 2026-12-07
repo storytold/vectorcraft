@@ -895,7 +895,7 @@ fn reset_transformation(boxes: &vectorcraft_doc::SymbolBoxes, n: &Node) -> Optio
     let scale = d.symbol_natural_xf(symbol);
     // The art's box in symbol space (the ±HALF square when the art cannot be measured): its
     // center keeps its place on the page.
-    let art = boxes.art_bounds(symbol).unwrap_or_else(|| vectorcraft_geom::Rect::new(-HALF, -HALF, HALF, HALF));
+    let art = boxes.art_bounds(symbol).unwrap_or_else(|| craft_geom::Rect::new(-HALF, -HALF, HALF, HALF));
     let center = xf.transform_rect_bbox(art).center();
     Some(Affine::translate(center - scale * art.center()) * scale)
 }
