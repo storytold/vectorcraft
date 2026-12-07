@@ -428,21 +428,25 @@ pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option
     Some(out)
 }
 
-/// A field of an angle: its icon in place of its label, which scrubs it, the value in degrees and the presets on a
-/// ladder of stops.
+/// An angle field with a scrubbable label or icon, a degree value and optional presets.
 fn angle_field(
     ui: &mut Ui,
     label: &'static str,
-    icon: &'static str,
+    icon: Option<&'static str>,
     shown: f64,
     range: RangeInclusive<f64>,
     presets: &[f64],
     enabled: bool,
 ) -> Option<NumberOutput> {
     let entries: Vec<Entry<NumberPick>> = presets.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}°"))).collect();
+    let side = SideLabel::new().tooltip(label).scrub(true);
+    let side = match icon {
+        Some(icon) => side.kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))),
+        None => side,
+    };
     Field::new(label)
         .sizing(Sizing::Content)
-        .side(SideLabel::new().kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new(icon)))).tooltip(label).scrub(true))
+        .side(side)
         .enabled(enabled)
         .show(ui, |ui, _| {
             let field = NumberField::new(label, Bind::given(Some(shown))).unit("°").commit_decimals(2).range(range.clone());
@@ -478,7 +482,7 @@ fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
     let bx = app.selection_box();
     let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
-    let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
+    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         // The angle shown is the preview's while the gesture runs: its release keeps it.
@@ -494,19 +498,26 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     });
 }
 
-/// Shear is relative: the field rests at 0° and a new value from -359° to 359° shears by it. The field has no minimum,
-/// so `object.shear` checks every value: it refuses ±90°, ±270° and a value outside -359° to 359°, and the status bar
-/// shows its error.
-fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+enum ShearAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// A relative shear field rests at 0°. `object.shear` validates its angles and the status bar shows refusals.
+fn shear_field(app: &mut VectorcraftApp, ui: &mut Ui, axis: ShearAxis) {
+    let (label, icon, axis) = match axis {
+        ShearAxis::Horizontal => (tl!("Shear"), Some("dc-shear"), "horizontal"),
+        ShearAxis::Vertical => (tl!("Vertical Shear"), None, "vertical"),
+    };
     let has = app.selection_box().is_some();
-    let Some(out) = angle_field(ui, tl!("Shear"), "dc-shear", 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
+    let Some(out) = angle_field(ui, label, icon, 0.0, f64::NEG_INFINITY..=f64::INFINITY, &SHEAR_PRESETS, has) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
         if let Some(a) = *v
             && a != 0.0
         {
             let origin = gesture_origin(app);
-            live_transform(app, "object.shear", json!({"angle": a, "axis": "horizontal", "origin": origin, "copy": copy}), live);
+            live_transform(app, "object.shear", json!({"angle": a, "axis": axis, "origin": origin, "copy": copy}), live);
         }
     });
 }
@@ -597,8 +608,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     object_fields(app, ui, panel_groups());
     Row::new().show(ui, |ui, _| {
         rotate_field(app, ui, &ANGLE_PRESETS);
-        shear_field(app, ui);
+        shear_field(app, ui, ShearAxis::Horizontal);
     });
+    shear_field(app, ui, ShearAxis::Vertical);
     // Lucide's flip icons are named for their mirror line: flip-vertical-2 draws a vertical
     // line (the left-right flip), flip-horizontal-2 a horizontal one (top-bottom).
     Row::new().show(ui, |ui, _| {
