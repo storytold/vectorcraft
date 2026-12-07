@@ -236,7 +236,7 @@ impl Renderer {
         let in_place = |e: &PixelEntry, exact_pans: bool| match e.view {
             None => e.pan.map_or(whole, |_| entire && e.draws_after_pan(&Frame { exact_pans, ..*f }, k, (w, h), (x0, y0))),
             // Trimming can replace the source with a view copy sampled at a fractional offset.
-            Some(v) => !whole && (!exact_pans || v.allows_exact_pans()) && (e.valid.is_some() || v.serves(f.view, screen)),
+            Some(v) => !whole && (!exact_pans || v.allows_exact_pans()) && (e.valid.is_some() || v.serves(f.view, screen, exact_pans)),
         };
         // A raster a drag kept draws during a drag, while what the frame shows of the content lies
         // where its pixels are right ([`PixelEntry::valid`]).
@@ -504,7 +504,12 @@ impl Renderer {
             return draw_scaled(ctx, image, at, k);
         };
         let p = f.view * e.anchor;
-        if let Some((_, copy, rel)) = e.shown.as_ref().filter(|(v, ..)| v.serves(f.view, screen)) {
+        // An exact-pan frame draws only a copy sampled on whole pixels, as for a promoted copy;
+        // otherwise the source is resampled at this frame's placement.
+        let exact_pans = self.exact_pixel_pans(f);
+        if let Some((_, copy, rel)) =
+            e.shown.as_ref().filter(|(v, ..)| (!exact_pans || v.allows_exact_pans()) && v.serves(f.view, screen, exact_pans))
+        {
             draw_scaled(ctx, copy.clone(), ((p.x + rel.0).round(), (p.y + rel.1).round()), 1.0);
             return;
         }
@@ -799,7 +804,8 @@ impl Renderer {
     /// have view copies with those copies, then, while the entries still exceed the budget, evict
     /// that stamp's entries, reduced ones included. The CMY and K entries of one content are paired
     /// for reduction and eviction, whatever their stamps, only if both start this call as
-    /// lower-resolution whole-object rasters (`pan.is_some()`, `k < 1.0`) made without exact pans.
+    /// lower-resolution whole-object rasters (`pan.is_some()`, `k < 1.0`) made without exact pans;
+    /// a pair is reduced only when both planes have view copies.
     pub(super) fn trim_fx_rasters(&mut self, budget: usize) {
         let mut total: usize = self.shadows.values().map(|e| e.bytes()).sum::<usize>() + self.pixel_fx.values().map(|e| e.bytes()).sum::<usize>();
         if total <= budget {
@@ -825,6 +831,11 @@ impl Renderer {
                     continue;
                 }
                 let keys = planes.get(&(key.0, key.1)).filter(|keys| keys.contains(&key)).map_or(std::slice::from_ref(&key), Vec::as_slice);
+                // A pair is reduced only when every plane has a view copy; otherwise both keep
+                // their whole rasters, and are evicted together below if still over budget.
+                if keys.len() > 1 && !keys.iter().all(|key| self.pixel_fx.get(key).is_some_and(|e| e.pan.is_some() && e.shown.is_some())) {
+                    continue;
+                }
                 for key in keys {
                     if let Some(e) = self.pixel_fx.get_mut(key).filter(|e| e.pan.is_some())
                         && let Some((view, copy, rel)) = e.shown.take()

@@ -77,7 +77,11 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
         let exact = |e: &ShadowEntry| {
-            e.linear == linear && e.node.is(n) && e.inputs == inputs && (interacting || !e.moved) && e.view.is_none_or(|v| v.serves(f.view, screen))
+            e.linear == linear
+                && e.node.is(n)
+                && e.inputs == inputs
+                && (interacting || !e.moved)
+                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);

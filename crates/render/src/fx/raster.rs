@@ -256,14 +256,20 @@ impl ViewCrop {
     /// Does the raster draw in a frame through `view` (of the same zoom and rotation) onto
     /// `screen`? When the view is panned by whole pixels and the frame's rect, panned back, lies
     /// within the one the raster was made for: the same pixels in the same places, as when a frame
-    /// is drawn again only in a part of it. Resampled copies require an exact whole-pixel delta:
-    /// a frame draws a copy only at the sampling phase it was made at, before and after cache
-    /// trimming.
-    pub(super) fn serves(&self, view: Affine, screen: Rect) -> bool {
+    /// is drawn again only in a part of it. Resampled copies require an exact whole-pixel delta,
+    /// except that outside exact-pan frames (`exact_pans`) a copy sampled on whole pixels takes a
+    /// delta that is whole up to rounding ([`panned_exactly_whole`]): a frame draws a copy only at
+    /// the sampling phase it was made at, before and after cache trimming.
+    pub(super) fn serves(&self, view: Affine, screen: Rect, exact_pans: bool) -> bool {
         let d = view.translation() - self.pan;
         let whole = Vec2::new(d.x.round(), d.y.round());
         let s = screen - whole;
-        (self.phase.is_none() || d == whole)
+        let phase_kept = match self.phase {
+            None => true,
+            Some((0.0, 0.0)) if !exact_pans => panned_exactly_whole(self.pan, view),
+            Some(_) => d == whole,
+        };
+        phase_kept
             && panned_whole(self.pan, view)
             && s.x0 >= self.screen.x0
             && s.y0 >= self.screen.y0

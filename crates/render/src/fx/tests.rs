@@ -83,6 +83,27 @@ fn reads_follow_images_in_brush_and_symbol_art() {
     assert!(Reads::of(&symbol).images, "a symbol instance reads images");
 }
 
+/// A Classic 3D effect with the Wireframe surface draws no mapped art, so its maps do not make the
+/// object read symbols; a shaded Classic effect with the same maps does.
+#[test]
+fn classic_wireframe_maps_do_not_read_symbols() {
+    use super::Reads;
+
+    let mut d = Document::new(100.0, 100.0);
+    let solid = |surface: &str, d: &mut Document| {
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let params = json!({"depth": 10, "surface": surface, "mapArt": [{"surface": 1, "symbol": "Mark"}]});
+        n.appearance.effects = vec![Effect { id: vectorcraft_effects::CLASSIC_EXTRUDE.into(), params, visible: true }];
+        n
+    };
+    assert!(!Reads::of(&solid("wireframe", &mut d)).symbols, "a wireframe Classic solid draws no mapped art");
+    assert!(Reads::of(&solid("plastic", &mut d)).symbols, "a shaded Classic solid draws its mapped art");
+}
+
 /// Hidden opacity-mask roots and their children retain every external dependency of their art.
 #[test]
 fn hidden_mask_roots_read_plugins_images_and_text() {
@@ -2647,6 +2668,63 @@ fn cmyk_cache_trimming_reduces_and_evicts_both_planes_together() {
     }
 }
 
+/// A view copy sampled on whole pixels serves a later pan by whole pixels whose delta carries
+/// floating-point rounding outside exact-pan frames, while exact-pan frames and copies at a
+/// fractional phase still need an exact delta.
+#[test]
+fn whole_phase_view_copies_serve_pans_with_rounding() {
+    use super::raster::ViewCrop;
+
+    let screen = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let view = |t: f64| Affine::translate((t, t)) * Affine::scale(2.0);
+    let delta = view(-4.1).translation() - view(-0.1).translation();
+    assert_ne!(delta.x, delta.x.round(), "the pan's delta carries rounding");
+    let panned = screen + Vec2::new(-4.0, -4.0);
+    let whole = ViewCrop::sampled(view(-0.1), screen, (3.0, 7.0));
+    assert!(whole.serves(view(-4.1), panned, false), "a whole-phase copy serves a pan of -4 pixels");
+    assert!(!whole.serves(view(-4.1), panned, true), "an exact-pan frame needs an exact delta");
+    let fractional = ViewCrop::sampled(view(-0.1), screen, (3.5, 7.0));
+    assert!(!fractional.serves(view(-4.1), panned, false), "a fractional-phase copy needs an exact delta");
+}
+
+/// When only the CMY plane of a paired content has a view copy, trimming reduces neither plane:
+/// both keep their whole rasters and are evicted together if the cache is still over budget.
+#[test]
+fn cmyk_cache_trimming_keeps_a_pair_whole_when_one_plane_lacks_a_view_copy() {
+    use crate::ink::Ink;
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let root = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(root).unwrap().opacity = 0.6;
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((640.0, 400.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let prepare = || {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 1280, 800, view, &opts);
+        assert_eq!(r.pixel_fx.len(), 2, "transparency draws separate CMY and K rasters");
+        for (key, e) in &mut r.pixel_fx {
+            assert!(e.pan.is_some() && e.k < 1.0 && !e.exact_pans && e.shown.is_some(), "both planes start eligible for resampling");
+            e.stamp = u64::from(key.2 == Ink::K);
+            if key.2 == Ink::K {
+                e.shown = None;
+            }
+        }
+        r
+    };
+
+    let mut r = prepare();
+    let total: usize = r.pixel_fx.values().map(|e| e.bytes()).sum();
+    r.trim_fx_rasters(total - 1);
+    assert!(r.pixel_fx.is_empty(), "the pair is evicted together instead of reducing only the CMY plane");
+
+    let mut r = prepare();
+    let total: usize = r.pixel_fx.values().map(|e| e.bytes()).sum();
+    r.trim_fx_rasters(total);
+    assert_eq!(r.pixel_fx.len(), 2, "a cache within its budget is not trimmed");
+    assert!(r.pixel_fx.values().all(|e| e.pan.is_some()), "both planes keep their whole rasters");
+}
+
 /// Reducing either ink plane to its view copy keeps both planes at the same sampling phase across fractional, whole, and return pans.
 #[test]
 fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
@@ -3792,7 +3870,7 @@ fn trimming_keeps_a_fractional_view_copy_for_screen_frames_and_filters_export_fr
         let screen_pixels = r.render(&d, 1280, 800, panned, &screen).pixels;
         let kept = r.pixel_fx.values().next().unwrap();
         assert!(Arc::ptr_eq(&kept.image, &image), "the fractional screen pan reuses the whole raster");
-        assert!(kept.shown.as_ref().unwrap().0.serves(panned, Rect::new(0.0, 0.0, 1280.0, 800.0)), "the copy serves the panned view");
+        assert!(kept.shown.as_ref().unwrap().0.serves(panned, Rect::new(0.0, 0.0, 1280.0, 800.0), false), "the copy serves the panned view");
         let copy = kept.shown.as_ref().unwrap().1.clone();
         let budget = kept.bytes() - super::entries::raster_bytes(&kept.image);
         r.trim_fx_rasters(budget);

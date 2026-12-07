@@ -326,7 +326,9 @@ impl Reads {
                     e.visible
                         && !effects::renders_wireframe(e)
                         && ((effects::takes_graphics(&e.id) && !effects::mapped_graphics(&e.params).is_empty())
-                            || (effects::takes_map_art(&e.id) && !effects::surface_maps(&e.params).is_empty()))
+                            || (effects::takes_map_art(&e.id)
+                                && effects::classic_shading(&e.params).surface.id() != "wireframe"
+                                && !effects::surface_maps(&e.params).is_empty()))
                 });
         for item in &n.appearance.items {
             self.patterns |= pattern(item.paint());
