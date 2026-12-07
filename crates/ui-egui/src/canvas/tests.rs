@@ -4759,15 +4759,17 @@ fn the_type_tool_takes_text_and_editing_keys_in_the_order_they_came() {
 /// A caret rotated onto its side still hosts a focused editor rather than leaving keys to the canvas.
 #[test]
 fn rotated_point_and_area_text_keep_the_editor_keys() {
-    for (area, angle) in [(false, 0.0_f64), (false, 90.0), (true, -90.0), (true, 89.0)] {
+    // Vertical type turns every glyph a quarter turn, so its caret is horizontal at 0°.
+    for (area, vertical, angle) in [(false, false, 0.0_f64), (false, false, 90.0), (true, false, -90.0), (true, false, 89.0), (false, true, 0.0)] {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
         let y = if area { 195.0 } else { 248.0 };
-        let mut params = json!({"x": 210, "y": y, "text": "Seed word", "size": 36});
+        let mut params = json!({"x": 210, "y": y, "text": "Seed word", "size": 36, "vertical": vertical});
         if area {
             params["area"] = json!({"width": 210, "height": 120});
         }
-        let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+        let made = app.session.execute("text.create", &params).unwrap();
+        let id = made["id"].as_u64().unwrap();
         app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
         let origin = Point::new(255.0, 232.0);
         if angle != 0.0 {
@@ -4788,14 +4790,20 @@ fn rotated_point_and_area_text_keep_the_editor_keys() {
             crate::testing::app_frame(app, &ctx, raw)
         };
         frame(&mut app, vec![]);
-        let local = Point::new(226.0, if area { 219.0 } else { 237.0 });
+        let local = if vertical {
+            let b = &made["bounds"];
+            let at = |k: &str| b[k].as_f64().unwrap();
+            Point::new(at("x") + at("width") / 2.0, at("y") + at("height") / 2.0)
+        } else {
+            Point::new(226.0, if area { 219.0 } else { 237.0 })
+        };
         let at = app.canvas_view().unwrap().to_screen(origin + (Affine::rotate(-angle.to_radians()) * (local - origin).to_point()).to_vec2());
         let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         frame(&mut app, vec![egui::Event::PointerMoved(at), press(true)]);
         frame(&mut app, vec![press(false)]);
         frame(&mut app, vec![]);
         let out = frame(&mut app, tap(egui::Key::End).to_vec());
-        assert_eq!(app.session.tool_options()["editing"], json!(id), "{area} {angle}");
+        assert_eq!(app.session.tool_options()["editing"], json!(id), "{area} {vertical} {angle}");
         assert_eq!(app.session.tool_options()["caret"], json!(9), "End goes to the editor at {angle}");
         let tree = out.platform_output.accesskit_update.expect("the canvas accessibility tree");
         assert!(tree.nodes.iter().any(|(id, node)| *id == tree.focus && node.role() == egui::accesskit::Role::MultilineTextInput));
@@ -4804,7 +4812,8 @@ fn rotated_point_and_area_text_keep_the_editor_keys() {
         assert_eq!(plain(&app, id), "Seed wordX");
         frame(&mut app, tap(egui::Key::Backspace).to_vec());
         assert_eq!(plain(&app, id), "Seed word");
-        frame(&mut app, tap(egui::Key::ArrowLeft).to_vec());
+        // In a vertical column the caret steps back a character with Up Arrow.
+        frame(&mut app, tap(if vertical { egui::Key::ArrowUp } else { egui::Key::ArrowLeft }).to_vec());
         assert_eq!(app.session.tool_options()["caret"], json!(8));
         frame(&mut app, vec![egui::Event::Paste("!".into())]);
         assert_eq!(plain(&app, id), "Seed wor!d");
