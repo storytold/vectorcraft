@@ -83,21 +83,42 @@ impl Mark {
     }
 }
 
-/// Registration marks on a page.
+/// Registration marks on a page. Only [`Marks::on_page`] and the readers make them, and the
+/// fields are read through methods, so the printed extent matches the marks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Marks {
-    pub system: MarkSystem,
+    system: MarkSystem,
     /// The top-left corner of the first mark, the point the machine measures from.
-    pub origin_mm: (f64, f64),
+    origin_mm: (f64, f64),
     /// From the first mark's left edge to the corner of the top-right mark.
-    pub width_mm: f64,
+    width_mm: f64,
     /// From the first mark's top edge to the corner of the bottom-left mark.
-    pub length_mm: f64,
+    length_mm: f64,
     /// The printed extent of the marks as they lie, strokes included: `[x0, y0, x1, y1]`.
     printed_mm: [f64; 4],
 }
 
 impl Marks {
+    /// The kind of marks.
+    pub fn system(&self) -> MarkSystem {
+        self.system
+    }
+
+    /// The top-left corner of the first mark, the point the machine measures from, mm.
+    pub fn origin_mm(&self) -> (f64, f64) {
+        self.origin_mm
+    }
+
+    /// From the first mark's left edge to the corner of the top-right mark, mm.
+    pub fn width_mm(&self) -> f64 {
+        self.width_mm
+    }
+
+    /// From the first mark's top edge to the corner of the bottom-left mark, mm.
+    pub fn length_mm(&self) -> f64 {
+        self.length_mm
+    }
+
     /// The marks of `system` on a page `width_mm` by `length_mm`, `margin_mm` in from each edge.
     /// An error when the margin is outside [`MARGIN_MM`] or leaves the marks too close together.
     pub fn on_page(system: MarkSystem, width_mm: f64, length_mm: f64, margin_mm: f64) -> Result<Self, Error> {

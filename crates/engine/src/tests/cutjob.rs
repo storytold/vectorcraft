@@ -358,7 +358,10 @@ fn the_exported_program_searches_for_the_marks_before_it_cuts() {
     // The last command before the wait is the mark search itself.
     let last = before_text.strip_suffix('\x03').and_then(|t| t.rsplit('\x03').next());
     assert!(last.is_some_and(|c| c.starts_with("TB123,")), "{last:?} in {out}");
-    assert!(String::from_utf8_lossy(after).contains("D"), "{out}");
+    // No cutting command goes to the machine before the search, and the cut follows it.
+    let cuts = |bytes: &[u8]| String::from_utf8_lossy(bytes).split('\x03').filter(|c| c.starts_with('D') || c.starts_with("BZ")).count();
+    assert_eq!(cuts(before), 0, "{before_text:?}");
+    assert!(cuts(after) > 0, "{out}");
     // HP-GL and plain GP-GL have no mark search.
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "hpgl"})).is_err());
     assert!(s.execute("cut.export", &json!({"ids": [r], "language": "gpgl"})).is_err());
@@ -774,7 +777,23 @@ fn marks_put_around_an_artboard_are_measured_from_it_while_another_lies_inside()
     // The outer sheet's top-right mark reaches 272.47 mm across with its stroke.
     let reach = 800.0 * 25.4 / 72.0 - 10.0 + 0.25;
     assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": reach - 3.0})).is_err());
-    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": reach + 0.001})).is_ok());
+    // The media width is taken in 0.05 mm steps: 272.473 mm ends at 272.45 mm, short of the mark.
+    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": reach + 0.001})).is_err());
+    assert!(s.execute("cut.preview", &json!({"ids": [r], "mediaWidth": 272.5})).is_ok());
+}
+
+#[test]
+fn a_marked_preview_refuses_media_whose_cutting_region_ends_short_of_the_marks() {
+    let mut s = session();
+    let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+    s.execute("cut.marks", &json!({})).unwrap();
+    // The top-right mark's stroke reaches 272.472 mm across; 272.473 mm of media is announced as
+    // 272.45 mm and 272.48 mm as 272.50 mm.
+    for cmd in ["cut.preview", "cut.dryRun", "cut.export"] {
+        let short = s.execute(cmd, &json!({"ids": [r], "mediaWidth": 272.473}));
+        assert!(short.as_ref().is_err_and(|e| e.to_string().contains("cutting region")), "{cmd}: {short:?}");
+        assert!(s.execute(cmd, &json!({"ids": [r], "mediaWidth": 272.48})).is_ok(), "{cmd}");
+    }
 }
 
 #[test]

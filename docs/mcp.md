@@ -14104,8 +14104,8 @@ A print-and-cut job is previewed, run dry and exported only in a Silhouette lang
 `machine`, else `"silhouetteCameo4"`. HP-GL and plain GP-GL have no command that makes the machine search for the
 marks, and are refused. Without a media size, the cutting region the program
 announces reaches the cut and the marks on the page, rounded out to the next 0.05 mm step. A media width or length
-given, or the machine's, is announced rounded to the nearest 0.05 mm step, and a job is refused when that step ends short
-of the marks, naming the media size that reaches them. With marks, the setup is followed by the mark settings and the
+given, or the machine's, is announced rounded to the nearest 0.05 mm step, and `cut.preview`, `cut.dryRun` and
+`cut.export` refuse a job when that step ends short of the marks, naming the media size that reaches them. With marks, the setup is followed by the mark settings and the
 search
 (`TB123` for three marks, `TB124` for four, with the marks' span and the first mark's position, as the
 [inkscape-silhouette driver](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/silhouette/Graphtec.py)

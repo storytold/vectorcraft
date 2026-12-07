@@ -400,7 +400,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         None => check_media(&bounds_mm, &limits)?,
         Some(marks) => {
             // The toolpaths are measured from the first mark: on the page they lie that far on.
-            let (ox, oy) = marks.origin_mm;
+            let (ox, oy) = marks.origin_mm();
             let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
             let inside = marks.inside();
             let slack = EDGE_SLACK_MM;
@@ -411,13 +411,16 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
             let extent = marks.extent();
             let reach = [on_page[0].min(extent[0]), on_page[1].min(extent[1]), on_page[2].max(extent[2]), on_page[3].max(extent[3])];
             check_media(&reach, &limits)?;
+            if matches!(options.language, Language::Silhouette(_)) {
+                check_mark_region(&marks, limits.media_width_mm, limits.media_length_mm)?;
+            }
         }
     }
     // A print-and-cut job's toolpaths are measured from the first mark; the document sees them
     // where they lie on the page.
     let to_document = match marks {
         None => placed.to_document,
-        Some(m) => placed.to_document * Affine::translate((m.origin_mm.0, m.origin_mm.1)),
+        Some(m) => placed.to_document * Affine::translate(m.origin_mm()),
     };
     let toolpaths: Vec<craft_plotter::Path> = prepared.operations.into_iter().flatten().collect();
     let (mut travel, mut at) = (Vec::with_capacity(toolpaths.len()), None);
@@ -529,23 +532,36 @@ fn silhouette_area(plan: &Plan) -> Result<(f64, f64), Error> {
     let Some(m) = plan.marks else {
         return Ok((plan.media_width_mm.unwrap_or(cut.0), plan.media_length_mm.unwrap_or(cut.1)));
     };
-    let out = |mm: f64| ((mm * silhouette::SU_PER_MM - EDGE_SLACK_MM).ceil() / silhouette::SU_PER_MM).max(0.0);
+    check_mark_region(&m, plan.media_width_mm, plan.media_length_mm)?;
     let extent = m.extent();
-    let given = [(plan.media_width_mm, extent[2], "width", "across"), (plan.media_length_mm, extent[3], "length", "along the feed")];
+    let (ox, oy) = m.origin_mm();
+    Ok((
+        plan.media_width_mm.unwrap_or_else(|| region_step_out((cut.0 + ox).max(extent[2]))),
+        plan.media_length_mm.unwrap_or_else(|| region_step_out((cut.1 + oy).max(extent[3]))),
+    ))
+}
+
+/// `mm` rounded out to the next 0.05 mm step of the Silhouette cutting region.
+fn region_step_out(mm: f64) -> f64 {
+    ((mm * silhouette::SU_PER_MM - EDGE_SLACK_MM).ceil() / silhouette::SU_PER_MM).max(0.0)
+}
+
+/// An error when a media size given rounds to a Silhouette cutting region, in 0.05 mm steps, that
+/// ends short of the printed marks `m`: the machine would not reach them.
+fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Option<f64>) -> Result<(), Error> {
+    let extent = m.extent();
+    let given = [(media_width_mm, extent[2], "width", "across"), (media_length_mm, extent[3], "length", "along the feed")];
     for (media, reach, name, way) in given {
         let Some(media) = media else { continue };
         let announced = silhouette::su(media) as f64 / silhouette::SU_PER_MM;
         if announced < reach - EDGE_SLACK_MM {
             return Err(Error::PastLimits(format!(
                 "the registration marks reach {reach:.2} mm {way}, past the cutting region of {announced:.2} mm that the media's {name} of {media} mm rounds to in 0.05 mm steps: give a media {name} of at least {:.2} mm, or move the marks in",
-                out(reach)
+                region_step_out(reach)
             )));
         }
     }
-    Ok((
-        plan.media_width_mm.unwrap_or_else(|| out((cut.0 + m.origin_mm.0).max(extent[2]))),
-        plan.media_length_mm.unwrap_or_else(|| out((cut.1 + m.origin_mm.1).max(extent[3]))),
-    ))
+    Ok(())
 }
 
 /// An error when the plan's box, with each coordinate rounded as its language writes it, reaches
@@ -572,7 +588,7 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
         },
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
-    let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm);
+    let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm());
     let limits = Limits { media_width_mm: plan.media_width_mm, media_length_mm: plan.media_length_mm, ..Limits::default() };
     check_media(&[q(x0) + ox, top + oy, q(x1) + ox, bottom + oy], &limits)
 }

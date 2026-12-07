@@ -229,9 +229,9 @@ fn add_marks(s: &mut Session, p: &Value) -> Result<Value> {
             "layer": layer.0,
             "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(),
             "system": system.id(),
-            "origin": [wanted.origin_mm.0, wanted.origin_mm.1],
-            "width": wanted.width_mm,
-            "length": wanted.length_mm,
+            "origin": [wanted.origin_mm().0, wanted.origin_mm().1],
+            "width": wanted.width_mm(),
+            "length": wanted.length_mm(),
             "changed": changed,
         })
     };
@@ -540,10 +540,10 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
         "bounds": plan.bounds_mm.map(round),
         "language": plan.language.id(),
         "registration": plan.marks.map(|m| json!({
-            "system": m.system.id(),
-            "origin": [round(m.origin_mm.0), round(m.origin_mm.1)],
-            "width": round(m.width_mm),
-            "length": round(m.length_mm),
+            "system": m.system().id(),
+            "origin": [round(m.origin_mm().0), round(m.origin_mm().1)],
+            "width": round(m.width_mm()),
+            "length": round(m.length_mm()),
         })),
         "warnings": plan.warnings,
     });

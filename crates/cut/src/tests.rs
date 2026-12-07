@@ -616,7 +616,7 @@ fn pt(mm: f64) -> f64 {
 fn registration_marks_lie_the_margin_in_from_the_page_edges() {
     use marks::Mark;
     let three = Marks::on_page(MarkSystem::Silhouette, A4.0, A4.1, 10.0).unwrap();
-    assert_eq!((three.origin_mm, three.width_mm, three.length_mm), ((10.0, 10.0), 190.0, 277.0));
+    assert_eq!((three.origin_mm(), three.width_mm(), three.length_mm()), ((10.0, 10.0), 190.0, 277.0));
     // A filled square at the top-left corner, corner marks top-right and bottom-left, arms inward.
     assert_eq!(
         three.marks(),
@@ -658,7 +658,7 @@ fn marks_read_back_from_where_they_lie_follow_a_moved_mark() {
         }
     }
     let moved = Marks::from_marks(&shapes).unwrap();
-    assert_eq!((moved.origin_mm, moved.width_mm, moved.length_mm), ((10.0, 10.0), 195.0, 277.0));
+    assert_eq!((moved.origin_mm(), moved.width_mm(), moved.length_mm()), ((10.0, 10.0), 195.0, 277.0));
     // Two marks, or marks dragged on top of each other, are not registration marks.
     assert!(matches!(Marks::from_marks(&shapes[..2]), Err(Error::Invalid(_))));
     let piled = [shapes[0].clone(), shapes[0].clone(), shapes[0].clone()];
@@ -748,6 +748,24 @@ fn a_print_and_cut_job_refuses_art_outside_the_marks_and_a_layout() {
 }
 
 #[test]
+fn a_marked_silhouette_plan_refuses_media_whose_cutting_region_ends_short_of_the_marks() {
+    // The right mark's stroke reaches 190.26 mm across a page 200.01 mm wide.
+    let marks = Marks::on_page(MarkSystem::Silhouette, 200.01, A4.1, 10.0).unwrap();
+    let inside = square(1, pt(50.0), pt(50.0), pt(10.0));
+    let options = |width: f64| Options {
+        language: Language::Silhouette(Generation::Cameo4),
+        limits: Limits { media_width_mm: Some(width), ..Limits::default() },
+        print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }),
+        ..Options::default()
+    };
+    // 190.27 mm of media rounds to a 190.25 mm region: the plan, and so the preview, refuses it.
+    let short = plan(&[&inside], &options(190.27));
+    assert!(matches!(&short, Err(Error::PastLimits(m)) if m.contains("cutting region")), "{short:?}");
+    let fits = plan(&[&inside], &options(190.30)).unwrap();
+    assert!(encode(&fits).is_ok());
+}
+
+#[test]
 fn the_silhouette_program_searches_for_the_marks_and_waits_before_the_cut() {
     let sq = square(1, pt(50.0), pt(60.0), pt(10.0));
     let silhouette = Language::Silhouette(Generation::Cameo4);
@@ -771,6 +789,10 @@ fn the_silhouette_program_searches_for_the_marks_and_waits_before_the_cut() {
     let after = String::from_utf8_lossy(after);
     assert!(!after.contains("TB12"), "{after:?}");
     assert!(after.contains("M1000,800\x03"), "{after:?}");
+    // No cutting command goes to the machine before the search, and the cut follows it.
+    let cuts = |s: &str| s.split('\x03').filter(|c| c.starts_with('D') || c.starts_with("BZ")).count();
+    assert_eq!(cuts(&before), 0, "{before:?}");
+    assert!(cuts(&after) > 0, "{after:?}");
     // Four marks search with the four-mark command.
     let four = super::plan(&[&sq], &page_at(0.0, 0.0, MarkSystem::SilhouetteFour)).unwrap();
     assert!(String::from_utf8_lossy(&encoded(&four, silhouette).0).contains("TB124,"));
@@ -830,7 +852,7 @@ fn marks_read_with_their_stroke_widths_reach_as_far_as_the_strokes() {
     assert_eq!(Marks::from_stroked_marks(&shapes, &[0.5; 4]).unwrap(), placed);
     let wider = Marks::from_stroked_marks(&shapes, &[0.5, 0.5, 0.5, 0.508]).unwrap();
     assert!((wider.extent()[2] - placed.extent()[2] - 0.004).abs() < 1e-9, "{:?}", wider.extent());
-    assert_eq!((wider.origin_mm, wider.width_mm, wider.length_mm), (placed.origin_mm, placed.width_mm, placed.length_mm));
+    assert_eq!((wider.origin_mm(), wider.width_mm(), wider.length_mm()), (placed.origin_mm(), placed.width_mm(), placed.length_mm()));
     assert!(matches!(Marks::from_stroked_marks(&shapes, &[0.5; 3]), Err(Error::Invalid(_))));
 }
 
@@ -883,7 +905,7 @@ fn a_media_size_that_rounds_short_of_the_marks_is_refused() {
         let limits = Limits { media_width_mm: Some(width), media_length_mm: Some(length), ..Limits::default() };
         let language = Language::Silhouette(Generation::Cameo4);
         let options = Options { print_and_cut: Some(PrintAndCut { page_origin_pt: (0.0, 0.0), marks }), limits, language, ..Options::default() };
-        encode(&plan(&[&sq], &options).unwrap())
+        plan(&[&sq], &options).and_then(|plan| encode(&plan))
     };
     let [_, _, right, down] = marks.extent();
     assert!(matches!(with(right, 300.0), Err(Error::PastLimits(e)) if e.contains("across") && e.contains("200.25")));
