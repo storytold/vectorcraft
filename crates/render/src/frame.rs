@@ -1,10 +1,13 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use vectorcraft_color::{BlendMode as Blend, Paint};
 
+use super::geometry::rects_overlap;
 use super::options::{AntiAlias, RenderOptions};
+use super::renderer::Members;
 use super::threads::single_threaded_context;
 use super::{
     Affine, Arc, BezPath, Document, FillRule, HashMap, Ink, Node, Pixmap, Rect, RenderContext, StrokeLayer, SymbolBoxes, TextObject, TypeAntiAlias,
@@ -111,6 +114,27 @@ pub(crate) struct GeomEntry {
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
     pub(crate) stamp: u64,
+    /// Where the members of a large group or layer are.
+    pub(crate) members: Option<Rc<Members>>,
+    /// The last frame that drew the large group or layer this object was measured in
+    /// ([`Members::drawn`]): what is kept for its members stays, in view or not.
+    pub(crate) within: Option<Rc<Cell<u64>>>,
+}
+
+impl GeomEntry {
+    /// Notes that frame `stamp` uses this entry. Measured as a member of a large group or layer
+    /// (`within`, its [`Members::drawn`]), its object is in that one from then on.
+    pub(crate) fn mark_used(&mut self, stamp: u64, within: Option<&Rc<Cell<u64>>>) {
+        self.stamp = stamp;
+        if within.is_some() {
+            self.within = within.cloned();
+        }
+    }
+
+    /// The last frame that used this entry, or drew the large group or layer its object is in.
+    pub(crate) fn used(&self) -> u64 {
+        self.within.as_ref().map_or(0, |w| w.get()).max(self.stamp)
+    }
 }
 
 /// A clipping path (kept alive so its address can't be reused), the region it clips to, and whether
@@ -530,6 +554,12 @@ impl Frame<'_> {
 
     pub(crate) fn patch_rejected(&self) -> bool {
         self.patch.is_some_and(std::cell::Cell::get)
+    }
+
+    /// Whether art with cull bounds `b` is in view, or within two pixels of it.
+    pub(crate) fn in_view(&self, b: Rect) -> bool {
+        let pad = self.px * 2.0;
+        rects_overlap(b.inflate(pad, pad), self.visible)
     }
 
     /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).
