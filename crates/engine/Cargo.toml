@@ -17,11 +17,6 @@ bundled-fonts = ["vectorcraft-text/bundled-fonts"]
 # feature still recognizes the files and refuses them with a message. The apps list it beside
 # `bundled-fonts`.
 heif = ["dep:heic-rs", "dep:rayon"]
-# Binary CGM files open and place. Off until the craft-metafile CGM reader (craft-libs#5410) merges
-# and the workspace pins it; the build fails with this feature on before then. Without it, `.cgm`
-# is not listed as readable or placeable anywhere. Turning it on also needs `cgm` in
-# `UNASSOCIATED_EXTS` (`src/cmd/fileio/formats.rs`).
-cgm = ["vectorcraft-metafile/cgm"]
 
 [dependencies]
 craft-codepage = { workspace = true }
@@ -43,6 +38,7 @@ vectorcraft-svg = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
+vectorcraft-cut = { workspace = true }
 vectorcraft-eps = { workspace = true }
 vectorcraft-metafile = { workspace = true }
 vectorcraft-plugins = { workspace = true }

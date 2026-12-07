@@ -231,6 +231,18 @@ pub struct Held {
     _converted: Arc<Converted>,
 }
 
+impl Held {
+    /// How many bytes of DXF the held conversion keeps in memory.
+    pub fn dxf_len(&self) -> usize {
+        self._converted.dxf.len()
+    }
+
+    /// Whether `self` and `other` hold the same conversion.
+    pub fn same(&self, other: &Held) -> bool {
+        Arc::ptr_eq(&self._converted, &other._converted)
+    }
+}
+
 /// Convert `bytes` (a DWG drawing), or take the conversion already kept, and keep it while the
 /// returned [`Held`] exists → the conversion's error when it fails.
 pub fn hold(bytes: &[u8]) -> Result<Held, String> {
@@ -245,9 +257,11 @@ fn convert(bytes: &[u8]) -> Result<Converted, String> {
     Ok(Converted { dxf, notes: notes.iter().map(|n| worded(n)).collect() })
 }
 
-/// Can a DWG file of `version` be written? craft-dwg writes 2000, 2004, 2007, 2010, 2013 and 2018.
+/// Can a DWG file of `version` be written? DWG export writes 2000, 2004, 2007, 2010, 2013 and 2018. craft-dwg also
+/// writes R13 and R14, which DWG export does not offer yet.
 pub fn writes(version: crate::DxfVersion) -> bool {
-    craft_dwg::VERSIONS.iter().any(|(code, _)| *code == version.acadver())
+    !matches!(version, crate::DxfVersion::R12 | crate::DxfVersion::R13 | crate::DxfVersion::R14)
+        && craft_dwg::VERSIONS.iter().any(|(code, _)| *code == version.acadver())
 }
 
 /// A DWG file of `version` from `dxf`, an ASCII DXF of that version as [`crate::export_drawings`]

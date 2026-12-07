@@ -100,7 +100,7 @@ impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
                 render_art(&mut renderer, self.doc, self.name, vectorcraft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
             }
         };
-        img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image(&img)))
+        img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image_owned(img)))
     }
 }
 
@@ -198,7 +198,7 @@ pub(crate) mod counters {
 /// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a
 /// copy of `doc` that keeps its resources (the symbols it nests, patterns, images, swatches,
 /// brushes, graphic styles) but none of its art.
-fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered> {
+fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (w, h) = symbol_size(doc, name);
     let mut d = doc.clone();
     let layer = d.alloc_id();
@@ -206,7 +206,7 @@ fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str
     let id = d.alloc_id();
     let xf = vectorcraft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
     d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
-    r.render_thumbnail(&d, id, px)
+    r.render_thumbnail_words(&d, id, px)
 }
 
 /// Symbol `name` of `doc` (an instance at its natural size, as [`render_thumb`] places it) drawn
@@ -218,7 +218,7 @@ fn render_art(
     name: &str,
     art: vectorcraft_geom::Rect,
     (w, h): (u32, u32),
-) -> Option<vectorcraft_render::Rendered> {
+) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
     let (aw, ah) = (art.width(), art.height());
     if !(aw.is_finite() && ah.is_finite() && aw > 0.0 && ah > 0.0) {
         return None;
@@ -232,7 +232,7 @@ fn render_art(
     let n = Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }));
     let view =
         vectorcraft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * vectorcraft_geom::Affine::translate((-art.x0, -art.y0));
-    r.render_node(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
+    r.render_node_words(&d, &n, u16::try_from(w).ok()?, u16::try_from(h).ok()?, view)
 }
 
 /// The active document's current symbol (`symbol.list`'s `current`), read without running a

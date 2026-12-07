@@ -7,6 +7,11 @@ use vectorcraft_geom::Rect;
 
 use crate::Session;
 
+/// The new-art paint state before the running preview, or its current value without a preview.
+pub fn new_art_paint_before_preview(s: &Session) -> &vectorcraft_tools::PaintDefaults {
+    s.active().and_then(|st| st.interaction.as_ref()).map_or(&s.paint, |it| &it.paint)
+}
+
 pub(crate) fn rect_json(r: Option<vectorcraft_geom::Rect>) -> Value {
     match r {
         Some(r) => json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() }),

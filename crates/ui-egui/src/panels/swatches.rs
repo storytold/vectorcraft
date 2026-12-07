@@ -278,7 +278,7 @@ pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
 }
 
 /// The names of the active document ([`Model::index`]); an empty index without a document.
-fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
+pub(crate) fn index_of(app: &VectorcraftApp) -> Arc<SwatchIndex> {
     app.session.active().map_or_else(Default::default, |st| app.ui.swatches_panel.index(&st.doc))
 }
 
@@ -310,7 +310,7 @@ fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<St
 /// The `swatch`'s paint as the panel shows it, and whether it is global and spot. A tint swatch shows its base's kind;
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
 /// `index` holds the names of `d`.
-fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
         Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
@@ -682,10 +682,8 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
         px,
     );
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).unwrap_or_else(|| {
-        let tex = vectorcraft_render::render_pattern_swatch(doc, pattern, px).map(|img| {
-            let color = crate::canvas::color_image(&img);
-            ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR)
-        });
+        let tex = pattern_image(doc, pattern, px)
+            .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.len() > 256 {
@@ -699,6 +697,11 @@ fn pattern_thumb_in(doc: &Document, cx: &ContentPainterCx<'_>, r: Rect, paint: &
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     cx.data_shapes([Shape::rect_filled(r, 0.0, Color32::WHITE), Shape::image(tex.id(), r, uv, Color32::WHITE)]);
     true
+}
+
+/// The swatch image of pattern `name` in `doc`, `px` pixels square; `None` when `doc` has no such pattern.
+fn pattern_image(doc: &Document, name: &str, px: u32) -> Option<egui::ColorImage> {
+    vectorcraft_render::render_pattern_swatch_words(doc, name, px).map(crate::canvas::color_image_owned)
 }
 
 /// The red of None's slash on a swatch tile and of a disabled opacity mask's cross, drawn on the document's white or

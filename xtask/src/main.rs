@@ -49,7 +49,7 @@ commands:
   layers          enforce the crate dependency layering (plan/architecture.md §3)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, ui-commands --check, layers, wasm (stops at first failure)
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -57,7 +57,11 @@ commands:
                   $NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME for k from 1 to $GATE_SHARDS; with
                   CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file
   ci doctests     the doctests of each shard's crates, one cargo command per shard
-  ci checks       the ci steps other than the tests, the doctests and the i18n report
+  ci after-archive
+                  ci doctests, then the tests built without the bundled fonts
+                  (no-bundled-fonts-tests), for the gate's build job
+  ci checks       the ci steps other than the tests, the doctests, the i18n report and
+                  no-bundled-fonts-tests
   shards          list the crates each shard tests; fails when a member is in no shard or in two,
                   or builds with other features in its shard than in the whole workspace
   corpus [--download | --affinity | --scripts]
@@ -100,6 +104,7 @@ fn main() -> ExitCode {
         Some("ci") if rest.first() == Some(&"shard") => cmd_ci_shard(),
         Some("ci") if rest.first() == Some(&"archive") => cmd_ci_archive(),
         Some("ci") if rest.first() == Some(&"doctests") => cmd_ci_doctests(),
+        Some("ci") if rest.first() == Some(&"after-archive") => cmd_ci_after_archive(),
         Some("ci") if rest.first() == Some(&"checks") => cmd_ci_checks(),
         Some("ci") => cmd_ci(),
         Some("shards") => shards::run().map(drop),
@@ -456,17 +461,23 @@ fn cmd_ci_shard() -> Result<(), String> {
 }
 
 /// `cargo xtask ci archive`: the shared gate's `build` job (`archive-command` with
-/// `shard-archives`). After the shard checks it builds the tests of each shard's run, one cargo
-/// command per run ([`archive_builds`]), then writes the tests of shard k's run (1-based,
+/// `shard-archives`). After the shard checks it builds the tests of each shard's run, with the
+/// cargo commands of [`archive_builds`], then writes the tests of shard k's run (1-based,
 /// [`archived_runs`]) to the nextest archive `$NEXTEST_ARCHIVE_DIR/<k>/$NEXTEST_ARCHIVE_NAME` for
 /// every k up to `GATE_SHARDS`, with the run's package and target selection, so the archive's own
 /// build finds them built. A split's later parts run the same binaries as part 1, so their archive
 /// is a copy of part 1's.
 ///
-/// In a leg that saves the cache, the library and binary tests' builds record their units in
-/// `CRAFT_CACHE_UNITS` (xtask/src/cache_units.rs), xtask's own build included, and the
-/// integration tests' builds do not, so the saved entry holds every dependency and
-/// dev-dependency the tests build with and none of the integration tests' executables.
+/// One command per run keeps the library test harnesses of vectorcraft-engine and
+/// vectorcraft-ui-egui (about 13 and 10 GiB of memory each to compile) in different commands. A
+/// shard's library tests and its binary tests build in separate commands with the same packages:
+/// Cargo reports a dev-dependency that only integration tests use as unused when one command
+/// builds both.
+///
+/// In a leg that saves the cache, the builds record their units in `CRAFT_CACHE_UNITS`
+/// (xtask/src/cache_units.rs), xtask's own build included, except the integration tests'
+/// executables. Once the archives are written this deletes those executables, so the saved entry
+/// holds every unit the tests build with and none of them.
 fn cmd_ci_archive() -> Result<(), String> {
     let var = |key: &str| {
         std::env::var(key).ok().filter(|v| !v.is_empty()).ok_or_else(|| format!("ci archive: {key} is not set (the gate workflow sets it)"))
@@ -479,9 +490,10 @@ fn cmd_ci_archive() -> Result<(), String> {
     cache_units::record_xtask()?;
     let checked = shards::run()?;
     let archived = archived_runs(&checked)?;
-    for (units, r) in archive_builds(&checked) {
-        let (c, what) = test_build(&r, units);
-        if units { cache_units::run(c, &what)? } else { run(c, &what)? }
+    let mut integration = Vec::new();
+    for (build, r) in archive_builds(&checked) {
+        let (c, what) = test_build(&r, build);
+        if build == Build::Integration { integration.extend(cache_units::run_split(c, &what)?) } else { cache_units::run(c, &what)? }
     }
     for (i, (shard, r)) in checked.iter().zip(archived).enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
@@ -500,6 +512,7 @@ fn cmd_ci_archive() -> Result<(), String> {
         let what = format!("cargo nextest archive {} ({}) --archive-file {}", r.targets.shown(), shards::names(&r.crates), file.display());
         run(c, &what)?;
     }
+    cache_units::drop_units(&integration);
     Ok(())
 }
 
@@ -520,29 +533,46 @@ fn archived_runs(shards: &[shards::Shard]) -> Result<Vec<&shards::Run>, String> 
         .collect()
 }
 
-/// The builds `ci archive` runs before it writes the archives, in order: `(true, run)` builds the
-/// library and binary tests of a run of the first part of each shard (none for a run of
-/// integration tests alone, whose crate has its library tests in a run on another shard), then
-/// `(false, run)` builds each such run's integration tests.
-fn archive_builds(shards: &[shards::Shard]) -> Vec<(bool, shards::Run)> {
-    let runs: Vec<&shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| &s.runs).collect();
-    let units = runs.iter().filter(|r| r.targets != shards::Targets::Integration).map(|r| (true, (*r).clone()));
-    let integration = runs.iter().filter(|r| r.targets != shards::Targets::Units).map(|r| (false, (*r).clone()));
-    units.chain(integration).collect()
+/// The tests one of [`archive_builds`]' commands builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Build {
+    /// The library tests (`--lib`).
+    Lib,
+    /// The binary tests (`--bins`).
+    Bins,
+    /// The integration tests (`--test '*'`).
+    Integration,
 }
 
-/// The `cargo test --no-run` command that builds a run's library and binary tests (`units`) or its
-/// integration tests, and its description.
-fn test_build(r: &shards::Run, units: bool) -> (Command, String) {
-    let targets = if units { shards::Targets::Units } else { shards::Targets::Integration };
+/// The builds `ci archive` runs before it writes the archives, in order: the library tests of each
+/// run of the first part of each shard whose crates have a library, then the binary tests of each
+/// such run whose crates have a binary (none for a run of integration tests alone, whose crate has
+/// its library and binary tests in a run on another shard), then each such run's integration
+/// tests.
+fn archive_builds(shards: &[shards::Shard]) -> Vec<(Build, shards::Run)> {
+    let runs: Vec<&shards::Run> = shards.iter().filter(|s| s.part.is_none_or(|p| p.is_first())).flat_map(|s| &s.runs).collect();
+    let units = runs.iter().filter(|r| r.targets != shards::Targets::Integration);
+    let lib = units.clone().filter(|r| r.crates.iter().any(|m| m.lib)).map(|r| (Build::Lib, (*r).clone()));
+    let bins = units.filter(|r| r.crates.iter().any(|m| m.bins)).map(|r| (Build::Bins, (*r).clone()));
+    let integration = runs.iter().filter(|r| r.targets != shards::Targets::Units).map(|r| (Build::Integration, (*r).clone()));
+    lib.chain(bins).chain(integration).collect()
+}
+
+/// The `cargo test --no-run` command that builds `build`'s tests of a run, and its description.
+fn test_build(r: &shards::Run, build: Build) -> (Command, String) {
+    let (args, shown): (&[&str], &str) = match build {
+        Build::Lib => (&["--lib"], "--lib"),
+        Build::Bins => (&["--bins"], "--bins"),
+        Build::Integration => (shards::Targets::Integration.args(), shards::Targets::Integration.shown()),
+    };
     let mut c = cargo();
-    c.arg("test").args(shards::select(&r.crates)).args(targets.args()).arg("--no-run");
-    (c, format!("cargo test {} --no-run ({})", targets.shown(), shards::names(&r.crates)))
+    c.arg("test").args(shards::select(&r.crates)).args(args).arg("--no-run");
+    (c, format!("cargo test {shown} --no-run ({})", shards::names(&r.crates)))
 }
 
 /// `cargo xtask ci doctests`: the doctests of each shard's crates, one cargo command per shard
-/// with the crates `ci shard` runs them for, after `ci archive` (the shared gate's
-/// `after-archive-command`). Every command runs before the first error is returned.
+/// with the crates `ci shard` runs them for, after `ci archive`. Every command runs before the
+/// first error is returned.
 fn cmd_ci_doctests() -> Result<(), String> {
     let mut result = Ok(());
     for s in shards::assigned()?.iter().filter(|s| s.part.is_none_or(|p| p.is_first())) {
@@ -551,10 +581,32 @@ fn cmd_ci_doctests() -> Result<(), String> {
     result
 }
 
-/// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`], for the shared gate's
-/// `lint` leg.
+/// The `ci` steps that `ci after-archive` runs in the gate's `build` job, whose cache entry keeps
+/// the workspace crates they build without the bundled fonts; `ci checks` leaves them out.
+const BUILD_JOB_STEPS: [&str; 1] = ["no-bundled-fonts-tests"];
+
+/// `cargo xtask ci after-archive`: the shared gate's `after-archive-command`. It runs `ci
+/// doctests`, then the [`BUILD_JOB_STEPS`].
+fn cmd_ci_after_archive() -> Result<(), String> {
+    run_steps(&after_archive_steps())
+}
+
+/// The steps of [`cmd_ci_after_archive`].
+fn after_archive_steps() -> Vec<Step> {
+    let mut steps: Vec<Step> = vec![("doctests", Box::new(cmd_ci_doctests))];
+    steps.extend(ci_steps().into_iter().filter(|(name, _)| BUILD_JOB_STEPS.contains(name)));
+    steps
+}
+
+/// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`] and [`BUILD_JOB_STEPS`], for
+/// the shared gate's `lint` leg.
 fn cmd_ci_checks() -> Result<(), String> {
-    run_steps(&ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name)).collect::<Vec<_>>())
+    run_steps(&checks_steps())
+}
+
+/// The steps of [`cmd_ci_checks`].
+fn checks_steps() -> Vec<Step> {
+    ci_steps().into_iter().filter(|(name, _)| !TEST_STEPS.contains(name) && !BUILD_JOB_STEPS.contains(name)).collect()
 }
 
 /// Runs `steps` in turn, stopping at the first that fails; the summary names the steps that passed
@@ -604,21 +656,28 @@ fn ci_steps() -> Vec<Step> {
         (
             "no-bundled-fonts",
             Box::new(|| {
-                // vectorcraft-text as embedders that bring their own fonts build it.
-                let mut c = cargo();
-                c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts"]);
-                run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")?;
-                // The egui panels and the MCP server as such an embedder builds them: nothing turns
-                // the fonts back on.
+                // The egui panels and the MCP server as an embedder that brings its own fonts
+                // builds them: nothing turns the fonts back on.
                 libraries_without_bundled_fonts()?;
-                // The panels without their interface faces lint clean and still bind every family
-                // they draw in.
+                // The panels without their interface faces lint clean.
                 let mut c = cargo();
                 c.args(["clippy", "-p", "vectorcraft-ui-egui", "--no-default-features", "--all-targets", "--", "-D", "warnings"]);
-                run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings")?;
+                run(c, "cargo clippy -p vectorcraft-ui-egui --no-default-features --all-targets -- -D warnings")
+            }),
+        ),
+        (
+            "no-bundled-fonts-tests",
+            Box::new(|| {
+                // vectorcraft-text as such an embedder builds it, and the panels without their
+                // interface faces still bind every family they draw in. In a leg that saves the
+                // cache the builds record their units (xtask/src/cache_units.rs), so the entry
+                // keeps the workspace crates built without the fonts.
+                let mut c = cargo();
+                c.args(["test", "-p", "vectorcraft-text", "--no-default-features", "--test", "without_bundled_fonts"]);
+                cache_units::run(c, "cargo test -p vectorcraft-text --no-default-features --test without_bundled_fonts")?;
                 let mut c = cargo();
                 c.args(["test", "-p", "vectorcraft-ui-egui", "--no-default-features", "--test", "install_fonts"]);
-                run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts")
+                cache_units::run(c, "cargo test -p vectorcraft-ui-egui --no-default-features --test install_fonts")
             }),
         ),
         ("pdf-deps", Box::new(|| pdf_deps::run(&root()))),
@@ -716,9 +775,15 @@ mod tests {
     use shards::{Group, Split, Targets};
 
     #[test]
-    fn the_archive_builds_each_run_once_library_tests_first() {
-        let m =
-            |name: &str| shards::Member { name: name.into(), id: format!("path+file:///w/{name}#0.1.0"), version: "0.1.0".into(), doctests: true };
+    fn the_archive_builds_each_run_once_library_tests_then_binary_tests_then_integration_tests() {
+        let m = |name: &str, lib: bool, bins: bool| shards::Member {
+            name: name.into(),
+            id: format!("path+file:///w/{name}#0.1.0"),
+            version: "0.1.0".into(),
+            doctests: true,
+            lib,
+            bins,
+        };
         static SPLIT: Split = Split { crates: &["a"], pinned: &[&[], &[]] };
         let groups = [
             Group::Part(&SPLIT, 1),
@@ -727,11 +792,11 @@ mod tests {
             Group::Targets(&[(Targets::All, &["c"]), (Targets::Integration, &["b"])]),
             Group::Rest,
         ];
-        let shards = shards::assign(&groups, &[m("a"), m("b"), m("c"), m("d")]).unwrap();
+        let shards = shards::assign(&groups, &[m("a", true, false), m("b", true, true), m("c", false, true), m("d", true, true)]).unwrap();
         let builds: Vec<(Vec<String>, String)> = archive_builds(&shards)
             .iter()
-            .map(|(units, r)| {
-                let (c, what) = test_build(r, *units);
+            .map(|(build, r)| {
+                let (c, what) = test_build(r, *build);
                 (c.get_args().map(|a| a.to_string_lossy().into_owned()).collect(), what)
             })
             .collect();
@@ -739,23 +804,47 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "cargo test --lib --bins --no-run (a)",
-                "cargo test --lib --bins --no-run (b)",
-                "cargo test --lib --bins --no-run (c)",
-                "cargo test --lib --bins --no-run (d)",
+                "cargo test --lib --no-run (a)",
+                "cargo test --lib --no-run (b)",
+                // `c` has no library, and `cargo test --lib` fails when no selected package has one.
+                "cargo test --lib --no-run (d)",
+                // `a` has no binary, and Cargo warns that `--bins` matches nothing.
+                "cargo test --bins --no-run (b)",
+                "cargo test --bins --no-run (c)",
+                "cargo test --bins --no-run (d)",
                 "cargo test --test '*' --no-run (a)",
                 "cargo test --test '*' --no-run (c)",
                 "cargo test --test '*' --no-run (b)",
                 "cargo test --test '*' --no-run (d)",
             ]
         );
-        assert_eq!(builds[1].0, ["test", "-p", "path+file:///w/b#0.1.0", "--lib", "--bins", "--no-run"]);
-        assert_eq!(builds[6].0, ["test", "-p", "path+file:///w/b#0.1.0", "--test", "*", "--no-run"]);
+        assert_eq!(builds[1].0, ["test", "-p", "path+file:///w/b#0.1.0", "--lib", "--no-run"]);
+        assert_eq!(builds[3].0, ["test", "-p", "path+file:///w/b#0.1.0", "--bins", "--no-run"]);
+        assert_eq!(builds[8].0, ["test", "-p", "path+file:///w/b#0.1.0", "--test", "*", "--no-run"]);
+        // No command builds a package's library tests and binary tests together.
+        assert!(builds.iter().all(|(args, _)| !(args.iter().any(|a| a == "--lib") && args.iter().any(|a| a == "--bins"))));
         let two = archived_runs(&shards).unwrap_err();
         assert!(two.contains("shard 4 makes 2 runs"), "{two}");
         let real = shards::assigned().unwrap();
         let archived = archived_runs(&real).unwrap();
         assert_eq!(archived.len(), shards::GROUPS.len());
         assert!(archived.iter().zip(&real).all(|(r, s)| s.runs == [(*r).clone()]));
+        let ws = shards::members(&metadata().unwrap()).unwrap();
+        let kinds = |name: &str| ws.iter().find(|m| m.name == name).map(|m| (m.lib, m.bins));
+        assert_eq!(kinds("vectorcraft-cli"), Some((false, true)));
+        assert_eq!(kinds("vectorcraft-engine"), Some((true, false)));
+        assert_eq!(kinds("vectorcraft-thumbnail-handler"), Some((true, false)));
+    }
+
+    #[test]
+    fn the_build_job_runs_the_tests_without_bundled_fonts_and_the_lint_leg_the_rest() {
+        let names = |steps: Vec<Step>| steps.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(after_archive_steps()), ["doctests", "no-bundled-fonts-tests"]);
+        let checks = names(checks_steps());
+        assert!(checks.contains(&"no-bundled-fonts"), "{checks:?}");
+        assert!(!checks.contains(&"no-bundled-fonts-tests"), "{checks:?}");
+        let workflow = include_str!("../../.github/workflows/ci.yml");
+        assert!(workflow.contains("after-archive-command: cargo xtask ci after-archive\n"), "ci.yml's after-archive-command");
+        assert!(workflow.contains("lint-command: cargo xtask ci checks\n"), "ci.yml's lint-command");
     }
 }

@@ -483,6 +483,9 @@ impl<'a> Scene<'a> {
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
+        if st.blend != BlendMode::Normal {
+            self.warn(BLENDING);
+        }
         if st.brush.is_some()
             && self.nest < MAX_NEST
             && let Some(art) = self.brush_art(bp, st)
@@ -494,9 +497,6 @@ impl<'a> Scene<'a> {
             self.nest -= 1;
             self.opacity = opacity;
             return;
-        }
-        if st.blend != BlendMode::Normal {
-            self.warn(BLENDING);
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
         // filled.

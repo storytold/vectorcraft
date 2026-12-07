@@ -14,7 +14,7 @@ use craft::ui::testing::Fixture;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::Session;
 
-use super::{Target, apply, changed_settings, handles, send, set_type, show, target};
+use super::{Target, apply, changed_settings, drafting, handles, send, set_type, show, target};
 use crate::dialogs::form;
 use crate::panels::Live;
 use crate::tests_labels::painted_text;
@@ -283,6 +283,40 @@ fn a_drag_previews_and_records_one_undo_step_when_released() {
     // Nothing changed and no drag: nothing runs.
     send(&mut app, Map::new(), Live::Released);
     assert_eq!(undo_len(&app), history + 1);
+}
+
+/// The canvas draws rendered 3D effects at draft quality only while a drag previews a change: not
+/// before the value moves, nor once it is back where it began, released, canceled or its control went away.
+#[test]
+fn a_drag_drafts_rendered_3d_only_while_it_previews_a_change() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    assert!(!drafting(&app), "no drag");
+    let before = begin(&mut app, GESTURE);
+    assert!(!drafting(&app), "a drag that changed nothing yet");
+    update(&mut app, GESTURE, &[("depth", json!(80.0))]);
+    assert!(drafting(&app), "a drag previewing a change");
+    update(&mut app, GESTURE, &[("depth", json!(50.0))]);
+    assert!(!drafting(&app), "a drag back where it began");
+    update(&mut app, GESTURE, &[("depth", json!(90.0))]);
+    assert!(drafting(&app), "a drag previewing a change again");
+    commit(&mut app, GESTURE, before);
+    assert!(!drafting(&app), "a released drag");
+    let before = begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(70.0))]);
+    assert!(drafting(&app), "a second drag");
+    pass(&mut app, &before, EditEvent::cancel(GESTURE, CancelReason::Escape, None));
+    assert!(!drafting(&app), "a canceled drag");
+    assert_eq!(effect(&app).1["depth"], 90.0, "the cancel restores the value");
+    // The panel closing or showing another page during a drag removes the control: the drag ends with what it
+    // previewed, as one undo step.
+    begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(60.0))]);
+    assert!(drafting(&app), "a third drag");
+    let history = undo_len(&app);
+    super::end_removed(&mut app, &[GESTURE]);
+    assert!(!drafting(&app) && !app.session.in_interaction(), "a drag whose control went away");
+    assert_eq!((effect(&app).1["depth"].as_f64(), undo_len(&app)), (Some(60.0), history + 1), "the removed drag keeps its value as one step");
 }
 
 /// A bevel shape highlighted with the arrow keys leaves the effect as it was, Escape closes the list with nothing
@@ -947,6 +981,23 @@ fn grabs(app: &Rc<RefCell<VectorcraftApp>>, fixture: &mut Fixture, from: egui::P
         fixture.idle(1);
     }
     moved
+}
+
+/// A held drag of a graphic's handle previews the move without drafting rendered 3D effects, and its release records
+/// one undo step.
+#[test]
+fn a_graphic_handle_drag_does_not_draft_rendered_3d() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let (app, mut fixture) = handles_fixture(app);
+    let history = undo_len(&app.borrow());
+    let (from, by) = (screen_at(150.0, 150.0), egui::vec2(12.0, 0.0));
+    fixture.drag_hold_at(from, by).settle();
+    assert!(app.borrow().session.in_interaction(), "the held drag previews the move");
+    assert!(!drafting(&app.borrow()), "a handle drag draws at the quality each effect holds");
+    fixture.release_at(from + by).settle();
+    assert!(!app.borrow().session.in_interaction());
+    assert_eq!(undo_len(&app.borrow()), history + 1, "the release records one undo step");
 }
 
 #[test]
@@ -2167,5 +2218,74 @@ fn raster_settings_sets_resolution_and_background() {
     ok(&mut panel);
     for id in [a, b] {
         assert_eq!(render_of(&panel.app(), id)["resolution"], Value::Null, "{id}");
+    }
+}
+
+/// Raster Settings… shows Color as RGB (in a CMYK document too, since the image is made in RGB),
+/// Grayscale or Bitmap. OK sets the picked model on every object in one undo step; a model the
+/// objects hold differently opens blank and stays as each object has it.
+#[test]
+fn raster_settings_sets_the_color_model() {
+    use craft::ui::contract::Role;
+    use craft::ui::dialog::dialog_id;
+    use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, a, b) = two_renders();
+    let mut panel = Panel::new(app, show_with_dialogs);
+    panel.frame();
+    let (id, ctx) = (dialog_id(super::raster::KIND), panel.ctx().clone());
+    let is_open = |panel: &Panel| panel.app().dialogs().is_some_and(|d| d.with(|host| host.get_mut_by_id::<HostedParamDialog>(id).is_some()));
+    let set = |panel: &Panel, key: &str, value: Value| panel.app().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value)).unwrap();
+    let ok = |panel: &mut Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id));
+        panel.frame();
+        panel.frame();
+    };
+    let open = |panel: &mut Panel| {
+        panel.click("Render Settings");
+        panel.click("Raster Settings…");
+        panel.frame();
+        assert!(is_open(panel));
+    };
+    open(&mut panel);
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("RGB"), "both objects take the document's color mode");
+    let history = undo_len(&panel.app());
+    set(&panel, "colorModel", json!("grayscale"));
+    ok(&mut panel);
+    assert!(!is_open(&panel));
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK is one undo step for the selection");
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["colorModel"], "grayscale", "{id}");
+    }
+    open(&mut panel);
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("Grayscale"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1, "OK with what every object holds records no undo step");
+    panel.app().run("select.set", json!({"ids": [b]})).unwrap();
+    let mut bitmap = render_of(&panel.app(), b);
+    bitmap["colorModel"] = json!("bitmap");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"render": bitmap}})).unwrap();
+    panel.app().run("select.set", json!({"ids": [b, a]})).unwrap();
+    panel.frame();
+    open(&mut panel);
+    let shown = panel.value_role("Color", Role::COMBO_BOX).unwrap_or_default();
+    assert!(!["RGB", "Grayscale", "Bitmap"].contains(&shown.as_str()), "a mixed color model shows {shown:?}");
+    let history = undo_len(&panel.app());
+    set(&panel, "background", json!("transparent"));
+    ok(&mut panel);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(render_of(&panel.app(), a)["colorModel"], "grayscale", "a blank color model stays as each object has it");
+    assert_eq!(render_of(&panel.app(), b)["colorModel"], "bitmap");
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    panel.frame();
+    open(&mut panel);
+    set(&panel, "colorModel", json!("document"));
+    panel.frame();
+    assert_eq!(panel.value_role("Color", Role::COMBO_BOX).as_deref(), Some("RGB"), "the image is made in RGB in a CMYK document");
+    ok(&mut panel);
+    for id in [a, b] {
+        assert_eq!(render_of(&panel.app(), id)["colorModel"], "document", "{id}");
     }
 }

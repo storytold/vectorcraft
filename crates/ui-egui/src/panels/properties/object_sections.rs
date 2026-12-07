@@ -105,17 +105,17 @@ pub(super) fn selected_objects_on_path(app: &VectorcraftApp) -> Option<ObjectsOn
 }
 
 /// What the Rotate field edits, as its edit target: the document, how many times File › Revert
-/// replaced its content, and the selected Objects on Path groups in id order. The field drops a
-/// value typed and not yet entered when this changes, even where the new groups have the same
-/// Rotate.
-type EditTarget = Option<(u64, u64, Vec<u64>)>;
+/// and Undo or Redo and other rollbacks replaced its content (after which a node id can name
+/// another object), and the selected Objects on Path groups in id order. The field drops a value
+/// typed and not yet entered when this changes, even where the new groups have the same Rotate.
+type EditTarget = Option<(u64, u64, u64, u64, Vec<u64>)>;
 
 /// The [`EditTarget`] of the groups `oop` in the active document.
 fn edit_target(app: &VectorcraftApp, oop: &ObjectsOnPathSelection) -> EditTarget {
     let st = app.session.active()?;
     let mut ids = oop.ids.clone();
     ids.sort_unstable();
-    Some((st.uid, st.reverts, ids))
+    Some((st.uid, st.reverts, st.history_restores, st.rollbacks, ids))
 }
 
 /// The Objects on Path Options of the selected Objects on Path groups: Pivot, the point of each

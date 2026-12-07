@@ -1539,6 +1539,35 @@ fn renaming_an_artboard_in_export_for_screens_renames_it() {
     }
 }
 
+/// File > Export Selection opens the Assets tab on the asset it made, scrolled to it: a name committed in that asset's
+/// tile or row renames the asset (`assets.rename`, undoable), and the dialog stays open on the same checks.
+#[test]
+fn renaming_an_asset_after_export_selection_renames_it() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(2, true);
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("file.exportSelection", json!({})).unwrap();
+        let asset = |app: &VectorcraftApp| app.session.active().unwrap().doc.assets.last().map(|a| a.name.clone()).unwrap();
+        let old = asset(&app);
+        let mut w = Window::default();
+        w.names(&mut app);
+        set(&mut app, "view", json!(view));
+        w.names(&mut app);
+        let before = field(&app, "assets");
+        w.press(&mut app, &old, Role::ListItem);
+        w.key(&mut app, egui::Key::F2);
+        w.type_text(&mut app, "Logo");
+        w.key(&mut app, egui::Key::Enter);
+        assert_eq!(asset(&app), "Logo", "{view}: the typed name renames the asset");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}");
+        assert_eq!(field(&app, "assets"), before, "{view}: renaming must not change the checked assets");
+        assert!(log.borrow().is_empty(), "{view}: renaming must not export");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(asset(&app), old, "{view}: Undo restores the name");
+    }
+}
+
 /// A rename begun before File Revert cannot rename an artboard restored from the saved file.
 #[test]
 fn an_artboard_name_cannot_reach_the_contents_loaded_by_file_revert() {

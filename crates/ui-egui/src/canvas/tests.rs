@@ -12,7 +12,7 @@ use super::cursor::still_wait;
 use super::fill::{fill_view, polygon_area};
 use super::marks::{HiddenMarks, thread_overlays};
 use super::outline::{ViewHides, node_outline, walk_drawn};
-use super::raster::{frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
+use super::raster::{follow_key, frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
 use super::*;
 use crate::CacheKey;
 use crate::panels::actions::tests_support::{cancel_dialog, is_open};
@@ -1374,7 +1374,10 @@ fn keeping_color_settings(test: fn()) {
 }
 
 /// A placed document's bitmap made in the background renders the canvas again only where the
-/// objects showing its file are: both copies of the file are in the part rendered again.
+/// objects showing its file are: both copies of the file are in the part rendered again. A change
+/// of the fonts renders all of the canvas of a document that shows a placed document, so the fonts
+/// are held steady from before the first frame: the app's background scan of the installed fonts
+/// has finished, and no test running alongside changes them.
 #[test]
 fn a_ready_placed_document_bitmap_renders_only_its_part_of_the_canvas() {
     keeping_color_settings(a_ready_placed_bitmap);
@@ -1386,6 +1389,7 @@ fn a_ready_placed_bitmap() {
     app.ui.task_bar = false;
     app.ui.view.rulers = false;
     app.canvas.worker_started = true; // every frame on this thread, however long it takes
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     // A document of one 60 × 30 artboard with a rectangle, placed linked twice.
     let mut src = Session::new();
     src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
@@ -3099,6 +3103,69 @@ fn the_canvas_key_takes_the_documents_placed_value() {
     assert_eq!(app.canvas.key.as_ref().map(|k| k.placed), Some(marked));
 }
 
+/// A document's [`CacheKey::fonts`] moves to the layout inputs when they change while it shows a
+/// placed document (in its layers, or in the art of a symbol), whose file's type its frame draws;
+/// a document without one keeps its value, and a closed document's value is dropped.
+#[test]
+fn a_documents_font_key_follows_the_fonts_while_it_shows_a_placed_document() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    let plain = session.active().unwrap().uid;
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 60, "height": 30})).unwrap();
+    src.execute("text.create", &json!({"x": 5, "y": 20, "text": "Card", "font": "Inter"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-font-key-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let r = session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [60, 50]})).unwrap();
+    let placing = session.active().unwrap().uid;
+    let key = |keys: &mut std::collections::HashMap<u64, (u64, u64)>, session: &Session, uid: u64, now: u64| {
+        let st = session.documents().iter().find(|d| d.uid == uid).unwrap();
+        follow_key(keys, session, st, now, vectorcraft_render::draws_placed_documents)
+    };
+    let mut keys = std::collections::HashMap::new();
+    assert_eq!(key(&mut keys, &session, placing, 5), 5, "checked for the first time, showing a placed document");
+    assert_eq!(key(&mut keys, &session, placing, 6), 6, "the fonts changed");
+    assert_eq!(key(&mut keys, &session, plain, 6), 0, "no placed document");
+    assert_eq!(key(&mut keys, &session, plain, 7), 0, "no placed document after a change either");
+    // The placed document made into a symbol's art, and left out of the layers.
+    let id = r["ids"][0].as_u64().unwrap();
+    session.execute("symbol.new", &json!({"name": "Card", "ids": [id]})).unwrap();
+    if session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).is_some() {
+        session.execute("edit.clear", &json!({"ids": [id]})).unwrap();
+    }
+    let st = session.active().unwrap();
+    let mut in_layers = false;
+    st.doc.walk(|n| in_layers |= matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_)));
+    assert!(!in_layers && !st.doc.symbols.is_empty(), "the placed document is only in symbol art");
+    assert_eq!(key(&mut keys, &session, placing, 8), 8, "a placed document in symbol art");
+    let index = session.documents().iter().position(|d| d.uid == plain).unwrap();
+    session.execute("file.close", &json!({"index": index})).unwrap();
+    assert_eq!(key(&mut keys, &session, placing, 9), 9);
+    assert_eq!(keys.keys().copied().collect::<Vec<_>>(), [placing], "the closed document's value is dropped");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The canvas key takes the document's value from [`super::raster::font_key`].
+#[test]
+fn the_canvas_key_takes_the_documents_font_value() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 200, "height": 200})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let uid = app.session.active().unwrap().uid;
+    let marked = 0x5eed_u64;
+    app.canvas.font_keys.insert(uid, (vectorcraft_text::shared_layout_inputs(), marked));
+    let ctx = crate::testing::ui_context();
+    // Fonts loaded meanwhile check the document again, and it shows no placed document: it keeps
+    // the value.
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key.as_ref().map(|k| k.fonts), Some(marked));
+}
+
 /// A frame shown at one [`CacheKey::placed`] value and drawn again at the next looks at the
 /// bitmaps made since the last check before the change: those made earlier were of other
 /// documents' files, and past 256 bitmaps they are no longer known ([`placed_since`]).
@@ -4689,6 +4756,73 @@ fn the_type_tool_takes_text_and_editing_keys_in_the_order_they_came() {
     assert_eq!(plain(&app, id), "0abx9t\tupq1\n\nk2");
 }
 
+/// A caret rotated onto its side still hosts a focused editor rather than leaving keys to the canvas.
+#[test]
+fn rotated_point_and_area_text_keep_the_editor_keys() {
+    // Vertical type turns every glyph a quarter turn, so its caret is horizontal at 0°.
+    for (area, vertical, angle) in [(false, false, 0.0_f64), (false, false, 90.0), (true, false, -90.0), (true, false, 89.0), (false, true, 0.0)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.session.execute("file.new", &json!({"width": 640, "height": 480})).unwrap();
+        let y = if area { 195.0 } else { 248.0 };
+        let mut params = json!({"x": 210, "y": y, "text": "Seed word", "size": 36, "vertical": vertical});
+        if area {
+            params["area"] = json!({"width": 210, "height": 120});
+        }
+        let made = app.session.execute("text.create", &params).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let origin = Point::new(255.0, 232.0);
+        if angle != 0.0 {
+            app.session.execute("object.rotate", &json!({"angle": angle, "origin": [origin.x, origin.y]})).unwrap();
+        }
+        app.select_tool("type");
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            crate::testing::app_frame(app, &ctx, raw)
+        };
+        frame(&mut app, vec![]);
+        let local = if vertical {
+            let b = &made["bounds"];
+            let at = |k: &str| b[k].as_f64().unwrap();
+            Point::new(at("x") + at("width") / 2.0, at("y") + at("height") / 2.0)
+        } else {
+            Point::new(226.0, if area { 219.0 } else { 237.0 })
+        };
+        let at = app.canvas_view().unwrap().to_screen(origin + (Affine::rotate(-angle.to_radians()) * (local - origin).to_point()).to_vec2());
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![egui::Event::PointerMoved(at), press(true)]);
+        frame(&mut app, vec![press(false)]);
+        frame(&mut app, vec![]);
+        let out = frame(&mut app, tap(egui::Key::End).to_vec());
+        assert_eq!(app.session.tool_options()["editing"], json!(id), "{area} {vertical} {angle}");
+        assert_eq!(app.session.tool_options()["caret"], json!(9), "End goes to the editor at {angle}");
+        let tree = out.platform_output.accesskit_update.expect("the canvas accessibility tree");
+        assert!(tree.nodes.iter().any(|(id, node)| *id == tree.focus && node.role() == egui::accesskit::Role::MultilineTextInput));
+
+        frame(&mut app, vec![egui::Event::Text("X".into())]);
+        assert_eq!(plain(&app, id), "Seed wordX");
+        frame(&mut app, tap(egui::Key::Backspace).to_vec());
+        assert_eq!(plain(&app, id), "Seed word");
+        // In a vertical column the caret steps back a character with Up Arrow.
+        frame(&mut app, tap(if vertical { egui::Key::ArrowUp } else { egui::Key::ArrowLeft }).to_vec());
+        assert_eq!(app.session.tool_options()["caret"], json!(8));
+        frame(&mut app, vec![egui::Event::Paste("!".into())]);
+        assert_eq!(plain(&app, id), "Seed wor!d");
+        let screen_mode = app.ui.screen_mode;
+        frame(&mut app, tap(egui::Key::F).to_vec());
+        assert_eq!(app.ui.screen_mode, screen_mode);
+    }
+}
+
 /// Enter keeps each key event's modifiers while sharing a frame with typed text.
 #[test]
 fn shift_enter_types_a_soft_return_in_order_with_plain_enter() {
@@ -6023,6 +6157,32 @@ fn the_pasteboard_fade_leaves_exports_unchanged() {
     assert_eq!(exports(&mut app), plain);
 }
 
+/// The fade's pieces around the artboard are painted as one mesh with no feathered edges. Each
+/// piece used to be filled on its own and faded out along the edges it shares with the next, so a
+/// lighter line ran from each artboard corner to the edges of the canvas (#10221).
+#[test]
+fn the_pasteboard_fade_is_one_mesh_with_no_seam_between_its_pieces() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("prefs.set", json!({"key": "fadeRegionOutsideArtboard", "value": true})).unwrap();
+    app.select_tool("artboard");
+    let ctx = crate::testing::ui_context();
+    let fade = Color32::from_black_alpha(102);
+    let drawn = shapes(&mut app, &ctx);
+    assert!(super::artboards::fades_outside_artboards(&app));
+    let meshes: Vec<_> = drawn
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == fade) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(meshes.len(), 1, "the fade is one mesh");
+    assert!(meshes[0].vertices.iter().all(|v| v.color == fade), "no vertex of the fade fades out (a feathered edge)");
+    // The pieces surround the artboard: more than one quad's two triangles.
+    assert!(meshes[0].indices.len() > 6, "{} indices", meshes[0].indices.len());
+}
+
 /// Finished worker renders are uploaded whenever they are not older than what is currently
 /// displayed on screen. During continuous edit streams (drag previews, held arrow nudges, or
 /// command bursts) where the document revision advances every frame, intermediate worker frames
@@ -6617,6 +6777,155 @@ fn a_plug_in_change() {
     assert_ne!(plugins(&app), after, "drawn again once the plug-in was removed");
 }
 
+/// Installing, replacing or removing a plug-in draws a document again when its only plug-in effect
+/// is in the file of a placed document, and a pan from the frame drawn before the change renders
+/// whole instead of copying its pixels. The other tests share the plug-in registry, and the
+/// plug-in is removed after.
+#[test]
+fn a_plug_in_change_draws_a_placed_document_s_plug_in_effects_again() {
+    keeping_color_settings(a_plug_in_change_in_a_placed_document);
+}
+
+fn a_plug_in_change_in_a_placed_document() {
+    use vectorcraft_plugins::wat as tpl;
+    let id = "test.canvas.placed-redraw";
+    let module = vectorcraft_format::base64_encode(&wat::parse_str(tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1)).unwrap());
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("plugin.install", json!({"dataBase64": module})).unwrap();
+    // The placed file: a rectangle with the plug-in effect.
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 70, "height": 40})).unwrap();
+    let rect = src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 70, "height": 40})).unwrap()["id"].clone();
+    src.execute("effect.apply", &json!({"effect": vectorcraft_plugins::effect::effect_id(id), "ids": [rect]})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-placed-plugins-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("badge.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    app.session.execute("file.new", &json!({"width": 256, "height": 128})).unwrap();
+    app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [100, 60]})).unwrap();
+    let mut own = false;
+    app.session.active().unwrap().doc.walk(|n| own |= vectorcraft_render::effects::has_plugin_effect(n));
+    assert!(!own, "the document's own art has no plug-in effect");
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    shapes(&mut app, &ctx);
+    let plugins = |app: &VectorcraftApp| app.canvas.key.as_ref().expect("a frame was rendered").plugins;
+    let before = app.canvas.key.clone().expect("a frame was rendered");
+    app.run("plugin.install", json!({"dataBase64": module})).unwrap();
+    shapes(&mut app, &ctx);
+    let after = plugins(&app);
+    assert_ne!(after, before.plugins, "drawn again once the plug-in used in the placed file was replaced");
+    // The worker's frame from before the change gives no pixels to the next pan.
+    let doc = app.session.active().unwrap().doc.clone();
+    let at_100 = CacheKey { zoom: 1.0, rot: 0.0, ppp: 1.0, pixel: None, ..before };
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&doc, &at_100, (0.0, 0.0)));
+    let pan = pan_job(&doc, &CacheKey { plugins: after, ..at_100.clone() }, (10.0, 0.0));
+    assert!(!render_job(&mut r, &mut kept, &pan).reused, "copied from the frame before the change");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    shapes(&mut app, &ctx);
+    assert_ne!(plugins(&app), after, "drawn again once the plug-in used in the placed file was removed");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Adding a missing font redraws the whole canvas in the next frame, makes the placed document's
+/// bitmap again, and changes the placed type's pixels once that bitmap arrives. This test runs in
+/// its own process because fonts are shared by the whole process.
+#[test]
+fn a_font_change_draws_a_document_showing_a_placed_document_again() {
+    if !crate::testing::in_own_process("canvas::tests::a_font_change_draws_a_document_showing_a_placed_document_again") {
+        return;
+    }
+    keeping_color_settings(a_font_change_with_a_placed_document);
+}
+
+fn a_font_change_with_a_placed_document() {
+    // The placed file draws in a substitute until its requested font is available.
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 70, "height": 40})).unwrap();
+    src.execute("text.create", &json!({"x": 5, "y": 30, "text": "Card", "font": "Placedredraw Sans", "size": 30})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vectorcraft-placed-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("card.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&src.active().unwrap().doc)).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 256, "height": 128})).unwrap();
+    app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [100, 60]})).unwrap();
+    let mut own = false;
+    app.session.active().unwrap().doc.walk(|n| own |= matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)));
+    assert!(!own, "the document's own art has no type");
+    app.canvas.worker_started = true; // render on this thread
+    let ctx = crate::testing::ui_context();
+    // Keep the canvas picture as the texture uploads replace or patch it.
+    let apply = |app: &VectorcraftApp, mut delta: egui::TexturesDelta, picture: &mut Option<egui::ColorImage>| {
+        let tex = app.canvas.texture.as_ref().map(|t| t.id());
+        let updates = tex.and_then(|t| delta.set.get(&t));
+        let uploaded = updates.is_some_and(|updates| !updates.is_empty());
+        let whole = updates.and_then(|updates| updates.last()).is_some_and(|d| d.pos.is_none());
+        if let Some(updates) = updates {
+            for update in updates {
+                let egui::ImageData::Color(image) = &update.image;
+                if let Some([x, y]) = update.pos {
+                    let picture = picture.as_mut().expect("a canvas image precedes its patches");
+                    assert!(x + image.size[0] <= picture.size[0] && y + image.size[1] <= picture.size[1]);
+                    for row in 0..image.size[1] {
+                        let start = (y + row) * picture.size[0] + x;
+                        let source = row * image.size[0];
+                        picture.pixels[start..start + image.size[0]].copy_from_slice(&image.pixels[source..source + image.size[0]]);
+                    }
+                } else {
+                    *picture = Some(image.as_ref().clone());
+                }
+            }
+        }
+        delta.clear();
+        (uploaded, whole)
+    };
+    // The placed document's bitmap arrives from another thread and draws the canvas again; then a
+    // frame draws nothing.
+    let settle = |app: &mut VectorcraftApp, picture: &mut Option<egui::ColorImage>| {
+        for _ in 0..20 {
+            while vectorcraft_render::placed_document::busy() {
+                std::thread::yield_now();
+            }
+            let (_, delta) = frame_output(app, &ctx);
+            if !apply(app, delta, picture).0 {
+                return;
+            }
+        }
+        panic!("the canvas did not settle within 20 frames");
+    };
+    let mut picture = None;
+    let (_, delta) = frame_output(&mut app, &ctx);
+    assert!(apply(&app, delta, &mut picture).1, "the first frame renders all of it");
+    settle(&mut app, &mut picture);
+    let before_pixels = picture.as_ref().expect("the canvas has a picture").pixels.clone();
+    // The canvas picture holds the art over transparent pixels: the type is its opaque pixels.
+    let inked = |pixels: &[egui::Color32]| pixels.iter().filter(|p| p.a() >= 128).count();
+    let ink_before = inked(&before_pixels);
+    let before = app.canvas.key.as_ref().expect("a frame was rendered").fonts;
+    let made = vectorcraft_render::placed_document::generation();
+    // Inter's outlines, which differ from the substitute's.
+    let font = vectorcraft_text::test_fonts::named_copy(true, ("Placedredraw Sans", "Regular", "Version 1.000", "PlacedredrawSans-Regular"));
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font.expect("the test font builds")), 1, "the font is new");
+    let (_, delta) = frame_output(&mut app, &ctx);
+    assert!(apply(&app, delta, &mut picture).1, "the frame after the font was added renders all of it");
+    let after = app.canvas.key.as_ref().expect("a frame was rendered").fonts;
+    assert_ne!(after, before, "drawn again once a font was added");
+    settle(&mut app, &mut picture);
+    assert!(vectorcraft_render::placed_document::generation() > made, "the placed document's bitmap is made again");
+    // The glyphs of "Card" at 30 pt cover thousands of pixels; a frame drawn without the new
+    // bitmap differs from the one before in a few dozen at most.
+    let changed = picture.as_ref().expect("the canvas has a picture").pixels.iter().zip(&before_pixels).filter(|(a, b)| a != b).count();
+    assert!(changed > 1000, "the placed type draws in the font that was added: {changed} pixels changed");
+    // The two faces draw "Card" with ink of a similar area.
+    let ink_after = inked(&picture.as_ref().expect("the canvas has a picture").pixels);
+    assert!(ink_before > 300, "the substitute draws the type: {ink_before} inked pixels");
+    assert!(ink_after * 2 >= ink_before, "the replacement keeps the type: {ink_after} inked pixels after, {ink_before} before");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A frame does not copy from the last one when the view moves by part of a pixel or over half the
 /// frame, when copying is not allowed, or when a listed key field, render option, zoom, rotation,
 /// canvas size or device scale differs. Each such frame has the job's size. The session test
@@ -6675,6 +6984,7 @@ fn a_frame_renders_whole() {
         ("Pixel Preview", other_key(&|k| k.pixel = Some([0, 0, 256, 128]))),
         ("placed bitmaps", other_key(&|k| k.placed += 1)),
         ("plug-ins", other_key(&|k| k.plugins += 1)),
+        ("fonts", other_key(&|k| k.fonts += 1)),
         ("outline", other_opts(&|o| o.outline = true)),
         ("proof", other_opts(&|o| o.proof = Some(Default::default()))),
         ("overprint preview", other_opts(&|o| o.overprint_preview = true)),
@@ -7306,14 +7616,15 @@ fn the_canvas_measures_the_document_once_per_revision() {
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
     let win = crate::doc_windows::current(&app).unwrap();
-    let size = super::view_target(&mut app, win).document;
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = super::view_target(&mut app, win, &scheme).document;
     assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
 
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let before = measures();
     for _ in 0..5 {
         for index in 0..2 {
-            let _ = super::view_target(&mut app, (index, 0));
+            let _ = super::view_target(&mut app, (index, 0), &scheme);
         }
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
@@ -7391,6 +7702,78 @@ fn touching_artboards_cast_no_shadow_on_each_other() {
 }
 
 #[test]
+fn artboard_shadow_preference_changes_only_normal_preview() {
+    let _proof = crate::testing::DefaultProofView::new();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 180, "artboards": 2, "artboardLayout": {"layout": "column", "spacing": 20}})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    let names: Vec<_> = app
+        .session
+        .active()
+        .unwrap()
+        .doc
+        .artboards
+        .iter()
+        .enumerate()
+        .map(|(index, artboard)| format!("{:02} - {}", index + 1, artboard.name))
+        .collect();
+    let export = |app: &mut VectorcraftApp| app.run("document.export", json!({"format": "png"})).unwrap();
+    let before_export = export(&mut app);
+    app.ui.task_bar = false;
+    app.ui.view.rulers = false;
+    app.canvas.worker_started = true;
+    let ctx = crate::testing::ui_context();
+    let _ = shapes(&mut app, &ctx);
+    let view = app.view_mut().unwrap();
+    (view.zoom, view.center) = (1.0, Point::new(100.0, 190.0));
+    let paint = |app: &mut VectorcraftApp| {
+        let output = shapes(app, &ctx);
+        let shadow = output.iter().filter(|s| matches!(s, Shape::Rect(r) if r.blur_width > 0.0)).count();
+        let paper = output
+            .iter()
+            .filter(|s| {
+                matches!(s, Shape::Mesh(m) if m.texture_id == egui::TextureId::default()
+            && m.vertices.first().is_some_and(|v| v.color == Color32::WHITE))
+            })
+            .count();
+        let named = names.iter().all(|name| output.iter().any(|s| matches!(s, Shape::Text(t) if t.galley.text() == name.as_str())));
+        (shadow, paper, named)
+    };
+    assert_eq!(paint(&mut app), (2, 2, true), "normal Preview casts both shadows by default");
+
+    app.run("prefs.set", json!({"key": "showArtboardShadows", "value": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "normal Preview still paints both named boards");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::Line);
+    assert_eq!(export(&mut app), before_export, "the same artwork exports with shadows off");
+
+    app.run("view.proofColors", json!({"on": true})).unwrap();
+    assert!(vectorcraft_render::proof::active_proof().is_some());
+    assert!(!vectorcraft_render::proof::overprint_preview_on());
+    assert_eq!(paint(&mut app).0, 2, "Proof Colors keeps both shadows with the preference off");
+    assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow);
+    app.run("view.proofColors", json!({"on": false})).unwrap();
+    assert_eq!(paint(&mut app), (0, 2, true), "turning Proof Colors off restores normal Preview");
+
+    app.run("view.outline", json!({})).unwrap();
+    assert_eq!(paint(&mut app).0, 0);
+    assert_eq!(super::artboards::border(&app, true), craft::ui::canvas::PageBorder::Line);
+    app.run("view.outline", json!({})).unwrap();
+    for mode in ["view.pixelPreview", "view.trimView"] {
+        app.run(mode, json!({})).unwrap();
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::DropShadow, "{mode}");
+        app.run(mode, json!({})).unwrap();
+    }
+    for show in [false, true] {
+        app.run("prefs.set", json!({"key": "showArtboardShadows", "value": show})).unwrap();
+        app.run("view.overprintPreview", json!({"on": true})).unwrap();
+        assert_eq!(paint(&mut app).0, 0);
+        assert_eq!(super::artboards::border(&app, false), craft::ui::canvas::PageBorder::None);
+        app.run("view.overprintPreview", json!({"on": false})).unwrap();
+    }
+    assert_eq!(paint(&mut app), (2, 2, true), "turning the preference on restores normal Preview");
+}
+
+#[test]
 fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_into() {
     let (doc, key) = pan_doc();
     let mut r = vectorcraft_render::Renderer::new();
@@ -7400,11 +7783,42 @@ fn the_worker_s_frame_reaches_its_texture_image_in_the_buffer_it_was_rendered_in
     let color = color_image_owned(frame);
     assert_eq!(color.pixels.as_ptr() as usize, at, "the frame's pixels are handed to the image, not copied");
     let bytes = vectorcraft_render::Renderer::new().render(&doc, job.w, job.h, job.view, &job.opts);
-    assert!(color.pixels == color_image(&bytes).pixels, "the image holds the frame's pixels");
+    assert!(bytemuck::cast_slice::<Color32, u8>(&color.pixels) == bytes.pixels.as_slice(), "the image holds the frame's pixels");
     assert_eq!(color.size, [256, 128]);
     // A raster whose pixels don't match its size gives an empty image of that size.
     let short = vectorcraft_render::Rendered { width: 3, height: 2, pixels: vec![u32::MAX; 5] };
     let empty = color_image_owned(short);
     assert_eq!(empty.pixels.len(), 6, "the empty image has one pixel per position of its size");
     assert!(empty.size == [3, 2] && empty.pixels.iter().all(|c| *c == Color32::TRANSPARENT), "a raster of the wrong length is not shown");
+}
+
+/// While a 3D and Materials panel control's drag previews a change, the canvas draws rendered 3D
+/// effects at Low quality, and its frames leave the drag running, so the drag stays one undo step;
+/// the frame after the release draws them at the quality they hold.
+#[test]
+fn a_3d_panel_drag_draws_rendered_3d_at_draft_quality() {
+    use crate::panels::{Live, three_d};
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.canvas.worker_started = true; // render on this thread
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"render": {"mode": "rendered", "quality": "high"}}})).unwrap();
+    let undo_len = |app: &VectorcraftApp| app.session.doc().unwrap().history.undo.len();
+    let drawn = |app: &mut VectorcraftApp| {
+        shapes(app, &ctx);
+        let (key, (_, opts)) = (app.canvas.key.clone().unwrap(), app.canvas.shown.clone().unwrap());
+        assert_eq!(key.revision, app.session.active().unwrap().revision, "the edit is drawn");
+        (key.three_d_draft, opts.three_d_draft)
+    };
+    assert_eq!(drawn(&mut app), (false, false), "before the drag");
+    let history = undo_len(&app);
+    for depth in [80.0, 120.0] {
+        three_d::send(&mut app, serde_json::Map::from_iter([("depth".to_string(), json!(depth))]), Live::Dragging);
+        assert_eq!(drawn(&mut app), (true, true), "while the drag previews depth {depth}");
+        assert!(app.session.in_interaction(), "the frame leaves the drag at depth {depth} running");
+    }
+    three_d::send(&mut app, serde_json::Map::new(), Live::Released);
+    assert_eq!(drawn(&mut app), (false, false), "after the release");
+    assert_eq!(undo_len(&app), history + 1, "the drag is one undo step");
 }

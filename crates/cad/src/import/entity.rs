@@ -8,9 +8,10 @@ use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
 use vectorcraft_doc::Justify;
 use vectorcraft_geom::{Affine, Point, Vec2};
 
+use craft_dxf::acis;
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};
 
-use super::acis;
+use super::build::MAX_ELEMENTS;
 use super::curve::{self, Vertex};
 use super::hatch::{self, Grad, NoPattern};
 use super::reader::{aci_paper, point};
@@ -167,6 +168,10 @@ pub(crate) struct ImageItem {
     pub size: [f64; 2],
     /// The clip boundary in pixel space ([`ImageItem::placement`]); `None`: the whole image.
     pub clip: Option<Vec<Point>>,
+    /// For an image of a referenced drawing: its IMAGEDEF's file as that drawing names it, a
+    /// relative path made relative to that drawing's folder (`def` is cleared when that drawing has
+    /// no such IMAGEDEF, so the imported drawing's own IMAGEDEFs are not used for it).
+    pub file: Option<std::rc::Rc<super::reader::ImageFile>>,
 }
 
 impl ImageItem {
@@ -281,6 +286,14 @@ impl Converter {
         out
     }
 
+    /// Convert a block with its own drawing's region data, keeping shared limits and warnings.
+    pub fn block_items(&mut self, records: &[EntityRecord<'_>], regions: Rc<HashMap<u64, Vec<u8>>>) -> Vec<Item> {
+        let previous = std::mem::replace(&mut self.regions, regions);
+        let items = self.items(records);
+        self.regions = previous;
+        items
+    }
+
     fn geom(&mut self, e: &EntityRecord<'_>, m: &model::Entity) -> Option<Geom> {
         let g = e.groups();
         let path = |bp: BezPath| Some(Geom::Path { bp, fill: false, width: 0.0 });
@@ -353,7 +366,7 @@ impl Converter {
         } else {
             image_clip(im)
         };
-        Some(Geom::Image(ImageItem { def: im.image_def, insert: point(im.insert), u, v, size: im.size, clip }))
+        Some(Geom::Image(ImageItem { def: im.image_def, insert: point(im.insert), u, v, size: im.size, clip, file: None }))
     }
 
     fn polyline(&mut self, p: &model::Polyline, g: &Groups<'_>, ocs: Affine) -> Option<Geom> {
@@ -478,26 +491,12 @@ impl Converter {
     /// A region as a filled path: its solid-modeler data as text in groups 1 (a line each) and 3
     /// (the rest of a long line), or, from DXF 2013 on, binary data kept by handle.
     fn region(&mut self, e: &EntityRecord<'_>) -> Option<Geom> {
-        let g = e.groups();
-        let own = g.subclass("AcDbModelerGeometry");
-        let tags = if own.0.is_empty() { g.0 } else { own.0 };
-        let mut text = String::new();
-        for t in tags {
-            match t.code {
-                1 => {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(t.str_ref().unwrap_or_default());
-                }
-                3 => text.push_str(t.str_ref().unwrap_or_default()),
-                _ => {}
-            }
-            if text.len() > acis::MAX_BYTES {
-                return None;
-            }
-        }
-        let outline = if text.trim().is_empty() { acis::from_binary(self.regions.get(&e.record().handle()?)?) } else { acis::from_text(&text) }?;
+        let text = acis::text_data(e)?;
+        let outline = if text.trim().is_empty() {
+            acis::from_binary(self.regions.get(&e.record().handle()?)?, MAX_ELEMENTS)
+        } else {
+            acis::from_text(&text, MAX_ELEMENTS)
+        }?;
         if outline.approximated {
             self.warn(REGION_CURVES);
         }

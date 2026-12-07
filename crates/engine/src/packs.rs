@@ -59,6 +59,11 @@ pub trait Backend: Send + Sync {
     fn index_override(&self) -> Option<String> {
         None
     }
+    /// Turns downloading on. Only from the person's own click in the app (an Install or Refresh
+    /// button, [`enable_downloads`]): no command calls it.
+    fn enable_downloads(&self) -> Result<(), String> {
+        Err(not_allowed())
+    }
 }
 
 /// An install running.
@@ -82,6 +87,8 @@ static JOBS: Mutex<Jobs> = Mutex::new(Jobs { installing: BTreeMap::new(), refres
 static BACKGROUND: AtomicBool = AtomicBool::new(false);
 /// Goes up each time the installed packs change.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Goes up each time a fetch of the index ends, done or failed ([`index_generation`]).
+static INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn jobs() -> MutexGuard<'static, Jobs> {
     JOBS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -119,6 +126,18 @@ pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
 
+/// Goes up each time a fetch of the index ends, done or failed: what [`available`] lists may have changed (a window
+/// that keeps the list keys it on this).
+pub fn index_generation() -> u64 {
+    INDEX_GENERATION.load(Ordering::Relaxed)
+}
+
+/// `r`, a fetch of the index that ended, counted in [`index_generation`].
+fn fetched<T>(r: T) -> T {
+    INDEX_GENERATION.fetch_add(1, Ordering::Relaxed);
+    r
+}
+
 /// Read the packs folder again: spelling and hyphenation in its languages change.
 fn changed() {
     craft_proof::packs::reload();
@@ -147,6 +166,33 @@ fn no_backend() -> String {
 
 fn downloads_off() -> String {
     "downloading is turned off; only the person using a Craft app can turn it on, by installing a Language pack there".into()
+}
+
+fn not_allowed() -> String {
+    "only the person using the app can turn on downloading, with their own click".into()
+}
+
+/// Turns the font store's downloading on, for every Craft app. The app calls it only for the
+/// person's own click on Install or Refresh (never for input the control channel injected), and no
+/// command calls it (RFC-0011): an agent can install once the person has turned it on.
+pub fn enable_downloads() -> Result<(), String> {
+    backend().ok_or_else(no_backend)?.enable_downloads()
+}
+
+/// An installed pack, as spelling and hyphenation read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    /// The pack's locale (`nl`).
+    pub locale: String,
+    /// The language's own name, from the pack.
+    pub name: String,
+    /// SPDX licence expression of the pack's data.
+    pub licence: String,
+}
+
+/// The packs installed in the store (by this app or another), the ones spelling and hyphenation use.
+pub fn installed() -> Vec<Installed> {
+    craft_proof::packs::installed().into_iter().map(|i| Installed { locale: i.locale, name: i.name, licence: i.licence }).collect()
 }
 
 /// The packs the index fetched last lists.
@@ -221,6 +267,7 @@ pub fn refresh() -> Result<Outcome, String> {
     run(
         move || {
             let r = b.fetch_index(&cancel).map(|_| ());
+            INDEX_GENERATION.fetch_add(1, Ordering::Relaxed);
             let mut j = jobs();
             j.refreshing = None;
             if let Err(e) = &r {
@@ -274,7 +321,7 @@ pub fn install(locale: &str) -> Result<Outcome, String> {
 
 fn install_now(b: &dyn Backend, locale: &str, cancel: &Cancel) -> Result<(), String> {
     let listed = |packs: &[Pack]| packs.iter().any(|p| p.locale == locale);
-    if !listed(&b.cached_index()) && !listed(&b.fetch_index(cancel)?) {
+    if !listed(&b.cached_index()) && !listed(&fetched(b.fetch_index(cancel))?) {
         return Err(format!("there is no Language pack for {locale}"));
     }
     b.install(locale, cancel, &mut |done, total| {
@@ -307,6 +354,93 @@ pub fn remove(locale: &str) -> Result<(), String> {
         Err(e) => j.errors.insert(locale.to_string(), e.clone()),
     };
     r
+}
+
+/// Most languages [`missing`] reports for one document.
+const MAX_MISSING: usize = 16;
+
+/// A language the document's type is in that spelling (and hyphenation) can't check yet: what
+/// the missing-pack bar offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    /// The type's language tag (`hi`, `sr-Latn`).
+    pub tag: String,
+    /// The pack the index lists for it; `None` before the index is first fetched, when whether
+    /// there is one isn't known yet.
+    pub pack: Option<Pack>,
+}
+
+/// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no
+/// dictionary: each with the pack the index lists for it, or, before the index is first fetched,
+/// with none. A language the fetched index has no pack for is left out, and so is any language
+/// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags).
+pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
+    if backend().is_none() {
+        return Vec::new();
+    }
+    let index = available();
+    let mut out: Vec<Missing> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for tag in tags {
+        if seen.contains(&tag) {
+            continue;
+        }
+        seen.push(tag);
+        // English spells from built-in data; a tag that is no language (`und`, `zxx`) has none.
+        let lang = craft_proof::ProofLang::from_tag(Some(tag));
+        if lang == craft_proof::ProofLang::Other || lang.is_english() || craft_proof::missing_dictionary(Some(tag)).is_none() {
+            continue;
+        }
+        let pack = pack_for_tag(tag, &index).cloned();
+        if pack.is_none() && !index.is_empty() {
+            continue;
+        }
+        // Two tags of one pack (`nl`, `nl-BE`) offer it once.
+        if pack.is_some() && out.iter().any(|m| m.pack == pack) {
+            continue;
+        }
+        out.push(Missing { tag: tag.to_string(), pack });
+        if out.len() >= MAX_MISSING {
+            break;
+        }
+    }
+    out
+}
+
+/// The pack for a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
+/// (`sr-latn` for `sr-Latn-RS`, `nl` for `nl-NL`), the first `packs` lists. A variant after the
+/// region is tried without the region before the region alone (`ca-ES-valencia` is the
+/// `ca-valencia` pack's). `None` for English and for a tag no pack is for.
+pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
+    pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| &p.locale == c))
+}
+
+/// Whether `subtag`, after a tag's language (and script), is a region: two letters or three digits.
+fn is_region(subtag: &str) -> bool {
+    (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic())) || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The pack locales [`pack_for_tag`] tries for `tag`, best first.
+fn pack_candidates(tag: &str) -> Vec<String> {
+    // A tag is a handful of short subtags; anything longer is junk and only its start is read.
+    let tag: String = tag.trim().chars().take(64).collect::<String>().replace('_', "-").to_ascii_lowercase();
+    let parts: Vec<&str> = tag.split('-').collect();
+    let base = parts.first().copied().unwrap_or("");
+    if base.is_empty() || base == "en" {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in (1..=parts.len()).rev() {
+        let prefix = parts.get(..n).unwrap_or_default();
+        // The prefix, then without its regions: the variant's pack before the region alone.
+        let stripped: Vec<&str> = prefix.iter().enumerate().filter(|(i, p)| *i == 0 || !is_region(p)).map(|(_, p)| *p).collect();
+        for c in [prefix.join("-"), stripped.join("-")] {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// The pack index this build trusts: craft-i18n's Language pack release `language-packs-2` (75
@@ -379,6 +513,12 @@ impl Backend for FontStoreBackend {
 
     fn index_override(&self) -> Option<String> {
         craft_font_store::language_pack_index_overridden()
+    }
+
+    fn enable_downloads(&self) -> Result<(), String> {
+        // The store is opened as an agent's, which can't turn downloading on: the same folder,
+        // opened as the person's, does (the setting is a file in it, read on each use).
+        craft_font_store::FontStore::new(self.store.dir().to_path_buf(), craft_font_store::Caller::User).enable_network().map_err(|e| e.to_string())
     }
 }
 
