@@ -892,7 +892,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `undo` / `redo` | `{}` | Many calls that change nothing record no undo step, for example `object.align` with nothing to move, `object.move` by 0 without `copy`, `path.moveAnchors` by 0, `layer.setProps` with every row already as given and `object.showAll` with nothing hidden. `undo` (`edit.undo`) after such a call undoes the step before it. Settings that change without an undo step stay as they are when `undo` or `redo` brings back a step that did not change them: the perspective grid's view options and active plane, the grid preferences (`gridlineEvery`, `gridSubdivisions`), the export settings (`assets.settings.set`), and the current brush and symbol. A step that changed one of them, such as a perspective grid preset that shows the grid, takes that change back. The point Automatic Plane Positioning holds comes back with the step, and is let go when the active plane kept is another one. `inspect_document` lists the undo steps as `history`. `run_command` with `edit.clearHistory` removes every undo and redo step of the active document and returns `{cleared}`, the number of steps removed; the document stays as it is, and the command records no undo step. `run_command` with `edit.newDocumentFromState` and `{index?, created?}` makes a new document holding the art as it was at that state and makes it the active document, and returns `{index, title}`. `index` is a row of the History panel, with 0 the oldest state kept, and an omitted or null `index` uses the current state. An `index` that names no state fails with `no history state N`, one that is not a whole number with `` `index` must be a whole number ``, and either changes nothing. `created` is File Info's created date in Unix seconds or null, and defaults to now. The new document takes the next `Untitled-N` name, is marked unsaved, has nothing selected and has no steps to undo or redo. It is out of symbol, opacity-mask and pattern editing, and the art drawn in a pattern's tile is stored in the pattern, as `object.pattern.done` stores it. The source document and its steps stay as they are, except that typing or a drag in progress is first kept as a step. When a command keeps a drag whose preview Real-time Drawing off had not applied yet (`edit.undo`, `edit.redo`, `edit.clearHistory`, `edit.newDocumentFromState` and the other commands that end a drag first), and applying that preview gives a warning, the command's result carries it as `previewWarning`, and as `warning` too when the command gives no warning of its own; the app's status bar shows `warning`. Any other command that changes the document during a tool's drag, from `run_command`, a panel or a menu, records its own undo step before the drag's. The command acts on the document without the drag's preview, and the drag then continues from the command's result: with Real-time Drawing on, the drag's preview is applied again at once, and with it off, the release applies it as before. The release records the drag's step after the command's, `undo` takes back the drag first and the command next, and Escape cancels only the drag. The drag acts on the objects it started with, so a selection the command makes (`select.all`, `edit.duplicate`) does not change what the drag moves, and the drag's release and Escape set the selection as they do without the command (with Real-time Drawing on, so does each move of the drag); a command that records no undo step, such as `select.none`, adds no step. When the command deletes or changes the art being dragged, the drag continues with the art the command left, and a drag left with nothing to change records no step. A warning or an error from the drag's preview applied again after the command is in the command's result as `previewWarning`. Typing in progress is kept as a step of its own before the command. Two cases run the command inside the drag, which then keeps the command's edit as part of its own step: a press of the Quick Pen (an edit to its path ends the path), and `object.transform` with `copy` during an Alt-drag, which copies the art as the drag's move left it. A command run while a dialog's or a panel's preview is open runs inside that preview, except during an add-on dialog's preview (Object › Plug-ins, other than Edit Points Only): there a command that changes the document records its own undo step, acts on the document without the preview using the shown selection restricted to objects present in that document, and stays after the dialog's Cancel or OK. A shown selection containing only preview objects becomes empty for the command. A path whose selected anchors or segments the preview renumbered (Set Corners recut it) is left out of that selection, so Clear does not delete its points. A command that is refused leaves the dialog's selection as it was. The dialog previews again from the command's result and selection, including after a failed preview when only the selection changed. An outside selection command's selection and paint defaults stay together after Cancel or OK. `edit.copy` and the `file.*` commands other than `file.documentColorMode` and `file.place` still run on the document as the preview shows it. During an add-on dialog's preview, `file.place` adds its art to the document without the preview, as a step of its own that stays after Cancel. While the Type tool edits type, `undo` and `redo` put its caret, with no characters selected, at the end of the text the step changed: after the text it puts back or retypes, or where the text it takes out was. A step that changes no characters, such as a formatting change, leaves the caret and the selection where they are. |
 | `agent_folders` | `{}` | Where VectorCraft opens and saves files for this session: `{read_folder, write_folder}`, each a path or `null`. In the open window, the agent folders the window enforces: those of Preferences › AI Integrations (`Documents/ArtCraft/Agents/VectorCraft` for an empty one), or `null` for both when a saved folder can't be used (a deleted folder, a file) and the window refuses every file (a window from before `agent.folders` was added answers with the saved folders, even one it can't use); in a headless session started for agents, the folders it was confined to (`read_folders` / `write_folders` list them all when a kind has several); a session started without automation roots answers `unrestricted: true`. An app reached with the deprecated `--connect` answers an error: its own `--automation-*-root` flags, if any, confine it. |
 
-For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a parent or other ancestor of the accepted dialog is refused without setting any fields.
+For `ui.dialog.*`, until the next pass closes a dialog whose OK the app accepted, it is unreachable: `"top"` names the dialog under it; with no other dialog open, `"top"` goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled.
 
 For example, create editable Japanese area type with the engine's vertical writing mode:
 
@@ -10609,6 +10609,18 @@ It returns `{ids}`, the objects whose property changed. While the property is on
   hiding and showing an odd stroke returns the path to where it was. A placed gradient and the art of a linked opacity
   mask move with the snapped anchors, and so do pattern tiles when the move transforms patterns. A pixel-aligned member
   of an Objects on Path group snaps again after the group places it on its path.
+- When the snap would leave a width or height given to `object.setBounds` (the Transform fields) more than half a
+  point off, `object.setBounds` tries the whole size nearest it and keeps that result only when its snapped size is
+  nearer the size given. Without `proportional`, the misses of the width and height given are added together. 2 mm
+  (5.67 pt) on a rectangle whose sides both snap gives 6 pt. A side not given is not rounded on its own and does not
+  count toward how near a size is, though the snap can still change its size. With `proportional`, the width leads
+  when it is given and the height otherwise; the other side follows it in proportion, and only the leading side counts
+  toward how near a size is (3 × 20 pt given a width of 5.67 pt becomes 6 × 40 pt). The size measured includes the snap
+  of pixel-aligned symbols' instances left at their natural size. When a width and height given are in the proportion
+  the objects have, the second size keeps that proportion and only the side the snap leaves further off counts; the
+  snap after it can still change the proportion. A side without a horizontal or vertical segment at its edge is not
+  snapped itself, but a curve there moves with an anchor it shares with a snapped segment, so its size can differ from
+  the size given.
 - A live rectangle, polygon, line or pie is moved and scaled as a whole to the snapped bounds, and stays live. A full
   ellipse has only curves and is left as it is. A path with Live Corners snaps the outline its corners are cut from and keeps
   its Live Corners. A compound path snaps each of its paths with the compound path's stroke.
@@ -13004,8 +13016,12 @@ does not restore the copy. While a
 text field or the Type tool has the keyboard, the app waits for them. Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
 throughout, at most 32768 px a side); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
-PDF and PNG on the same pasteboard item, #6310); Linux carries one format (the text, else the PNG); both paste text and
-bitmaps (macOS the pasteboard's PNG, else TIFF, as screenshots copy them). A Paste from the menus or the keys decodes
+PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
+compositor's data-control protocol where it has one, otherwise as the owner of the X11 `CLIPBOARD` selection (a copy
+with only one of them carries that one; when either of these offers can't be made, the copy uses the text if it has
+any, otherwise the PNG, and clears the clipboard if it has neither), and through the core Wayland protocol in a Wayland
+session without data-control or X11 (a GNOME Flatpak), and pastes another app's SVG and PDF; both paste text and bitmaps (macOS the
+pasteboard's PNG, else TIFF, as screenshots copy them). A Paste from the menus or the keys decodes
 a bitmap (a copied image file too) on the thread that reads placed files, with "Pasting" in the status bar and the
 busy spinner, and pastes it once it is decoded, in the document it was given in: Windows' device-independent bitmap and
 Linux's image are encoded as PNG there, and the bitmap is read as `clipboard.importImage` reads it. The paste is
@@ -13951,15 +13967,37 @@ whose toolpaths, overcut included, reach past the media's width or length, or le
 is refused, and so is one with more passes or a larger overcut than the machine takes. A limit left out is not
 checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
+`machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
+(the default first), `mediaWidth` and `mediaLength` where they are published, the program's step for each language
+(`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
+the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
+`notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
+([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
+and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
+what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
+`tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, and a media size
+past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
+`punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
+`toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
+only in the Silhouette ones: given in another language, or for a
+machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
+255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
+Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm.
+
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
-document points (the first copy lies over the art and the others beside it). The origin is the one `cut.export`
-writes in `language`: for `"hpgl"` (the default) the bottom-left corner its `y` is measured up from, and for `"gpgl"`
-the media's top-left corner. With `"gpgl"` the travel also holds the closing move below the cut that `cut.export`
-writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths cut, each copy counted and the passes not), `cutLength` and
-`travelLength` in mm, `seconds` at `speed` mm per second (default 100, from 1 to 10,000) for both cutting and travel,
-`bounds` (`[x0, y0, x1, y1]` on the media, mm) and `warnings`. The `seconds` of `cut.export` count its language's travel
-the same way.
+document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
+same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` the bottom-left corner its `y`
+is measured up from, and for `"gpgl"` and the Silhouette languages the media's top-left corner. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
+`cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
+(default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
+`mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
+
+`cut.dryRun` takes the same keys and returns the program `cut.export` would write as `transcript`, one command per
+line (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
+and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
+travel the same way as `cut.preview`.
 
 `cut.export` takes the same keys and writes the job to `path` in `language`: `"hpgl"` (the default: `IN;`, `SP1;`,
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's
@@ -13969,16 +14007,39 @@ reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
 or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
-describes; the cutter's panel must be set to 0.1 mm steps). An HP-GL job with a coordinate outside -32,768 to 32,767
+describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
+dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
+`"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
+size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
+it). An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
-with a coordinate that, rounded to the language's units, falls outside `mediaWidth` or `mediaLength` is refused. Without
+with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. A
+`path` naming the file the document was opened from, when opening it left things out, is refused unless
+`acknowledgeLoss` is true. Without
 `path` the bytes come back as `dataBase64`. The reply also gives `language`, `bytes`, `pathCount`, `cutLength`, `seconds` and `warnings`. The defaults,
 ranges, layout and order rules above are VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"cut.preview","params":{"position":[10,10],"copies":4,"columns":2,"mediaWidth":300}}}
 {"name":"run_command","arguments":{"command":"cut.export","params":{"path":"/tmp/decal.plt","rotation":90,"mirrorHorizontal":true,"passes":2,"overcut":0.5,"position":[5,5]}}}
+{"name":"run_command","arguments":{"command":"cut.dryRun","params":{"machine":"silhouette-cameo-4","tool":"autoblade","toolForce":12,"toolSpeed":5}}}
 ```
+
+File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
+`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
+row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
+dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
+`tolerance`, `speed`, `maxPasses` and `maxOvercut` are set only through the commands. The dialog draws the toolpaths on the media, shading from the first path
+cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, the start point of each
+of the first 12 paths numbered in cut order, and the warnings or the
+reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
+changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
+to save and runs `cut.export`; a refused setting keeps the dialog open, and so does a path naming the file the document
+was read from when reading it left things out. That file picked in the save panel is not written either: the status
+line says why, and OK can be chosen again to pick another file. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
+first 500 lines, then how many more lines the program has. Send is disabled. OK and Dry Run remember the settings in
+the preferences, the tool settings and media size under the machine.
 
 ## TIFF, BMP and Targa export
 

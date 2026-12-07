@@ -126,7 +126,7 @@ fn a_drop_runs_the_effect_of_its_payload() {
     let on_b = Point::new(250.0, 70.0);
     let off = Point::new(350.0, 250.0);
     let red = Paint::solid(Color::from_hex("#ed1c24").unwrap());
-    let swatch = PanelDrag::Paint { paint: red.clone(), params: json!({"swatch": "Red"}), rows: None, library: None };
+    let swatch = PanelDrag::Paint { paint: red.clone(), params: json!({"swatch": "Red"}), rows: None, library: None, source: None };
     let n = undo_len(&app);
     drop_at(&mut app, Payload::Panel(swatch.clone()), off, Move).unwrap();
     assert_eq!(undo_len(&app), n, "off art nothing happens");
@@ -247,7 +247,7 @@ fn a_pattern_swatch_dropped_off_the_art_places_a_copy_of_its_tile_art_there() {
             unlinked_process_color: false,
             held: Default::default(),
         };
-        Payload::Panel(PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None })
+        Payload::Panel(PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None, source: None })
     };
     let pattern = swatch("Checks", vectorcraft_doc::pattern::pattern_paint("Checks"));
     let off = Point::new(250.0, 220.0);
@@ -351,7 +351,7 @@ fn a_process_swatch_canvas_drop_keeps_its_color_in_another_document() {
         unlinked_process_color: true,
         held: Default::default(),
     };
-    let payload = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
+    let payload = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None, source: None };
 
     let local_target = add_target(&mut app);
     app.run("swatch.edit", json!({"name": name, "color": "#ff8800"})).unwrap();
@@ -370,6 +370,47 @@ fn a_process_swatch_canvas_drop_keeps_its_color_in_another_document() {
     drop_at(&mut app, Payload::Panel(payload), at, DropOperation::Move).unwrap();
     assert_eq!(fill(&app, target), paint);
     assert_eq!(app.session.active().unwrap().doc.swatch(name).unwrap().paint, destination);
+}
+
+/// A gradient with a stop linked to a swatch, or a linked solid, dragged from the Gradient Fill thumbnail or the
+/// Fill/Stroke proxy into another document keeps the colors it showed there, and does not take a same-name swatch of
+/// that document.
+#[test]
+fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
+    let (mut app, ctx) = app_with_canvas();
+    let at = Point::new(250.0, 70.0);
+    let add_target = |app: &mut VectorcraftApp| {
+        NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
+    };
+    let fill = |app: &VectorcraftApp, target| app.session.active().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    let stops = json!([{"offset": 0, "color": "#ff0000", "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]);
+    add_target(&mut app);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("a gradient fill") };
+    assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
+    let red = g.gradient.stops[0].color;
+    let source = Some(app.session.active().unwrap().uid);
+    let gradient = PanelDrag::paint_from(Paint::Gradient(g), source);
+    let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true})).unwrap();
+    let target = add_target(&mut app);
+    frame(&mut app, &ctx, vec![]);
+
+    drop_at(&mut app, Payload::Panel(gradient), at, DropOperation::Move).unwrap();
+    let Paint::Gradient(dropped) = fill(&app, target) else { panic!("a gradient fill") };
+    assert_eq!(dropped.gradient.stops[0].color.to_hex(), red.to_hex(), "the stop keeps the color it showed");
+    assert!(dropped.gradient.stops.iter().all(|s| s.swatch.is_none()), "no stop links to this document's Ink");
+
+    drop_at(&mut app, Payload::Panel(solid), at, DropOperation::Move).unwrap();
+    assert_eq!(fill(&app, target).color().map(|c| c.to_hex()), Some(red.to_hex()), "the solid keeps its color");
+    assert!(matches!(fill(&app, target), Paint::Solid { swatch: None, .. }), "the solid takes no swatch of this document");
+
+    // Registration is in every document, so it stays linked.
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(Paint::registration(), source)), at, DropOperation::Move).unwrap();
+    assert!(fill(&app, target).is_registration(), "Registration stays linked");
 }
 
 #[test]
