@@ -750,6 +750,13 @@ fn a_copy_over_the_documents_own_file_is_not_a_change_on_disk() {
     let copy_path = format!("{}/./a.vectorcraft", d.display());
     let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
     crate::background::wait_all(&mut app);
+    assert!(copy.is_ok(), "the copy is written: {copy:?}");
+    // A path through `..`, which path equality does not resolve.
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    rect(&mut app);
+    let copy_path = format!("{}/sub/../a.vectorcraft", d.display());
+    let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
+    crate::background::wait_all(&mut app);
     let copied = objects(&app);
     rect(&mut app);
     let save = app.run("file.save", json!({}));
@@ -908,8 +915,12 @@ fn a_comparison_asks_for_a_frame_once_it_answers() {
     let (d, _path, mut app) = opened_then_put_back("compare-answer-wake", true);
     let ctx = settled();
     app.ui_ctx = Some(ctx.clone());
+    // The same bytes at the same length under a new stamp: the comparison runs on its own thread,
+    // which may answer before the save's start returns. The test waits for that thread's wake.
+    let before = io::save::wake_from(&app, "test");
     assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
     io::save::wait_for_answers(&mut app);
+    io::save::wait_for_compare_wakes(&app, before + 1);
     let woke = ctx.has_requested_repaint();
     io::save::wait_for_checks(&mut app);
     crate::background::wait_all(&mut app);

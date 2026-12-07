@@ -276,7 +276,7 @@ fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, scope: ScopeHandl
     let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone());
     let flow = app.saves.flows.entry(uid).or_default();
     let path = written.and_then(|v| v["path"].as_str());
-    let is_own = path.zip(own.as_deref()).is_some_and(|(path, own)| Path::new(path) == Path::new(own));
+    let is_own = path.zip(own.as_deref()).is_some_and(|(path, own)| same_file(Path::new(path), Path::new(own)));
     match path {
         Some(path) if flow.is_busy() || retargets || is_own => {
             let path = if is_own { own.as_deref().unwrap_or(path) } else { path };
@@ -306,6 +306,15 @@ fn finish(app: &mut VectorcraftApp, uid: u64, retargets: bool, scope: ScopeHandl
         }
         terminate(app, uid, out.clone());
     }
+}
+
+/// Whether `a` and `b` name the same file: equal paths, or paths with the same file name that
+/// resolve to the same file (a relative path, `..` or a link). Paths whose file names differ in more
+/// than letter case are not resolved, so a copy saved under another name does not query either folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    a == b || name(a) == name(b) && matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Lets the save that runs again replace `files`, which the OK of the replace question allowed.
@@ -412,6 +421,12 @@ pub(crate) fn wake_from(app: &VectorcraftApp, thread: &str) -> u64 {
         let _ = woke.join();
     }
     app.saves.waker.count()
+}
+
+/// Waits until the comparisons' threads have given at least `count` wakes since the app started.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_for_compare_wakes(app: &VectorcraftApp, count: u64) {
+    app.saves.waker.wait_for(count);
 }
 
 /// Waits for the digest of the active document's file, the version it was opened or last saved
