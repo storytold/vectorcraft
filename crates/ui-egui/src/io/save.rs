@@ -98,6 +98,7 @@ pub(crate) struct Saves {
     /// The version of each document's file the app last read or wrote, with the digest of its bytes.
     pub(crate) watch: FileWatch<u64>,
     /// What the watcher wakes when a save's comparison answers.
+    #[cfg(not(target_arch = "wasm32"))]
     waker: Arc<Waker>,
     /// The saves whose flow compares their document's file before it writes or asks.
     #[cfg(not(target_arch = "wasm32"))]
@@ -145,6 +146,7 @@ impl Saves {
             #[cfg(all(test, not(target_arch = "wasm32")))]
             answered_at_start: std::collections::HashSet::new(),
             watch: FileWatch::new(Wake::new(move || watched.wake())),
+            #[cfg(not(target_arch = "wasm32"))]
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
