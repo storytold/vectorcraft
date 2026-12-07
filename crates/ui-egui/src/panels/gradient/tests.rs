@@ -892,12 +892,8 @@ fn a_location_gesture_keeps_to_the_gradient_it_began_on() {
 /// index only when removing the gesture commits its preview.
 #[test]
 fn a_removed_ramp_gesture_settles_its_reordered_stop_only_when_committed() {
-    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::default(),
-    };
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     for later_preview in [false, true] {
         let mut app = app(json!({"gradient": {"stops": four_stops()}}));
         app.run("gradient.selectStop", json!({"index": 1})).unwrap();
@@ -996,12 +992,8 @@ fn a_removed_ramp_gesture_keeps_its_reordered_selection_when_replaced_before_rem
 /// Removing a ramp gesture after switching gradient owners commits its preview without changing the selection.
 #[test]
 fn a_removed_ramp_gesture_keeps_selection_on_the_gradient_it_began_on() {
-    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::default(),
-    };
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("paint.setStroke", json!({"gradient": {"stops": four_stops()}})).unwrap();
     app.session.fill_active = true;
@@ -1037,12 +1029,8 @@ fn a_removed_ramp_gesture_keeps_selection_on_the_gradient_it_began_on() {
 /// Removing a ramp commits its moved stops while preserving an explicit selection made after its last frame.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
-    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::default(),
-    };
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let before = fill(&app).gradient.stops;
@@ -1069,12 +1057,8 @@ fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
 /// Selecting the stored index again during a ramp drag keeps the neighbor now at that index selected on removal.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
-    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::default(),
-    };
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let before = fill(&app).gradient.stops;
@@ -1103,12 +1087,8 @@ fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
 /// A ramp keeps an unchanged duplicate's index but cannot identify it by value after a direct edit changes the list.
 #[test]
 fn a_removed_ramp_gesture_resolves_identical_stops_only_in_an_unchanged_list() {
-    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::default(),
-    };
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     for change in ["unchanged", "recolored", "removed"] {
         let mut stops = four_stops();
         stops[3]["color"] = stops[1]["color"].clone();
@@ -1159,12 +1139,8 @@ fn a_removed_ramp_gesture_resolves_identical_stops_only_in_an_unchanged_list() {
 /// Removing a ramp resolves its selected stop after a command moves a neighbor past it inside the preview.
 #[test]
 fn a_removed_ramp_gesture_resolves_its_stop_after_a_direct_command() {
-    let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::default(),
-    };
+    let button =
+        |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::default() };
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let before = fill(&app).gradient.stops;

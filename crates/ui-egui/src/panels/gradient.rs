@@ -1566,9 +1566,12 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     if out.selected != selected && (events.is_empty() || events.committed().is_some()) {
         select_ramp_stop(app, out.selected);
     }
-    if app.ui.gradient_panel.ramp.as_ref().is_some_and(|ramp| {
-        events.iter().any(|event| matches!(event, EditEvent::Begin { id, .. } | EditEvent::Update { id, .. } if *id == ramp.id))
-    })
+    if app
+        .ui
+        .gradient_panel
+        .ramp
+        .as_ref()
+        .is_some_and(|ramp| events.iter().any(|event| matches!(event, EditEvent::Begin { id, .. } | EditEvent::Update { id, .. } if *id == ramp.id)))
         && let Some(g) = current(app)
         && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut()
     {
