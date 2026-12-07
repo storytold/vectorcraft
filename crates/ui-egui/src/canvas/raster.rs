@@ -373,7 +373,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     // is bigger than a screen pixel (below that the screen render already shows it).
     let pixel = (app.ui.view.pixel_preview && view.zoom * device_ppp as f64 > 1.0).then(|| pixel_region(&view, max_side)).flatten();
     let smooth_images = smooth_images(&app.session.prefs, pixel.is_some());
-    let plugins = plugin_key(&mut app.canvas.plugin_keys, &app.session, st);
+    let plugins = (plugin_key(&mut app.canvas.plugin_keys, &app.session, st), font_key(&mut app.canvas.font_keys, &app.session, st));
     let placed = placed_key(&mut app.canvas.placed_keys, &app.session, st);
     let key = cache_key(app, ui.ctx(), st, env.tokens.tokens(), &view, (w, h, ppp), (pixel, smooth_images, plugins, placed));
     // Placed documents' bitmaps are being made: draw again when they are ready.
@@ -444,7 +444,7 @@ pub(super) fn cache_key(
     t: &Tokens,
     v: &CanvasView,
     (w, h, ppp): (u32, u32, f32),
-    (pixel, smooth_images, plugins, placed): (Option<[i64; 4]>, bool, u64, u64),
+    (pixel, smooth_images, (plugins, fonts), placed): (Option<[i64; 4]>, bool, (u64, u64), u64),
 ) -> CacheKey {
     // Paths made into guides are drawn as the ruler guides are (Preferences › Guides & Grid).
     let [r, g, b, _] = guide_color(&app.session.prefs, t).0;
@@ -470,6 +470,7 @@ pub(super) fn cache_key(
         highlight_substituted_fonts: app.session.prefs.highlight_substituted_fonts,
         placed,
         plugins,
+        fonts,
         pixel,
         smooth_images,
         isolated: st.isolation.map(|id| id.0),
@@ -477,6 +478,7 @@ pub(super) fn cache_key(
         rich_black: app.session.prefs.black_on_screen == "rich",
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
         dragging: app.session.in_interaction() && in_gesture(app, ctx),
+        three_d_draft: crate::panels::three_d::drafting(app) && app.session.active().is_some_and(|active| active.uid == st.uid),
         trace_source: app.ui.trace_hold_source.clone(),
         // Preferences › Performance › Use Monitor Profile for Canvas.
         display: app.display_profile.key(app.session.prefs.monitor_profile_display),
@@ -499,13 +501,37 @@ pub(super) fn plugin_key(
     session: &vectorcraft_engine::Session,
     st: &vectorcraft_engine::DocState,
 ) -> u64 {
-    let revision = vectorcraft_render::effects::plugin_revision();
+    follow_key(keys, session, st, vectorcraft_render::effects::plugin_revision(), vectorcraft_render::draws_plugin_effects)
+}
+
+/// [`CacheKey::fonts`] of document `st`, one of the documents open in `session`. `keys` holds each
+/// document's value and the layout inputs it was checked at, so a document is looked through only
+/// once after each change of the fonts or the hyphenation exceptions.
+pub(super) fn font_key(
+    keys: &mut std::collections::HashMap<u64, (u64, u64)>,
+    session: &vectorcraft_engine::Session,
+    st: &vectorcraft_engine::DocState,
+) -> u64 {
+    follow_key(keys, session, st, vectorcraft_text::shared_layout_inputs(), vectorcraft_render::draws_placed_documents)
+}
+
+/// A key field of document `st`, one of the documents open in `session`: when `st` was not checked
+/// at `now`, it becomes `now` if `follows` is true of its document and otherwise stays as it was (0
+/// until it first becomes `now`). `keys` holds each document's value and the `now` it was checked
+/// at.
+pub(super) fn follow_key(
+    keys: &mut std::collections::HashMap<u64, (u64, u64)>,
+    session: &vectorcraft_engine::Session,
+    st: &vectorcraft_engine::DocState,
+    now: u64,
+    follows: impl FnOnce(&vectorcraft_doc::Document) -> bool,
+) -> u64 {
     match keys.get(&st.uid) {
-        Some(&(checked, key)) if checked == revision => key,
+        Some(&(checked, key)) if checked == now => key,
         seen => {
-            let key = if vectorcraft_render::draws_plugin_effects(&st.doc) { revision } else { seen.map_or(0, |&(_, key)| key) };
+            let key = if follows(&st.doc) { now } else { seen.map_or(0, |&(_, key)| key) };
             keys.retain(|uid, _| session.documents().iter().any(|d| d.uid == *uid));
-            keys.insert(st.uid, (revision, key));
+            keys.insert(st.uid, (now, key));
             key
         }
     }
@@ -709,6 +735,9 @@ pub(super) fn frame_options(
         // During a tool's drag, raster effects without a cached raster to draw render at a
         // lower resolution (#2558); the frame after the drag renders them as a still frame does.
         dragging: key.dragging,
+        // While a 3D and Materials panel control is dragged in this document, rendered 3D effects draw at Low
+        // quality; the frame after the drag draws them at the quality each holds.
+        three_d_draft: key.three_d_draft,
         rich_black: key.rich_black,
         ..opts
     }

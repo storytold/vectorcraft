@@ -672,6 +672,72 @@ fn dialog_set_with_an_action_answers_the_same_dialog() {
     assert_eq!(r["ok"], false, "no dialog open: {r}");
 }
 
+/// While a dialog whose held OK the app accepted waits for the next pass to close it, `ui.dialog.set {action}` treats
+/// it as automation does: `"top"` names the dialog under it, Preferences takes a request for the top dialog when no
+/// other hosted dialog is open, and an answer to its parent is refused before any field of the parent is set.
+#[test]
+fn dialog_set_with_an_action_skips_a_dialog_whose_ok_was_accepted() {
+    use craft::ui::dialog::{DialogId, DialogResult};
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    let note = |key: &'static str, held: bool| {
+        let dialog = HostedParamDialog::new(&ctx, key, DialogFields::from_pairs([("text", "a")]), move |_| {
+            ParamDialog::new(key, "Note", vec![Param::new("text", "Text:", ParamKind::text(""))])
+        });
+        if held { dialog.held_ok() } else { dialog }
+    };
+    let text = |app: &VectorcraftApp, id: DialogId| {
+        app.dialogs().expect("a window").with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().text("text").map(str::to_owned)))
+    };
+    let request = |app: &mut VectorcraftApp, params: Value| {
+        let (req, _) = ControlRequest::new("ui.dialog.set", params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The app accepts the held OK of `over`; the host closes it at its next run.
+    let accept = |app: &mut VectorcraftApp, over: DialogId| {
+        app.dialogs().expect("a window").with(|h| {
+            assert!(craft::automation::dialogs::dialog_method(h, &ctx, "ui.dialog.confirm", &json!({"dialog": over.value()})).is_some());
+            let held = h.get_dyn_mut(over).and_then(|d| d.downcast_mut::<HostedParamDialog>()).expect("the held dialog is open");
+            assert!(held.take_ok().is_some(), "OK filed the answer for the app");
+            held.answer_ok(Ok(()));
+        });
+    };
+
+    let under = app.dialogs().expect("a window").with(|h| h.open(note("under", false)));
+    let over = app.dialogs().expect("a window").with(|h| h.open(note("over", true)));
+    accept(&mut app, over);
+    for dialog in [json!(over.value()), json!(over.value().to_string())] {
+        let r = request(&mut app, json!({"dialog": dialog, "field": "text", "value": "b"}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(text(&app, over).as_deref(), Some("a"), "the unreachable dialog keeps its fields");
+    }
+    let r = request(&mut app, json!({"dialog": "top", "fields": [{"field": "text", "value": "b"}], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["id"], under.value().to_string(), "`top` is the dialog under the accepted one: {r}");
+    assert!(app.dialogs().expect("a window").with(|h| matches!(h.take_by_id::<HostedParamDialog>(under), Some(DialogResult::Cancel))));
+    assert_eq!(text(&app, over).as_deref(), Some("a"), "the accepted dialog keeps its fields");
+    // With only the accepted dialog left, Preferences takes a request for the top dialog.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, json!({"field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(crate::prefs_dialog::fields(&app).map(|f| f["__search"].clone()), Some(json!("grid")), "{r}");
+    let r = request(&mut app, json!({"dialog": "preferences", "fields": [], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    let parent = app.dialogs().expect("a window").with(|h| h.open(note("parent", false)));
+    let child = app.dialogs().expect("a window").with(|h| h.open_child(note("child", true), parent));
+    accept(&mut app, child);
+    for action in ["cancel", "confirm"] {
+        let r = request(&mut app, json!({"dialog": parent.value(), "fields": [{"field": "text", "value": "c"}], "action": action}));
+        assert_eq!(r["ok"], false, "{action}: {r}");
+        assert_eq!(text(&app, parent).as_deref(), Some("a"), "{action}: the refused answer sets no field");
+    }
+}
+
 /// A confirm of a dialog that holds its OK replies with the app's answer, through both ways of confirming:
 /// `ui.dialog.confirm` gets the refusal of a color adjustment confirmed in another document than the one it
 /// opened in, and `ui.dialog.set {action: "confirm"}` in its own document gets the acceptance. While the
@@ -788,6 +854,67 @@ fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["result"]["dialog"]["fields"]["name"], "from loaded/b.svg", "{r}");
     assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// Once the app accepts a dialog's held OK, the dialog closes at the next pass. Until then `ui.inspect` does not list
+/// it, and a `ui.dialog.confirm` or `ui.dialog.cancel` of it, as `"top"` or by id, is refused instead of answering it
+/// again, and Reset does not reach it: the adjustment applies once. While no other hosted dialog is open, a `"top"` set
+/// with an answer finds no dialog, and a `"top"` request reaches the Simplify and Smooth sliders and Preferences.
+#[test]
+fn an_accepted_held_ok_leaves_its_dialog_out_of_automation() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    let dialog = craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND);
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "r", json!(20))).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, _) = ControlRequest::new(method, params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The pass's dialog pump answers the held OK after the shell has run the dialogs, and the confirm replies in that
+    // pass; the dialog closes at the next pass. One egui pass per frame keeps the frame from running that next pass.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert_eq!(reply.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)), "the confirm replies once the app accepts it");
+    let accepted = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert_eq!(accepted, Some(craft::ui::dialog::HeldOk::Accepted), "the app accepted the held OK");
+
+    let r = request(&mut app, "ui.inspect", json!({}));
+    let listed: Vec<Value> = r["result"]["dialogs"].as_array().unwrap().iter().map(|d| d["key"].clone()).collect();
+    assert!(!listed.contains(&json!(crate::dialogs::color_balance::KIND)), "the accepted dialog is not listed: {listed:?}");
+    for (method, named) in [("ui.dialog.confirm", json!("top")), ("ui.dialog.cancel", json!("top")), ("ui.dialog.cancel", json!(dialog.value()))] {
+        let r = request(&mut app, method, json!({"dialog": named}));
+        assert_eq!(r["ok"], false, "{method} {named}: {r}");
+    }
+    let reset = app.run("ui.dialogReset", json!({}));
+    assert!(reset.is_err(), "Reset does not reach the accepted dialog: {reset:?}");
+    // A set with an answer as `"top"` finds no open dialog instead of naming the accepted one.
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "r", "value": 5, "action": "confirm"}));
+    assert_eq!(r["error"], json!("no hosted dialog is open"), "{r}");
+    // With no other hosted dialog open, `"top"` names the Simplify or Smooth slider.
+    for kind in [crate::dialogs::simplify_slider::StripKind::Simplify, crate::dialogs::simplify_slider::StripKind::Smooth] {
+        crate::dialogs::simplify_slider::open(&mut app, kind);
+        let r = request(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{kind:?}: {r}");
+        assert!(app.object_dialogs.strip.is_none(), "{kind:?}: the slider closed");
+    }
+    // With no other hosted dialog open, `"top"` names Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert!(app.dialogs().unwrap().with(|h| h.stack().is_empty()), "the dialog closed with the accepted answer");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the adjustment applies once");
+    let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(rect)).unwrap().clone();
+    assert_eq!(node.appearance.fill_paint().color().unwrap().to_hex(), "#b38080");
 }
 
 /// #1004: `ui.render` (the MCP `screenshot` of a connected app) renders the artboard asked

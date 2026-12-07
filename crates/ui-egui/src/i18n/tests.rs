@@ -14,14 +14,27 @@ fn translated() -> Vec<Lang> {
 
 /// The embedded catalogs unpacked, as `I18n::from_owned` takes them; every one must unpack.
 fn unpacked() -> Vec<(String, String, String)> {
-    let (texts, problems) = catalogs();
-    assert!(problems.is_empty(), "{problems:?}");
-    texts
+    CATALOGS
+        .iter()
+        .map(|&(code, bytes, len, _)| (code.to_string(), String::new(), unpack(bytes, len).unwrap_or_else(|e| panic!("{code}: {e}"))))
+        .collect()
 }
 
 /// The embedded entry of `code`: (code, compressed text, text length).
 fn packed(code: &str) -> (&'static str, &'static [u8], usize) {
-    CATALOGS.iter().copied().find(|c| c.0 == code).unwrap_or_else(|| panic!("{code} embedded"))
+    CATALOGS.iter().find(|c| c.0 == code).map(|&(code, bytes, len, _)| (code, bytes, len)).unwrap_or_else(|| panic!("{code} embedded"))
+}
+
+/// Each embedded name is the `@id language.name` row of its catalog, so the language list and the
+/// Preferences dropdown need no catalog unpacked.
+#[test]
+fn embedded_names_are_each_catalogs_language_name_row() {
+    let (i18n, _) = I18n::from_owned(unpacked(), &CATALOGS.iter().map(|c| c.0).collect::<Vec<_>>());
+    for &(code, _, _, name) in CATALOGS {
+        let lang = i18n.from_code(code).unwrap_or_else(|| panic!("{code} offered"));
+        assert!(!name.is_empty(), "{code}: no name embedded");
+        assert_eq!(name, i18n.name(lang), "{code}");
+    }
 }
 
 /// A catalog is embedded compressed and unpacks to its source file byte for byte.
@@ -56,18 +69,32 @@ fn unpacking_rejects_a_catalog_that_does_not_match_its_record() {
     assert!(unpack(&not_utf8, 3).is_err(), "not UTF-8");
 }
 
-/// A catalog that does not unpack is left out and reported, so its language is not offered; the
-/// others keep their order and load.
+/// Building the catalog set unpacks nothing: a catalog that does not unpack is found only when its
+/// language is first looked up in. It then shows English and is reported; the others load.
 #[test]
-fn a_catalog_that_does_not_unpack_is_left_out_and_reported() {
-    let (texts, problems) = unpack_catalogs(&[packed("de"), ("fr", b"not a catalog", 13), packed("ja")]);
-    assert_eq!(texts.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["de", "ja"]);
-    assert_eq!(problems.len(), 1, "{problems:?}");
-    assert!(problems[0].starts_with("fr: "), "{problems:?}");
-    let (i18n, _) = I18n::from_owned(texts, &["de", "fr", "ja"]);
-    assert_eq!(i18n.from_code("fr"), None);
+fn a_catalog_is_unpacked_only_when_its_language_is_looked_up_in() {
+    static LIST: std::sync::LazyLock<Vec<CatalogEntry>> = std::sync::LazyLock::new(|| {
+        let (de, ja) = (packed("de"), packed("ja"));
+        vec![(de.0, de.1, de.2, "Deutsch"), ("fr", b"not a catalog", 13, "Français"), (ja.0, ja.1, ja.2, "日本語")]
+    });
+    static UNPACKS: AtomicUsize = AtomicUsize::new(0);
+    fn counted(packed: &[u8], len: usize) -> Result<String, String> {
+        UNPACKS.fetch_add(1, Ordering::SeqCst);
+        unpack(packed, len)
+    }
+    let (i18n, problems) = I18n::from_sources(sources(LIST.as_slice(), counted), &["de", "fr", "ja"]);
+    assert!(problems.is_empty(), "nothing unpacked yet: {problems:?}");
+    let fr = i18n.from_code("fr").unwrap();
+    assert_eq!(i18n.name(fr), "Français");
+    assert_eq!(i18n.languages().len(), 4);
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 0, "building, codes and names unpack nothing");
+    assert_eq!(i18n.t(fr, "Layers"), "Layers");
     let de = i18n.from_code("de").unwrap();
     assert_ne!(i18n.t(de, "Layers"), "Layers");
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 2, "only the two languages looked up in");
+    let found = i18n.check_all();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("fr/app: "), "{found:?}");
 }
 
 /// (language, context, English source, the term the language's glossary gives it). One row per
@@ -201,37 +228,59 @@ fn messages_translate_in_every_complete_language() {
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
 }
 
-/// Gujarati has no face to show it on the web unless one is bundled, so the web does not offer
-/// it then; every other build offers it.
+/// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
+/// and Greek always, any other script only with a face tagged with it (the union tags `Jpan` and
+/// `Kore` count for their parts). Every other build offers every language.
 #[test]
-fn gujarati_web_selection_requires_a_bundled_interface_font() {
-    let codes = |web, font| {
-        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, font));
+fn web_offers_a_language_only_when_its_scripts_have_a_face() {
+    let codes = |web, faces: &[&[&str]]| {
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, faces));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
-    let gu = "gu".to_string();
-    assert!(!codes(true, false).contains(&gu));
-    assert!(codes(true, true).contains(&gu));
-    assert!(codes(false, false).contains(&gu));
-    assert!(codes(true, false).contains(&"hi".to_string()));
+    let has = |list: &[String], code: &str| list.iter().any(|c| c == code);
+    let bare = codes(true, &[]);
+    for code in ["de", "ru", "el"] {
+        assert!(has(&bare, code), "{code}: drawn by the interface's own faces: {bare:?}");
+    }
+    for code in ["gu", "hi", "ja", "ko"] {
+        assert!(!has(&bare, code), "{code}: no face draws it: {bare:?}");
+    }
+    let gujarati = codes(true, &[&["Gujr"]]);
+    assert!(has(&gujarati, "gu") && !has(&gujarati, "hi"), "{gujarati:?}");
+    let japanese = codes(true, &[&["Jpan", "Latn"]]);
+    assert!(has(&japanese, "ja") && has(&japanese, "zh-hans") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
+    assert!(has(&codes(true, &[&["Hang", "Kore"]]), "ko"));
+    let native = codes(false, &[]);
+    for code in ["gu", "hi", "ja"] {
+        assert!(has(&native, code), "{code}: the desktop falls back to installed fonts: {native:?}");
+    }
+    assert!(!has_face_for("lo", &[]));
+    assert!(!has_face_for("lo", &[&["Thai"]]), "a Thai face does not draw Lao");
+    assert!(has_face_for("lo", &[&["Laoo"]]));
 }
 
-/// The web build embeds no Gujarati face, but serves Noto Sans Gujarati on demand: the web's
-/// served faces are the `startup` and `demand` lines of `crates/text/web-fonts.txt`, so the web
-/// offers Gujarati. Checked where the craft-fonts checkout has the face.
+/// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
+/// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
+/// craft-fonts checkout has faces for, and it has a face for Gujarati and Lao where the checkout
+/// has one. An older checkout that lacks a face leaves that language out on the web only.
 #[test]
-fn web_offers_gujarati_with_the_served_gujarati_face() {
-    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Gujr")) {
-        eprintln!("skipped: built without craft-fonts, or one without a Gujarati face");
+fn web_serves_a_face_for_every_offered_language() {
+    let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
+    if !has("Jpan") {
+        eprintln!("skipped: built without craft-fonts");
         return;
     }
-    let served = || vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts);
-    let web_embedded: Vec<_> = vectorcraft_text::CRAFT_FONTS.iter().filter(|f| !f.has_script("Gujr")).copied().collect();
-    let font = has_gujarati_face_in(&web_embedded, served());
-    assert!(font, "a served Gujarati face counts on the web");
-    assert!(offered_codes(true, font).contains(&"gu"));
-    assert!(!has_gujarati_face_in(&web_embedded, std::iter::empty()), "without it, nothing draws Gujarati on the web");
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo")] {
+        if has(script) {
+            assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
+        }
+    }
+    let checkout: Vec<&[&str]> = vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).collect();
+    let drawable: Vec<_> = offered_codes(false, &[]).into_iter().filter(|code| has_face_for(code, &checkout)).collect();
+    assert_eq!(offered_codes(true, &web), drawable);
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it

@@ -57,12 +57,12 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The last value records whether an image was left out while making the grid.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool),
+    /// The last two values record whether an image was left out and whether draft fallback pixels were drawn.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures and whether an image was left out.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool),
+    /// document space. The remaining values record decode failures, omitted images and draft fallback pixels.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -98,6 +98,8 @@ pub(crate) struct ShadowEntry {
 /// A shadow or glow raster ready to draw ([`Renderer::draw_shadow`]).
 pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// Whether the silhouette contains draft fallback pixels.
+    pub(super) showed_still: bool,
     /// Raster to view pixels.
     pub(super) at: Affine,
     pub(super) mode: vectorcraft_doc::color::BlendMode,
@@ -231,16 +233,23 @@ pub(crate) struct Reads {
     /// progressive previews are on. Symbol and brush art can hold placed documents. Pattern tiles
     /// draw with progressive previews off.
     pub(super) placed_documents: bool,
+    /// Placed document nodes in the content or its opacity masks: the installed plug-ins that
+    /// effects in the placed art draw with.
+    pub(super) holds_placed_documents: bool,
     /// Brushed strokes, symbol art and pattern art: the brush library. Brush art can hold
     /// anything, so content that uses a brushed stroke reads everything else too.
     pub(super) brushes: bool,
-    /// Type: the fonts, whether overprinting shows ([`crate::proof::overprints`]) and the
-    /// substitution highlights.
+    /// Type and placed documents, whose art can hold type: the fonts, whether overprinting shows
+    /// ([`crate::proof::overprints`]) and the substitution highlights.
     pub(super) text: bool,
     /// Plug-in effects on its objects: the plug-ins installed. Those in the symbol and pattern art
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
     /// with the brush library ([`crate::brush_fx::BrushCache`]).
     pub(super) plugins: bool,
+    /// 3D effects on its objects: whether their rendered images draw at Low quality
+    /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
+    /// can hold them too.
+    pub(super) three_d: bool,
 }
 
 impl Reads {
@@ -263,9 +272,11 @@ impl Reads {
                 symbols: true,
                 images: true,
                 placed_documents: reads.placed_documents,
+                holds_placed_documents: reads.holds_placed_documents,
                 brushes: true,
                 text: true,
                 plugins: reads.plugins,
+                three_d: true,
             };
         }
         reads
@@ -277,9 +288,10 @@ impl Reads {
     }
 
     /// Can installing or removing a plug-in change what the content draws? It can when an object in
-    /// it has a plug-in effect, and when it shows symbol or pattern art.
+    /// it has a plug-in effect, when it holds a placed document, and when it shows symbol or pattern
+    /// art.
     pub(crate) fn plugins_can_change(self) -> bool {
-        self.plugins || self.symbols || self.patterns
+        self.plugins || self.holds_placed_documents || self.symbols || self.patterns
     }
 
     /// Does the content show symbol or pattern art?
@@ -287,20 +299,35 @@ impl Reads {
         self.symbols || self.patterns
     }
 
+    /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,
+    /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
+    /// the plug-ins as `self` reads them.
+    pub(super) fn with_definitions(self) -> Self {
+        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
+    }
+
     fn add(&mut self, n: &Node) {
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
         n.walk(&mut |c| {
             self.plugins |= effects::has_plugin_effect(c);
+            // A plug-in's painted pieces can name a pattern whose art holds 3D effects.
+            self.three_d |= effects::has_revolve(c) || effects::has_solid(c) || effects::has_plugin_effect(c);
             for item in &c.appearance.items {
                 self.patterns |= pattern(item.paint());
                 self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
             }
+            // A brush's art can hold 3D effects too.
+            self.three_d |= self.brushes;
             match &c.kind {
                 NodeKind::SymbolInstance { .. } => self.symbols = true,
                 NodeKind::Image(_) => self.images = true,
+                // A placed document's art can hold type, drawn with the frame's type options.
                 NodeKind::PlacedDocument(_) => {
+                    self.holds_placed_documents = true;
+                    self.text = true;
                     self.images = true;
                     self.placed_documents = true;
+                    self.three_d = true;
                 }
                 NodeKind::Text(t) => {
                     self.text = true;
@@ -369,6 +396,9 @@ pub(crate) struct DocInputs {
     /// Whether an object in a pattern's or a symbol's art, or in an opacity mask there, has a
     /// visible plug-in effect.
     pub(super) plugins: bool,
+    /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
+    /// whose art can have plug-in effects.
+    pub(super) placed_documents: bool,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.

@@ -30,11 +30,42 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     Burasagari, CharStyle, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Node, NodeId, NodeKind,
-    ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
+    ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
 use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 mod names;
+
+/// The unique names of paragraph sheets. Names have a per-sheet byte bound; `MAX_SHEETS` also
+/// bounds the total retained name bytes. The first sheet is always the stable built-in Normal.
+fn paragraph_style_names(sheets: &[Val]) -> Vec<Option<String>> {
+    let names: Vec<Option<String>> = sheets
+        .iter()
+        .enumerate()
+        .map(|(index, sheet)| {
+            if index == 0 {
+                Some(NORMAL_PARA_STYLE.to_string())
+            } else {
+                sheet.get("0").and_then(Val::str).filter(|name| !name.is_empty() && name.len() <= MAX_PARA_STYLE_NAME_BYTES).map(str::to_string)
+            }
+        })
+        .collect();
+    let mut counts = HashMap::<String, usize>::new();
+    for name in names.iter().skip(1).flatten().filter(|name| name.as_str() != NORMAL_PARA_STYLE) {
+        *counts.entry(name.clone()).or_default() += 1;
+    }
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if index == 0 {
+                Some(NORMAL_PARA_STYLE.to_string())
+            } else {
+                name.filter(|name| name != NORMAL_PARA_STYLE && counts.get(name) == Some(&1))
+            }
+        })
+        .collect()
+}
 
 /// Longest story read (bytes).
 pub(crate) const MAX_STORY: usize = 1 << 20;
@@ -264,6 +295,10 @@ fn read(bytes: &[u8]) -> Option<Val> {
 /// through to the ones they are based on.
 const MAX_SHEETS: usize = 4096;
 const MAX_SHEETS_BASED_ON: usize = 16;
+const MAX_PARA_STYLE_NAME_BYTES: usize = 256;
+/// The catalog stores tabs as JSON objects, unlike the story's compact tab vectors.
+const MAX_PARA_STYLE_TABS: usize = 1 << 16;
+const NORMAL_PARA_STYLE: &str = "[Normal Paragraph Style]";
 
 /// Most runs of manual kerning read of one story; the characters past them keep the automatic
 /// kerning.
@@ -308,6 +343,22 @@ fn turn_of(m: &[f64; 6]) -> Option<(f64, Affine)> {
     let det = a * d - b * c;
     let scale = det.abs().sqrt();
     (scale.is_finite() && scale > 1e-6 && det > 0.0).then(|| (scale, Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0])))
+}
+
+/// The scale and turn of the frame `kind` that its text object takes ([`Story::node`]; `threaded`:
+/// a frame past the first of threaded type), or `None` when no text object is made from it: a
+/// point frame of threaded type, or a frame matrix [`turn_of`] refuses. The glyphs on a path follow
+/// its tangent and grow by one scale, so a path frame whose matrix also stretches or slants them
+/// makes none either (the page draws that type).
+fn frame_turn(kind: &FrameKind, threaded: bool) -> Option<(f64, Affine)> {
+    match kind {
+        FrameKind::Point(m) => turn_of(m).filter(|_| !threaded),
+        FrameKind::Area(_, _, m) => turn_of(m),
+        FrameKind::OnPath { matrix, .. } => turn_of(matrix).filter(|(_, turn)| {
+            let [a, b, c, d, ..] = turn.as_coeffs();
+            (a - d).abs() < 1e-6 && (b + c).abs() < 1e-6
+        }),
+    }
 }
 
 /// The Type on a Path Options a frame of type on a path keeps at key 11. Each stays at its default
@@ -426,6 +477,7 @@ impl AreaFrame {
 /// A paragraph's attributes, as the text document keeps them.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Para {
+    style_name: Option<String>,
     justify: u8,
     /// A right-to-left paragraph: its left and right alignments are each other's (the line of
     /// "left"-aligned type ends at its anchor).
@@ -642,6 +694,8 @@ pub(super) struct Texts {
     /// The document's paragraph styles (`[Normal Paragraph Style]` first), each a name, its
     /// attributes (key 5) and the paragraph style it is based on (key 6, an index into these).
     para_sheets: Vec<Val>,
+    /// The unique names at their ATE sheet indices; duplicates are left unbound.
+    para_style_names: Vec<Option<String>>,
     frames: Vec<Val>,
     /// The paints characters take in place of their colours, by the name of the art style that
     /// gives each ([`Self::with_paints`]).
@@ -678,6 +732,35 @@ impl Texts {
             f.widths = page.widths(super::text::bare_name(&f.name)).cloned();
         }
         self
+    }
+
+    /// The unique named paragraph styles, with inherited attributes flattened at the same scale
+    /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
+    /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
+    /// leaves out. A duplicate name is not safely applicable.
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
+        self.para_sheets
+            .iter()
+            .zip(&self.para_style_names)
+            .filter_map(|(sheet, name)| {
+                let name = name.as_ref()?;
+                let style = para_style(&self.para(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0));
+                Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
+            })
+            .collect()
+    }
+
+    /// Omit definitions that exceed the catalog tab budget and keep affected text formatted locally.
+    fn bound_named_paragraph_tabs(&mut self, mut budget: usize) {
+        for index in 0..self.para_sheets.len() {
+            if self.para_style_names[index].is_none() {
+                continue;
+            }
+            let mut tabs = self.para(Some(&self.para_sheets[index])).tabs;
+            if spend_tabs(&mut tabs, &mut budget) {
+                self.para_style_names[index] = None;
+            }
+        }
     }
 
     /// The text document in the editing copy `data`, if it has one that can be read.
@@ -734,22 +817,26 @@ impl Texts {
         };
         let char_sheets = sheets("5");
         let para_sheets = sheets("6");
+        let para_style_names = paragraph_style_names(&para_sheets);
         let kinsoku_sets = kinsoku_sets(&doc);
         // Every path is there (looked up above), so the stories, defaults and frames move out of the
         // document without a copy.
         let mut doc = doc;
         let mut main = doc.take("1")?;
-        Some(Texts {
+        let mut texts = Texts {
             stories: main.take("1")?.into_list(),
             fonts,
             defaults: main.take("2")?,
             para_defaults: main.take("3").unwrap_or(Val::Dict(BTreeMap::new())),
             char_sheets,
             para_sheets,
+            para_style_names,
             frames: doc.take("0")?.take("8")?.take("0")?.into_list(),
             paints: HashMap::new(),
             kinsoku_sets,
-        })
+        };
+        texts.bound_named_paragraph_tabs(MAX_PARA_STYLE_TABS);
+        Some(texts)
     }
 
     /// Frame `i` of the document, if it is of a kind this reads.
@@ -904,6 +991,13 @@ impl Texts {
             _ => None,
         };
         Para {
+            style_name: run
+                .and_then(|style| style.get("6"))
+                .and_then(Val::num)
+                .filter(|i| i.is_finite() && i.fract() == 0.0 && *i >= 0.0)
+                .and_then(|i| self.para_style_names.get(i as usize))
+                .and_then(Clone::clone)
+                .filter(|name| name != NORMAL_PARA_STYLE),
             kinsoku: levels().find_map(|s| s.get("27").and_then(set).flatten()),
             kinsoku_custom: levels().find_map(|s| s.get("27").and_then(set)).is_some_and(|k| k.is_none()),
             kinsoku_type: choice("25").map(|v| match v {
@@ -1332,30 +1426,28 @@ impl Story {
         self.text.chars().all(|c| c.is_whitespace() || c == '\x03')
     }
 
+    /// The scale the text object made from frame `frame` takes from that frame's own matrix, before
+    /// the document's art scale ([`Self::node`] multiplies sizes and spacings by both), or `None`
+    /// when no text object is made from that frame.
+    pub(super) fn own_scale(&self, frame: usize) -> Option<f64> {
+        frame_turn(self.frames.get(frame)?, frame > 0).map(|(scale, _)| scale)
+    }
+
     /// [`Self::node`]; with `blank_frame`, a blank story in an area frame or on a path is made too.
     fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, blank_frame: bool) -> Option<Node> {
         let kind = self.frames.get(frame)?;
         let threaded = frame > 0;
+        let (scale, turn) = frame_turn(kind, threaded)?;
         let (scale, xf, kind) = match kind {
-            FrameKind::Point(m) => {
-                let (scale, turn) = turn_of(m).filter(|_| !threaded)?;
+            FrameKind::Point(_) => {
                 let (x, y) = self.place(template);
                 let at = to_doc * Point::new(x, y);
                 (scale, Affine::translate(at.to_vec2()) * turn, TextKind::Point)
             }
             // Turned area type keeps its turn: its lines run along the turned frame, which is kept
             // in the text's own space (the frame on the canvas turned back).
-            FrameKind::Area(s, _, m) => {
-                let (scale, turn) = turn_of(m)?;
-                (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) })
-            }
-            // The glyphs follow the path's tangent and grow by one scale: a frame matrix that also
-            // stretches or slants them isn't made from the text document (the page draws that type).
-            FrameKind::OnPath { segments, start, end, options, matrix } => {
-                let (scale, _) = turn_of(matrix).filter(|(_, turn)| {
-                    let [a, b, c, d, ..] = turn.as_coeffs();
-                    (a - d).abs() < 1e-6 && (b + c).abs() < 1e-6
-                })?;
+            FrameKind::Area(s, _, _) => (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) }),
+            FrameKind::OnPath { segments, start, end, options, .. } => {
                 let n = segments.len() as f64;
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
                 // full turn, see `TextKind::path_span`); an open one's end at its end is none, unless
@@ -1635,6 +1727,7 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
         // A right-to-left paragraph lays its text out from the right whatever letters it has
         // (" 120.5 mm " reads "mm 120.5"); without the key, from its first strong letter.
         direction: p.rtl.then_some(ParaDirection::RightToLeft),
+        style_name: p.style_name.clone(),
         justification: JustificationOptions {
             // Rounded, so the file's 1.2 is the default 120% exactly.
             auto_leading: p.auto_leading.map_or(JustificationOptions::default().auto_leading, |a| (a * 1e6).round() / 1e4),
@@ -1700,9 +1793,39 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
 
 /// How many document points one unit of the art is: `to_doc`'s scale, which carries the art's
 /// lengths onto the document (10 for a Large Canvas copy written at 1:10; see `ai::read`).
-fn art_scale(to_doc: Affine) -> f64 {
+pub(super) fn art_scale(to_doc: Affine) -> f64 {
     let [a, b, ..] = to_doc.as_coeffs();
     (a * a + b * b).sqrt().max(1e-9)
+}
+
+/// The own scale ([`Story::own_scale`]) each named paragraph style is flattened at, for the text
+/// objects the document keeps, each given with the own scale it was made at. A text object's
+/// paragraphs take its own scale, so a style whose linked type all shares one scale is defined at
+/// that scale, and its paragraphs match it. Where the linked type has several scales, the one the
+/// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
+/// left out (it is defined at scale 1).
+pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>) -> HashMap<String, f64> {
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
+    let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
+    for (scale, t) in objects {
+        let mut names: Vec<&'a str> = t.para_styles().filter_map(|p| p.style_name.as_deref()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let seen = tally.entry(name).or_default();
+            match seen.iter_mut().find(|(s, _)| same(*s, scale)) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((scale, 1)),
+            }
+        }
+    }
+    tally
+        .into_iter()
+        .filter_map(|(name, seen)| {
+            let (scale, _) = seen.into_iter().max_by(|(a, m), (b, n)| m.cmp(n).then(b.ln().abs().total_cmp(&a.ln().abs())))?;
+            Some((name.to_string(), scale))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1752,6 +1875,7 @@ mod tests {
             para_defaults: read(b"/33 1").unwrap(),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -1777,6 +1901,7 @@ mod tests {
             para_defaults: read(b"/7 1.2").unwrap(),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -1801,6 +1926,7 @@ mod tests {
             para_defaults: read(b"/10 6 /11 2 /12 2 /13 0 /14 36.0 /15 true").unwrap(),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -1820,6 +1946,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -1862,6 +1989,7 @@ mod tests {
             char_sheets: vec![],
             // [Normal Paragraph Style] has the Soft set; the second style has Force burasagari.
             para_sheets: vec![read(b"/5 << /27 1 >>").unwrap(), read(b"/5 << /24 2 /23 true >>").unwrap()],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![Some(Kinsoku::Hard), Some(Kinsoku::Soft), None],
@@ -1921,6 +2049,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -1957,6 +2086,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn named_paragraph_sheets_keep_names_associations_overrides_and_flattened_parents() {
+        let para_sheets = vec![
+            read(b"/0 (Normal, localized) /5 << /2 1 >>").unwrap(),
+            read(b"/0 (Heading) /5 << /1 2 >> /6 2").unwrap(),
+            read(b"/0 (Parent) /5 << /2 8 /30 << /0 [ << /0 10 >> ] >> >> /6 3").unwrap(),
+            read(b"/0 (Cycle) /5 << /5 3 >> /6 2").unwrap(),
+        ];
+        let texts = Texts {
+            stories: vec![],
+            fonts: vec![],
+            defaults: Val::Dict(BTreeMap::new()),
+            para_defaults: Val::Dict(BTreeMap::new()),
+            char_sheets: vec![],
+            para_sheets: para_sheets.clone(),
+            para_style_names: paragraph_style_names(&para_sheets),
+            frames: vec![],
+            paints: HashMap::new(),
+            kinsoku_sets: vec![],
+        };
+        let style = |run: &[u8]| para_style(&texts.para(Some(&read(run).unwrap())), 1.0);
+        let effective = style(b"/5 << /2 19 >> /6 1");
+        assert_eq!(effective.style_name.as_deref(), Some("Heading"));
+        assert_eq!((effective.left_indent, effective.first_line_indent, effective.space_after), (19.0, 2.0, 3.0));
+        assert_eq!(style(b"/5 << >> /6 0").style_name, None);
+        assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
+
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new());
+        let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
+        assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
+        assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
+        assert_eq!(heading.attrs.get("space_after"), Some(&serde_json::json!(3.0)));
+        assert_eq!(defs.first().map(|def| def.name.as_str()), Some(NORMAL_PARA_STYLE));
+        assert_eq!(defs.len(), 4);
+
+        let mut texts = texts;
+        texts.bound_named_paragraph_tabs(1);
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new()).into_iter().map(|def| def.name).collect();
+        assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
+        let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
+        assert!(parent.style_name.is_none());
+        assert_eq!(parent.tabs.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_paragraph_style_names_are_not_bound() {
+        let sheets = vec![
+            read(b"/0 (Normal)").unwrap(),
+            read(b"/0 (Shared) /5 << /2 4 >>").unwrap(),
+            read(b"/0 (Shared) /5 << /2 9 >>").unwrap(),
+            read(b"/0 ([Normal Paragraph Style])").unwrap(),
+            read(format!("/0 ({})", "x".repeat(MAX_PARA_STYLE_NAME_BYTES + 1)).as_bytes()).unwrap(),
+        ];
+        let names = paragraph_style_names(&sheets);
+        assert_eq!(names[0].as_deref(), Some(NORMAL_PARA_STYLE));
+        assert!(names[1..].iter().all(Option::is_none));
+    }
+
     /// A story's paragraphs take at most [`MAX_STORY_TABS`] tab stops in all (a paragraph style's
     /// are copied into each paragraph): those past it take the default stops, and the story says so.
     #[test]
@@ -1989,6 +2176,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2038,6 +2226,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: cases.iter().map(|c| frame(c)).collect(),
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2057,6 +2246,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Block) /6 << /35 3 >>").unwrap()],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2082,6 +2272,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Rotated) /6 << /35 2 >>").unwrap()],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2118,6 +2309,7 @@ mod tests {
                 read(b"/0 (Spaced) /5 1 /6 << /50 500.0 >>").unwrap(),
             ],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2156,6 +2348,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![read(b"/0 ([Normal Character Style]) /6 << >>").unwrap(), read(b"/0 (Rounded) /6 << /61 1 /62 1 >>").unwrap()],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2199,6 +2392,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2302,6 +2496,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![read(b"/0 << /0 [ 0 0 ] /2 << /0 0 >> >>").unwrap()],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2370,6 +2565,7 @@ mod tests {
             para_defaults: read(b"/33 1").unwrap(),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -2425,6 +2621,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
             paints: HashMap::new(),
             kinsoku_sets: vec![],
@@ -3112,6 +3309,7 @@ mod tests {
             para_defaults: Val::Dict(BTreeMap::new()),
             char_sheets: vec![],
             para_sheets: vec![],
+            para_style_names: vec![],
             frames: vec![read(doc.as_bytes()).unwrap()],
             paints: HashMap::new(),
             kinsoku_sets: vec![],

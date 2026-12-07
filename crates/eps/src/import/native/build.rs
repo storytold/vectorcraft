@@ -566,7 +566,11 @@ pub(super) fn build_weighing(
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
     let bound = [&bound_text, &bound_visible];
-    let typed = settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    let ai::TypedSettled { put_back: typed, retyped, .. } =
+        settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    // A live envelope's type is the text object it took the place of, under an id of its own.
+    let made_ids: std::collections::HashMap<NodeId, (u32, usize)> = made.iter().map(|(story, frame, id)| (*id, (*story, *frame))).collect();
+    made.extend(retyped.into_iter().filter_map(|(old, new)| made_ids.get(&old).map(|(story, frame)| (*story, *frame, new))));
     // Each live envelope of type's place among the envelopes of type, by its id.
     let places: Vec<(NodeId, usize)> = typed.iter().map(|(place, id, _)| (*id, *place)).collect();
     // The live envelopes and what takes the place of each again, when the layers with them don't
@@ -660,6 +664,19 @@ pub(super) fn build_weighing(
     }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
+    }
+    if let Some(texts) = texts {
+        // The text objects made from the text document that the document still holds, with the
+        // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
+        // paragraph style.
+        let story_of: std::collections::HashMap<u32, &Story> =
+            infos.iter().zip(&stories).filter_map(|(i, s)| Some((i.story?, s.as_deref()?))).collect();
+        let kept = made.iter().filter_map(|(story, frame, id)| {
+            let NodeKind::Text(t) = &doc.node(*id)?.kind else { return None };
+            Some((story_of.get(story)?.own_scale(*frame)?, &**t))
+        });
+        let own_scales = crate::import::ate::linked_own_scales(kept);
+        doc.para_styles = texts.paragraph_style_defs(crate::import::ate::art_scale(to_doc), &own_scales).into();
     }
     Ok((doc, notes))
 }
@@ -819,9 +836,10 @@ fn bound_slots(
 /// anchors. Before that, the envelopes of type open live where they draw as their drawn art, with
 /// the type of their text slots (made type, one text object for the slot, not threaded, bound to
 /// no text variable and no visibility variable, `bound`'s second set, and no wrap object); the
-/// others keep their drawn art, with a note. Returns each live envelope of type's place among the
-/// envelopes of type (in the order they were read) and id, with what takes its place again (its
-/// hidden type, then its drawn art).
+/// others keep their drawn art, with a note. Returns what the envelopes of type did: each live one's
+/// place among them (in the order they were read) and id, with what takes its place again (its
+/// hidden type, then its drawn art), and each hidden text object a live one's type took the place
+/// of, with the id of that type.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
@@ -830,7 +848,7 @@ fn settle_warped_type(
     bound: [&BTreeSet<NodeId>; 2],
     restyled: &mut Vec<Rect>,
     notes: &mut Vec<String>,
-) -> Result<Vec<(usize, NodeId, Vec<Node>)>, String> {
+) -> Result<ai::TypedSettled, String> {
     let [bound_text, bound_visible] = bound;
     let made = |slot| match filled.get(&slot).map(|f| f.text.as_slice()).filter(|_| !bound_text.contains(&slot)) {
         Some(&[one]) => Some(one),
@@ -860,7 +878,7 @@ fn settle_warped_type(
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
         resolve_text_wrap(doc)?;
     }
-    Ok(typed.put_back)
+    Ok(typed)
 }
 
 /// Most anchors copied into the wrap shapes of a file's area type ([`vectorcraft_doc::text::wrap_work`]).

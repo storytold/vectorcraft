@@ -11,7 +11,8 @@
 //! (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
 //! files they name, clipped by their clip boundaries. Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
-//! them. What can't come in is listed in the warnings.
+//! them. External references draw the drawings they name ([`import_with`]). What can't come in is
+//! listed in the warnings.
 //!
 //! - `reader`: what the import uses of the drawing `craft_dxf::model` reads: header, tables,
 //!   blocks and layouts.
@@ -19,20 +20,23 @@
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
-//! - `acis`: a region's solid-modeler data as its outline.
 //! - `build`: items to the document.
+//! - `xref`: the drawings external references name.
+//!
+//! A region's solid-modeler data becomes its outline in `craft_dxf::acis`.
 
-mod acis;
 mod build;
 mod curve;
 mod entity;
 mod hatch;
 mod reader;
 mod text;
+mod xref;
 
 use vectorcraft_doc::{Document, Unit};
 
 pub use reader::BINARY_SENTINEL;
+pub use xref::{MAX_XREF_BYTES, MAX_XREF_FILES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs};
 
 use crate::{DxfVersion, INSUNITS, SCALE_RANGE};
 
@@ -59,11 +63,24 @@ pub struct ImportOptions {
     pub center: bool,
     /// All art on one layer.
     pub merge_layers: bool,
+    /// The drawing to read for an external reference, by the reference's name (any case; a
+    /// nested one's with its parents': `Plan|Doors`), instead of the path it names.
+    pub xref_paths: Vec<(String, String)>,
 }
 
 impl Default for ImportOptions {
     fn default() -> Self {
-        Self { layout: None, fit: false, fit_to: FIT_TO, unit: None, scale: None, scale_lineweights: false, center: true, merge_layers: false }
+        Self {
+            layout: None,
+            fit: false,
+            fit_to: FIT_TO,
+            unit: None,
+            scale: None,
+            scale_lineweights: false,
+            center: true,
+            merge_layers: false,
+            xref_paths: vec![],
+        }
     }
 }
 
@@ -73,6 +90,12 @@ pub struct Imported {
     pub document: Document,
     /// What was approximated or left out.
     pub warnings: Vec<String>,
+    /// The external references left out because their drawings weren't found, were too large or
+    /// couldn't be read.
+    pub missing_xrefs: Vec<Xref>,
+    /// The names of the external references whose drawings were read (a nested one's with its
+    /// parents': `Plan|Doors`), each with the path of the file read.
+    pub read_xrefs: Vec<(String, String)>,
 }
 
 /// What a drawing holds, for the import options.
@@ -87,6 +110,9 @@ pub struct DxfInfo {
     pub layouts: Vec<String>,
     /// The layer table's layers.
     pub layers: Vec<String>,
+    /// The external references, by name, with the path each names (empty when it names none);
+    /// overlays included.
+    pub xrefs: Vec<Xref>,
     /// The default ratio: 1 `unit` = `scale` drawing units.
     pub unit: Unit,
     pub scale: f64,
@@ -203,13 +229,20 @@ pub fn info(bytes: &[u8]) -> Result<DxfInfo, String> {
         units: units_name(h.insunits).into(),
         layouts: d.layouts.iter().map(|l| l.name.clone()).collect(),
         layers: d.layers.iter().map(|l| l.name.clone()).collect(),
+        xrefs: xref::named(&d).into_iter().map(|(_, name, path, _)| Xref { name, path: path.unwrap_or_default() }).collect(),
         unit,
         scale,
     })
 }
 
-/// Import a DXF or DWG drawing with `o`.
+/// Import a DXF or DWG drawing with `o`; its external references are left out as not found.
 pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
+    import_with(bytes, o, &Xrefs::none())
+}
+
+/// Import a DXF or DWG drawing with `o`, reading the drawings its external references name
+/// through `x`.
+pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imported, String> {
     let (w, h) = o.fit_to;
     if !(w > 0.0 && h > 0.0 && w.max(h) <= build::MAX_EXTENT) {
         return Err(format!("the artboard to fit must be a positive size up to {} pt", build::MAX_EXTENT));
@@ -219,11 +252,19 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
     {
         return Err(format!("scale must be a number from {} to {}, not {s}", SCALE_RANGE.start(), SCALE_RANGE.end()));
     }
-    let (tags, notes) = tags(bytes)?;
-    let d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
+    let (tags, mut notes) = tags(bytes)?;
+    let mut d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
     if d.sections == 0 {
         return Err("not a DXF drawing".into());
     }
+    let mut loader = xref::Loader::new(o, x);
+    loader.load(xref::named(&d), None, x.path, "", 0);
+    let xref::Loader { files, missing, warnings: xref_notes, .. } = loader;
+    let read_xrefs = files.iter().map(|f| (f.name.clone(), f.path.clone())).collect();
+    let drawings = files.iter().map(|f| reader::Drawing::read(craft_dxf::model::Document::read(&f.tags))).collect();
+    xref::attach(&mut d, &files, drawings);
+    notes.extend(xref_notes);
+    notes.extend(files.iter().flat_map(|f| f.notes.iter().cloned()));
     let layout = match &o.layout {
         None => d.layouts.first(),
         Some(name) => d.layout(name),
@@ -242,7 +283,7 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
     document.units = if o.fit { unit } else { o.unit.unwrap_or(unit) };
     warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
-    Ok(Imported { document, warnings })
+    Ok(Imported { document, warnings, missing_xrefs: missing, read_xrefs })
 }
 
 #[cfg(test)]
@@ -253,3 +294,5 @@ mod tests_dwg;
 mod tests_image;
 #[cfg(test)]
 mod tests_region;
+#[cfg(test)]
+mod tests_xref;

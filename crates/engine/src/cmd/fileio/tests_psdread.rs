@@ -1106,9 +1106,19 @@ fn update_links_follows_the_clipping_path_of_a_distorted_psd() {
 /// by Perspective Distort or Free Distort and for one that is not.
 #[test]
 fn update_links_after_reopening_from_the_preview_replaces_the_files_clipping_path() {
-    let big = |resources: &[u8]| psd(1, 3, (400, 200), 8, 3, &[], resources, &[], &raw(&[&[255; 80000], &[0; 80000], &[0; 80000]]));
-    for distorted in [false, true] {
-        let dir = vectorcraft_testkit::TempDir::new(if distorted { "psd-preview-distorted" } else { "psd-preview" });
+    for (distorted, spots) in [(false, false), (true, false), (false, true), (true, true)] {
+        let big = |clip: &[u8]| {
+            let mut resources = clip.to_vec();
+            let red = vec![255; 80_000];
+            let zero = vec![0; 80_000];
+            let mut planes = vec![red.as_slice(), zero.as_slice(), zero.as_slice()];
+            if spots {
+                resources.extend(spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue"));
+                planes.extend([zero.as_slice(), red.as_slice(), zero.as_slice()]);
+            }
+            psd(1, planes.len() as u16, (400, 200), 8, 3, &[], &resources, &[], &raw(&planes))
+        };
+        let dir = vectorcraft_testkit::TempDir::new("psd-preview-clip");
         let cut = write_file(&dir, "cut.psd", &big(&triangle_resources()));
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
@@ -1119,6 +1129,8 @@ fn update_links_after_reopening_from_the_preview_replaces_the_files_clipping_pat
             s.execute("object.distort", &json!({"corners": [[0, 0], [400, 30], [360, 200], [20, 180]]})).unwrap();
         }
         let node = |s: &Session| s.doc().unwrap().doc.node(image).unwrap().clone();
+        let NodeKind::Image(im) = &node(&s).kind else { panic!("an image") };
+        assert_eq!(s.doc().unwrap().doc.images[&im.key].is_psd_separated(), spots);
         let corners = node(&s).image_corners().unwrap();
         let doc_path = dir.join("poster.vectorcraft").to_string_lossy().into_owned();
         s.execute("document.save", &json!({"path": doc_path})).unwrap();
@@ -1138,7 +1150,7 @@ fn update_links_after_reopening_from_the_preview_replaces_the_files_clipping_pat
         let (anchors, even_odd, held) = clip_group(&s.doc().unwrap().doc, group);
         let near =
             anchors.len() == squared.len() && anchors.iter().zip(&squared).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
-        assert!(near && even_odd && held == image, "distorted: {distorted}: {anchors:?} vs {squared:?}");
+        assert!(near && even_odd && held == image, "distorted: {distorted}, spots: {spots}: {anchors:?} vs {squared:?}");
         assert_eq!(node(&s).image_corners().unwrap(), corners);
     }
 }
