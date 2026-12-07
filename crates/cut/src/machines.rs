@@ -5,8 +5,9 @@
 //! Apache-2.0), which gives the source of each value. For the Graphtec machines that table gives the
 //! widest media each one loads ([`Machine::media_load_mm`]), and the widest cut
 //! ([`Machine::media_width_mm`]) comes from Graphtec's specifications (CE7000 User Manual, Main
-//! Specifications, "Max. Cut Area"; CE6000 series datasheet, "Maximum cutting area"). No row has
-//! been checked on the machine itself ([`Machine::verified`]).
+//! Specifications, "Max. Cut Area"; CE6000 series datasheet, "Maximum cutting area"). The GCC rows
+//! take their cutting widths from GCC's product pages ([`crate::gcc`]). No row has been checked on
+//! the machine itself ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
@@ -163,6 +164,27 @@ const fn graphtec(id: &'static str, name: &'static str, width: f64, loads: f64) 
     }
 }
 
+const GCC_NOTES: &str = "HP-GL at 40 steps to the millimeter. Force, speed and blade offset are set on the machine's panel. Which USB product id the model reports is not known.";
+
+/// A GCC cutting plotter whose cutting width is `width` mm.
+const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
+    Machine {
+        id,
+        name,
+        languages: HPGL,
+        media_width_mm: Some(width),
+        media_load_mm: None,
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE_PEN,
+        usb: None,
+        verified: false,
+        notes: GCC_NOTES,
+    }
+}
+
 /// A Silhouette cutter.
 #[allow(clippy::too_many_arguments)]
 const fn silhouette(
@@ -194,7 +216,7 @@ const fn silhouette(
 }
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 21] = [
+pub static MACHINES: [Machine; 43] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
@@ -244,4 +266,27 @@ pub static MACHINES: [Machine; 21] = [
     silhouette("silhouette-cameo-4-pro", "Silhouette CAMEO 4 Pro", CAMEO4, 600.0, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1139),
     silhouette("silhouette-cameo-5", "Silhouette CAMEO 5", CAMEO4, 330.2, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1140),
     silhouette("silhouette-cameo-5-plus", "Silhouette CAMEO 5 Plus", CAMEO4, 372.0, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1141),
+    gcc("gcc-expert-ii-24", "GCC Expert II 24", 600.0),
+    gcc("gcc-expert-ii-24-lx", "GCC Expert II 24 LX", 600.0),
+    gcc("gcc-expert-ii-52", "GCC Expert II 52", 1320.0),
+    gcc("gcc-expert-ii-52-lx", "GCC Expert II 52 LX", 1320.0),
+    gcc("gcc-jaguar-v-61", "GCC Jaguar V 61", 610.0),
+    gcc("gcc-jaguar-v-61-lx", "GCC Jaguar V 61 LX", 610.0),
+    gcc("gcc-jaguar-v-101", "GCC Jaguar V 101", 1016.0),
+    gcc("gcc-jaguar-v-101-lx", "GCC Jaguar V 101 LX", 1016.0),
+    gcc("gcc-jaguar-v-132", "GCC Jaguar V 132", 1320.0),
+    gcc("gcc-jaguar-v-132-lx", "GCC Jaguar V 132 LX", 1320.0),
+    gcc("gcc-jaguar-v-163", "GCC Jaguar V 163", 1627.0),
+    gcc("gcc-jaguar-v-163-lx", "GCC Jaguar V 163 LX", 1627.0),
+    gcc("gcc-jaguar-v-183-lx", "GCC Jaguar V 183 LX", 1830.0),
+    gcc("gcc-jaguar-vi-61", "GCC Jaguar VI 61", 618.0),
+    gcc("gcc-jaguar-vi-101", "GCC Jaguar VI 101", 1018.0),
+    gcc("gcc-jaguar-vi-137", "GCC Jaguar VI 137", 1380.0),
+    gcc("gcc-jaguar-vi-163", "GCC Jaguar VI 163", 1633.0),
+    gcc("gcc-jaguar-vi-183", "GCC Jaguar VI 183", 1838.0),
+    gcc("gcc-rx-ii-61", "GCC RX II 61", 610.0),
+    // The product page's table gives 1010 mm and GCC's catalog 1016 mm: the narrower is kept.
+    gcc("gcc-rx-ii-101s", "GCC RX II 101S", 1010.0),
+    gcc("gcc-rx-ii-132s", "GCC RX II 132S", 1320.0),
+    gcc("gcc-rx-ii-183s", "GCC RX II 183S", 1830.0),
 ];
