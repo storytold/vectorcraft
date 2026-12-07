@@ -253,17 +253,37 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
     };
     let turns_back = match el {
         PathEl::CurveTo(p1, p2, p3) => {
-            let (a, b, c) = ((p1 - from).dot(along), (p2 - p1).dot(along), (p3 - p2).dot(along));
+            // Each step along the line, with the size of the rounding error in it: the exact
+            // errors of the subtraction, the two products and their sum, taken with error-free
+            // transformations, so a step computed exactly carries none.
+            let two_sum = |x: f64, y: f64| {
+                let s = x + y;
+                let t = s - x;
+                (s, (x - (s - t)) + (y - t))
+            };
+            let step = |p: Point, q: Point| {
+                let (dx, ex) = two_sum(q.x, -p.x);
+                let (dy, ey) = two_sum(q.y, -p.y);
+                let (px, py) = (dx * along.x, dy * along.y);
+                let (s, es) = two_sum(px, py);
+                let error = dx.mul_add(along.x, -px) + dy.mul_add(along.y, -py) + es + ex * along.x + ey * along.y;
+                (s, error.abs() * (1.0 + 8.0 * f64::EPSILON))
+            };
+            let ((a, da), (b, db), (c, dc)) = (step(from, p1), step(p1, p2), step(p2, p3));
             // Scaled by a power of two near the largest step, which loses no digits, so the
             // squares neither overflow nor underflow. Two factors keep each one in range.
             let e = a.abs().max(b.abs()).max(c.abs()).log2().round();
             let e = if e.is_finite() { e as i32 } else { 0 };
             let (f, g) = (2.0_f64.powi(-e / 2), 2.0_f64.powi(-e - -e / 2));
             let (a, b, c) = (a * f * g, b * f * g, c * f * g);
+            let (da, db, dc) = (da * f * g, db * f * g, dc * f * g);
             // b² - ac with fused multiply-adds, so products that round to the same value are
-            // still told apart.
+            // still told apart. A curve counts as never turning back only when b² - ac lies below
+            // zero by more than the errors in the steps could make up. Steps computed exactly
+            // leave no such margin, and b² - ac = 0 is then a pause.
             let ac = a * c;
-            b.mul_add(b, -ac) - a.mul_add(c, -ac) > 0.0
+            let bound = (2.0 * b.abs() + db) * db + a.abs() * dc + c.abs() * da + da * dc;
+            b.mul_add(b, -ac) - a.mul_add(c, -ac) > -bound
         }
         PathEl::QuadTo(..) | PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => true,
     };

@@ -254,6 +254,30 @@ fn a_straight_curve_keeps_a_turn_back_that_barely_clears_a_pause() {
 }
 
 #[test]
+fn a_straight_diagonal_curve_keeps_a_turn_back_that_rounding_hides_from_its_steps() {
+    // Its steps give b² just over ac, by less than the rounding of the steps themselves: it runs
+    // back about 2,400 pt between its ends.
+    let x = [-1.2379400392853803e27, 2.2437663212047517e27, -3.6364488654008046e27, 6.294581227533023e27];
+    let mut cubic = BezPath::new();
+    cubic.move_to((x[0], x[0]));
+    cubic.curve_to((x[1], x[1]), (x[2], x[2]), (x[3], x[3]));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].len() > 2, "{lines:?}");
+}
+
+#[test]
+fn a_straight_curve_whose_exact_steps_only_pause_stays_one_line() {
+    // Its steps give b² equal to ac exactly, so it pauses without turning back; the rounded roots
+    // of its speed land 0.875 pt apart in reverse order.
+    let k = 2.0_f64.powi(55);
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((k, 0.0), (-33.0 * k, 0.0), (1123.0 * k, 0.0));
+    assert_eq!(collect::flatten(&cubic, 1.0, 2), Ok(vec![vec![Point::new(0.0, 0.0), Point::new(1123.0 * k, 0.0)]]));
+}
+
+#[test]
 fn a_straight_diagonal_curve_that_runs_out_and_back_keeps_its_turn() {
     // Both control points lie on the line, but the rounded direction puts them about 512 pt off it,
     // half a rounding step at this size.
