@@ -73,7 +73,7 @@ impl FontDb {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let faces = self.catalog.styles(family);
+            let faces = self.catalog().styles(family);
             let off = |f: &craft::font_catalog::FaceInfo| (f.italic, (f.weight - 400.0).abs());
             let nearest = faces.iter().min_by(|a, b| {
                 let ((ai, aw), (bi, bw)) = (off(a), off(b));
@@ -89,7 +89,7 @@ impl FontDb {
 
     /// Is `family` an installed family's own name (any ASCII case)?
     fn is_installed(&self, family: &str) -> bool {
-        self.catalog.family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
+        self.catalog().family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
     }
 
     /// The family's own name and the style for a name given in a document: any of a family's
@@ -124,7 +124,7 @@ impl FontDb {
             self.read_faces().iter().flat_map(|f| Alias::of(&f.family, &f.style, &f.keys)).filter(|(k, _)| *k == key).map(|(_, a)| a).collect();
         // The installed face the name gives: by a family name in its family, by a legacy family
         // name with its legacy style, by a full or PostScript name whatever the style.
-        let installed = self.catalog.resolve(family, style);
+        let installed = self.catalog().resolve(family, style);
         let ns = norm(style);
         // A family and style split from a PostScript name by an importer that didn't have the font
         // (`Honoka-Mincho` → Honoka, Mincho): once it is installed, the face of that PostScript
@@ -147,7 +147,7 @@ impl FontDb {
         if let Some(a) = found.iter().find(|a| a.style.is_none()) {
             return (a.family.clone(), style.to_string());
         }
-        if let Some(installed_family) = self.catalog.family(family) {
+        if let Some(installed_family) = self.catalog().family(family) {
             return (installed_family, style.to_string());
         }
         if let Some(a) = found.iter().find(|a| a.paired.as_ref().is_some_and(|p| *p == ns) || a.paired.is_none()) {
@@ -278,7 +278,7 @@ impl FontDb {
         let key = norm(name);
         let mut families: Vec<String> = vec![first.family.clone()];
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        for f in self.catalog.faces().iter().filter(named) {
+        for f in self.catalog().faces().iter().filter(named) {
             if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
                 families.push(f.family.clone());
             }
@@ -303,13 +303,14 @@ impl FontDb {
     /// The cataloged face of PostScript name `name`: an installed face before a bundled face of another family with the
     /// same name, as the installed faces alone answered before the bundled ones were cataloged.
     fn cataloged_postscript(&self, name: &str) -> Option<FaceInfo> {
-        let face = self.catalog.by_postscript_name(name)?;
+        let catalog = self.catalog();
+        let face = catalog.by_postscript_name(name)?;
         if face.source != Source::Bundled {
             return Some(face);
         }
         let key = norm(name);
         let named = |f: &&FaceInfo| f.source != Source::Bundled && f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        Some(self.catalog.faces().iter().find(named).cloned().unwrap_or(face))
+        Some(catalog.faces().iter().find(named).cloned().unwrap_or(face))
     }
 
     /// Load the files of the installed `family`, every cataloged version of its faces included,
@@ -317,8 +318,9 @@ impl FontDb {
     /// thread meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_cataloged(&self, family: &str) -> bool {
-        let faces = self.catalog.styles(family);
-        let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| self.catalog.versions(f)).filter_map(|f| f.path).collect();
+        let catalog = self.catalog();
+        let faces = catalog.styles(family);
+        let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
         paths.sort();
         paths.dedup();
         let files = paths.into_iter().flat_map(|p| font_files(&p).into_iter().map(move |data| (data, Some(p.clone()))));
@@ -403,7 +405,7 @@ impl FontDb {
     #[cfg(not(target_arch = "wasm32"))]
     fn is_cataloged(&self, family: &str, style: &str) -> bool {
         let ns = norm(style);
-        self.catalog.styles(family).iter().any(|f| norm(&f.style) == ns)
+        self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
     }
 
     /// The loaded face with [`FontFace::id`] `id` (the face a laid-out glyph came from), an
@@ -680,7 +682,7 @@ impl FontDb {
             }
             sys.file_searches += 1;
         }
-        let mut paths: Vec<PathBuf> = self.catalog.faces().iter().filter_map(|f| f.path.clone()).collect();
+        let mut paths: Vec<PathBuf> = self.catalog().faces().iter().filter_map(|f| f.path.clone()).collect();
         paths.sort();
         paths.dedup();
         for p in paths {

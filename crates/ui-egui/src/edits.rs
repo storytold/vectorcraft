@@ -217,8 +217,10 @@ fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason)
 
 /// Ends the undo scopes of the gestures whose component went away while they ran
 /// (`FrameOutput::removed_gestures`), whose `Cancel` never comes: what they applied stays, as one
-/// step, as a removed preview keeps what it showed.
+/// step, as a removed preview keeps what it showed. The Gradient panel's Location field stops tracking the stop of a
+/// removed gesture.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    crate::panels::gradient::end_removed_location_scrub(app, removed);
     for id in removed {
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);

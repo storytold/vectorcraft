@@ -180,7 +180,8 @@ mod system {
             let sockets = local_sockets();
             // A local PPD describes a local queue. With a remote scheduler the job goes to that server's queue,
             // so its sizes come from the server.
-            if scheduler_is_local(named.as_deref(), &sockets, real_path) {
+            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+            if named_scheduler_is_local(named.as_deref(), port, |s| std::path::Path::new(s).exists(), &sockets, real_path) {
                 const PPD_CAP: u64 = 16 << 20;
                 let mut bytes = Vec::new();
                 let read = std::fs::File::open(format!("/etc/cups/ppd/{printer}.ppd")).and_then(|f| f.take(PPD_CAP).read_to_end(&mut bytes));
@@ -199,7 +200,6 @@ mod system {
                 return papers;
             }
             // A queue whose server has no PPD either: its IPP `media-supported` attribute, from the scheduler CUPS uses.
-            let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
             let server = ipp_server(named, |s| std::path::Path::new(s).exists(), real_path);
             let Some(uri) = vectorcraft_ui_egui::print::ipp_queue_uri(server.as_deref(), port, printer) else { return papers };
             use std::io::Write as _;
@@ -286,10 +286,19 @@ mod system {
         }
     }
     /// The scheduler CUPS clients use: `CUPS_SERVER`, else the `ServerName` of `~/.cups/client.conf` or
-    /// `/etc/cups/client.conf`; `None` for the local default. macOS does not read `ServerName`
+    /// `/etc/cups/client.conf`; `None` when none is named, where CUPS uses its domain socket when one exists and
+    /// `localhost` on `IPP_PORT` otherwise ([`named_scheduler_is_local`] resolves that case). macOS does not read `ServerName`
     /// (https://openprinting.github.io/cups/doc/man-client.conf.html), so there only `CUPS_SERVER` counts.
+    /// A server named without a port gets the one `IPP_PORT` sets, so `localhost` with `IPP_PORT=8631` is a second
+    /// scheduler rather than the local one.
     #[cfg(not(windows))]
     fn cups_server() -> Option<String> {
+        let port = vectorcraft_ui_egui::print::ipp_port(std::env::var("IPP_PORT").ok().as_deref());
+        named_cups_server().map(|server| vectorcraft_ui_egui::print::server_with_ipp_port(&server, port))
+    }
+    /// The scheduler `cups_server` names, as written.
+    #[cfg(not(windows))]
+    fn named_cups_server() -> Option<String> {
         if let Some(server) = std::env::var("CUPS_SERVER").ok().filter(|s| !s.trim().is_empty()) {
             return Some(server.trim().to_string());
         }
@@ -304,8 +313,26 @@ mod system {
             client_conf_server_name(&text)
         })
     }
+    /// Whether the scheduler CUPS uses runs on this machine, given the server `cups_server` names, the `IPP_PORT`
+    /// port, whether a path exists, the local scheduler's domain `sockets` and a socket path's real path. With no
+    /// server named, CUPS uses its domain socket when one exists, which is local, and otherwise `localhost` on the
+    /// `IPP_PORT` port, which is local only on port 631.
+    #[cfg(not(windows))]
+    pub(super) fn named_scheduler_is_local(
+        named: Option<&str>,
+        port: Option<u16>,
+        exists: impl Fn(&str) -> bool,
+        sockets: &[String],
+        resolve: impl Fn(&str) -> Option<String>,
+    ) -> bool {
+        match named {
+            Some(server) => scheduler_is_local(Some(server), sockets, resolve),
+            None if CUPS_SOCKETS.iter().any(|s| exists(s)) => true,
+            None => scheduler_is_local(Some(&vectorcraft_ui_egui::print::server_with_ipp_port("localhost", port)), sockets, resolve),
+        }
+    }
     /// Whether a scheduler named by `cups_server` runs on this machine: none named, one of the local scheduler's domain
-    /// `sockets`, or `localhost`, `127.0.0.1` or `::1` with no port or port 631, each with an optional `/version=` suffix.
+    /// `sockets`, or `localhost`, `127.0.0.1` or `[::1]` with no port or port 631, each with an optional `/version=` suffix.
     /// A loopback name on another port, or another socket path, is a second scheduler, whose queues the local PPD folder
     /// does not describe. `resolve` gives a socket path's real path, so a link to one of `sockets` counts as that socket.
     #[cfg(not(windows))]
@@ -320,6 +347,10 @@ mod system {
             rest.split_once(']').map_or((rest, None), |(host, after)| (host, after.strip_prefix(':')))
         } else if server.matches(':').count() == 1 {
             server.split_once(':').map_or((server, None), |(host, port)| (host, Some(port)))
+        } else if let Some((host, port)) = server.rsplit_once(':').filter(|(_, port)| port.starts_with(|c: char| c.is_ascii_digit())) {
+            // CUPS (`cupsSetServer`) reads the digits after the last `:` of an unbracketed name as its port, so `::1` is
+            // host `:` on port 1.
+            (host, Some(port))
         } else {
             (server, None)
         };
@@ -428,20 +459,81 @@ mod system {
         #[cfg(target_os = "macos")]
         {
             let _ = printer;
-            Command::new("open")
-                .arg("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension")
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            let mut open = Command::new("open");
+            open.arg("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension");
+            start_first([open]).map(drop).map_err(|e| e.to_string())
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            if Command::new("system-config-printer").spawn().is_ok() {
-                return Ok(());
-            }
-            let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
-            Command::new("xdg-open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+            start_first(setup_commands(printer)).map(drop).map_err(|e| e.to_string())
         }
+    }
+
+    /// The commands [`setup`] tries in order on Linux and the BSDs: the printer settings app, then the
+    /// CUPS web page for `printer` (or the printer list) in the browser.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(super) fn setup_commands(printer: Option<&str>) -> [Command; 2] {
+        let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
+        let mut open = Command::new("xdg-open");
+        open.arg(url);
+        [Command::new("system-config-printer"), open]
+    }
+
+    /// Starts the first of `commands` that starts, through [`crate::host_services::spawn_detached`], so
+    /// it is reaped when it ends. Returns the last error when none starts.
+    #[cfg(not(windows))]
+    pub(super) fn start_first(commands: impl IntoIterator<Item = Command>) -> std::io::Result<Option<crate::host_services::Reaper>> {
+        let mut last = std::io::Error::other("no command to start");
+        for mut c in commands {
+            match crate::host_services::spawn_detached(&mut c) {
+                Ok(reaper) => return Ok(reaper),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+/// Linux keeps `/proc/<pid>` in state `Z` for a process that ended until its parent waits for it.
+#[cfg(all(test, target_os = "linux"))]
+mod setup_tests {
+    use super::system::{setup_commands, start_first};
+    use std::process::Command;
+
+    #[test]
+    fn printer_setup_tries_the_settings_app_then_the_cups_page() {
+        let [app, page] = setup_commands(Some("Office Laser"));
+        assert_eq!(app.get_program(), "system-config-printer");
+        assert_eq!(app.get_args().count(), 0);
+        assert_eq!(page.get_program(), "xdg-open");
+        assert_eq!(page.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/Office Laser"]);
+        let [_, list] = setup_commands(None);
+        assert_eq!(list.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/"]);
+    }
+
+    #[test]
+    fn the_settings_fallback_is_reaped_once_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut fallback = Command::new("sh");
+        fallback.arg("-c").arg("echo $$ > \"$1\"; exit 3").arg("sh").arg(&pid_file);
+        let reaper = start_first([Command::new("vectorcraft-no-such-program"), fallback]).unwrap().expect("a reaper on Linux");
+        let status = reaper.join().unwrap().unwrap();
+        assert_eq!(status.code(), Some(3), "the fallback ran after the missing program");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "the process wrote its pid");
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').next().map(str::to_string)));
+        assert_ne!(state.as_deref(), Some("Z"), "process {pid} is still a zombie");
+    }
+
+    #[test]
+    fn with_no_command_starting_the_last_error_is_returned() {
+        // A missing program fails with NotFound; a directory fails with PermissionDenied.
+        let err = start_first([Command::new("vectorcraft-no-such-program"), Command::new("/")]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
 
@@ -646,7 +738,21 @@ mod turn_tests {
 
 #[cfg(all(test, not(windows)))]
 mod client_conf_tests {
-    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, scheduler_is_local};
+    use super::system::{client_conf_server_name, cupsd_listen_sockets, ipp_server, named_scheduler_is_local, scheduler_is_local};
+
+    #[test]
+    fn with_no_server_named_the_implicit_scheduler_decides_locality() {
+        let none = |_: &str| false;
+        let socket = |s: &str| s == "/run/cups/cups.sock";
+        let real = |_: &str| None;
+        let own = cupsd_listen_sockets("");
+        assert!(!named_scheduler_is_local(None, Some(8631), none, &own, real), "localhost:8631 is a second scheduler");
+        assert!(named_scheduler_is_local(None, Some(631), none, &own, real));
+        assert!(named_scheduler_is_local(None, None, none, &own, real));
+        assert!(named_scheduler_is_local(None, Some(8631), socket, &own, real), "CUPS's socket is the local scheduler");
+        assert!(!named_scheduler_is_local(Some("print.example.com"), None, socket, &own, real));
+        assert!(named_scheduler_is_local(Some("localhost:631"), Some(8631), none, &own, real));
+    }
 
     #[test]
     fn the_ipp_lookup_asks_a_socket_scheduler_only_when_it_is_cups_own() {
@@ -700,7 +806,6 @@ mod client_conf_tests {
             Some("LocalHost:631"),
             Some("localhost:631"),
             Some("127.0.0.1:631"),
-            Some("::1"),
             Some("[::1]:631"),
             Some("[::1]"),
             Some("localhost/version=1.1"),
@@ -714,6 +819,7 @@ mod client_conf_tests {
             "192.0.2.7",
             "[2001:db8::1]:631",
             "2001:db8::1",
+            "::1",
             "localhost.example.com",
             "print.example.com:631/version=1.1",
             "localhost:8631",
@@ -725,6 +831,23 @@ mod client_conf_tests {
         ] {
             assert!(!scheduler_is_local(Some(remote), &cupsd_listen_sockets(""), linked), "{remote}");
         }
+    }
+
+    #[test]
+    fn a_loopback_server_on_another_ipp_port_is_not_local() {
+        use vectorcraft_ui_egui::print::server_with_ipp_port;
+        let own = cupsd_listen_sockets("");
+        let real = |_: &str| None;
+        for named in ["localhost", "127.0.0.1", "[::1]", "localhost/version=1.1"] {
+            assert!(!scheduler_is_local(Some(&server_with_ipp_port(named, Some(8631))), &own, real), "{named}");
+            assert!(scheduler_is_local(Some(&server_with_ipp_port(named, Some(631))), &own, real), "{named}");
+        }
+        // CUPS reads an unbracketed `::1` as host `:` on port 1, so it is not the local scheduler on any `IPP_PORT`.
+        for port in [None, Some(631), Some(8631)] {
+            assert!(!scheduler_is_local(Some(&server_with_ipp_port("::1", port)), &own, real), "::1 with {port:?}");
+        }
+        assert!(scheduler_is_local(Some(&server_with_ipp_port("localhost:631", Some(8631))), &own, real), "a port in the server name wins");
+        assert!(scheduler_is_local(Some(&server_with_ipp_port("/run/cups/cups.sock", Some(8631))), &own, real));
     }
 
     #[test]

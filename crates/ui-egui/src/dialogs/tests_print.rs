@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use craft::print::ui::Printer;
+use egui::accesskit::Role;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
@@ -90,10 +91,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp) {
 }
 
 /// One control request, answered as the control channel answers it: at once, or, for synthetic input (`ui.text`,
-/// `ui.key`), once the frames after it have processed the input.
+/// `ui.key`), once the frames after it have processed the input, or, for a confirm of Print's held OK, once the app
+/// answered it.
 pub(super) fn call_raw(app: &mut VectorcraftApp, method: &str, params: Value) -> Value {
     let ctx = ctx(app);
-    let (req, _reply) = craft::automation::ControlRequest::new(method, params);
+    let (req, answer) = craft::automation::ControlRequest::new(method, params);
     let reply = match crate::control::handle(app, &ctx, &req) {
         craft::automation::Reply::Done(reply) => reply,
         craft::automation::Reply::AfterInput => {
@@ -102,7 +104,8 @@ pub(super) fn call_raw(app: &mut VectorcraftApp, method: &str, params: Value) ->
             }
             json!({"ok": true, "result": null})
         }
-        _ => panic!("{method} is answered at once or after its input"),
+        held @ craft::automation::Reply::AfterHeldOk { .. } => crate::testing::settled_reply(app, &ctx, req, &answer, held),
+        _ => panic!("{method} is answered at once, after its input or after the app's answer"),
     };
     pump(app);
     reply
@@ -141,6 +144,42 @@ pub(super) fn press_control(app: &mut VectorcraftApp, control: Value) {
 
 fn pages(pdf: &[u8]) -> usize {
     vectorcraft_pdf::info(pdf, None).unwrap().pages.len()
+}
+
+/// The texts the whole window paints, with where each is drawn, once the open dialog has faded in (each frame is a
+/// quarter second on).
+fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let mut texts = vec![];
+    for k in 0..4 {
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
+        let out = crate::testing::app_frame(app, &ctx, raw);
+        texts = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2())))
+            .collect();
+    }
+    texts
+}
+
+#[test]
+fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
+    let (mut printing, _) = app();
+    printing.run("file.print", json!({})).unwrap();
+    let texts = window_texts(&mut printing);
+    let painted = |texts: &[(String, egui::Rect)], text: &str| texts.iter().filter(|(t, _)| t == text).map(|(_, r)| *r).collect::<Vec<_>>();
+    assert!(painted(&texts, "Print Settings").is_empty(), "the Print dialog is not titled Print Settings: {texts:?}");
+    let preset_row = painted(&texts, "Print Preset");
+    let preset_row = preset_row.first().expect("the Print Preset row is shown");
+    // The title sits above the dialog's first row; the Print button sits below it.
+    assert!(painted(&texts, "Print").iter().any(|title| title.bottom() <= preset_row.top()), "the dialog is titled Print: {texts:?}");
+
+    // The preset editor keeps the framework's title.
+    let (mut editing, _) = app();
+    editing.run("ui.printPresetDialog", json!({"preset": vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET})).unwrap();
+    let texts = window_texts(&mut editing);
+    assert!(!painted(&texts, "Print Settings").is_empty(), "the preset editor is titled Print Settings: {texts:?}");
 }
 
 #[test]
@@ -720,6 +759,32 @@ fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
         assert_eq!(ipp_port(invalid), None, "{invalid:?}");
     }
     assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
+}
+
+#[test]
+fn a_bare_ipv6_server_gets_brackets_in_the_queue_uri() {
+    use crate::print::ipp_queue_uri;
+    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), None, "Lab").as_deref(), Some("ipp://[2001:db8::beef]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), Some(8631), "Lab").as_deref(), Some("ipp://[2001:db8::beef]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe/version=1.1"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), Some(631), "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fe80::abcd%eth0"), None, "Lab").as_deref(), Some("ipp://[fe80::abcd%25eth0]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("print.example.com:8631"), Some(631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
+}
+
+#[test]
+fn ipp_port_completes_a_server_named_without_a_port() {
+    use crate::print::server_with_ipp_port;
+    assert_eq!(server_with_ipp_port("localhost", Some(8631)), "localhost:8631");
+    assert_eq!(server_with_ipp_port("localhost/version=1.1", Some(8631)), "localhost:8631/version=1.1");
+    assert_eq!(server_with_ipp_port("fd00::cafe", Some(8631)), "[fd00::cafe]:8631");
+    assert_eq!(server_with_ipp_port("2001:db8::1", Some(8631)), "2001:db8::1", "CUPS reads a last group of digits as the port");
+    assert_eq!(server_with_ipp_port("[::1]", Some(8631)), "[::1]:8631");
+    assert_eq!(server_with_ipp_port("localhost:631", Some(8631)), "localhost:631", "a port in the server name wins");
+    assert_eq!(server_with_ipp_port("[::1]:631", Some(8631)), "[::1]:631");
+    assert_eq!(server_with_ipp_port("/run/cups/cups.sock", Some(8631)), "/run/cups/cups.sock", "a domain socket has no port");
+    assert_eq!(server_with_ipp_port("localhost", None), "localhost");
 }
 
 /// What the paper-keyword service was asked to print on: each job's paper.
@@ -1375,6 +1440,56 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
 }
 
+/// What the Advanced section shows, read from the window's access tree after the pump has run: whether
+/// the Resolution field takes input (`None` without the field), and whether the note on the raster
+/// effects resolution shows.
+fn bitmap_rows(app: &mut VectorcraftApp) -> (Option<bool>, bool) {
+    let ctx = ctx(app);
+    ctx.enable_accesskit();
+    pump(app);
+    let out = crate::testing::app_frame(app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let field = nodes
+        .iter()
+        .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Resolution")) && matches!(n.role(), Role::TextInput | Role::SpinButton))
+        .map(|(_, n)| !n.is_disabled());
+    // A label's text is its node's value.
+    let note = nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|t| t.starts_with("Each page prints as one image")));
+    (field, note)
+}
+
+/// Advanced › Resolution sets the resolution Print as Bitmap prints at: a field dimmed until Print as
+/// Bitmap is on for composite output, with the note on the raster effects resolution only while it is
+/// 0, printed and kept with the document by Print.
+#[test]
+fn the_advanced_section_sets_the_print_as_bitmap_resolution() {
+    let (mut app, jobs) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    press(&mut app, "Advanced");
+    assert_eq!(bitmap_rows(&mut app), (Some(false), true), "dimmed with Print as Bitmap off");
+    set(&mut app, "advanced.printAsBitmap", json!(true));
+    assert_eq!(bitmap_rows(&mut app), (Some(true), true));
+    set(&mut app, "output.mode", json!("separations"));
+    assert_eq!(bitmap_rows(&mut app).0, Some(false), "dimmed for separations");
+    set(&mut app, "output.mode", json!("composite"));
+    pump(&mut app);
+    set(&mut app, "advanced.bitmapResolution", json!(144));
+    assert_eq!(bitmap_rows(&mut app), (Some(true), false), "the note shows only at 0");
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog");
+    let back = vectorcraft_pdf::import(&jobs.borrow()[0].2).unwrap();
+    let mut sizes = vec![];
+    back.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+            sizes.push((im.width, im.height));
+        }
+    });
+    assert_eq!(sizes, [(240, 180)], "the artboard with art, 120 × 90 pt at 144 ppi");
+    let saved = app.session.active().unwrap().doc.print_setup.as_ref().unwrap();
+    assert_eq!(saved["advanced"]["bitmapResolution"], json!(144.0));
+}
+
 /// The names screen readers give the number and text fields in `out`'s accessibility tree: a field's own
 /// name, else the text of a label it is labeled by, else "".
 pub(super) fn field_names(out: &egui::FullOutput) -> Vec<String> {
@@ -1636,6 +1751,36 @@ fn every_number_and_length_field_is_named() {
             assert!(names.iter().any(|n| n == name), "{section}: {name} in {names:?}");
         }
     }
+}
+
+/// Opens the dialog of `command` and checks its params text against the last dialog `ui.inspect` lists: the text says
+/// the dialog's key is null, and names `fields`, each of which the dialog lists.
+fn assert_params_text_matches_ui_inspect(command: &str, fields: &[&str]) {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+    let (mut app, _) = app();
+    app.run(command, json!({})).unwrap();
+    pump(&mut app);
+    let ui = crate::control::inspect(&app, &ctx(&app));
+    let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
+    assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
+    assert!(doc.contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
+    for field in fields {
+        assert!(entry["fields"].get(field).is_some(), "{command}: ui.inspect does not list `{field}`");
+        assert!(doc.contains(&format!("`{field}`")), "{command}: its params text does not name `{field}`");
+    }
+}
+
+/// `file.print` opens the Print dialog, which `ui.inspect` lists with key null and the fields its params text names.
+#[test]
+fn print_params_text_matches_what_ui_inspect_lists() {
+    assert_params_text_matches_ui_inspect("file.print", &["preset", "printer", "section", "sheet"]);
+}
+
+/// `ui.printPresetDialog` opens the preset editor, which `ui.inspect` lists with key null and the fields its params
+/// text names.
+#[test]
+fn preset_editor_params_text_matches_what_ui_inspect_lists() {
+    assert_params_text_matches_ui_inspect("ui.printPresetDialog", &["name"]);
 }
 
 /// Leaving an ink's Frequency or Angle on text that is not a number cancels the typing, and the ink goes back to the

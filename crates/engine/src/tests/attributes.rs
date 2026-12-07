@@ -180,6 +180,106 @@ fn reverse_path_direction_on_and_off_set_the_winding() {
     assert!(s.execute("path.reverse", &json!({})).is_err(), "nothing to reverse");
 }
 
+/// Points of what is direct-selected on one path, rounded to whole points.
+#[derive(Debug, PartialEq)]
+struct Picked {
+    /// The selected anchors' points, sorted.
+    anchors: Vec<(i64, i64)>,
+    /// The end points of the selected segments, each pair and the list sorted.
+    segments: Vec<[(i64, i64); 2]>,
+    /// The key anchor's point, when the key anchor is on the path.
+    key: Option<(i64, i64)>,
+}
+
+/// What is direct-selected on path `id`, as points.
+fn picked_points(s: &Session, id: NodeId) -> Picked {
+    let st = s.doc().unwrap();
+    let sp = &st.doc.node(id).unwrap().path_data().unwrap().subpaths;
+    let at = |(si, ai): (usize, usize)| {
+        let p = sp[si].anchors[ai].p;
+        (p.x.round() as i64, p.y.round() as i64)
+    };
+    let mut anchors: Vec<_> = st.selection.anchors.get(&id).into_iter().flatten().map(|r| at(*r)).collect();
+    anchors.sort_unstable();
+    let mut segments: Vec<_> = st
+        .selection
+        .segments
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .map(|&(si, j)| {
+            let mut ends = [at((si, j)), at((si, (j + 1) % sp[si].anchors.len()))];
+            ends.sort_unstable();
+            ends
+        })
+        .collect();
+    segments.sort_unstable();
+    let key = st.selection.key_anchor.filter(|(k, _)| *k == id).map(|(_, r)| at(r));
+    Picked { anchors, segments, key }
+}
+
+#[test]
+fn reverse_path_direction_keeps_the_same_anchors_and_segments_direct_selected() {
+    let mut s = session();
+    let path = |s: &mut Session, anchors: Value, closed: bool| {
+        NodeId(run(s, "path.create", json!({"anchors": anchors, "closed": closed}))["id"].as_u64().unwrap())
+    };
+    let open = path(&mut s, json!([{"x": 0, "y": 50}, {"x": 40, "y": 50}, {"x": 100, "y": 50}]), false);
+    let closed = path(&mut s, json!([{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}, {"x": 10, "y": 90}]), true);
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": open.0, "anchors": [[0, 0]]}, {"id": closed.0, "anchors": [[0, 1], [0, 2]]}]}));
+    run(&mut s, "select.key", json!({"id": closed.0, "anchor": [0, 1]}));
+    let before = [picked_points(&s, open), picked_points(&s, closed)];
+    assert_eq!(before[0].anchors, [(0, 50)]);
+    assert_eq!((before[1].anchors.clone(), before[1].key), (vec![(90, 10), (90, 90)], Some((90, 10))));
+    assert_eq!(run(&mut s, "path.reverse", json!({}))["changed"], 2);
+    let first = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    assert_eq!((first(&s, open).x, first(&s, closed).y), (100.0, 90.0), "both paths turned");
+    assert_eq!([picked_points(&s, open), picked_points(&s, closed)], before, "the same points stay direct-selected after Reverse Path Direction");
+    // Undo turns the paths back with the selection they had.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(first(&s, open).x, 0.0);
+    assert_eq!([picked_points(&s, open), picked_points(&s, closed)], before, "undo");
+
+    // Selected segments, the closing segment of a closed path included, stay the same segments.
+    run(&mut s, "select.segments", json!({"id": closed.0, "segments": [[0, 0], [0, 3]], "mode": "set"}));
+    run(&mut s, "select.segments", json!({"id": open.0, "segments": [[0, 0]], "mode": "add"}));
+    let before = [picked_points(&s, open), picked_points(&s, closed)];
+    assert_eq!(before[0].segments, [[(0, 50), (40, 50)]]);
+    assert_eq!(before[1].segments, [[(10, 10), (10, 90)], [(10, 10), (90, 10)]]);
+    assert_eq!(run(&mut s, "path.reverse", json!({}))["changed"], 2);
+    assert_eq!([picked_points(&s, open), picked_points(&s, closed)], before, "the same segments stay selected after Reverse Path Direction");
+}
+
+#[test]
+fn reverse_path_direction_of_one_subpath_leaves_the_others_selection_as_it_is() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "path.create", json!({"d": "M0 0 L40 0 L100 0 M0 200 L40 200 L100 200"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": id.0, "anchors": [[0, 0], [1, 0]]}]}));
+    run(&mut s, "select.key", json!({"id": id.0, "anchor": [0, 0]}));
+    let before = picked_points(&s, id);
+    assert_eq!((before.anchors.clone(), before.key), (vec![(0, 0), (0, 200)], Some((0, 0))));
+    assert_eq!(run(&mut s, "path.reverse", json!({"subpath": 1}))["changed"], 1);
+    let first = |s: &Session, si: usize| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[si].anchors[0].p;
+    assert_eq!((first(&s, 0).x, first(&s, 1).x), (0.0, 100.0), "only the second subpath turned");
+    assert_eq!(picked_points(&s, id), before, "the same points stay direct-selected on both subpaths");
+}
+
+#[test]
+fn add_anchor_point_keeps_the_key_anchor_on_its_point() {
+    let mut s = session();
+    let anchors = json!([{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}, {"x": 10, "y": 90}]);
+    let id = NodeId(run(&mut s, "path.create", json!({"anchors": anchors, "closed": true}))["id"].as_u64().unwrap());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": id.0, "anchors": [[0, 1], [0, 2]]}]}));
+    run(&mut s, "select.key", json!({"id": id.0, "anchor": [0, 2]}));
+    let before = picked_points(&s, id);
+    assert_eq!((before.anchors.clone(), before.key), (vec![(90, 10), (90, 90)], Some((90, 90))));
+    run(&mut s, "path.insertAnchor", json!({"id": id.0, "segment": 0}));
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 5);
+    assert_eq!(picked_points(&s, id), before, "the key anchor and the selected anchors stay on their points after Add Anchor Point");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(picked_points(&s, id), before, "undo");
+}
+
 #[test]
 fn reverse_path_direction_turns_the_width_profile_and_pen_records_with_the_path() {
     use vectorcraft_doc::{AngleProfile, PressureProfile, WidthProfile};

@@ -33,6 +33,7 @@ use crate::dialogs::three_d_materials as materials;
 
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
+pub(crate) mod raster;
 
 /// The panel's id (`window.panel`).
 pub const ID: &str = "threeD";
@@ -64,8 +65,23 @@ pub(crate) struct Model {
     frames: Option<(FrameKey, Arc<Option<vectorcraft_effects::GraphicFrame>>)>,
     /// The mapped graphic the Materials page edits.
     graphic: usize,
+    /// Whether a graphic handle on the canvas is being dragged: the handles end that drag when
+    /// they go away, and leave a drag of one of the panel's controls running.
+    grabbing: bool,
     /// The settings as they were when the gesture began.
     before: Value,
+    /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
+    began_sets: u64,
+}
+
+/// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
+/// rendered 3D effects at Low quality ([`vectorcraft_render::RenderOptions::three_d_draft`]). The
+/// drag's release, a cancel and a return to the starting value end it. A drag of a graphic's
+/// handle on the canvas draws at the quality each effect holds.
+pub(crate) fn drafting(app: &VectorcraftApp) -> bool {
+    !app.three_d.pending.is_empty()
+        && !app.three_d.grabbing
+        && app.session.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| !Arc::ptr_eq(&st.doc, &it.doc)))
 }
 
 /// The selection's 3D effect: the appearance item whose effects hold it (`None`: the object's
@@ -148,6 +164,15 @@ fn finish(app: &mut VectorcraftApp) {
     }
 }
 
+/// Commits the gesture in progress when its control went away while it ran
+/// (`FrameOutput::removed_gestures`), as a `Cancel` with [`CancelReason::Removed`] does: the panel
+/// closed or showed another page during a drag.
+pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.three_d.gesture.is_some_and(|id| removed.contains(&id)) {
+        finish(app);
+    }
+}
+
 /// Rolls back what the gesture in progress previewed.
 fn rollback(app: &mut VectorcraftApp) {
     let m = &mut app.three_d;
@@ -158,8 +183,23 @@ fn rollback(app: &mut VectorcraftApp) {
     m.before = Value::Null;
     if previewed {
         app.session.cancel_interaction().ok();
-        app.sync_views();
+        restored(app);
     }
+}
+
+/// After a preview was rolled back: clears the warning the gesture's preview put in the status bar
+/// while the status line still holds it, shows the restored selection's own rendered warning, and
+/// redraws. A warning shown before the gesture began is kept.
+fn restored(app: &mut VectorcraftApp) {
+    if let Some((cmd, sets, text)) = app.ui.live_warning.take() {
+        if sets <= app.three_d.began_sets {
+            app.ui.live_warning = Some((cmd, sets, text));
+        } else if app.ui.status_sets == sets && app.ui.status == text {
+            app.ui.status.clear();
+            show_rendered_warning(app);
+        }
+    }
+    app.sync_views();
 }
 
 /// What a change goes to, taken when it starts (before any preview): the selected objects' ids,
@@ -172,9 +212,16 @@ struct Plan {
 }
 
 fn plan(app: &VectorcraftApp) -> Plan {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    plan_of(app, &selection)
+}
+
+/// The plan of a change to the objects `ids` of the active document, with the current selection
+/// as its selection; ids no longer in the document are left out.
+fn plan_of(app: &VectorcraftApp, ids: &[u64]) -> Plan {
     let Some(st) = app.session.active() else { return Plan { selection: vec![], targets: vec![] } };
     let selection: Vec<u64> = st.selection.objects.iter().map(|id| id.0).collect();
-    let found: Vec<(u64, Target)> = st.selection.objects.iter().filter_map(|id| Some((id.0, find(st.doc.node(*id)?)?))).collect();
+    let found: Vec<(u64, Target)> = ids.iter().filter_map(|id| Some((*id, find(st.doc.node(NodeId(*id))?)?))).collect();
     let lights = |t: &Target| vectorcraft_effects::merged_params(&t.effect, &t.params).get("lights").cloned();
     let first = found.first().map(|(_, t)| lights(t));
     let targets = found
@@ -185,6 +232,20 @@ fn plan(app: &VectorcraftApp) -> Plan {
         })
         .collect();
     Plan { selection, targets }
+}
+
+/// Commits the settings `changed` to the 3D effects of the objects `ids` as one undo step.
+/// An active edit is left in progress and returns an error; ids no longer in the document are left out.
+pub(crate) fn send_to(app: &mut VectorcraftApp, changed: Map<String, Value>, ids: &[u64]) -> Result<(), String> {
+    if app.session.in_interaction() {
+        return Err(tl!("Finish the active edit first.").to_owned());
+    }
+    let steps = settings_steps(&plan_of(app, ids), &changed);
+    match steps.as_slice() {
+        [] => Ok(()),
+        [step] => app.run("effect.setParams", step["params"].clone()).map(|_| ()),
+        _ => app.run("command.batch", json!({"label": LABEL, "commands": steps})).map(|_| ()),
+    }
 }
 
 /// Sends the settings `changed` to the 3D effect of each selected object (only the settings its
@@ -209,8 +270,20 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
     let held = app.three_d.plan.take().unwrap_or_else(|| plan(app));
     let mut pending = std::mem::take(&mut app.three_d.pending);
     pending.extend(changed);
-    let steps: Vec<Value> = held
-        .targets
+    let steps = settings_steps(&held, &pending);
+    match steps.as_slice() {
+        [] => {}
+        [step] => live_run(app, LABEL, "effect.setParams", step["params"].clone(), phase),
+        _ => live_run(app, LABEL, "command.batch", json!({"label": LABEL, "commands": steps}), phase),
+    }
+    if dragging {
+        app.three_d.pending = pending;
+        app.three_d.plan = Some(held);
+    }
+}
+
+fn settings_steps(held: &Plan, pending: &Map<String, Value>) -> Vec<Value> {
+    held.targets
         .iter()
         .filter_map(|(id, t, same_lights)| {
             let takes = vectorcraft_effects::default_params(&t.effect).unwrap_or(Value::Null);
@@ -235,19 +308,16 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
                     params.insert(vectorcraft_effects::MATERIAL.into(), Value::Object(material));
                 }
             }
+            // The edited render fields go into each target's own render settings.
+            if let Some(Value::Object(edited)) = params.get(vectorcraft_effects::RENDER) {
+                let mut render = render_of(t);
+                render.extend(edited.iter().map(|(k, v)| (k.clone(), v.clone())));
+                params.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
+            }
             (!params.is_empty())
                 .then(|| json!({"command": "effect.setParams", "params": {"ids": [id], "index": t.index, "item": t.item, "params": params}}))
         })
-        .collect();
-    match steps.as_slice() {
-        [] => {}
-        [step] => live_run(app, LABEL, "effect.setParams", step["params"].clone(), phase),
-        _ => live_run(app, LABEL, "command.batch", json!({"label": LABEL, "commands": steps}), phase),
-    }
-    if dragging {
-        app.three_d.pending = pending;
-        app.three_d.plan = Some(held);
-    }
+        .collect()
 }
 
 /// Applies the edits of one pass of the panel's rows: `Begin` takes the plan and the settings as
@@ -275,6 +345,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
                 // A gesture still running (its selection changed under it) ends with what it previewed.
                 finish(app);
                 app.three_d.gesture = Some(*id);
+                app.three_d.began_sets = app.ui.status_sets;
                 app.three_d.before = settings(input);
                 app.three_d.plan = Some(plan(app));
             }
@@ -285,7 +356,7 @@ pub(crate) fn apply(app: &mut VectorcraftApp, params: &[Param], input: &DialogFi
                     // gesture goes on.
                     app.three_d.pending.clear();
                     app.session.cancel_interaction().ok();
-                    app.sync_views();
+                    restored(app);
                 } else {
                     let changed = returned(app, changed);
                     send(app, changed, Live::Dragging);
@@ -338,6 +409,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             app.ui.status = e;
         }
     }
+    // Shown while any selected object's 3D effect takes render settings, whichever is first.
+    let renders = selected_renders(app);
+    if !renders.is_empty() {
+        render_settings(app, ui, &renders);
+    }
     let Some(t) = target else {
         // The selection changed during a gesture: it ends with what it previewed.
         finish(app);
@@ -352,9 +428,6 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         export_button(app, ui);
         return;
     };
-    if takes_render(&t.effect) {
-        render_settings(app, ui, &t);
-    }
     let (params, fields) = rows(app, &t);
     let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
     apply(app, &params, &fields, &out.events);
@@ -481,31 +554,131 @@ fn takes_render(id: &str) -> bool {
 }
 
 /// Is target `t`'s 3D effect drawn as a wireframe (`render.mode` is `wireframe`)?
+#[cfg(test)]
 pub(crate) fn wireframe_on(t: &Target) -> bool {
     let p = vectorcraft_effects::merged_params(&t.effect, &t.params);
     p.get(vectorcraft_effects::RENDER).and_then(|r| r.get("mode")).and_then(Value::as_str) == Some("wireframe")
 }
 
-/// The Render Settings menu at the top of the panel: Wireframe, checked while the first selected
-/// object's 3D effect draws the edges of its faces. Choosing it turns wireframe on or off for every
-/// selected object's 3D effect ([`set_wireframe`]).
-fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, t: &Target) {
-    let on = wireframe_on(t);
+/// Target `t`'s 3D effect's render settings (`render`), empty when it has none.
+fn render_of(t: &Target) -> Map<String, Value> {
+    let p = vectorcraft_effects::merged_params(&t.effect, &t.params);
+    p.get(vectorcraft_effects::RENDER).and_then(Value::as_object).cloned().unwrap_or_default()
+}
+
+/// Render setting `key` in `render`, or the value it takes when it is left out.
+fn render_value(render: &Map<String, Value>, key: &str) -> Value {
+    render.get(key).cloned().unwrap_or_else(|| match key {
+        "mode" => json!("shaded"),
+        "quality" => json!("medium"),
+        "background" => json!("transparent"),
+        "colorModel" => json!("document"),
+        _ => Value::Null,
+    })
+}
+
+/// The render settings of each selected object whose 3D effect takes them.
+fn selected_renders(app: &VectorcraftApp) -> Vec<Map<String, Value>> {
+    let Some(st) = app.session.active() else { return vec![] };
+    st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).filter(|t| takes_render(&t.effect)).map(|t| render_of(&t)).collect()
+}
+
+/// The value render setting `key` has in every one of `renders`; `None` when they hold it
+/// differently, or with none.
+fn shared_render(renders: &[Map<String, Value>], key: &str) -> Option<Value> {
+    let mut values = renders.iter().map(|r| render_value(r, key));
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
+/// The Render Settings menu at the top of the panel: Wireframe, checked while every selected
+/// object's 3D effect draws the edges of its faces; Rendered, checked while every one draws an
+/// image of the lit solid; the rendered image's Low, Medium and High quality, checked while every
+/// one renders at it; and Raster Settings… ([`raster`]). A setting the selected objects hold
+/// differently shows no check. Choosing Wireframe or Rendered turns that mode on, or off when it
+/// is checked, and choosing a quality renders at it ([`set_render`]), for every selected object's
+/// 3D effect.
+fn render_settings(app: &mut VectorcraftApp, ui: &mut Ui, renders: &[Map<String, Value>]) {
+    let (mode, quality) = (shared_render(renders, "mode"), shared_render(renders, "quality"));
+    let is = |v: &Option<Value>, s: &str| v.as_ref().and_then(Value::as_str) == Some(s);
+    let (wireframe, rendered) = (is(&mode, "wireframe"), is(&mode, "rendered"));
     let opener = Button::new(tl!("Render Settings")).show(ui);
-    let entries = [Entry::new((), tl!("Wireframe")).checked(on)];
-    if Menu::new(tl!("Render Settings")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked.is_some() {
-        set_wireframe(app, !on);
+    let entries = [
+        Entry::new(0usize, tl!("Wireframe")).checked(wireframe),
+        Entry::new(1, tl!("Rendered")).checked(rendered),
+        Entry::new(2, tl!("Low Quality")).checked(rendered && is(&quality, "low")),
+        Entry::new(3, tl!("Medium Quality")).checked(rendered && is(&quality, "medium")),
+        Entry::new(4, tl!("High Quality")).checked(rendered && is(&quality, "high")),
+        Entry::new(5, tl!("Raster Settings…")),
+    ];
+    let picked = Menu::new(tl!("Render Settings")).values().opened_by(&opener, Trigger::Press).pick(ui, &entries).picked;
+    match picked {
+        Some(0) => set_render(app, if wireframe { "shaded" } else { "wireframe" }, None),
+        Some(1) => set_render(app, if rendered { "shaded" } else { "rendered" }, None),
+        Some(k @ 2..=4) => set_render(app, "rendered", vectorcraft_effects::RENDER_QUALITIES.get(k - 2).copied()),
+        Some(5) => {
+            finish(app);
+            if let Err(e) = raster::open(app) {
+                app.ui.status = e;
+            }
+        }
+        _ => {}
     }
 }
 
 /// Render Settings › Wireframe: sets `render.mode` of each selected object's 3D effect to
-/// `wireframe` (`on`) or `shaded`, as one undo step (`effect.setParams`). Objects whose effect does
-/// not take render settings are left as they are.
+/// `wireframe` (`on`) or `shaded` ([`set_render`]).
+#[cfg(test)]
 pub(crate) fn set_wireframe(app: &mut VectorcraftApp, on: bool) {
+    set_render(app, if on { "wireframe" } else { "shaded" }, None);
+}
+
+/// Sets `render.mode` and, when given, `render.quality` of each selected object's 3D effect, as one
+/// undo step (`effect.setParams`); each object keeps its other render settings. Objects whose
+/// effect does not take render settings are left as they are.
+pub(crate) fn set_render(app: &mut VectorcraftApp, mode: &str, quality: Option<&str>) {
     finish(app);
+    let mut render = Map::new();
+    render.insert("mode".into(), json!(mode));
+    if let Some(quality) = quality {
+        render.insert("quality".into(), json!(quality));
+    }
     let mut changed = Map::new();
-    changed.insert(vectorcraft_effects::RENDER.into(), json!({"mode": if on { "wireframe" } else { "shaded" }}));
+    changed.insert(vectorcraft_effects::RENDER.into(), Value::Object(render));
     send(app, changed, Live::Released);
+    if mode == "rendered" {
+        show_rendered_warning(app);
+    }
+}
+
+/// Shows the first rendered fallback warning for selected objects whose effects take render settings.
+pub(crate) fn show_rendered_warning(app: &mut VectorcraftApp) {
+    let selection: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    show_rendered_warning_of(app, &selection);
+}
+
+/// Shows the first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn show_rendered_warning_of(app: &mut VectorcraftApp, ids: &[u64]) {
+    if let Some(message) = rendered_warning_of(app, ids) {
+        app.ui.status = message;
+    }
+}
+
+/// The first rendered fallback warning for the objects `ids` whose effects take render settings.
+pub(crate) fn rendered_warning_of(app: &VectorcraftApp, ids: &[u64]) -> Option<String> {
+    rendered_warnings(app, ids).next()
+}
+
+/// The rendered fallback warnings for the objects `ids` whose effects take render settings, in
+/// their order, each checked only when it is asked for.
+pub(crate) fn rendered_warnings<'a>(app: &'a VectorcraftApp, ids: &'a [u64]) -> impl Iterator<Item = String> + 'a {
+    let st = app.session.active();
+    ids.iter()
+        .filter_map(move |id| Some((st?, st?.doc.node(NodeId(*id))?)))
+        .filter(|(_, n)| {
+            find(n).is_some_and(|t| vectorcraft_effects::default_params(&t.effect).is_some_and(|p| p.get(vectorcraft_effects::RENDER).is_some()))
+        })
+        .filter_map(|(st, n)| vectorcraft_effects::rendered_warning(&st.doc, n))
 }
 
 /// Runs what a click in the Materials page's Graphics asked for: maps the graphic onto the selected

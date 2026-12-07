@@ -1,4 +1,5 @@
-//! Translate VectorCraft's drawing operations to the shared metafile writers.
+//! Translate VectorCraft's drawing operations to the shared metafile writers (EMF, WMF) and to
+//! the PICT writer.
 use craft_metafile::{
     Cap, Join,
     write::{self, Dash, Op, Pen},
@@ -9,11 +10,30 @@ use vectorcraft_geom::{FillRule, Rect};
 use crate::{Kind, scene};
 
 pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, warnings: &mut Vec<String>) -> Result<Vec<u8>, String> {
-    let ops: Vec<_> = ops.into_iter().map(|op| convert(op, kind)).collect();
     let invalid = || "the export region is empty".to_string();
+    let mut note = |lost: bool, warning: &str| {
+        if lost && !warnings.iter().any(|w| w == warning) {
+            warnings.push(warning.to_string());
+        }
+    };
     match kind {
-        Kind::Emf => write::emf(&ops, region, "VectorCraft", title).ok_or_else(invalid),
+        Kind::Pict => {
+            let out = crate::pict::write(&ops, region)?;
+            note(out.translucent_images, "PICT has no transparency: images are written over white");
+            note(out.turned_images, "PICT turns images only by quarter turns: other turns and skews are written upright, filling their bounds");
+            note(out.coarsened_fills, "fills with more points than one polygon holds are written with their curves flattened more coarsely");
+            note(out.split_fills, "fills with more than 8,189 points are written as several polygons, which may fill their holes");
+            note(out.thinned_fills, "outlines with more than 8,187 points are written with fewer points");
+            note(out.unresolved_fills, "non-zero fills too complex to resolve are written even-odd, which may leave overlaps unfilled");
+            note(out.uncut_fills, "fills too complex to cut to the artboard that reach far outside it may be written distorted");
+            Ok(out.bytes)
+        }
+        Kind::Emf => {
+            let ops: Vec<_> = ops.into_iter().map(|op| convert(op, kind)).collect();
+            write::emf(&ops, region, "VectorCraft", title).ok_or_else(invalid)
+        }
         Kind::Wmf => {
+            let ops: Vec<_> = ops.into_iter().map(|op| convert(op, kind)).collect();
             let out = write::wmf(&ops, region).ok_or_else(invalid)?;
             for (lost, warning) in [
                 (out.translucent_images, "WMF has no transparency: images are written over white"),
@@ -21,9 +41,7 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
                 (out.clips_ignored, "clipping masks are not applied: the art they clip is written whole"),
                 (out.oversized_images, "WMF images with a side over 32,767 pixels were left out"),
             ] {
-                if lost && !warnings.iter().any(|w| w == warning) {
-                    warnings.push(warning.to_string());
-                }
+                note(lost, warning);
             }
             Ok(out.bytes)
         }
