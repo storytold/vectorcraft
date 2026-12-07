@@ -599,10 +599,30 @@ fn hpgl_warns_once_about_coordinates_past_the_classic_range() {
     let near = plan(&[&line], &Options::default()).unwrap();
     assert!(encoded(&near, Language::Hpgl).1.is_empty());
 
+    // A path that starts inside the range and is cut past it.
+    let options = Options { layout: Layout { position_mm: (800.0, 0.0), ..Layout::default() }, ..Options::default() };
+    let crossing = plan(&[&line], &options).unwrap();
+    let (bytes, crossing_warnings) = encoded(&crossing, Language::Hpgl);
+    assert!(String::from_utf8(bytes).unwrap().contains("PU32000,0;\nPD33016,0;"));
+    assert_eq!(crossing_warnings, warnings);
+
     // The media's length can put the written y coordinates past the range even for a small cut.
     let options = Options { limits: Limits { media_length_mm: Some(1000.0), ..Limits::default() }, ..Options::default() };
     let long_media = plan(&[&line], &options).unwrap();
     assert_eq!(encoded(&long_media, Language::Hpgl).1, warnings);
+}
+
+#[test]
+fn hpgl_leaves_out_the_job_origin_offsets() {
+    // 25.4 mm right on 100 mm of media: y is measured up from the media's bottom edge whatever the
+    // job's origin offsets, which HP-GL does not write.
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let options = Options { limits: Limits { media_length_mm: Some(100.0), ..Limits::default() }, ..Options::default() };
+    let mut plan = plan(&[&line], &options).unwrap();
+    let plain = encoded(&plan, Language::Hpgl).0;
+    assert_eq!(plain, b"IN;\nSP1;\nPU0,4000;\nPD1016,4000;\nPU;\nSP0;\n".to_vec());
+    (plan.job.origin_right_mm, plan.job.origin_down_mm) = (10.0, 3.0);
+    assert_eq!(encoded(&plan, Language::Hpgl).0, plain);
 }
 
 /// `plan` encoded in `language`.
