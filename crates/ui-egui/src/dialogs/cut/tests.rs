@@ -564,7 +564,7 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     frame(&mut app);
     assert!(!is_open(&app));
-    assert!(app.ui.status.starts_with("Closing Cut canceled the send after 0 of "), "{}", app.ui.status);
+    assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
 }
 
 #[test]

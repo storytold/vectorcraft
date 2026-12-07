@@ -212,31 +212,33 @@ fn write<P: Port>(port: &mut P, bytes: &[u8], before: usize, control: &Control) 
 }
 
 /// Asks a Silhouette machine for its status until it reports ready, reading at most [`READY_POLLS`]
-/// times. A query is sent only once the one before it has been answered: the replies carry nothing
-/// that names their query, so a reply to an earlier query that arrived late would otherwise be read
-/// as the answer to a later one.
+/// times. A query is sent only once the one before it has been answered in full, up to its ETX:
+/// the replies carry nothing that names their query, so a reply to an earlier query that arrived
+/// late would otherwise be read as the answer to a later one.
 fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<(), SendError> {
     control.set_stage(stage);
     let mut reply = [0u8; silhouette::MAX_REPLY_LEN];
     let mut asked = false;
+    let mut len = 0;
     for _ in 0..READY_POLLS {
         if control.canceled() {
             return Err(SendError::Canceled);
         }
         if !asked {
-            // Bytes that are not a reply to the query sent next, such as the end of a reply that
-            // arrived in pieces after its read.
+            // Bytes that are not a reply to the query sent next.
             port.discard_input().map_err(SendError::Read)?;
             port.write_all(silhouette::STATUS_QUERY.as_bytes()).map_err(SendError::Write)?;
             asked = true;
+            len = 0;
         }
-        let n = read_reply(port, &mut reply).map_err(SendError::Read)?;
-        // A read that timed out has waited already; the query is still unanswered.
-        if n == 0 {
+        len = read_reply(port, &mut reply, len).map_err(SendError::Read)?;
+        // A read that timed out has waited already; the query is still unanswered, and the part
+        // of its reply read so far is kept.
+        if len < reply.len() && !reply.get(..len).is_some_and(|got| got.contains(&craft_plotter::gpgl::ETX)) {
             continue;
         }
         asked = false;
-        match silhouette::parse_status(reply.get(..n).unwrap_or_default()) {
+        match silhouette::parse_status(reply.get(..len).unwrap_or_default()) {
             Status::Ready => return Ok(()),
             Status::Unloaded => return Err(SendError::NoMedia),
             Status::Moving | Status::Unknown(_) => port.pause(),
@@ -245,10 +247,9 @@ fn wait_ready<P: Port>(port: &mut P, control: &Control, stage: Stage) -> Result<
     Err(SendError::NotReady)
 }
 
-/// Reads one reply into `buf`: until its ETX, until `buf` is full, or until a read times out. A
-/// reply that arrives in pieces is read whole, so that the next query's reply is not taken for it.
-fn read_reply<P: Port>(port: &mut P, buf: &mut [u8]) -> io::Result<usize> {
-    let mut len = 0;
+/// Reads one reply into `buf` after the `len` bytes of it already read: until its ETX, until `buf`
+/// is full, or until a read times out. The length read so far.
+fn read_reply<P: Port>(port: &mut P, buf: &mut [u8], mut len: usize) -> io::Result<usize> {
     while let Some(rest) = buf.get_mut(len..).filter(|rest| !rest.is_empty()) {
         let n = port.read(rest)?;
         if n == 0 {

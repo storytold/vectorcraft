@@ -128,8 +128,53 @@ fn a_network_port_sends_the_bytes_and_closes() {
     let (mut peer, _) = listener.accept().unwrap();
     port.write_all(b"IN;PU0,0;").unwrap();
     port.close().unwrap();
+    // A port left open fails the read instead of holding the test.
+    peer.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
     let mut got = Vec::new();
     // The read ends only once the port has closed.
     peer.read_to_end(&mut got).unwrap();
     assert_eq!(got, b"IN;PU0,0;");
+}
+
+#[test]
+fn discarding_input_stops_when_the_peer_keeps_sending() {
+    // A peer that sends 512 bytes at every read for 1,000 reads, then nothing.
+    let mut reads = 0;
+    let flood = drain(|| {
+        reads += 1;
+        Ok(if reads <= 1000 { 512 } else { 0 })
+    });
+    assert_eq!(flood.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+    assert!(reads <= DISCARD_BYTES / 512 + 1, "stopped after {reads} reads");
+    // A few bytes left over are dropped.
+    let mut left = [3usize, 0].into_iter();
+    assert!(drain(|| Ok(left.next().unwrap_or(0))).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_is_taken_by_every_path_that_leads_to_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-links-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("job.plt");
+    std::fs::write(&path, b"").unwrap();
+    let (link, hard, folder) = (dir.join("link.plt"), dir.join("hard.plt"), dir.join("folder"));
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    std::os::unix::fs::symlink(&dir, &folder).unwrap();
+    let open = |p: &Path| Connection::File { path: p.to_path_buf() }.open().map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    for other in [&link, &hard, &folder.join("job.plt"), &dir.join(".").join("job.plt")] {
+        assert_eq!(open(other), Err(io::ErrorKind::ResourceBusy), "{}", other.display());
+    }
+    drop(port);
+    assert_eq!(open(&link), Ok(()));
+    // A file not yet made is taken by where it goes, and once made, by the file itself.
+    let new = dir.join("new.plt");
+    let port = Connection::File { path: new.clone() }.open().unwrap();
+    assert_eq!(open(&folder.join("new.plt")), Err(io::ErrorKind::ResourceBusy));
+    std::fs::hard_link(&new, dir.join("new-hard.plt")).unwrap();
+    assert_eq!(open(&dir.join("new-hard.plt")), Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

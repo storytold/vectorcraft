@@ -10,6 +10,7 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -35,6 +36,8 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
 const USB_BUFFER: usize = 4096;
+/// The most unread input dropped before a status query.
+const DISCARD_BYTES: usize = 64 * 1024;
 
 /// Where a cut job is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,9 +87,10 @@ impl Connection {
                 let path = path.clone();
                 let held = Arc::clone(&busy);
                 let (file, regular) = bounded(WRITE_TIMEOUT, move || {
-                    let _held = held;
                     let regular = std::fs::metadata(&path).map_or(true, |m| m.is_file());
-                    Ok((OpenOptions::new().write(true).create(regular).open(&path)?, regular))
+                    let file = OpenOptions::new().write(true).create(regular).open(&path)?;
+                    held.opened(&file);
+                    Ok((file, regular))
                 })?;
                 Ok(Box::new(FilePort { file: Some(file), write_over: regular, busy: Some(busy) }))
             }
@@ -98,31 +102,82 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
 }
 
-/// The files and devices a send has open, or an open or write that timed out still holds.
-static IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The files and devices a send has open, or an open or write that timed out still holds, each
+/// with the number of its claim.
+static IN_USE: Mutex<Vec<(u64, Target)>> = Mutex::new(Vec::new());
+/// The number of the next claim.
+static NEXT_CLAIM: AtomicU64 = AtomicU64::new(0);
 
-/// A file or device taken for one send: another send to it is refused until this is dropped.
+/// What a send to a path writes to: the path with its links resolved, and the file itself (its
+/// device and inode) once it exists, so that a symbolic or hard link to a file that is taken is
+/// taken too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    path: PathBuf,
+    file: Option<(u64, u64)>,
+}
+
+impl Target {
+    /// The target of `path`. A file not yet made is placed by its folder with links resolved.
+    fn of(path: &Path) -> Self {
+        let resolved = std::fs::canonicalize(path).ok().or_else(|| {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Some(std::fs::canonicalize(folder).ok()?.join(path.file_name()?))
+        });
+        Self { path: resolved.unwrap_or_else(|| path.to_path_buf()), file: std::fs::metadata(path).ok().as_ref().and_then(identity) }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.path == other.path || (self.file.is_some() && self.file == other.file)
+    }
+}
+
+/// The device and inode of a file, where the system gives them.
+#[cfg(unix)]
+fn identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn identity(_: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// A file or device taken for one send: another send to it, by any path that leads to it, is
+/// refused until this is dropped.
 #[derive(Debug)]
-struct InUse(PathBuf);
+struct InUse(u64);
 
 impl InUse {
     /// Takes `path`, or an error when a send, or an open or write that timed out, still holds it.
     fn claim(path: &Path) -> io::Result<Self> {
+        let target = Target::of(path);
         let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.iter().any(|p| p == path) {
+        if held.iter().any(|(_, t)| t.same(&target)) {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "an earlier send to this file or device has not finished: try again once it has",
             ));
         }
-        held.push(path.to_path_buf());
-        Ok(Self(path.to_path_buf()))
+        let claim = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        held.push((claim, target));
+        Ok(Self(claim))
+    }
+
+    /// Records the file `file` opened for this claim, for a file the open made.
+    fn opened(&self, file: &File) {
+        let Some(id) = file.metadata().ok().as_ref().and_then(identity) else { return };
+        let mut held = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, target)) = held.iter_mut().find(|(c, _)| *c == self.0) {
+            target.file = Some(id);
+        }
     }
 }
 
 impl Drop for InUse {
     fn drop(&mut self) {
-        IN_USE.lock().unwrap_or_else(PoisonError::into_inner).retain(|p| *p != self.0);
+        IN_USE.lock().unwrap_or_else(PoisonError::into_inner).retain(|(c, _)| *c != self.0);
     }
 }
 
@@ -244,10 +299,20 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "the connection is closed")
 }
 
-/// Reads with `read` until it reads nothing.
+/// Reads with `read` until it reads nothing. More than [`DISCARD_BYTES`] still arriving is an
+/// error, so that a peer that never stops sending cannot hold the send.
 fn drain(mut read: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
-    while read()? > 0 {}
-    Ok(())
+    let mut dropped = 0usize;
+    loop {
+        let n = read()?;
+        if n == 0 {
+            return Ok(());
+        }
+        dropped = dropped.saturating_add(n);
+        if dropped > DISCARD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the cutter keeps sending data that is not a status reply"));
+        }
+    }
 }
 
 /// A read that timed out reads nothing.

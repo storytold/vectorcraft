@@ -13979,7 +13979,8 @@ the machine's panel), its `holders` count, its `tools` for a job in tool holder 
 and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
 what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
 `tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, and a media size
-past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
+past the widest or longest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its
+cutting width). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
 `toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
 only in the Silhouette ones: given in another language, or for a
@@ -14054,15 +14055,19 @@ it has not been tried on a machine. The Connection rows choose where it goes: `c
 progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
 reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
 marks waits for the machine to find them before the cut is sent. A status query is sent only once the one before it
-has been answered. A `file` cannot answer: a job sent there gets no status check, and a job with registration marks
-is refused. Opening or writing a `file` that takes more than 30 seconds fails the send, but the system may still
-finish that open or write: until it does, another send to the same `file` is refused. Send becomes Cancel Send while
-a job goes out; canceling stops sending before the next 1,000-byte piece or status query. A piece already being
-written is finished, so a cancel during the last piece still sends the whole job, and the machine may still cut what
-it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send stopped, with
-the encoding's warnings, and a file the document was read from with losses is not written over. While a job goes
-out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog cancels the send, and the status
-line then gives the bytes sent before it stopped. Send is a button only, and only the person at the keyboard starts a
+has been answered up to the reply's end mark (ETX); a reply cut off by a read that timed out is read on. Input that
+arrives unasked is dropped before each status query, and more than 64 KiB of it still arriving fails the send. A
+`file` cannot answer: a job sent there gets no status check, and a job with registration marks is refused. Opening
+or writing a `file` that takes more than 30 seconds fails the send, but the system may still finish that open or
+write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
+Send becomes Cancel Send while a job goes out. The send checks for a cancel before each 1,000-byte piece, each
+status query and each wait for a reply, and stops at the first check after the cancel. A piece being written when the
+cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
+cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
+stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
+job goes out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog asks the send to stop.
+The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
+send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
 dry-run and export a cut job but not run a machine.
 

@@ -737,15 +737,17 @@ fn show_sending(app: &mut VectorcraftApp) {
 }
 
 /// The status line when Cut closes while `sending` runs: how it ended, when it has, else how many
-/// bytes had gone out when closing canceled it.
+/// bytes had gone out when Cut closed. A send still running may finish the piece or status query
+/// it is in, so its outcome is not known.
 fn closed_while_sending(sending: &Sending) -> String {
+    let (sent, total) = sending.control.progress();
     match sending.done.try_recv() {
         Ok(Ok(bytes)) => format!("Sent {bytes} bytes."),
         Ok(Err(message)) => message,
-        Err(_) => {
-            let (sent, total) = sending.control.progress();
-            format!("Closing Cut canceled the send after {sent} of {total} bytes; the cutter may still cut what it received")
+        Err(mpsc::TryRecvError::Empty) => {
+            format!("Closing Cut asked the send to stop when {sent} of {total} bytes had gone out; the cutter may still cut what it received")
         }
+        Err(mpsc::TryRecvError::Disconnected) => format!("Sending stopped after {sent} of {total} bytes"),
     }
 }
 

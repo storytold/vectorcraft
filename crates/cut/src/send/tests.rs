@@ -188,6 +188,24 @@ fn a_status_reply_in_pieces_is_read_whole_before_the_next_query() {
 }
 
 #[test]
+fn a_reply_cut_off_by_a_read_that_timed_out_is_read_on_before_the_next_query() {
+    let program = marked(None);
+    let control = Control::default();
+    // The padding, a read that times out, then the rest of the same reply.
+    let mut port = Mock::answering(&[b"    ", b"", b"0\x03"]);
+    send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo4), &program, &control).unwrap();
+    let s = |b: &[u8]| Event::Wrote(b.to_vec());
+    #[rustfmt::skip]
+    let expected = vec![
+        s(INIT),
+        s(STATUS), Event::Read, Event::Read, Event::Read,
+        s(&program.to_stream()),
+        Event::Closed,
+    ];
+    assert_eq!(port.events, expected);
+}
+
+#[test]
 fn no_status_query_is_sent_while_an_earlier_one_is_unanswered() {
     let program = marked(Some(2));
     let (first, rest) = program.split_at_registration();
