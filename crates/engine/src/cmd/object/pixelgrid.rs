@@ -519,8 +519,8 @@ fn holds_aligned(n: &Node) -> bool {
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_aligned(c)))
 }
 
-/// Snap pixel-aligned object `n` to the pixel grid: its stroke weights become whole points (at
-/// least 1), and its horizontal and vertical straight segments move to whole points, or to half
+/// Snap pixel-aligned object `n` to the pixel grid: its stroke weights of 1 point or more become
+/// whole points ([`round_strokes`]), and its horizontal and vertical straight segments move to whole points, or to half
 /// points when a centered stroke has an odd weight, so that the stroke's edges fall on the grid.
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
 /// whose anchors moved follow it ([`follow_snap`]).
@@ -581,10 +581,11 @@ fn follow_snap(n: &mut Node, before: Option<Rect>, sc: Scaling) {
     }
 }
 
-/// Round the stroke weights of `n` to whole points, at least 1 (strokes without weight stay
-/// without). Returns whether a visible, painted centered stroke has an odd weight.
+/// Round the stroke weights of `n` of 1 point or more to whole points. A weight below 1 point
+/// keeps its value, and a stroke without weight stays without. Returns whether a visible, painted
+/// centered stroke has an odd weight.
 fn round_strokes(n: &mut Node) -> bool {
-    let rounds = |w: f64| if w > 0.0 { w.round().max(1.0) } else { w };
+    let rounds = |w: f64| if w >= 1.0 { w.round() } else { w };
     let needs = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if rounds(st.width) != st.width));
     if needs {
         for item in &mut n.appearance.items {
