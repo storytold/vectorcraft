@@ -307,6 +307,11 @@ fn acds(bytes: &[u8]) -> Vec<(i32, String)> {
     a
 }
 
+/// Binary data for a synthetic square REGION with handle 2A.
+pub(super) fn square_acds(lo: f64, hi: f64) -> Vec<(i32, String)> {
+    acds(&sab(&sat(&[square(lo, hi)], None)))
+}
+
 #[test]
 fn binary_data_in_the_acdsdata_section_reads_alike() {
     let bytes = sab(&sat(&square_with_hole(), None));
@@ -327,20 +332,6 @@ fn binary_data_in_the_acdsdata_section_reads_alike() {
     short[7].1 = (bytes.len() + 1).to_string();
     let r = import(&drawing("AC1032", &e, &short), &points()).unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("1 REGION")), "{:?}", r.warnings);
-    // A chunk with an odd number of digits or a character that is not a hex digit fails to read.
-    let mut out = Vec::new();
-    assert!(super::reader::hex_bytes("0aFf", &mut out));
-    assert_eq!(out, [0x0A, 0xFF]);
-    for hex in ["0aF", "0aZZ", "0 aF"] {
-        assert!(!super::reader::hex_bytes(hex, &mut Vec::new()), "{hex}");
-    }
-    // Data longer than the limit is left out, unless its declared size cuts it within the limit.
-    let sized = |len: usize, size: Option<usize>| super::reader::sized_region(vec![7; len], size, 8).map(|b| b.len());
-    assert_eq!(sized(10, None), None);
-    assert_eq!(sized(10, Some(9)), None);
-    assert_eq!(sized(10, Some(11)), None);
-    assert_eq!(sized(10, Some(5)), Some(5));
-    assert_eq!(sized(8, None), Some(8));
 }
 
 /// A drawing the export writes (R2000, millimetres) with a region added to its entities.

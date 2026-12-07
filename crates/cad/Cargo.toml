@@ -9,6 +9,7 @@ description = "VectorCraft CAD interchange: DXF export through craft-dxf, DXF an
 workspace = true
 
 [dependencies]
+craft-docpath = { workspace = true }
 craft-dxf = { workspace = true }
 craft-dwg = { workspace = true }
 craft-plotter = { workspace = true }

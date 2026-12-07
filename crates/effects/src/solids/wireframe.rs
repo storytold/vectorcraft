@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, StrokeLayer};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
 use vectorcraft_geom::{Anchor, CubicBez, PathData, Point, SubPath};
 use vectorcraft_three_d::Facet;
 
@@ -21,8 +21,8 @@ use crate::{GeomContext, is_geometry};
 pub(crate) const MAX_WIRE_EDGES: usize = 1_000_000;
 
 /// The parameter that holds a 3D effect's render settings: an object whose `mode` is one of
-/// [`RENDER_MODES`], with the rendered image's `quality` ([`RENDER_QUALITIES`]), `resolution` and
-/// `background` ([`RENDER_BACKGROUNDS`]).
+/// [`RENDER_MODES`], with the rendered image's `quality` ([`RENDER_QUALITIES`]), `resolution`,
+/// `background` ([`RENDER_BACKGROUNDS`]) and `colorModel` ([`RENDER_COLOR_MODELS`]).
 pub const RENDER: &str = "render";
 
 /// The render modes of a 3D effect: `shaded` draws the lit faces, `wireframe` the edges of every
@@ -36,6 +36,11 @@ pub const RENDER_QUALITIES: [&str; 3] = ["low", "medium", "high"];
 
 /// What the rendered image shows where no surface is: nothing, or white.
 pub const RENDER_BACKGROUNDS: [&str; 2] = ["transparent", "white"];
+
+/// The color models of the rendered image, the ids of [`RasterColorModel`]: RGB pixels in every
+/// document, grayscale, or two pixel values, black and white on a white background and black and
+/// transparent on a transparent one.
+pub const RENDER_COLOR_MODELS: [&str; 3] = ["document", "grayscale", "bitmap"];
 
 /// The index in [`RENDER_QUALITIES`] of the quality a `render` without one takes (VectorCraft's own
 /// default).
@@ -51,6 +56,8 @@ pub struct RenderSettings {
     /// A white background, which makes the image opaque; otherwise it is transparent where no
     /// surface or shadow is.
     pub white: bool,
+    /// The image's color model, applied after the background.
+    pub color_model: RasterColorModel,
 }
 
 impl RenderSettings {
@@ -73,6 +80,11 @@ pub fn render_settings(id: &str, p: &Value) -> Option<RenderSettings> {
         quality: quality.unwrap_or(DEFAULT_QUALITY),
         resolution: render.get("resolution").and_then(Value::as_f64),
         white: render.get("background").and_then(Value::as_str) == Some("white"),
+        color_model: render
+            .get("colorModel")
+            .and_then(Value::as_str)
+            .and_then(|m| RasterColorModel::ALL.into_iter().find(|c| c.id() == m))
+            .unwrap_or_default(),
     })
 }
 
@@ -83,7 +95,8 @@ pub fn renders_image(fx: &Effect) -> bool {
 
 /// The message a `render` that breaks the rules of [`validate_render`] is refused with.
 const RENDER_RULES: &str = "`render` must be an object holding only mode (shaded, wireframe or rendered), quality (low, medium or high), \
-                            resolution (null or a number from 1 to 2400) and background (transparent or white)";
+                            resolution (null or a number from 1 to 2400), background (transparent or white) and colorModel \
+                            (document, grayscale or bitmap)";
 
 /// Check one `render` value against [`RENDER_RULES`].
 fn check_render(render: &Value) -> Result<(), String> {
@@ -93,6 +106,7 @@ fn check_render(render: &Value) -> Result<(), String> {
             "mode" => one_of(value, &RENDER_MODES),
             "quality" => one_of(value, &RENDER_QUALITIES),
             "background" => one_of(value, &RENDER_BACKGROUNDS),
+            "colorModel" => one_of(value, &RENDER_COLOR_MODELS),
             "resolution" => value.is_null() || value.as_f64().is_some_and(|r| (1.0..=2400.0).contains(&r)),
             _ => false,
         })
@@ -124,8 +138,9 @@ pub(crate) fn wireframe_params(id: &str, p: &Value) -> bool {
 /// Check the render settings in 3D effect `id`'s parameters `p`: `render`, when given to one of the
 /// effects in [`TAKES_RENDER`], is an object that holds only `mode` (one of [`RENDER_MODES`]),
 /// `quality` (one of [`RENDER_QUALITIES`]), `resolution` (`null`, or a number from 1 to 2400 pixels
-/// per inch) and `background` (one of [`RENDER_BACKGROUNDS`]). A key left out takes its default:
-/// `shaded`, `medium`, the document's raster effects resolution and `transparent`. The 3D (Classic)
+/// per inch), `background` (one of [`RENDER_BACKGROUNDS`]) and `colorModel` (one of
+/// [`RENDER_COLOR_MODELS`]). A key left out takes its default: `shaded`, `medium`, the document's
+/// raster effects resolution, `transparent` and `document`. The 3D (Classic)
 /// effects refuse it as a parameter they do not take.
 pub(crate) fn validate_render(id: &str, p: &Value) -> Result<(), String> {
     let Some(render) = p.get(RENDER).filter(|_| TAKES_RENDER.contains(&id)) else { return Ok(()) };

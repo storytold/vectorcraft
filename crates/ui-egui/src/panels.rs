@@ -39,6 +39,7 @@ pub mod opentype;
 pub mod paragraph;
 pub mod pathfinder;
 pub mod pattern_options;
+pub mod plugin_panel;
 pub mod preflight;
 pub mod properties;
 pub mod retype;
@@ -625,6 +626,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         crate::addons::pen::ID => crate::addons::pen::show(app, ui),
         crate::addons::units::ID => crate::addons::units::show(app, ui),
         id if library_panel::parse(id).is_some() => library_panel::show(app, ui, id),
+        id if plugin_panel::parse(id).is_some() => plugin_panel::show(app, ui, id),
         _ => {
             Text::new(tl!("This panel is on the roadmap (see the parity plan).")).shade(Shade::Muted).show(ui);
         }
@@ -803,24 +805,113 @@ pub(crate) fn apply_click(app: &mut VectorcraftApp, ui: &Ui, mut params: Value) 
 /// Fill and stroke as the proxies show them ([`vectorcraft_engine::Session::proxy_paints`]: the
 /// Appearance panel's active item for the proxy of its kind, else the first selected object's, a
 /// group's first painted object's, else the defaults for new art).
+/// Cached while the app has its interface context, per [`PaintInputs`].
 pub(crate) fn current_paints(app: &VectorcraftApp) -> (Paint, Paint) {
-    app.session.proxy_paints()
+    let Some(ctx) = &app.ui_ctx else { return app.session.proxy_paints() };
+    if app.session.active().is_none() {
+        return app.session.proxy_paints();
+    }
+    match pstate::<Option<Arc<(PaintInputs, (Paint, Paint))>>>(ctx, "proxy-paints") {
+        Some(c) if c.0.same(app, true) => c.1.clone(),
+        _ => {
+            #[cfg(test)]
+            PROXY_PAINT_WALKS.set(PROXY_PAINT_WALKS.get() + 1);
+            let paints = app.session.proxy_paints();
+            if let Some(inputs) = PaintInputs::of(app) {
+                set_pstate(ctx, "proxy-paints", Some(Arc::new((inputs, paints.clone()))));
+            }
+            paints
+        }
+    }
+}
+
+/// What the proxies' fill and stroke and the mixed marks are read from: the document and its
+/// revision, the selection, the Appearance panel's active item, whether the active tool paints with
+/// the proxies' colors, the picked gradient mesh points (picking points changes no revision) and the
+/// defaults for new art. Every proxy, panel and menu reads them several times a frame, so the walks
+/// of the selection are kept while these stay the same.
+pub(crate) struct PaintInputs {
+    uid: u64,
+    revision: u64,
+    /// The selected objects, the targeted object, and the symbol instance object or Objects on Path
+    /// member chosen in them; selected anchors and segments do not change the paints.
+    selection: (Vec<NodeId>, Option<NodeId>, Option<vectorcraft_doc::SymbolPart>, Option<NodeId>),
+    item: Option<usize>,
+    tool: (bool, bool),
+    /// Whether a selected object is a gradient mesh or could hold one, which the document revision
+    /// and the selection settle.
+    may_hold_mesh: bool,
+    mesh_points: Option<Value>,
+    defaults: (Paint, Paint),
+}
+
+impl PaintInputs {
+    /// The inputs of the active document; `None` without one.
+    fn of(app: &VectorcraftApp) -> Option<Self> {
+        let s = &app.session;
+        let st = s.active()?;
+        let may_hold_mesh =
+            st.selection.subjects().iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)) || n.is_container()));
+        Some(Self {
+            uid: st.uid,
+            revision: st.revision,
+            selection: (st.selection.objects.clone(), st.selection.target, st.selection.symbol_part.clone(), st.selection.on_path_member),
+            item: s.appearance_item(),
+            tool: (s.tool_paints(false), s.tool_paints(true)),
+            may_hold_mesh,
+            mesh_points: mesh_picks(app, may_hold_mesh),
+            defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
+        })
+    }
+
+    /// Whether the app's active document still has these inputs, the defaults for new art left out
+    /// unless `defaults`. Nothing is copied.
+    fn same(&self, app: &VectorcraftApp, defaults: bool) -> bool {
+        let s = &app.session;
+        let Some(st) = s.active() else { return false };
+        self.uid == st.uid
+            && self.revision == st.revision
+            && self.item == s.appearance_item()
+            && self.tool == (s.tool_paints(false), s.tool_paints(true))
+            && self.selection.0 == st.selection.objects
+            && self.selection.1 == st.selection.target
+            && self.selection.2 == st.selection.symbol_part
+            && self.selection.3 == st.selection.on_path_member
+            && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
+            // The revision and selection match, so `may_hold_mesh` still holds.
+            && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
+    }
+}
+
+/// The active tool's picked gradient mesh points (its `meshPoints` option); `None` for a tool that
+/// picks none or unless `may_hold_mesh`, when the options are not read.
+fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<Value> {
+    let s = &app.session;
+    if !may_hold_mesh || !vectorcraft_engine::Session::picks_mesh_points(s.tool_id()) {
+        return None;
+    }
+    s.tool_options().get("meshPoints").cloned()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`current_paints`] walked the selection on this thread.
+    pub(crate) static PROXY_PAINT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the selected objects' fills and strokes differ (the proxies show "?"), cached per
-/// document revision, Appearance panel item and picked gradient mesh points (picking points
-/// changes no revision).
+/// [`PaintInputs`] other than the defaults for new art.
 pub(crate) fn mixed_paints(app: &VectorcraftApp, ctx: &egui::Context) -> (bool, bool) {
-    type Key = (u64, u64, Option<usize>, Vec<(NodeId, Vec<usize>)>, (bool, bool));
-    let Some(st) = app.session.active() else { return (false, false) };
-    // Whether the proxies show the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) too.
-    let tool = (app.session.tool_paints(false), app.session.tool_paints(true));
-    let key: Key = (st.uid, st.revision, app.session.appearance_item(), app.session.fill_mesh_points(), tool);
-    match pstate::<Option<(Key, (bool, bool))>>(ctx, "proxy-mixed") {
-        Some((k, mixed)) if k == key => mixed,
+    if app.session.active().is_none() {
+        return (false, false);
+    }
+    match pstate::<Option<Arc<(PaintInputs, (bool, bool))>>>(ctx, "proxy-mixed") {
+        Some(c) if c.0.same(app, false) => c.1,
         _ => {
             let mixed = walk_mixed_paints(app);
-            set_pstate(ctx, "proxy-mixed", Some((key, mixed)));
+            if let Some(inputs) = PaintInputs::of(app) {
+                set_pstate(ctx, "proxy-mixed", Some(Arc::new((inputs, mixed))));
+            }
             mixed
         }
     }
@@ -1110,6 +1201,14 @@ pub(crate) enum Live {
     Released,
 }
 
+/// The reply's warning, or the first warning from its command steps, in the engine's English.
+pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
+    answer
+        .get("warning")
+        .and_then(Value::as_str)
+        .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)))
+}
+
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
@@ -1124,10 +1223,7 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
         }
         match app.session.preview(cmd, &params) {
             Ok(answer) => {
-                let warning = answer
-                    .get("warning")
-                    .and_then(Value::as_str)
-                    .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)));
+                let warning = command_warning(&answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1339,6 +1435,35 @@ mod tests {
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         panel_menu_states(&app, &mut states);
         assert_eq!(walks(), start + 2, "an edit is walked again");
+    }
+
+    /// The proxies, panels and menus read the shown fill and stroke many times a frame; the
+    /// selection is walked once while nothing they depend on changes.
+    #[test]
+    fn proxy_paints_walk_the_selection_once_per_change() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        for x in [10, 60, 110] {
+            app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let walks = || PROXY_PAINT_WALKS.get();
+        let start = walks();
+        let first = current_paints(&app);
+        for _ in 0..5 {
+            assert_eq!(current_paints(&app), first);
+            mixed_paints(&app, &ctx);
+        }
+        assert_eq!(walks(), start + 1, "five panel passes walk the selection once");
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#ff0000".into()), "an edit shows at once");
+        assert_eq!(walks(), start + 2, "an edit is walked again");
+        app.run("select.none", json!({})).unwrap();
+        current_paints(&app);
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#00ff00".into()), "a new default shows at once");
     }
 
     #[test]
@@ -1566,6 +1691,8 @@ mod tests_menu_names;
 mod tests_panel_rows;
 #[cfg(test)]
 mod tests_panel_spacing;
+#[cfg(test)]
+mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]

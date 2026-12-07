@@ -1,9 +1,7 @@
 //! The document tool as the framework's `CanvasTool`: the pointer and key calls of the tool host go to the engine
 //! session, and what the session asks of the UI is applied here.
 
-use std::any::Any;
 use std::cell::{Cell, RefCell, RefMut};
-use std::sync::Arc;
 
 use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, PressPhase};
 use craft::keymap::{Chord, Key};
@@ -12,9 +10,6 @@ use craft::ui::canvas::{
     Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
     ToolPointer,
 };
-use craft::ui::contract::DragPreview;
-use craft::ui::runtime::drag;
-use craft::ui::runtime::env::Env;
 use serde_json::json;
 use vectorcraft_engine::ViewInfo;
 use vectorcraft_geom::Point;
@@ -335,8 +330,14 @@ impl CanvasTool for SessionTool<'_> {
         }
         // Text typed into a panel's field (its preview) goes to the object it edits before the press can select another.
         if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
+            let shown_stop = app.session.previews_stop().then(|| app.session.shown_stop());
             if let Err(e) = app.session.commit_interaction() {
                 app.ui.status = e.to_string();
+            } else if let Some(index) = shown_stop {
+                // The tool press acts on the stop shown by the panel's preview.
+                if let Err(e) = app.run("gradient.selectStop", json!({"index": index})) {
+                    app.ui.status = e.to_string();
+                }
             }
             app.sync_views();
             app.canvas.committed_preview = true;
@@ -453,9 +454,6 @@ impl CanvasTool for SessionTool<'_> {
     fn cancel(&mut self, reason: CancelReason, cx: &mut ToolContext<'_>) {
         self.send_samples();
         let mut app = self.app();
-        if reason == CancelReason::Removed {
-            app.canvas.removed_press = true;
-        }
         if app.ui.screen_mode == 3 {
             // The tool had no press of Presentation Mode's.
             app.canvas.last_drag = None;
@@ -712,8 +710,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         app.canvas.keys_at = Some(ui.input(|i| i.time));
     }
     let view_info = app.view_info();
-    let carry = carried_session(ui.ctx());
-    app.canvas.removed_press = false;
     let mut picked = ToolHostResponse::default();
     let mut response = if crate::dialogs::recolor::edit_tab::with_theme_pick(app, |app, tool| picked = host_run(app, ui, pass, tool)) {
         picked
@@ -747,7 +743,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         drop(tool);
         response
     };
-    resume_carry(app, ui, pass, carry);
     // The framework ends a press at Escape; the engine's tool still takes the release that ends it.
     if app.canvas.escaped_press && !ui.input(|i| i.pointer.primary_down()) {
         app.canvas.escaped_press = false;
@@ -794,28 +789,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     }
     show_overlays(app, ui, pass, view_info);
     response
-}
-
-/// The art a move carries off the canvas and what the panels see of it, while that drag session runs.
-type Carry = (Arc<super::drops::CarriedArt>, Arc<crate::panel_drag::PanelDrag>);
-
-/// The drag session of art carried off the canvas, when one runs.
-fn carried_session(ctx: &egui::Context) -> Option<Carry> {
-    Some((drag::active::<super::drops::CarriedArt>(ctx)?, drag::active::<crate::panel_drag::PanelDrag>(ctx)?))
-}
-
-/// Starts the drag session `carry` again when the tool host ended it in this pass with the press's `Removed` cancel
-/// while the button is still held. The canvas was hidden for a pass, as when the art rests on another document's tab
-/// and comes back, and the release then drops the art where it lands.
-// Workaround: storytold/craft-libs#5281 keeps the session running; remove this with the pin bump that takes it.
-fn resume_carry(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, carry: Option<Carry>) {
-    let removed = std::mem::take(&mut app.canvas.removed_press);
-    let Some((art, panel)) = carry else { return };
-    if !removed || drag::active::<super::drops::CarriedArt>(ui.ctx()).is_some() || !ui.input(|i| i.pointer.primary_down()) {
-        return;
-    }
-    let also: Arc<dyn Any + Send + Sync> = panel;
-    drag::start(ui.ctx(), pass.id, &Env::of(ui).view(), art, vec![also], DragPreview::None);
 }
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {

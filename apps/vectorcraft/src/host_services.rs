@@ -80,7 +80,54 @@ fn a_dialog_is_marked_while_it_shows_and_not_after() {
 /// File → Show in Folder: select `path` in Finder / Explorer, or open its folder elsewhere.
 fn reveal(path: &str) -> Result<(), String> {
     explorer_safe(path)?;
-    reveal_command(path).spawn().map(|_| ()).map_err(|e| format!("can't show {path}: {e}"))
+    spawn_detached(&mut reveal_command(path)).map(drop).map_err(|e| format!("can't show {path}: {e}"))
+}
+
+/// The thread that waits for a process [`spawn_detached`] started; it returns the exit status.
+pub(crate) type Reaper = std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>;
+
+/// Starts `c` without the caller waiting for it. On Windows dropping the `Child` closes its handle,
+/// so there is no reaper. Elsewhere a thread waits for the process, so it is reaped when it ends
+/// instead of staying a zombie until the app exits. The thread starts first, so a process is never
+/// started without a waiter.
+pub(crate) fn spawn_detached(c: &mut std::process::Command) -> std::io::Result<Option<Reaper>> {
+    #[cfg(windows)]
+    let started = c.spawn().map(|_| None);
+    #[cfg(not(windows))]
+    let started = {
+        let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
+        let reaper = std::thread::Builder::new().name("process reaper".into()).spawn(move || match receive.recv() {
+            Ok(mut child) => child.wait(),
+            Err(_) => Err(std::io::Error::other("the process did not start")),
+        })?;
+        let child = c.spawn()?;
+        // The reaper holds the receiver until it gets the child, so this send always arrives.
+        let _ = send.send(child);
+        Ok(Some(reaper))
+    };
+    started
+}
+
+/// Linux keeps `/proc/<pid>` in state `Z` for a process that ended until its parent waits for it.
+/// A pid the kernel has given to a new process since is not in state `Z`.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_started_process_is_reaped_once_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let mut c = std::process::Command::new("sh");
+    c.arg("-c").arg("echo $$ > \"$1\"; exit 3").arg("sh").arg(&pid_file);
+    let reaper = spawn_detached(&mut c).unwrap().expect("a reaper on Linux");
+    let status = reaper.join().unwrap().unwrap();
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let pid = pid.trim().to_string();
+    assert!(!pid.is_empty(), "the process wrote its pid");
+    // `/proc/<pid>/stat` is `pid (comm) state ...`; a missing file means the pid is free.
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').next().map(str::to_string)));
+    assert_ne!(state.as_deref(), Some("Z"), "process {pid} is still a zombie");
+    assert_eq!(status.code(), Some(3), "the reaper reads the process's own exit");
 }
 
 #[cfg(target_os = "macos")]
@@ -114,14 +161,14 @@ fn open_file_url(url: &str) -> Result<(), String> {
     webbrowser::open(url).map_err(|e| format!("can't open {url}: {e}"))
 }
 
-/// Opens a link with the system's handler, without waiting for it:
+/// Opens a link with the system's handler, without the caller waiting for it:
 /// `craft::platform::open::open_external` on macOS and Windows, xdg-open elsewhere ([`link_command`]).
 pub(crate) fn open_link(url: &str) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", windows)))]
     {
         let mut c = link_command(url)?;
         c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        c.spawn().map(|_| ()).map_err(|e| format!("can't open {url}: {e}"))
+        spawn_detached(&mut c).map(drop).map_err(|e| format!("can't open {url}: {e}"))
     }
     #[cfg(any(target_os = "macos", windows))]
     {
@@ -129,10 +176,10 @@ pub(crate) fn open_link(url: &str) -> Result<(), String> {
     }
 }
 
-/// xdg-open with `url` as its only argument. xdg-open stops with "unexpected option" at any
-/// argument that starts with `-`, `--` included, which `craft::platform::open::open_external` puts
-/// before the URL, so a URL that starts with `-` is refused here instead. Remove this once
-/// craft-libs' `open_external` runs xdg-open without `--`.
+/// xdg-open with `url` as its only argument, as `craft::platform::open::open_external` runs it.
+/// xdg-open stops with "unexpected option" at any argument that starts with `-`, so a URL that
+/// starts with `-` is refused. [`open_link`] starts it with [`spawn_detached`], which reaps the
+/// process when it ends; `open_external` does not wait for the process it starts.
 #[cfg(not(any(target_os = "macos", windows)))]
 fn link_command(url: &str) -> Result<std::process::Command, String> {
     if url.starts_with('-') {
@@ -265,7 +312,7 @@ fn open_file(path: &str) -> Result<(), String> {
     let mut c = std::process::Command::new("xdg-open");
     #[cfg(not(windows))]
     c.arg(path);
-    c.spawn().map(|_| ()).map_err(|e| format!("can't open {path}: {e}"))
+    spawn_detached(&mut c).map(drop).map_err(|e| format!("can't open {path}: {e}"))
 }
 
 /// Edit Original with Preferences › File Handling › Use System Defaults for Edit Original off
@@ -340,7 +387,7 @@ fn launch_application(app: &std::path::Path, path: &str) -> Result<bool, String>
         }
     }
     #[cfg(not(target_os = "macos"))]
-    c.spawn().map(|_| true).map_err(|e| format!("can't open {path} in {}: {e}", app.display()))
+    spawn_detached(&mut c).map(|_| true).map_err(|e| format!("can't open {path} in {}: {e}", app.display()))
 }
 
 /// PhotoCraft where it is installed: the first of [`photocraft_candidates`] that is an application.

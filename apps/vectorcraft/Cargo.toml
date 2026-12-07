@@ -93,6 +93,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 # Waits for the answer of a file dialog shown as a sheet (src/main.rs, #867). MIT OR Apache-2.0,
 # already in the build through eframe.
 pollster = "1"
+# eframe's OpenGL renderer, which draws the window when Metal lists no graphics adapter that can
+# show it (src/gpu.rs, #11042). MIT OR Apache-2.0.
+eframe = { workspace = true, features = ["glow"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # GNOME/Wayland needs client-side window controls without a bundled title font.
@@ -135,3 +138,7 @@ winresource = "0.1"
 tempfile = "3"
 # The framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 craft = { workspace = true, features = ["ui-testing"] }
+# wgpu's noop backend, for the device-lost test without graphics hardware (src/app.rs). MIT OR
+# Apache-2.0, already in the build through eframe.
+wgpu = { version = "30", default-features = false, features = ["noop"] }
+pollster = "1"

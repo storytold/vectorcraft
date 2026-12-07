@@ -14,7 +14,8 @@
 //! plug-in adds), opens, closes or switches documents, or undoes or redoes, whatever its manifest
 //! lists. A command whose params name a file or folder is refused unless [`NOT_FILES`] says that
 //! key names part of the document in it, and so is a call whose arguments carry such a key at any
-//! depth ([`names_file`]); a call runs with no file or folder readable or writable
+//! depth ([`names_file`]), except inside a [`NAMED_MEMBERS`] object whose members are names;
+//! a call runs with no file or folder readable or writable
 //! ([`execute_confined`]). Every other command is refused too unless
 //! [`reviewed::ALLOWED`] lists it, so a command added to the registry later is refused until
 //! someone decides.
@@ -119,6 +120,7 @@ const FILE_KEYS: &[&str] = &[
     "destinationFolder",
     "sourceFolder",
     "diffPath",
+    "xrefPaths",
     "fontsFolder",
     "pluginsFolder",
     "recoveryFolder",
@@ -158,7 +160,8 @@ pub fn location_in(spec: &CommandSpec, key: &str) -> Option<Location> {
 
 /// A place in the params of a command. What a key names on disk depends on the command and on the
 /// keys above it: [`key_location`], less a key [`NOT_FILES`] names for the command at the top of its
-/// params and one at the end of a [`NESTED_NOT_FILES`] key list. A walk of params starts at
+/// params and one at the end of a [`NESTED_NOT_FILES`] key list. Inside a [`NAMED_MEMBERS`] object,
+/// members are names and nothing below them is a param. A walk of params starts at
 /// [`ParamsPlace::top`] and goes down with [`ParamsPlace::member`] and [`ParamsPlace::item`].
 #[derive(Clone, Copy, Debug)]
 pub struct ParamsPlace {
@@ -168,13 +171,15 @@ pub struct ParamsPlace {
     top: bool,
     /// The keys of a [`NESTED_NOT_FILES`] list still to follow below this place.
     trail: Option<&'static [&'static str]>,
+    /// Whether this is inside a [`NAMED_MEMBERS`] object, where no key is a param.
+    data: bool,
 }
 
 impl ParamsPlace {
     /// The top of the params of `spec`, or of a command that isn't known (`None`), where every key in
     /// [`FILE_KEYS`] names a file or a folder.
     pub fn top(spec: Option<&CommandSpec>) -> ParamsPlace {
-        ParamsPlace { command: spec.map(|s| s.id), top: true, trail: None }
+        ParamsPlace { command: spec.map(|s| s.id), top: true, trail: None, data: false }
     }
 
     /// The top of the params of the command with id `id` ([`ParamsPlace::top`]).
@@ -204,8 +209,12 @@ impl ParamsPlace {
 
     /// The place of member `key` of an object here, with what `key` names on disk there. `carried` is
     /// [`ParamsPlace::carried`] of that object: its `params` member is then the top of that command's
-    /// params, and names no file.
+    /// params, and names no file. Inside a [`NAMED_MEMBERS`] object, every member and everything
+    /// below it names no file, even when it looks like a call.
     pub fn member(self, key: &str, carried: Option<ParamsPlace>) -> (ParamsPlace, Option<Location>) {
+        if self.data {
+            return (self, None);
+        }
         if key == "params"
             && let Some(inner) = carried
         {
@@ -218,16 +227,24 @@ impl ParamsPlace {
             self.trail.filter(|keys| keys.first() == Some(&key)).map(|keys| keys.get(1..).unwrap_or_default())
         };
         let document = (self.top && self.command.is_some_and(|id| NOT_FILES.contains(&(id, key)))) || rest.is_some_and(<[&str]>::is_empty);
-        let place = ParamsPlace { command: self.command, top: false, trail: rest.filter(|keys| !keys.is_empty()) };
+        let place = ParamsPlace {
+            command: self.command,
+            top: false,
+            trail: rest.filter(|keys| !keys.is_empty()),
+            data: self.top && self.command.is_some_and(|id| NAMED_MEMBERS.contains(&(id, key))),
+        };
         (place, if document { None } else { key_location(key) })
     }
 
     /// The place of item `index` of an array here. `step` is [`ParamsPlace::step`] of that array: its
-    /// item 1 is then the top of that command's params.
+    /// item 1 is then the top of that command's params, except inside a [`NAMED_MEMBERS`] object.
     pub fn item(self, index: usize, step: Option<ParamsPlace>) -> ParamsPlace {
+        if self.data {
+            return self;
+        }
         match step {
             Some(inner) if index == 1 => inner,
-            _ => ParamsPlace { command: self.command, top: false, trail: None },
+            _ => ParamsPlace { command: self.command, top: false, trail: None, data: false },
         }
     }
 }
@@ -269,6 +286,12 @@ const NESTED_NOT_FILES: &[(&str, &[&str])] = &[
     ("imageTrace.makeAndExpand", &["params", "paths"]),
     ("imageTrace.makeAndExpand", &["savedPreset", "paths"]),
 ];
+
+/// Commands and the object param of theirs whose members are names, not param keys: variable
+/// names in a data set's values. Nothing below those members is a param, including an image
+/// variable's path string; the call still runs with no file access ([`execute_confined`]). Each
+/// key is a param the command takes ([`takes_param`]).
+const NAMED_MEMBERS: &[(&str, &str)] = &[("dataset.new", "values"), ("dataset.set", "values")];
 
 /// Does `spec` take `key` as a param: its params description names it as one of its keys, or one
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
@@ -336,6 +359,21 @@ pub(crate) fn check_allowlist(m: &vectorcraft_plugins::Manifest) -> (Vec<&str>, 
     (unknown, refused)
 }
 
+/// Why panel `m` may not have command `id` run with `args` in answer to one of its events
+/// (`plugin.panelEvent`), or `None` when it may: its `commandAllowlist` names the command, a
+/// plug-in may call it ([`denied`]), and `args` names no plug-in ([`names_plugin`]) and no file or
+/// folder ([`names_file`]), as for a filter's call ([`call`]).
+pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &Value) -> Option<&'static str> {
+    if !m.allows_call(id) {
+        return Some("its manifest's `commandAllowlist` doesn't list it");
+    }
+    match super::find_command(id) {
+        None => Some("no command has that id"),
+        Some(spec) if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) => Some("a plug-in may not call it"),
+        Some(_) => None,
+    }
+}
+
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
 pub(crate) fn names_key(text: &str, key: &str) -> bool {
     text.match_indices(key).any(|(at, _)| {
@@ -348,7 +386,8 @@ pub(crate) fn names_key(text: &str, key: &str) -> bool {
 /// Does `args`, the arguments of a call of command `id`, carry a key that names a file or a folder at
 /// any depth (in objects and in arrays, [`ParamsPlace`]), such as an effect's `textureImage.path`?
 /// Only a key [`NOT_FILES`] names for `id`, at the top level, and one at the end of a
-/// [`NESTED_NOT_FILES`] key list for `id`, aren't counted. A call or a recorded step inside `args`
+/// [`NESTED_NOT_FILES`] key list for `id`, aren't counted, nor is any key inside a [`NAMED_MEMBERS`]
+/// object. A call or a recorded step inside `args`
 /// is read as part of `id`'s arguments, not as the command it names. The walk keeps its own stack,
 /// so deep arguments can't overflow the thread's.
 fn names_file(id: &str, args: &Value) -> bool {
@@ -375,22 +414,25 @@ fn names_file(id: &str, args: &Value) -> bool {
 /// `effect`).
 const PLUGIN_KEYS: &[&str] = &["effect", "effects", "id", "command", "commands"];
 
-/// Does `v` name a plug-in anywhere: an effect or a command ([`PLUGIN_KEYS`]) whose id starts with
-/// `plugin.`, at any depth? A call that does is refused, so a plug-in never runs another, or
-/// itself. Other strings, such as text, may start with `plugin.`.
-fn names_plugin(v: &Value) -> bool {
-    names_plugin_in(v, false)
-}
-
-/// [`names_plugin`] for `v`, the value of a key in [`PLUGIN_KEYS`] (or an item of one) when
-/// `named`.
-fn names_plugin_in(v: &Value, named: bool) -> bool {
-    match v {
-        Value::String(s) => named && s.starts_with(vectorcraft_plugins::PREFIX),
-        Value::Array(a) => a.iter().any(|x| names_plugin_in(x, named)),
-        Value::Object(o) => o.iter().any(|(k, x)| names_plugin_in(x, PLUGIN_KEYS.contains(&k.as_str()))),
-        _ => false,
+/// Does `args`, the arguments of a call of command `id`, name a plug-in anywhere: an effect or a
+/// command ([`PLUGIN_KEYS`]) whose id starts with `plugin.`, at any depth? A call that does is
+/// refused, so a plug-in never runs another, or itself. Other strings, such as text, may start with
+/// `plugin.`, and so may anything inside a [`NAMED_MEMBERS`] object, whose members are names
+/// ([`ParamsPlace`]).
+fn names_plugin(id: &str, args: &Value) -> bool {
+    let mut stack: Vec<(&Value, ParamsPlace, bool)> = vec![(args, ParamsPlace::of(id), false)];
+    while let Some((v, place, named)) = stack.pop() {
+        if place.data {
+            continue;
+        }
+        match v {
+            Value::String(s) if named && s.starts_with(vectorcraft_plugins::PREFIX) => return true,
+            Value::Array(a) => stack.extend(a.iter().enumerate().map(|(i, x)| (x, place.item(i, None), named))),
+            Value::Object(o) => stack.extend(o.iter().map(|(k, x)| (x, place.member(k, None).0, PLUGIN_KEYS.contains(&k.as_str())))),
+            _ => {}
+        }
     }
+    false
 }
 
 /// Commits an edit in progress in the active document (not a preview's), as [`transaction`] does →
@@ -446,7 +488,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if denied(spec).is_some() || names_plugin(args) || names_file(id, args) {
+    if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -640,8 +682,9 @@ impl Transaction {
 /// The session state outside the documents that a command a plug-in may call changes: the paint
 /// defaults and the colors it remembers, the drawing mode, the clipboard, the undo group, the
 /// preferences and menu checks, the selected gradient stop, mesh point and Appearance item, and the
-/// options a command keeps for its next run. [`transaction`] puts it back when a run fails.
-struct Saved {
+/// options a command keeps for its next run. [`transaction`] puts it back when a run fails, and so
+/// does `plugin.panelEvent` when the commands a panel answered with fail.
+pub(crate) struct Saved {
     paint: crate::PaintDefaults,
     fill_active: bool,
     draw_mode: crate::DrawMode,
@@ -667,7 +710,7 @@ struct Saved {
 }
 
 impl Saved {
-    fn of(s: &Session) -> Saved {
+    pub(crate) fn of(s: &Session) -> Saved {
         Saved {
             paint: s.paint.clone(),
             fill_active: s.fill_active,
@@ -694,7 +737,7 @@ impl Saved {
         }
     }
 
-    fn restore(self, s: &mut Session) {
+    pub(crate) fn restore(self, s: &mut Session) {
         s.paint = self.paint;
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
@@ -727,8 +770,9 @@ mod tests {
 
     /// Every command in the registry is sorted: the ones a plug-in may call take no file, folder,
     /// clipboard, preference or script param, and the known file, document, script and history
-    /// commands are refused. Each [`NOT_FILES`] key, and the first key of each [`NESTED_NOT_FILES`]
-    /// list, is a param its command takes, not a word in its description's prose or result.
+    /// commands are refused. Each [`NOT_FILES`] or [`NAMED_MEMBERS`] key, and the first key of each
+    /// [`NESTED_NOT_FILES`] list, is a param its command takes, not a word in its description's prose
+    /// or result.
     #[test]
     fn every_command_is_sorted() {
         let specs = crate::cmd::command_specs();
@@ -782,6 +826,9 @@ mod tests {
             assert!(FILE_KEYS.contains(key), "{id} `{key}` isn't a file key");
             assert!(real(id, key), "{id} has no `{key}` param");
         }
+        for (id, key) in NAMED_MEMBERS {
+            assert!(real(id, key), "{id} has no `{key}` param");
+        }
         for (id, keys) in NESTED_NOT_FILES {
             let (Some(first), Some(last)) = (keys.first(), keys.last()) else { panic!("{id}: an empty key list") };
             assert!(FILE_KEYS.contains(last), "{id} {keys:?} doesn't end at a file key");
@@ -829,14 +876,26 @@ mod tests {
     #[test]
     fn a_plugin_is_named_only_as_an_effect_or_a_command() {
         use serde_json::json;
-        assert!(names_plugin(&json!({"effect": "plugin.test.fx"})));
-        assert!(names_plugin(&json!({"id": "plugin.test.fx"})));
-        assert!(names_plugin(&json!({"effects": ["builtin.blur", "plugin.test.fx"]})));
-        assert!(names_plugin(&json!({"items": [{"effect": "plugin.test.fx", "params": {}}]})));
-        assert!(names_plugin(&json!({"command": "plugin.test.run"})));
-        assert!(!names_plugin(&json!({"text": "plugin.example"})));
-        assert!(!names_plugin(&json!({"name": "plugin.style", "effect": "drop-shadow"})));
-        assert!(!names_plugin(&json!({"effect": {"name": "plugin.style"}})));
+        assert!(names_plugin("effect.apply", &json!({"effect": "plugin.test.fx"})));
+        assert!(names_plugin("effect.apply", &json!({"id": "plugin.test.fx"})));
+        assert!(names_plugin("effect.apply", &json!({"effects": ["builtin.blur", "plugin.test.fx"]})));
+        assert!(names_plugin("command.batch", &json!({"items": [{"effect": "plugin.test.fx", "params": {}}]})));
+        assert!(names_plugin("command.batch", &json!({"command": "plugin.test.run"})));
+        assert!(!names_plugin("text.set", &json!({"text": "plugin.example"})));
+        assert!(!names_plugin("effect.apply", &json!({"name": "plugin.style", "effect": "drop-shadow"})));
+        assert!(!names_plugin("effect.apply", &json!({"effect": {"name": "plugin.style"}})));
+    }
+
+    /// A data set's values are named by variables, so a text variable called `effect` whose value
+    /// starts with `plugin.` names no plug-in; a real effect param beside them still does.
+    #[test]
+    fn a_data_set_value_names_no_plugin() {
+        use serde_json::json;
+        for id in ["dataset.new", "dataset.set"] {
+            assert!(!names_plugin(id, &json!({"values": {"effect": "plugin.example", "command": ["plugin.x"]}})), "{id}");
+            assert!(names_plugin(id, &json!({"effect": "plugin.example", "values": {}})), "{id}");
+        }
+        assert!(names_plugin("object.move", &json!({"values": {"effect": "plugin.example"}})));
     }
 
     /// A file or folder key counts at any depth, in objects and in arrays; a key [`NOT_FILES`] names
@@ -849,6 +908,8 @@ mod tests {
         assert!(names_file("effect.setParams", &texture));
         assert!(names_file("effect.apply", &json!({"params": {"layers": [{"name": "a"}, {"folder": "/tmp"}]}})));
         assert!(names_file("select.all", &json!([[[{"file": "file:///etc/hosts"}]]])));
+        // The drawings given for a DXF's external references are files.
+        assert!(names_file("document.open", &json!({"name": "a.dxf", "dataBase64": "", "dxf": {"xrefPaths": {"Plan": "/tmp/plan.dxf"}}})));
         // A web link and an export's grouping name no file.
         assert!(!names_file("attributes.set", &json!({"url": "https://example.com/a"})));
         assert!(!names_file("object.move", &json!({"opts": {"folders": "rows", "alignToPath": "baseline"}})));
@@ -863,6 +924,21 @@ mod tests {
         assert!(names_file("object.move", &json!({"path": [[0, 0]]})));
         // object.setLiveShape takes no `path`; its description says "on any path:" in its prose.
         assert!(names_file("object.setLiveShape", &json!({"path": "/tmp/x"})));
+    }
+
+    /// Data set values use variable names, and nothing inside them is a file param.
+    #[test]
+    fn data_set_values_name_no_file() {
+        use serde_json::json;
+        for id in ["dataset.new", "dataset.set"] {
+            for key in FILE_KEYS {
+                assert!(!names_file(id, &json!({"values": {(*key): "hello"}})));
+            }
+            assert!(!names_file(id, &json!({"values": {"path": [{"file": "/tmp/x"}]}})));
+            assert!(names_file(id, &json!({"path": "/tmp/x", "values": {"path": "hello"}})));
+            assert!(names_file(id, &json!({"options": {"values": {"path": "/tmp/x"}}})));
+        }
+        assert!(names_file("object.move", &json!({"values": {"path": "/tmp/x"}})));
     }
 
     /// Image Trace's path fidelity setting `paths` names no file, but only inside its tracing

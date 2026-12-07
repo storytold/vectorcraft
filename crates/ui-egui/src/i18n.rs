@@ -35,14 +35,18 @@ use std::io::Read as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use craft::i18n::{I18n, fmt_plain};
+use craft::i18n::{CatalogSource, I18n, fmt_plain};
 
 pub use craft::i18n::Lang;
 
 // The catalogs of every language but English (the source language), by code: `CATALOGS`, each
-// `(code, Brotli-compressed text, text length in bytes)`, which `build.rs` writes from `i18n/*.tsv`.
+// `(code, Brotli-compressed text, text length in bytes, the language's name in itself or "")`,
+// which `build.rs` writes from `i18n/*.tsv`.
 // English is reserved by `craft-i18n` and has no catalog.
 include!(concat!(env!("OUT_DIR"), "/i18n_catalogs.rs"));
+
+/// One entry of [`CATALOGS`].
+type CatalogEntry = (&'static str, &'static [u8], usize, &'static str);
 
 /// The largest catalog [`unpack`] returns, in bytes (`build.rs` embeds none larger).
 const MAX_CATALOG_BYTES: usize = 8 << 20;
@@ -61,83 +65,77 @@ fn unpack(packed: &[u8], len: usize) -> Result<String, String> {
     String::from_utf8(text).map_err(|e| e.to_string())
 }
 
-/// The embedded catalogs unpacked, as `I18n::from_owned` takes them: (code, shared catalog (none),
-/// the app's catalog). A catalog that can't be unpacked is left out and comes back as a problem.
-fn catalogs() -> (Vec<(String, String, String)>, Vec<String>) {
-    unpack_catalogs(CATALOGS)
-}
-
-/// [`catalogs`] for the given `(code, compressed text, text length)` list; on the desktop the
-/// catalogs are unpacked on several threads.
-fn unpack_catalogs(list: &[(&str, &[u8], usize)]) -> (Vec<(String, String, String)>, Vec<String>) {
-    let unpack_all =
-        |piece: &[(&str, &[u8], usize)]| piece.iter().map(|&(code, packed, len)| (code.to_string(), unpack(packed, len))).collect::<Vec<_>>();
-    #[cfg(not(target_arch = "wasm32"))]
-    let unpacked = {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
-        let per = list.len().div_ceil(threads).max(1);
-        std::thread::scope(|scope| {
-            // A piece whose thread can't be started is unpacked on this one.
-            let pieces: Vec<_> = list
-                .chunks(per)
-                .map(|piece| (piece, std::thread::Builder::new().name("i18n-unpack".into()).spawn_scoped(scope, move || unpack_all(piece)).ok()))
-                .collect();
-            let stopped =
-                |piece: &[(&str, &[u8], usize)]| piece.iter().map(|&(code, ..)| (code.to_string(), Err("unpacking stopped".to_string()))).collect();
-            pieces
-                .into_iter()
-                .flat_map(|(piece, handle)| match handle {
-                    Some(handle) => handle.join().unwrap_or_else(|_| stopped(piece)),
-                    None => unpack_all(piece),
-                })
-                .collect::<Vec<_>>()
-        })
-    };
-    #[cfg(target_arch = "wasm32")]
-    let unpacked = unpack_all(list);
-    let mut texts = Vec::with_capacity(unpacked.len());
-    let mut problems = Vec::new();
-    for (code, text) in unpacked {
-        match text {
-            Ok(text) => texts.push((code, String::new(), text)),
-            Err(e) => problems.push(format!("{code}: the embedded catalog can't be unpacked ({e}); skipped")),
-        }
-    }
-    (texts, problems)
+/// The embedded catalogs as `I18n::from_sources` takes them: (code, the language's name in itself,
+/// a source that unpacks the catalog). Each catalog is unpacked when its language is first looked
+/// up in, so an interface shown in English unpacks none. A catalog that can't be unpacked leaves its
+/// language in English, and `I18n::check_all` reports it.
+/// `unpack` is [`unpack`] outside tests.
+fn sources(
+    list: &'static [CatalogEntry],
+    unpack: fn(&[u8], usize) -> Result<String, String>,
+) -> impl Iterator<Item = (String, Option<String>, CatalogSource)> {
+    list.iter().map(move |&(code, packed, len, name)| {
+        let source: CatalogSource = Box::new(move || unpack(packed, len));
+        (code.to_string(), Some(name.to_string()), source)
+    })
 }
 
 /// The codes of [`CATALOGS`] the interface offers. Browsers cannot use the native installed-font
-/// fallback, so on the web a language whose text would be missing-glyph boxes (Gujarati without a
-/// Gujarati face, see [`has_gujarati_face`]) is not offered, including when restoring a preference.
+/// fallback, so on the web a language is offered only when every script its text is written in
+/// has a face ([`has_face_for`], with `faces` the script tags of each interface face), including
+/// when restoring a preference. Otherwise its text would be missing-glyph boxes.
 /// Arabic is kept unavailable to users until the shared catalog in `storytold/craft-i18n` is consumed.
-fn offered_codes(web: bool, gujarati_font: bool) -> Vec<&'static str> {
-    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| *code != "ar" && (*code != "gu" || !web || gujarati_font)).collect()
+fn offered_codes(web: bool, faces: &[&[&str]]) -> Vec<&'static str> {
+    CATALOGS.iter().map(|(code, ..)| *code).filter(|code| *code != "ar" && (!web || has_face_for(code, faces))).collect()
 }
 
-/// Whether the interface has a Gujarati face: an embedded craft-fonts face, or on the web a face
-/// the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
-/// `crates/text/web-fonts.txt`) and fetches when Gujarati text needs it.
-fn has_gujarati_face() -> bool {
+/// Scripts the interface's own faces draw in every build: Latin, Cyrillic and Greek (the craft
+/// font stack's default app scripts).
+const APP_SCRIPTS: &[&str] = &["Latn", "Cyrl", "Grek"];
+
+/// Whether the interface can draw every script craft-i18n lists for language `code`: each is one
+/// of [`APP_SCRIPTS`] or a script that one of `faces` (each face's script tags) is tagged with.
+fn has_face_for(code: &str, faces: &[&[&str]]) -> bool {
+    craft::i18n::scripts(code)
+        .iter()
+        .map(|s| s.code())
+        .all(|script| APP_SCRIPTS.contains(&script) || faces.iter().any(|tags| tags_cover(tags, script)))
+}
+
+/// Whether a face tagged `tags` draws `script`. A tag matches its script, with or without a `-`
+/// subtag (`Hant-HK`), and the CJK union tags also cover their parts (`Jpan`: Han and kana;
+/// `Kore`: Hangul and Han; `Hans` and `Hant`: Han).
+fn tags_cover(tags: &[&str], script: &str) -> bool {
+    tags.iter().any(|tag| {
+        let base = tag.split('-').next().unwrap_or(tag);
+        base == script
+            || match base {
+                "Jpan" => matches!(script, "Hani" | "Hira" | "Kana"),
+                "Kore" => matches!(script, "Hang" | "Hani"),
+                "Hans" | "Hant" => script == "Hani",
+                _ => false,
+            }
+    })
+}
+
+/// The script tags of the interface's faces: the embedded craft-fonts faces, and on the web the
+/// faces the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
+/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts.
+fn interface_face_scripts() -> Vec<&'static [&'static str]> {
     #[cfg(target_arch = "wasm32")]
     let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
     #[cfg(not(target_arch = "wasm32"))]
     let served = std::iter::empty();
-    has_gujarati_face_in(vectorcraft_text::CRAFT_FONTS, served)
+    vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).chain(served).collect()
 }
 
-/// [`has_gujarati_face`] for the given embedded faces and the scripts of each served face.
-fn has_gujarati_face_in<'a>(embedded: &[vectorcraft_text::EmbeddedFace], mut served: impl Iterator<Item = &'a [&'a str]>) -> bool {
-    embedded.iter().any(|f| f.has_script("Gujr")) || served.any(|scripts| scripts.contains(&"Gujr"))
-}
-
-/// The one catalog set of the process, built on first use, which is when the catalogs are unpacked.
+/// The one catalog set of the process, built on first use. A catalog is unpacked on the first
+/// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), has_gujarati_face());
-        let (texts, mut problems) = catalogs();
-        let (i18n, built) = I18n::from_owned(texts, &offered);
-        problems.extend(built);
+        let offered = offered_codes(cfg!(target_arch = "wasm32"), &interface_face_scripts());
+        let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
         for problem in problems {
             log::warn!("vectorcraft: interface language catalog: {problem}");
         }

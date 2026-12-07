@@ -841,6 +841,30 @@ fn eyedropper_hover_outline_is_the_object_the_click_acts_on() {
     assert_ne!(fill(&app, front), fill(&app, target));
 }
 
+/// With a pick armed for a stop of the gradient the Shape Builder paints with, the Eyedropper's hover object is the
+/// object a click samples into that stop, and none once a preview shows no stop, since the click then switches back
+/// to the Shape Builder without sampling. The preview changes neither the document nor the selected stop.
+#[test]
+fn eyedropper_hover_object_follows_the_stop_a_preview_shows() {
+    let mut app = blank();
+    let source = filled(&mut app, 100.0, 100.0, 100.0, 100.0, "#ff0000");
+    app.select_tool("shapeBuilder");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "linear"})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("stop", &json!("shapeBuilder"));
+    let over = Point::new(150.0, 150.0);
+    let hovered = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        eyedropper_hover_object(app, over, NO_KEYS, view)
+    };
+    app.session.begin_interaction("Gradient").unwrap();
+    assert_eq!(hovered(&mut app), Some(source), "the click samples the rectangle into the stop");
+    assert!(app.session.preview_stop(None));
+    assert_eq!(app.session.selected_stop(), Some(1), "the selected stop stays");
+    assert_eq!(hovered(&mut app), None, "with no stop shown the click switches back");
+}
+
 #[test]
 fn a_group_of_too_many_paths_has_no_hover_outline_and_a_key_outline_of_its_bounds() {
     let mut app = blank();
@@ -1132,6 +1156,16 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         }
     });
     app.session.active_mut().unwrap().selection.segments.clear();
+    // Another path's selected anchors far off the canvas: their handles, ends and lines both off it, are left out.
+    let far = id_of(&app.run("path.create", json!({"d": "M-3000 -3000 C-2900 -3100 -2800 -3100 -2700 -3000"})).unwrap());
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    app.run("select.anchors", json!({"id": far.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
+    compare(&mut app, "handles of another path off the canvas", &|anchors| {
+        assert!(
+            anchors.selection.others.iter().any(|(key, knots)| !knots.is_empty() && anchors.paths.iter().any(|p| p.key == *key)),
+            "another path's anchors are selected"
+        );
+    });
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("curvature");
     compare(&mut app, "the Curvature tool", &same);
@@ -1439,6 +1473,7 @@ fn kept_at_one_pixel_per_point() -> KeptMesh {
             pixels_per_point: 1.0,
             options: egui::epaint::TessellationOptions::default(),
             look,
+            joins: Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0),
         },
         mesh: Arc::new(egui::Mesh::default()),
         moved: [0.0; 2],

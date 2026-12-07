@@ -7,7 +7,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
-use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
 use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_three_d::{Light, MeshProjection};
 
@@ -18,9 +19,13 @@ use super::wireframe::RenderSettings;
 /// shaded faces.
 pub const TOO_LARGE: &str = "The 3D render is too large; showing the shaded faces instead";
 
-/// The message for a solid painted with something other than an opaque solid color in Normal
-/// blending, or with graphics; the effect then draws its shaded faces.
-pub const OPAQUE_ONLY: &str = "The 3D render shows opaque solid colors only; showing the shaded faces instead";
+/// The message for a solid painted with something other than a solid color, one with graphics, and
+/// one under a group member's opacity mask or blending mode; the effect then draws its shaded faces.
+pub const OPAQUE_ONLY: &str = "The 3D render shows solid colors only; showing the shaded faces instead";
+
+/// The message for Revolve on a group with a member painted below 100% opacity or in a blending
+/// mode other than Normal; the effect then draws its shaded faces.
+pub const GROUP_OPAQUE_ONLY: &str = "Revolve on a group renders opaque members in Normal blending only; showing the shaded faces instead";
 
 /// The message for a later geometry effect that reshapes paths but leaves images unchanged.
 pub const PATHS_ONLY: &str = "A later effect reshapes the 3D object's paths; showing the shaded faces instead";
@@ -60,15 +65,21 @@ pub fn three_d_bounds_art_in(doc: Option<&vectorcraft_doc::Document>, n: &Node) 
 }
 
 /// The image rectangle for painted measurements, with the same eligibility and scene limits as
-/// the rendered image, without rasterizing or adding an image to the cache.
+/// the rendered image, using `apart` to separate an item effect's plane in every build, without
+/// rasterizing or adding an image to the cache.
 pub(crate) fn bounds_art(
     doc: Option<&vectorcraft_doc::Document>,
     id: NodeId,
     lighting: &Lighting,
     meshes: &[SolidMesh],
     settings: RenderSettings,
+    apart: bool,
 ) -> Result<Option<Arc<Node>>, String> {
-    art(doc, id, lighting, meshes, settings, true)?;
+    art(doc, id, lighting, meshes, settings, apart, true)?;
+    // Without drawn solids there is no image or white background to measure.
+    if layers(meshes, lighting, apart).is_empty() {
+        return Ok(Some(Arc::new(Node::group(id, vec![]))));
+    }
     let m = measure(meshes, lighting, settings, doc.map_or(72.0, |d| d.raster_ppi()), false, &Limits::default())?;
     let object = ImageObject {
         key: String::new(),
@@ -84,7 +95,7 @@ pub(crate) fn bounds_art(
 
 /// The rendered image of `result`, or `None` after a successful check. An error keeps its message
 /// in `warning` when no earlier reason is there; the caller then draws its shaded faces.
-pub(crate) fn reported(result: Result<Option<Arc<Node>>, String>, warning: &mut Option<String>) -> Option<Arc<Node>> {
+pub(crate) fn reported<T>(result: Result<Option<T>, String>, warning: &mut Option<String>) -> Option<T> {
     match result {
         Ok(image) => image,
         Err(message) => {
@@ -149,7 +160,8 @@ pub(crate) fn with_receiver(
 }
 
 /// A rendered image: `cols` × `rows` straight-alpha sRGB RGBA8 pixels covering `rect` on the page,
-/// made with `samples` × `samples` samples a pixel.
+/// made with `samples` × `samples` samples a pixel. `gray` when the color model is Grayscale or
+/// Bitmap: every pixel's red, green and blue are equal, and the image is stored as a gray PNG.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendered {
     pub rect: Rect,
@@ -157,6 +169,7 @@ pub struct Rendered {
     pub rows: u32,
     pub samples: u32,
     pub pixels: Vec<u8>,
+    pub gray: bool,
 }
 
 /// The margin, as a share of the depth range, the solids' nearest and farthest points keep from the
@@ -180,10 +193,24 @@ pub fn render(
     draft: bool,
     limits: &Limits,
 ) -> Result<Rendered, String> {
+    render_layer(meshes, lighting, Layer::All, settings, doc_ppi, draft, limits)
+}
+
+/// [`render`] of what `layer` draws. Every layer of the same meshes and lighting covers the same
+/// page rectangle, and the measured projection and dimensions build its scene.
+fn render_layer(
+    meshes: &[SolidMesh],
+    lighting: &Lighting,
+    layer: Layer,
+    settings: RenderSettings,
+    doc_ppi: f64,
+    draft: bool,
+    limits: &Limits,
+) -> Result<Rendered, String> {
     let too_large = || TOO_LARGE.to_string();
-    let Measured { projection, rect, z, clip, cols, rows, samples: k, low } = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
-    let scale = f64::from(cols * k) / rect.width();
-    let mut scene = scene(meshes, lighting, projection, z, clip, (cols * k, rows * k), scale).ok_or_else(too_large)?;
+    let m = measure(meshes, lighting, settings, doc_ppi, draft, limits)?;
+    let mut scene = scene(meshes, lighting, layer, &m).ok_or_else(too_large)?;
+    let Measured { rect, cols, rows, samples: k, low, .. } = m;
     scene.ssaa = k;
     #[cfg(test)]
     RASTERIZATIONS.with(|n| n.set(n.get() + 1));
@@ -197,12 +224,33 @@ pub fn render(
         .iter()
         .flat_map(|p| {
             let p = if settings.white { [p[0] + 1.0 - p[3], p[1] + 1.0 - p[3], p[2] + 1.0 - p[3], 1.0] } else { *p };
-            let a = p[3].clamp(0.0, 1.0);
-            let straight = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
-            [straight(p[0]), straight(p[1]), straight(p[2]), a].map(|c| (c * 255.0).round() as u8)
+            color_model_pixel(p, settings.color_model, settings.white)
         })
         .collect();
-    Ok(Rendered { rect, cols, rows, samples: k, pixels })
+    Ok(Rendered { rect, cols, rows, samples: k, pixels, gray: settings.color_model != RasterColorModel::Document })
+}
+
+/// Premultiplied sRGB float pixel `p` as a straight RGBA8 pixel in color model `model`, `white`
+/// when `p` is already on the white background. Grayscale and Bitmap map the straight color before
+/// the coverage is rounded, so an edge pixel takes the gray or the black or white of the surface it
+/// covers. Bitmap on a transparent background is black and transparent: a dark pixel at least half
+/// covered is opaque black, and every other pixel is transparent.
+fn color_model_pixel(p: [f32; 4], model: RasterColorModel, white: bool) -> [u8; 4] {
+    let a = p[3].clamp(0.0, 1.0);
+    let straight = |c: f32| if a > 0.0 { (c / a).clamp(0.0, 1.0) } else { 0.0 };
+    if model == RasterColorModel::Document {
+        return [straight(p[0]), straight(p[1]), straight(p[2]), a].map(|c| (c * 255.0).round() as u8);
+    }
+    let alpha = (a * 255.0).round() as u8;
+    if alpha == 0 {
+        return [0; 4];
+    }
+    let luma = 0.2126 * straight(p[0]) + 0.7152 * straight(p[1]) + 0.0722 * straight(p[2]);
+    if model == RasterColorModel::Bitmap && !white {
+        return if alpha >= 128 && luma < 0.5 { [0, 0, 0, 255] } else { [0; 4] };
+    }
+    let gray = if model == RasterColorModel::Bitmap { if luma < 0.5 { 0 } else { 255 } } else { (luma * 255.0).round() as u8 };
+    [gray, gray, gray, alpha]
 }
 
 #[cfg(test)]
@@ -260,13 +308,14 @@ fn measure(
 /// craft-raster3d at 2680a3b3fe464c7afa3d260b33a828fa94e12f6d: lib.rs:178-223,
 /// scene.rs:242-278,325-328, raster.rs:245-281,307-385,740-747 and
 /// shadow.rs:109-135,262-276,316-356,413-449,500-515,533-538,576-657.
-/// Measured solids and the shadow plane lie inside the clip volume, the solids use opaque, visible
+/// Measured solids and the shadow plane lie inside the clip volume, the solids use opaque
 /// materials, the plane's two triangles hold no texture and the lights are directional, so each
-/// source triangle contributes one bounding box, without clipping or an alpha-discard search. Raster and shadow work have separate budgets, as in the renderer.
-fn check(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, ppi: f64, limits: &Limits) -> Result<(), String> {
+/// drawn source triangle contributes one bounding box, without clipping or an alpha-discard search;
+/// a triangle `layer` does not draw adds no raster work. Raster and shadow work have separate
+/// budgets, as in the renderer. The scene takes its projection and raster dimensions from the measurement.
+fn check(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, settings: RenderSettings, ppi: f64, limits: &Limits) -> Result<(), String> {
     let m = measure(meshes, lighting, settings, ppi, false, limits)?;
-    let size = (m.cols * m.samples, m.rows * m.samples);
-    let s = scene(meshes, lighting, m.projection, m.z, m.clip, size, f64::from(size.0) / m.rect.width()).ok_or(TOO_LARGE)?;
+    let s = scene(meshes, lighting, layer, &m).ok_or(TOO_LARGE)?;
     limits.check(s.width, s.height).map_err(|_| TOO_LARGE)?;
     if s.indices.len() as u64 / 3 > limits.max_triangles || s.vertices.len() as u64 > limits.max_vertices || s.lights.len() > limits.max_lights {
         return Err(TOO_LARGE.into());
@@ -274,7 +323,8 @@ fn check(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, pp
     let transform =
         |matrix: &[[f32; 4]], p: [f32; 3], row: usize| matrix[row][0] * p[0] + matrix[row][1] * p[1] + matrix[row][2] * p[2] + matrix[row][3];
     let mut work = 0u64;
-    for tri in s.indices.as_chunks::<3>().0 {
+    let drawn = |t: &[u32; 3]| s.materials.get(s.vertices[t[0] as usize].material as usize).is_some_and(|m| m.visible);
+    for tri in s.indices.as_chunks::<3>().0.iter().filter(|t| drawn(t)) {
         let mut points = [[0.0; 2]; 3];
         for (point, &i) in points.iter_mut().zip(tri) {
             let p = s.vertices[i as usize].pos;
@@ -381,13 +431,17 @@ fn receiver(lighting: &Lighting) -> &[[f64; 3]] {
 }
 
 /// The page bounds the points of `meshes` and the shadow plane's corners `plane` project to, and
-/// the range of their depths. `None` with no mesh point, a point that isn't finite, or one at or
+/// the range of their depths. Solids at 0% opacity, which draw nothing and cast no shadow, are left
+/// out unless every solid is. `None` with no mesh point, a point that isn't finite, or one at or
 /// behind the eye.
 fn extent(meshes: &[SolidMesh], plane: &[[f64; 3]], projection: MeshProjection) -> Option<(Rect, [f64; 2])> {
     let mut bounds: Option<Rect> = None;
     let mut z = [f64::INFINITY, f64::NEG_INFINITY];
-    meshes.iter().flat_map(|m| &m.mesh.positions).next()?;
-    for p in meshes.iter().flat_map(|m| &m.mesh.positions).chain(plane) {
+    let drawn = |m: &&SolidMesh| super::shadow::casts(m.color[3]);
+    let any = meshes.iter().any(|m| drawn(&m));
+    let points = || meshes.iter().filter(|m| !any || drawn(m)).flat_map(|m| &m.mesh.positions);
+    points().next()?;
+    for p in points().chain(plane) {
         if !p.iter().all(|v| v.is_finite()) || projection.eye.is_some_and(|e| p[2] >= e * NEAREST) {
             return None;
         }
@@ -429,27 +483,33 @@ fn clip(projection: MeshProjection, rect: Rect, z: [f64; 2]) -> Option<[[f32; 4]
     m.iter().flatten().all(|v| v.is_finite()).then_some(m)
 }
 
-/// The scene of `meshes` for an image `size` raster pixels with clip matrix `clip`: every triangle in world
+/// The scene of `meshes` with the projection, clip matrix and raster dimensions in `measured`: every triangle in world
 /// space (mesh space with y down, as the page is), opaque ones first, then
 /// those of see-through solids from back to front; one material for each mesh; one parallel light,
-/// casting shadows, for each of `lighting`'s lights. `scale` is raster pixels per point, including
-/// the samples per image pixel.
-fn scene(
-    meshes: &[SolidMesh],
-    lighting: &Lighting,
-    projection: MeshProjection,
-    z: [f64; 2],
-    clip: [[f32; 4]; 4],
-    size: (u32, u32),
-    scale: f64,
-) -> Option<Scene> {
+/// casting shadows, for each of `lighting`'s lights. Shadow diffusion scales to the measured raster
+/// pixels per point, including the samples per image pixel. With a `layer` other than [`Layer::All`] only the solid or the
+/// shadow plane it names is drawn, opaque, and only the solids that cast in that layer cast
+/// shadows; the other casting solids stay in the scene unseen. Zero-opacity solids add no triangles.
+fn scene(meshes: &[SolidMesh], lighting: &Lighting, layer: Layer, measured: &Measured) -> Option<Scene> {
+    let Measured { projection, z, clip, .. } = *measured;
+    let size = (measured.cols * measured.samples, measured.rows * measured.samples);
+    let scale = f64::from(size.0) / measured.rect.width();
     let eye = projection.eye.unwrap_or(z[1] + 1.0);
     let mut vertices = vec![];
     let mut opaque: Vec<[u32; 3]> = vec![];
     let mut clear: Vec<([u32; 3], f64)> = vec![];
     let mut materials = vec![];
+    let shadows = lighting.lights.iter().any(|l| lighting.casts(l));
     for (index, m) in meshes.iter().enumerate() {
         let [r, g, b, alpha] = m.color.map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 });
+        let casts = super::shadow::casts(m.color[3]);
+        let (visible, casts, alpha) = match layer {
+            Layer::All | Layer::Solids => (casts, casts, alpha),
+            Layer::Solid(k) => (index == k, casts, 1.0),
+            Layer::Plane(start, end) => (false, casts && (start..end).contains(&index), 1.0),
+        };
+        let casts = casts && shadows;
+        let skipped = !visible && !casts;
         materials.push(craft_raster3d::Material {
             base: [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), 1.0],
             metallic: m.material.metallic() as f32,
@@ -457,9 +517,14 @@ fn scene(
             opacity: alpha,
             double_sided: true,
             unlit: !lighting.shade,
-            casts_shadows: true,
+            casts_shadows: casts,
+            visible,
             ..Default::default()
         });
+        // A solid this image neither draws nor shadows with adds no triangles.
+        if skipped {
+            continue;
+        }
         let base = vertices.len() as u32;
         let mesh = &m.mesh;
         for (i, p) in mesh.positions.iter().enumerate() {
@@ -489,7 +554,7 @@ fn scene(
     // The shadow plane: drawn only where a shadow falls on it, black at the vector shadow's
     // opacity, behind every surface, so first in the see-through range.
     let mut plane = vec![];
-    if let Some(q) = lighting.receiver.filter(|_| lighting.shade && lighting.shadows) {
+    if let Some(q) = lighting.receiver.filter(|_| shadows) {
         let edge = |a: [f64; 3], b: [f64; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let (e1, e2) = (edge(q[0], q[1]), edge(q[0], q[3]));
         let n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
@@ -503,6 +568,9 @@ fn scene(
                 shadows_only: true,
                 receives_shadows: true,
                 casts_shadows: false,
+                // In a solid's own image the plane stays in the scene unseen, so the shadow maps
+                // cover what they cover in the other images.
+                visible: !matches!(layer, Layer::Solid(_) | Layer::Solids),
                 ..Default::default()
             });
             let base = vertices.len() as u32;
@@ -585,11 +653,23 @@ pub fn image_node(id: NodeId, image: &Rendered) -> Option<Arc<Node>> {
     Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(image_object(image)?)))))
 }
 
-/// `image` as an image object holding its pixels as a PNG; `None` when it can't be encoded.
+/// `image` as an image object holding its pixels as a PNG: RGBA, or for a [`Rendered::gray`] image
+/// gray, with alpha unless every pixel is opaque. `None` when it can't be encoded.
 fn image_object(image: &Rendered) -> Option<ImageObject> {
-    let raw = image::RgbaImage::from_raw(image.cols, image.rows, image.pixels.clone())?;
     let mut png = vec![];
-    raw.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    let mut out = Cursor::new(&mut png);
+    if image.gray {
+        let pixels = image.pixels.as_chunks::<4>().0;
+        if pixels.iter().all(|p| p[3] == 255) {
+            let levels = pixels.iter().map(|p| p[0]).collect();
+            image::GrayImage::from_raw(image.cols, image.rows, levels)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        } else {
+            let gray_alpha = pixels.iter().flat_map(|p| [p[0], p[3]]).collect();
+            image::GrayAlphaImage::from_raw(image.cols, image.rows, gray_alpha)?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+        }
+    } else {
+        image::RgbaImage::from_raw(image.cols, image.rows, image.pixels.clone())?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    }
     let blob = ImageBlob::png(png);
     let cell = image.rect.width() / f64::from(image.cols);
     Some(ImageObject {
@@ -604,38 +684,190 @@ fn image_object(image: &Rendered) -> Option<ImageObject> {
 }
 
 /// The image a 3D effect with `settings` draws for object `id` from `meshes`, lit by `lighting`, with
-/// the raster effects resolution of `doc` (72 ppi without one). An error when it can't be made: the
-/// effect then draws its shaded faces. With `check_only`, validate the colors and scene limits
-/// without producing pixels, returning `Ok(None)` when it fits.
+/// the raster effects resolution of `doc` (72 ppi without one): one image when every drawn solid is
+/// opaque and in Normal blending and `apart` does not separate an item effect's plane. Otherwise a
+/// group holds the images [`layers`] lists, each in its solid's opacity and blending mode, sharing
+/// the pixel and work limits. An error when it can't be made, or when it would take more than [`MAX_LAYERS`] images: the effect then draws its
+/// shaded faces. With `check_only`, validate the colors and scene limits without producing pixels,
+/// returning `Ok(None)` when it fits.
 pub(crate) fn art(
     doc: Option<&vectorcraft_doc::Document>,
     id: NodeId,
     lighting: &Lighting,
     meshes: &[SolidMesh],
     settings: RenderSettings,
+    apart: bool,
     check_only: bool,
 ) -> Result<Option<Arc<Node>>, String> {
-    // Mapped graphics and see-through solids keep their shaded faces, which draw the graphics and
-    // apply a solid's opacity once to the whole surface.
-    if meshes.iter().any(|m| m.graphics.is_some() || m.color[3].is_nan() || m.color[3] < 1.0) {
+    let Some(Parts { behind, front }) = parts(doc, id, lighting, meshes, settings, apart, check_only)? else { return Ok(None) };
+    if behind.is_empty() && front.len() == 1 && front.iter().all(|n| matches!(n.kind, NodeKind::Image(_)) && n.opacity == 1.0) {
+        return Ok(front.into_iter().next());
+    }
+    Ok(Some(Arc::new(Node::group(id, behind.into_iter().chain(front).collect()))))
+}
+
+/// [`art`] in two parts: the shadow plane's images behind every other fill and stroke when `apart`
+/// is true, and the solids' images at the affected paint's position. A white background starts the
+/// front part, followed by the plane images and solids. With `apart` false, the plane stays in front
+/// with the solids, combined in one image for opaque Normal solids.
+pub(crate) fn art_apart(
+    doc: Option<&vectorcraft_doc::Document>,
+    id: NodeId,
+    lighting: &Lighting,
+    meshes: &[SolidMesh],
+    settings: RenderSettings,
+    apart: bool,
+) -> Result<(Vec<Arc<Node>>, Arc<Node>), String> {
+    let Parts { behind, mut front } = parts(doc, id, lighting, meshes, settings, apart, false)?.unwrap_or_default();
+    let front = if front.len() == 1 { front.remove(0) } else { Arc::new(Node::group(id, front)) };
+    Ok((behind, front))
+}
+
+/// The art behind the object's other paints and the art at the affected paint's position.
+/// A white background and all images over it stay in the front part.
+#[derive(Default)]
+struct Parts {
+    behind: Vec<Arc<Node>>,
+    front: Vec<Arc<Node>>,
+}
+
+/// The images [`art`] draws, in two parts ([`art_apart`]); `None` with `check_only` once the colors
+/// and scene limits are checked with the same `apart` layer plan as drawing. A white rectangle
+/// starts the front part, followed by plane images and solids; otherwise `apart` puts plane images
+/// behind the object's other paints.
+fn parts(
+    doc: Option<&vectorcraft_doc::Document>,
+    id: NodeId,
+    lighting: &Lighting,
+    meshes: &[SolidMesh],
+    settings: RenderSettings,
+    apart: bool,
+    check_only: bool,
+) -> Result<Option<Parts>, String> {
+    // Mapped graphics keep their shaded faces, which draw the graphics.
+    if meshes.iter().any(|m| m.graphics.is_some() || m.color[3].is_nan()) {
         return Err(OPAQUE_ONLY.into());
     }
     let ppi = doc.map_or(72.0, |d| d.raster_ppi());
+    let layers = layers(meshes, lighting, apart);
+    // Without drawn solids there is no image or white background to size.
+    if layers.is_empty() {
+        return Ok((!check_only).then(Parts::default));
+    }
+    if layers.len() > MAX_LAYERS {
+        return Err(TOO_LARGE.into());
+    }
+    let limits = shared_limits(&Limits::default(), layers.len());
+    let one = layers.first().is_some_and(|(layer, _)| *layer == Layer::All);
+    // The white background behind several images is measured as the images are.
+    let white = if settings.white && !one { Some(measure(meshes, lighting, settings, ppi, false, &Limits::default())?) } else { None };
     if check_only {
-        check(meshes, lighting, settings, ppi, &Limits::default())?;
+        for (layer, _) in &layers {
+            check(meshes, lighting, *layer, settings, ppi, &limits)?;
+        }
         return Ok(None);
     }
-    let key = image_key(meshes, lighting, settings, ppi);
-    let made = match cached(key) {
-        Some(made) => made,
-        None => {
-            let made = render(meshes, lighting, settings, ppi, false, &Limits::default())
-                .and_then(|image| image_object(&image).ok_or_else(|| TOO_LARGE.to_string()));
-            keep(key, &made);
-            made
+    // Images drawn one over another keep their background clear; a white one goes once, behind
+    // them all, at the object's or the item's own place.
+    let each = RenderSettings { white: settings.white && one, ..settings };
+    let mut out = Parts::default();
+    if let Some(m) = white {
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        out.front.push(Arc::new(Node::path(id, vectorcraft_geom::shapes::rectangle(m.rect), white)));
+    }
+    for (layer, ink) in &layers {
+        let key = image_key(meshes, lighting, each, ppi, (*layer, layers.len()));
+        let made = match cached(key) {
+            Some(made) => made,
+            None => {
+                let made = render_layer(meshes, lighting, *layer, each, ppi, false, &limits)
+                    .and_then(|image| image_object(&image).ok_or_else(|| TOO_LARGE.to_string()));
+                keep(key, &made);
+                made
+            }
+        };
+        let mut node = Node::new(id, NodeKind::Image(Box::new(made?)));
+        node.opacity = ink.0;
+        node.blend = ink.1;
+        let into = if apart && !settings.white && matches!(layer, Layer::Plane(..)) { &mut out.behind } else { &mut out.front };
+        into.push(Arc::new(node));
+    }
+    Ok(Some(out))
+}
+
+/// What one image of a 3D object draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Layer {
+    /// Every solid and the shadow plane: the one image of solids that are all opaque and in Normal
+    /// blending, including the shadow plane unless an item effect needs it apart.
+    All,
+    /// Every solid, without the shadow plane: the image of solids that are all opaque and in
+    /// Normal blending, with a shadow plane drawn behind them.
+    Solids,
+    /// Only solid `k`, lit and shadowed as in [`Layer::All`]; the other solids cast their shadows
+    /// on it without being drawn.
+    Solid(usize),
+    /// Only the shadow plane, with the shadows the solids in `start..end` cast on it.
+    Plane(usize, usize),
+}
+
+/// Most images one 3D object draws. VectorCraft's own value.
+const MAX_LAYERS: usize = 16;
+
+/// A solid's opacity and blending mode ([`SolidMesh::color`], [`SolidMesh::blend`]).
+type Ink = (f32, vectorcraft_doc::color::BlendMode);
+
+/// The ink of mesh `m`.
+fn ink(m: &SolidMesh) -> Ink {
+    (m.color[3], m.blend)
+}
+
+/// The images that draw `meshes` lit by `lighting`, back to front, each in its own ink. When all
+/// drawn solids are opaque Normal, one image includes the plane unless `apart` separates it for an
+/// item effect. Otherwise the plane comes first, one image per run of solids in the same ink, then
+/// each solid in mesh order. With `apart` and a plane, opaque Normal solids use [`Layer::Solids`].
+/// A solid at 0% opacity draws nothing, casts no shadow and does not split the image.
+fn layers(meshes: &[SolidMesh], lighting: &Lighting, apart: bool) -> Vec<(Layer, Ink)> {
+    use vectorcraft_doc::color::BlendMode;
+    let plane = lighting.receiver.is_some() && lighting.shade && lighting.shadows;
+    let drawn: Vec<&SolidMesh> = meshes.iter().filter(|m| super::shadow::casts(m.color[3])).collect();
+    if drawn.is_empty() {
+        return vec![];
+    }
+    let opaque = drawn.iter().all(|m| m.color[3] >= 1.0 && m.blend == BlendMode::Normal);
+    if opaque && !(apart && plane) {
+        return vec![(Layer::All, (1.0, BlendMode::Normal))];
+    }
+    let mut out = vec![];
+    if plane {
+        let casting: Vec<usize> = (0..meshes.len()).filter(|&k| super::shadow::casts(meshes[k].color[3])).collect();
+        let mut run: Option<(usize, usize, Ink)> = None;
+        for k in casting {
+            match run {
+                Some((start, _, run_ink)) if run_ink == ink(&meshes[k]) => run = Some((start, k + 1, run_ink)),
+                _ => {
+                    out.extend(run.map(|(start, end, run_ink)| (Layer::Plane(start, end), run_ink)));
+                    run = Some((k, k + 1, ink(&meshes[k])));
+                }
+            }
         }
-    };
-    made.map(|object| Some(Arc::new(Node::new(id, NodeKind::Image(Box::new(object))))))
+        out.extend(run.map(|(start, end, run_ink)| (Layer::Plane(start, end), run_ink)));
+    }
+    if opaque {
+        out.push((Layer::Solids, (1.0, BlendMode::Normal)));
+        return out;
+    }
+    out.extend((0..meshes.len()).filter(|&k| super::shadow::casts(meshes[k].color[3])).map(|k| (Layer::Solid(k), ink(&meshes[k]))));
+    out
+}
+
+/// `limits` shared by `count` images: each takes its part of the pixels and the work.
+fn shared_limits(limits: &Limits, count: usize) -> Limits {
+    let count = count.max(1) as u64;
+    let mut shared = *limits;
+    shared.max_pixels /= count;
+    shared.max_work /= count;
+    shared
 }
 
 /// Most rendered images [`art`] keeps for reuse, and most PNG bytes they hold together. VectorCraft's
@@ -697,13 +929,15 @@ fn keep(key: u128, made: &Result<ImageObject, String>) {
 
 /// A 128-bit hash of everything a rendered image is made from: every mesh's points, normals,
 /// texture coordinates, triangles, color, material and projection, the lights, ambient light,
-/// shading, shadows and shadow plane, the render settings and the resolution. Moving, turning or
-/// reshaping the object, or changing any setting, changes it; panning and redrawing do not.
-fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, ppi: f64) -> u128 {
+/// shading, shadows and shadow plane, the render settings and the resolution, and the layer the image
+/// draws with the number of images the object draws (`layer`). Moving, turning or reshaping the
+/// object, or changing any setting, changes it; panning and redrawing do not.
+fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings, ppi: f64, layer: (Layer, usize)) -> u128 {
     use std::hash::{Hash, Hasher};
     let half = |seed: u8| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         seed.hash(&mut h);
+        layer.hash(&mut h);
         let mut f = |v: f64| v.to_bits().hash(&mut h);
         for m in meshes {
             let mesh = &m.mesh;
@@ -728,6 +962,7 @@ fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings
             .into_iter()
             .for_each(&mut f);
         [settings.quality as f64, settings.resolution.unwrap_or(f64::NAN), f64::from(u8::from(settings.white)), ppi].into_iter().for_each(&mut f);
+        settings.color_model.id().hash(&mut h);
         for m in meshes {
             m.mesh.triangles.hash(&mut h);
         }
@@ -736,17 +971,16 @@ fn image_key(meshes: &[SolidMesh], lighting: &Lighting, settings: RenderSettings
     (u128::from(half(1)) << 64) | u128::from(half(2))
 }
 
-/// Can the solids of `items` be drawn as a rendered image: is each painted with a solid color (or
-/// nothing) in Normal blending, with no member's opacity mask or blending mode applying to them
-/// (`masked`)? Otherwise the effect draws its shaded faces, which keep gradients, patterns, mapped
-/// graphics, masks and blending.
+/// Can the solids of `items` be drawn as rendered images: is each painted with a solid color (or
+/// nothing), at any opacity and in any blending mode, with no member's opacity mask or blending
+/// mode applying to them (`masked`)? Otherwise the effect draws its shaded faces, which keep
+/// gradients, patterns, mapped graphics and masks.
 pub(crate) fn takes<'a>(items: impl IntoIterator<Item = &'a vectorcraft_doc::AppearanceItem>, masked: bool) -> bool {
     use vectorcraft_doc::AppearanceItem;
-    use vectorcraft_doc::color::Paint;
     !masked
         && items.into_iter().all(|i| match i {
-            AppearanceItem::Fill(f) => matches!(f.paint, Paint::Solid { .. } | Paint::None) && f.blend == Default::default(),
-            AppearanceItem::Stroke(s) => matches!(s.paint, Paint::Solid { .. } | Paint::None) && s.blend == Default::default(),
+            AppearanceItem::Fill(f) => matches!(f.paint, Paint::Solid { .. } | Paint::None),
+            AppearanceItem::Stroke(s) => matches!(s.paint, Paint::Solid { .. } | Paint::None),
         })
 }
 
