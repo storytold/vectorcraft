@@ -80,6 +80,13 @@ fn prefs_dir_with(
     platform_dir(os, legacy, &env)
 }
 
+/// The platform's settings folder of VectorCraft, whether or not this launch uses it.
+// The desktop's window placement asks for it; `vectorcraft-cli` includes this file and never does.
+#[allow(dead_code)]
+pub(crate) fn platform_prefs_dir() -> Option<PathBuf> {
+    platform_dir(std::env::consts::OS, false, &|key| std::env::var_os(key))
+}
+
 /// The platform's settings folder of VectorCraft, or of DrawCraft (`legacy`).
 fn platform_dir(os: &str, legacy: bool, env: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let (name, lower) = if legacy { ("DrawCraft", "drawcraft") } else { ("VectorCraft", "vectorcraft") };
