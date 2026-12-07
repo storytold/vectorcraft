@@ -1276,3 +1276,50 @@ fn a_queued_text_the_script_refuses_goes_back_in_its_field() {
     assert!(!until_window(&mut app));
     assert_eq!(log(&app), json!([[1, "first"]]));
 }
+
+/// While a dialog over the ScriptUI dialog closes with the app's accepted answer at the next pass, a cancel, a confirm
+/// and a set with an `action` are refused: the script gets no event, and the dialog over it keeps that answer. A set
+/// without an `action` still sets the fields. Each request goes to a run of its own.
+#[test]
+fn an_accepted_dialog_over_it_holds_back_its_answers() {
+    use craft::ui::dialog::HeldOk;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+
+    let click = json!([{"field": "event", "value": "click"}, {"field": "control", "value": "OK"}]);
+    let mut wrong = Vec::new();
+    for (method, params, answers) in [
+        ("ui.dialog.cancel", json!({}), true),
+        ("ui.dialog.set", json!({"fields": [], "action": "cancel"}), true),
+        ("ui.dialog.confirm", json!({}), true),
+        ("ui.dialog.set", json!({"fields": click, "action": "confirm"}), true),
+        ("ui.dialog.set", json!({"fields": click}), false),
+    ] {
+        let mut app = app();
+        start(&mut app, &format!("{FORM} vc.log([w.show(), name.text]);"));
+        assert!(until_window(&mut app));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let parent = open_id(&app, KIND);
+        let over = HostedParamDialog::new(&ctx, "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
+        let options = crate::dialogs::host::HeldOptions { parent: Some(parent), cancel: None };
+        let over = crate::dialogs::host::open_held_with(&mut app, over, |_, _| Ok(()), options).expect("the dialog over it opens");
+        assert!(!with_host(&app, |h, c| h.confirm_by_id(c, over)).unwrap(), "OK waits for the app's answer");
+        for _ in 0..2 {
+            crate::dialogs::host::pump(&mut app, &ctx);
+        }
+        assert_eq!(with_host(&app, |h, _| h.held_state(over)).unwrap(), Some(HeldOk::Accepted), "the app accepted the OK");
+
+        let (req, _) = ControlRequest::new(method, params.clone());
+        let Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("{method}: not done") };
+        let kept = with_host(&app, |h, _| h.held_state(over)).flatten() == Some(HeldOk::Accepted);
+        let refused = r["error"].as_str().is_some_and(|e| e.contains("accepted answer"));
+        let staged = with_window(&app, |d| {
+            let fields = d.json_fields().unwrap();
+            [fields["event"].clone(), fields["control"].clone()]
+        });
+        let as_expected = if answers { refused } else { r["ok"] == true && staged == Some([json!("click"), json!("OK")]) };
+        if !as_expected || !kept || !queued(&app).is_empty() || app.session.script_window().is_none() {
+            wrong.push(format!("{method} {params}: {r}, the dialog over it keeps its answer: {kept}"));
+        }
+    }
+    assert!(wrong.is_empty(), "not as expected while a dialog over it closes: {wrong:#?}");
+}

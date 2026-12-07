@@ -307,6 +307,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
             held: Default::default(),
         }),
         library: None,
+        source: None,
     };
     app.run("file.revert", json!({"confirmed": true})).unwrap();
     let state = app.session.active().unwrap();
@@ -334,7 +335,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     panel.frame();
     for name in ["Sunset", "Checks"] {
         let paint = panel.app().session.active().unwrap().doc.swatch(name).unwrap().paint.clone();
-        drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None }, BELOW);
+        drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None, source: None }, BELOW);
     }
     {
         let app = panel.app();
@@ -420,7 +421,7 @@ fn a_spot_swatch_dropped_on_the_list_stays_spot() {
     panel.frame();
     for tint in [1.0, 0.5] {
         let paint = panel.app().session.active().unwrap().doc.tint_paint("Kiss-cut", tint).unwrap();
-        let drag = PanelDrag::Paint { params: crate::panels::paint_params(&paint), paint, rows: None, library: None };
+        let drag = PanelDrag::Paint { params: crate::panels::paint_params(&paint), paint, rows: None, library: None, source: None };
         drop_at(&mut panel, drag, BELOW);
     }
     let app = panel.app();
