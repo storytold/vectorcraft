@@ -153,6 +153,7 @@ impl VectorcraftApp {
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
+                rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
                 selection_marks: None,

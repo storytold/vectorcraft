@@ -7,9 +7,9 @@
 //! - [`outline_region`]: the area a stroke paints as one clean path (Outline Stroke and the live
 //!   Outline Stroke effect).
 
+use craft_geom::{FillRule, PathData};
 use kurbo::{BezPath, Rect, Shape};
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
-use vectorcraft_geom::{FillRule, PathData};
 use vectorcraft_pathops::BoolOp;
 
 use super::{StrokePieces, aligned_width, is_closed, line_outline, stroke_pieces};

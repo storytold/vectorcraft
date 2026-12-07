@@ -13,9 +13,9 @@ use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::style::StyleCx;
+use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
-use vectorcraft_geom::{Rect, Size};
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -57,8 +57,8 @@ pub(crate) use raster::{assert_handed_over, clear_handed_over};
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
+pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
 pub use tool_adapter::{apply_requests, dispatch, mods};
-pub(crate) use tool_adapter::{busy_tool, in_gesture, pose_on_page, tool_enter};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
 /// pane of a tiled or floating window.
@@ -348,7 +348,7 @@ pub(crate) struct PanRest {
     pixels_per_point: f32,
     owed: (f64, f64),
     /// The app's center, zoom and rotation after keeping the settled view.
-    kept: Option<(vectorcraft_geom::Point, f64, f64)>,
+    kept: Option<(craft_geom::Point, f64, f64)>,
 }
 
 impl PanRest {
@@ -369,7 +369,7 @@ pub(crate) fn pan_step(from: CanvasView, view: CanvasView, owed: (f64, f64), pix
     if moved != view || !(ppp.is_finite() && ppp > 0.0 && view.zoom.is_finite() && view.zoom > 0.0) {
         return None;
     }
-    let (a, b) = (from.affine() * vectorcraft_geom::Point::ZERO, view.affine() * vectorcraft_geom::Point::ZERO);
+    let (a, b) = (from.affine() * craft_geom::Point::ZERO, view.affine() * craft_geom::Point::ZERO);
     let total = ((b.x - a.x) * ppp + owed.0, (b.y - a.y) * ppp + owed.1);
     let nearest = |t: f64| t.signum() * (t.abs() - 0.5).ceil().max(0.0);
     let whole = (nearest(total.0), nearest(total.1));

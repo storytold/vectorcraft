@@ -322,7 +322,7 @@ fn private(native: &str) -> Vec<u8> {
 fn pdf_part(x: f64, y: f64) -> Document {
     let mut d = Document::new(100.0, 100.0);
     let id = d.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, y, x + 4.0, y + 4.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 4.0, y + 4.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 1.0, 0.0));
     let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![item], ..Default::default() });
@@ -362,7 +362,7 @@ fn pdf_split_square() -> Document {
     for (i, color) in [vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0), vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0)].into_iter().enumerate()
     {
         let x = 50.0 + 2.0 * i as f64;
-        let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, 86.0, x + 2.0, 90.0));
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 86.0, x + 2.0, 90.0));
         let appearance = vectorcraft_doc::Appearance {
             items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(color)))],
             ..Default::default()
@@ -438,7 +438,7 @@ fn unread_group_uses_page_opacity_once() {
     let replacement = &doc.layers[1].children().unwrap()[0];
     assert_eq!(replacement.opacity, 1.0);
     assert_eq!(replacement.children().unwrap()[0].opacity, 0.5);
-    let rendered = vectorcraft_render::Renderer::new().render_region(&doc, vectorcraft_geom::Rect::new(50.0, 86.0, 54.0, 90.0), 4.0, false);
+    let rendered = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(50.0, 86.0, 54.0, 90.0), 4.0, false);
     let pixel = rendered.pixels.as_chunks::<4>().0.get(8 * rendered.width as usize + 8).unwrap();
     assert!((120..=136).contains(&pixel[3]), "the final document draws the group at 50% once: {pixel:?}");
 }
@@ -521,7 +521,7 @@ fn nested_previewless_placed_file_at_box_corner_falls_back() {
     let art = native(&layer("Placed", true, &os1_group(place))).replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
     let id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
     let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
     page.insert(
         Some(page.layers[0].id),
@@ -541,7 +541,7 @@ fn group_with_previewless_placed_file_and_readable_sibling_keeps_sibling() {
     let art = native(&layer("Mixed", true, &group)).replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = pdf_part(70.0, 86.0);
     let id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
     let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
     page.insert(
         Some(page.layers[0].id),
@@ -571,7 +571,7 @@ fn previewless_placed_file_tries_corner_when_first_box_contains_live_art() {
         .replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
     let id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
     let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
     page.insert(
         Some(page.layers[0].id),
@@ -594,7 +594,7 @@ fn replaced_page_art_reids_opacity_mask_art() {
     let mut page = pdf_part(50.0, 86.0);
     let page_node_id = page.layers[0].children().unwrap()[0].id;
     let mask_id = page.alloc_id();
-    let mask_path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(50.0, 86.0, 54.0, 90.0));
+    let mask_path = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 86.0, 54.0, 90.0));
     let mask_fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE));
     let mask_art = Node::path(
         mask_id,
@@ -665,7 +665,7 @@ fn top_level_placed_file_replacement_keeps_page_image_data() {
             key: key.clone(),
             width: 4,
             height: 4,
-            xf: vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(50.0, 86.0)),
+            xf: craft_geom::Affine::translate(craft_geom::Vec2::new(50.0, 86.0)),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -732,7 +732,7 @@ fn page_with_named_pattern(native_art: &str, different: bool) -> Document {
     node.appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Pattern {
             pattern: "Dots".into(),
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
         }))],
         ..Default::default()
     }
@@ -763,7 +763,7 @@ fn copied_page_pattern_reids_its_mask_art() {
     let source_art = named_pattern_replacement_art();
     let mut page = page_with_named_pattern(&source_art, false);
     let mask_id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 4.0, 4.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 4.0, 4.0));
     let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::WHITE));
     let mask_art =
         Node::path(mask_id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(fill)], ..Default::default() });
@@ -813,7 +813,7 @@ fn grouped_page_across_unread_and_neighbor(clipped: bool) -> Document {
     let neighbor = page.reid(&other.layers[0].children().unwrap()[0]);
     let mut children = Vec::new();
     if clipped {
-        let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(50.0, 86.0, 74.0, 90.0));
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 86.0, 74.0, 90.0));
         let mut clip = Node::path(page.alloc_id(), path, vectorcraft_doc::Appearance::default());
         if let NodeKind::Path { clipping, .. } = &mut clip.kind {
             *clipping = true;
@@ -853,7 +853,7 @@ fn live_art_inside_unread_bounds_falls_back_instead_of_drawing_twice() {
     let body = format!("{}\n{}", os1_group(&format!("{}\nZZ", square(50, 10))), "0 0 1 0 k\n51 11 m\n53 11 L\n53 13 L\n51 13 L\nf");
     let art = native(&(layer("Live", true, &square(10, 10)) + &layer("Mixed", true, &body)));
     let mut page = pdf_two_squares();
-    let inner = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(51.0, 87.0, 53.0, 89.0));
+    let inner = craft_geom::shapes::rectangle(craft_geom::Rect::new(51.0, 87.0, 53.0, 89.0));
     let appearance = (*page.layers[0].children().unwrap()[0].appearance).clone();
     let node = Node::path(page.alloc_id(), inner, appearance);
     let layer_id = page.layers[0].id;
@@ -869,7 +869,7 @@ fn live_art_crossing_unread_bounds_by_half_a_point_falls_back() {
     let neighbor = "0 0 1 0 k\n53.5 11 m\n54.5 11 L\n54.5 13 L\n53.5 13 L\nf";
     let art = native(&layer("Mixed", true, &format!("{}\n{neighbor}", os1_group(&format!("{}\nZZ", square(50, 10))))));
     let mut page = pdf_part(50.0, 86.0);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(53.5, 87.0, 54.5, 89.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(53.5, 87.0, 54.5, 89.0));
     let appearance = (*page.layers[0].children().unwrap()[0].appearance).clone();
     let node = Node::path(page.alloc_id(), path, appearance);
     let layer = page.layers[0].id;
@@ -886,7 +886,7 @@ fn overlapping_unread_objects_cannot_claim_the_same_page_art() {
     let second = os1_group(&format!("{}\nZZ", square(52, 10)));
     let art = native(&layer("Mixed", true, &format!("{first}\n{second}")));
     let mut page = pdf_part(52.0, 86.0);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(52.0, 86.0, 54.0, 90.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(52.0, 86.0, 54.0, 90.0));
     let node = page.layers[0].children().unwrap()[0].as_ref().clone();
     let layer = page.layers[0].id;
     page.remove(node.id).unwrap();
@@ -934,7 +934,7 @@ fn page_16(squares: &[(f64, f64, [f32; 4])]) -> Document {
     let mut d = Document::new(100.0, 100.0);
     let layer = d.layers[0].id;
     for (i, (x, y, [c, m, ye, k])) in squares.iter().enumerate() {
-        let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(*x, *y, x + 16.0, y + 16.0));
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(*x, *y, x + 16.0, y + 16.0));
         let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(*c, *m, *ye, *k));
         let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
         let n = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance { items: vec![item], ..Default::default() });
@@ -1084,7 +1084,7 @@ fn at_most_64_differing_objects_come_in_as_the_page_art() {
         for i in 0..130 {
             let (x, y) = at(i);
             let (x, y) = (f64::from(x), 96.0 - f64::from(y));
-            let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, y, x + 4.0, y + 4.0));
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 4.0, y + 4.0));
             let color =
                 if i < black { vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0) } else { vectorcraft_color::Color::cmyk(0.0, 0.0, 1.0, 0.0) };
             let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(color)));
@@ -1112,13 +1112,13 @@ fn a_differing_object_under_the_type_of_a_text_object_that_stays_falls_back() {
     let art = native_with_text(&(layer("Art", true, &format!("{big}\n{}", frame_object(0, 0))) + &layer("Top", true, &square_16(76, YELLOW))), &doc);
     let mut page = page_16(&[(76.0, 74.0, PAGE_YELLOW)]);
     let layer_id = page.layers[0].id;
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 60.0, 60.0, 98.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 60.0, 60.0, 98.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0));
     let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
     let square = Node::path(page.alloc_id(), path, vectorcraft_doc::Appearance { items: vec![item], ..Default::default() });
     page.insert(Some(layer_id), 0, square).unwrap();
     let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(34.0, 69.0), "Hi", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(34.0, 69.0), "Hi", style);
     let text = Node::new(page.alloc_id(), NodeKind::Text(Box::new(text)));
     page.insert(Some(layer_id), 1, text).unwrap();
     let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
@@ -1137,9 +1137,9 @@ fn unread_object_on_second_artboard_takes_second_page_art() {
     let art = native(&(boards.to_string() + &layer("Live", true, &square(10, 10)) + &layer("Mixed", true, second)));
     let mut page = pdf_part(10.0, 86.0);
     let mut board = page.artboards[0].clone();
-    (board.id, board.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (board.id, board.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     page.artboards.push(board);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(170.0, 46.0, 174.0, 50.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(170.0, 46.0, 174.0, 50.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0));
     let appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
@@ -1153,7 +1153,7 @@ fn unread_object_on_second_artboard_takes_second_page_art() {
     assert_eq!(names(&doc), ["Live", "Mixed"]);
     replacement_is_cyan(&doc, 1, 0);
     let bounds = doc.layers[1].children().unwrap()[0].visual_bounds().unwrap();
-    assert_eq!(bounds, vectorcraft_geom::Rect::new(50.0, 196.0, 54.0, 200.0));
+    assert_eq!(bounds, craft_geom::Rect::new(50.0, 196.0, 54.0, 200.0));
 }
 
 #[test]
@@ -1172,10 +1172,10 @@ fn page_art_from_second_artboard_moves_its_pattern_tile() {
     pattern.art = source.art.iter().map(|node| std::sync::Arc::new(page.reid(node))).collect();
     page.patterns.push(pattern);
     let mut board = page.artboards[0].clone();
-    (board.id, board.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (board.id, board.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     page.artboards.push(board);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(170.0, 46.0, 174.0, 50.0));
-    let paint = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(170.0, 46.0, 174.0, 50.0));
+    let paint = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
     let appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
         ..Default::default()
@@ -1186,11 +1186,11 @@ fn page_art_from_second_artboard_moves_its_pattern_tile() {
     let (doc, notes, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0);
     assert!(read, "{notes:?}");
     let replacement = &doc.layers[1].children().unwrap()[0].children().unwrap()[0];
-    assert_eq!(replacement.visual_bounds().unwrap(), vectorcraft_geom::Rect::new(50.0, 196.0, 54.0, 200.0));
+    assert_eq!(replacement.visual_bounds().unwrap(), craft_geom::Rect::new(50.0, 196.0, 54.0, 200.0));
     let Some(vectorcraft_color::Paint::Pattern { xf, .. }) = replacement.appearance.fill().map(|f| &f.paint) else {
         panic!("the page art's pattern fill is kept: {:?}", replacement.appearance);
     };
-    assert_eq!(*xf, vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(-120.0, 150.0)));
+    assert_eq!(*xf, craft_geom::Affine::translate(craft_geom::Vec2::new(-120.0, 150.0)));
 }
 
 #[test]
@@ -1288,7 +1288,7 @@ fn eps_unread_group_uses_printed_page_art() {
 /// pages and art `k` times as large.
 fn in_points(mut d: Document, k: f64) -> Document {
     for layer in &mut d.layers {
-        std::sync::Arc::make_mut(layer).transform(vectorcraft_geom::Affine::scale(k), true);
+        std::sync::Arc::make_mut(layer).transform(craft_geom::Affine::scale(k), true);
     }
     for a in &mut d.artboards {
         a.rect = a.rect.scale_from_origin(k);
@@ -1363,7 +1363,7 @@ fn an_ai_image_past_the_target_size_is_reduced_and_keeps_the_layers() {
     let [image] = d.layers[1].children().unwrap().as_slice() else { panic!("{:?}", d.layers[1]) };
     let NodeKind::Image(im) = &image.kind else { panic!("{image:?}") };
     assert_eq!((im.width, im.height), (5, 4));
-    let full = im.xf.transform_rect_bbox(vectorcraft_geom::Rect::new(0.0, 0.0, 5.0, 4.0));
+    let full = im.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, 5.0, 4.0));
     assert!(
         (full.x0 - 50.0).abs() < 1e-9 && (full.x1 - 67.0).abs() < 1e-9 && (full.y0 - 86.0).abs() < 1e-9 && (full.y1 - 99.0).abs() < 1e-9,
         "{full:?}"
@@ -1437,14 +1437,14 @@ fn type_of_the_page_inside_a_placed_file_needs_no_text_object() {
     let pdf = |x: f64| {
         let mut d = Document::new(100.0, 100.0);
         let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
-        let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
+        let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
         let page = Node::path(
             d.alloc_id(),
             rect,
             vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() },
         );
         let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(x, 55.0), "Hi", style);
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 55.0), "Hi", style);
         let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, page).unwrap();
@@ -1472,10 +1472,8 @@ fn type_of_the_page_inside_a_placed_file_needs_no_text_object() {
         .replace("%AI3_TemplateBox: 50 50 50 50", "%AI3_TemplateBox: 100 50 100 50");
     let mut page = pdf(38.0);
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-    let note = Node::new(
-        page.alloc_id(),
-        NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 90.0), "Note", style))),
-    );
+    let note =
+        Node::new(page.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 90.0), "Note", style))));
     let layer_id = page.layers[0].id;
     page.insert(Some(layer_id), 2, note).unwrap();
     let (d, warnings, read) = crate::layered_ai(&private(&both), page, vec![], false, false, 1.0);
@@ -1854,7 +1852,7 @@ fn an_ai_symbol_library_without_layers_keeps_its_symbols() {
     assert!(d.symbol_registration("Bar").is_center());
     let boxes = d.symbol_boxes();
     let bar = d.symbols.first().and_then(|s| s.art.visual_bounds_with(&boxes));
-    assert_eq!(bar, Some(vectorcraft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0)));
+    assert_eq!(bar, Some(craft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0)));
     drop(boxes);
     let mut ids = vec![];
     for n in d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)) {
@@ -1878,7 +1876,7 @@ fn an_eps_without_layers_keeps_its_symbols() {
 }
 
 /// The box of the art of `d`'s first symbol (Bar, 12 × 2 about the origin in the editing data).
-fn bar_bounds(d: &Document) -> Option<vectorcraft_geom::Rect> {
+fn bar_bounds(d: &Document) -> Option<craft_geom::Rect> {
     d.symbols.first().and_then(|s| s.art.geometric_bounds())
 }
 
@@ -1892,7 +1890,7 @@ fn a_symbol_library_in_larger_units_comes_in_at_the_pages_size() {
         %_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
         %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
     let library = |setup: &str| symbol_library().replace("%%BeginSetup\n", &format!("%%BeginSetup\n{setup}"));
-    let ten = Some(vectorcraft_geom::Rect::new(-60.0, -10.0, 60.0, 10.0));
+    let ten = Some(craft_geom::Rect::new(-60.0, -10.0, 60.0, 10.0));
     let r = import(&eps(&page_square(50, 50), &library("%AI24_LargeCanvasScale: 10\n"))).unwrap();
     assert_eq!(bar_bounds(&r.document), ten, "{:?}", r.warnings);
     let large = format!("%AI24_LargeCanvasScale: 10\n{board}");
@@ -1903,12 +1901,12 @@ fn a_symbol_library_in_larger_units_comes_in_at_the_pages_size() {
     assert_eq!(bar_bounds(&d), ten, "{warnings:?}");
     let points = board.replace("0 100 /Real", "0 1000 /Real").replace("100 0 /Real", "1000 0 /Real");
     let (d, warnings, _) = crate::layered_ai(&private(&library(&points)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 10.0);
-    assert_eq!(bar_bounds(&d), Some(vectorcraft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0)), "{warnings:?}");
+    assert_eq!(bar_bounds(&d), Some(craft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0)), "{warnings:?}");
     // A library VectorCraft wrote (its `%%Creator`) has its symbols at their own size, whatever its
     // scale.
     let own =
         |setup: &str| library(setup).replacen("%!PS-Adobe-3.0 \n", &format!("%!PS-Adobe-3.0 \n%%Creator: {}\n", crate::ai_editing::CREATOR_TEXT), 1);
-    let own_size = Some(vectorcraft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0));
+    let own_size = Some(craft_geom::Rect::new(-6.0, -1.0, 6.0, 1.0));
     let r = import(&eps(&page_square(50, 50), &own("%AI24_LargeCanvasScale: 10\n"))).unwrap();
     assert_eq!(bar_bounds(&r.document), own_size, "{:?}", r.warnings);
     let (d, warnings, _) = crate::layered_ai(&private(&own(&large)), in_points(pdf_part(10.0, 86.0), 10.0), vec![], false, true, 1.0);
@@ -2073,9 +2071,9 @@ fn an_ai_file_without_layers_keeps_its_patterns_apart_from_the_pdf_parts_tilings
     let part = || {
         let mut part = pdf_part(10.0, 86.0);
         let id = part.alloc_id();
-        let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 9.0, 9.0));
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 9.0, 9.0));
         let tiling = std::sync::Arc::new(Node::path(id, square, vectorcraft_doc::Appearance::default()));
-        let tile = vectorcraft_geom::Rect::new(0.0, 0.0, 9.0, 9.0);
+        let tile = craft_geom::Rect::new(0.0, 0.0, 9.0, 9.0);
         part.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Pattern 1", vec![tiling]) });
         part
     };
@@ -2336,11 +2334,11 @@ fn editing_data_in_the_units_of_a_user_unit_page_comes_in_at_the_pages_size() {
     let art = native(&(layer("Jig", true, &square(10, 10)) + &layer("Parts", true, &square(30, 110)) + &layer("Old", false, line)));
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
     let first = |d: &Document, l: usize| d.layers[l].children().unwrap()[0].visual_bounds().unwrap();
-    let near = |r: vectorcraft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    let near = |r: craft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
     let (d, w, read) = crate::layered_ai(&private(&art), page.clone(), vec![], false, false, 10.0);
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Jig", "Parts", "Old"]);
-    assert_eq!(d.artboards[0].rect, vectorcraft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0));
+    assert_eq!(d.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0));
     // The square on the artboard and the one above it, ten times as large and as far from its corner.
     assert!(near(first(&d, 0), [100.0, 860.0, 140.0, 900.0]), "{:?}", first(&d, 0));
     assert!(near(first(&d, 1), [300.0, -140.0, 340.0, -100.0]), "{:?}", first(&d, 1));
@@ -2354,7 +2352,7 @@ fn editing_data_in_the_units_of_a_user_unit_page_comes_in_at_the_pages_size() {
     let points = native(&layer("Jig", true, "0 0 1 0 k\n100 100 m\n140 100 L\n140 140 L\n100 140 L\nf")).replace(" 0 0 100 100", " 0 0 1000 1000");
     let (d, w, read) = crate::layered_ai(&private(&points), page, vec![], false, false, 10.0);
     assert!(read, "{w:?}");
-    assert_eq!(d.artboards[0].rect, vectorcraft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0));
+    assert_eq!(d.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0));
     assert!(near(first(&d, 0), [100.0, 860.0, 140.0, 900.0]), "{:?}", first(&d, 0));
 }
 
@@ -2432,7 +2430,7 @@ fn a_user_unit_page_cropped_to_the_art_is_read_in_its_units() {
     let page = in_points(pdf_part(10.0, 86.0), 10.0);
     let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 10.0);
     assert!(read, "{w:?}");
-    assert_eq!(d.artboards[0].rect.size(), vectorcraft_geom::Size::new(500.0, 500.0));
+    assert_eq!(d.artboards[0].rect.size(), craft_geom::Size::new(500.0, 500.0));
     // The square, 36 down the artboard, ten times as large and as far.
     let b = d.layers[0].children().unwrap()[0].visual_bounds().unwrap();
     assert!([b.x0 - 100.0, b.y0 - 360.0, b.x1 - 140.0, b.y1 - 400.0].iter().all(|v| v.abs() < 1e-6), "{b:?}");
@@ -2448,7 +2446,7 @@ fn type_on_the_copies_of_a_page_cropped_to_the_art_is_read_once() {
     let art = native(&layer("Art", true, &(square(10, 10) + &text_object(0)))).replace("%AI3_Cropmarks: 0 0 100 100", "%AI3_Cropmarks: 0 0 50 50");
     let mut pdf = pdf_part(10.0, 86.0);
     let mut second = pdf.artboards[0].clone();
-    (second.id, second.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (second.id, second.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(second);
     let copy = pdf_part(130.0, 86.0).layers[0].children().unwrap()[0].as_ref().clone();
     let layer_id = pdf.layers[0].id;
@@ -2456,7 +2454,7 @@ fn type_on_the_copies_of_a_page_cropped_to_the_art_is_read_once() {
     pdf.insert(Some(layer_id), 1, Node { id, ..copy }).unwrap();
     for x in [30.0, 150.0] {
         let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(x, 40.0), "Hi", style);
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, 40.0), "Hi", style);
         let id = pdf.alloc_id();
         pdf.insert(Some(layer_id), 2, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     }
@@ -2487,7 +2485,7 @@ fn a_pdf_of_its_second_artboard_is_compared_on_that_artboard() {
     // The page: the second artboard, its square 30 from the left and 46 down, and the type.
     let mut pdf = pdf_part(30.0, 46.0);
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(40.0, 20.0), "Hi", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(40.0, 20.0), "Hi", style);
     let (layer_id, id) = (pdf.layers[0].id, pdf.alloc_id());
     pdf.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
@@ -2511,7 +2509,7 @@ const TWO_BOARDS: &str = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
 fn two_pages(second: Option<(f64, f64)>) -> Document {
     let mut page = pdf_part(10.0, 86.0);
     let mut board = page.artboards[0].clone();
-    (board.id, board.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (board.id, board.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     page.artboards.push(board);
     if let Some((x, y)) = second {
         let other = pdf_part(120.0 + x, y);
@@ -2546,7 +2544,7 @@ fn art_only_the_second_page_draws_makes_the_file_come_in_as_its_pdf_part() {
     let art = native(&(TWO_BOARDS.to_string() + &layer("Live", true, &square(10, 10))));
     // A 60-point square on the second page, 20 from its left and 20 down.
     let mut page = two_pages(None);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(140.0, 20.0, 200.0, 80.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(140.0, 20.0, 200.0, 80.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0));
     let appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
@@ -2584,7 +2582,7 @@ fn the_later_pages_of_a_pdf_of_some_artboards_are_not_compared() {
     // The PDF part: a page for the second artboard, then one for the fourth.
     let mut pdf = pdf_part(30.0, 46.0);
     let mut second = pdf.artboards[0].clone();
-    (second.id, second.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (second.id, second.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(second);
     let other = pdf_part(130.0, 66.0);
     let fourth = pdf.reid(&other.layers[0].children().unwrap()[0]);
@@ -2618,14 +2616,14 @@ fn two_pages_with_type(squares: [(f64, u32); 2]) -> Document {
     let at = |(x, y): (f64, u32), page: f64| pdf_part(page + x, 100.0 - f64::from(y) - 4.0);
     let mut pdf = at(squares[0], 0.0);
     let mut second = pdf.artboards[0].clone();
-    (second.id, second.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (second.id, second.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(second);
     let other = at(squares[1], 120.0);
     let square = pdf.reid(&other.layers[0].children().unwrap()[0]);
     let layer_id = pdf.layers[0].id;
     pdf.insert(Some(layer_id), 1, square).unwrap();
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(150.0, 20.0), "Hi", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(150.0, 20.0), "Hi", style);
     let id = pdf.alloc_id();
     pdf.insert(Some(layer_id), 2, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     pdf
@@ -2727,7 +2725,7 @@ fn an_unseen_text_object_on_the_second_page_is_weighed_while_the_first_page_diff
     let art = native_with_text(&(TWO_BOARDS.to_string() + &layer("Art", true, &(square(10, 10) + "\n" + big + "\n" + &text_object(0)))), &doc);
     // The first page draws the 60-point square in black.
     let mut page = two_pages(None);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(20.0, 20.0, 80.0, 80.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 80.0, 80.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0));
     let appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
@@ -2796,7 +2794,7 @@ fn an_ai_file_that_cant_be_read_through_its_editing_data_keeps_its_pdf_part() {
     let (d, w, read) = crate::layered_ai(&private(&cropped), pdf.clone(), vec![], false, false, 1.0);
     assert!(read, "{w:?}");
     assert_eq!(names(&d), ["Jig"]);
-    assert_eq!(d.artboards[0].rect.size(), vectorcraft_geom::Size::new(50.0, 50.0));
+    assert_eq!(d.artboards[0].rect.size(), craft_geom::Size::new(50.0, 50.0));
 }
 
 /// #2034: editing data for a page of another size gives both sizes in points, in an EPS's note and
@@ -2947,7 +2945,7 @@ fn stroked_box_symbol() -> String {
 fn box_symbol_at_ten_times(d: &Document, center: (f64, f64), notes: &[String]) {
     let art = &d.symbols.iter().find(|s| s.name == "Box").unwrap_or_else(|| panic!("{notes:?}")).art;
     let b = art.geometric_bounds().unwrap();
-    let close = |r: vectorcraft_geom::Rect, e: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(e).all(|(a, b)| (a - b).abs() < 1e-6);
+    let close = |r: craft_geom::Rect, e: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(e).all(|(a, b)| (a - b).abs() < 1e-6);
     assert!(close(b, [-10.0, -5.0, 10.0, 5.0]), "the art at the page's size: {b:?} {notes:?}");
     let mut widths = vec![];
     art.walk(&mut |n| {
@@ -3014,7 +3012,7 @@ fn a_large_canvas_ai_vectorcraft_wrote_keeps_its_symbols_at_their_own_size() {
     for (how, d, notes) in large_canvas_ai_box_reads(Some(crate::ai_editing::CREATOR_TEXT)) {
         let art = &d.symbols.iter().find(|s| s.name == "Box").unwrap_or_else(|| panic!("{how}: {notes:?}")).art;
         let b = art.geometric_bounds().unwrap();
-        assert_eq!(b, vectorcraft_geom::Rect::new(-1.0, -0.5, 1.0, 0.5), "{how}: {notes:?}");
+        assert_eq!(b, craft_geom::Rect::new(-1.0, -0.5, 1.0, 0.5), "{how}: {notes:?}");
         let instance = d.layers[1].children().unwrap().first().unwrap_or_else(|| panic!("{how}: {:#?} {notes:?}", d.layers));
         let NodeKind::SymbolInstance { xf, .. } = &instance.kind else { panic!("{how}: an instance: {:?}", instance.kind) };
         let drawn = xf.transform_rect_bbox(b);
@@ -3068,18 +3066,18 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     let layer_id = pdf.layers[0].id;
     pdf.insert(Some(layer_id), 1, second).unwrap();
     let mut page = pdf.artboards[0].clone();
-    (page.id, page.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
     let squares = |d: &Document| d.layers[0].children().unwrap().iter().map(|n| n.visual_bounds().unwrap().origin()).collect::<Vec<_>>();
     let (d, w, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), pdf.clone(), vec![], false, false, 1.0);
     assert!(!read && w.iter().any(|w| w.contains("layers weren't read")), "{w:?}");
     let rects: Vec<_> = d.artboards.iter().map(|a| a.rect).collect();
-    assert_eq!(rects, [vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), vectorcraft_geom::Rect::new(0.0, 150.0, 100.0, 250.0)]);
+    assert_eq!(rects, [craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0), craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0)]);
     let board_names: Vec<_> = d.artboards.iter().map(|a| a.name.as_str()).collect();
     assert_eq!(board_names, ["at 0 0", "at 0 -150"]);
     let moved = squares(&d);
     assert!((moved[0] - squares(&pdf)[0]).hypot() < 1e-6, "the first page's art stays: {moved:?}");
-    assert!((moved[1] - vectorcraft_geom::Point::new(10.0, 160.0)).hypot() < 1e-6, "the second's goes with its page: {moved:?}");
+    assert!((moved[1] - craft_geom::Point::new(10.0, 160.0)).hypot() < 1e-6, "the second's goes with its page: {moved:?}");
     // Artboards that don't match the pages leave them in a row.
     for list in [&[(0, 0)][..], &[(0, 0), (0, -150), (200, 0)]] {
         let (d, _, _) = crate::layered_ai(&private(&unread(list)), pdf.clone(), vec![], false, false, 1.0);
@@ -3091,9 +3089,9 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_artboard_layout() {
     let (d, _, read) = crate::layered_ai(&private(&unread(&[(0, 0), (0, -150)])), in_points(pdf.clone(), 10.0), vec![], false, false, 10.0);
     assert!(!read);
     let rects: Vec<_> = d.artboards.iter().map(|a| a.rect).collect();
-    assert_eq!(rects, [vectorcraft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0), vectorcraft_geom::Rect::new(0.0, 1500.0, 1000.0, 2500.0)]);
+    assert_eq!(rects, [craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0), craft_geom::Rect::new(0.0, 1500.0, 1000.0, 2500.0)]);
     let moved = squares(&d);
-    assert!((moved[1] - vectorcraft_geom::Point::new(100.0, 1600.0)).hypot() < 1e-6, "the second's art goes with its page: {moved:?}");
+    assert!((moved[1] - craft_geom::Point::new(100.0, 1600.0)).hypot() < 1e-6, "the second's art goes with its page: {moved:?}");
 }
 
 /// A `.ai` read as its PDF part opens on the page of the artboard its editing data names as the
@@ -3118,7 +3116,7 @@ fn an_ai_file_read_as_its_pdf_part_keeps_its_active_artboard() {
     };
     let mut pdf = pdf_part(10.0, 10.0);
     let mut page = pdf.artboards[0].clone();
-    (page.id, page.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
     let opened = |before: &str, active: &str| {
         let (d, w, read) = crate::layered_ai(&private(&unread(before, active)), pdf.clone(), vec![], false, false, 1.0);
@@ -3166,7 +3164,7 @@ fn an_ai_file_with_no_layers_keeps_its_active_artboard() {
     };
     let mut pdf = pdf_part(10.0, 10.0);
     let mut page = pdf.artboards[0].clone();
-    (page.id, page.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page.clone());
     let opened = |pdf: &Document, active: &str| {
         let data = no_layers(active);
@@ -3181,11 +3179,11 @@ fn an_ai_file_with_no_layers_keeps_its_active_artboard() {
     assert_eq!(opened(&pdf, ""), None);
     // Not a page per artboard, or a page of another size: the pages aren't the artboards.
     let mut three = pdf.clone();
-    (page.id, page.rect) = (3, vectorcraft_geom::Rect::new(240.0, 0.0, 340.0, 100.0));
+    (page.id, page.rect) = (3, craft_geom::Rect::new(240.0, 0.0, 340.0, 100.0));
     three.artboards.push(page);
     assert_eq!(opened(&three, "%_1 /Int (CropAreaActive) ,\n"), None);
     let mut other_size = pdf.clone();
-    other_size.artboards[1].rect = vectorcraft_geom::Rect::new(120.0, 0.0, 320.0, 100.0);
+    other_size.artboards[1].rect = craft_geom::Rect::new(120.0, 0.0, 320.0, 100.0);
     assert_eq!(opened(&other_size, "%_1 /Int (CropAreaActive) ,\n"), None);
 }
 
@@ -3201,10 +3199,10 @@ fn art_moved_with_its_page_moves_its_pattern_tile() {
     // The PDF part: the second page 20 points right of the first, with a pattern-filled square.
     let mut pdf = pdf_part(10.0, 10.0);
     let mut page = pdf.artboards[0].clone();
-    (page.id, page.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(130.0, 10.0, 134.0, 14.0));
-    let paint = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(130.0, 10.0, 134.0, 14.0));
+    let paint = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
     let appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
         ..Default::default()
@@ -3214,11 +3212,11 @@ fn art_moved_with_its_page_moves_its_pattern_tile() {
     let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
     assert!(!read, "{w:?}");
     let square = &d.layers[0].children().unwrap()[1];
-    assert_eq!(square.visual_bounds().unwrap().origin(), vectorcraft_geom::Point::new(10.0, 160.0));
+    assert_eq!(square.visual_bounds().unwrap().origin(), craft_geom::Point::new(10.0, 160.0));
     let Some(vectorcraft_color::Paint::Pattern { xf, .. }) = square.appearance.fill().map(|f| &f.paint) else {
         panic!("the square keeps its pattern fill: {:?}", square.appearance);
     };
-    assert_eq!(*xf, vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(-120.0, 150.0)));
+    assert_eq!(*xf, craft_geom::Affine::translate(craft_geom::Vec2::new(-120.0, 150.0)));
 }
 
 #[test]
@@ -4000,8 +3998,8 @@ fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     // GUARDS: type filled or stroked with a pattern swatch came in black: the text document keeps
     // black as the paint's colour, and the pattern is in the art style that key 5 of the paint
     // names, a style of one paint (`/SimpleStyle`) whose matrix is in art space.
+    use craft_geom::Point;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::Point;
     let dots = "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 4 4\n%_0 0 0 1 k\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
     let simple = |name: &str, paint: &str| {
         format!(
@@ -4542,14 +4540,14 @@ fn a_copy_that_a_layers_look_draws_takes_the_pages_type_of_that_copy() {
 fn pdf_box_with_type(text: Option<&str>) -> Document {
     let mut d = Document::new(100.0, 100.0);
     let layer_id = d.layers[0].id;
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(10.0, 70.0, 50.0, 90.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 70.0, 50.0, 90.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 1.0, 0.0));
     let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
     let square = Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance { items: vec![item], ..Default::default() });
     d.insert(Some(layer_id), 0, square).unwrap();
     if let Some(text) = text {
         let style = vectorcraft_doc::CharStyle { size: 6.0, ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(12.0, 84.0), text, style);
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(12.0, 84.0), text, style);
         let id = d.alloc_id();
         d.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     }
@@ -4875,7 +4873,7 @@ fn type_keeps_the_opacity_and_blend_mode_of_its_text_object() {
     let pdf = |state: (f32, BlendMode)| {
         let mut pdf = pdf_part(10.0, 86.0);
         let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(58.5, 38.5), "Hi there", style);
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(58.5, 38.5), "Hi there", style);
         let mut text = Node::new(pdf.alloc_id(), NodeKind::Text(Box::new(text)));
         (text.opacity, text.blend) = state;
         let layer_id = pdf.layers[0].id;
@@ -5078,15 +5076,15 @@ fn type_on_a_later_artboard_of_an_ai_file_goes_to_its_text_object() {
     // The PDF part: the second page 20 points right of the first, the type 50 down it.
     let mut pdf = pdf_part(10.0, 86.0);
     let mut page = pdf.artboards[0].clone();
-    (page.id, page.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(178.5, 50.0), "Hi there", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(178.5, 50.0), "Hi there", style);
     let (id, layer_id) = (pdf.alloc_id(), pdf.layers[0].id);
     pdf.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
     let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
     assert!(read, "{w:?}");
-    assert_eq!(d.artboards[1].rect, vectorcraft_geom::Rect::new(0.0, 150.0, 100.0, 250.0));
+    assert_eq!(d.artboards[1].rect, craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0));
     let texts = text_of(&d.layers[0]);
     assert_eq!(texts.len(), 1, "{w:?}");
     let [.., e, f] = texts[0].xf.as_coeffs();
@@ -5106,13 +5104,13 @@ fn page_type_on_a_later_artboard_moves_its_pattern_tile() {
     let art = native_with_text(&(boards.to_string() + &layer("Art", true, &(square(10, 10) + &text_object(0)))), &doc);
     let mut pdf = pdf_part(10.0, 86.0);
     let mut page = pdf.artboards[0].clone();
-    (page.id, page.rect) = (2, vectorcraft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
+    (page.id, page.rect) = (2, craft_geom::Rect::new(120.0, 0.0, 220.0, 100.0));
     pdf.artboards.push(page);
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(178.5, 50.0), "Hi there", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(178.5, 50.0), "Hi there", style);
     let (id, layer_id) = (pdf.alloc_id(), pdf.layers[0].id);
     let mut node = Node::new(id, NodeKind::Text(Box::new(text)));
-    let paint = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let paint = vectorcraft_color::Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
     node.appearance = vectorcraft_doc::Appearance {
         items: vec![vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint))],
         ..Default::default()
@@ -5126,7 +5124,7 @@ fn page_type_on_a_later_artboard_moves_its_pattern_tile() {
     let Some(vectorcraft_color::Paint::Pattern { xf, .. }) = texts[0].appearance.fill().map(|f| &f.paint) else {
         panic!("the page's type keeps its pattern fill: {:?}", texts[0].appearance);
     };
-    assert_eq!(*xf, vectorcraft_geom::Affine::translate(vectorcraft_geom::Vec2::new(-120.0, 150.0)));
+    assert_eq!(*xf, craft_geom::Affine::translate(craft_geom::Vec2::new(-120.0, 150.0)));
 }
 
 /// A global process colour (`Xk`) or a pattern fill on a sublayer no longer sends a `.ai` to its
@@ -5849,7 +5847,7 @@ fn a_hidden_text_object_that_cant_be_made_takes_the_pages_hidden_type() {
     let art = native_with_text(&(layer("Art", true, &format!("{}\n{}", square(10, 10), text_object(0))) + &spare), &doc);
     let style = vectorcraft_doc::CharStyle { size: 14.0, ..Default::default() };
     let text = |d: &mut Document, s: &str, y: f64| {
-        Node::new(d.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(58.5, y), s, style.clone()))))
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::new(58.5, y), s, style.clone()))))
     };
     // The last text object's type over "Known", in words or in marks only.
     for secret in ["Secret", "?!"] {
@@ -5999,7 +5997,7 @@ fn a_thai_story_stays_one_text_object() {
         ("\u{0E31}\u{0E34}", 58.0, 41.0),
     ];
     for (i, (text, x, y)) in pieces.iter().enumerate() {
-        let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(*x, *y), text, style.clone());
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(*x, *y), text, style.clone());
         let n = Node::new(page.alloc_id(), NodeKind::Text(Box::new(t)));
         page.insert(Some(layer_id), 1 + i, n).unwrap();
     }
@@ -7076,7 +7074,7 @@ fn layers_that_would_open_alone_keep_an_envelope_of_type_live_where_other_art_di
 fn add_black_square(page: &mut Document, x: f64, y: f64) {
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
     let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint));
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(x, y, x + 16.0, y + 16.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 16.0, y + 16.0));
     let square = Node::path(page.alloc_id(), path, vectorcraft_doc::Appearance { items: vec![item], ..Default::default() });
     let layer = page.layers[0].id;
     page.insert(Some(layer), 0, square).unwrap();
@@ -7429,7 +7427,7 @@ fn painted_by_kurbo(content: &[std::sync::Arc<Node>]) -> kurbo::Rect {
         let outlines = vectorcraft_effects::outline_text(n).unwrap();
         for piece in outlines.children().unwrap() {
             let bp = piece.stroke_path().unwrap();
-            out = vectorcraft_geom::union_opt(out, Some(bp.bounding_box()));
+            out = craft_geom::union_opt(out, Some(bp.bounding_box()));
             for s in piece.appearance.painted_strokes() {
                 let join = match s.join {
                     vectorcraft_doc::LineJoin::Miter => kurbo::Join::Miter,
@@ -7438,7 +7436,7 @@ fn painted_by_kurbo(content: &[std::sync::Arc<Node>]) -> kurbo::Rect {
                 };
                 let stroke = kurbo::Stroke::new(s.width).with_join(join).with_miter_limit(s.miter_limit);
                 let outline = kurbo::stroke(bp.iter(), &stroke, &kurbo::StrokeOpts::default(), 1e-4);
-                out = vectorcraft_geom::union_opt(out, Some(outline.bounding_box()));
+                out = craft_geom::union_opt(out, Some(outline.bounding_box()));
             }
         }
     }
@@ -8553,7 +8551,7 @@ fn a_placed_file_at_its_boxs_corner_matches_the_page() {
     // The page: the square in 50% grey, as the PDF part draws the image.
     let mut page = Document::new(100.0, 100.0);
     let id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
     let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() });
     let l = page.layers[0].id;
@@ -8589,7 +8587,7 @@ fn placed_page_two(hidden: bool) -> String {
 }
 
 /// The placed document of `n`, with its bounds.
-fn placed_document(n: &Node) -> (&vectorcraft_doc::PlacedDocument, vectorcraft_geom::Rect) {
+fn placed_document(n: &Node) -> (&vectorcraft_doc::PlacedDocument, craft_geom::Rect) {
     let NodeKind::PlacedDocument(p) = &n.kind else { panic!("{:?}", n.kind) };
     (p, n.geometric_bounds().unwrap())
 }
@@ -8601,7 +8599,7 @@ fn a_placed_pdf_page_is_a_placed_document_where_its_image_would_be() {
     let data = native(&layer("Jig", true, &placed_page_two(false))).replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
     let id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0));
     let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() });
     let l = page.layers[0].id;
@@ -8791,7 +8789,7 @@ fn a_small_placed_file_goes_where_it_draws_closer_to_the_page() {
     let data = native(&layer("Jig", true, &place)).replace("%AI5_NumLayers", "%AI3_TemplateBox: 211.5 -211.5 211.5 -211.5\n%AI5_NumLayers");
     let mut page = Document::new(100.0, 100.0);
     let id = page.alloc_id();
-    let path = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(30.0, 30.0, 32.0, 32.0));
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 32.0, 32.0));
     let grey = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::gray(0.5)));
     let n = Node::path(id, path, vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(grey)], ..Default::default() });
     let l = page.layers[0].id;
@@ -8826,14 +8824,14 @@ fn text_a_placed_file_covers_only_at_its_first_placement_is_kept() {
     let mut page = Document::new(100.0, 100.0);
     let l = page.layers[0].id;
     for (rect, color) in [
-        (vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), vectorcraft_color::Color::BLACK),
-        (vectorcraft_geom::Rect::new(21.5, 46.5, 28.0, 52.0), vectorcraft_color::Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 }),
+        (craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0), vectorcraft_color::Color::BLACK),
+        (craft_geom::Rect::new(21.5, 46.5, 28.0, 52.0), vectorcraft_color::Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 }),
     ] {
         let id = page.alloc_id();
         let fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(color));
         let n = Node::path(
             id,
-            vectorcraft_geom::shapes::rectangle(rect),
+            craft_geom::shapes::rectangle(rect),
             vectorcraft_doc::Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(fill)], ..Default::default() },
         );
         page.insert(Some(l), 0, n).unwrap();
@@ -9206,7 +9204,7 @@ fn a_file_with_many_made_text_objects_and_one_unread_keeps_its_layers_and_locks(
     let layer_id = page.layers[0].id;
     let put = |page: &mut Document, at: (f64, f64), text: &str, size: f64| {
         let style = vectorcraft_doc::CharStyle { size, ..Default::default() };
-        let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(at.0, at.1), text, style);
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(at.0, at.1), text, style);
         let id = page.alloc_id();
         let end = page.layers[0].children().map_or(0, |c| c.len());
         page.insert(Some(layer_id), end, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();

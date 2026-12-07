@@ -13,7 +13,7 @@ craft-docpath = { workspace = true }
 craft-dxf = { workspace = true }
 craft-dwg = { workspace = true }
 craft-plotter = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-effects = { workspace = true }

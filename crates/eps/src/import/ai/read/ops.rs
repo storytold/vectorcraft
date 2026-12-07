@@ -6,8 +6,8 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
+use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
-use vectorcraft_geom::PathData;
 
 #[cfg(test)]
 thread_local! {
@@ -1238,12 +1238,12 @@ fn guides_reach_past(n: &Node) -> bool {
         depth <= MAX_DEPTH
             && n.children().into_iter().flatten().all(|c| match c.children() {
                 _ if c.is_guide() => {
-                    *guides = vectorcraft_geom::union_opt(*guides, c.geometric_bounds());
+                    *guides = craft_geom::union_opt(*guides, c.geometric_bounds());
                     true
                 }
                 Some(_) => split(c, depth + 1, guides, art),
                 None => {
-                    *art = vectorcraft_geom::union_opt(*art, c.geometric_bounds());
+                    *art = craft_geom::union_opt(*art, c.geometric_bounds());
                     true
                 }
             })
@@ -1524,7 +1524,7 @@ fn painted_bounds(object: &Node, appearance: &Appearance) -> Option<Rect> {
             AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => vectorcraft_effects::stroke::outline_region(&path, rule, s).bounds(),
             _ => None,
         };
-        out = vectorcraft_geom::union_opt(out, painted);
+        out = craft_geom::union_opt(out, painted);
     }
     out
 }
@@ -1610,16 +1610,14 @@ const MAX_OUTLINE_PAIRS: usize = 4_000_000;
 /// `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other)? `false` for
 /// anything else: a look holding other than paths, outlines too detailed to compare.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bool {
-    fn leaves(n: &Node, out: &mut Vec<vectorcraft_geom::PathData>, depth: usize) -> bool {
+    fn leaves(n: &Node, out: &mut Vec<craft_geom::PathData>, depth: usize) -> bool {
         match &n.kind {
             NodeKind::Path { path, .. } => {
                 out.push(path.clone());
                 true
             }
             NodeKind::Compound { children, .. } => {
-                out.push(vectorcraft_geom::PathData::new(
-                    children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect(),
-                ));
+                out.push(craft_geom::PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect()));
                 true
             }
             NodeKind::Group { clip: false, .. } if depth < MAX_DEPTH => n.children().into_iter().flatten().all(|c| leaves(c, out, depth + 1)),
@@ -1627,12 +1625,12 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         }
     }
     /// The segments of `paths` flattened, at most `max` of them.
-    fn segments(paths: &[vectorcraft_geom::PathData], max: usize) -> Option<Vec<kurbo::Line>> {
+    fn segments(paths: &[craft_geom::PathData], max: usize) -> Option<Vec<kurbo::Line>> {
         let mut out = vec![];
         let (mut start, mut last) = (None, None);
         let mut over = false;
         for p in paths {
-            vectorcraft_geom::flatten(p.to_bezpath(), OUTLINE_FLATNESS, |el| {
+            craft_geom::flatten(p.to_bezpath(), OUTLINE_FLATNESS, |el| {
                 let mut add = |a: kurbo::Point, b: kurbo::Point| {
                     if out.len() < max {
                         out.push(kurbo::Line::new(a, b));
@@ -2023,8 +2021,8 @@ impl<'s> Dictionaries<'s> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
-    use vectorcraft_geom::shapes;
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
@@ -2035,8 +2033,8 @@ mod tests {
     /// well outside it still fits a look of the line and its head alone.
     #[test]
     fn a_lone_anchor_does_not_move_the_painted_box_heads_are_placed_by() {
+        use craft_geom::{Point, SubPath};
         use vectorcraft_doc::{ArrowAlign, Arrowhead, CustomArrowhead, FillLayer, StrokeLayer};
-        use vectorcraft_geom::{Point, SubPath};
         let wedge = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
         let mut stroke = StrokeLayer::new(Paint::solid(vectorcraft_doc::color::Color::BLACK), 2.0);
         stroke.end_arrow = Some(Arrowhead::Custom(Arc::new(CustomArrowhead::new("Wedge".into(), wedge))));
@@ -2049,7 +2047,7 @@ mod tests {
         let want = painted_bounds(&plain, &appearance).unwrap();
         let look =
             Node::path(NodeId(2), shapes::rectangle(want), Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0));
-        let stray = SubPath::new(vec![vectorcraft_geom::Anchor::corner(Point::new(50.0, 200.0))], false);
+        let stray = SubPath::new(vec![craft_geom::Anchor::corner(Point::new(50.0, 200.0))], false);
         let object = Node::path(NodeId(3), PathData::new(vec![line, stray]), appearance.clone());
         let placed = heads_placed(&object, &look, appearance, Affine::IDENTITY).expect("the heads fit the look");
         assert!(placed.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.arrow_align == ArrowAlign::Tip)));
@@ -2093,7 +2091,7 @@ mod tests {
     /// about its own center.
     #[test]
     fn the_outline_check_reshapes_from_bounds_with_lone_anchors() {
-        use vectorcraft_geom::{Point, SubPath};
+        use craft_geom::{Point, SubPath};
         let scale =
             vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
         let path = PathData::new(vec![
@@ -2116,8 +2114,8 @@ mod tests {
     /// away matches.
     #[test]
     fn the_outline_check_holds_between_the_points_it_checks() {
+        use craft_geom::{PathData, SubPath};
         use kurbo::Point;
-        use vectorcraft_geom::{PathData, SubPath};
         let appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
         let line = PathData::new(vec![SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.25, 0.0)], false)]);
         let object = Node::path(NodeId(1), line, appearance.clone());

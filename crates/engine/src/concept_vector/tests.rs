@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use craft_geom::{Affine, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, SubPath};
 use vectorcraft_trace::Raster;
 
 use super::offline::{self, ID};
@@ -950,7 +950,7 @@ fn a_failed_script_leaves_the_jobs_as_they_were() {
 }
 
 /// The bounds of object `id` in the document.
-fn bounds(s: &Session, id: u64) -> vectorcraft_geom::Rect {
+fn bounds(s: &Session, id: u64) -> craft_geom::Rect {
     let d = &s.doc().unwrap().doc;
     vectorcraft_render::painted_bounds(d, d.node(NodeId(id)).unwrap()).unwrap()
 }
@@ -1369,7 +1369,7 @@ fn insert_refuses_a_distorted_image() {
     s.edit("distort", |d, _| {
         let n = d.node_mut(img).ok_or(crate::EngineError::NoNode(img))?;
         let [a, b, c, e] = n.image_corners().ok_or(crate::EngineError::NoNode(img))?;
-        n.set_image_corners([a + vectorcraft_geom::Vec2::new(30.0, 0.0), b, c, e]).map_err(|q| crate::EngineError::Other(format!("{q:?}")))
+        n.set_image_corners([a + craft_geom::Vec2::new(30.0, 0.0), b, c, e]).map_err(|q| crate::EngineError::Other(format!("{q:?}")))
     })
     .unwrap();
     assert!(s.doc().unwrap().doc.node(img).unwrap().is_distorted_image());

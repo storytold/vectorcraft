@@ -96,10 +96,6 @@ const MENU_DELETE_PRESET: &str = "ui.gradient.deletePreset";
 /// The panel's view state that lives only while the app runs (`app.ui.gradient_panel`).
 #[derive(Clone, Debug, Default)]
 pub struct GradientUi {
-    /// The selected midpoint diamond and the gradient it was picked on: it stands while no stop is
-    /// selected and the active proxy still shows that gradient
-    /// ([`vectorcraft_engine::Session::gradient_owner`]).
-    pub(crate) mid_selected: Option<(usize, StopOwner)>,
     /// The stops of the gradient the slider's open gesture began from, from its `Begin` until its
     /// `Commit` or `Cancel`. Every preview restarts from the interaction's snapshot and
     /// `paint.editGradient` sorts the stops, so the gradient shown mid-gesture is the last preview
@@ -490,6 +486,18 @@ fn select_stop(app: &mut VectorcraftApp, i: Option<usize>) {
     app.run("gradient.selectStop", json!({ "index": i })).ok();
 }
 
+/// Select the midpoint diamond after stop `i`, which clears the selected stop, or select no diamond.
+fn select_midpoint(app: &mut VectorcraftApp, i: Option<usize>) {
+    app.run("gradient.selectMidpoint", json!({ "index": i })).ok();
+}
+
+/// Can a midpoint diamond be selected? Not while a part of a symbol instance's art is picked, unless the proxy in
+/// front shows the default paint of the active painting tool. The ramp shows no diamonds while it cannot.
+fn midpoint_selectable(app: &VectorcraftApp) -> bool {
+    let s = &app.session;
+    s.tool_paints(!s.fill_active) || !s.active().is_some_and(|st| st.selection.symbol_part.is_some())
+}
+
 /// A colour dropped on the ramp: recolours stop `on` (fully opaque), or adds an opaque stop of
 /// that colour at `offset`, linked to `link` (a global swatch and tint) when given. Returns the
 /// stops and the index of the stop that took the colour.
@@ -691,10 +699,10 @@ fn gradient_swatches(app: &VectorcraftApp) -> Vec<(String, GradientPaint)> {
 }
 
 /// The selected midpoint diamond: kept for the gradient it was picked on, as a selected stop is
-/// ([`vectorcraft_engine::Session::gradient_owner`]), and given up when a stop is selected.
+/// ([`vectorcraft_engine::Session::selected_gradient_midpoint`]), and given up when a stop is selected.
 fn selected_mid(app: &VectorcraftApp, stops: usize) -> Option<usize> {
-    let (i, owner) = app.ui.gradient_panel.mid_selected?;
-    (app.session.selected_stop().is_none() && i + 1 < stops && owner == app.session.gradient_owner()).then_some(i)
+    let i = app.session.selected_gradient_midpoint()?;
+    (app.session.selected_stop().is_none() && i + 1 < stops).then_some(i)
 }
 
 /// What the panel's number fields edit: the gradient behind the active proxy
@@ -983,7 +991,7 @@ fn preset_rows(app: &VectorcraftApp) -> Vec<PresetRow<PresetKey>> {
 /// The freeform points shown: the gradient's own, else (unplaced) as many as it places, coloured
 /// along the stops.
 pub(crate) fn shown_points(g: &GradientPaint) -> std::borrow::Cow<'_, Freeform> {
-    g.freeform_on(vectorcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0))
+    g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0))
 }
 
 /// Run a `paint.freeform.*` command on the paint behind the active proxy.
@@ -1429,6 +1437,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(editor_stops(g)))
         .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
         .fields(false)
+        .midpoints(midpoint_selectable(app))
         .sampler(&sampler)
         .shared_selection(Bind::bound(&mut shared))
         .drop_target::<PanelDrag>()
@@ -1454,17 +1463,13 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     // A selection made mid-gesture lands with the gesture's commit, as the stops do.
     if out.selected != selected && (events.is_empty() || events.committed().is_some()) {
         match out.selected {
-            Some(StopRef::Midpoint(_, m)) => {
-                app.ui.gradient_panel.mid_selected = Some((m, app.session.gradient_owner()));
-                if app.session.selected_stop().is_some() {
-                    select_stop(app, None);
-                }
+            // The diamonds are hidden while `gradient.selectMidpoint` would refuse, and a gesture begun on a diamond
+            // before then selects nothing.
+            Some(StopRef::Midpoint(_, m)) if midpoint_selectable(app) => {
+                select_midpoint(app, Some(m));
             }
-            Some(StopRef::Color(i)) => {
-                app.ui.gradient_panel.mid_selected = None;
-                if app.session.selected_stop() != Some(i) {
-                    select_stop(app, Some(i));
-                }
+            Some(StopRef::Color(i)) if app.session.selected_stop() != Some(i) || app.session.selected_gradient_midpoint().is_some() => {
+                select_stop(app, Some(i));
             }
             _ => {}
         }

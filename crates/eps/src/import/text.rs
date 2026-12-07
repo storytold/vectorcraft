@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use vectorcraft_color::Paint;
 
+use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Point, Vec2};
 use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
 use super::cid::Base;
@@ -943,7 +943,7 @@ impl Interp<'_> {
     }
 
     /// Glyph outline `o` added to the current path, unless the path would pass its most points.
-    fn extend_path(&mut self, o: vectorcraft_geom::BezPath) -> Res {
+    fn extend_path(&mut self, o: craft_geom::BezPath) -> Res {
         if self.g.path.elements().len().saturating_add(o.elements().len()) > super::graphics::MAX_PATH {
             return Err(PsError::Limit("a path has too many points"));
         }
@@ -1012,7 +1012,7 @@ impl Interp<'_> {
 
     /// Glyph outline `outline` (glyph space) under font matrix `fm` at user point `at`: filled, or
     /// added to the current path (`charpath`).
-    fn type42_paint(&mut self, mut outline: vectorcraft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
+    fn type42_paint(&mut self, mut outline: craft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
         // Measuring a glyph reads its outline too, so `stringwidth` in a loop pays for it.
         self.spend((outline.elements().len() as u64).saturating_add(16))?;
         if paint == Draw::No {
@@ -1020,7 +1020,7 @@ impl Interp<'_> {
         }
         outline.apply_affine(self.xf() * Affine::translate(at.to_vec2()) * fm);
         if paint == Draw::Fill {
-            return self.fill_path(outline, vectorcraft_geom::FillRule::NonZero);
+            return self.fill_path(outline, craft_geom::FillRule::NonZero);
         }
         self.extend_path(outline)
     }
@@ -1649,7 +1649,7 @@ impl Interp<'_> {
             Some(g) => g,
             None => {
                 self.out.warn(MISSING_CID_FONT);
-                (vectorcraft_geom::BezPath::new(), em)
+                (craft_geom::BezPath::new(), em)
             }
         };
         if g.vertical {
@@ -1662,7 +1662,7 @@ impl Interp<'_> {
 
     /// Glyph `code` (or the glyph named `name`) of font `font` from the font program it carries
     /// (a Type 42 or Type 1 font): its outline and width in ems, or `None` when it carries none.
-    fn type42_glyph(&mut self, font: &DictRef, code: u8, name: Option<&str>) -> Res<Option<(vectorcraft_geom::BezPath, f64)>> {
+    fn type42_glyph(&mut self, font: &DictRef, code: u8, name: Option<&str>) -> Res<Option<(craft_geom::BezPath, f64)>> {
         let Some(data) = self.embedded(font)? else { return Ok(None) };
         let standard = font.borrow().get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
         let gid = match name {

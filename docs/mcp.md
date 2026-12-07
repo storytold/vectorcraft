@@ -1337,8 +1337,9 @@ stops, `paint.freeform.addPoint`/`setPoint`, `paint.sampleColor`, `object.mesh.s
 `text.create` and `text.createInPath` color, `text.setStyle` and `text.setRangeStyle` fills and strokes, a
 `shapeBuilder.merge` hex fill (its `fill: {color, keepModel: true}` form keeps RGB), the
 `symbol.adjust` stain color, `swatch.new {color}` and `{colors}`, `swatch.newGroup`, `swatch.editGroup` and
-`swatch.edit`) are stored as CMYK, converted through the color settings (`edit.colorSettings`: the CMYK
-working space and intent, as Document Color Mode converts them);
+`swatch.edit`) are stored as CMYK, converted through the document's assigned profiles (`edit.assignProfile`; the
+working spaces of `edit.colorSettings` where none is assigned or the assigned one is no longer installed) and the color
+settings' intent;
 Gray stays Gray, and `keepModel: true` keeps a color as given. A color that `swatch.edit` or `swatch.editGroup` is
 given and the swatch already has keeps its model, as does a stop color that `paint.editGradient` is given and the
 gradient already has; a stop that names a swatch takes the swatch's color as it is, and `swatch.new` or `swatch.edit`
@@ -1933,7 +1934,17 @@ least 10 px from the start), and Alt-dragging it changes the length and angle to
 on the art, the start of one a click applies, and the dragged start and end handles snap as drawn points do (the end
 handle without Alt only onto points on the bar's line); with Shift, the end of a drawn vector, the Alt-dragged end
 handle or the start handle keeps to 45° steps and snaps along them. The selected stop
-(`gradient.selectStop`) takes Delete and ←/→:
+(`gradient.selectStop`) takes Delete and ←/→. Undo selects the stop, the Gradient panel's midpoint diamond
+(`gradient.selectMidpoint`) and the freeform point (`paint.freeform.selectPoint`) that were selected on the
+document's art before the step it undoes, and Redo the ones that were selected before that Undo. Selections on another
+document's art, and on the paint defaults (the Live Paint Bucket's and the Shape Builder's included) unless the step
+puts those back, stay as they are. When the step puts back a different default fill or stroke, a selection made on it
+in another document is cleared. Selecting a stop by index clears the selected midpoint, and selecting a midpoint by
+index clears the selected stop, when both are on the same gradient (the same object, proxy, Appearance item and
+painting tool); a midpoint selected by index also clears the stop that a running preview shows as selected on that
+gradient. `null` clears only its own kind. `gradient.selectMidpoint` with `null` clears the midpoint on a gradient of any kind (both forms are still refused while an object of a symbol instance's art is selected, unless the proxy in front shows a painting tool's default paint); with an index it refuses a
+freeform gradient unless the proxy in front shows the Live Paint Bucket's default paint or the Shape Builder's default
+fill:
 
 ```json
 {"name":"run_command","arguments":{"command":"paint.setFill","params":{"gradient":{"start":[100,150],"end":[200,150]}}}}
@@ -6310,7 +6321,11 @@ already walks Image Trace. Short agent entry points:
   `transparency.set` with opacity and/or blend does the same when `ids`, `id` and `item` are omitted; with `ids` or
   `id` it edits those objects, so the instance's id changes the instance. `transparency.info` without `ids` or `id`
   reports that object's opacity and blend mode for this instance, with the instance's isolate and knockout values; with
-  the instance's id it reports the instance. `appearance.copyFrom` takes the source's
+  the instance's id it reports the instance. `attributes.set` without `ids` or `id` changes the instance's `imageMap`,
+  `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
+  selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
+  `symbolPart` true and no value for overprinting, Show Center, the fill rule and the path direction, whose controls the
+  panel dims. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -6331,7 +6346,7 @@ already walks Image Trace. Short agent entry points:
   with instead, and `gradient.selectStop` selects a stop of it.
   A Cmd-drag that lends the Selection or Group Selection tool selects the
   instance whole first and moves it. `swatch.unused` and `recolor.colors` count the fills and strokes an instance keeps for objects of its
-  art. Commands that change nothing in the document, such as `attributes.info`, `css.selection`, `css.export`,
+  art. Commands that change nothing in the document, such as `css.selection`, `css.export`,
   `effect.list` and `object.expand.info`, read the instance. These commands do not check for a selected object and use the instance:
   `edit.copy` copies the instance whole; `document.exportSelection`, `document.export` with `selectionOnly` and
   selection-mode `document.exportForScreens` export it whole; `artboard.fitToSelection` fits the artboard to the whole instance;
@@ -9312,8 +9327,9 @@ no seams show; concentric ellipses for a radial one, largest first; just the ban
 coincident stops), each inside a clip group shaped like the object. A freeform gradient becomes a mesh shaped like the
 object either way. Expanded colours keep the colour model their stops share. Expand mixes a freeform gradient's point
 colors in the model they share to color the mesh points; it mixes C, M, Y and K as inks. When the models differ, the
-colors mix in display RGB and are stored in the working RGB space, and a CMYK document stores them as CMYK through the
-color settings. `fill` also expands pattern fills: each
+colors mix in display RGB and are stored in the working RGB space. A CMYK document mixes them through its own assigned
+profiles (the working spaces where none is assigned) and stores them as CMYK through those profiles. `fill` also
+expands pattern fills: each
 becomes the pattern's tiles that reach the object's box, placed by the pattern's transform, in a clip group shaped like
 the object that isolates their blending, with the fill's opacity, blend mode and effects; the object's other fills
 and strokes stay on copies of it in paint order. The tiles' stroke weights and effect distances scale with the
@@ -9384,8 +9400,9 @@ setting.
 
 The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attributes.info {ids?}`:
 `overprintFill`, `overprintStroke`, `showCenter`, `imageMap`, `url`, `note`, `fillRule` and `reversed` (null where the
-objects differ) and `recentUrls`. `attributes.set {overprintFill?, overprintStroke?, showCenter?, imageMap?, url?,
-note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
+objects differ), `recentUrls` and `symbolPart` (true while an object of a dynamic symbol instance's art is selected:
+the values are then the instance's image map, URL and note, and the rest are null). `attributes.set {overprintFill?,
+overprintStroke?, showCenter?, imageMap?, url?, note?, ids?}` sets them in one undo step; `path.setFillRule {rule: "nonZero"|"evenOdd"}` sets the fill rule of the
 paths and compound paths, and `path.reverse {reversed?}` makes subpaths run counter-clockwise (true) or clockwise
 (false). When every subpath of a path or compound path turns alike, its strokes' width profiles (left and right swapped) and pen
 pressure, tilt, bearing, rotation and wheel turn with it, so the strokes draw as before. SVG export wraps an object with a URL in `<a xlink:href>`, and SVG import reads `<a href>` links back.
@@ -13969,7 +13986,8 @@ came in. Both cases add a warning.
 `mediaWidth`, `mediaLength` (mm, from 1 to 100,000), `maxPasses` and `maxOvercut` give a machine's limits. A job
 whose toolpaths, overcut included, reach past the media's width or length, or left of or above its top-left corner,
 is refused, and so is one with more passes or a larger overcut than the machine takes. A limit left out is not
-checked. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
+checked. A job whose toolpaths, each pass and the overcut counted, would hold more than 2,000,000 points is refused
+before they are made. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
 (the default first), `mediaWidth` and `mediaLength` where they are published, the program's step for each language
@@ -13992,7 +14010,8 @@ Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
 same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` the bottom-left corner its `y`
-is measured up from, and for `"gpgl"` and the Silhouette languages the media's top-left corner. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
+is measured up from, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
+language with registration marks the first mark, which the machine measures from once it has found the marks. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
 `cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
 cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
 (default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
@@ -14044,6 +14063,80 @@ was read from when reading it left things out. That file picked in the save pane
 line says why, and OK can be chosen again to pick another file. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
 first 500 lines, then how many more lines the program has. Send is disabled. OK and Dry Run remember the settings in
 the preferences, the tool settings and media size under the machine.
+
+### Registration marks for print and cut
+
+`cut.marks` (Object › Cutting › Add Registration Marks) adds the marks a cutter's optical sensor finds on a printed
+page, so that the cut lands on the print. They go around the artboard `artboard` (default the active one),
+`margin` mm in from each of its edges (default 10, from 0.25 to 100), on the locked top-level marks layer that
+`cut.marks` made, or on a new layer named Registration Marks above the other layers when there is none. The marks
+layer carries the data key `vectorcraft-registration-marks` with the artboard's id; another layer that only has the
+name is ordinary art, which `cut.marks` leaves alone and the cut commands cut. A layer with the key is the marks layer
+whatever the key's value. When a layer with the key lies inside another layer, or more than one layer has it (for
+example after Duplicate Layer), `cut.marks`, `cut.preview`, `cut.dryRun` and `cut.export` return an error that says to move the
+layer back to the top level or delete the extra ones. The marks are filled or stroked in [Registration], so they
+print on every plate. `system` picks the marks:
+
+- `"silhouette"` (the default): a 5 mm filled square at the top-left corner, and corner marks with 20 mm arms at the
+  top-right and bottom-left corners, the arms pointing inward and stroked 0.5 mm. The machine searches for three
+  marks.
+- `"silhouette-4"`: corner marks at all four corners. The machine searches for four marks, which only some machines
+  can.
+
+The shapes follow the published layout of these marks in the
+[inkscape-silhouette mark renderer](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/render_silhouette_regmarks.py),
+and the arm length and stroke are the ones the program announces to the machine. Running `cut.marks` again clears
+everything on that layer, not only the marks, so move any other art off it first. It writes the marks, locks and
+shows the layer, turns Print on and turns Template off, as one undo step. It makes no step only when the layer is
+locked and shown, Print is on, Template and clipping are off, the layer is at 100% opacity in the Normal blending mode
+with no enabled opacity mask, no effects and no drawn fill or stroke of its own, it belongs to the requested artboard, and every mark matches the
+requested layout in everything but its id. An unlocked layer with the same marks is rewritten. An artboard too small to keep the
+marks 41 mm apart on each side with the margin is an error. The reply gives `layer`, `ids`, `system`, `origin` (the
+first mark's top-left corner, mm from the artboard's top-left corner), `width` and `length` (mm from that corner to
+the corners of the top-right and bottom-left marks) and `changed`.
+
+While the marks layer is visible and holds marks, `cut.preview`, `cut.dryRun` and `cut.export` make a print-and-cut
+job. They read the marks from where they lie, so moving a mark (unlock the layer first) moves the registration with
+it, and deleting the marks or hiding the layer turns it off. The layer must hold visible paths on one artboard
+(the artboard the marks were put around while it holds them; else the smallest that does, when artboards nest): three, the top-left one a closed square and the others open corners, or four
+open corners, each painted (the square filled with axis-aligned 5 mm sides, the corners drawn with three
+handle-free corner anchors forming two axis-aligned 20 mm arms pointing inward and a solid 0.5 mm stroke with no
+dashes, width profile or brush, within 0.01 mm), without effects, not a guide, with each painted fill of the square
+and painted stroke of a corner a solid color at full opacity that prints ink (not white, and not a 0% tint), the mark and layer at full opacity, all in the Normal
+blending mode, and neither with an enabled opacity mask. The top-right mark must stay level with the first mark,
+the bottom-left mark under it, and a fourth mark at the corner they make, which is where the machine searches for
+them. Anything else is an error, and so is a layer that does not print (Print off, or a template layer), a clipping
+layer, a layer with a drawn fill or stroke of its own, a square with a drawn stroke, or a corner with a drawn fill, arrowheads, caps other than butt or a stroke
+that is not centered. `cut.marks` clears the layer's clipping when it writes the marks, and puts the layer back at
+full opacity in the Normal blending mode without an enabled opacity mask, effects, or fills and strokes of its own. The marks where they lie, with
+the corners' strokes at their own width, and the art must also fit `mediaWidth` and `mediaLength` when they are given, or the machine's media size. The art is cut where it
+lies on that artboard, not laid out, so a layout key (`origin`, `position`, `scale`, `rotation`, the mirrors, `copies`,
+`columns`, `spacing`) set to anything but its default is refused; a default value such as `mirrorHorizontal: false`
+is accepted. The program `cut.export` writes measures the toolpaths from the first mark, as the
+machine measures once it has found the marks, and `mediaPaths`, `mediaTravel` and `bounds` are in millimeters from
+the first mark too: add `registration.origin` to place them on the page, as the Cut dialog's preview does. The `paths` and
+`travel` of `cut.preview` stay in document points and lie over the art, so they need no offset for the mark. Art
+that reaches outside the marks is refused. Nothing on the
+marks layer is ever cut. `cut.preview` adds `registration`: `{system, origin, width, length}`, or null
+without marks.
+
+A print-and-cut job is previewed, run dry and exported only in a Silhouette language (`"silhouetteLegacy"`,
+`"silhouetteCameo3"` or `"silhouetteCameo4"`). When `language` is left out it is the first Silhouette language of
+`machine`, else `"silhouetteCameo4"`. HP-GL and plain GP-GL have no command that makes the machine search for the
+marks, and are refused. Without a media size, the cutting region the program
+announces reaches the cut and the marks on the page, rounded out to the next 0.05 mm step. A media width or length
+given, or the machine's, is announced rounded to the nearest 0.05 mm step, and `cut.preview`, `cut.dryRun` and
+`cut.export` refuse a job when that step ends short of the marks, naming the media size that reaches them. With marks, the setup is followed by the mark settings and the
+search
+(`TB123` for three marks, `TB124` for four, with the marks' span and the first mark's position, as the
+[inkscape-silhouette driver](https://github.com/fablabnbg/inkscape-silhouette/blob/898057aa52e5c032f76c3fdfdbc26997138cc12a/silhouette/Graphtec.py)
+sends them), and the reply adds `waitAtByte`: a sender writes that many bytes, waits until the machine reports the
+marks found, then writes the rest. The mark systems, defaults and ranges above are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"cut.marks","params":{"system":"silhouette","margin":10}}}
+{"name":"run_command","arguments":{"command":"cut.export","params":{"path":"/tmp/sticker.gpgl","language":"silhouetteCameo4"}}}
+```
 
 ## TIFF, BMP and Targa export
 
