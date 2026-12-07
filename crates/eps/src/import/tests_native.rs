@@ -6064,6 +6064,37 @@ fn a_line_the_page_draws_turned_isnt_the_type_of_level_text_objects_over_its_wor
     assert_ne!(names(&r.document), ["Art"], "{:?}", r.warnings);
 }
 
+/// A line the page draws turned 30 degrees is the type of text objects set along it at the same
+/// turn: nothing is noted as left out. "20" over "24" stacked at the start of such a line doesn't
+/// draw the line's "24" (the boxes are compared square to the line, where they don't grow along it),
+/// and the page's words keep the loss note.
+#[test]
+fn a_line_the_page_draws_slanted_is_the_type_of_the_text_objects_set_along_it() {
+    let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    // The stories' anchors along a level line from (8161.5, 8180) on the canvas, and the frame they
+    // share turns them 30 degrees up (the canvas runs down) round its start.
+    let (x0, y0) = (8161.5, 8180.0);
+    let around = (x0 - (c * x0 + s * y0), y0 - (c * y0 - s * x0));
+    let turned = |stories: &[Story<'_>]| sans_text_document(stories).replace("/2 << /2 [ 1 0 0 1 ", &format!("/2 << /2 [ {c} {} {s} {c} ", -s));
+    let at = |text: &'static str, along: f64| -> Story<'static> { (text, 0, (x0 + along, y0), around, 0.0) };
+    let open = |stories: &[Story<'_>], line: &str| {
+        let body: String = (0..stories.len() as u32).map(text_object).collect();
+        let art = native_with_text(&layer("Art", true, &body), &turned(stories));
+        let page = format!("{SANS_PAGE} gsave 20 61.5 translate 30 rotate 0 0 moveto ({line}) show grestore");
+        import(&eps(&page, &art)).unwrap()
+    };
+    let left_out = |r: &crate::import::Imported| r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers"));
+    // "24" where ten spaces after "20" end (13.916 + 28) along the line.
+    let r = open(&[at("20\r", 0.0), at("24\r", 42.0)], "20          24");
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["20", "24"], "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
+    // "20" over "24" at the start of "20 24 … 28", and "28" where the page draws it (13.916 + 2.8 +
+    // 13.916 + 28 along).
+    let r = open(&[at("20\r24\r", 0.0), at("28\r", 58.632)], "20 24          28");
+    assert!(left_out(&r), "{:?}", r.warnings);
+}
+
 /// A ligature the page shows by a glyph its font's encoding names `uniE028` (a private-use
 /// character, without the letters it stands for) is the letters of its text object: the page's type
 /// has one, and nothing is noted as left out.
