@@ -231,6 +231,69 @@ fn a_move_grabbed_by_an_anchor_lands_it_on_another_anchor() {
     assert!((200.0 + x - 350.3).abs() < 1e-9 && (200.0 + y - 250.0).abs() < 1e-9, "the corner lands at ({}, {})", 200.0 + x, 200.0 + y);
 }
 
+/// #11235: a group or a compound path grabbed by the anchor of a path inside it, and dropped near
+/// another object's anchor, lands that anchor exactly on it, as a single path does (#955). The
+/// anchor grabbed, (200, 200), is not a corner of the container's bounds.
+#[test]
+fn a_group_or_compound_grabbed_by_a_members_anchor_lands_it_on_another_anchor() {
+    use vectorcraft_doc::{Appearance, Node};
+    for compound in [false, true] {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let (whole, a, b, tri) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let square = |id, r| std::sync::Arc::new(Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art()));
+        let members = vec![square(a, Rect::new(100.0, 100.0, 200.0, 200.0)), square(b, Rect::new(150.0, 50.0, 260.0, 120.0))];
+        let mut container =
+            if compound { Node::new(whole, NodeKind::Compound { children: members, rule: Default::default() }) } else { Node::group(whole, members) };
+        container.appearance = Appearance::default_art().into();
+        d.insert(Some(l), 0, container).unwrap();
+        let pts = [Point::new(350.3, 250.0), Point::new(300.0, 320.0), Point::new(420.0, 330.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
+        d.insert(Some(l), 1, Node::path(tri, path, Appearance::default_art())).unwrap();
+        let (none, mut picked, p) = (Selection::default(), Selection::default(), paint());
+        picked.add(whole);
+        let before = cx(&d, &none, &p);
+        assert_eq!(SelectionTool::hover_point(&before, Point::new(199.0, 199.0)), Some((Point::new(200.0, 200.0), "anchor")), "compound {compound}");
+        let mut t = SelectionTool::default();
+        t.pointer(&before, &ev(PointerKind::Move, 199.0, 199.0));
+        t.pointer(&before, &ev(PointerKind::Down, 199.0, 199.0));
+        let acts = t.pointer(&cx(&d, &picked, &p), &ev(PointerKind::Drag, 350.0, 249.8));
+        let Some(Action::Preview(_, v)) = acts.iter().find(|a| matches!(a, Action::Preview(..))) else { panic!("compound {compound}: {acts:?}") };
+        let (x, y) = (v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap());
+        let corner = Point::new(200.0 + x, 200.0 + y);
+        assert!(corner.distance(Point::new(350.3, 250.0)) < 1e-9, "compound {compound}: the anchor lands at {corner:?}");
+    }
+}
+
+/// #11235: the anchor nearest the pointer is found in a path nested in groups, but not in a hidden
+/// path or a guide, and the search looks at no more anchors than its budget allows.
+#[test]
+fn the_anchor_near_a_press_comes_from_nested_visible_paths_within_a_budget() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let square = |d: &mut Document, r| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+    let mut hidden = square(&mut d, Rect::new(299.0, 299.0, 310.0, 310.0));
+    hidden.visible = false;
+    let mut guide = square(&mut d, Rect::new(299.5, 299.5, 310.0, 310.0));
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let far = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let near = square(&mut d, Rect::new(298.0, 298.0, 400.0, 400.0));
+    let inner = Node::group(d.alloc_id(), vec![Arc::new(near)]);
+    let g = Node::group(d.alloc_id(), vec![Arc::new(far), Arc::new(hidden), Arc::new(guide), Arc::new(inner)]);
+    let p = Point::new(300.0, 300.0);
+    let mut budget = 100;
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget), Some(Point::new(298.0, 298.0)));
+    // The two visible rectangles' 8 anchors; the hidden one and the guide are not looked at.
+    assert_eq!(budget, 92);
+    // With room for the first rectangle's anchors only, the nested one is not reached.
+    let mut budget = 4;
+    assert_eq!(anchor_near(&g, p, 5.0, &mut budget), None);
+    assert_eq!(budget, 0);
+}
+
 /// A document with the rectangle of [`doc_with_rect`] (100..200 square) and a straight path from
 /// `a` to `b` for each pair, and the rectangle's id.
 fn doc_with_rect_and_lines(lines: &[(Point, Point)]) -> (vectorcraft_doc::Document, NodeId) {
