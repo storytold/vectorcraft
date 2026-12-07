@@ -487,6 +487,21 @@ fn set_size_of_each_sets_the_sides_ticked() {
     assert_eq!((bounds(&app, b).width(), bounds(&app, b).height()), (30.0, 40.0));
 }
 
+/// Set Size of Each's number fields are named Width and Height for assistive technology, and the words stay drawn once,
+/// beside their check boxes.
+#[test]
+fn set_size_of_each_names_its_number_fields() {
+    let (app, _, _) = app();
+    let mut panel = Harness::new(app, crate::tests::picks::dialogs);
+    click(&mut panel.app(), "Set Size of Each…");
+    panel.frame();
+    for side in ["Width", "Height"] {
+        assert!(panel.shows_role(side, Role::SPIN_BUTTON), "no number field named {side}");
+        let drawn = panel.texts().iter().filter(|(t, _)| t.trim_end_matches(':') == side).count();
+        assert_eq!(drawn, 1, "{side} drawn once");
+    }
+}
+
 fn layer_order(app: &VectorcraftApp) -> Vec<NodeId> {
     app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect()
 }

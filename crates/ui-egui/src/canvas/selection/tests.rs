@@ -841,6 +841,30 @@ fn eyedropper_hover_outline_is_the_object_the_click_acts_on() {
     assert_ne!(fill(&app, front), fill(&app, target));
 }
 
+/// With a pick armed for a stop of the gradient the Shape Builder paints with, the Eyedropper's hover object is the
+/// object a click samples into that stop, and none once a preview shows no stop, since the click then switches back
+/// to the Shape Builder without sampling. The preview changes neither the document nor the selected stop.
+#[test]
+fn eyedropper_hover_object_follows_the_stop_a_preview_shows() {
+    let mut app = blank();
+    let source = filled(&mut app, 100.0, 100.0, 100.0, 100.0, "#ff0000");
+    app.select_tool("shapeBuilder");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "linear"})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("stop", &json!("shapeBuilder"));
+    let over = Point::new(150.0, 150.0);
+    let hovered = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        eyedropper_hover_object(app, over, NO_KEYS, view)
+    };
+    app.session.begin_interaction("Gradient").unwrap();
+    assert_eq!(hovered(&mut app), Some(source), "the click samples the rectangle into the stop");
+    assert!(app.session.preview_stop(None));
+    assert_eq!(app.session.selected_stop(), Some(1), "the selected stop stays");
+    assert_eq!(hovered(&mut app), None, "with no stop shown the click switches back");
+}
+
 #[test]
 fn a_group_of_too_many_paths_has_no_hover_outline_and_a_key_outline_of_its_bounds() {
     let mut app = blank();
@@ -1413,16 +1437,79 @@ fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it()
     app.session.commit_interaction().unwrap();
 }
 
-// A move of whole pixels keeps the mesh only when every point's `f32` screen position moves by those whole pixels:
-// at x = 255.999991 the screen position before a one-pixel move is 255.99998 and after it 257.0, so the marks'
-// squares would round to other pixels than the moved mesh's.
+// At a zoom whose screen positions `f32` cannot hold exactly, a drag of whole pixels still moves the kept mesh, and the
+// moved mesh is the one a new tessellation gives, also after a step whose `f32` screen positions move by a little more
+// or less than the whole pixels.
+#[test]
+fn a_drag_at_an_uneven_zoom_moves_the_anchor_marks_mesh_without_tessellating_it() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "the first frame tessellates the marks");
+    app.view_mut().unwrap().zoom = 0.915_404_040_404_040_4;
+    assert_eq!(frames(&mut app, 2), 1, "the new zoom tessellates the marks");
+    let per_pixel = 1.0 / (app.canvas_view().unwrap().zoom * f64::from(ctx.pixels_per_point()));
+    let ppp = f64::from(ctx.pixels_per_point());
+    // A whole-pixel step after which the first anchor's `f32` screen position has moved by a little more or less than
+    // those pixels.
+    let first = {
+        let view = app.canvas_view().unwrap().affine();
+        view * knot_points(&app.canvas.selection_marks.as_ref().unwrap().anchors).next().unwrap()
+    };
+    // Within one binade the `f32` values are evenly spaced and every whole-pixel step is exact, so the step takes the
+    // anchor into the next one.
+    let across = (1..=1000)
+        .map(f64::from)
+        .find(|px| {
+            let (from, to) = (first.x as f32, (first.x + px / ppp) as f32);
+            to < 700.0 && (f64::from(to) - f64::from(from)) * ppp != *px
+        })
+        .unwrap_or_else(|| panic!("a step that f32 cannot move exactly from {first:?} at {ppp} pixels per point"));
+    app.session.begin_interaction("Move").unwrap();
+    for (dx, dy) in [(3.0, 0.0), (across, 0.0), (-4.0, 11.0)] {
+        let matrix = [1.0, 0.0, 0.0, 1.0, dx * per_pixel, dy * per_pixel];
+        app.session.preview("object.transform", &json!({"matrix": matrix, "copy": false})).unwrap();
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step to ({dx}, {dy}) pixels");
+    }
+    let moved = kept_mesh(&app);
+    app.canvas.selection_marks = None;
+    canvas_frame(&mut app, &ctx, vec![]);
+    let fresh = kept_mesh(&app);
+    assert!(!fresh.vertices.is_empty(), "the marks drew something");
+    assert_eq!(moved.indices, fresh.indices, "the moved mesh has the triangles of a new one");
+    assert_eq!(moved.vertices.len(), fresh.vertices.len());
+    for (a, b) in moved.vertices.iter().zip(&fresh.vertices) {
+        assert_eq!(a.color, b.color);
+        assert!((a.pos - b.pos).length() < 1e-3, "a moved vertex at {:?}, a new one at {:?}", a.pos, b.pos);
+    }
+    app.session.commit_interaction().unwrap();
+}
+
+// A move of whole pixels keeps the mesh when every point's `f32` screen position moves by those whole pixels within
+// the rounding of `f32`: at x = 255.7 the screen position before a one-pixel move is 255.69999695 and after it
+// 256.70001221, 1.0000153 pixels on, and its squares still round one pixel on. At x = 255.999991 the position goes from
+// 255.99998 to 257.0, but the marks' squares would round to other pixels than the moved mesh's.
 #[test]
 fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whole_pixels() {
     let by = Vec2::new(1.0, 0.0);
     let options = PathOptionsSettings::default();
     assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(255.5, 10.0)], &options), "a point whose screen position moves one whole pixel");
+    let mut rounded = kept_at_one_pixel_per_point();
+    assert!(
+        rounded.translate(by, [Point::new(255.5, 10.0), Point::new(255.7, 10.0)], &options),
+        "a point whose f32 screen position moves 1.0000153 pixels"
+    );
+    assert_eq!(rounded.moved, [1.0, 0.0], "the kept move");
     let mut off = kept_at_one_pixel_per_point();
-    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)], &options), "a point that moves 1.0000153 pixels");
+    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)], &options), "a point whose squares round two pixels on");
     assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
 }
 
@@ -1459,8 +1546,8 @@ fn kept_at_one_pixel_per_point() -> KeptMesh {
 // A point whose `f32` screen position moves by exactly one pixel can still put a square's edge on other pixels: an
 // anchor at x = 252.99998 moves to 253.99998, but its 5 pt square's right edge goes from 255.49998 to 256.5, which
 // round to 255 and 257, so the moved mesh's edge at 256 is not the one a new tessellation draws. A 6 pt square there
-// has edges that round one pixel on, but its `f32` width grows from 6 to 6.0000153, and the tessellator compares the
-// width with its thresholds for drawing a square as a line or a stroke as a fill.
+// has edges that round one pixel on while its `f32` width grows from 6 to 6.0000153, which moves the mesh unless the
+// width crosses the tessellator's threshold for drawing the square's edge as a fill of the whole square.
 #[test]
 fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those_pixels() {
     let by = Vec2::new(1.0, 0.0);
@@ -1479,7 +1566,17 @@ fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those
     // Anchors and handle ends 6 pt across.
     let mut six = kept_at_one_pixel_per_point();
     six.key.look.anchor = 6.0;
-    assert!(!six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes");
+    assert!(six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes by its rounding");
+    // A 7 pt square at x = 253.6493 is 6.9999847 wide in `f32`, and 7 wide two pixels to the left. An edge 3.249995 pt
+    // wide covers a square up to 2 × 3.249995 + 0.5 × 1 = 6.99999 pt across, so the moved square is drawn another way.
+    let at = Point::new(f64::from(253.649_3_f32), 10.0);
+    let mut covered = kept_at_one_pixel_per_point();
+    covered.key.look.anchor = 7.0;
+    assert!(covered.translate(Vec2::new(-2.0, 0.0), [at], &options), "a 7 pt square with a thin edge");
+    let mut covered = kept_at_one_pixel_per_point();
+    covered.key.look.anchor = 7.0;
+    covered.key.look.thin = 3.249_995;
+    assert!(!covered.translate(Vec2::new(-2.0, 0.0), [at], &options), "a square whose edge stops covering it");
 }
 
 // The tessellator draws a filled square no wider than twice its feathering as a line and rounds it another way, so a
