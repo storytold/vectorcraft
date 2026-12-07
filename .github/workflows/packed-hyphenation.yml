@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'crates/text/**'
+      - 'crates/pdf/src/tests/realtext.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - 'crates/text/**'
+      - 'crates/pdf/src/tests/realtext.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -43,7 +45,7 @@ jobs:
       - name: Install Linux text build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config libfontconfig1-dev libfreetype6-dev
+          sudo apt-get install -y -qq pkg-config libfontconfig1-dev libfreetype6-dev fonts-dejavu-core
       # Validation only. This doesn't pin data in VectorCraft's release builds.
       - name: Check out immutable Language data
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,3 +65,5 @@ jobs:
           test "$(git -C "$CRAFT_I18N_DIR" rev-parse HEAD)" = 217f4130d7d3dbb21a160f23f6b0021918906cc0
           unset CRAFT_PROOF_EMBED
           cargo test --locked -p vectorcraft-text --lib hyphen
+          cargo test --locked -p vectorcraft-pdf --lib realtext::line_break_hyphens -- --nocapture
+          cargo test --locked -p vectorcraft-pdf --lib realtext::rfc93_packed_regional_pdf_de_ch -- --ignored --nocapture

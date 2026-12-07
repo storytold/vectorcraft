@@ -286,6 +286,10 @@ The explicit expectation makes the test fail if any of the four expected
 patterns are missing. Also run the vectorcraft-text hyphenation tests in the
 normal no-data build (with those variables unset) to check the fallback.
 
+The packed workflow also checks the PDF round-trip for Swiss German (de-CH):
+canvas hyphen positions and the text recovered from the PDF must agree.
+The explicit packed-only test is ignored in ordinary no-data test runs.
+
 Before a release cutover, confirm native and web builds use the intended data,
 compare their compressed artifacts to builds without it, and record any
 intentional break-point changes as parity exceptions. Existing release jobs
