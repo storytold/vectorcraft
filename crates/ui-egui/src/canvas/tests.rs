@@ -7535,14 +7535,15 @@ fn the_canvas_measures_the_document_once_per_revision() {
     }
     assert_eq!(measures() - before, 1, "an edit measures once");
     let win = crate::doc_windows::current(&app).unwrap();
-    let size = super::view_target(&mut app, win).document;
+    let scheme = crate::app::view::zoom_scheme(None, 1.0);
+    let size = super::view_target(&mut app, win, &scheme).document;
     assert!(size.width >= 510.0 && size.height >= 410.0, "the new rectangle is in the size: {size:?}");
 
     app.session.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     let before = measures();
     for _ in 0..5 {
         for index in 0..2 {
-            let _ = super::view_target(&mut app, (index, 0));
+            let _ = super::view_target(&mut app, (index, 0), &scheme);
         }
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");

@@ -321,7 +321,7 @@ fn gpgl_travel_ends_with_the_move_the_program_parks_the_head_with() {
     let hpgl = plan.travel_in(Language::Hpgl);
     assert_eq!(hpgl[1..], plan.travel[..]);
     // GP-GL's last command moves the head to `M<down>,<right>`, in 0.1 mm steps from the offsets.
-    let program = encode(&plan, Language::Gpgl).unwrap().0;
+    let program = encoded(&plan, Language::Gpgl).0;
     let last = program.split(|&b| b == 0x03).rfind(|c| !c.is_empty()).unwrap();
     let last = std::str::from_utf8(last).unwrap().strip_prefix('M').unwrap();
     let (down, right) = last.split_once(',').unwrap();
@@ -352,7 +352,7 @@ fn travel_starts_where_each_program_starts_the_head() {
     // The first command after the set-up moves the head up from the program's origin, in the
     // language's units, which the first travel move must match.
     let first_move = |language: Language, units_per_mm: f64| {
-        let program = String::from_utf8(encode(&plan, language).unwrap().0).unwrap();
+        let program = String::from_utf8(encoded(&plan, language).0).unwrap();
         let coords = program.split(['\n', '\x03']).find_map(|c| c.strip_prefix("PU").or_else(|| c.strip_prefix('M'))).unwrap();
         let (a, b) = coords.trim_end_matches(';').split_once(',').unwrap();
         a.parse::<f64>().unwrap().hypot(b.parse::<f64>().unwrap()) / units_per_mm
@@ -368,20 +368,46 @@ fn travel_starts_where_each_program_starts_the_head() {
 }
 
 #[test]
+fn gpgl_and_silhouette_travel_ends_where_the_program_parks_the_head() {
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let options = Options { layout: Layout { position_mm: (5.0, 8.0), ..Layout::default() }, ..Options::default() };
+    let mut plan = plan(&[&corner], &options).unwrap();
+    // Offsets and an end feed the program writes into the park, so the reading must take them off.
+    (plan.job.origin_right_mm, plan.job.origin_down_mm, plan.job.end_feed_mm) = (2.0, 3.0, 4.0);
+    let end = *plan.toolpaths.last().unwrap().last().unwrap();
+    for language in [Language::Gpgl, Language::Silhouette(Generation::Cameo4)] {
+        let lines = program(&Plan { language, ..plan.clone() }).unwrap().0.transcript();
+        // The last move, `M<down>,<right>` in the language's steps, parks the head.
+        let park = lines.iter().rfind(|l| l.starts_with('M')).unwrap();
+        let (down, right) = park[1..].split_once(',').unwrap();
+        let step = language.step_mm();
+        let parked = (right.parse::<f64>().unwrap() * step - 2.0, down.parse::<f64>().unwrap() * step - 3.0);
+        let [from, to] = plan.closing_move(language).unwrap_or_else(|| panic!("{language:?} has no closing move"));
+        assert!(near(from, end), "{language:?} {from:?} {end:?}");
+        assert!(near(to, parked), "{language:?} {to:?} {parked:?}");
+        let closing = dist(from, to);
+        let opening = |l: Language| plan.opening_move(l).map_or(0.0, |[a, b]| dist(a, b));
+        assert!((plan.travel_length_in(language) - opening(language) - plan.travel_length_mm - closing).abs() < 1e-9, "{language:?}");
+        let more = opening(language) + closing - opening(Language::Hpgl);
+        assert!((plan.estimated_seconds(10.0, language) - plan.estimated_seconds(10.0, Language::Hpgl) - more / 10.0).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn export_writes_the_program_in_each_language() {
     // 25.4 mm right, then 25.4 mm down.
     let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
     let plan = plan(&[&corner], &Options::default()).unwrap();
     // HP-GL: 40 units to the millimeter, y up from the cut's bottom edge.
-    assert_eq!(encode(&plan, Language::Hpgl).unwrap().0, b"IN;\nSP1;\nPU0,1016;\nPD1016,1016,1016,0;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(encoded(&plan, Language::Hpgl).0, b"IN;\nSP1;\nPU0,1016;\nPD1016,1016,1016,0;\nPU;\nSP0;\n".to_vec());
     // GP-GL: feed first, 0.1 mm steps, ETX after each command, parked below the cut.
-    assert_eq!(encode(&plan, Language::Gpgl).unwrap().0, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
+    assert_eq!(encoded(&plan, Language::Gpgl).0, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
     // With the media's length, HP-GL's y is measured up from the media's bottom edge, so the
     // layout's distance from the top is kept.
     let placed = |y: f64| {
         let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
         let options = Options { layout: Layout { position_mm: (0.0, y), ..Layout::default() }, limits, ..Options::default() };
-        encode(&super::plan(&[&corner], &options).unwrap(), Language::Hpgl).unwrap().0
+        encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0
     };
     assert_eq!(placed(10.0), b"IN;\nSP1;\nPU0,3600;\nPD1016,3600,1016,2584;\nPU;\nSP0;\n".to_vec());
     assert_eq!(placed(20.0), b"IN;\nSP1;\nPU0,3200;\nPD1016,3200,1016,2184;\nPU;\nSP0;\n".to_vec());
@@ -392,19 +418,118 @@ fn hpgl_warns_once_about_coordinates_past_the_classic_range() {
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     let options = Options { layout: Layout { position_mm: (1000.0, 0.0), ..Layout::default() }, ..Options::default() };
     let far = plan(&[&line], &options).unwrap();
-    let (bytes, warnings) = encode(&far, Language::Hpgl).unwrap();
+    let (bytes, warnings) = encoded(&far, Language::Hpgl);
     assert!(String::from_utf8(bytes).unwrap().contains("PU40000,0;"));
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("older HP-GL devices may not read"), "{warnings:?}");
-    assert!(encode(&far, Language::Gpgl).unwrap().1.is_empty());
+    assert!(encoded(&far, Language::Gpgl).1.is_empty());
 
     let near = plan(&[&line], &Options::default()).unwrap();
-    assert!(encode(&near, Language::Hpgl).unwrap().1.is_empty());
+    assert!(encoded(&near, Language::Hpgl).1.is_empty());
 
     // The media's length can put the written y coordinates past the range even for a small cut.
     let options = Options { limits: Limits { media_length_mm: Some(1000.0), ..Limits::default() }, ..Options::default() };
     let long_media = plan(&[&line], &options).unwrap();
-    assert_eq!(encode(&long_media, Language::Hpgl).unwrap().1, warnings);
+    assert_eq!(encoded(&long_media, Language::Hpgl).1, warnings);
+}
+
+/// `plan` encoded in `language`.
+fn encoded(plan: &Plan, language: Language) -> (Vec<u8>, Vec<String>) {
+    encode(&Plan { language, ..plan.clone() }).unwrap()
+}
+
+#[test]
+fn the_silhouette_region_without_a_media_size_covers_the_job_origin_offsets() {
+    // 25.4 mm right with no media size, moved 10 mm right and 3 mm down by the job's origin.
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let options = Options { language: Language::Silhouette(Generation::Cameo4), ..Options::default() };
+    let mut plan = plan(&[&line], &options).unwrap();
+    (plan.job.origin_right_mm, plan.job.origin_down_mm) = (10.0, 3.0);
+    let lines = program(&plan).unwrap().0.transcript();
+    let region = lines.iter().find_map(|l| l.strip_prefix('Z')).unwrap_or_else(|| panic!("{lines:?}"));
+    let (down, right) = region.split_once(',').unwrap();
+    let step = plan.language.step_mm();
+    let (down, right) = (down.parse::<f64>().unwrap() * step, right.parse::<f64>().unwrap() * step);
+    assert!(down >= 3.0 - 1e-9 && right >= 35.4 - 1e-9, "{lines:?}");
+}
+
+#[test]
+fn the_silhouette_dialect_sets_the_tool_and_announces_the_media() {
+    // 25.4 mm right, for a CAMEO 4 with a speed, a force and a blade offset.
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let cameo = machine("silhouette-cameo-4").unwrap();
+    let tooling = Tooling { tool: Tool::AutoBlade, speed: Some(5), force: Some(12), blade_offset_mm: Some(0.5) };
+    let options = Options { language: cameo.default_language(), tooling, machine: Some(cameo), ..Options::default() };
+    let plan = plan(&[&line], &options).unwrap();
+    // The machine's media size stands in for the limits left out.
+    assert_eq!((plan.media_width_mm, plan.media_length_mm), (cameo.media_width_mm, cameo.media_length_mm));
+    let lines = program(&plan).unwrap().0.transcript();
+    // The force, speed and offset go out in the machine's units (offset 0.5 mm is 10 steps of 0.05 mm),
+    // and the cutting region is the machine's media, not the cut's reach.
+    let has = |s: &str| lines.iter().any(|l| l == s);
+    assert!(has("J1"), "{lines:?}");
+    assert!(has("FX12,1"), "{lines:?}");
+    assert!(has("!5,1"), "{lines:?}");
+    assert!(has("FC10,1,1"), "{lines:?}");
+    assert!(has("Z60000,6096"), "{lines:?}");
+    // A pen has no blade offset: the dialect gets none of the default 0.9 mm (18 steps).
+    let pen = Options { tooling: Tooling { tool: Tool::Pen, ..Tooling::default() }, ..options.clone() };
+    let lines = program(&super::plan(&[&line], &pen).unwrap()).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l.starts_with("FC")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("FC18")), "{lines:?}");
+    let blade = Options { tooling: Tooling { tool: Tool::AutoBlade, ..Tooling::default() }, ..options.clone() };
+    let lines = program(&super::plan(&[&line], &blade).unwrap()).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l == "FC18,1,1"), "{lines:?}");
+    let portrait = machine("silhouette-portrait-4").unwrap();
+    let options = Options {
+        language: portrait.default_language(),
+        tooling: Tooling { tool: portrait.default_tool(), ..Tooling::default() },
+        machine: Some(portrait),
+        ..Options::default()
+    };
+    let lines = program(&super::plan(&[&line], &options).unwrap()).unwrap().0.transcript();
+    assert!(!lines.iter().any(|l| l == "J1"), "{lines:?}");
+}
+
+#[test]
+fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let with = |machine: &str, language: Language, tooling: Tooling| {
+        plan(&[&sq], &Options { language, tooling, machine: Some(super::machine(machine).unwrap()), ..Options::default() })
+    };
+    let cameo = Language::Silhouette(craft_plotter::gpgl::silhouette::Generation::Cameo4);
+    let blade = Tooling::default();
+    let refused = |r: Result<Plan, Error>| matches!(r, Err(Error::Invalid(_)));
+    // A language the machine does not read, and a tool it does not hold.
+    assert!(refused(with("silhouette-cameo-4", Language::Hpgl, Tooling { tool: Tool::AutoBlade, ..blade })));
+    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { tool: Tool::AutoBlade, ..blade })));
+    // Punch needs the second carriage; a job uses tool holder 1.
+    assert!(refused(with("silhouette-cameo-4", cameo, Tooling { tool: Tool::Punch, ..blade })));
+    // HP-GL sets no speed; a GP-GL machine whose speed is set on its panel takes none either.
+    assert!(refused(with("generic-hpgl", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
+    assert!(refused(with("graphtec-ce6000-40", Language::Gpgl, Tooling { speed: Some(5), ..blade })));
+    assert!(with("generic-gpgl", Language::Gpgl, Tooling { speed: Some(10), ..blade }).is_ok());
+    assert!(refused(with("generic-gpgl", Language::Gpgl, Tooling { speed: Some(11), ..blade })));
+    // Plain GP-GL sets no force or blade offset; the dialect takes both within the machine's ranges.
+    assert!(refused(with("generic-gpgl", Language::Gpgl, Tooling { force: Some(5), ..blade })));
+    assert!(refused(with("generic-gpgl", Language::Gpgl, Tooling { blade_offset_mm: Some(0.5), ..blade })));
+    let auto = Tooling { tool: Tool::AutoBlade, ..blade };
+    assert!(with("silhouette-cameo-4", cameo, Tooling { force: Some(33), speed: Some(30), blade_offset_mm: Some(2.0), ..auto }).is_ok());
+    assert!(refused(with("silhouette-cameo-4", cameo, Tooling { force: Some(34), ..auto })));
+    assert!(refused(with("silhouette-cameo-4", cameo, Tooling { speed: Some(0), ..auto })));
+    assert!(refused(with("silhouette-cameo-4", cameo, Tooling { blade_offset_mm: Some(2.5), ..auto })));
+    assert!(refused(with("silhouette-cameo-4", cameo, Tooling { tool: Tool::Pen, blade_offset_mm: Some(0.5), ..blade })));
+    // Media wider than the machine takes is past its limits; a narrower one is used instead of its own.
+    let wide = Options {
+        language: cameo,
+        tooling: auto,
+        machine: machine("silhouette-cameo-4"),
+        limits: Limits { media_width_mm: Some(400.0), ..Limits::default() },
+        ..Options::default()
+    };
+    assert!(matches!(plan(&[&sq], &wide), Err(Error::PastLimits(_))));
+    let narrow = Options { limits: Limits { media_width_mm: Some(200.0), ..Limits::default() }, ..wide };
+    assert_eq!(plan(&[&sq], &narrow).unwrap().media_width_mm, Some(200.0));
 }
 
 #[test]
@@ -455,8 +580,8 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     let across = |mm: f64| poly(1, &[(0.0, 0.0), (pt(mm), 0.0)], false);
     let along = |mm: f64| poly(1, &[(0.0, 0.0), (0.0, pt(mm))], false);
     let export = |line: &Node, limits: Limits, language: Language| {
-        let plan = plan(&[line], &Options { limits, ..Options::default() }).unwrap();
-        encode(&plan, language).map(|_| ())
+        let plan = plan(&[line], &Options { limits, language, ..Options::default() }).unwrap();
+        encode(&plan).map(|_| ())
     };
     let width = |w: f64| Limits { media_width_mm: Some(w), ..Limits::default() };
     let length = |l: f64| Limits { media_length_mm: Some(l), ..Limits::default() };
@@ -465,9 +590,42 @@ fn an_export_whose_rounded_coordinates_pass_the_media_is_refused() {
     assert!(export(&across(1.04), width(1.04), Language::Gpgl).is_ok());
     assert!(matches!(export(&along(1.06), length(1.06), Language::Gpgl), Err(Error::PastLimits(_))));
     assert!(export(&along(1.04), length(1.04), Language::Gpgl).is_ok());
+    // The writer multiplies 1.15 mm by 10 and rounds it up to 12 units (1.2 mm).
+    assert!(matches!(export(&across(1.15), width(1.15), Language::Gpgl), Err(Error::PastLimits(_))));
     // HP-GL rounds 1.07 mm to 1.075 mm and 1.06 mm to 1.05 mm.
     assert!(matches!(export(&across(1.07), width(1.07), Language::Hpgl), Err(Error::PastLimits(_))));
     assert!(export(&across(1.06), width(1.06), Language::Hpgl).is_ok());
+    // The writer multiplies 1.5875 mm by 40 and rounds it up to 64 units (1.6 mm); dividing by the
+    // 0.025 mm step would round it down to 63.
+    assert!(matches!(export(&across(1.5875), width(1.5875), Language::Hpgl), Err(Error::PastLimits(_))));
+    assert!(matches!(export(&along(1.5875), length(1.5875), Language::Hpgl), Err(Error::PastLimits(_))));
+    // The Silhouette dialect rounds 1.08 mm to 1.1 mm and 1.06 mm to 1.05 mm.
+    let silhouette = Language::Silhouette(Generation::Cameo4);
+    assert!(matches!(export(&along(1.08), length(1.08), silhouette), Err(Error::PastLimits(_))));
+    assert!(export(&along(1.06), length(1.06), silhouette).is_ok());
+    // The writer multiplies 1.025 mm by 20 and rounds it up to 21 units (1.05 mm).
+    assert!(matches!(export(&along(1.025), length(1.025), silhouette), Err(Error::PastLimits(_))));
     // Without the media's length, HP-GL's y starts at the cut's bottom edge and is not refused.
     assert!(export(&along(1.07), Limits::default(), Language::Hpgl).is_ok());
+}
+
+#[test]
+fn an_export_checks_the_media_with_the_job_origin_offsets() {
+    // A 25.4 mm line across and one along 30 mm of media, then moved 10 mm by the job's origin.
+    let across = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let along = poly(1, &[(0.0, 0.0), (0.0, 72.0)], false);
+    let media = Limits { media_width_mm: Some(30.0), media_length_mm: Some(30.0), ..Limits::default() };
+    let export = |line: &Node, language: Language, right: f64, down: f64| {
+        let mut plan = plan(&[line], &Options { limits: media, language, ..Options::default() }).unwrap();
+        plan.job.origin_right_mm = right;
+        plan.job.origin_down_mm = down;
+        encode(&plan).map(|_| ())
+    };
+    for language in [Language::Gpgl, Language::Silhouette(Generation::Cameo4)] {
+        assert!(export(&across, language, 0.0, 0.0).is_ok());
+        assert!(matches!(export(&across, language, 10.0, 0.0), Err(Error::PastLimits(_))), "{language:?}");
+        assert!(matches!(export(&along, language, 0.0, 10.0), Err(Error::PastLimits(_))), "{language:?}");
+    }
+    // HP-GL does not write the offsets.
+    assert!(export(&across, Language::Hpgl, 10.0, 10.0).is_ok());
 }

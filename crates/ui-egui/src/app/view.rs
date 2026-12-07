@@ -358,10 +358,10 @@ impl VectorcraftApp {
         let (Some(ctx), Some(win), Some(_)) = (self.ui_ctx.clone(), crate::doc_windows::current(self), self.canvas_view()) else {
             return self.request_view(ViewRequest::Command(command), bounds);
         };
-        let target = crate::canvas::view_target(self, win);
         let (scaling, ppp) = (self.ui_scaling(), ctx.pixels_per_point());
         self.before_view_command(win, command);
         let scheme = zoom_scheme(self.print_ppi_of(Some(win)), ppp / ctx.zoom_factor());
+        let target = crate::canvas::view_target(self, win, &scheme);
         let Some(v) = self.view_mut() else { return };
         let before = *v;
         let mut cv = v.canvas(scaling, v.rect);

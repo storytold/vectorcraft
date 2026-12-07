@@ -764,6 +764,8 @@ impl Startup {
 
     /// The window's first frame reached the screen, or the window started minimized.
     fn presented(&self) {
+        #[cfg(target_os = "macos")]
+        super::open_documents::presented();
         self.update(StartRecord::presented, true);
     }
 
@@ -1133,7 +1135,10 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
 /// [`FALLBACK`] renderer when `software` ([`fallback_env`], with [`SOFTWARE_ENV`] so it is tried
 /// once). On Unix the new app replaces this process (same process id, so an AppImage keeps
 /// its files mounted), and this returns only on failure; on Windows it starts beside this one,
-/// which then exits.
+/// which then exits. On macOS a restart writes Finder and Dock requests taken during graphics
+/// startup, together with requests still queued, to a file named by `VECTORCRAFT_OPEN_HANDOFF`.
+/// The new app queues them with `take_open_handoff`. This start retains the paths if the restart
+/// fails.
 fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     log::logger().flush();
     let mut c = std::process::Command::new(std::env::current_exe()?);
@@ -1141,13 +1146,109 @@ fn restart(skip: &str, software: bool) -> std::io::Result<()> {
     if software {
         c.envs(fallback_env().iter().copied());
     }
+    #[cfg(target_os = "macos")]
+    let handoff = {
+        let queued = super::open_documents::restart_paths();
+        if !queued.is_empty() {
+            match write_open_handoff(&std::env::temp_dir(), &queued) {
+                Ok(path) => {
+                    c.env(OPEN_HANDOFF_ENV, &path);
+                    Some(path)
+                }
+                Err(e) => {
+                    log::warn!("the files macOS asked to open could not be passed to the new start ({e}): they won't open");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
-        Err(c.exec())
+        let error = c.exec();
+        #[cfg(target_os = "macos")]
+        if let Some(path) = handoff {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(error)
     }
     #[cfg(not(unix))]
     c.spawn().map(|_| ())
+}
+
+/// Names the file in which a start that [`restart`]s hands the new app the files macOS asked it
+/// to open.
+#[cfg(target_os = "macos")]
+pub const OPEN_HANDOFF_ENV: &str = "VECTORCRAFT_OPEN_HANDOFF";
+
+/// The paths taken during graphics startup followed by those still queued, without duplicates.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn open_handoff_paths(taken: &[String], queued: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    for path in taken.iter().chain(queued) {
+        if !paths.contains(path) {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// Create a private handoff file in `dir` with each path ended by a NUL, which no path holds.
+#[cfg(any(target_os = "macos", test))]
+fn write_open_handoff(dir: &Path, paths: &[String]) -> std::io::Result<std::path::PathBuf> {
+    let mut bytes = Vec::new();
+    for p in paths {
+        bytes.extend_from_slice(p.as_bytes());
+        bytes.push(0);
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    for attempt in 0..128 {
+        let path = dir.join(format!("vectorcraft-open-{}-{stamp}-{attempt}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = file.write_all(&bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        return Ok(path);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not create an open-document handoff file"))
+}
+
+/// The files a [`restart`] handed this start in the file `OPEN_HANDOFF_ENV` names, removing the
+/// file. None when it is unset or the file no longer exists; an error naming the file when it
+/// exists but can't be read.
+#[cfg(target_os = "macos")]
+pub fn take_open_handoff() -> Result<Vec<String>, String> {
+    let Some(f) = std::env::var_os(OPEN_HANDOFF_ENV) else { return Ok(Vec::new()) };
+    let file = Path::new(&f);
+    read_open_handoff(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// The paths [`write_open_handoff`] wrote to `file`, which is then removed. None when `file`
+/// does not exist; any other read error is returned.
+#[cfg(any(target_os = "macos", test))]
+fn read_open_handoff(file: &Path) -> std::io::Result<Vec<String>> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let _ = std::fs::remove_file(file);
+    Ok(bytes.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect())
 }
 
 #[cfg(test)]
