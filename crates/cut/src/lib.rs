@@ -364,6 +364,18 @@ impl Plan {
         self.media_length_mm.unwrap_or(self.bounds_mm[3])
     }
 
+    /// The DMPL job's `origin_down_mm`: craft-plotter puts the cut's lowest point that far above the
+    /// device origin, which is that far up from the bottom edge HP-GL measures from too.
+    fn dmpl_origin_down_mm(&self) -> f64 {
+        self.y_up_bottom_mm() - self.bounds_mm[3]
+    }
+
+    /// The media `y` of `y` in DMPL device units, computed as craft-plotter's encoder does:
+    /// `(bottom - y) + origin_down_mm`, rounded to the 0.001 in step.
+    fn dmpl_y_units(&self, y: f64) -> f64 {
+        ((self.bounds_mm[3] - y + self.dmpl_origin_down_mm()) * craft_plotter::dmpl::UNITS_PER_MM).round()
+    }
+
     /// Seconds to cut the job in `language` when the head cuts and travels at `speed_mm_s`.
     pub fn estimated_seconds(&self, speed_mm_s: f64, language: Language) -> f64 {
         (self.cut_length_mm + self.travel_length_in(language)) / speed_mm_s
@@ -516,9 +528,9 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     match plan.language {
         Language::Hpgl => Ok(hpgl(plan)),
         Language::Dmpl => {
-            // craft-plotter puts the cut's lowest point `origin_down_mm` above the device origin:
-            // that far up from the bottom edge HP-GL measures from too.
-            let job = craft_plotter::Job { origin_down_mm: plan.y_up_bottom_mm() - plan.bounds_mm[3], ..plan.job.clone() };
+            // DMPL measures `x` from the media's left edge, as HP-GL does: the job's offset across is
+            // not written.
+            let job = craft_plotter::Job { origin_down_mm: plan.dmpl_origin_down_mm(), origin_right_mm: 0.0, ..plan.job.clone() };
             Ok((craft_plotter::dmpl::encode(&job)?, Vec::new()))
         }
         Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
@@ -602,8 +614,14 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let (top, bottom) = match plan.language {
         // Without the media's length, HP-GL and DMPL measure up from the cut's own bottom edge,
         // and only the width is checked.
-        Language::Hpgl | Language::Dmpl => match plan.media_length_mm {
+        Language::Hpgl => match plan.media_length_mm {
             Some(from) => (from - q(from - y0), from - q(from - y1)),
+            None => (y0, y1),
+        },
+        // DMPL's `y` is rounded with the encoder's own operation order, which can round one step
+        // differently from `from - y`.
+        Language::Dmpl => match plan.media_length_mm {
+            Some(from) => (from - plan.dmpl_y_units(y0) / per_mm, from - plan.dmpl_y_units(y1) / per_mm),
             None => (y0, y1),
         },
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),

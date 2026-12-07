@@ -1070,4 +1070,41 @@ fn an_export_checks_the_media_with_the_job_origin_offsets() {
     }
     // HP-GL does not write the offsets.
     assert!(export(&across, Language::Hpgl, 10.0, 10.0).is_ok());
+    // DMPL does not write the offset across either: the line still ends 1000 steps (25.4 mm) across.
+    let mut plan = plan(&[&across], &Options { limits: media, language: Language::Dmpl, ..Options::default() }).unwrap();
+    plan.job.origin_right_mm = 10.0;
+    let lines = program(&plan).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l.starts_with("D1000,")), "{lines:?}");
+}
+
+#[test]
+fn a_dmpl_export_checks_the_media_length_with_the_encoders_rounding() {
+    // 4.1 mm along the feed, on media lengths around each half step of 0.001 in from 990 to 1010
+    // steps: whatever is accepted is written within the media.
+    let line = poly(1, &[(0.0, 0.0), (0.0, 4.1 / MM_PER_PT)], false);
+    let base = plan(&[&line], &Options { language: Language::Dmpl, ..Options::default() }).unwrap();
+    let per_mm = Language::Dmpl.units_per_mm();
+    let (mut accepted, mut refused) = (0, 0);
+    for n in 990..1010 {
+        let mut length = (f64::from(n) + 0.5) / per_mm;
+        for _ in 0..64 {
+            length = length.next_down();
+        }
+        for _ in 0..128 {
+            length = length.next_up();
+            let Ok((written, _)) = program(&Plan { media_length_mm: Some(length), ..base.clone() }) else {
+                refused += 1;
+                continue;
+            };
+            accepted += 1;
+            for line in written.transcript() {
+                let Some(coords) = line.strip_prefix('U').or_else(|| line.strip_prefix('D')) else { continue };
+                let values: Vec<f64> = coords.split(',').map(|v| v.parse().unwrap()).collect();
+                for y in values.chunks(2).map(|xy| xy[1]) {
+                    assert!(y / per_mm <= length + 1e-6, "{line} on {length} mm");
+                }
+            }
+        }
+    }
+    assert!(accepted > 0 && refused > 0, "{accepted} accepted, {refused} refused");
 }
