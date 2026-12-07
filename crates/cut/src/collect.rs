@@ -205,8 +205,18 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
         return Some(vec![end]);
     }
     let along = (far - from) / length;
+    // Each point's distance from the line is measured against `far - from` itself, not the rounded
+    // `along`, so a point on the line is not put off it by rounding. Both are scaled by a power of
+    // two near `length`, which loses no digits, and the cross product is taken as a difference of
+    // products with fused multiply-adds.
+    let e = length.log2().round();
+    let scale = 2.0_f64.powi(if e.is_finite() { -(e as i32) } else { 0 });
+    let v = (far - from) * scale;
     let off_line = |p: Point| {
-        let off = (p - from).cross(along).abs();
+        let u = (p - from) * scale;
+        let w = u.y * v.x;
+        let cross = u.x.mul_add(v.y, -w) + (-u.y).mul_add(v.x, w);
+        let off = cross.abs() / (length * scale) / scale;
         off.is_nan() || off > tolerance / 2.0
     };
     if points.iter().any(|&p| off_line(p)) {

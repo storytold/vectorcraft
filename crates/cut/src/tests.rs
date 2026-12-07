@@ -254,6 +254,29 @@ fn a_straight_curve_keeps_a_turn_back_that_barely_clears_a_pause() {
 }
 
 #[test]
+fn a_straight_diagonal_curve_that_runs_out_and_back_keeps_its_turn() {
+    // Both control points lie on the line, but the rounded direction puts them about 512 pt off it,
+    // half a rounding step at this size.
+    let d = (2.0_f64.powi(25) + 1.0) * 2.0_f64.powi(37);
+    let mut cubic = BezPath::new();
+    cubic.move_to((0.0, 0.0));
+    cubic.curve_to((d, 3.0 * d), (d, 3.0 * d), (0.0, 0.0));
+    let lines = collect::flatten(&cubic, 1.0, 4).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].iter().any(|p| p.x > d / 2.0), "{lines:?}");
+}
+
+#[test]
+fn a_curve_that_bends_by_more_than_the_tolerance_at_large_coordinates_is_not_straight() {
+    // Its control point lies 0.375 pt off the line, far less than a rounding step of its distance.
+    let mut quad = BezPath::new();
+    quad.move_to((0.0, 0.0));
+    quad.quad_to((2.0_f64.powi(49), 0.375), (2.0_f64.powi(50), 0.0));
+    let lines = collect::flatten(&quad, 0.01, 64).unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].iter().any(|p| p.y > 0.1), "{lines:?}");
+}
+#[test]
 fn a_single_point_left_out_does_not_count_against_the_budget() {
     let mut open = BezPath::new();
     open.move_to((0.0, 0.0));
