@@ -2804,6 +2804,21 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
     assert_eq!(hexes(&rig.app())[0], "#0066cc");
 }
 
+/// A color linked to a spot swatch, dragged onto the slider in its own document, links the stop to that swatch. In
+/// another document it links no stop, even where a swatch there has the same name and another color.
+#[test]
+fn a_linked_color_from_another_document_links_no_stop() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
+    let source = Some(app.session.active().unwrap().uid);
+    let red = Color::from_hex("#ff0000").unwrap();
+    let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+    assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+    assert_eq!(drag_link(&app, &drag), None, "another document's Ink is another color");
+}
+
 /// In a CMYK document a colour dropped on the slider of an RGB gradient keeps its model, as the
 /// gradient's other stops do.
 #[test]

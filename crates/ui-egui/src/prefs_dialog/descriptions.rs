@@ -266,6 +266,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "canvasColor",
         "The color of the canvas around the artboards; Match User Interface Brightness takes it from Brightness. Outline view always shows it white.",
     ),
+    ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",

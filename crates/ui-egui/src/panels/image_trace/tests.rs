@@ -1327,6 +1327,29 @@ fn the_preset_list_is_read_once_for_each_change_of_the_saved_presets() {
     assert_eq!(shown_preset(&panel), "D");
 }
 
+/// The Preset row's list names each preset, one under the other: the presets have no pictures, so a grid of tiles would
+/// not tell them apart.
+#[test]
+fn the_preset_list_shows_each_preset_by_name() {
+    let mut app = traced_app_with_ink(100);
+    trace_and_open(&mut app, "Default");
+    let mut panel = panel_over(app);
+    let names = ["6 Colors", "16 Colors", "Technical Drawing"];
+    for name in names {
+        assert!(panel.painted(preset_label(name)).is_empty(), "{name} shows only in the open list");
+    }
+    panel.click("Preset");
+    let mut rows: Vec<egui::Rect> =
+        names.iter().map(|name| *panel.painted(preset_label(name)).first().unwrap_or_else(|| panic!("the open list shows {name} by name"))).collect();
+    rows.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    for pair in rows.windows(2) {
+        assert!(pair[1].top() >= pair[0].bottom(), "the names are rows, one under the other: {rows:?}");
+        assert!((pair[1].left() - pair[0].left()).abs() < 1.0, "and start at the same edge: {rows:?}");
+    }
+    panel.click(preset_label("16 Colors"));
+    assert_eq!(selected_trace(&panel.app()).unwrap().0, "16 Colors", "a click on a name chooses that preset");
+}
+
 #[test]
 fn the_selected_preset_button_follows_the_preset_menu() {
     let mut app = traced_app_with_ink(100);

@@ -606,6 +606,13 @@ pub(crate) fn dropped_link(app: &VectorcraftApp, params: &Value) -> Option<(Stri
     Some((base, tint))
 }
 
+/// The swatch link `drag` dropped on the slider gives a stop in the active document ([`dropped_link`]): none
+/// for a color linked to a swatch of another document, whose name may stand for another color here.
+fn drag_link(app: &VectorcraftApp, drag: &PanelDrag) -> Option<(String, f32)> {
+    let params = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts)))?;
+    dropped_link(app, &params)
+}
+
 /// Recolor the selected stop of the gradient behind the active proxy with `c`, as dropping the
 /// paint of `params` on the stop does (fully opaque, linked by [`dropped_link`]), or the selected
 /// point of a freeform gradient; the stop or point stays selected and keeps the color's model.
@@ -1575,16 +1582,15 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());
         open_popover(app, request.index, at);
     }
-    // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked.
-    // Swatch rows held across File › Revert change no stop.
+    // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked,
+    // except when the color comes from another document. Swatch rows held across File › Revert change
+    // no stop.
+    let current = app.session.active().map(|st| (st.uid, st.reverts));
     if let Some((place, drag)) = &out.dropped
-        && !drag.stale_rows(app.session.active().map(|st| (st.uid, st.reverts)))
+        && !drag.stale_rows(current)
         && let Some(c) = drag.color()
     {
-        let link = match drag {
-            PanelDrag::Paint { params, .. } => dropped_link(app, params),
-            _ => None,
-        };
+        let link = drag_link(app, drag);
         let (on, offset) = match *place {
             StopDrop::OnStop(i) => (Some(i), 0.0),
             StopDrop::At(at) => (None, at),
