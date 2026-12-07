@@ -1337,8 +1337,9 @@ stops, `paint.freeform.addPoint`/`setPoint`, `paint.sampleColor`, `object.mesh.s
 `text.create` and `text.createInPath` color, `text.setStyle` and `text.setRangeStyle` fills and strokes, a
 `shapeBuilder.merge` hex fill (its `fill: {color, keepModel: true}` form keeps RGB), the
 `symbol.adjust` stain color, `swatch.new {color}` and `{colors}`, `swatch.newGroup`, `swatch.editGroup` and
-`swatch.edit`) are stored as CMYK, converted through the color settings (`edit.colorSettings`: the CMYK
-working space and intent, as Document Color Mode converts them);
+`swatch.edit`) are stored as CMYK, converted through the document's assigned profiles (`edit.assignProfile`; the
+working spaces of `edit.colorSettings` where none is assigned or the assigned one is no longer installed) and the color
+settings' intent;
 Gray stays Gray, and `keepModel: true` keeps a color as given. A color that `swatch.edit` or `swatch.editGroup` is
 given and the swatch already has keeps its model, as does a stop color that `paint.editGradient` is given and the
 gradient already has; a stop that names a swatch takes the swatch's color as it is, and `swatch.new` or `swatch.edit`
