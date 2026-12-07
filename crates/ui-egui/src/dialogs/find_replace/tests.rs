@@ -672,3 +672,44 @@ fn params_texts_match_what_ui_inspect_lists() {
     let unnamed: Vec<&str> = expected.iter().copied().filter(|f| !named.contains(*f)).collect();
     assert!(unnamed.is_empty(), "the params text of ui.paramDialog does not name {unnamed:?}");
 }
+
+/// While a dialog over Find and Replace closes with the app's accepted answer at the next pass, a confirm, a cancel and
+/// a set with an `action` answer are refused: the dialog over it keeps that answer, and Find and Replace stays open
+/// with its `action` as it was. Each request goes to a dialog of its own.
+#[test]
+fn an_accepted_dialog_over_it_holds_back_its_answers() {
+    use craft::ui::dialog::HeldOk;
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog};
+
+    let mut wrong = Vec::new();
+    for (method, params) in [
+        ("ui.dialog.cancel", json!({"dialog": "top"})),
+        ("ui.dialog.confirm", json!({"dialog": "top"})),
+        ("ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "done", "action": "cancel"})),
+        ("ui.dialog.set", json!({"dialog": "top", "field": "action", "value": "done", "action": "confirm"})),
+    ] {
+        let (app, _) = app_with(&["cat"]);
+        let mut p = Panel::new(app, draw);
+        choose(&p);
+        p.frame();
+        set(&p, "find", json!("cat"));
+        let parent = with_dialog(&p, |d| d.id());
+        let over = HostedParamDialog::new(p.ctx(), "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
+        let options = crate::dialogs::host::HeldOptions { parent: Some(parent), cancel: None };
+        let over = crate::dialogs::host::open_held_with(&mut p.app(), over, |_, _| Ok(()), options).expect("the dialog over it opens");
+        let dialogs = p.app().dialogs().expect("a window");
+        assert!(!dialogs.with(|h| h.confirm_by_id(p.ctx(), over)), "OK waits for the app's answer");
+        for _ in 0..2 {
+            pump(&p);
+        }
+        assert_eq!(dialogs.with(|h| h.held_state(over)), Some(HeldOk::Accepted), "the app accepted the OK");
+
+        let r = control(&p, method, params.clone());
+        let kept = dialogs.with(|h| h.held_state(over)) == Some(HeldOk::Accepted);
+        let refused = r.as_ref().is_err_and(|e| e.contains("accepted answer"));
+        if !refused || !kept || !is_open(&p) || listed_action(&p) != json!("find") {
+            wrong.push(format!("{method} {params}: {r:?}, the dialog over it keeps its answer: {kept}"));
+        }
+    }
+    assert!(wrong.is_empty(), "answered while a dialog over it closes: {wrong:#?}");
+}
