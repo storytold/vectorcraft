@@ -73,11 +73,20 @@ pub struct TransformUi {
     gesture_origin: Value,
     /// The artboards' rectangles when a field's running gesture began ([`live_artboard`]).
     gesture_boards: Vec<Rect>,
+    /// The document's uid and revision the Rotate field's latest preview left.
+    rotate_preview_left: Option<(u64, u64)>,
 }
 
 impl Default for TransformUi {
     fn default() -> Self {
-        TransformUi { reference_point: 4, popover: false, closed_by_press: false, gesture_origin: Value::Null, gesture_boards: Vec::new() }
+        TransformUi {
+            reference_point: 4,
+            popover: false,
+            closed_by_press: false,
+            gesture_origin: Value::Null,
+            gesture_boards: Vec::new(),
+            rotate_preview_left: None,
+        }
     }
 }
 
@@ -447,11 +456,28 @@ fn angle_field(
         .inner
 }
 
+/// The angle of the active document's running preview when it turns the selected objects to an absolute angle, as the
+/// Rotate field's previews do, in the document and at the revision the field's latest preview left; none when it turns
+/// pattern tiles alone. The revision moves on every change to the document or its selection. A preview that turns a
+/// selected ruler guide into a path adds that path to the selection, and the selection's box then measures another
+/// angle.
+fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let it = st.interaction.as_ref()?;
+    let (cmd, params) = it.preview.as_ref()?;
+    let (uid, revision) = app.ui.transform_panel.rotate_preview_left?;
+    if cmd != "object.rotate" || params["absolute"] != true || params["objects"] == false || uid != st.uid || revision != st.revision {
+        return None;
+    }
+    params["angle"].as_f64()
+}
+
 /// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
-/// (Alt+Enter turns a copy). With no `presets` the field is plain: no step arrows and no preset list.
+/// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
+/// is plain: no step arrows and no preset list.
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64]) {
     let bx = app.selection_box();
-    let angle = bx.as_ref().map_or(0.0, |b| b.angle);
+    let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);
     let Some(out) = angle_field(ui, tl!("Rotate"), "rotate-ccw", angle, -360.0..=f64::INFINITY, presets, bx.is_some()) else { return };
     let copy = out.edit.submit_mods.alt && app.session.active().is_some_and(|st| st.selection.anchors.is_empty());
     apply_edits(app, &out.edit, EditPath::Preview, |app, v, live| {
@@ -461,6 +487,9 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
         {
             let origin = gesture_origin(app);
             live_transform(app, "object.rotate", json!({"angle": a, "absolute": true, "origin": origin, "copy": copy}), live);
+            if live == Live::Dragging {
+                app.ui.transform_panel.rotate_preview_left = app.session.active().map(|st| (st.uid, st.revision));
+            }
         }
     });
 }

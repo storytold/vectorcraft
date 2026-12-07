@@ -312,6 +312,7 @@ use frame::{
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
+pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
 #[cfg(test)]
 use node_checks::painted_items;

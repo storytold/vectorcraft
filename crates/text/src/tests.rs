@@ -2643,6 +2643,34 @@ fn thai_lines_break_between_words() {
     assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
 }
 
+/// Lao is written without spaces between words too: area type breaks its lines between words,
+/// never inside a word nor before a vowel or tone mark.
+#[test]
+fn lao_lines_break_between_words() {
+    let text = "ສະບາຍດີ ພາສາລາວ";
+    let l = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 40.0, 2000.0), Justify::Left));
+    let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
+    assert!(lines.len() >= 3, "{lines:?}");
+    // Its words: ສະບາຍ ດີ, ພາສາ ລາວ ("hello", as "well" and "good"; "the Lao language").
+    let words = ["ສະບາຍ", "ດີ ", "ພາສາ", "ລາວ"];
+    let ends: Vec<usize> = words
+        .iter()
+        .scan(0, |at, w| {
+            *at += w.len();
+            Some(*at)
+        })
+        .collect();
+    assert_eq!(ends.last(), Some(&text.len()));
+    for ln in &l.lines {
+        assert!(ends.contains(&ln.end), "a line ends inside a word: {lines:?}");
+    }
+    for w in l.lines.windows(2) {
+        assert_eq!(w[0].end, w[1].start, "lines tile the text");
+    }
+    let mark = |c: char| matches!(c, '\u{0EB1}' | '\u{0EB4}'..='\u{0EBC}' | '\u{0EC8}'..='\u{0ECE}');
+    assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
+}
+
 /// The desktop's dictionaries keep loanwords whole that a smaller model splits: โปรแกรม
 /// ("program").
 #[test]

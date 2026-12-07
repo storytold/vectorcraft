@@ -73,6 +73,8 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
+    pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
 }
 
 impl Interaction {

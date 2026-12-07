@@ -1598,7 +1598,7 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool) -> std::result::Re
             f.points.get(i).map(|pt| (pt.color, at(&drawing, pt.opacity)))
         }
         Paint::Gradient(g) => {
-            let i = s.selected_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
+            let i = s.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
             g.gradient.stops.get(i).map(|st| (st.color, at(&drawing, st.opacity)))
         }
         Paint::None | Paint::Pattern { .. } => None,

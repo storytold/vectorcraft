@@ -2441,6 +2441,56 @@ fn an_unfinished_rotate_value_is_dropped_by_file_revert() {
     assert_eq!(pivot_rotate(&panel.app(), &group).1, 1.0, "Revert drops the unfinished value");
 }
 
+/// A Rotate value typed and not yet entered is dropped when Undo takes its group away and a new group with the same
+/// Rotate takes the undone group's id.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_a_group_that_takes_an_undone_groups_id() {
+    let mut app = new_app();
+    let line = app.run("shape.line", json!({"x1": 20, "y1": 150, "x2": 380, "y2": 150})).unwrap()["id"].clone();
+    let objects = [rect(&mut app, 40.0, 90.0, 20.0, 20.0), rect(&mut app, 80.0, 90.0, 20.0, 20.0)];
+    let attach = |app: &mut VectorcraftApp| {
+        app.run("select.set", json!({"ids": objects})).unwrap();
+        let group = app.run("object.objectsOnPath.attach", json!({"path": line, "rotate": 0})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [group]})).unwrap();
+        group
+    };
+    let group = attach(&mut app);
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+    panel.app().run("edit.undo", json!({})).unwrap();
+    let again = attach(&mut panel.app());
+    assert_eq!(again, group, "the new group takes the undone group's id");
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &again).1, 1.0, "the new group takes 1°, not 3+1");
+}
+
+/// A Rotate value typed for a duplicated group in a preview and not yet entered is dropped when canceling the preview
+/// takes the copy away and a new copy with the same Rotate takes its id.
+#[test]
+fn an_unfinished_rotate_value_does_not_reach_a_group_that_takes_a_canceled_previews_group_id() {
+    let mut app = new_app();
+    let group = objects_on_path(&mut app, 150.0, 0.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    app.session.begin_interaction("Duplicate").unwrap();
+    app.session.preview("edit.duplicate", &json!({})).unwrap();
+    let copy = app.session.active().unwrap().selection.objects.clone();
+    assert!(copy.len() == 1 && copy[0].0 != group.as_u64().unwrap(), "the preview selects the copy");
+    let mut panel = Panel::new(app, objects_on_path_options);
+    unfinished_rotate(&mut panel);
+    {
+        let mut app = panel.app();
+        let rollbacks = app.session.active().unwrap().rollbacks;
+        app.session.cancel_interaction().unwrap();
+        assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        app.run("edit.duplicate", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+    }
+    panel.frame();
+    finish_with_one(&mut panel);
+    assert_eq!(pivot_rotate(&panel.app(), &json!(copy[0].0)).1, 1.0, "the new copy takes 1°, not 3+1");
+}
+
 /// The objects of the Objects on Path group `id`, in their order along the path.
 fn on_path(app: &VectorcraftApp, id: &Value) -> Vec<u64> {
     let d = &app.session.active().unwrap().doc;
@@ -2725,6 +2775,61 @@ fn dynamic_text_gaps_drop_an_unfinished_value_in_another_document_or_after_rever
     panel.type_text("1");
     panel.key(Key::Enter, Modifiers::NONE);
     assert_eq!(block_gaps(&panel.app(), a).0, 1.0, "Revert drops the unfinished value");
+}
+
+/// A Word Gap typed and not yet entered is dropped when Undo takes its frame away and a new frame with the same gap
+/// takes the undone frame's id.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_a_new_frame_takes_an_undone_frames_id() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (_, b) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    let again = {
+        let mut app = panel.app();
+        // Undo Dynamic Text, then the frame itself.
+        app.run("edit.undo", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        let id = app.run("text.create", json!({"x": 200, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        id
+    };
+    assert_eq!(again, b, "the new frame takes the undone frame's id");
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), again).0, 1.0, "the new frame takes 1%, not 3+1");
+}
+
+/// A Word Gap typed for a duplicated frame in a preview and not yet entered is dropped when canceling the preview
+/// takes the copy away and a new copy with the same gap takes its id.
+#[test]
+fn dynamic_text_gaps_drop_an_unfinished_value_when_a_new_frame_takes_a_canceled_previews_frame_id() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (_, b) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.begin_interaction("Duplicate").unwrap();
+    app.session.preview("edit.duplicate", &json!({})).unwrap();
+    let copy = app.session.active().unwrap().selection.objects.clone();
+    assert!(copy.len() == 1 && copy[0].0 != b, "the preview selects the copy");
+    let mut panel = Panel::new(app, type_sections);
+    type_unfinished(&mut panel, "Word Gap");
+    {
+        let mut app = panel.app();
+        let rollbacks = app.session.active().unwrap().rollbacks;
+        app.session.cancel_interaction().unwrap();
+        assert!(app.session.active().unwrap().rollbacks > rollbacks, "canceling the preview advances the rollback count");
+        app.run("edit.duplicate", json!({})).unwrap();
+        assert_eq!(app.session.active().unwrap().selection.objects, copy, "the new copy takes the canceled copy's id");
+    }
+    panel.frame();
+    panel.type_text("1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(block_gaps(&panel.app(), copy[0].0).0, 1.0, "the new copy takes 1%, not 3+1");
 }
 
 /// A document with a graph of `kind` and three series, selected → the graph's id.

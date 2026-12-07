@@ -709,6 +709,7 @@ impl Session {
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
+            shown_stop: None,
         });
         Ok(())
     }

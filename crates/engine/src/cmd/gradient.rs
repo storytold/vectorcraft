@@ -79,6 +79,14 @@ fn select_stop(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     s.gradient_stop = index.map(|i| (i, StopOwner::of(s)));
+    // A stop selected while previews run replaces the stop they show as selected.
+    if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+        it.shown_stop = None;
+    }
+    let uid = s.active().map(|st| st.uid);
+    if let Some(held) = s.held_interaction.as_mut().filter(|held| Some(held.uid) == uid) {
+        held.interaction.shown_stop = None;
+    }
     Ok(json!({ "index": index }))
 }
 
@@ -122,6 +130,15 @@ impl StopOwner {
     pub(crate) fn painter(&self) -> Option<&'static str> {
         self.painter
     }
+}
+
+/// The stop a running preview shows as selected ([`Session::preview_stop`]): its index, or none, among the stops
+/// it was shown among, and the gradient they are on.
+#[derive(Clone, Debug)]
+pub(crate) struct ShownStop {
+    index: Option<usize>,
+    stops: Vec<GradientStop>,
+    owner: StopOwner,
 }
 
 /// The drawing paints affected by an edit from the Gradient panel.
@@ -189,6 +206,58 @@ impl Session {
     /// can remove stops).
     pub fn selected_stop(&self) -> Option<usize> {
         self.gradient_stop.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+    }
+
+    /// Show stop `index` of the gradient behind the active proxy as the selected stop while the active document's
+    /// interaction runs, or no stop for `None`, for a preview that moved the selected stop to another index or showed
+    /// no stop selected ([`Session::shown_stop`]). The selected stop stays as it is: once the interaction is committed
+    /// or canceled, the selected stop is shown again, and the caller selects the moved stop after a commit. Selecting a
+    /// stop during the interaction ends the preview's choice. Returns false, and changes nothing, without an open
+    /// interaction, without a gradient behind the active proxy or with no such stop.
+    pub fn preview_stop(&mut self, index: Option<usize>) -> bool {
+        if !self.in_interaction() {
+            return false;
+        }
+        let Some(stops) = active_gradient(self).map(|g| g.gradient.stops) else { return false };
+        if index.is_some_and(|i| i >= stops.len()) {
+            return false;
+        }
+        let owner = StopOwner::of(self);
+        let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) else { return false };
+        it.shown_stop = Some(ShownStop { index, stops, owner });
+        true
+    }
+
+    /// The stop shown as selected. While the open interaction's previews show a stop ([`Session::preview_stop`]) on
+    /// the gradient behind the active proxy, it is that stop: at the index it was shown at while the stops are the
+    /// ones it was shown among, else the only stop equal to it when it was the only one then, else none, so a later
+    /// preview that changes the stop itself shows none, as the Gradient panel's Location gesture loses it. A preview
+    /// that showed no stop shows none. Otherwise it is [`Session::selected_stop`]. The Color panel, the Gradient tool
+    /// and the commands that act on the selected stop read this one. Callers check it against the stop count.
+    pub fn shown_stop(&self) -> Option<usize> {
+        let Some(shown) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.shown_stop.as_ref()) else {
+            return self.selected_stop();
+        };
+        if shown.owner != StopOwner::of(self) {
+            return self.selected_stop();
+        }
+        let index = shown.index?;
+        let stops = active_gradient(self)?.gradient.stops;
+        if stops == shown.stops {
+            return Some(index);
+        }
+        let stop = shown.stops.get(index)?;
+        if shown.stops.iter().filter(|s| *s == stop).count() > 1 {
+            return None;
+        }
+        let mut found = stops.iter().enumerate().filter(|(_, s)| *s == stop).map(|(i, _)| i);
+        let at = found.next()?;
+        found.next().is_none().then_some(at)
+    }
+
+    /// Whether the active document's open interaction holds a previewed stop choice, including a choice of no stop.
+    pub fn previews_stop(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.shown_stop.is_some())
     }
 
     /// Whose gradient the active proxy shows now, as a selected stop keeps it ([`StopOwner`]).

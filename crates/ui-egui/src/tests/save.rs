@@ -621,6 +621,8 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     // File › Save, once the file has been compared: did it ask?
     let save = |app: &mut VectorcraftApp| {
         rect(app);
+        // The comparison stays pending until the test waits for it.
+        app.saves.hold_answers = true;
         assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
         io::save::wait_for_checks(app);
         crate::background::wait_all(app);
@@ -651,7 +653,8 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
 }
 
 /// Opens a file saved by another app, with the file then put back (with other bytes of the same
-/// length unless `same`), and one more object: File › Save compares the file before it writes.
+/// length unless `same`), and one more object: File › Save compares the file before it writes, and
+/// the comparison stays pending until the test waits for it or a pass collects it.
 fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, VectorcraftApp) {
     let d = dir(tag);
     let path = d.join("a.vectorcraft").to_string_lossy().to_string();
@@ -670,7 +673,48 @@ fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, V
     }
     put_back(&path, &other);
     rect(&mut app);
+    app.saves.hold_answers = true;
     (d, path, app)
+}
+
+/// An automation save whose read roots leave out the document's file does not compare the file's
+/// bytes: it asks about the changed file at once and writes nothing before the answer.
+#[test]
+fn a_save_whose_scope_may_not_read_the_file_asks_without_comparing() {
+    let (d, path, mut app) = opened_then_put_back("compare-unreadable", true);
+    // The save answers without a comparison: nothing to keep pending.
+    app.saves.hold_answers = false;
+    let before = std::fs::read(&path).unwrap();
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[d.as_path()]).unwrap();
+    let out = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.save", json!({})));
+    let pending = io::save::checks_pending(&app);
+    let asked = app.any_dialog_open();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(out.unwrap()["pending"], "changedOnDisk", "the save asks without starting a comparison");
+    assert!(!pending, "no comparison runs");
+    assert!(asked, "the changed-on-disk question is open");
+    assert_eq!(after, before, "nothing is written before the answer");
+}
+
+/// A save whose read roots leave out the file it writes takes no digest of the written file: the
+/// digest would read the file outside the save's scope.
+#[test]
+fn a_save_whose_scope_may_not_read_the_file_takes_no_digest_of_it() {
+    let d = dir("written-unreadable");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[d.as_path()]).unwrap();
+    let out = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.saveAs", json!({"path": path})));
+    crate::background::wait_all(&mut app);
+    let written = std::path::Path::new(&path).exists();
+    let digest = io::save::wait_for_contents(&app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(out.is_ok(), "the save starts: {out:?}");
+    assert!(written, "the file is written");
+    assert!(digest.is_none(), "no digest is taken of a file the save's scope may not read");
 }
 
 /// A comparison that answers after the document took another file does not ask about the old one.

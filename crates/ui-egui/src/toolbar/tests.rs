@@ -86,6 +86,11 @@ fn cells(app: &VectorcraftApp, nodes: &[Node]) -> Vec<egui::Rect> {
     found
 }
 
+/// Whether a control is shown whole: one a scrolling body hides, wholly or in part, has bounds of no area.
+fn shown(r: &egui::Rect) -> bool {
+    r.width() > 0.0 && r.height() > 0.0
+}
+
 use crate::testing::windowed;
 
 /// The open tool-options dialog: its id and the fields automation reads.
@@ -437,10 +442,10 @@ fn row_sizes(rects: &[egui::Rect]) -> Vec<usize> {
 fn the_columns_command_toggles_or_sets_the_toolbar_columns() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let ctx = reader();
-    // 700 pt: too short for the single column, which scrolls instead of turning into two.
+    // 700 pt: too short for the single column, which scrolls instead of turning into two. The buttons it shows whole.
     let laid_out = |app: &mut VectorcraftApp, t0: f64| {
         let nodes = settled(app, &ctx, t0, 700.0);
-        cells(app, &nodes)
+        cells(app, &nodes).into_iter().filter(shown).collect::<Vec<_>>()
     };
     assert_eq!(app.run("window.toolbarColumns", json!({})).unwrap(), json!(true));
     let two = laid_out(&mut app, 0.0);
@@ -887,14 +892,14 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     let nodes = settled(&mut app, &ctx, 0.0, height);
     let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
     let tools = cells(&app, &nodes);
-    let in_view: Vec<&egui::Rect> = tools.iter().filter(|r| r.bottom() <= rail.bottom() + 0.5).collect();
+    let in_view: Vec<&egui::Rect> = tools.iter().filter(|r| shown(r) && r.bottom() <= rail.bottom() + 0.5).collect();
     assert!(in_view.len() < tools.len(), "the window is too short for every tool: {} of {}", in_view.len(), tools.len());
     let pitch = tools[1].top() - tools[0].top();
     let lowest = in_view.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
     let bottom = rail.bottom();
     assert!(bottom - lowest < pitch, "the tools fill the rail to its bottom: the last in view ends at {lowest}, the rail at {bottom}");
     let proxy = named_rect(&nodes, "Fill and Stroke");
-    assert!(proxy.top() >= rail.bottom() - 0.5, "Fill and Stroke starts out of view: {proxy:?} under {rail:?}");
+    assert!(!shown(&proxy) && proxy.top() >= lowest, "Fill and Stroke starts out of view under the tools: {proxy:?} under {rail:?}");
 
     let wheel = Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
@@ -909,7 +914,7 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     }
     let nodes = settled(&mut app, &ctx, 2.0, height);
     let proxy = named_rect(&nodes, "Fill and Stroke");
-    let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
-    assert!(proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
+    let last = cells(&app, &nodes).into_iter().filter(shown).max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    assert!(shown(&proxy) && proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
 }

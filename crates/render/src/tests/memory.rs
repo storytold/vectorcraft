@@ -2101,8 +2101,80 @@ fn a_document_draws_plugin_effects_where_any_of_its_art_has_one() {
     let art = square(&mut d, vec![plugin()]);
     vectorcraft_brush::store(&mut d, &[Brush { name: "Shaped".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
     cases.push(("brush art", d, true));
+    // A placed document's file can have plug-in effects, wherever the document shows it.
+    for (name, d) in placed_documents_in_art() {
+        cases.push((name, d, true));
+    }
     let wrong: Vec<&str> = cases.iter().filter(|(_, d, draws)| draws_plugin_effects(d) != *draws).map(|(name, ..)| *name).collect();
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// A document draws type ([`crate::node_checks::draws_type`]) when an object in its layers holds
+/// type or a placed document, whose file can hold type, also in a group, in an opacity mask, in a
+/// symbol's or a pattern's art, or in a brush's art; not when it holds only paths.
+#[test]
+fn a_document_draws_type_where_any_of_its_art_holds_type_or_a_placed_document() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let mut cases: Vec<(&str, Document, bool)> = placed_documents_in_art().into_iter().map(|(name, d)| (name, d, true)).collect();
+    let mut d = Document::new(200.0, 100.0);
+    let n = filled(&mut d, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::BLACK), vec![]);
+    cases.push(("a path", with_art(d, vec![n]), false));
+    let mut d = Document::new(200.0, 100.0);
+    let t = TextObject::point(craft_geom::Point::new(2.0, 14.0), "Hamburg", CharStyle::default());
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    cases.push(("type", with_art(d, vec![n]), true));
+    let wrong: Vec<&str> = cases.iter().filter(|(_, d, draws)| crate::node_checks::draws_type(d) != *draws).map(|(name, ..)| *name).collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Documents whose only art beyond a plain path is a placed document: in a layer, in a group, in an
+/// opacity mask, and in a symbol's, a pattern's and a brush's art.
+fn placed_documents_in_art() -> Vec<(&'static str, Document)> {
+    use craft_geom::shapes::rectangle;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let placed = |d: &mut Document| {
+        let p = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/card.vectorcraft"),
+            key: "card".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)))
+    };
+    let square = |d: &mut Document| filled(d, rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::BLACK), vec![]);
+    let mut out = vec![];
+    let mut d = Document::new(200.0, 100.0);
+    let n = placed(&mut d);
+    out.push(("placed document", with_art(d, vec![n])));
+    let mut d = Document::new(200.0, 100.0);
+    let n = placed(&mut d);
+    let g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+    out.push(("placed document in a group", with_art(d, vec![g])));
+    let mut d = Document::new(200.0, 100.0);
+    let mut n = square(&mut d);
+    let mask = placed(&mut d);
+    n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    out.push(("placed document in an opacity mask", with_art(d, vec![n])));
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed(&mut d);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Card".into(), art: Arc::new(art) });
+    let n = square(&mut d);
+    out.push(("placed document in symbol art", with_art(d, vec![n])));
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed(&mut d);
+    d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]));
+    let n = square(&mut d);
+    out.push(("placed document in pattern art", with_art(d, vec![n])));
+    let mut d = Document::new(200.0, 100.0);
+    let art = placed(&mut d);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let n = square(&mut d);
+    out.push(("placed document in brush art", with_art(d, vec![n])));
+    out
 }
 
 fn effect(id: &str, params: serde_json::Value) -> vectorcraft_doc::Effect {
