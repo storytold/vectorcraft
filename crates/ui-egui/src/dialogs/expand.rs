@@ -51,13 +51,22 @@ struct ExpandInfo {
 
 impl ExpandInfo {
     /// The info for the selection; a selection with appearance attributes refuses with
-    /// [`appearance_first`].
+    /// [`appearance_first`], and one with nothing for any option, or an object selected in a dynamic symbol
+    /// instance's art, with `object.expand`'s own reason.
     fn read(app: &mut VectorcraftApp) -> Result<Self, String> {
+        // `object.expand.info` reads the whole instance for an object selected in its art, which `object.expand`
+        // refuses.
+        if let Some(why) = vectorcraft_engine::cmd::expand::selection_refused(&app.session) {
+            return Err(why);
+        }
         let info = app.session.execute("object.expand.info", &json!({})).map_err(|e| e.to_string())?;
         if info["appearance"] == json!(true) {
             return Err(appearance_first().into());
         }
         let flag = |v: &Value| *v == json!(true);
+        if !OPTIONS.iter().any(|(key, _)| flag(&info[*key])) {
+            return Err(vectorcraft_engine::cmd::expand::NOTHING_TO_EXPAND.into());
+        }
         let art = &info["symbolArt"];
         Ok(ExpandInfo {
             object: flag(&info["object"]),
@@ -178,8 +187,8 @@ fn show(app: &mut VectorcraftApp, dialog: HostedParamDialog) -> Result<Value, St
 
 /// Open Expand for the selection, on the choices OK last expanded with in this run of the app, or
 /// every option on (as `object.expand {}` does) before that. A selection with appearance attributes
-/// (effects, several fills or strokes…) refuses with [`appearance_first`]: the menu item is dimmed
-/// for it.
+/// (effects, several fills or strokes…) refuses with [`appearance_first`], and one with nothing any
+/// option expands with `object.expand`'s own reason: the menu item is dimmed for both.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let info = ExpandInfo::read(app)?;
     let d = dialog(app, info)?;
@@ -473,6 +482,95 @@ mod tests {
         // Nothing selected: dimmed as before.
         app.run("select.none", json!({})).unwrap();
         assert!(!crate::menus::enabled(&app, "ui.expandDialog"));
+    }
+
+    /// The id of the one selected object.
+    fn selected(app: &VectorcraftApp) -> u64 {
+        let st = app.session.doc().unwrap();
+        assert_eq!(st.selection.objects.len(), 1, "one object is selected");
+        st.selection.objects[0].0
+    }
+
+    /// A closed path with a solid fill and no stroke is selected: none of Expand's options has anything to expand.
+    fn plain_path(app: &mut VectorcraftApp) -> u64 {
+        app.run("path.create", json!({"d": "M 20 20 L 120 20 L 120 80 Z"})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        selected(app)
+    }
+
+    /// Expand… on the plain path that Expand made of a live rectangle is dimmed, and its shortcut, the palette and
+    /// `ui.expandDialog` refuse with `object.expand`'s own reason instead of opening a dialog with every option
+    /// disabled (#11253).
+    #[test]
+    fn expand_is_dimmed_when_the_selection_has_nothing_to_expand() {
+        use vectorcraft_engine::cmd::expand::NOTHING_TO_EXPAND;
+        let mut app = app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a live rectangle");
+        app.run("object.expand", json!({})).unwrap();
+        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "the plain path Expand made of it");
+        let before = app.session.doc().unwrap().doc.clone();
+        crate::menus::invoke(&mut app, "object.expand", json!({}));
+        assert!(!app.any_dialog_open());
+        assert_eq!(app.ui.status, NOTHING_TO_EXPAND);
+        assert_eq!(app.run("ui.expandDialog", json!({})).unwrap_err(), NOTHING_TO_EXPAND);
+        assert_eq!(app.run("ui.expandDialog", json!({"immediate": true})).unwrap_err(), NOTHING_TO_EXPAND);
+        // The command run directly keeps its error.
+        assert_eq!(app.run("object.expand", json!({})).unwrap_err(), NOTHING_TO_EXPAND);
+        assert_eq!(app.session.doc().unwrap().doc, before, "the path is left as it was");
+        // A stroke or a gradient fill gives Stroke or Fill something to expand.
+        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a stroked path");
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a gradient fill");
+    }
+
+    /// One selected object with something to expand keeps Expand… available beside a plain path; type and a symbol
+    /// instance have something for Object.
+    #[test]
+    fn expand_is_available_when_one_selected_object_has_something_to_expand() {
+        let mut app = app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let path = plain_path(&mut app);
+        assert!(!crate::menus::enabled(&app, "ui.expandDialog"), "the plain path alone");
+        app.run("text.create", json!({"x": 20, "y": 150, "text": "Type"})).unwrap();
+        let text = selected(&app);
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "type");
+        app.run("select.set", json!({"ids": [path, text]})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the plain path and type");
+        app.run("select.set", json!({"ids": [path]})).unwrap();
+        app.run("symbol.new", json!({"name": "Plain"})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a symbol instance of the plain path");
+    }
+
+    /// An object selected in a dynamic symbol instance's art dims Expand… with `object.expand`'s refusal of it, not
+    /// "nothing to expand", and the dialog does not open for it; the whole instance selected keeps Expand… available.
+    #[test]
+    fn expand_gives_the_symbol_part_refusal_for_an_object_selected_in_an_instance() {
+        use vectorcraft_engine::cmd::expand::NOTHING_TO_EXPAND;
+        let mut app = app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
+        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+        let rect = selected(&app);
+        app.run("shape.rectangle", json!({"x": 20, "y": 100, "width": 100, "height": 60})).unwrap();
+        let other = selected(&app);
+        let inst = app.run("symbol.new", json!({"name": "Boxes", "ids": [rect, other], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the whole instance");
+        app.run("symbol.instance.selectPart", json!({"id": inst, "path": [0]})).unwrap();
+        let refusal = app.run("object.expand", json!({})).unwrap_err();
+        assert_ne!(refusal, NOTHING_TO_EXPAND);
+        assert_eq!(crate::menus::why_off(&app, "ui.expandDialog"), Some(Some(refusal.clone())));
+        assert_eq!(app.run("ui.expandDialog", json!({})).unwrap_err(), refusal);
+        assert_eq!(app.run("ui.expandDialog", json!({"immediate": true})).unwrap_err(), refusal);
+        assert!(!app.any_dialog_open());
+        app.run("select.set", json!({"ids": [inst]})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the whole instance again");
     }
 
     /// The Expand dialog's enabled-state fields in docs/control-protocol.md.

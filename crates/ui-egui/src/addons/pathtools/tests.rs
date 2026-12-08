@@ -369,6 +369,20 @@ fn the_tool_items_keep_a_floating_anchor_inspector_showing() {
     assert!(crate::panel_docking::visible(&app, ID), "the panel shows when Presentation Mode ends");
 }
 
+/// A double-click on the Corner, Shared Edge Merge, Parametric Shape or Smart Pen tool
+/// (`tool.options`) shows the panel that holds the tool's options.
+#[test]
+fn the_tools_with_panel_options_show_their_panel() {
+    for (tool, panel) in [("cornerTool", ID), ("sharedEdge", ID), ("parametricShape", super::shape::ID), ("smartPen", crate::addons::pen::ID)] {
+        let mut app = app();
+        assert!(!crate::panel_docking::visible(&app, panel), "{panel} starts hidden");
+        app.run("tool.options", json!({ "tool": tool })).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(crate::panel_docking::visible(&app, panel), "{tool} shows {panel}");
+    }
+    let err = app().run("tool.options", json!({"tool": "slideAnchor"})).unwrap_err();
+    assert_eq!(err, "the slideAnchor tool has no options");
+}
+
 #[test]
 fn the_corner_section_counts_the_corners_apply_would_edit_and_applies_the_tools_values() {
     let mut app = app();
