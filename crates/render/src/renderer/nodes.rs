@@ -521,8 +521,9 @@ impl Renderer {
         }
         // In Outline view, the glyph outlines that effects or live objects made of live type (a
         // group marked as type's outlines with the type's id) draw filled, as the type does. Type
-        // converted to outlines is a group with an id of its own, and stays hollow.
-        if f.opts.outline && !self.outline_type && n.extras().type_outlines && self.outline_type_ids.contains(&n.id) {
+        // converted to outlines is a group with an id of its own, or one marked as converted type
+        // where it shares an id with live type ([`crate::fx::outline_type_art`]), and stays hollow.
+        if f.opts.outline && !self.outline_type && n.extras().type_outlines && !n.extras().converted_type && self.outline_type_ids.contains(&n.id) {
             self.outline_type = true;
             self.draw_layer_node(ctx, f, n);
             self.outline_type = false;

@@ -622,7 +622,7 @@ impl Renderer {
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
                 let type_outer = self.outline_type_ids.len();
-                // In Outline view, a copy whose live type took ids of its own is made, and
+                // In Outline view, a copy whose converted type is marked as such is made, and
                 // evaluated, again each frame.
                 let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
                 let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));

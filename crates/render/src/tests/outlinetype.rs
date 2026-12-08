@@ -392,3 +392,41 @@ fn outline_view_leaves_outlined_type_hollow_beside_live_type_with_its_id() {
         assert!(square_inside.iter().all(|&(x, y)| white(img.pixel(x, y))), "the outlined type is hollow, {effect}");
     }
 }
+
+/// Live type that shares its id with type converted to outlines moves by the random share of its
+/// Transform effect that the id gives it, as it does without the converted type: the collision
+/// changes how the type is styled, not where it is drawn.
+#[test]
+fn outline_view_keeps_the_random_move_of_live_type_with_outlined_types_id() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let square = Rect::new(100.0, 10.0, 150.0, 50.0);
+    let scene = |d: &mut Document, with_outlined: bool| {
+        let zero = vectorcraft_doc::NodeId(0);
+        let mut live = Node::new(zero, NodeKind::Text(Box::new(live_h())));
+        let mut appearance = (*live.appearance).clone();
+        let moves = serde_json::json!({"random": true, "moveH": 60, "objects": true});
+        appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: moves, visible: true });
+        live.appearance = appearance.into();
+        let mut members = vec![Arc::new(live)];
+        if with_outlined {
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut outlined = Node::group(zero, vec![Arc::new(Node::path(zero, craft_geom::shapes::rectangle(square), black))]);
+            outlined.extras_mut().type_outlines = true;
+            members.push(Arc::new(outlined));
+        }
+        let mut art = Node::group(zero, members);
+        let mut appearance = (*art.appearance).clone();
+        appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2}), visible: true });
+        art.appearance = appearance.into();
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copy".into(), art: Arc::new(art) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copy".into(), xf: Affine::IDENTITY })
+    };
+    let alone = outline_view(|d| scene(d, false));
+    let beside = outline_view(|d| scene(d, true));
+    let below_square = |img: &Rendered| -> Vec<(u32, u32)> {
+        (55..SIDE).flat_map(|y| (0..SIDE).map(move |x| (x, y))).filter(|&(x, y)| dark(img.pixel(x, y))).collect()
+    };
+    let filled = below_square(&alone);
+    assert!(filled.len() > 500, "{} filled pixels", filled.len());
+    assert_eq!(below_square(&beside), filled, "the live type moves as it does without the converted type");
+}
