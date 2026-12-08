@@ -38,13 +38,11 @@ an object without `method`, invalid UTF-8, and a line longer than 4 MiB. An HTTP
 web page's cross-origin `fetch` to `127.0.0.1:<port>`) therefore can't smuggle a command in its body:
 its request line is rejected first. At most 16 connections are served at once; further ones get an error
 line and are closed. Clients that get an error reply should reconnect and authenticate again. Keep
-the control token private and enable the port only while you use it. Idle clients have 5 minutes to start
-their next line. Once the first byte arrives, the complete line must arrive within an absolute 30 seconds
-(trickled bytes do not renew it). A reply has 60 seconds to be written. Expiration closes the connection
-and returns its slot (an idle connection is closed without a line, so nothing waits where the next
-reply would be; a line that stalls gets the usual error line first);
-persistent clients can send further requests within these bounds, or reconnect after idle expiration.
-These transport budgets are separate from the existing 60-second command-processing wait.
+the control token private and enable the port only while you use it. Authenticate within 10 seconds
+of connecting. After authentication, each socket read or write has a 30-second timeout. A timeout
+closes the connection and frees its slot. Clients can send further requests on the same connection
+or reconnect and authenticate again after a timeout. The app has a separate 60-second wait for command
+processing.
 Transport: the `craft-automation` server in Craft Libs.
 
 ## Agents in the open window
@@ -1334,7 +1332,7 @@ main window's shortcuts; modal dialogs block them.
 
 ## Transport hardening checklist
 
-- [x] Bound idle, partial-line and reply-write waits without renewing a partial-line deadline per byte.
+- [x] Bound the explicit loopback authentication deadline and socket read and write waits.
 - [x] Release connection slots on worker exit, including timeout and failed worker creation.
 - [x] Preserve correlated replies and persistent connections within the transport budgets.
 
