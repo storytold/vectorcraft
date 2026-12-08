@@ -1796,8 +1796,11 @@ impl Session {
         }
     }
 
-    /// An index can outlive its point after a deletion or another paint is applied.
-    fn pick_freeform_point(&self) -> Option<usize> {
+    /// The freeform point an armed Eyedropper pick still writes, or none once that point is no
+    /// longer the selected one on this document: the click then switches back without sampling
+    /// ([`vectorcraft_tools::xform::EyedropperTool`]). An index can outlive its point after a
+    /// deletion or another paint is applied.
+    pub fn pick_freeform_point(&self) -> Option<usize> {
         let pick = self.freeform_point_pick.as_ref()?;
         let doc = self.active()?;
         self.selected_freeform_point().filter(|&index| index == pick.index && pick.document == (doc.uid, doc.revision, doc.reverts))

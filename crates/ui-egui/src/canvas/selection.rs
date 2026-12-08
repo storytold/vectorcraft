@@ -1253,7 +1253,7 @@ pub(crate) struct SampledColor {
 /// It stays hidden when that click would not sample one colour: Shift+Alt on the Eyedropper appends an appearance,
 /// Alt on the bucket copies a paint, Space pans or turns the view, Cmd lends a selection tool, Presentation Mode
 /// and a busy tool take the press, an armed Image Trace or Brush Key Color pick uses the click itself, and an
-/// armed stop pick whose stop is no longer selected only switches back.
+/// armed stop or freeform-point pick whose target is no longer selected only switches back.
 pub(super) fn sampling_ring_hidden(app: &VectorcraftApp, held: &Mods) -> bool {
     if !app.session.prefs.show_sampling_ring || app.ui.presenting() || app.session.tool_busy() {
         return true;
@@ -1264,7 +1264,14 @@ pub(super) fn sampling_ring_hidden(app: &VectorcraftApp, held: &Mods) -> bool {
     if app.session.tool_id() != "eyedropper" {
         return true;
     }
-    if !held.shift || held.alt || held.space || held.cmd || eyedropper_pick_owns_the_click(app) || armed_stop_pick_only_switches_back(app) {
+    if !held.shift
+        || held.alt
+        || held.space
+        || held.cmd
+        || eyedropper_pick_owns_the_click(app)
+        || armed_stop_pick_only_switches_back(app)
+        || armed_freeform_point_only_switches_back(app)
+    {
         return true;
     }
     false
@@ -1273,6 +1280,12 @@ pub(super) fn sampling_ring_hidden(app: &VectorcraftApp, held: &Mods) -> bool {
 /// Alt+Shift with the Live Paint Bucket samples one colour under the pointer into the bucket's paint.
 fn live_paint_color_sample(app: &VectorcraftApp, held: &Mods) -> bool {
     app.session.tool_id() == "livePaintBucket" && held.alt && held.shift
+}
+
+/// An Eyedropper pick armed for a freeform point whose point is no longer the selected one on this document: the
+/// click switches back and does not sample ([`vectorcraft_tools::xform::EyedropperTool`]).
+fn armed_freeform_point_only_switches_back(app: &VectorcraftApp) -> bool {
+    app.session.tool_options().get("freeformPoint").and_then(|v| v.as_str()).is_some() && app.session.pick_freeform_point().is_none()
 }
 
 /// An Eyedropper pick armed for a stop of a tool's gradient (the Live Paint Bucket, the Shape Builder's fill) whose
@@ -1296,11 +1309,16 @@ fn eyedropper_pick_owns_the_click(app: &VectorcraftApp) -> bool {
 }
 
 /// The two colours of the Shift sampling ring at `at`. The top is the single colour a Shift-click would sample
-/// there, a point on a gradient included. The bottom is the solid that click replaces, or the selected gradient
-/// stop while a stop pick is armed. Picked mesh points on other art replace those points' fill, whichever well is
-/// in front. A gradient, a pattern or None behind the active proxy leaves the bottom empty.
-pub(super) fn sampling_colors(app: &mut VectorcraftApp, at: Point) -> (Option<vectorcraft_color::Color>, Option<vectorcraft_color::Color>) {
-    (sampled_color(app, at), sampling_bottom(app, at))
+/// there, a point on a gradient included. The bottom is the solid that click replaces: an armed freeform point,
+/// the selected gradient stop while a stop pick is armed, or the fill of picked mesh points on other art. `mods`
+/// is the keys held this frame, so the mesh lookup stores the hover the outline then reuses. A gradient, a
+/// pattern or None behind the active proxy, with nothing armed, leaves the bottom empty.
+pub(super) fn sampling_colors(
+    app: &mut VectorcraftApp,
+    at: Point,
+    mods: Mods,
+) -> (Option<vectorcraft_color::Color>, Option<vectorcraft_color::Color>) {
+    (sampled_color(app, at), sampling_bottom(app, at, mods))
 }
 
 /// [`Session::eyedropper_sample_color`] at `at`, again only when the document, the point or the view that a sample
@@ -1331,9 +1349,13 @@ fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_colo
     color
 }
 
-/// The colour a Shift-click replaces: the selected gradient stop while the stop eyedropper is out, the fill of
-/// picked mesh points when the click writes those points, otherwise the solid behind the active proxy.
-fn sampling_bottom(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_color::Color> {
+/// The colour a Shift-click replaces. An armed freeform point wins, as the click handles it first, then the
+/// selected gradient stop while the stop eyedropper is out, then the fill of picked mesh points when the click
+/// writes those points, otherwise the solid behind the active proxy.
+fn sampling_bottom(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<vectorcraft_color::Color> {
+    if let Some(color) = armed_freeform_point_color(app) {
+        return Some(color);
+    }
     let paint = crate::panels::active_paint(app);
     if stop_sampling(app)
         && let vectorcraft_color::Paint::Gradient(g) = &paint
@@ -1342,15 +1364,23 @@ fn sampling_bottom(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_co
     {
         return Some(stop.color);
     }
-    if let Some(color) = mesh_point_fill_written_at(app, at) {
+    if let Some(color) = mesh_point_fill_written_at(app, at, mods) {
         return Some(color);
     }
     paint.color()
 }
 
+/// The colour of the freeform point an armed pick writes (`paint.freeform.setPoint` on the proxy in front).
+fn armed_freeform_point_color(app: &VectorcraftApp) -> Option<vectorcraft_color::Color> {
+    let index = app.session.pick_freeform_point()?;
+    let (freeform, _) = app.session.proxy_freeform(!app.session.fill_active)?;
+    Some(freeform.points.get(index)?.color)
+}
+
 /// The fill of the first picked mesh point when a Shift-click at `at` writes those points. None when the pointer is
-/// on one of those meshes: that click samples into the well in front instead.
-fn mesh_point_fill_written_at(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_color::Color> {
+/// on one of those meshes: that click samples into the well in front instead. The source is the cached hover the
+/// outline draws next, looked up with the same `mods`.
+fn mesh_point_fill_written_at(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<vectorcraft_color::Color> {
     if app.session.tool_id() != "eyedropper" || app.session.tool_options().get("stop").and_then(|v| v.as_str()).is_some() {
         return None;
     }
@@ -1359,7 +1389,7 @@ fn mesh_point_fill_written_at(app: &mut VectorcraftApp, at: Point) -> Option<vec
         return None;
     }
     let view = app.view_info();
-    let source = app.session.hover_object(at, Mods { shift: true, ..Mods::default() }, view);
+    let source = eyedropper_hover_object(app, at, mods, view);
     if source.is_some_and(|id| points.iter().any(|(mesh, _)| *mesh == id)) {
         return None;
     }
@@ -1375,17 +1405,16 @@ fn stop_sampling(app: &VectorcraftApp) -> bool {
 /// is the colour that click replaces. The centre is the pointer on the screen. The sample is `hover_doc`, which the
 /// tool pass stored from that pointer through the view after this frame's scroll, so a zoom that does not move the
 /// pointer does not leave the ring showing another point's colour.
-fn sampling_ring(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, still: bool) {
+fn sampling_ring(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, still: bool, held: Mods) {
     if !still {
         return;
     }
-    let held = super::held_mods(ui.ctx());
     if sampling_ring_hidden(app, &held) {
         return;
     }
     let Some(at) = app.hover_doc else { return };
     let center = ui.input(|i| i.pointer.hover_pos()).filter(|p| space.view.rect.contains(*p)).unwrap_or_else(|| space.view.to_screen(at));
-    let (top, bottom) = sampling_colors(app, at);
+    let (top, bottom) = sampling_colors(app, at, held);
     let shown = |c: vectorcraft_color::Color| {
         let [r, g, b, a] = c.to_rgba8(1.0);
         Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -1480,7 +1509,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     }
     let still = view_resting(app, ui, space);
     if show_ring {
-        sampling_ring(app, ui, space, still);
+        sampling_ring(app, ui, space, still, held);
     }
     if !app.ui.view.edges {
         return;
@@ -1493,7 +1522,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let tool = super::shown_tool(app, ui.ctx());
     let hovered = match (kind, app.hover_doc) {
         (BodyKind::Pane, _) | (_, None) => None,
-        (_, Some(at)) => hover_target(app, tool, at, super::held_mods(ui.ctx()), space.view.zoom, still),
+        (_, Some(at)) => hover_target(app, tool, at, held, space.view.zoom, still),
     };
     let Some(st) = app.session.active() else { return };
     if let Some(h) = hovered {
