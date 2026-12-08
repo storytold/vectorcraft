@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::picks::{answer_dialog, open_dialogs};
+use super::picks::{answer_dialog, cancel_dialog, open_dialogs};
 use crate::{Services, VectorcraftApp};
 
 /// A fresh folder for one test.
@@ -106,6 +106,38 @@ fn unsaved_changes_ask_first_and_ok_reads_the_new_version() {
     // Read by VectorCraft: no question about that version afterwards.
     frames(&mut app);
     assert!(!asking(&app));
+}
+
+// While a dialog holds reloads back, the watcher's queue is emptied each frame and only the newest
+// version of the document is kept: a file written over and over costs one buffer, not one each.
+#[test]
+fn versions_found_while_busy_keep_only_the_newest() {
+    let d = dir("busy");
+    let file = d.join("art.svg").to_string_lossy().into_owned();
+    std::fs::write(&file, svg(1)).unwrap();
+    let mut app = app_with(&file);
+    let one = objects(&app);
+    rect(&mut app);
+    write_elsewhere(&file, svg(2));
+    frames(&mut app);
+    assert!(asking(&app), "the question holds the next versions back");
+    for n in 3..=7 {
+        write_elsewhere(&file, svg(n));
+        frames(&mut app);
+        assert_eq!(app.doc_watch.held(), 1, "version {n} replaces the one kept before it");
+        assert!(app.saves.watch.take_changes().is_empty(), "nothing is left in the watcher's queue");
+    }
+    // Cancel keeps the changes; the newest version is then asked about, and OK reads it.
+    let id = open_dialogs(&app).pop().unwrap().id;
+    cancel_dialog(&mut app, id);
+    frames(&mut app);
+    assert_eq!(app.doc_watch.held(), 0);
+    assert!(asking(&app), "the newest version is asked about");
+    let id = open_dialogs(&app).pop().unwrap().id;
+    answer_dialog(&mut app, id, &[], true);
+    assert!(objects(&app) >= one + 6, "the file's last version is read: {} objects, {one} with one rectangle", objects(&app));
+    frames(&mut app);
+    assert!(!asking(&app) && app.doc_watch.held() == 0);
 }
 
 #[test]

@@ -18,6 +18,7 @@
 //!   The writer's next version is looked at again.
 //! - **Not while busy:** nothing is applied while a dialog is open, during a drag, while a script
 //!   runs, or while a save of any document is being written; the next frame after looks again.
+//!   Meanwhile only the newest version of each document is kept, however often its file is written.
 //! - Documents restored by Data Recovery aren't watched: their file isn't what they hold. The web
 //!   build has no files, so this module is desktop only.
 
@@ -44,6 +45,9 @@ pub(crate) struct DocWatch {
     checking: HashMap<u64, (Changed<u64>, DiskCheck)>,
     /// Changes waiting for their document, which has unsaved changes, to come to the front.
     ask: HashMap<u64, Changed<u64>>,
+    /// The newest version found of each document while the app was busy (see
+    /// [`VectorcraftApp::tick_doc_watch`]), for the next frame that isn't.
+    held: HashMap<u64, Changed<u64>>,
 }
 
 impl DocWatch {
@@ -55,6 +59,18 @@ impl DocWatch {
                 ctx.request_repaint();
             }
         })
+    }
+
+    /// VectorCraft just wrote document `uid`'s file (a save): a version found before that and
+    /// kept while the app was busy is older than the document.
+    pub(crate) fn saved(&mut self, uid: u64) {
+        self.held.remove(&uid);
+    }
+
+    /// Tests: how many versions are kept for when the app is no longer busy.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.held.len()
     }
 }
 
@@ -171,20 +187,32 @@ impl VectorcraftApp {
             self.saves.known_now(uid, Path::new(&path));
             self.doc_watch.checking.remove(&uid);
             self.doc_watch.ask.remove(&uid);
+            self.doc_watch.held.remove(&uid);
         }
         let docs = self.session.documents();
         self.doc_watch.reverts = docs.iter().map(|d| (d.uid, d.reverts)).collect();
         let open = |uid: &u64| docs.iter().any(|d| d.uid == *uid);
         self.doc_watch.ask.retain(|uid, _| open(uid));
         self.doc_watch.checking.retain(|uid, _| open(uid));
+        self.doc_watch.held.retain(|uid, _| open(uid));
         let watched: Vec<(u64, std::path::PathBuf)> =
             docs.iter().filter(|d| !d.recovered).filter_map(|d| Some((d.uid, d.path.as_deref()?.into()))).collect();
         self.saves.watch.set(watched);
         self.saves.watch.tick();
+        // The watcher keeps every version it found, each with its file's bytes, until they are
+        // taken. They are taken each frame, and a newer version of a document replaces the older
+        // ones, compared or waiting to be asked about included: one buffer a document is kept,
+        // however often its file is written while the app is busy.
+        for change in self.saves.watch.take_changes() {
+            self.doc_watch.checking.remove(&change.key);
+            self.doc_watch.ask.remove(&change.key);
+            self.doc_watch.held.insert(change.key, change);
+        }
         // Not while a dialog may be working on a document, during a drag, while a script runs (it
         // goes on with the document it started with), or while a save is being written, by its
-        // flow or by a background job, canceled or not, until its result is applied (the watcher
-        // then learns of the new version first); the changes wait in the watcher.
+        // flow or by a background job, canceled or not, until its result is applied: the versions
+        // wait in `held`, and a save's result drops the one found before it ([`DocWatch::saved`]),
+        // as the watcher drops a version found before the app's own.
         if self.any_dialog_open()
             || self.session.in_interaction()
             || self.session.script_running()
@@ -193,7 +221,7 @@ impl VectorcraftApp {
         {
             return;
         }
-        for change in self.saves.watch.take_changes() {
+        for change in std::mem::take(&mut self.doc_watch.held).into_values() {
             self.file_changed(change);
         }
         // The comparisons that have answered; the watcher's wake runs a frame for the others.

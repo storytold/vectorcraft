@@ -389,6 +389,8 @@ fn finish(
                 },
                 None => app.saves.watch.known_stamp_only_as(uid, path, stamp),
             }
+            // A version of the file found before this one is older than the document.
+            app.doc_watch.saved(uid);
         }
         _ => {
             // A save the flow did not run has no write in it to report.
