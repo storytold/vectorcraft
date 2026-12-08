@@ -663,7 +663,7 @@ fn em_box_height_first_baseline_is_saved_and_read_back() {
 /// 120 × 40 area type at (40, 40), its text drawn at twice its size.
 fn area_type() -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "Some text", CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)) };
     t.xf = Affine::translate((40.0, 40.0)) * Affine::scale(2.0);
     t
 }
@@ -675,7 +675,7 @@ fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     let l = d.layers[0].id;
     let wrap = |d: &mut Document, r: Rect| {
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art());
+        let mut n = Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art());
         n.extras_mut().wrap = Some(TextWrap::default());
         n
     };
@@ -748,11 +748,7 @@ fn area_anchors_move_in_document_space() {
 #[test]
 fn type_on_an_open_path_starts_before_the_path() {
     let pts = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
-    let on = |closed: bool, start: f64| TextKind::OnPath {
-        path: PathData::new(vec![vectorcraft_geom::SubPath::polyline(&pts, closed)]),
-        start,
-        end: None,
-    };
+    let on = |closed: bool, start: f64| TextKind::OnPath { path: PathData::new(vec![craft_geom::SubPath::polyline(&pts, closed)]), start, end: None };
     let open = on(false, -0.25);
     assert_eq!(open.path_text_start(), Some(-0.25));
     assert!(open.starts_before_path());

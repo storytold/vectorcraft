@@ -12,10 +12,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, SubPath};
 use vectorcraft_pathops::BoolOp;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};

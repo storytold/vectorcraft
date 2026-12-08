@@ -1358,3 +1358,57 @@ fn reset_params_text_names_the_question_key_ui_inspect_lists() {
     assert_eq!(key, "actionsQuestion");
     assert!(doc.contains(&format!("dialog `{key}`")), "Reset Actions opens `{key}`, which the params text of {RESET} does not name");
 }
+
+/// The footer's Create New Action, and Begin Recording with no action selected, open New Action. Its Record starts a
+/// recording that the panel shows: Stop is enabled, Create New Action is not, and Stop ends it.
+#[test]
+fn create_new_action_opens_new_action_and_the_panel_can_stop_its_recording() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(app_with_sets(), super::show);
+    panel.click("Begin recording");
+    assert!(is_open::<NewActionDialog>(&panel.app()), "Begin Recording with nothing selected opens New Action");
+    cancel_dialog::<NewActionDialog>(&mut panel.app());
+    panel.click("Create new action");
+    assert!(is_open::<NewActionDialog>(&panel.app()), "Create New Action opens New Action");
+    assert_eq!(recording_set(&panel.app()), None, "nothing records before Record");
+    confirm_dialog::<NewActionDialog>(&mut panel.app()).unwrap();
+    panel.frame();
+    assert!(panel.app().ui.recording.is_some(), "Record starts the recording");
+    assert!(panel.enabled("Stop playing/recording"), "the panel can stop the recording");
+    assert!(!panel.enabled("Create new action"), "no second action starts while one records");
+    panel.click("Stop playing/recording");
+    assert!(panel.app().ui.recording.is_none(), "Stop ends the recording");
+    assert!(panel.enabled("Create new action"), "and a new action can start again");
+}
+
+/// `ui.action.record` with no action adds its action when it starts and records into it, so the panel shows the
+/// recording and can stop it, Stop keeps that one action, and the next recording starts.
+#[test]
+fn a_plain_recording_adds_its_action_at_once_and_the_panel_can_stop_it() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(app_with_sets(), super::show);
+    let started = panel.app().run(START_RECORDING, json!({"set": 1})).unwrap();
+    assert_eq!(started, json!({"set": 1, "name": "Action 3"}));
+    assert_eq!(action_names(&panel.app(), 1), ["Nudge", "Nudge Again", "Action 3"], "the action is in its set while it records");
+    panel.frame();
+    assert!(panel.enabled("Stop playing/recording"), "the panel can stop the recording");
+    assert!(!panel.enabled("Create new action"), "no second action starts while one records");
+    panel.click("Stop playing/recording");
+    assert!(panel.app().ui.recording.is_none(), "Stop ends the recording");
+    assert_eq!(action_names(&panel.app(), 1), ["Nudge", "Nudge Again", "Action 3"], "Stop adds no second action");
+    assert!(panel.app().run(START_RECORDING, json!({"set": 1})).is_ok(), "the next recording starts");
+}
+
+/// With no sets, Create New Action records a new Action 1 in a new Set 1, and the panel can stop it.
+#[test]
+fn create_new_action_with_no_sets_records_into_a_new_set() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = new_app();
+    app.ui.actions = ActionList::new();
+    let mut panel = Panel::new(app, super::show);
+    panel.click("Create new action");
+    assert_eq!(set_names(&panel.app()), ["Set 1"]);
+    assert_eq!(action_names(&panel.app(), 0), ["Action 1"]);
+    panel.frame();
+    assert!(panel.enabled("Stop playing/recording"), "the panel can stop the recording");
+}

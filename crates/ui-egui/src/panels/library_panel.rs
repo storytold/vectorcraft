@@ -32,6 +32,7 @@ use craft::ui::primitives::{ContentPainterCx, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
+use craft::ui::tile_grid::TileZoom;
 use egui::{Rect, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -736,6 +737,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         .footer(|ui, _| *footer_out.borrow_mut() = Some(footer_bar::<K>(any).show_footer(ui)))
         .show(ui, |ui, _| {
             PresetBrowser::new(title.clone(), Bind::bound(&mut state), &source)
+                .thumb_range(TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, 1.0))
                 .toolbar(true)
                 .search(!hide_find)
                 .select(SelectMode::Multi)

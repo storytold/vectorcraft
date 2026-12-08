@@ -68,7 +68,6 @@ mod single_instance;
 mod system_fonts;
 mod tablet;
 mod window_frame;
-mod window_system;
 mod windows_alt_codes;
 #[cfg(windows)]
 mod windows_cores;
@@ -114,12 +113,19 @@ const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
 const MIN_SIZE: [f32; 2] = [800.0, 500.0];
 
 /// Apply the saved main-window placement before the first frame. On a first launch the
-/// framework maximizes the window when its default size would not fit the current screen.
-fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>, wayland: bool) {
+/// framework maximizes the window when its default size would not fit the current screen. `monitors` are the ones the
+/// window system lists for placement.
+fn restore_main_window(
+    window: &winit::window::Window,
+    monitors: &[craft::behavior::Monitor],
+    store: &Store,
+    legacy: Option<vectorcraft_ui_egui::state::LegacyWindow>,
+    wayland: bool,
+) {
     use craft::behavior::placement::{Defaults, Placement, place};
     use winit::dpi::{LogicalSize, PhysicalPosition};
 
-    let (monitors, home) = window_system::monitor_layout(window).unwrap_or_default();
+    let home = home_monitor(window, monitors);
     let defaults = Defaults::new(DEFAULT_SIZE, MIN_SIZE).with_no_position(wayland);
     let saved = store.get(craft::window::restore::MAIN).or_else(|| {
         let old = legacy?;
@@ -128,7 +134,7 @@ fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Op
         placement.maximized = old.maximized;
         placement.repaired()
     });
-    let placement = place(saved.as_ref(), &monitors, home, &defaults);
+    let placement = place(saved.as_ref(), monitors, home, &defaults);
     if let Some([x, y]) = placement.position_px {
         window.set_outer_position(PhysicalPosition::new(x, y));
     }
@@ -137,6 +143,16 @@ fn restore_main_window(window: &winit::window::Window, store: &Store, legacy: Op
     if placement.maximized {
         window.set_maximized(true);
     }
+}
+
+/// The index in `monitors` of the monitor showing `window`, else of the primary one, matched by its top-left pixel.
+/// `None` when neither is listed, or when winit stops on a display that went away while it was read (Windows).
+fn home_monitor(window: &winit::window::Window, monitors: &[craft::behavior::Monitor]) -> Option<usize> {
+    let corner = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        window.current_monitor().or_else(|| window.primary_monitor()).map(|monitor| monitor.position())
+    }));
+    let corner = corner.map_err(|_| log::debug!("a display went away while the window's monitor was read")).ok().flatten()?;
+    monitors.iter().position(|monitor| monitor.pos_px == [corner.x, corner.y])
 }
 
 /// The window, Dock, taskbar and app-switcher icon (`assets/app-icon/`, see its README). macOS gets
@@ -196,12 +212,13 @@ fn nightly_window_state() -> Option<std::path::PathBuf> {
     nightly_root().map(|root| root.join("eframe"))
 }
 
-/// The saved window placement (the framework's `window.json`): beside the preferences, as it always
-/// was, or inside a nightly's private profile so the two channels never move each other's windows.
+/// The saved window placement (the framework's `window.json`): beside the preferences
+/// ([`prefs::placement_store`]), or inside a nightly's private profile so the two channels never
+/// move each other's windows.
 fn placement_store() -> Store {
     match nightly_root() {
         Some(root) => Store::at(&root.join(craft::window::restore::FILE_NAME)),
-        None => Store::open("vectorcraft"),
+        None => prefs::placement_store(),
     }
 }
 
@@ -247,6 +264,10 @@ struct App {
     min_frame: Option<std::time::Duration>,
     /// When the last frame started, after its wait for [`Self::min_frame`].
     last_frame_began: Option<std::time::Instant>,
+    /// wgpu draws the window on Metal layers, which [`mac_color_space::tag`] tags; the OpenGL
+    /// renderer of a start with no Metal adapter has none (#11042).
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    metal_layers: bool,
 }
 
 /// `vectorcraft --help`. Headless work (convert, run, MCP) is `vectorcraft-cli`'s.
@@ -667,12 +688,12 @@ fn main() -> std::process::ExitCode {
     // don't rotate away the user's own logs.
     if let Some(logger) = logger {
         match log_dir().filter(|_| prefs_enabled()) {
-            Some(dir) => match logger.attach_dir(&dir) {
+            Some(dir) => match logging::attach(logger, &dir) {
                 Ok(path) => log::info!("VectorCraft {}, log file {}", vectorcraft_ui_egui::os_window::version(), path.display()),
                 // Standard error only by now (`attach_dir` gave up on the file); unlike `eprintln!`, never panics.
                 Err(e) => log::warn!("no log file: {e}"),
             },
-            None => logger.no_file(),
+            None => logger.stderr_only(),
         }
     }
     let previous_nightly_unclean = previous_nightly_session_was_unclean(nightly);
@@ -806,11 +827,22 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
+        // wgpu, except on macOS when Metal listed no adapter that could show the window and the
+        // app started again on the OpenGL renderer (#11042).
+        options.renderer = gpu::start_renderer();
+        if options.renderer != eframe::Renderer::Wgpu {
+            log::warn!("Metal listed no graphics adapter that could show the window: drawing with OpenGL");
+        }
         // One frame queued, not two: the canvas is rasterized on the CPU and the GPU only
         // composites it, so the window answers the pointer a frame sooner (#444).
         // `--present-mode` and `--frame-latency` change it for a launch, and Low-Latency Drawing
         // asks for no vsync when neither sets the mode (`presentation`).
         options.wgpu_options.surface = presentation.apply(eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY, low_latency_drawing);
+        // The OpenGL renderer has no present mode: the mode turns its vsync on or off.
+        #[cfg(target_os = "macos")]
+        {
+            options.glow_options.vsync = presentation::opengl_vsync(&options.wgpu_options.surface);
+        }
         // What the app asks for: the driver picks novsync's mode and may clamp the latency.
         log::info!("requested window surface: {}", presentation::describe(&options.wgpu_options.surface, &presentation, low_latency_drawing));
         // Only adapters that can show the window, in the order `gpu` gives (#306, #502).
@@ -854,6 +886,18 @@ fn main() -> std::process::ExitCode {
     // Files opened from Finder and the Dock arrive as events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
+    // Those an earlier start was asked to open before it started this one on another renderer.
+    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+    let handoff_error = match gpu::take_open_handoff() {
+        Ok(paths) => {
+            open_documents::queue(paths);
+            None
+        }
+        Err(e) => {
+            log::warn!("the files the earlier start was asked to open could not be read ({e}): they won't open");
+            Some(e)
+        }
+    };
     #[cfg(feature = "wgpu")]
     let created = startup.clone();
     // For the hang report (`hang_watch`).
@@ -882,18 +926,14 @@ fn main() -> std::process::ExitCode {
                 let ctx = &cc.egui_ctx;
                 let winit_window = cc.winit_window().cloned();
                 let placement = placement_store();
+                // The monitors, listed again when a display changes, with the taskbar's work area on Windows.
+                let windows = embed::listed_monitors(cc);
                 if let Some(window) = &winit_window {
-                    restore_main_window(window, &placement, settings.lock().get().ui.legacy_window, wayland);
+                    restore_main_window(window, &windows.monitors(), &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                // A pen or a finger in contact counts as the primary button (`windows_stylus`).
-                let spec =
-                    main_window_spec(shell_info, Arc::new(window_system::DesktopWindows::new(winit_window.as_ref())), host_services::open_link)
-                        .placement(Arc::new(Mutex::new(placement)))
-                        .frame(decision);
-                let spec = match start_pen(&winit_window) {
-                    Some(pen) => spec.pen(pen),
-                    None => spec,
-                };
+                let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
+                let mut services = services(winit_window.clone());
+                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, start_pen(&winit_window));
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -933,7 +973,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
-                let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
@@ -985,7 +1025,9 @@ fn main() -> std::process::ExitCode {
                     let summary = adapter_summary(&rs.adapter.get_info());
                     log::info!("rendering with {summary} (power preference {power:?})");
                     created.created(&cc.egui_ctx);
-                    if gpu::software_start() {
+                    // On macOS wgpu draws a fallback start only when `WGPU_BACKEND` or
+                    // `WGPU_ADAPTER_NAME` names the graphics, and then it draws on the GPU (#11042).
+                    if gpu::software_start() && !cfg!(target_os = "macos") {
                         // No graphics processor could show the window, so Mesa draws it on the CPU (#2654).
                         app.status(format!(
                             "No graphics processor could show the window, so VectorCraft started again on {summary}, which draws on the CPU and is slower. Showing it on the graphics processor needs a driver with {}",
@@ -1013,8 +1055,21 @@ fn main() -> std::process::ExitCode {
                         });
                     }
                     app.graphics_adapter = Some(summary);
-                    let (loss, ctx) = (graphics_loss.clone(), cc.egui_ctx.clone());
-                    rs.device.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+                    app::watch_device_loss(rs, graphics_loss.clone(), cc.egui_ctx.clone());
+                }
+                // Metal listed no adapter that could show the window, so the app started again on
+                // the OpenGL renderer (#11042).
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                if let Some(gl) = &cc.gl {
+                    use eframe::glow::HasContext as _;
+                    let version = gl.version();
+                    let summary = format!("OpenGL {}.{} ({})", version.major, version.minor, version.vendor_info.trim());
+                    log::info!("rendering with {summary}");
+                    created.created(&cc.egui_ctx);
+                    app.status(format!(
+                        "Metal found no graphics processor that could show the window, so VectorCraft started again with {summary}. Showing it through Metal needs a graphics processor that supports Metal"
+                    ));
+                    app.graphics_adapter = Some(summary);
                 }
                 // The hang report and Help › Copy Troubleshooting Info (`hang_watch`).
                 // The surface settings the options asked for; the driver resolves the present mode.
@@ -1106,6 +1161,13 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 let held_files = file_access::unconfined(|| open_or_hold(&mut app, command_line_files));
+                // The files Finder or the Dock asked the earlier start to open were lost on the way.
+                // This is set after the renderer notice and the command line's opens, so their
+                // status messages do not replace it.
+                #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                if let Some(e) = &handoff_error {
+                    app.status(format!("VectorCraft started again, and the files it was asked to open could not be read ({e}). Open them again"));
+                }
                 // With General › Run Startup Scripts on and Safe Mode off, the startup scripts run
                 // now, as the person's own; in Safe Mode they wait for the choice that ends it.
                 file_access::unconfined(|| vectorcraft_ui_egui::script_runs::run_at_launch(&mut app));
@@ -1132,6 +1194,8 @@ fn main() -> std::process::ExitCode {
                     frame_start: None,
                     min_frame,
                     last_frame_began: None,
+                    #[cfg(all(target_os = "macos", feature = "wgpu"))]
+                    metal_layers: cc.wgpu_render_state.is_some(),
                 }))
             }),
         )

@@ -235,7 +235,7 @@ fn symbol_document(name: &str) -> Document {
     doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: std::sync::Arc::new(art) });
     let instance = doc.node_mut(id).unwrap();
     instance.appearance = vectorcraft_doc::Appearance::default().into();
-    instance.kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: name.into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    instance.kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::IDENTITY };
     doc
 }
 

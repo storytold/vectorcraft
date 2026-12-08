@@ -1,9 +1,9 @@
 //! Rich text editing: range edit/style commands, the Type tools through the session, area and
 //! on-path type from paths, Fit Headline, Convert To Area/Point Type.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -414,7 +414,7 @@ fn effective_auto_kerning_at_area_line_end_survives_unkerned_wrap() {
     let mut text = TextObject::point(Point::ZERO, "AV", style);
     let mut wrapping_pair = None;
     for width in 80..160 {
-        text.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, f64::from(width), 300.0)) };
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, f64::from(width), 300.0)) };
         let auto = vectorcraft_text::layout(db, &text);
         let mut trial = text.clone();
         vectorcraft_text::edit::style_range(&mut trial.runs, 0, 1, |st| st.kerning = Some(0.0));
@@ -1098,7 +1098,7 @@ fn the_touch_type_tool_drags_a_character() {
     let t = obj(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let y = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
-    let at = t.xf * (y.origin + vectorcraft_geom::Vec2::new(y.advance / 2.0, -10.0));
+    let at = t.xf * (y.origin + craft_geom::Vec2::new(y.advance / 2.0, -10.0));
     click(&mut s, at.x, at.y);
     assert_eq!(s.doc().unwrap().selection.objects, vec![id], "the click selects the type");
     assert_eq!(s.tool_options(), json!({"id": id.0, "start": 1}));
@@ -1137,7 +1137,7 @@ fn touch_type_arrow_keys_nudge_the_selected_character() {
     let t = obj(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let y = lay.glyphs.iter().find(|g| g.byte == 1).unwrap();
-    let at = t.xf * (y.origin + vectorcraft_geom::Vec2::new(y.advance / 2.0, -10.0));
+    let at = t.xf * (y.origin + craft_geom::Vec2::new(y.advance / 2.0, -10.0));
     click(&mut s, at.x, at.y);
     let before = glyph_pens(&s, id);
     s.tool_key(vectorcraft_tools::ToolKey::Right, Mods::default(), v).unwrap();
@@ -1857,7 +1857,7 @@ fn type_tool_click_reaches_the_inside_of_a_ligature() {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let g = lay.glyphs.iter().find(|g| g.len == 2).expect("f + i is one glyph");
     let (_, f) = g.carets[0];
-    let p = t.xf * (g.origin + vectorcraft_geom::Vec2::new(g.advance * f + 0.2, -10.0));
+    let p = t.xf * (g.origin + craft_geom::Vec2::new(g.advance * f + 0.2, -10.0));
     click(&mut s, p.x, p.y);
     assert_eq!(s.tool_options()["caret"], json!(1), "between the f and the i");
     key(&mut s, ToolKey::Right, Mods { shift: true, ..Default::default() });
@@ -2997,7 +2997,7 @@ fn touch_type_rtl_move_keeps_rotated_font_placement() {
 
 #[test]
 fn touch_type_rtl_moves_rotated_characters_in_aligned_and_transformed_text() {
-    use vectorcraft_geom::{Affine, Vec2};
+    use craft_geom::{Affine, Vec2};
     use vectorcraft_text::test_fonts::{RIGHT_TO_LEFT_OPTICAL_FAMILY, right_to_left_optical_font};
 
     vectorcraft_text::FontDb::global().add_font(right_to_left_optical_font().unwrap());

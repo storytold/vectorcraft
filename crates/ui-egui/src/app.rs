@@ -153,6 +153,7 @@ impl VectorcraftApp {
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
+                rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
                 selection_marks: None,
@@ -162,13 +163,13 @@ impl VectorcraftApp {
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),
+                font_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 hover_cursor: None,
                 hover_object: None,
                 grab: None,
                 carry_target: None,
-                removed_press: false,
                 last_drag: None,
                 escaped_press: false,
                 pressed_at: None,
@@ -274,6 +275,7 @@ impl VectorcraftApp {
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
+            cut_dialog: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
@@ -499,7 +501,8 @@ impl VectorcraftApp {
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
-        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() {
+        // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
+        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
             self.system_paste = self.session.clipboard.is_empty() && self.session.active().is_some() && self.system_clipboard_pasteable();
         }
         // The output collects every pass of the last frame, so each fired command runs once here
@@ -515,6 +518,7 @@ impl VectorcraftApp {
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
+        crate::panels::three_d::end_removed(self, &out.removed_gestures);
         dialogs::three_d::sync_graphics_source(self);
         let lang = self.ui_language();
         if self.host.lang() != lang {
@@ -787,6 +791,7 @@ impl VectorcraftApp {
             self.perf.early_events_ms = 0.0;
         }
         self.adopt_context(&ctx);
+        updates_ui::frame_drawn(self, &ctx);
         self.note_confined_drop(&ctx);
         let confined = self.automation_scope(&ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
@@ -829,6 +834,7 @@ impl VectorcraftApp {
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
+        panels::plugin_panel::tidy(self);
         let given = self.ui.screen_mode();
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).

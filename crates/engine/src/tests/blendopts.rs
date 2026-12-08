@@ -82,6 +82,11 @@ fn info_reads_the_selected_blend() {
 fn start_points_pair_the_clicked_anchors() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0));
+    // A rectangle has anchors 0 to 3: a start past them is an error, and no blend is made.
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute("object.blend.make", &json!({"ids": [b.0, a.0], "starts": [4, 0]})).unwrap_err().to_string();
+    assert!(err.contains("past the last anchor"), "{err}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
     // a starts at its top left, b at its bottom right: corners meet their opposites.
     let g = id_of(&s.execute("object.blend.make", &json!({"ids": [b.0, a.0], "starts": [2, 0], "steps": 1})).unwrap());
     let (keys, sp) = spec(&s, g);

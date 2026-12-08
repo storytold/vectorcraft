@@ -1,0 +1,207 @@
+//! Tests for the ports a cut job is sent through, on what this computer has without a cutter: a
+//! file and a local socket.
+
+use super::*;
+
+fn one(address: &str) -> SocketAddr {
+    address.parse().unwrap()
+}
+
+#[test]
+fn a_network_address_takes_the_raw_port_when_it_gives_none() {
+    assert_eq!(socket_addresses("127.0.0.1").unwrap(), [one("127.0.0.1:9100")]);
+    assert_eq!(socket_addresses(" 127.0.0.1:4000 ").unwrap(), [one("127.0.0.1:4000")]);
+    assert_eq!(socket_addresses("::1").unwrap(), [one("[::1]:9100")]);
+    assert_eq!(socket_addresses("[::1]:4000").unwrap(), [one("[::1]:4000")]);
+    assert_eq!(socket_addresses("[::1]").unwrap(), [one("[::1]:9100")]);
+    assert!(socket_addresses("").is_err());
+    assert!(socket_addresses("127.0.0.1:port").is_err());
+}
+
+#[test]
+fn connecting_tries_each_address_in_turn() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = refused.local_addr().unwrap();
+    drop(refused);
+    // The first address takes no connection; the second does.
+    assert!(connect(&[nobody, listener.local_addr().unwrap()]).is_ok());
+    assert!(connect(&[nobody]).is_err());
+}
+
+#[test]
+fn a_bad_serial_speed_or_an_empty_file_is_refused_before_opening() {
+    let serial = Connection::Serial { path: "unused".into(), baud: 10 };
+    assert_eq!(serial.open().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+    let file = Connection::File { path: PathBuf::new() };
+    assert_eq!(file.open().err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+}
+
+#[test]
+fn a_file_port_writes_over_the_file_and_answers_nothing() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-port-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("job.plt");
+    std::fs::write(&path, b"an older and longer job").unwrap();
+    // Opened and closed without a write, as when a job is refused: the file stays as it was.
+    let mut port = Connection::File { path: path.clone() }.open().unwrap();
+    assert!(!port.answers());
+    port.close().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"an older and longer job");
+    let mut port = Connection::File { path: path.clone() }.open().unwrap();
+    port.write_all(b"IN;").unwrap();
+    port.write_all(b"PU;").unwrap();
+    port.close().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"IN;PU;");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_or_device_that_does_not_take_the_job_fails_instead_of_holding_the_send() {
+    // The write is held until `release` is dropped, after the wait for it has ended.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let stuck = bounded(Duration::from_millis(1), move || {
+        let _ = held.recv();
+        Ok(())
+    });
+    assert_eq!(stuck.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+    drop(release);
+    assert_eq!(bounded(WRITE_TIMEOUT, || Ok(7)).unwrap(), 7);
+}
+
+#[test]
+fn a_file_stays_taken_while_its_port_or_a_timed_out_write_holds_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-taken-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("job.plt");
+    let open = || Connection::File { path: path.clone() }.open().map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    assert_eq!(open(), Err(io::ErrorKind::ResourceBusy), "a second send while the first port is open");
+    drop(port);
+    // A write that timed out holds the claim until the system returns from it.
+    let busy = Arc::new(InUse::claim(&path).unwrap());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (ended, end) = std::sync::mpsc::channel::<()>();
+    let worker = Arc::clone(&busy);
+    let stuck = bounded(Duration::from_millis(1), move || {
+        let _ = held.recv();
+        drop(worker);
+        let _ = ended.send(());
+        Ok(())
+    });
+    assert_eq!(stuck.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
+    drop(busy);
+    assert_eq!(open(), Err(io::ErrorKind::ResourceBusy), "the timed-out write still runs");
+    drop(release);
+    end.recv().unwrap();
+    assert_eq!(open(), Ok(()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.write_all(b"late\x03").unwrap();
+    // The handshake: the late reply has arrived before it is discarded.
+    let mut first = [0u8; 1];
+    stream.try_clone().unwrap().peek(&mut first).unwrap();
+    let mut port = NetworkPort { stream: Some(stream), _busy: Connected::claim(&[]).unwrap() };
+    port.discard_input().unwrap();
+    peer.write_all(b"now\x03").unwrap();
+    let (mut buf, mut got) = ([0u8; 16], Vec::new());
+    while !got.contains(&0x03) {
+        let n = port.read(&mut buf).unwrap();
+        assert!(n > 0, "the reply came within the read timeout");
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, b"now\x03");
+}
+
+#[test]
+fn a_network_port_sends_the_bytes_and_closes() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut port = Connection::Network { address }.open().unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    port.write_all(b"IN;PU0,0;").unwrap();
+    port.close().unwrap();
+    // A port left open fails the read instead of holding the test.
+    peer.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
+    let mut got = Vec::new();
+    // The read ends only once the port has closed.
+    peer.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"IN;PU0,0;");
+}
+
+#[test]
+fn a_network_address_stays_taken_while_a_port_to_it_is_open() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let open = || Connection::Network { address: address.clone() }.open().map_err(|e| e.kind());
+    let port = open().unwrap();
+    assert_eq!(open().map(drop), Err(io::ErrorKind::ResourceBusy), "a second send while the first port is open");
+    drop(port);
+    assert!(open().is_ok());
+}
+
+#[test]
+fn discarding_input_stops_when_the_peer_keeps_sending() {
+    // A peer that sends 512 bytes at every read for 1,000 reads, then nothing.
+    let mut reads = 0;
+    let flood = drain(|| {
+        reads += 1;
+        Ok(if reads <= 1000 { 512 } else { 0 })
+    });
+    assert_eq!(flood.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+    assert!(reads <= DISCARD_BYTES / 512 + 1, "stopped after {reads} reads");
+    // A few bytes left over are dropped.
+    let mut left = [3usize, 0].into_iter();
+    assert!(drain(|| Ok(left.next().unwrap_or(0))).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_is_taken_by_every_path_that_leads_to_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-links-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("job.plt");
+    std::fs::write(&path, b"").unwrap();
+    let (link, hard, folder) = (dir.join("link.plt"), dir.join("hard.plt"), dir.join("folder"));
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    std::os::unix::fs::symlink(&dir, &folder).unwrap();
+    let open = |p: &Path| Connection::File { path: p.to_path_buf() }.open().map(drop).map_err(|e| e.kind());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    for other in [&link, &hard, &folder.join("job.plt"), &dir.join(".").join("job.plt")] {
+        assert_eq!(open(other), Err(io::ErrorKind::ResourceBusy), "{}", other.display());
+    }
+    drop(port);
+    assert_eq!(open(&link), Ok(()));
+    // A file not yet made is taken by where it goes, and once made, by the file itself.
+    let new = dir.join("new.plt");
+    let port = Connection::File { path: new.clone() }.open().unwrap();
+    assert_eq!(open(&folder.join("new.plt")), Err(io::ErrorKind::ResourceBusy));
+    std::fs::hard_link(&new, dir.join("new-hard.plt")).unwrap();
+    assert_eq!(open(&dir.join("new-hard.plt")), Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-dangling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, link) = (dir.join("job.plt"), dir.join("link.plt"));
+    // A link to a file not made yet: the two paths are taken as different places.
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let (by_link, by_path) = (InUse::claim(&link).unwrap(), InUse::claim(&path).unwrap());
+    let made = OpenOptions::new().write(true).create(true).truncate(false).open(&link).unwrap();
+    by_link.opened(&made).unwrap();
+    let same = OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(by_path.opened(&same).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,9 +1,10 @@
-//! Render Settings › Raster Settings…: the resolution and background of the rendered image of each
-//! selected object's 3D effect.
+//! Render Settings › Raster Settings…: the resolution, background and color model of the rendered
+//! image of each selected object's 3D effect.
 //!
-//! Fields: `document` (Use Document Raster Effects Resolution), `resolution` (1 to 2400 ppi) and
-//! `background` (`transparent` or `white`). A field the selected objects hold differently opens
-//! blank, and OK leaves it as each object has it. OK runs one `effect.setParams` over the objects
+//! Fields: `document` (Use Document Raster Effects Resolution), `resolution` (1 to 2400 ppi),
+//! `background` (`transparent` or `white`) and `colorModel` (`document`, shown as RGB, the image it
+//! makes in every document; `grayscale` or `bitmap`). A field the selected objects hold differently
+//! opens blank, and OK leaves it as each object has it. OK runs one `effect.setParams` over the objects
 //! selected when the dialog opened, one undo step, which records none when every object already
 //! holds what it sets. While another document is the active one, or after the document was
 //! reverted or had an Undo, Redo or canceled edit, OK keeps the dialog open with the reason.
@@ -54,6 +55,11 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
         Some(b) => fields.set("background", FieldValue::Text(b.clone())),
         None => fields.set_mixed("background"),
     }
+    let color_model = shared_render(&renders, "colorModel").as_ref().and_then(Value::as_str).map(str::to_owned);
+    match &color_model {
+        Some(m) => fields.set("colorModel", FieldValue::Text(m.clone())),
+        None => fields.set_mixed("colorModel"),
+    }
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, |fields| dialog().values(Bind::bound(fields)));
     let (doc, targets) = app
@@ -71,7 +77,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<(), String> {
             (Some((st.uid, st.reverts, st.history_restores)), targets)
         })
         .unwrap_or_default();
-    let opened = Opened { document, resolution: opening, background, doc, targets };
+    let opened = Opened { document, resolution: opening, background, color_model, doc, targets };
     open_held(app, dialog, move |app, answer| ok(app, answer, &opened)).ok_or("no window")?;
     Ok(())
 }
@@ -84,12 +90,19 @@ fn opening_resolution(resolutions: &[Option<f64>], ppi: f64) -> Option<f64> {
     effective.all(|r| r == first).then_some(first)
 }
 
-/// The dialog over its rows.
+/// The dialog over its rows. Color's `document` shows as RGB in every document: the image is made in
+/// RGB, and a CMYK document's PDF export converts it as it converts raster effect images.
 fn dialog<'a>() -> ParamDialog<'a> {
     let backgrounds = vec![("transparent".to_owned(), tl!("Transparent").into()), ("white".to_owned(), tl!("White").into())];
+    let models = vec![
+        ("document".to_owned(), tl!("RGB").into()),
+        ("grayscale".to_owned(), tl!("Grayscale").into()),
+        ("bitmap".to_owned(), tl!("Bitmap").into()),
+    ];
     let params = vec![
         Param::new("document", tl!("Use Document Raster Effects Resolution"), ParamKind::bool(true)),
         Param::number("resolution", tl!("Resolution (ppi):"), 72.0, 1.0, 0).bounds(Some(1.0), Some(2400.0)).enabled_when("document", false),
+        Param::new("colorModel", tl!("Color:"), ParamKind::choice(models, None)),
         Param::new("background", tl!("Background:"), ParamKind::radio(backgrounds, None)),
     ];
     ParamDialog::new(KIND, tl!("Raster Settings"), params)
@@ -101,6 +114,7 @@ struct Opened {
     document: Option<bool>,
     resolution: Option<f64>,
     background: Option<String>,
+    color_model: Option<String>,
     /// The document the dialog opened on: its uid, and its revert count and history restore count (Undo, Redo or a canceled edit) then.
     doc: Option<(u64, u64, u64)>,
     /// The selected objects whose render settings the dialog opened on, as they were then: OK sets
@@ -134,6 +148,9 @@ fn edited(f: &DialogFields, opened: &Opened) -> Result<Map<String, Value>, Strin
     }
     if let Some(background) = f.text("background").filter(|b| opened.background.as_deref() != Some(*b)) {
         render.insert("background".into(), json!(background));
+    }
+    if let Some(model) = f.text("colorModel").filter(|m| opened.color_model.as_deref() != Some(*m)) {
+        render.insert("colorModel".into(), json!(model));
     }
     Ok(render)
 }
@@ -226,12 +243,12 @@ mod tests {
     /// resolution sets nothing and a changed one sets it.
     #[test]
     fn ok_needs_a_resolution_and_keeps_blank_fields() {
-        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()), doc: None, targets: vec![] };
+        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()), ..opened() };
         assert_eq!(edited(&fields(&[("document", FieldValue::Bool(false))]), &on), Err(NO_RESOLUTION.to_string()));
-        let own = Opened { document: Some(false), resolution: None, background: Some("transparent".into()), doc: None, targets: vec![] };
+        let own = Opened { document: Some(false), resolution: None, background: Some("transparent".into()), ..opened() };
         let kept = edited(&fields(&[("document", FieldValue::Bool(false)), ("background", FieldValue::Text("white".into()))]), &own).unwrap();
         assert_eq!(kept, Map::from_iter([("background".to_string(), json!("white"))]));
-        let mixed = Opened { document: None, resolution: Some(150.0), background: None, doc: None, targets: vec![] };
+        let mixed = Opened { document: None, resolution: Some(150.0), ..opened() };
         assert_eq!(edited(&fields(&[("resolution", FieldValue::Number(150.0))]), &mixed), Ok(Map::new()));
         let changed = edited(&fields(&[("resolution", FieldValue::Number(200.0))]), &mixed).unwrap();
         assert_eq!(changed.get("resolution").and_then(Value::as_f64), Some(200.0));
@@ -243,14 +260,21 @@ mod tests {
     /// mixed one sets it.
     #[test]
     fn ok_on_unchanged_values_sets_nothing() {
-        let on = Opened { document: Some(true), resolution: Some(72.0), background: Some("transparent".into()), doc: None, targets: vec![] };
+        let on = Opened {
+            document: Some(true),
+            resolution: Some(72.0),
+            background: Some("transparent".into()),
+            color_model: Some("document".into()),
+            ..opened()
+        };
         let unchanged = fields(&[
             ("document", FieldValue::Bool(true)),
             ("resolution", FieldValue::Number(72.0)),
             ("background", FieldValue::Text("transparent".into())),
+            ("colorModel", FieldValue::Text("document".into())),
         ]);
         assert_eq!(edited(&unchanged, &on), Ok(Map::new()));
-        let own = Opened { document: Some(false), resolution: Some(150.0), background: Some("transparent".into()), doc: None, targets: vec![] };
+        let own = Opened { document: Some(false), resolution: Some(150.0), background: Some("transparent".into()), ..opened() };
         let kept = fields(&[("document", FieldValue::Bool(false)), ("resolution", FieldValue::Number(150.0))]);
         assert_eq!(edited(&kept, &own), Ok(Map::new()));
         let raised = edited(&fields(&[("document", FieldValue::Bool(false)), ("resolution", FieldValue::Number(200.0))]), &own).unwrap();
@@ -259,8 +283,17 @@ mod tests {
         assert_eq!(switched, Map::from_iter([("resolution".to_string(), Value::Null)]));
         let white = edited(&fields(&[("background", FieldValue::Text("white".into()))]), &on).unwrap();
         assert_eq!(white, Map::from_iter([("background".to_string(), json!("white"))]));
-        let mixed = Opened { document: Some(true), resolution: Some(72.0), background: None, doc: None, targets: vec![] };
+        let mixed = Opened { document: Some(true), resolution: Some(72.0), ..opened() };
         let picked = edited(&fields(&[("background", FieldValue::Text("transparent".into()))]), &mixed).unwrap();
         assert_eq!(picked, Map::from_iter([("background".to_string(), json!("transparent"))]));
+        let gray = edited(&fields(&[("colorModel", FieldValue::Text("grayscale".into()))]), &on).unwrap();
+        assert_eq!(gray, Map::from_iter([("colorModel".to_string(), json!("grayscale"))]));
+        let model = edited(&fields(&[("colorModel", FieldValue::Text("document".into()))]), &mixed).unwrap();
+        assert_eq!(model, Map::from_iter([("colorModel".to_string(), json!("document"))]), "a model picked over a mixed one sets it");
+    }
+
+    /// The values a dialog opened blank on, with no document or objects.
+    fn opened() -> Opened {
+        Opened { document: None, resolution: None, background: None, color_model: None, doc: None, targets: vec![] }
     }
 }

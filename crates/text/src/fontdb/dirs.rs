@@ -91,9 +91,11 @@ pub(crate) fn uses_font_service() -> bool {
 
 /// The catalog of [`FontDb::global`]: the platform's font folders, the platform's font service
 /// ([`uses_font_service`]), the font store, VectorCraft's own folders ([`app_dirs`]) and the files
-/// [`set_platform_font_files`] lists.
+/// [`set_platform_font_files`] lists. On Windows the scan reads the fonts the registry lists, and
+/// the change check compares them, also when the font service is off ([`Catalog::with_registry`]).
 pub(super) fn system_catalog() -> Catalog {
-    let catalog = Catalog::new(FontEnv::from_process()).with_font_service(uses_font_service()).with_lister(Arc::new(platform_font_files));
+    let catalog =
+        Catalog::new(FontEnv::from_process()).with_font_service(uses_font_service()).with_registry(true).with_lister(Arc::new(platform_font_files));
     catalog.set_app_dirs(app_dirs());
     catalog
 }
