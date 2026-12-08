@@ -975,7 +975,8 @@ impl Texts {
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
-            // Key 59 is Overprint Fill (https://github.com/storytold/vectorcraft/issues/9769).
+            // Key 59 is FillOverPrint, as listed in the public ATE keys.
+            // https://github.com/Zignixx/firepixel/blob/60e3d5517df3106674b3208eb71e65471b4daec4/crates/fp-fwpng/src/ate_keys.rs#L138
             overprint_fill: matches!(pick("59"), Some(Val::Bool(true))),
             stroke: if matches!(pick("57"), Some(Val::Bool(true))) { pick("54").and_then(paint) } else { None },
             fill_paint: styled("53"),

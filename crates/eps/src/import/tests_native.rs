@@ -4077,6 +4077,22 @@ fn a_text_document_with_named_keys_gives_type_off_the_page_too() {
 }
 
 #[test]
+fn a_named_text_document_keeps_fill_overprint_per_run() {
+    let mut doc = named_text_document(&[("On\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Off\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)]);
+    doc = doc.replacen("/FontSize 14.0", "/FontSize 14.0 /FillOverPrint true", 1);
+    doc = doc.replacen("/FontSize 14.0 /FillColor", "/FontSize 14.0 /FillOverPrint false /FillColor", 1);
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let spare = text_object(0) + &text_object(1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &spare)), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    let flags: Vec<_> = texts.iter().map(|t| (t.plain_text(), t.runs[0].style.overprint_fill)).collect();
+    assert_eq!(flags, [("On".to_string(), true), ("Off".to_string(), false)]);
+}
+
+#[test]
 fn a_text_document_with_named_keys_reads_as_the_same_one_with_numbers() {
     // Type on a hidden layer comes only from the text document: its styles, paints, frames and
     // layout read the same whichever way its keys are written.

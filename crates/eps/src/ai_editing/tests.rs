@@ -5091,13 +5091,12 @@ fn kinsoku_settings_come_back_on_each_paragraph() {
 #[test]
 fn type_keeps_fill_overprint_in_the_ai_editing_copy() {
     use vectorcraft_doc::{TextObject, TextRun};
-    use vectorcraft_geom::Point;
 
     let mut doc = Document::new(300.0, 200.0);
     let layer = doc.layers[0].id;
     let plain = style(24.0, Color::cmyk(0.0, 0.0, 0.0, 1.0));
     let overprint = vectorcraft_doc::CharStyle { overprint_fill: true, ..plain.clone() };
-    let mut text = TextObject::point(Point::new(20.0, 60.0), "", plain.clone());
+    let mut text = TextObject::point((20.0, 60.0).into(), "", plain.clone());
     text.runs = vec![TextRun::new("A", overprint), TextRun::new("B", plain)];
     let node = text_node(&mut doc, text);
     doc.insert(Some(layer), usize::MAX, node).unwrap();
