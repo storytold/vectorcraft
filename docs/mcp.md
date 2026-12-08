@@ -13012,7 +13012,10 @@ preferences: `text/plain` (the text of a type-only copy, else the SVG markup wit
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
 (`copyAsSvg`), `application/pdf` (`copyAsPdf`) and `image/png` (always; PDF and PNG need objects with an
 area). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
-`clipboard.exportSvg` would refuse the SVG. Each one has a query command:
+`clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
+the objects were copied from, as Save As SVG writes them: a copy from a millimeter document gives its size in `mm`,
+and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one has a query
+command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,
 transparent around them). As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
