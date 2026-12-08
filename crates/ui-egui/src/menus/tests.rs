@@ -1475,6 +1475,15 @@ fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
     assert_eq!(app.session.tool_options()["anchor"], json!(1));
     invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
     assert_eq!(plain(&app), "Sx", "the x was never selected");
+    // Undo leaves a caret, as after any change the Type tool did not make.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 2}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "SX");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 1, 2)));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain(&app), "Sx");
+    let (_, a, b) = crate::panels::character::text_editing(&app).unwrap();
+    assert_eq!(a, b, "nothing selected after Undo");
 }
 
 /// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
