@@ -1455,6 +1455,28 @@ fn change_case_from_the_menu_changes_the_characters_the_type_tool_selects() {
     assert_eq!(plain(&app), "HELLO WORLD");
 }
 
+/// #8521: a case can be shorter in bytes (`ſ` upper case is `S`): after Change Case the Type tool
+/// still selects the characters it changed, so a second Change Case leaves the next one alone.
+#[test]
+fn change_case_from_the_menu_keeps_the_changed_characters_selected() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("text.create", json!({"x": 40, "y": 40, "text": "ſx"})).unwrap()["id"].as_u64().unwrap();
+    let plain = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    app.session.select_tool("type", Default::default()).unwrap();
+    // Selected from the end back: the anchor stays at the end.
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 0}));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "Sx");
+    assert_eq!(crate::panels::character::text_editing(&app), Some((vectorcraft_doc::NodeId(id), 0, 1)));
+    assert_eq!(app.session.tool_options()["anchor"], json!(1));
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app), "Sx", "the x was never selected");
+}
+
 /// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
 /// the story, not only the frame the Type tool edits.
 #[test]
