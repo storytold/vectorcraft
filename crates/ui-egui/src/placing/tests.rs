@@ -464,6 +464,83 @@ fn a_bitmap_asked_for_before_another_app_opens_the_clipboard_is_pasted() {
     assert!(state(&app) == state(&free), "the bitmap is pasted");
 }
 
+/// Another app copies a picture name after the paste requests a bitmap, then holds the clipboard
+/// open for the next deferred read.
+struct PictureNameAfterTheBitmap {
+    bitmap: Option<Flavour>,
+    bitmap_requested: bool,
+}
+
+impl ClipboardBackend for PictureNameAfterTheBitmap {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, mimes: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        if self.bitmap_requested && mimes == [TEXT] {
+            let text = Flavour { mime: TEXT, data: b"https://example.com/picture.png".to_vec() };
+            return Ok(Some(platform(text)));
+        }
+        Ok(None)
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        if self.bitmap_requested { mimes.contains(&TEXT) } else { mimes.contains(&BITMAP) }
+    }
+    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if self.bitmap_requested {
+            return Err(ClipboardError::Busy);
+        }
+        if !mimes.contains(&BITMAP) {
+            return Ok(None);
+        }
+        self.bitmap_requested = true;
+        let bitmap = self.bitmap.clone();
+        Ok(Some(Box::new(move || bitmap.map(platform)) as Later))
+    }
+}
+
+/// Paste uses the captured bitmap when another app copies a picture name and holds the clipboard
+/// open during the follow-up bitmap request.
+#[test]
+fn a_bitmap_asked_for_before_another_app_copies_a_picture_name_is_pasted() {
+    let png = Flavour { mime: PNG, data: picture(Png, 300, 200) };
+    let (mut free, _) = pasting_app(true, Some(png.clone()), None, false);
+    crate::menus::invoke(&mut free, "edit.paste", json!({}));
+    placed(&mut free);
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.clipboard = Clipboard::new(PictureNameAfterTheBitmap { bitmap: Some(png), bitmap_requested: false });
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert!(state(&app) == state(&free), "the bitmap is pasted");
+}
+
+/// A Paste the user gives fails with a busy message and pastes nothing, not the art copied here
+/// before, when the bitmap it asked for can't be made and another app copies a picture name and
+/// holds the clipboard open during the follow-up bitmap request.
+#[test]
+fn a_busy_picture_request_after_an_unreadable_bitmap_leaves_the_document_unchanged() {
+    let mut app = app(true);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    no_system_clipboard(&mut app);
+    app.run("edit.copy", json!({})).unwrap();
+    crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+    assert!(!app.session.clipboard.is_empty());
+    app.clipboard = Clipboard::new(PictureNameAfterTheBitmap { bitmap: None, bitmap_requested: false });
+    let before = state(&app);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert!(state(&app) == before, "nothing is pasted");
+}
+
 /// Another app opens the clipboard after the first deferred read returns text that names a picture.
 struct OpenedAfterThePictureName {
     opened: bool,

@@ -635,17 +635,14 @@ impl VectorcraftApp {
 
     /// Returns work that finishes [`Self::read_system_flavour`] off the UI thread. The UI thread asks
     /// for both the first flavor and any picture that replaces text standing in for it. A busy first
-    /// request returns an error at once. A busy picture request fails the paste when the text read
-    /// identifies a picture stand-in, or when the deferred first flavor is a picture stand-in.
-    /// A deferred bitmap is kept even when the text and picture requests are busy.
+    /// request returns an error at once. A busy picture request fails the paste only when the
+    /// deferred first read yields a picture stand-in or no usable flavor.
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
         let Some(first) = unless_busy(self.clipboard.read_later(&PASTE_ORDER))? else { return Ok(None) };
-        // The text read identifies a possible picture stand-in. When it is busy, the UI thread asks
-        // for the picture too and records whether that request is busy. The deferred work reports
-        // that error only when the first flavor is a picture stand-in; a bitmap is still pasted.
+        // The UI thread asks for the picture if the text read finds a picture stand-in or is busy.
+        // The deferred work reports a busy picture request if the first read yields a picture stand-in or no usable flavor.
         let (picture, picture_busy) = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
-            Ok(Some(_)) => (unless_busy(self.clipboard.read_later(&[BITMAP]))?, false),
-            Err(ClipboardError::Busy) => match self.clipboard.read_later(&[BITMAP]) {
+            Ok(Some(_)) | Err(ClipboardError::Busy) => match self.clipboard.read_later(&[BITMAP]) {
                 Ok(picture) => (picture, false),
                 Err(ClipboardError::Busy) => (None, true),
                 Err(_) => (None, false),
@@ -653,7 +650,9 @@ impl VectorcraftApp {
             _ => (None, false),
         };
         Ok(Some(Box::new(move || {
-            let Some(f) = first().and_then(deferred_flavour) else { return Ok(None) };
+            let Some(f) = first().and_then(deferred_flavour) else {
+                return if picture_busy { Err(ClipboardError::Busy.to_string()) } else { Ok(None) };
+            };
             if picture_busy && is_picture_stand_in(&f) {
                 return Err(ClipboardError::Busy.to_string());
             }
