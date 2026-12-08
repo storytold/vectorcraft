@@ -1538,6 +1538,27 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
+/// unchecks it, and a second click turns it on again.
+#[test]
+fn the_trim_tool_s_join_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::addons::trim::ID);
+    let mut bar = control_shown(app);
+    let join = |bar: &Shown| bar.app().session.tool_options()["join"].clone();
+    assert_eq!(join(&bar), json!(true));
+    let target = bar.named("Join");
+    assert!(bar.checked(&target), "Join starts checked");
+    for want in [false, true] {
+        bar.click("Join").settle();
+        assert_eq!(join(&bar), json!(want));
+        let target = bar.named("Join");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
 /// Editing Mode.
 fn isolation_button(bar: &mut Shown) -> Option<Target> {
@@ -3733,6 +3754,66 @@ fn control_bar_swatch_popovers_fit_their_swatches() {
             assert!(popover(&bar, chip).is_none(), "{chip}: Escape closes the popover");
         }
         assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
+    }
+}
+
+/// The Stroke popover that the Control bar's Stroke: link and the Properties panel's Stroke link open is as wide as a
+/// dock column holds the Stroke panel: its controls, the arrowhead row that fills the width included, span no more
+/// than a dock column, sit inside the popover, and a wider window leaves the popover's width alone (#11320).
+#[test]
+fn stroke_link_popovers_are_a_dock_column_wide() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let column = Rc::new(std::cell::Cell::new(0.0_f32));
+    let seen = Rc::clone(&column);
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 1200.0), move |app, ui| {
+        seen.set(craft::ui::runtime::env::Env::of(ui).tokens.tokens().size.dock.column);
+        super::control_bar(app, ui);
+        crate::panels::properties::show(app, ui);
+    });
+    // Controls only the Stroke panel shows: its first column, the arrowhead row that fills the width, and the end of the
+    // Profile row. The Control bar has a Profile drop-down of its own, so the Profile select is left out.
+    let names = ["Inside", "Dashed line", "Start arrowhead", "End arrowhead", "Swap start and end arrowheads", "Flip Across"];
+    let roles = [Role::CHECK_BOX, Role::COMBO_BOX, Role::BUTTON, Role::RADIO_BUTTON];
+    for opener in ["Stroke:", "Stroke"] {
+        let mut widths = Vec::new();
+        for wide in [1600.0, 3200.0] {
+            bar.room(egui::vec2(wide, 1200.0)).settle();
+            let link = caption(&bar, opener).unwrap_or_else(|| panic!("{opener}: the link is shown: {:?}", bar.names()));
+            bar.click_on(&link).settle();
+            let tree = bar.tree();
+            let dialog = bar
+                .fixture
+                .by_role(Role::DIALOG)
+                .into_iter()
+                .find(|t| tree.name_of(t.node) == Some("Stroke"))
+                .unwrap_or_else(|| panic!("{opener}: the Stroke popover opens: {:?}", bar.names()))
+                .rect;
+            let inside: Vec<egui::Rect> = roles
+                .iter()
+                .flat_map(|role| bar.fixture.by_role(*role))
+                .filter(|t| tree.name_of(t.node).is_some_and(|n| names.contains(&n)))
+                .map(|t| t.rect)
+                .collect();
+            assert_eq!(inside.len(), names.len(), "{opener}: the popover shows each named control once: {inside:?}");
+            for r in &inside {
+                assert!(dialog.contains_rect(*r), "{opener}: the control {r:?} sits inside the popover {dialog:?}");
+            }
+            let left = inside.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+            let right = inside.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                right - left <= column.get(),
+                "{opener}: in a window {wide} wide the controls span {left}..{right}, more than a dock column ({})",
+                column.get()
+            );
+            widths.push(dialog.width());
+            bar.click_on(&link).settle();
+            assert!(bar.find("Dashed line").is_none(), "{opener}: a second click closes the popover");
+        }
+        assert!((widths[0] - widths[1]).abs() < 1.0, "{opener}: a wider window leaves the popover's width alone: {widths:?}");
     }
 }
 

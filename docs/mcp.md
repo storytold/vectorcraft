@@ -1,6 +1,6 @@
 # VectorCraft MCP server
 
-> **Last updated:** 2026-12-03 · **Change:** plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
+> **Last updated:** 2026-12-06 · **Change:** the open window takes agents again without the suite's `AI-MCP` flag: *Let AI agents use this window* in Preferences › AI Integrations (off by default) lets plain `vectorcraft-cli mcp` reach it; [Install and register](#install-and-register) sets up the open window and a headless server with both automation roots. Previously: plain `vectorcraft-cli mcp` finds the open window through the ArtCraft Launcher's AI agents switch (no port or token to configure), `--when-closed`, the `agent_folders` tool, Preferences › AI Integrations and `prefs.agents`; `--connect` is deprecated. Previously: Anchor Inspector: canceled Corner and Shared Edge option edits restore their opening values; previously: Production Preflight command and report coverage; previously: `text.setFormat {composer}` and paragraph styles also take `standardSingleLine` and `standardEveryLine` (#4935); existing values and responses unchanged. Previously: Pencil ignores Smart Guides and Snap to Point and shows no Smart Guides, #7252; no response-shape change. Previously: Pencil continuation, straight-line and closing cursors; scores and estimates unchanged; no response-shape change. Previously: Snap to Point with Smart Guides off draws no Smart Guides labels or lines, #7250; no response-shape change. Previously: Envelopes: a top object's side whose pieces are all one curve split at anchors follows that curve's parameter (#7097); existing response shapes retained.
 >
 > Tech Circuit update (2026-11-14): three original procedural brushes; ten built-in brush libraries (G5).
 
@@ -12,7 +12,7 @@ It has three ways to run:
 
 | Mode | How | What works |
 |---|---|---|
-| **Open window** | `vectorcraft-cli mcp` while the ArtCraft Launcher's *Settings › AI agents* switch lets agents use VectorCraft (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
+| **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
 | **Headless** | `vectorcraft-cli mcp --headless` or with automation roots, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
 | **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` (the app must run with `vectorcraft --control 7979` and `VECTORCRAFT_CONTROL_TOKEN`) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
 
@@ -20,17 +20,25 @@ Logs go to stderr; stdout carries only protocol messages.
 
 ## Agents in the open window
 
-One switch serves every Craft app: the ArtCraft Launcher's *Settings › AI agents › Let AI agents use Craft
-apps* (behind the suite's `AI-MCP` flag). The launcher also adds one `ArtCraft` entry to the MCP clients it
-knows; VectorCraft writes no client configuration of its own.
+The person lets agents use VectorCraft in *Edit › Preferences › AI Integrations*: **Let AI agents use this
+window** on (off by default; saved as `connectAgents`) and **Allow Agent Control** on (the default; off keeps
+agents out of the window, and plain `mcp` then runs headless, confined only by the automation roots on its command line: without them,
+its file commands open and save wherever the user can, so give the roots when the agent should be confined). **Control Port** is the port the window listens on (0, the default, picks a free one).
+Settings saved before `connectAgents` existed read it as off. The window follows a change at once, without a
+restart, also one saved from another VectorCraft window. Only the person
+changes these settings: a click, key or `prefs.agents` request from an agent or a `--control` client changes
+none of them. With the suite's `AI-MCP` flag, the ArtCraft Launcher's
+*Settings › AI agents* switch decides instead, the same for every Craft app, and the page shows the folders and
+the closed-app choice as well. VectorCraft writes no MCP client configuration of its own.
 
-While the switch names VectorCraft, the open window serves its control channel on loopback and publishes
+While agents may use VectorCraft, the open window serves its control channel on loopback and publishes
 `agent-connection.json` (port, process id, token file) in its settings folder; the token stays in
 `agent-control.token` there, readable by the user only. Plain `vectorcraft-cli mcp` reads that file before every tool
 call and authenticates with the challenge handshake (the window proves it holds the token first; the token
 itself never crosses the wire). So no port or token goes into a client's configuration, the app may be
-opened after the MCP session started, and it may quit or restart while the session goes on. When the switch
-turns off, the window stops listening and removes the file.
+opened after the MCP session started, and it may quit or restart while the session goes on. When agents may
+no longer use it (*Let AI agents use this window* or Allow Agent Control off, or the launcher's switch off with the flag),
+the window stops listening and removes the file.
 
 Every file an agent's request opens or saves in the window stays inside the agent folders: those set in
 *Edit › Preferences › AI Integrations*, or `Documents/ArtCraft/Agents/VectorCraft` when none is set (made when
@@ -50,10 +58,11 @@ closed-app policy selects headless mode, such as `--when-closed headless` with a
 whose port has no listener. For plain `mcp`, the tool returns any error reported by window lookup,
 launch, or authentication.
 
-Preferences › AI Integrations shows the switch's state, the port agents connect on, Control Port (0: any free
-port), the two folders and the closed-app choice. Without the `AI-MCP` flag it only says that agents use
-VectorCraft without a window. The same settings are the UI command `prefs.agents {controlPort?, readRoot?,
-writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change. Once input injected through
+With the `AI-MCP` flag, Preferences › AI Integrations shows the switch's state, the port agents connect on,
+Control Port (0: any free port), the two folders and the closed-app choice. Without the flag it shows *Let AI
+agents use this window*, Allow Agent Control and Control Port under a line saying how they let agents in; the folders and the closed-app
+choice keep their saved values (by default the folder above, and opening VectorCraft). The same settings are
+the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. Once input injected through
 the control channel has reached the open Preferences window, OK and Apply in that window put the agent
 settings back as they were read and save none of them; the person changes them in a Preferences window
 they open again. An OK or Apply sent by a control request is refused when it would change an agent setting,
@@ -100,43 +109,64 @@ queries; it has no canvas on which to draw decorations.
 
 ## Install and register
 
+The MCP client starts the server itself: register `vectorcraft-cli` by its absolute path as the server's
+command, with the arguments below. Nothing else needs to run first. There are two setups.
+
+### The open window
+
+1. In VectorCraft, open *Edit › Preferences › AI Integrations*, turn on **Let AI agents use this window**, keep **Allow
+   Agent Control** on and click OK. The window starts serving agents at once, on a free port (or the Control
+   Port you set).
+2. Register plain `mcp`, with no folders and no `--headless`:
+
+```sh
+claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+```
+
+```json
+{"mcpServers": {"vectorcraft": {"command": "/absolute/path/to/vectorcraft-cli", "args": ["mcp"]}}}
+```
+
+Every tool call then goes to the open window, found through `agent-connection.json` in VectorCraft's settings
+folder: no port or token goes into the client's configuration. The agent's files stay in the agent folders,
+`Documents/ArtCraft/Agents/VectorCraft` by default; the `agent_folders` tool names them. While VectorCraft is
+closed, plain `mcp` opens it and waits for it; `--when-closed headless` or `--when-closed error` changes that
+for one server. See [Agents in the open window](#agents-in-the-open-window).
+
+### Without a window
+
+Give both automation roots, each an absolute path to a folder that exists. The server then runs headless,
+never reaches the window, and refuses every file outside those folders (see [Confining file
+access](#confining-file-access)):
+
+```sh
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /absolute/path/to/project --automation-write-root /absolute/path/to/project/out
+```
+
+```json
+{"mcpServers": {"vectorcraft-headless": {"command": "/absolute/path/to/vectorcraft-cli",
+  "args": ["mcp", "--automation-read-root", "/absolute/path/to/project", "--automation-write-root", "/absolute/path/to/project/out"]}}}
+```
+
+### From a checkout
+
 From the repository root, with Rust 1.100+ and the platform's source-build prerequisites installed:
 
 ```sh
 cargo install --path apps/vectorcraft-cli --locked
-# POSIX shells, for Cargo's default install location:
-export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
-vectorcraft-cli --help
-claude mcp add vectorcraft -- vectorcraft-cli mcp
-# or always without a window:
-claude mcp add vectorcraft-headless -- vectorcraft-cli mcp --headless
 ```
 
-With the ArtCraft Launcher, its AI agents switch adds the `ArtCraft` entry for you, and these commands are only
-needed for a build of your own.
+The CLI's absolute path is then `$CARGO_HOME/bin/vectorcraft-cli` (`~/.cargo/bin/vectorcraft-cli` when
+`CARGO_HOME` is unset, `%USERPROFILE%\.cargo\bin\vectorcraft-cli.exe` on Windows), or the `bin` directory of
+`--root`, `CARGO_INSTALL_ROOT` or Cargo's `install.root` when you set one. Write it out in full in the client's
+configuration, not as `~` or `$HOME`. Cargo installs a binary, not a symlink into `target/`, so it survives
+`cargo clean`; re-run the install command after updating the checkout. Installing does not start or register
+a server. A release build works too: register `target/release/vectorcraft-cli` by its absolute path, and
+rebuild after updating. For the open window, run the desktop app from the same checkout:
+`cargo run --release -p vectorcraft`.
 
-Cargo installs a binary, not a symlink into `target/`, so it survives `cargo clean`.
-Re-run the install command after updating the checkout.
-By default the executable goes in `$CARGO_HOME/bin` (`~/.cargo/bin` when unset), or
-`%USERPROFILE%\.cargo\bin` on Windows. If you set `--root`, `CARGO_INSTALL_ROOT`, or
-Cargo's `install.root`, use that installation root's `bin` directory instead. Add it
-to the `PATH` inherited by the MCP client, not just an interactive shell, and restart
-the client after changing its environment. Installing does not start or register a server.
-
-Other clients use the same command in their JSON config:
-
-```json
-{"mcpServers": {"vectorcraft": {"command": "vectorcraft-cli", "args": ["mcp"]}}}
-```
-
-If a client reports `ENOENT` or "Executable not found in $PATH", verify the install with
-`command -v vectorcraft-cli` (PowerShell: `Get-Command vectorcraft-cli`) in the client's
-environment. If that environment cannot be changed, set JSON `command` to the absolute
-installed binary path, not a literal `~` or `$HOME` expression. Avoid symlinks into
-`target/release`: cleaning the build directory breaks them. A source build alone does
-not put the CLI on `PATH`.
-
-For a live session, turn on the launcher's AI agents switch (for a build of your own, set the `AI-MCP` flag and name `vectorcraft` in the launcher's app list) and open the app: `cargo run --release -p vectorcraft`.
+If a client reports `ENOENT` or "Executable not found", the configured path is wrong: check it with
+`ls -l <path>` (PowerShell: `Get-Item <path>`).
 
 ### From an installed release
 
@@ -146,6 +176,7 @@ The release packages ship `vectorcraft-cli` alongside the desktop app, so no bui
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe` by default (`C:\Program Files\ArtCraft\VectorCraft\vectorcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/vectorcraft-cli` |
+| Linux (Flatpak) | `/app/bin/vectorcraft-cli` inside the sandbox, run with `flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft` |
 | macOS | `VectorCraft.app/Contents/MacOS/vectorcraft-cli`, beside the app, where the ArtCraft Launcher finds it (`/Applications/VectorCraft.app` by default), or the separate `vectorcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
@@ -153,14 +184,26 @@ The release packages ship `vectorcraft-cli` alongside the desktop app, so no bui
 claude mcp add vectorcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\VectorCraft\vectorcraft-cli.exe" mcp
 # macOS, VectorCraft in /Applications (the default; put your own path to VectorCraft.app otherwise)
 claude mcp add vectorcraft -- "/Applications/VectorCraft.app/Contents/MacOS/vectorcraft-cli" mcp
-# Linux, or macOS with the CLI unzipped onto PATH
-claude mcp add vectorcraft -- vectorcraft-cli mcp
+# Linux (deb, rpm)
+claude mcp add vectorcraft -- /usr/bin/vectorcraft-cli mcp
+# Linux (Flatpak)
+claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft mcp
+# Linux (Flatpak, Nightly)
+claude mcp add vectorcraft -- flatpak run --command=vectorcraft-cli ai.storyteller.vectorcraft.nightly mcp
 ```
 
-For a live session, turn on *Settings › AI agents* in the ArtCraft Launcher and open VectorCraft as usual (Dock,
-Start menu, desktop launcher). The server finds the window whenever it opens, unless the session already went headless
-(a call made while VectorCraft was closed, with the headless closed-app choice); such a session needs a new
-MCP session to use the window. See [Agents in the open window](#agents-in-the-open-window).
+For any other install, give the absolute path of its `vectorcraft-cli`.
+
+The Flatpak sees only the folders it is granted: Pictures, and a few folders read-only, not your home folder.
+Grant each folder you give as an automation root, and the agent folders (also the default one in Documents),
+before agents use them, for example `flatpak override --user --filesystem=/work/project ai.storyteller.vectorcraft`
+(with the Nightly's id for the Nightly).
+
+These register the open window; add the two automation roots for a server without a window. Open VectorCraft
+as usual (Dock, Start menu, desktop launcher) with agents allowed as in [The open window](#the-open-window).
+The server finds the window whenever it opens, unless the session already went headless (a call made while
+VectorCraft was closed, with the headless closed-app choice); such a session needs a new MCP session to use
+the window.
 
 ## Confining file access
 
@@ -12168,7 +12211,11 @@ with the defaults.
   gives it, and new type in the profile's font. It returns `{name, changed, warnings?}`, and an error when the
   profile's file can't be read, its [Normal Character Style] has attributes `charStyle.new` does not take, or the
   composite font it names can't join the document's composite fonts (`type.compositeFonts.set` checks them the same
-  way).
+  way). File › Use Profile Defaults lists the profiles in New Document's order and runs the command for the one you
+  choose. Its rows are grayed out when no document is open. The status bar shows the error or lists the `warnings`.
+  A successful retry from the File menu without warnings clears the previous error or warning if the status bar still
+  shows it. During action playback, the status bar lists the profile's warnings when its step supplies the first
+  warning in the batch.
 - Under automation roots, `file.newProfiles.edit` needs write and read access to the profile's file and
   `file.newProfiles.reset` needs write access. An error names the file whole only inside the read roots, and
   otherwise by its file name.
@@ -12274,8 +12321,12 @@ Placement does not trim composite font or character set names as `type.composite
 
 `file.place.info` describes a file without placing it and `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
-with `pointer_gesture` (a click places at 100% with the top-left corner there, a drag at the dragged size) and
-`press_key` (Left/Right/Up/Down cycle, Escape discards the current file). The place tool's state includes a
+with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
+where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
+a drag places at the dragged size) and
+`press_key` (Left/Right/Up/Down cycle, Escape discards the current file). Headless, a click's placement notes
+(`warnings` from `file.place`), if any, appear as one `{"status": "message"}` entry in the `pointer_gesture`
+reply's `requests`. The place tool's state includes a
 read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
 read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
 It stays with that file when other files are placed or discarded; `current` indexes the remaining files.
@@ -13072,7 +13123,7 @@ text field or the Type tool has the keyboard, the app waits for them. On Windows
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
 clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
-throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
+throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one, checked on a bitmap's first 20 bytes (the whole bitmap if shorter) before any remaining data is copied); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
 compositor's data-control protocol where it has one, otherwise as the owner of the X11 `CLIPBOARD` selection (a copy
 with only one of them carries that one; when either of these offers can't be made, the copy uses the text if it has
@@ -13907,8 +13958,15 @@ without a picture with "the CGM file holds no picture". CGM can't be written: `d
 
 ## HP-GL import
 
-`document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer, with the
-artboard round the art. A file whose extension no other format reads opens as HP-GL when it starts with plotter
+`document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer. With
+`document.open`, each page with art gets its own artboard round its art; `PG` or `FR` with no art since the previous
+advance makes no page or artboard. The artboards stand in rows from left to right, 20 pt apart, their tops aligned;
+the first page that doesn't fit and every page after it are left out, with a warning. `file.place` places the art of every page
+as one group, each page in its own place in the same rows, past the 1,000th page too. Placed at its size, the pages that would
+pass the canvas's edge (±4,000,000 pt) where the group goes (centered on `at`, else on the first artboard's center as
+it is when the group is placed, or where `replace` puts it) are left out from the first such page on, with a warning; placed into a `rect`, which scales the group
+to fit, it keeps them all. A click of the place cursor places a plot at its size (as `at`), and a drag scales it into the
+dragged box. A file whose extension no other format reads opens as HP-GL when it starts with plotter
 instructions. Older HP-GL files are read by the HP-GL/2 rules for the instructions the two share. The reader follows
 the [HP-GL/2 and HP RTL Reference Guide](https://support.hp.com/sg-en/document/c01121263).
 
@@ -13920,11 +13978,17 @@ and width (`PW`, `WU`; 0.35 mm by default), with the line type (`LT`, `UL`) as a
 paths, and edged ones (`EA`, `ER`, `EW`, `EP`) become stroked paths. Encoded polylines (`PE`) are read, and printer
 escape sequences and PJL lines around the instructions are skipped.
 
-Two rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
-from the origin, so P2 lies there when the file sets no scaling points.
+These rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
+from the origin, so P2 lies there when the file sets no scaling points. A page advance with no art since the last one
+starts no page. A row ends where the next artboard would pass 4,000,000 pt and the next row starts 20 pt below it.
+The first page that would still pass 4,000,000 pt is left out, with the pages after it and a warning. If the plot has more
+than 1,000 pages, the importer merges the later pages onto the last artboard with the 1,000th page if they fit together
+and warns that it merged them. If the combined art does not fit on the canvas, the last artboard holds the 1,000th page
+alone if it fits. The importer leaves out every later page, even those that would fit, and warns that it left out pages
+that do not fit on the canvas. `file.place` splits the plot into the same pages and keeps them by the rules
+given above.
 `SP0` draws nothing. Labels, the symbols of symbol mode (`SM`) and raster images are not drawn, the input window
-(`IW`) does not clip the art, the art of later pages is drawn over the first page, and hatched and patterned fills are
-filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
+(`IW`) does not clip the art, and hatched and patterned fills are filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
 instructions is refused with "not an HP-GL file".
 
 ```json
@@ -14039,7 +14103,8 @@ the media: for a Graphtec or Roland GX machine this is its cutting width, which 
 loads, listed as `mediaLoad`; a job for one may give the loaded media's width, up to `mediaLoad` (484 mm for a
 CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
-the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
+the machine's panel), for a Graphtec machine its tool conditions (`conditions`, the count, numbered from 1), the
+`speeds` it takes in cm/s and its `acceleration` range, its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
@@ -14069,11 +14134,22 @@ past the widest media the machine loads is refused (for a Graphtec machine, the 
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
 (3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
-`toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
-only in the Silhouette ones: given in another language, or for a
-machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
-255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+`toolSpeed` and `toolForce` are set only in the GP-GL languages, `toolAcceleration` and `toolCondition` only in
+`"gpgl"`, and `bladeOffset` (mm, from 0 to 2; default 0.9) only in the Silhouette ones: given in another language, or
+for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range is
+refused too. Without a machine, a Silhouette language takes only the forces every machine of that generation
+takes: 1 to 33 for `"silhouetteLegacy"`, `"silhouetteCameo3"` and `"silhouetteCameo4"`. Other steps are from 1 to
+255 without a machine. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
+all, and `toolCondition` names the machine's tool condition to cut with (from 1 to the machine's `conditions`, or 1
+to 8 without a machine); the speed, force and acceleration given are set on that condition. A Graphtec machine takes
+its speed in cm/s and only the speeds its `speeds` lists, as each series' user manual gives them (for example the
+[CE7000 User Manual](https://mygraphtec.jp/site_download/manual/CE7000-UM-152-ENG.pdf), "Setting the speed", and the
+[CE8000 manual](https://mygraphtec.jp/site_download/manual/ce8000/HTML_ENG/ce8000_eng/CE8000-151-02-01.html), 2.10
+"Selecting Tool Condition"); with an acceleration and a speed that the machine replaces with values it works out
+itself (64 cm/s with acceleration 3 on the CE6000-60, CE7000-60, CE8000-40 and CE8000-60, and 65 cm/s or faster with
+acceleration 2 on the CE6000-120, CE7000-130, CE7000-160 and CE8000-130), the job is made with a warning. Left out,
+the tool condition, speed, force and acceleration are set on the machine's panel; a Silhouette job with a blade, not a
+pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
 the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
 `deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
 for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
@@ -14106,7 +14182,10 @@ moves follow the device definition the [DMPL article](https://en.wikipedia.org/w
 not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
-describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
+describes; the cutter's panel must be set to 0.1 mm steps; before the moves, `toolCondition` adds `J` with the
+condition, `toolSpeed` adds `!` with the speed, and `toolForce` with `toolAcceleration` adds `*` with the
+acceleration and the force, the last two followed by `,` and the condition when one is given; a Graphtec machine's
+speed in cm/s is written as 100 plus the cm/s, which the command list reads as cm/s), or the GP-GL
 dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
@@ -14130,7 +14209,7 @@ ranges, layout and order rules above are VectorCraft's own.
 ```
 
 File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
-`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`tool`, `toolCondition`, `toolSpeed`, `toolForce`, `toolAcceleration`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
 `positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
 row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
 dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
@@ -14140,7 +14219,9 @@ of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
 still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
-and media size last used with it. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
+and media size last used with it. A `ui.dialog.set` request keeps the tool settings it gives with the machine; send
+the machine and its tool settings in the same `fields` list, since a later request that chooses another machine before
+the dialog is next drawn loads that machine's settings over the ones an earlier request gave. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
 keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
 things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
 allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
@@ -14149,8 +14230,9 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or a vendor id a machine in `cut.machines`
-lists (Roland DG's 0B75, the CAMEO 5 Alpha line's 3844) connected when the dialog opened, each named by the
+`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
+`cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
+product id is in the table) connected when the dialog opened, each named by the
 product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows,
@@ -18850,7 +18932,9 @@ Tools:
   line has at most 4,096 points; past those limits it draws none. Once finding the crossings takes more than a
   twentieth of the work a release may do, or checking the line against the paths' segments takes more than 1,000,000
   box tests, the drag draws none until the next press. A click or a release still removes what it reaches. The tool
-  has no options. Its cursor is the Knife's (`Knife`): a knife whose blade's point is the hotspot.
+  has one option, `join` (on by default), which it sends with each run as `join`; the Control bar shows it as Join, and
+  a double-click on the tool opens it in Trim at Crossings Tool Options. It is kept with the preferences. Its cursor is
+  the Knife's (`Knife`): a knife whose blade's point is the hotspot.
 
 Commands:
 
@@ -19000,7 +19084,7 @@ Commands:
   one that `addon.pathtools.slideAnchor`, `extend` or `setAnchor` moves go with it, in the same undo step; an Extend Path
   that adds an anchor leaves the old end, and what shares it, where they are. Nothing else in the app changes. It is the
   `together` option of tool `sharedEdge`, off by default. → `{enabled}`.
-- `addon.pathtools.trim {at, tolerance?}`, `{rect}` or `{points}` removes stretches of paths. A stretch runs between two
+- `addon.pathtools.trim {at, tolerance?, join?}`, `{rect, join?}` or `{points, join?}` removes stretches of paths. A stretch runs between two
   neighboring places where the path is crossed, by another path or by itself, or from such a place to an open end.
   `at` ([x, y]) removes the stretch at that point of the nearest path within `tolerance` (0 to 100 pt, default 3; of
   paths equally near, the one on top), and a point where two stretches meet is on the one that starts there. `rect`
@@ -19011,9 +19095,16 @@ Commands:
   included; type, images and symbol instances take no part. In isolation mode only paths inside the isolated object
   are trimmed, and paths outside it still count as crossing. A path that ends on another, or within 0.001 pt of it, marks a place on the other. Paths that lie along each other do not cross there.
   Crossings are found on the paths' own outlines, without strokes, brushes or effects. A closed path that loses a
-  stretch becomes open. An open path that loses a middle stretch becomes two paths with its appearance, in its place in
-  the stacking order. A path that nothing crosses is removed whole, a compound path that loses its last member is
-  removed, and a live shape becomes a plain path. No anchor is added where a stretch that stays meets another. The
+  stretch becomes open. With `join` true, an open path of only one subpath that loses one middle stretch becomes two paths
+  with its appearance, in its place in the stacking order. A path that nothing crosses is removed whole, a compound path that loses its
+  last member is removed, and a live shape becomes a plain path. `join` (true or false, default true) says what happens to
+  the stretches a path keeps: with true, stretches left side by side stay one piece, and no anchor is added where a stretch
+  that stays meets another; with false, in a subpath that loses a stretch, each stretch that stays between two crossings
+  or between a crossing and an open end becomes a piece of its own, ending in an anchor at each crossing it was divided
+  at, a path of its own with the path's appearance, the first in the path's place in the stacking order and the others
+  just above it, or, for a path of several subpaths, a subpath of its own. A subpath that loses no stretch stays whole.
+  Omitting `join` or giving null keeps the default;
+  any other value is an error. The
   pieces of a selected path are selected, and anchors and segments direct-selected on a trimmed path are deselected;
   the rest of the selection stays as it was. One undo step, none when nothing is removed. Only a path that `at`,
   `rect` or `points` reaches is searched for crossings. The command is refused when such a path has more than 10,000

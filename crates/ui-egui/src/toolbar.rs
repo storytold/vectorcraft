@@ -644,7 +644,8 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
 }
 
 /// The active tool's options in the Control bar: Mirror & Cut's axis and the side it keeps, Puppet
-/// Warp's mesh and pins, the Circle tool's From Center (set through `tool.setOption`). The Artboard
+/// Warp's mesh and pins, the Circle tool's From Center, the Trim at Crossings Tool's Join (set
+/// through `tool.setOption`). The Artboard
 /// tool's options are drawn by [`crate::panels::artboards::control_bar`]. The bar's rows drop the
 /// controls that do not fit.
 pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -671,6 +672,9 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.tool_id() == vectorcraft_tools::circle::ID {
         return circle_options(app, ui);
     }
+    if app.session.tool_id() == vectorcraft_tools::addons::trim::ID {
+        return trim_options(app, ui);
+    }
     if app.session.tool_id() != "mirrorCut" {
         return;
     }
@@ -687,6 +691,16 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
         if let Some(value) = picked {
             app.run("tool.setOption", json!({ "key": key, "value": value })).ok();
         }
+    }
+}
+
+/// The Trim at Crossings Tool's Control bar: Join (the stretches a trimmed path keeps side by side
+/// stay one path), set through `tool.setOption`.
+fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let on = app.session.tool_options()["join"].as_bool().unwrap_or(true);
+    let picked = Checkbox::new(Bind::given(on)).label(tl!("Join")).id_salt("trimJoin").show(ui).value().copied();
+    if let Some(value) = picked.filter(|value| *value != on) {
+        app.run("tool.setOption", json!({ "key": "join", "value": value })).ok();
     }
 }
 

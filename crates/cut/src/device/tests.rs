@@ -1,5 +1,5 @@
 //! Tests for the ports a cut job is sent through, on what this computer has without a cutter: a
-//! file and a local socket.
+//! file, a local socket and, on Linux, a pseudo-terminal.
 
 use super::*;
 
@@ -8,12 +8,29 @@ fn one(address: &str) -> SocketAddr {
 }
 
 #[test]
-fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
-    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb).map(|(vendor, _)| vendor);
-    assert_eq!(alpha, Some(0x3844));
-    assert!(is_usb_cutter(0x3844));
-    assert!(is_usb_cutter(USB_VENDOR));
-    assert!(!is_usb_cutter(0x1234));
+fn a_usb_device_with_the_ids_of_a_machine_in_the_table_is_taken_as_a_cutter() {
+    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb);
+    assert_eq!(alpha, Some((0x3844, 0x0001)));
+    assert!(is_usb_cutter(0x3844, 0x0001));
+    assert!(is_usb_cutter(0x3844, 0x0002));
+    // Any device of Graphtec's vendor id is taken, listed or not.
+    assert!(is_usb_cutter(USB_VENDOR, 0x1137));
+    assert!(is_usb_cutter(USB_VENDOR, 0xffff));
+    assert!(!is_usb_cutter(0x1234, 0x0001));
+}
+
+#[test]
+fn a_usb_device_of_a_machine_vendor_with_an_unlisted_product_is_not_a_cutter() {
+    // A Roland DG or CAMEO 5 Alpha vendor id alone does not make a device a cutter: the
+    // maker's printers and scanners carry it too.
+    assert!(!is_usb_cutter(crate::ROLAND_USB_VENDOR, 0x0001));
+    assert!(!is_usb_cutter(0x3844, 0x0003));
+    // Every Roland machine in the table is still taken.
+    let roland: Vec<_> = crate::MACHINES.iter().filter_map(|m| m.usb).filter(|&(vendor, _)| vendor == crate::ROLAND_USB_VENDOR).collect();
+    assert!(!roland.is_empty());
+    for (vendor, product) in roland {
+        assert!(is_usb_cutter(vendor, product), "{vendor:04x}:{product:04x}");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
@@ -64,9 +81,9 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
 
 #[test]
 fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
-    assert!(is_usb_cutter(0x0b75));
-    assert!(is_usb_cutter(0x0b4d));
-    assert!(!is_usb_cutter(0x05ac));
+    assert!(is_usb_cutter(0x0b75, 0x017d));
+    assert!(is_usb_cutter(0x0b4d, 0x017d));
+    assert!(!is_usb_cutter(0x05ac, 0x017d));
     // A device that reports no product name takes the name of the machine with its ids.
     assert_eq!(usb_name(0x0b75, 0x017d, None), "Roland GX-24");
     assert_eq!(usb_name(0x0b75, 0x0163, Some("  ")), "Roland GX-640");
@@ -295,4 +312,41 @@ fn two_paths_that_lead_to_one_new_file_do_not_both_open_it() {
     let same = OpenOptions::new().write(true).open(&path).unwrap();
     assert_eq!(by_path.opened(&same).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_hard_link_to_a_file_in_use_is_refused() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
+    std::fs::write(&path, b"").unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    assert_eq!(path_identity(&path), path_identity(&hard));
+    assert!(path_identity(&path).is_some());
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let second = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(second, Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A serial port on a pseudo-terminal, as a cutter on a USB serial adapter shows up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
+    use serialport::SerialPort as _;
+
+    let (_cutter, terminal) = serialport::TTYPort::pair().unwrap();
+    let path = terminal.name().unwrap();
+    let mut port = Connection::Serial { path: path.clone(), baud: 9600 }.open().unwrap();
+    port.write_all(b"IN;").unwrap();
+    // After a chunk has gone out, another program still cannot open the port, and a send to it
+    // as a file waits for this one.
+    let other = OpenOptions::new().read(true).write(true).open(&path).map(drop).map_err(|e| e.raw_os_error());
+    assert_eq!(other, Err(Some(16)), "EBUSY");
+    assert_eq!(InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
+    port.close().unwrap();
+    drop(port);
+    let as_file = InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind());
+    assert_eq!(as_file, Ok(()));
 }

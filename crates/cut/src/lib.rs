@@ -51,7 +51,7 @@ mod tests;
 pub use collect::{Design, collect, ignored_appearance};
 pub use craft_plotter::gpgl::silhouette::Generation;
 pub use layout::{Layout, Origin};
-pub use machines::{MACHINES, Machine, ROLAND_USB_VENDOR, Tool, machine};
+pub use machines::{Conditions, MACHINES, Machine, ROLAND_USB_VENDOR, Tool, machine};
 pub use marks::{MarkSystem, Marks};
 pub use order::order;
 
@@ -79,6 +79,8 @@ pub const BLADE_OFFSET_MM: RangeInclusive<f64> = 0.0..=2.0;
 /// The tool speeds and forces taken without a machine, in the machine's own steps: what one byte of
 /// a cutter command holds.
 pub const STEPS: RangeInclusive<u32> = 1..=255;
+/// The tool conditions plain GP-GL selects without a machine: `J` takes 1 to 8.
+pub const GPGL_CONDITIONS: u8 = 8;
 /// How far a laid-out point may lie outside the media before the layout is refused, mm: what
 /// rounding leaves of a point placed on the edge.
 const EDGE_SLACK_MM: f64 = 1e-6;
@@ -130,12 +132,19 @@ pub struct Limits {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tooling {
     pub tool: Tool,
-    /// Speed in the machine's own steps; `None` leaves it to the machine's panel. Only the GP-GL
-    /// languages set it ([`Language::sets_speed`]).
+    /// Speed in the machine's own steps, cm/s for a machine with [`Conditions`]; `None` leaves it
+    /// to the machine's panel. Only the GP-GL languages set it ([`Language::sets_speed`]).
     pub speed: Option<u32>,
-    /// Force in the machine's own steps; `None` leaves it to the machine's panel. Only the
-    /// Silhouette dialect sets it ([`Language::sets_force`]).
+    /// Force in the machine's own steps; `None` leaves it to the machine's panel. Only the GP-GL
+    /// languages set it ([`Language::sets_force`]); plain GP-GL sets it with the acceleration.
     pub force: Option<u32>,
+    /// Acceleration in the machine's own steps; `None` leaves it to the machine's panel. Only plain
+    /// GP-GL sets it ([`Language::sets_acceleration`]), with the force.
+    pub acceleration: Option<u32>,
+    /// The machine's tool condition the job cuts with, from 1; `None` cuts with the one selected
+    /// on the machine. Only plain GP-GL selects one ([`Language::sets_condition`]), and the speed,
+    /// force and acceleration given are set on it.
+    pub condition: Option<u8>,
     /// Blade swivel offset, mm ([`BLADE_OFFSET_MM`]); `None` is craft-plotter's 0.9 mm. Only the
     /// Silhouette dialect sets it ([`Language::sets_blade_offset`]), and a pen has none.
     pub blade_offset_mm: Option<f64>,
@@ -147,7 +156,7 @@ pub struct Tooling {
 
 impl Default for Tooling {
     fn default() -> Self {
-        Self { tool: Tool::Blade, speed: None, force: None, blade_offset_mm: None, depth: None }
+        Self { tool: Tool::Blade, speed: None, force: None, acceleration: None, condition: None, blade_offset_mm: None, depth: None }
     }
 }
 
@@ -300,7 +309,17 @@ impl Language {
 
     /// Whether the program sets the tool's force.
     pub fn sets_force(self) -> bool {
-        matches!(self, Self::Silhouette(_))
+        matches!(self, Self::Gpgl | Self::Silhouette(_))
+    }
+
+    /// Whether the program sets the tool's acceleration: plain GP-GL sets it with the force.
+    pub fn sets_acceleration(self) -> bool {
+        matches!(self, Self::Gpgl)
+    }
+
+    /// Whether the program selects one of the machine's tool conditions.
+    pub fn sets_condition(self) -> bool {
+        matches!(self, Self::Gpgl)
     }
 
     /// Whether the program sets the blade offset.
@@ -323,6 +342,15 @@ pub struct Plan {
     pub language: Language,
     /// The machine has a second tool holder, so the Silhouette dialect selects holder 1.
     pub two_holders: bool,
+    /// The tooling the job was planned with: plain GP-GL writes its tool condition, speed, force
+    /// and acceleration before the moves.
+    pub tooling: Tooling,
+    /// The machine takes its speeds in cm/s ([`Conditions`]): plain GP-GL writes 100 plus the cm/s.
+    pub speed_in_cm_s: bool,
+    /// The job was planned for plain GP-GL, so its operations leave out the speed in `tooling`.
+    pub speed_in_tooling: bool,
+    /// The job was planned for a machine, so its forces are within that machine's range.
+    pub force_for_machine: bool,
     /// Media millimeters to document points, for the first copy: other copies map beside the art.
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
@@ -443,6 +471,10 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     let path_count = paths.len();
     check_toolpath_points(&paths, options)?;
     let tooling = &options.tooling;
+    warnings.extend(worked_out(options));
+    // Plain GP-GL writes the speed with the tool condition ([`gpgl_tool_commands`]), not as
+    // craft-plotter writes it.
+    let job_speed = if options.language == Language::Gpgl { None } else { tooling.speed };
     let job = craft_plotter::Job {
         operations: vec![craft_plotter::Operation {
             pen: tooling.tool.is_pen(),
@@ -451,7 +483,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
             settings: craft_plotter::ToolSettings {
                 passes: options.passes,
                 overcut_mm: options.overcut_mm,
-                speed: tooling.speed,
+                speed: job_speed,
                 force: tooling.force,
                 blade_offset_mm: tooling.blade_offset_mm.unwrap_or(craft_plotter::ToolSettings::default().blade_offset_mm),
                 depth: tooling.depth,
@@ -509,6 +541,10 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         job,
         language: options.language,
         two_holders: options.machine.is_some_and(|m| m.holders > 1),
+        tooling: *tooling,
+        speed_in_cm_s: options.machine.is_some_and(|m| m.conditions.is_some()),
+        speed_in_tooling: options.language == Language::Gpgl,
+        force_for_machine: options.machine.is_some(),
         to_document,
         toolpaths,
         travel,
@@ -580,13 +616,87 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
             let job = craft_plotter::Job { origin_down_mm: plan.y_up_origin_down_mm(), origin_right_mm: 0.0, ..plan.job.clone() };
             Ok((craft_plotter::dmpl::encode(&job)?, Vec::new()))
         }
-        Language::Gpgl => Ok((craft_plotter::gpgl::encode(&plan.job)?, Vec::new())),
+        Language::Gpgl => {
+            let mut program = craft_plotter::gpgl::encode(&plan.job)?;
+            program.commands.splice(0..0, gpgl_tool_commands(plan).into_iter().map(craft_plotter::Command::Raw));
+            Ok((program, Vec::new()))
+        }
         Language::Silhouette(generation) => {
             let (area_right_mm, area_down_mm) = silhouette_area(plan)?;
             let setup = silhouette::Setup { generation, two_holders: plan.two_holders, area_down_mm, area_right_mm, ..silhouette::Setup::default() };
-            Ok((silhouette::encode(&setup, &plan.job)?, Vec::new()))
+            // A plan made for plain GP-GL holds its speed in the tooling, not in the job. Operations
+            // with no speed of their own take it, when it is a speed every Silhouette machine of
+            // the generation accepts: a speed in cm/s, or one past that range, is refused.
+            let inherited = plan.tooling.speed.filter(|_| plan.speed_in_tooling && plan.job.operations.iter().any(|o| o.settings.speed.is_none()));
+            if let Some(speed) = inherited {
+                let top = MACHINES
+                    .iter()
+                    .filter(|m| m.languages.contains(&Language::Silhouette(generation)))
+                    .filter_map(|m| m.speed.as_ref().map(|r| *r.end()))
+                    .min()
+                    .unwrap_or(0);
+                if plan.speed_in_cm_s || !(1..=top).contains(&speed) {
+                    return Err(Error::Invalid(format!(
+                        "the speed {speed} was planned for {}: plan the job for {} or give each operation its speed",
+                        Language::Gpgl.name(),
+                        plan.language.name()
+                    )));
+                }
+            }
+            // A force planned for plain GP-GL, or planned without a machine, is refused when a
+            // Silhouette machine of the generation does not take it. A plan made for this dialect
+            // and a machine had its force checked against that machine's range when it was planned.
+            let strongest = silhouette_max_force(generation);
+            let mut carried =
+                plan.job.operations.iter().filter_map(|o| o.settings.force).filter(|_| plan.speed_in_tooling || !plan.force_for_machine);
+            if let Some(force) = carried.find(|f| !(1..=strongest).contains(f)) {
+                return Err(Error::Invalid(format!("the force {force} is outside 1 to {strongest}, the forces {} takes", plan.language.name())));
+            }
+            let job = if inherited.is_some() {
+                let mut job = plan.job.clone();
+                for operation in &mut job.operations {
+                    operation.settings.speed = operation.settings.speed.or(plan.tooling.speed);
+                }
+                std::borrow::Cow::Owned(job)
+            } else {
+                std::borrow::Cow::Borrowed(&plan.job)
+            };
+            Ok((silhouette::encode(&setup, &job)?, Vec::new()))
         }
     }
+}
+
+/// The commands plain GP-GL sets the tool up with before the moves, as the GP-GL command list
+/// gives them: `J` selects the tool condition, `!` sets the speed and `*` the acceleration and the
+/// force, the last two on the selected condition when one is given. A speed in cm/s is written as
+/// 100 plus the cm/s.
+fn gpgl_tool_commands(plan: &Plan) -> Vec<String> {
+    let t = &plan.tooling;
+    let on = t.condition.map_or_else(String::new, |n| format!(",{n}"));
+    let mut commands = Vec::new();
+    if let Some(n) = t.condition {
+        commands.push(format!("J{n}"));
+    }
+    if let Some(speed) = t.speed {
+        let l = if plan.speed_in_cm_s { speed + 100 } else { speed };
+        commands.push(format!("!{l}{on}"));
+    }
+    if let (Some(a), Some(f)) = (t.acceleration, t.force) {
+        commands.push(format!("*{a},{f}{on}"));
+    }
+    commands
+}
+
+/// The warning that the machine replaces the job's speed and acceleration with its own, when the
+/// job sets a pair that the machine works out for itself.
+fn worked_out(o: &Options) -> Option<String> {
+    let (m, t) = (o.machine?, &o.tooling);
+    let (from, acceleration) = m.conditions?.worked_out?;
+    let speed = t.speed.filter(|&s| s >= from && t.acceleration == Some(acceleration) && o.language.sets_acceleration())?;
+    Some(format!(
+        "the {} works out its own speed and acceleration for a speed of {speed} cm/s with acceleration {acceleration}, instead of the values set",
+        m.name
+    ))
 }
 
 /// The bytes of [`program`], and its warnings.
@@ -647,7 +757,9 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// outside the media. HP-GL and DMPL round `y` measured up from the bottom edge [`hpgl`] and the
 /// DMPL job use. Each coordinate is multiplied by the units to the millimeter and rounded, as the
 /// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
-/// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. A print-and-cut plan's
+/// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. CAMM-GL III
+/// compares the cut's rounded height with the media's top edge, both measured up from the cut's
+/// bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
 /// coordinates are rounded from the first mark, then placed on the page.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
@@ -667,8 +779,10 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
             Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
             None => (y0, y1),
         },
-        // CAMM-GL III always measures up from the cut's own bottom edge.
-        Language::Camm(_) => (y1 - q(y1 - y0), y1),
+        // CAMM-GL III always measures up from the cut's own bottom edge: the top fits when its
+        // rounded height is no more than the media's top edge rounded the same way, and the rounded
+        // height is checked against the media's length too.
+        Language::Camm(_) => (q(y1) - q(y1 - y0), y1.max(q(y1 - y0))),
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
     let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm());
@@ -770,6 +884,17 @@ fn check_options(o: &Options) -> Result<(), Error> {
     check_tooling(o)
 }
 
+/// The strongest force every Silhouette machine of `generation` takes, in its own steps: the range
+/// a force planned without a machine is held to.
+fn silhouette_max_force(generation: Generation) -> u32 {
+    MACHINES
+        .iter()
+        .filter(|m| m.languages.contains(&Language::Silhouette(generation)))
+        .filter_map(|m| m.force.as_ref().map(|r| *r.end()))
+        .min()
+        .unwrap_or(0)
+}
+
 /// An error when the tooling sets what the language does not, or what the machine leaves to its
 /// panel, or a value outside the range taken.
 fn check_tooling(o: &Options) -> Result<(), Error> {
@@ -797,12 +922,40 @@ fn check_tooling(o: &Options) -> Result<(), Error> {
             (None, None) => STEPS,
         };
         if !range.contains(&v) {
-            return Err(Error::Invalid(format!("the {what} must be from {} to {}", range.start(), range.end())));
+            return Err(Error::Invalid(format!("the {what} must be from {} to {}: {what} {v} was given", range.start(), range.end())));
         }
         Ok(())
     };
     steps(t.speed, "speed", language.sets_speed(), o.machine.and_then(|m| m.speed.as_ref()))?;
-    steps(t.force, "force", language.sets_force(), o.machine.and_then(|m| m.force.as_ref()))?;
+    let force_range = match (o.machine, language) {
+        (None, Language::Silhouette(generation)) => Some(1..=silhouette_max_force(generation)),
+        _ => o.machine.and_then(|m| m.force.clone()),
+    };
+    steps(t.force, "force", language.sets_force(), force_range.as_ref())?;
+    let conditions = o.machine.and_then(|m| m.conditions);
+    steps(t.acceleration, "acceleration", language.sets_acceleration(), conditions.map(|c| &c.acceleration))?;
+    if let (Some(c), Some(m), Some(speed)) = (conditions, o.machine, t.speed)
+        && !c.takes_speed(speed)
+    {
+        let speeds: Vec<String> = c.speeds.iter().map(u32::to_string).collect();
+        return Err(Error::Invalid(format!("the {} takes no speed of {speed} cm/s: it takes {} cm/s", m.name, speeds.join(", "))));
+    }
+    if language.sets_acceleration() && t.force.is_some() != t.acceleration.is_some() {
+        return Err(Error::Invalid(format!("{name} sets the force and the acceleration together: give both, or neither")));
+    }
+    if let Some(n) = t.condition {
+        if !language.sets_condition() {
+            return Err(Error::Invalid(format!("{name} selects no tool condition: select it on the machine's panel")));
+        }
+        let count = match (o.machine, conditions) {
+            (_, Some(c)) => c.count,
+            (Some(m), None) => return Err(Error::Invalid(format!("the {} has no tool conditions a program selects", m.name))),
+            (None, None) => GPGL_CONDITIONS,
+        };
+        if !(1..=count).contains(&n) {
+            return Err(Error::Invalid(format!("the tool condition must be from 1 to {count}")));
+        }
+    }
     if let Some(offset) = t.blade_offset_mm {
         if !language.sets_blade_offset() {
             return Err(Error::Invalid(format!("{name} sets no blade offset: set it on the machine's panel")));
