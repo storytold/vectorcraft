@@ -10,17 +10,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
-use serde_json::{Value, json};
+use craft_geom::{shapes, Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath};
+use serde_json::{json, Value};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
 
-use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
-use super::clipboard::Clipboard;
+use super::brushsym::{natural_size, normalize, place_xf, set_natural_size, Placement, CURRENT_SYMBOL};
 use super::clipboard::resources::SwatchChoices;
+use super::clipboard::Clipboard;
 use super::swatch::str_list;
-use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
+use super::swatchlib::{concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem, FileData, LibraryFile, LibraryInfo};
+use super::{always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req, CommandSpec, Result, Session};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -728,7 +728,6 @@ fn copy_options(src: &Document, from: &str, d: &mut Document, to: &str) {
     d.set_symbol_nine_slice(to, src.symbol_nine_slice(from));
     d.set_symbol_pixel_aligned(to, src.symbol_pixel_aligned(from));
 }
-
 
 /// Element Icons: fire, water, earth, air, light and dark marks for RPG/UI art (original, no 9-slice).
 fn element_icons() -> SymbolLibrary {
