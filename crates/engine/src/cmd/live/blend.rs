@@ -83,7 +83,12 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select at least two objects"));
     }
     let starts = starts_param(p, &roots)?;
-    let base = first_blend(&s.doc()?.doc, &roots);
+    let doc = &s.doc()?.doc;
+    // A start names one of the object's anchors, counted through its paths and subpaths.
+    if let Some((id, i)) = starts.iter().find(|(id, i)| doc.node(*id).is_some_and(|n| *i as usize >= vectorcraft_doc::blend::start_anchor_count(n))) {
+        return Err(bad(C, format!("start {i} is past the last anchor of object {}", id.0)));
+    }
+    let base = first_blend(doc, &roots);
     let defaults = s.prefs.blend_options.unwrap_or_default();
     // Create Spine applies to a new blend; one taking more keys keeps whether it has a spine.
     let create_spine = spine_mode_param(p, C, "createSpine", defaults.create_spine)?;

@@ -6,8 +6,11 @@
 //! widest media each one loads ([`Machine::media_load_mm`]), and the widest cut
 //! ([`Machine::media_width_mm`]) comes from Graphtec's specifications (CE7000 User Manual, Main
 //! Specifications, "Max. Cut Area"; CE6000 series datasheet, "Maximum cutting area"). The GCC rows
-//! take their cutting widths from GCC's product pages ([`crate::gcc`]). No row has been checked on
-//! the machine itself ([`Machine::verified`]).
+//! take their cutting widths from GCC's product pages ([`crate::gcc`]). The speed and force ranges
+//! of the CAMEO 5 line and the Portrait 3 and 4 follow the machine profiles of OpenCutter
+//! (<https://github.com/MortyNiners/opencutter>, `src/opencutter/machines/`), and the CAMEO 5 Alpha
+//! rows Silhouette America's specifications of each machine. No row has been checked on the machine
+//! itself ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
@@ -76,6 +79,17 @@ impl Tool {
     pub fn is_pen(self) -> bool {
         self == Self::Pen
     }
+
+    /// The blade depths a program may set for the tool, in the machine's own steps; `None`: the
+    /// machine does not set its depth. Only the AutoBlade's depth is set by the machine; the
+    /// deep-cut and Kraft blades, like the ratchet blade, are adjusted by hand
+    /// (<https://silhouetteamerica.freshdesk.com/support/solutions/articles/35000206321-blade-maintenance>).
+    pub fn depth(self) -> Option<RangeInclusive<u8>> {
+        match self {
+            Self::AutoBlade => Some(1..=10),
+            Self::Blade | Self::Ratchet | Self::DeepCut | Self::Kraft | Self::Rotary | Self::Punch | Self::Pen => None,
+        }
+    }
 }
 
 /// A machine a cut job can be set up for.
@@ -85,7 +99,8 @@ pub struct Machine {
     pub id: &'static str,
     /// The machine's name.
     pub name: &'static str,
-    /// The languages it reads; the first is the one a job uses when none is given.
+    /// The languages it reads; the first is the one a job uses when none is given. Empty: no
+    /// program is written for the machine yet, and a job for it is refused.
     pub languages: &'static [Language],
     /// The widest media it cuts across, mm; `None` when not published.
     pub media_width_mm: Option<f64>,
@@ -195,6 +210,7 @@ const fn silhouette(
     width: f64,
     length: f64,
     max_speed: u32,
+    max_force: u32,
     holders: u8,
     tools: &'static [Tool],
     product: u16,
@@ -207,7 +223,7 @@ const fn silhouette(
         media_load_mm: None,
         media_length_mm: Some(length),
         speed: Some(1..=max_speed),
-        force: Some(1..=33),
+        force: Some(1..=max_force),
         holders,
         tools,
         usb: Some((0x0b4d, product)),
@@ -216,8 +232,13 @@ const fn silhouette(
     }
 }
 
+/// The USB vendor id of the CAMEO 5 Alpha line, which differs from the other Silhouette machines'.
+const ALPHA_VENDOR: u16 = 0x3844;
+
+const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
+
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 44] = [
+pub static MACHINES: [Machine; 48] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
@@ -270,18 +291,44 @@ pub static MACHINES: [Machine; 44] = [
     graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 603.0, 712.0),
     graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1270.0, 1372.0),
     graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1524.0, 1626.0),
-    silhouette("silhouette-portrait", "Silhouette Portrait", LEGACY, 206.0, 3000.0, 10, 1, RATCHET_PEN, 0x1123),
-    silhouette("silhouette-portrait-2", "Silhouette Portrait 2", LEGACY, 203.0, 3000.0, 10, 1, AUTOBLADE_PEN, 0x1132),
-    silhouette("silhouette-portrait-3", "Silhouette Portrait 3", CAMEO4, 203.0, 18290.0, 30, 1, PORTRAIT3_TOOLS, 0x113a),
-    silhouette("silhouette-portrait-4", "Silhouette Portrait 4", CAMEO4, 216.0, 18290.0, 30, 1, PORTRAIT3_TOOLS, 0x113f),
-    silhouette("silhouette-cameo", "Silhouette CAMEO", LEGACY, 304.0, 3000.0, 10, 1, RATCHET_PEN, 0x1121),
-    silhouette("silhouette-cameo-2", "Silhouette CAMEO 2", LEGACY, 304.0, 3000.0, 10, 1, RATCHET_PEN, 0x112b),
-    silhouette("silhouette-cameo-3", "Silhouette CAMEO 3", CAMEO3, 304.8, 3000.0, 10, 2, CAMEO3_TOOLS, 0x112f),
-    silhouette("silhouette-cameo-4", "Silhouette CAMEO 4", CAMEO4, 304.8, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1137),
-    silhouette("silhouette-cameo-4-plus", "Silhouette CAMEO 4 Plus", CAMEO4, 372.0, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1138),
-    silhouette("silhouette-cameo-4-pro", "Silhouette CAMEO 4 Pro", CAMEO4, 600.0, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1139),
-    silhouette("silhouette-cameo-5", "Silhouette CAMEO 5", CAMEO4, 330.2, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1140),
-    silhouette("silhouette-cameo-5-plus", "Silhouette CAMEO 5 Plus", CAMEO4, 372.0, 3000.0, 30, 2, CAMEO4_TOOLS, 0x1141),
+    silhouette("silhouette-portrait", "Silhouette Portrait", LEGACY, 206.0, 3000.0, 10, 33, 1, RATCHET_PEN, 0x1123),
+    silhouette("silhouette-portrait-2", "Silhouette Portrait 2", LEGACY, 203.0, 3000.0, 10, 33, 1, AUTOBLADE_PEN, 0x1132),
+    silhouette("silhouette-portrait-3", "Silhouette Portrait 3", CAMEO4, 203.0, 18290.0, 10, 33, 1, PORTRAIT3_TOOLS, 0x113a),
+    silhouette("silhouette-portrait-4", "Silhouette Portrait 4", CAMEO4, 216.0, 18290.0, 10, 33, 1, PORTRAIT3_TOOLS, 0x113f),
+    silhouette("silhouette-cameo", "Silhouette CAMEO", LEGACY, 304.0, 3000.0, 10, 33, 1, RATCHET_PEN, 0x1121),
+    silhouette("silhouette-cameo-2", "Silhouette CAMEO 2", LEGACY, 304.0, 3000.0, 10, 33, 1, RATCHET_PEN, 0x112b),
+    silhouette("silhouette-cameo-3", "Silhouette CAMEO 3", CAMEO3, 304.8, 3000.0, 10, 33, 2, CAMEO3_TOOLS, 0x112f),
+    silhouette("silhouette-cameo-4", "Silhouette CAMEO 4", CAMEO4, 304.8, 3000.0, 30, 33, 2, CAMEO4_TOOLS, 0x1137),
+    silhouette("silhouette-cameo-4-plus", "Silhouette CAMEO 4 Plus", CAMEO4, 372.0, 3000.0, 30, 33, 2, CAMEO4_TOOLS, 0x1138),
+    silhouette("silhouette-cameo-4-pro", "Silhouette CAMEO 4 Pro", CAMEO4, 600.0, 3000.0, 30, 33, 2, CAMEO4_TOOLS, 0x1139),
+    silhouette("silhouette-cameo-5", "Silhouette CAMEO 5", CAMEO4, 330.2, 3000.0, 30, 40, 2, CAMEO4_TOOLS, 0x1140),
+    silhouette("silhouette-cameo-5-plus", "Silhouette CAMEO 5 Plus", CAMEO4, 372.0, 3000.0, 30, 40, 2, CAMEO4_TOOLS, 0x1141),
+    silhouette("silhouette-cameo-pro-mk2", "Silhouette CAMEO Pro MK-II", CAMEO4, 609.6, 3000.0, 30, 40, 2, CAMEO4_TOOLS, 0x1146),
+    Machine {
+        usb: Some((ALPHA_VENDOR, 0x0001)),
+        notes: ALPHA_NOTES,
+        ..silhouette("silhouette-cameo-5-alpha", "Silhouette CAMEO 5 Alpha", CAMEO4, 304.8, 4877.0, 30, 40, 2, CAMEO4_TOOLS, 0)
+    },
+    Machine {
+        usb: Some((ALPHA_VENDOR, 0x0002)),
+        notes: ALPHA_NOTES,
+        ..silhouette("silhouette-cameo-5-alpha-plus", "Silhouette CAMEO 5 Alpha Plus", CAMEO4, 370.8, 4877.0, 30, 40, 2, CAMEO4_TOOLS, 0)
+    },
+    Machine {
+        id: "silhouette-curio-2",
+        name: "Silhouette Curio 2",
+        languages: &[],
+        media_width_mm: None,
+        media_load_mm: None,
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 2,
+        tools: AUTOBLADE_PEN,
+        usb: Some((0x0b4d, 0x113d)),
+        verified: false,
+        notes: "Listed by its USB ids only. No program is written for the Curio 2 yet: how it takes its bed's work area, tool height and media thickness is not known.",
+    },
     gcc("gcc-expert-ii-24", "GCC Expert II 24", 600.0),
     gcc("gcc-expert-ii-24-lx", "GCC Expert II 24 LX", 600.0),
     gcc("gcc-expert-ii-52", "GCC Expert II 52", 1320.0),

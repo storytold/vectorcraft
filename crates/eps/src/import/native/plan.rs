@@ -61,7 +61,7 @@ pub(super) fn make_slots(
     to_doc: Affine,
     warn: &mut Vec<String>,
 ) -> Vec<Option<Made>> {
-    let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out) = (0, 0, false, false);
+    let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out, mut mojikumi_left_out) = (0, 0, false, false, false);
     let made = infos
         .iter()
         .enumerate()
@@ -71,6 +71,7 @@ pub(super) fn make_slots(
             let node = story.node(NodeId(0), info.frame, t, to_doc)?;
             tabs_left_out |= story.tabs_left_out();
             kinsoku_left_out |= story.kinsoku_sets_left_out();
+            mojikumi_left_out |= story.mojikumi_sets_left_out();
             let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind
                 && story.fit_first_line(text)
@@ -100,6 +101,9 @@ pub(super) fn make_slots(
     }
     if kinsoku_left_out {
         warn.push(crate::import::ate::KINSOKU_SETS_LEFT_OUT.into());
+    }
+    if mojikumi_left_out {
+        warn.push(crate::import::ate::MOJIKUMI_SETS_LEFT_OUT.into());
     }
     made
 }
