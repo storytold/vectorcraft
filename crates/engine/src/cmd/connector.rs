@@ -2,7 +2,7 @@ use craft_geom::{PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::connector::{Binding, Connector, Route};
-use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId};
+use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
@@ -95,7 +95,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
 /// anchor edit can detach one end; unrelated edits leave the connector's geometry alone.
-pub(crate) fn refresh(before: &Document, doc: &mut Document) {
+pub(crate) fn refresh(before: &Document, doc: &mut Document, selection: &Selection) {
     if !doc.connectors {
         return;
     }
@@ -113,11 +113,14 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) {
             return;
         };
         any = true;
-        if let Some([old_a, old_b]) = before.node(node.id).and_then(Node::path_data).and_then(ends) {
-            if a != old_a {
+        if let Some(old_path) = before.node(node.id).and_then(Node::path_data)
+            && let Some([old_a, old_b]) = ends(old_path)
+            && let Some(anchors) = selection.anchors.get(&node.id)
+        {
+            if a != old_a && anchors.contains(&(0, 0)) {
                 connector.start = None;
             }
-            if b != old_b {
+            if b != old_b && anchors.contains(&(0, old_path.subpaths[0].anchors.len() - 1)) {
                 connector.end = None;
             }
         }
