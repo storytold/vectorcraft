@@ -26,15 +26,12 @@ use crate::background::{self, Writer};
 /// or could not be: a later copy in another app changes it.
 type Held = Option<Vec<u8>>;
 
-/// Makes a flavour off the UI thread: `Ok(None)` when there is nothing from another app to paste
-/// (the clipboard holds the copy made here), and [`UNREADABLE`] when what another app copied can't
-/// be read.
+/// Makes a flavour off the UI thread. It returns `Ok(None)` when there is nothing from another
+/// app to paste and [`UNREADABLE`] when the system clipboard read fails.
 pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Result<Option<Flavour>, String> + Send>;
 
-/// Why a paste stops when another app's copy is on the clipboard but can't be read (a picture
-/// over the size limit or one that can't be decoded, a clipboard another app keeps busy). The
-/// internal clipboard is not pasted in its place.
-pub(crate) const UNREADABLE: &str = "the copied picture could not be read";
+/// The message Paste shows when the system clipboard read fails.
+pub(crate) const UNREADABLE: &str = "what was copied could not be read";
 
 /// [`UNREADABLE`], with the clipboard's own reason in the log.
 fn unreadable(why: impl std::fmt::Display) -> String {
@@ -593,8 +590,7 @@ impl VectorcraftApp {
     /// here: the work that makes its flavour comes back (a bitmap's decoding and the wait for the
     /// app that copied it run in it, [`Clipboard::try_read_later`]; text that names the picture is the
     /// flavour when the picture can't be made), and the internal clipboard is left as it is. When
-    /// another app's copy is on the clipboard but can't be read, nothing is pasted: the error says
-    /// so ([`UNREADABLE`]), and the internal clipboard is not pasted in its place.
+    /// the system clipboard read fails, Paste reports [`UNREADABLE`] and inserts nothing.
     pub(crate) fn adopt_system_clipboard_or_defer(&mut self, defer: bool) -> Result<Option<MakeFlavour>, String> {
         let pasted = self.clipboard_in.take();
         let center = self.view().map(|v| [v.center.x, v.center.y]);
@@ -658,8 +654,8 @@ impl VectorcraftApp {
 
     /// [`Self::read_system_flavour`] as the work that finishes the read off the UI thread. Only this
     /// thread may ask the clipboard, so the picture that text standing in for it gives way to is asked
-    /// for now, and the work picks between the two. [`UNREADABLE`], here or from the work, when what
-    /// another app copied can't be read.
+    /// for now, and the work picks between the two. A system clipboard read failure returns
+    /// [`UNREADABLE`] here or from the work.
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
         let Some(first) = self.clipboard.try_read_later(&PASTE_ORDER).map_err(unreadable)? else { return Ok(None) };
         let picture = self

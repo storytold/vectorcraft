@@ -371,7 +371,7 @@ fn a_pasted_bitmap_that_cant_be_read_off_the_ui_thread_reports_as_at_once() {
         match (text, converts, fails) {
             (Some(_), _, _) => assert!(matches!(pasted, Some(vectorcraft_doc::NodeKind::Text(_))), "the address is pasted as text"),
             (None, true, true) => {
-                assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the copied picture could not be read");
+                assert_eq!(app.ui.status, "Couldn't paste from the clipboard: what was copied could not be read");
                 let (doc, selection, undo, _) = state(&app);
                 assert!((doc, selection, undo) == before[1], "nothing is pasted and no undo step is recorded");
             }
