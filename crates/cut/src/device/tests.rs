@@ -8,6 +8,50 @@ fn one(address: &str) -> SocketAddr {
 }
 
 #[test]
+fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
+    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb).map(|(vendor, _)| vendor);
+    assert_eq!(alpha, Some(0x3844));
+    assert!(is_usb_cutter(0x3844));
+    assert!(is_usb_cutter(USB_VENDOR));
+    assert!(!is_usb_cutter(0x1234));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn endpoint(address: u8, bulk: bool, out: bool) -> UsbEndpoint {
+    UsbEndpoint { address, bulk, out }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_cutter_is_sent_to_through_its_first_bulk_endpoints() {
+    // An interrupt endpoint comes first, and a second bulk pair after the first.
+    let endpoints = [
+        endpoint(0x83, false, false),
+        endpoint(0x01, true, true),
+        endpoint(0x82, true, false),
+        endpoint(0x03, true, true),
+        endpoint(0x84, true, false),
+    ];
+    assert_eq!(bulk_pair(endpoints).unwrap(), (0x01, 0x82));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_device_without_a_bulk_endpoint_each_way_is_refused() {
+    let no_in = [endpoint(0x01, true, true), endpoint(0x81, false, false)];
+    assert_eq!(bulk_pair(no_in).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    let no_out = [endpoint(0x81, true, false), endpoint(0x02, false, true)];
+    assert_eq!(bulk_pair(no_out).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert!(bulk_pair([]).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_location_is_the_bus_and_the_address() {
+    assert_eq!(usb_location(3, 12), "3-12");
+}
+
+#[test]
 fn a_network_address_takes_the_raw_port_when_it_gives_none() {
     assert_eq!(socket_addresses("127.0.0.1").unwrap(), [one("127.0.0.1:9100")]);
     assert_eq!(socket_addresses(" 127.0.0.1:4000 ").unwrap(), [one("127.0.0.1:4000")]);
@@ -16,6 +60,27 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
     assert_eq!(socket_addresses("[::1]").unwrap(), [one("[::1]:9100")]);
     assert!(socket_addresses("").is_err());
     assert!(socket_addresses("127.0.0.1:port").is_err());
+}
+
+#[test]
+fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
+    assert!(is_usb_cutter(0x0b75));
+    assert!(is_usb_cutter(0x0b4d));
+    assert!(!is_usb_cutter(0x05ac));
+    // A device that reports no product name takes the name of the machine with its ids.
+    assert_eq!(usb_name(0x0b75, 0x017d, None), "Roland GX-24");
+    assert_eq!(usb_name(0x0b75, 0x0163, Some("  ")), "Roland GX-640");
+    assert_eq!(usb_name(0x0b75, 0x017d, Some("CAMM-1 GX-24")), "CAMM-1 GX-24");
+    assert_eq!(usb_name(0x0b75, 0x0001, None), "0b75:0001");
+}
+
+#[test]
+fn a_serial_port_has_time_to_send_a_whole_piece_at_its_speed() {
+    // 1,000 bytes at 300 bits per second, 8N1, take 33.3 s on the line.
+    let slow = drain_limit(crate::send::CHUNK_BYTES, 300);
+    assert!(slow >= WRITE_TIMEOUT + Duration::from_millis(33_334), "{slow:?}");
+    assert_eq!(drain_limit(0, 300), WRITE_TIMEOUT);
+    assert!(drain_limit(crate::send::CHUNK_BYTES, 115_200) < WRITE_TIMEOUT + Duration::from_millis(200));
 }
 
 #[test]
@@ -67,6 +132,17 @@ fn a_file_or_device_that_does_not_take_the_job_fails_instead_of_holding_the_send
     assert_eq!(stuck.err().map(|e| e.kind()), Some(io::ErrorKind::TimedOut));
     drop(release);
     assert_eq!(bounded(WRITE_TIMEOUT, || Ok(7)).unwrap(), 7);
+}
+
+#[test]
+fn a_serial_port_stays_taken_while_a_send_or_its_drain_holds_it() {
+    let path = std::env::temp_dir().join(format!("vectorcraft-cut-serial-taken-{}", std::process::id()));
+    let serial = || Connection::Serial { path: path.to_string_lossy().into_owned(), baud: 9600 }.open().map(drop).map_err(|e| e.kind());
+    // A drain that timed out holds the claim, so the port is refused before it is opened again.
+    let busy = Arc::new(InUse::claim(&path).unwrap());
+    assert_eq!(serial(), Err(io::ErrorKind::ResourceBusy));
+    drop(busy);
+    assert_ne!(serial(), Err(io::ErrorKind::ResourceBusy), "the claim ended with the drain");
 }
 
 #[test]
@@ -187,6 +263,21 @@ fn a_file_is_taken_by_every_path_that_leads_to_it() {
     std::fs::hard_link(&new, dir.join("new-hard.plt")).unwrap();
     assert_eq!(open(&dir.join("new-hard.plt")), Err(io::ErrorKind::ResourceBusy));
     drop(port);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn two_hard_links_to_one_file_do_not_both_open_it() {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-hard-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (path, hard) = (dir.join("job.plt"), dir.join("hard.plt"));
+    std::fs::write(&path, b"kept").unwrap();
+    std::fs::hard_link(&path, &hard).unwrap();
+    let port = Connection::File { path: path.clone() }.open().unwrap();
+    let other = Connection::File { path: hard.clone() }.open().map(drop).map_err(|e| e.kind());
+    assert_eq!(other, Err(io::ErrorKind::ResourceBusy));
+    drop(port);
+    assert_eq!(std::fs::read(&hard).unwrap(), b"kept");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

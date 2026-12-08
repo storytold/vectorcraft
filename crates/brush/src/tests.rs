@@ -99,6 +99,81 @@ fn closed_calligraphic_makes_a_ring() {
     assert!((area - expect).abs() / expect < 0.03, "{area} vs {expect}");
 }
 
+/// How `stroke` along `bp` with `brush`, a Calligraphic brush whose nib there is 6 pt at 45° with
+/// roundness 15%, differs from the area the nib covers, placed at 2,000 points of each of the
+/// path's segments: the points of every fifth nib's outline, its axes 0.1 pt shorter, that the
+/// stroke leaves unpainted, and the points of the stroke's outline outside every nib with its axes
+/// 0.1 pt longer.
+fn flat_nib_errors(bp: &BezPath, brush: &Brush, stroke: &StrokeLayer) -> (Vec<Point>, Vec<Point>) {
+    let out = stroke_pieces(&Document::new(1.0, 1.0), brush, bp, stroke);
+    let (u, a) = (Vec2::new(1.0, -1.0) / 2f64.sqrt(), 3.0);
+    let (v, b) = (Vec2::new(-u.y, u.x), 0.45);
+    let centers: Vec<Point> = bp.segments().flat_map(|seg| (0..=2000).map(move |j| kurbo::ParamCurve::eval(&seg, j as f64 / 2000.0))).collect();
+    let mut missed = vec![];
+    for c in centers.iter().step_by(5) {
+        for k in 0..32 {
+            let th = std::f64::consts::TAU * k as f64 / 32.0;
+            let q = *c + u * ((a - 0.1) * th.cos()) + v * ((b - 0.1) * th.sin());
+            if !out.iter().any(|n| covers(n, q)) {
+                missed.push(q);
+            }
+        }
+    }
+    let in_nib = |q: Point, c: Point| ((q - c).dot(u) / (a + 0.1)).powi(2) + ((q - c).dot(v) / (b + 0.1)).powi(2) <= 1.0;
+    let outside = points_of(&out).into_iter().filter(|q| !centers.iter().any(|c| in_nib(*q, *c))).collect();
+    (missed, outside)
+}
+
+fn s_curve() -> BezPath {
+    let mut bp = BezPath::new();
+    bp.move_to((100.0, 300.0));
+    bp.curve_to((130.0, 400.0), (215.0, 400.0), (253.0, 300.0));
+    bp.curve_to((290.0, 200.0), (370.0, 200.0), (407.0, 300.0));
+    bp
+}
+
+#[test]
+fn a_flat_nib_round_a_circle_follows_the_nib() {
+    let bp = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    let (missed, outside) = flat_nib_errors(&bp, &calli(45.0, 15.0, 6.0), &stroke(1.0));
+    assert!(missed.is_empty(), "the outline cuts into the nib at {missed:?}");
+    assert!(outside.is_empty(), "the outline leaves the nib at {outside:?}");
+}
+
+#[test]
+fn a_flat_nib_along_an_s_curve_follows_the_nib() {
+    let (missed, outside) = flat_nib_errors(&s_curve(), &calli(45.0, 15.0, 6.0), &stroke(1.0));
+    assert!(missed.is_empty(), "the outline cuts into the nib at {missed:?}");
+    assert!(outside.is_empty(), "the outline leaves the nib at {outside:?}");
+}
+
+#[test]
+fn a_pen_driven_flat_nib_along_an_s_curve_follows_the_nib() {
+    // The size follows the pen, from 4 to 8 pt; the pen presses halfway, so the nib is 6 pt.
+    let c = Calligraphic {
+        angle: 45.0,
+        roundness: 15.0,
+        size: 6.0,
+        variation: [0.0, 0.0, 2.0],
+        modes: Some([Variation::Fixed, Variation::Fixed, Variation::Pressure]),
+    };
+    let brush = Brush { name: "c".into(), kind: BrushKind::Calligraphic(c) };
+    let s = StrokeLayer { pressure: Some(vectorcraft_doc::PressureProfile { points: vec![(0.0, 0.5), (1.0, 0.5)] }), ..stroke(1.0) };
+    let (missed, outside) = flat_nib_errors(&s_curve(), &brush, &s);
+    assert!(missed.is_empty(), "the outline cuts into the nib at {missed:?}");
+    assert!(outside.is_empty(), "the outline leaves the nib at {outside:?}");
+}
+
+#[test]
+fn a_round_nib_round_a_circle_takes_no_extra_points() {
+    let bp = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &calli(0.0, 100.0, 6.0), &bp, &stroke(1.0));
+    let anchors: usize = out[0].path_data().unwrap().subpaths.iter().map(|sp| sp.anchors.len()).sum();
+    let track = &crate::track::tracks(&bp, tolerance(6.0))[0];
+    // One point on each side of the ring for each vertex of the flattened circle.
+    assert_eq!(anchors, 2 * track.verts.len());
+}
+
 fn art_brush(art: Node, scale: ArtScale) -> Brush {
     Brush { name: "a".into(), kind: BrushKind::Art(ArtBrush { art, scale, colorization: Colorization::None, ..Default::default() }) }
 }

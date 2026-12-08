@@ -1,9 +1,9 @@
 //! File › Cut…: sets up a vinyl cutter or pen plotter job for the selected paths and shows its
 //! toolpaths on the media as the fields change.
 //!
-//! Fields: `machine` (a `cut.machines` id), `language`, `tool`, `toolSpeed`, `toolForce` and
-//! `bladeOffset` (each shown only where the machine's language sets it; unset, the machine's panel
-//! sets it), `passes`, `overcut` (mm), `origin` (`corner` | `center`), `positionX` and `positionY`
+//! Fields: `machine` (a `cut.machines` id), `language`, `tool`, `toolSpeed`, `toolForce`,
+//! `bladeOffset` and `toolDepth` (each shown only where the machine's language sets it, the depth
+//! only for a tool with a depth range; unset, the machine sets it), `passes`, `overcut` (mm), `origin` (`corner` | `center`), `positionX` and `positionY`
 //! (mm from the media's top-left corner), `scale` (%), `rotation` (degrees), `mirrorHorizontal`,
 //! `mirrorVertical`, `copies`, `columns` (unset: one row), `spacing` (mm), `mediaWidth` and
 //! `mediaLength` (mm; unset: the machine's), and `path` (set by automation: the file OK writes
@@ -79,7 +79,8 @@ const TRANSCRIPT: &str = "__transcript";
 const PATH: &str = "path";
 
 /// The fields each machine keeps for itself in the preferences.
-const TOOL_KEYS: [&str; 9] = ["language", "tool", "toolSpeed", "toolForce", "bladeOffset", "passes", "overcut", "mediaWidth", "mediaLength"];
+const TOOL_KEYS: [&str; 10] =
+    ["language", "tool", "toolSpeed", "toolForce", "bladeOffset", "toolDepth", "passes", "overcut", "mediaWidth", "mediaLength"];
 
 /// The program lines the dialog shows of a Dry Run.
 const SHOWN_LINES: usize = 500;
@@ -127,6 +128,7 @@ struct LanguageRow {
     speed: bool,
     force: bool,
     blade_offset: bool,
+    depth: bool,
 }
 
 /// What `cut.machines` lists, read once when the dialog opens.
@@ -136,6 +138,8 @@ struct Catalog {
     languages: Vec<LanguageRow>,
     /// Tool ids and names.
     tools: Vec<(String, String)>,
+    /// Tool ids and the blade depths each takes, for the tools whose depth the machine sets.
+    depths: Vec<(String, (f64, f64))>,
     /// The USB cutters connected when the dialog opened: location and name.
     #[cfg(not(target_arch = "wasm32"))]
     usb: Vec<(String, String)>,
@@ -174,11 +178,23 @@ impl Catalog {
                     speed: l["setsSpeed"].as_bool().unwrap_or(false),
                     force: l["setsForce"].as_bool().unwrap_or(false),
                     blade_offset: l["setsBladeOffset"].as_bool().unwrap_or(false),
+                    depth: l["setsDepth"].as_bool().unwrap_or(false),
                 })
                 .collect(),
             tools: rows("tools").iter().map(|t| (text(t, "id"), text(t, "name"))).collect(),
+            depths: rows("tools").iter().filter_map(|t| Some((text(t, "id"), range(&t["depth"])?))).collect(),
             ..Self::default()
         }
+    }
+
+    /// The blade depths the tool `fields` choose takes in `language`; `None` when the program sets
+    /// no depth for it.
+    fn depth(&self, machine: &MachineRow, language: &LanguageRow, fields: &DialogFields) -> Option<(f64, f64)> {
+        let tool = chosen_tool(machine, fields)?;
+        if !language.depth {
+            return None;
+        }
+        self.depths.iter().find(|(id, _)| id == tool).map(|(_, r)| *r)
     }
 
     /// Adds the USB cutters and serial ports connected now. A listing the system refuses lists
@@ -214,6 +230,11 @@ impl Catalog {
     fn pen(&self, fields: &DialogFields) -> bool {
         fields.text("tool") == Some("pen")
     }
+}
+
+/// The tool `fields` choose when `machine` holds it, else the machine's first.
+fn chosen_tool<'a>(machine: &'a MachineRow, fields: &'a DialogFields) -> Option<&'a str> {
+    fields.text("tool").filter(|t| machine.tools.iter().any(|m| m == t)).or(machine.tools.first().map(String::as_str))
 }
 
 /// What a preview or a Dry Run is made from: the params, the document's identity and the selection.
@@ -304,6 +325,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
     let languages: Vec<(String, String)> = catalog.languages.iter().map(|l| (l.id.clone(), l.name.clone())).collect();
     let speed = machine.speed.filter(|_| language.speed);
     let force = machine.force.filter(|_| language.force);
+    let depth = catalog.depth(&machine, &language, fields);
     let pen = catalog.pen(fields);
     let shown_preview = Arc::clone(catalog);
     let mut rows = vec![
@@ -317,6 +339,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         optional("toolSpeed", tl!("Speed:"), speed.unwrap_or((1.0, 255.0)), speed.map_or(1.0, |r| r.0), 0).shown(speed.is_some()),
         optional("toolForce", tl!("Force:"), force.unwrap_or((1.0, 255.0)), force.map_or(1.0, |r| r.0), 0).shown(force.is_some()),
         optional("bladeOffset", tl!("Blade Offset (mm):"), (0.0, 2.0), 0.9, 2).shown(language.blade_offset && !pen),
+        optional("toolDepth", tl!("Blade Depth:"), depth.unwrap_or((1.0, 10.0)), depth.map_or(1.0, |r| r.0), 0).shown(depth.is_some()),
         Param::new("passes", tl!("Passes:"), ParamKind::int(Some(1), Some(10), 1)),
         number("overcut", tl!("Overcut (mm):"), 0.0, (0.0, 2.0), 2),
         Param::section(tl!("Layout")),
@@ -324,6 +347,8 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
         number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2).tooltip(if language.id == "hpgl" {
             tl!("Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.")
+        } else if language.id.starts_with("camm") {
+            tl!("Y places the cut down from the media's top edge. CAMM-GL III writes Y up from the cut's bottom edge, so Y does not move the cut in the file: the cut starts at the origin set on the machine.")
         } else {
             tl!("Distance from the media's top edge.")
         }),
@@ -350,22 +375,32 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
 /// The rows that say where Send sends the job, each shown for its kind of connection.
 #[cfg(not(target_arch = "wasm32"))]
 fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
-    let kind = fields.text("connection").unwrap_or("usb");
+    let kind = connection_kind(fields);
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("First Cutter Found").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
+    let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
+    let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
     vec![
         Param::section(tl!("Connection")),
         choice_param(
             "connection",
             tl!("Connection:"),
-            [("usb", "USB"), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")],
+            kinds.into_iter().filter(|(id, _)| vectorcraft_cut::device::USB || kind == "usb" || *id != "usb"),
         ),
-        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string()))).shown(kind == "usb"),
+        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string())))
+            .shown(kind == "usb" && vectorcraft_cut::device::USB),
         Param::new("serialPort", tl!("Serial Port:"), ParamKind::text(catalog.serial.clone().unwrap_or_default())).shown(kind == "serial"),
         Param::new("baud", tl!("Speed (bits per second):"), ParamKind::int(Some(300), Some(921_600), DEFAULT_BAUD)).shown(kind == "serial"),
         Param::new("address", tl!("Address:"), ParamKind::text("")).shown(kind == "network"),
         Param::new("devicePath", tl!("File or Device:"), ParamKind::text("")).shown(kind == "file"),
     ]
+}
+
+/// The kind of connection `fields` choose. When they choose none, it is `usb`, or `serial` in a build
+/// without USB support ([`vectorcraft_cut::device::USB`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_kind(fields: &DialogFields) -> &str {
+    fields.text("connection").unwrap_or(if vectorcraft_cut::device::USB { "usb" } else { "serial" })
 }
 
 /// The web build sends nothing, so it has no Connection rows.
@@ -379,7 +414,9 @@ fn connection_rows(_: &Catalog, _: &DialogFields) -> Vec<Param> {
 fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
     use vectorcraft_cut::device::{BAUDS, Connection};
     let text = |key: &str| fields.text(key).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    match fields.text("connection").unwrap_or("usb") {
+    match connection_kind(fields) {
+        // A saved choice of USB, in a build without it, until another connection is chosen.
+        "usb" if !vectorcraft_cut::device::USB => Err("USB cutters are not available on this system: choose another connection".to_string()),
         "usb" => Ok(Connection::Usb { location: text("usbDevice").filter(|at| at != FIRST_CUTTER) }),
         "serial" => {
             let path = text("serialPort").ok_or("enter the serial port the cutter is on")?;
@@ -403,16 +440,24 @@ fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connecti
 fn params(catalog: &Catalog, fields: &DialogFields) -> Value {
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
     let language = catalog.language(&machine, fields).cloned().unwrap_or_default();
-    let tool = fields.text("tool").filter(|t| machine.tools.iter().any(|m| m == t)).or(machine.tools.first().map(String::as_str));
+    let tool = chosen_tool(&machine, fields);
+    let depth = catalog.depth(&machine, &language, fields);
     let mut p = Map::new();
     p.insert("machine".into(), json!(machine.id));
-    p.insert("language".into(), json!(language.id));
+    // A machine with no language: `cut.preview` refuses the job and says why.
+    if !language.id.is_empty() {
+        p.insert("language".into(), json!(language.id));
+    }
     if let Some(tool) = tool {
         p.insert("tool".into(), json!(tool));
     }
     let whole = |k: &str| fields.number(k).map(|n| json!(n.round() as i64));
-    let shown =
-        [("toolSpeed", language.speed && machine.speed.is_some()), ("toolForce", language.force && machine.force.is_some()), ("columns", true)];
+    let shown = [
+        ("toolSpeed", language.speed && machine.speed.is_some()),
+        ("toolForce", language.force && machine.force.is_some()),
+        ("toolDepth", depth.is_some()),
+        ("columns", true),
+    ];
     for (key, on) in shown {
         if let Some(v) = whole(key).filter(|_| on) {
             p.insert(key.into(), v);
@@ -476,6 +521,11 @@ fn preset(app: &VectorcraftApp, catalog: &Catalog, machine: &str) -> Map<String,
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("no document".into());
+    }
+    // Cut is open with a send running: it stays open as it is, so the send keeps its progress and
+    // its result.
+    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        return Ok(Value::Null);
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
     let catalog = Catalog::read(&reply);
@@ -784,9 +834,11 @@ fn tools_of(fields: &DialogFields) -> DialogFields {
 }
 
 /// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
-/// open dialog, and whether one was. A tool setting changed since the last call, in the same
-/// request as the machine, is kept.
+/// open dialog, and whether one was. A tool setting changed since the last call, or set by a
+/// request since then to the value it already had, in the same request as the machine, is kept.
 fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
+    let named = app.dialogs().and_then(|d| d.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_named())));
+    let named = named.unwrap_or_default();
     let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
@@ -797,7 +849,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
         let probe = DialogFields::from_pairs([("machine", id.as_str())]);
         let loaded = form::fields_of(&rows(&catalog, &probe), &json);
         for key in TOOL_KEYS {
-            if out.get(key) != open.tools.get(key) {
+            if out.get(key) != open.tools.get(key) || named.iter().any(|n| n == key) {
                 continue;
             }
             let value = loaded.get(key).cloned();
@@ -823,6 +875,16 @@ fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields 
     match synced(app, fields) {
         (fields, true) => fields_of(app).unwrap_or(fields),
         (fields, false) => fields,
+    }
+}
+
+/// Before each `ui.dialog.set`: loads the tool settings of a machine that earlier requests chose, so the fields the
+/// next request names are judged against that request alone.
+pub(crate) fn sync(app: &mut VectorcraftApp) {
+    if app.cut_dialog.is_some()
+        && let Some(fields) = fields_of(app)
+    {
+        sync_machine(app, fields);
     }
 }
 

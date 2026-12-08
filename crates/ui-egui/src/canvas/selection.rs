@@ -15,7 +15,7 @@ use craft::draw::ui::{
 };
 use craft::theme::Srgba;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
-use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, path_runs};
+use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
 use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
@@ -52,7 +52,7 @@ pub(super) struct Outlined {
     pub color: Color32,
     /// The outlines, in document units.
     pub paths: Vec<BezPath>,
-    /// The key object's outline, drawn after the paths at the medium stroke.
+    /// The key object's outline, drawn after the paths at the heavy stroke.
     pub key: Option<BezPath>,
     /// [`outline_revision`] of `paths`, `key` and `color`.
     pub revision: u64,
@@ -297,6 +297,9 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
+    // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
+    // segment's.
+    out.options.thickness = Some(0.0);
     if hidden(app) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
@@ -575,7 +578,7 @@ struct DotsStyle {
     /// The side of a selected anchor's square.
     side: f32,
     /// The width of the key anchor's frame.
-    medium: f32,
+    heavy: f32,
 }
 
 /// The dots of the selection, painted over the canvas: no pointer, key or accessibility node.
@@ -598,7 +601,7 @@ impl Component for SelectionDots<'_> {
     type Output = Response;
 
     fn style(cx: &StyleCx<'_>, _: SelectionDotsStyleKey) -> DotsStyle {
-        DotsStyle { metrics: Metrics::new(), side: cx.tokens.size.handle.sm, medium: cx.tokens.stroke.medium }
+        DotsStyle { metrics: Metrics::new(), side: cx.tokens.size.handle.sm, heavy: cx.tokens.stroke.heavy }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
@@ -622,7 +625,7 @@ impl Component for SelectionDots<'_> {
             let key = side + KEY_ANCHOR_GROW;
             painter.painter.add(Shape::rect_filled(square(at, key), 0.0, color));
             let frame = square(at, key + 2.0 * KEY_ANCHOR_GAP);
-            painter.painter.add(Shape::rect_stroke(frame, 0.0, Stroke::new(style.medium, color), StrokeKind::Outside));
+            painter.painter.add(Shape::rect_stroke(frame, 0.0, Stroke::new(style.heavy, color), StrokeKind::Outside));
         }
     }
 
@@ -1116,8 +1119,10 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     }
 }
 
-/// Strokes the run `points`, closed or open, on its centre line.
+/// Strokes the run `points`, closed or open, on its centre line. A closed run with a corner sharper than the miter
+/// limit is stroked open, as `BezierOverlay` strokes it ([`line_run`]), so the corner draws no spike.
 fn stroke_line(out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, stroke: Stroke) {
+    let (points, closed) = line_run(points, closed);
     if closed {
         if stroke.is_empty() {
             return;
