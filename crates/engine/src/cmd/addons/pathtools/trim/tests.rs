@@ -593,25 +593,49 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
     s.select_tool("trimAtCrossings", view).unwrap();
     assert_eq!(s.tool_id(), "trimAtCrossings");
     let n = steps(&s);
-    // A drag over the middle of both lines across: nothing changes until the release.
-    s.pointer(&PointerEvent::new(PointerKind::Down, 140.0, 90.0), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0, 130.0), view).unwrap();
+    let ev = |kind, x, y| PointerEvent::new(kind, x, y);
+    let alt = Mods { alt: true, ..Mods::default() };
+    // A freehand drag down through the middle of the first line across and then right through the
+    // right upright, between the two lines across: nothing changes until the release.
+    s.pointer(&ev(PointerKind::Down, 150.0, 90.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 150.0, 110.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 250.0, 110.0), view).unwrap();
     assert!(near(ends(&s, h).1, 300.0, 100.0));
-    s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 130.0), view).unwrap();
-    assert!(near(ends(&s, h).1, 100.0, 100.0) && near(ends(&s, h2).1, 100.0, 120.0));
+    s.pointer(&ev(PointerKind::Up, 250.0, 110.0), view).unwrap();
     assert_eq!(steps(&s), n + 1, "one undo step for the drag");
+    // The two stretches it crossed are gone. The line's box also touches the first line's right
+    // end and the upright's top, which stay.
+    let pieces: Vec<(Point, Point)> = stack(&s).into_iter().map(|id| ends(&s, id)).collect();
+    let has = |a: (f64, f64), b: (f64, f64)| pieces.iter().any(|(p, q)| near(*p, a.0, a.1) && near(*q, b.0, b.1));
+    assert!(has((0.0, 100.0), (100.0, 100.0)) && has((200.0, 100.0), (300.0, 100.0)), "{pieces:?}");
+    assert!(has((200.0, 50.0), (200.0, 100.0)) && has((200.0, 120.0), (200.0, 150.0)), "{pieces:?}");
+    assert!(!has((100.0, 100.0), (200.0, 100.0)) && !has((200.0, 100.0), (200.0, 120.0)), "{pieces:?}");
+    assert!(near(ends(&s, h2).1, 300.0, 120.0) && near(ends(&s, v1).0, 100.0, 50.0));
+    // A drag that crosses nothing removes nothing and leaves no undo step.
+    let before = s.doc().unwrap().doc.clone();
+    s.pointer(&ev(PointerKind::Down, 250.0, 200.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 280.0, 240.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 280.0, 240.0), view).unwrap();
+    assert_eq!(steps(&s), n + 1);
+    assert!(*s.doc().unwrap().doc == *before);
     // Escape during a drag: the release removes nothing.
-    s.pointer(&PointerEvent::new(PointerKind::Down, 90.0, 40.0), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Drag, 110.0, 60.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Down, 90.0, 40.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 110.0, 60.0), view).unwrap();
     s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Up, 110.0, 60.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 110.0, 60.0), view).unwrap();
     assert_eq!(steps(&s), n + 1);
     assert!(near(ends(&s, v1).0, 100.0, 50.0));
-    // A click on the upright's top stretch removes it.
-    s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 70.0), view).unwrap();
-    s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 70.0), view).unwrap();
-    assert!(near(ends(&s, v1).0, 100.0, 100.0));
+    // An Alt-drag removes what its rectangle touches: the second line across, between the uprights.
+    s.pointer(&ev(PointerKind::Down, 140.0, 115.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 160.0, 125.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 160.0, 125.0).with_mods(alt), view).unwrap();
+    assert!(near(ends(&s, h2).1, 100.0, 120.0));
     assert_eq!(steps(&s), n + 2);
+    // A click on the upright's top stretch removes it.
+    s.pointer(&ev(PointerKind::Down, 100.0, 70.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Up, 100.0, 70.0), view).unwrap();
+    assert!(near(ends(&s, v1).0, 100.0, 100.0));
+    assert_eq!(steps(&s), n + 3);
 }
 
 /// The ends of each red path the tool shows.
@@ -720,20 +744,20 @@ fn what_the_tool_shows_before_a_click_or_a_release_is_what_the_command_removes()
             s.pointer(&ev(PointerKind::Up, x, y), view).unwrap();
         });
     }
-    // A rectangle over the ellipse's left side and the line.
+    // An Alt rectangle over the ellipse's left side and the line.
     let mut s = setup();
-    s.pointer(&ev(PointerKind::Down, 90.0, 90.0), view).unwrap();
-    s.pointer(&ev(PointerKind::Drag, 120.0, 110.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Down, 90.0, 90.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 120.0, 110.0).with_mods(alt), view).unwrap();
     removes_what_was_shown(&mut s, view, &|s| {
-        s.pointer(&ev(PointerKind::Up, 120.0, 110.0), view).unwrap();
+        s.pointer(&ev(PointerKind::Up, 120.0, 110.0).with_mods(alt), view).unwrap();
     });
-    // An Alt line through the ellipse's bottom and the Z's tail.
+    // A freehand line through the ellipse's bottom and the Z's tail.
     let mut s = setup();
-    s.pointer(&ev(PointerKind::Down, 200.0, 140.0).with_mods(alt), view).unwrap();
-    s.pointer(&ev(PointerKind::Drag, 200.0, 170.0).with_mods(alt), view).unwrap();
-    s.pointer(&ev(PointerKind::Drag, 10.0, 250.0).with_mods(alt), view).unwrap();
+    s.pointer(&ev(PointerKind::Down, 200.0, 140.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 200.0, 170.0), view).unwrap();
+    s.pointer(&ev(PointerKind::Drag, 10.0, 250.0), view).unwrap();
     removes_what_was_shown(&mut s, view, &|s| {
-        s.pointer(&ev(PointerKind::Up, 10.0, 250.0).with_mods(alt), view).unwrap();
+        s.pointer(&ev(PointerKind::Up, 10.0, 250.0), view).unwrap();
     });
 }
 
