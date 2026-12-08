@@ -3508,6 +3508,7 @@ fn long_pattern_names_are_written_cut_to_31_bytes() {
     assert_eq!(defined, want);
     assert_eq!(art, want);
     assert_eq!(palette, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the five names
     assert!(defined.iter().all(|n| n.len() <= writer::MAX_NAME), "{defined:?}");
     let back = read_back(&doc);
     let fills: Vec<String> = back.layers[0]
@@ -3520,6 +3521,7 @@ fn long_pattern_names_are_written_cut_to_31_bytes() {
         })
         .collect();
     assert_eq!(fills, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the five fills
     assert!(fills.iter().all(|f| back.pattern(f).is_some_and(|p| !p.art.is_empty())), "{fills:?}");
 }
 
@@ -3540,6 +3542,7 @@ fn cut_pattern_names_are_numbered_past_names_in_use() {
     assert_eq!(defined, want);
     assert_eq!(art, want);
     assert_eq!(palette, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the four names
     assert!(defined.iter().all(|n| n.len() <= writer::MAX_NAME), "{defined:?}");
 }
 
