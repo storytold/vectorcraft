@@ -39,6 +39,7 @@ struct Scene {
     app: VectorcraftApp,
     ctx: egui::Context,
     time: f64,
+    screen_width: f32,
     nodes: Vec<Node>,
     node_ids: Vec<u64>,
     focused: Option<(Role, String)>,
@@ -56,7 +57,7 @@ impl Scene {
         ctx.enable_accesskit();
         embed::install(&ctx, craft::ui::testing::install_spec(), &vectorcraft_ui_egui::ui_fonts()).unwrap();
         app.adopt_context(&ctx);
-        let mut s = Self { app, ctx, time: 0.0, nodes: vec![], node_ids: vec![], focused: None };
+        let mut s = Self { app, ctx, time: 0.0, screen_width: 1440.0, nodes: vec![], node_ids: vec![], focused: None };
         s.settle();
         s.app.take_prefs_changed();
         s
@@ -67,7 +68,7 @@ impl Scene {
         let mut raw = RawInput {
             events,
             time: Some(self.time),
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1000.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.screen_width, 1000.0))),
             focused: true,
             ..Default::default()
         };
@@ -383,6 +384,8 @@ fn stroke_edge_preferences_painted_smart_guides_checkbox_is_draft_until_ok() {
 fn stroke_edge_preferences_control_bar_snapping_click_and_preferences_share_the_value() {
     let _language = Language::english();
     let mut s = Scene::new();
+    // Give the full Control bar room for Snapping, which it omits at narrower widths.
+    s.screen_width = 2400.0;
     s.app.run("window.control", json!({})).unwrap();
     assert!(s.app.ui.control_bar, "Window > Control shows the normally hidden bar");
     s.settle();
