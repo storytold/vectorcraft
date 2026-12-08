@@ -621,6 +621,10 @@ impl Renderer {
             | NodeKind::Intertwine { .. }
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
+                let type_outer = self.outline_type_ids.len();
+                if f.opts.outline {
+                    crate::fx::live_type_ids(f.symbols, a, &mut Default::default(), &mut self.outline_type_ids);
+                }
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
@@ -635,6 +639,7 @@ impl Renderer {
                     }
                 }
                 self.made_again = outer;
+                self.outline_type_ids.truncate(type_outer);
             }
             _ => {}
         }

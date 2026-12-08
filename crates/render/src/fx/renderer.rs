@@ -455,7 +455,7 @@ impl Renderer {
             return;
         }
         if f.opts.outline {
-            self.hairline(ctx, f, g, [0, 0, 0, 255]);
+            self.outline_shape(ctx, f, g, rule);
             return;
         }
         let gctx = GeomContext { doc: Some(f.symbols.document()), ..GeomContext::of(paints) };
@@ -487,6 +487,13 @@ impl Renderer {
             let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
+        } else if f.opts.outline {
+            // In Outline view, the glyph outlines that effects make of the live type in `a` draw
+            // filled, as the type does ([`Self::draw_node`]).
+            let outer = self.outline_type_ids.len();
+            live_type_ids(f.symbols, a, &mut Default::default(), &mut self.outline_type_ids);
+            self.draw_object_fx_art(ctx, f, a, cache);
+            self.outline_type_ids.truncate(outer);
         } else {
             self.draw_object_fx_art(ctx, f, a, cache);
         }
@@ -1124,6 +1131,31 @@ pub(super) fn carried(n: &Node, carry: &effects::Carry) -> Option<Arc<Node>> {
         carry.hide_skipped(&mut m.appearance.effects);
         Arc::new(m)
     })
+}
+
+/// Add to `out` the ids of the live type in `n`, its members and the art of the symbols its
+/// instances show. Each symbol's art is read once (`seen` holds the symbols read).
+pub(crate) fn live_type_ids<'a>(
+    symbols: &SymbolBoxes<'a>,
+    n: &Node,
+    seen: &mut std::collections::HashSet<&'a str>,
+    out: &mut Vec<vectorcraft_doc::NodeId>,
+) {
+    match &n.kind {
+        NodeKind::Text(_) => out.push(n.id),
+        NodeKind::SymbolInstance { symbol, .. } => {
+            if let Some(s) = symbols.symbol(symbol)
+                && seen.insert(s.name.as_str())
+            {
+                live_type_ids(symbols, &s.art, seen, out);
+            }
+        }
+        _ => {
+            for c in n.children().into_iter().flatten() {
+                live_type_ids(symbols, c, seen, out);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
