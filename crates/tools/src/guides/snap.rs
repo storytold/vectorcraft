@@ -82,7 +82,7 @@ pub(super) fn touch_params(seg: &PathSeg, at: Point, perpendicular: bool) -> Vec
 /// when it is within `reach`, and on a straight segment exactly on its line. A path dragged by a
 /// press on its stroke or beside its edge snaps by that point of the path, so it is the path that
 /// lands on a ruler guide or lines up, not the pressed spot a few pixels beside it (#3701).
-pub(crate) fn hold_on_path(path: &vectorcraft_geom::PathData, p: Point, reach: f64) -> Option<Point> {
+pub(crate) fn hold_on_path(path: &craft_geom::PathData, p: Point, reach: f64) -> Option<Point> {
     let (si, seg, _, q, d) = path.nearest(p)?;
     if d > reach {
         return None;
@@ -189,7 +189,7 @@ impl PointSnap {
             return (keep(Point::new(p.x.round(), p.y.round())), vec![]);
         }
         if cx.snap_to_grid {
-            return (keep(vectorcraft_geom::snap::snap_point_to_grid(p, cx.grid_step())), vec![]);
+            return (keep(craft_geom::snap::snap_point_to_grid(p, cx.grid_step())), vec![]);
         }
         match &self.targets {
             Some((t, tol)) => t.snap_from_with_stroke_minimum(p, from, cx.tol(*tol), minimum),
@@ -796,7 +796,7 @@ mod pick_cache_tests {
         let selected = doc.alloc_id();
         let other = doc.alloc_id();
         for (id, x) in [(selected, 100.0), (other, 300.0)] {
-            let path = vectorcraft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0));
+            let path = craft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0));
             let appearance = Appearance::basic(
                 vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::WHITE),
                 vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK),
@@ -900,8 +900,8 @@ mod pick_cache_tests {
     /// A kept reference-point hover follows real font-layout changes without changing the document.
     #[test]
     fn review_7909_pick_rebuilds_from_actual_layout_inputs() {
+        use craft_geom::{PathSeg, Shape};
         use vectorcraft_doc::{CharStyle, CompositeFont, NodeKind, TextObject};
-        use vectorcraft_geom::{PathSeg, Shape};
         use vectorcraft_text::FontDb;
 
         let _inputs = crate::testutil::changing_layout_inputs();

@@ -3,10 +3,10 @@
 
 use super::{Affine, Line, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Shape, Vec2};
 use super::{HashSet, ToolContext};
+use craft_geom::kurbo::ParamCurveExtrema;
+use craft_geom::kurbo::common::{solve_cubic, solve_quadratic};
+use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, QueryPaintKind};
-use vectorcraft_geom::kurbo::ParamCurveExtrema;
-use vectorcraft_geom::kurbo::common::{solve_cubic, solve_quadratic};
-use vectorcraft_geom::{FillRule, PathData};
 
 /// A caller's feasible handle positions, in local coordinates. Contour contacts are mapped
 /// after subtracting the carried-point offset; the original curve remains the snap target.
@@ -1057,7 +1057,7 @@ mod constrained_endpoint_tests {
     fn derived_curve_endpoint_contact_preserves_real_constraint() {
         // Original asymmetric-profile outline segment from the actual public
         // Shift-body probe, not an adversarial or enlarged numeric fixture.
-        let curve = PathSeg::Cubic(vectorcraft_geom::kurbo::CubicBez::new(
+        let curve = PathSeg::Cubic(craft_geom::kurbo::CubicBez::new(
             (128.45052114776985, 190.28101068323193),
             (108.2940972295255, 174.686473997535),
             (94.99623809803211, 151.98943264693503),
@@ -1153,7 +1153,7 @@ mod tests {
 #[cfg(test)]
 mod review_597185_before {
     use super::*;
-    use vectorcraft_geom::kurbo::BezPath;
+    use craft_geom::kurbo::BezPath;
 
     fn polygon(segments: usize) -> PathData {
         let mut path = BezPath::new();
@@ -1168,12 +1168,12 @@ mod review_597185_before {
     }
 
     fn rectangle() -> PathData {
-        vectorcraft_geom::shapes::rectangle(Rect::new(195.0, 100.0, 205.0, 200.0))
+        craft_geom::shapes::rectangle(Rect::new(195.0, 100.0, 205.0, 200.0))
     }
 
     #[test]
     fn review_4626304603_oversized_region_keeps_capacity_for_later_simple_contact() {
-        let simple = vectorcraft_geom::shapes::rectangle(Rect::new(30000.0, 100.0, 30004.0, 200.0));
+        let simple = craft_geom::shapes::rectangle(Rect::new(30000.0, 100.0, 30004.0, 200.0));
         let probe = Point::new(30004.5, 150.0); // Strictly inside inflated bounds: independent of4610.
         let expected = Point::new(30004.0, 150.0);
         let mut ordinary = Contours::default();
@@ -1239,7 +1239,7 @@ mod review_597185_before {
 #[cfg(test)]
 mod review_597185_domain_after {
     use super::*;
-    use vectorcraft_geom::kurbo::{CubicBez, QuadBez};
+    use craft_geom::kurbo::{CubicBez, QuadBez};
 
     fn contour(seg: PathSeg) -> Contours {
         Contours { contours: vec![Contour { bounds: Shape::bounding_box(&seg), segments: vec![seg] }], segments: 1, exhausted: false }
@@ -1362,11 +1362,11 @@ mod review_597185_domain_after {
 #[cfg(test)]
 mod review_597368_collinear_after {
     use super::*;
-    use vectorcraft_geom::kurbo::{CubicBez, QuadBez};
+    use craft_geom::kurbo::{CubicBez, QuadBez};
 
     fn review_597368_contour(seg: PathSeg) -> Contours {
         Contours {
-            contours: vec![Contour { bounds: vectorcraft_geom::kurbo::Shape::bounding_box(&seg), segments: vec![seg] }],
+            contours: vec![Contour { bounds: craft_geom::kurbo::Shape::bounding_box(&seg), segments: vec![seg] }],
             segments: 1,
             exhausted: false,
         }

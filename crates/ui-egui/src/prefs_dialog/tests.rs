@@ -197,6 +197,22 @@ fn canvas_color_choices_paint_the_pasteboard() {
     assert!(app().run("prefs.set", json!({"key": "canvasColor", "value": "pink"})).is_err());
 }
 
+#[test]
+fn artboard_shadows_are_on_for_old_preferences_and_the_dialog_persists_off() {
+    let mut a = app();
+    a.session.prefs = serde_json::from_value(json!({"canvasColor": "darkGray"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    assert_eq!(field(&a, "showArtboardShadows"), json!(true));
+    set_field(&mut a, "showArtboardShadows", json!(false)).unwrap();
+    confirm(&mut a).unwrap();
+    let saved = serde_json::to_value(&a.session.prefs).unwrap();
+    let mut reopened = app();
+    reopened.session.prefs = serde_json::from_value(saved).unwrap();
+    open(&mut reopened, Some("User Interface"));
+    assert_eq!(field(&reopened, "showArtboardShadows"), json!(false));
+    assert_eq!(field(&reopened, "canvasColor"), json!("darkGray"));
+}
+
 /// #4837: the saved Color Scheme, Accent and Canvas Color are the ones the first frame shows, not
 /// the defaults the first UI pass installs.
 #[test]
@@ -785,6 +801,28 @@ fn old_pref_files_keep_their_brightness() {
     a.ui.engine_prefs = Value::Null;
     restore(&mut a);
     assert_eq!(a.session.prefs.ui_brightness, "light");
+}
+
+/// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
+/// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
+#[test]
+fn the_documented_title_bar_state_is_not_a_preferences_field() {
+    let mut a = app();
+    a.titlebar_from_env = true;
+    a.desktop_keeps_frame = true;
+    open(&mut a, Some("User Interface"));
+    let listed = fields(&a).expect("Preferences is open");
+    assert!(listed.contains_key("systemTitleBar"), "the setting is listed");
+    for field in ["__titlebarFromEnv", "__desktopKeepsFrame"] {
+        assert!(
+            !include_str!("../../../../docs/control-protocol.md").contains(&format!("`{field}`")),
+            "docs/control-protocol.md names {field}, which Preferences does not list"
+        );
+        assert!(!listed.contains_key(field), "{field} is listed");
+        let r = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": field, "value": false}));
+        assert_eq!(r["ok"], false, "Preferences takes {field}: {r}");
+        assert_eq!(r["error"], format!("unknown preference `{field}`"), "{r}");
+    }
 }
 
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does
@@ -1535,4 +1573,185 @@ fn script_file_access_revoke_names_the_whole_path() {
         assert!(descriptions.iter().any(|d| d.ends_with(&*whole)), "{whole} in {descriptions:?}");
     }
     let _ = std::fs::remove_dir_all(store.parent().unwrap());
+}
+
+/// One frame of the Reset All Warning Dialogs row in the window's context with `events` → the texts it drew, each
+/// with its place.
+fn reset_warnings_frame(a: &mut VectorcraftApp, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), events, ..Default::default() };
+    let out = crate::testing::part_frame(a, &ctx, raw, |a, ui| {
+        let Some(mut w) = a.prefs.take() else { return };
+        let _ = model::Live { app: &mut *a, w: &mut w }.custom_row(ui, "resetWarningDialogs");
+        a.prefs = Some(w);
+    });
+    crate::tests_removeanchors::shapes_text(&crate::tests_labels::flat_painted_shapes(&out.shapes))
+}
+
+/// Clicks Reset All Warning Dialogs with the pointer.
+fn click_reset_warnings(a: &mut VectorcraftApp) {
+    reset_warnings_frame(a, vec![]);
+    let texts = reset_warnings_frame(a, vec![]);
+    let label = "Reset All Warning Dialogs";
+    let at = texts.iter().find(|(t, _)| t == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"));
+    let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    reset_warnings_frame(a, vec![egui::Event::PointerMoved(at)]);
+    reset_warnings_frame(a, vec![press(true)]);
+    reset_warnings_frame(a, vec![press(false)]);
+}
+
+/// General shows Reset All Warning Dialogs beside the warning a Don't Show Again box turned off. With the warning
+/// off, the button turns it back on in the window and OK saves it; with every warning on, the button is dimmed and
+/// a click leaves the row untouched.
+#[test]
+fn reset_all_warning_dialogs_turns_a_dismissed_warning_back_on() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "showExternalScriptWarning", "value": false})).unwrap();
+    open(&mut a, Some("General"));
+    let rows: Vec<(String, String)> = with_pages(&mut a, |pages| {
+        let general = pages.iter().find(|p| p.id == "General").expect("a General page");
+        general.groups.iter().flat_map(|g| g.rows.iter().map(|r| (g.title.unwrap_or_default().to_string(), r.key.to_string()))).collect()
+    });
+    let at = |key: &str| rows.iter().position(|(_, k)| k == key).unwrap_or_else(|| panic!("no {key} in {rows:?}"));
+    let (warning, reset) = (at("showExternalScriptWarning"), at("resetWarningDialogs"));
+    assert!(warning < reset && rows[warning].0 == rows[reset].0, "the button follows the warning's row in its section: {rows:?}");
+
+    click_reset_warnings(&mut a);
+    assert_eq!(field(&a, "showExternalScriptWarning"), json!(true), "the window shows the warning on");
+    assert!(!a.session.prefs.show_external_script_warning, "nothing is saved before OK");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.show_external_script_warning, "OK saves the warning on");
+
+    open(&mut a, Some("General"));
+    click_reset_warnings(&mut a);
+    assert!(!a.prefs.as_ref().unwrap().touched.contains("showExternalScriptWarning"), "a dimmed button changes nothing");
+}
+
+/// Preferences › AI Integrations (desktop): the page is there while the window has an agents link, it opens by
+/// name, and OK saves an edited agent setting through `prefs.agents` instead of `prefs.set`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ai_integrations_page_saves_the_agent_settings_on_ok() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some("ai integrations"));
+    assert_eq!(page(&a), Some(crate::agents::PAGE_TITLE));
+    assert!(with_pages(&mut a, |pages| pages.iter().any(|p| p.id == crate::agents::PAGE_TITLE && p.custom)));
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let saved = saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Once input injected through the control channel has reached the open window, OK does not save agent settings
+/// changed in it while it stays open: an edit made there (such as a folder typed on AI Integrations that lands in a
+/// later pass) is undone and OK says why. In a window the person opens again, OK saves what they enter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
+    use craft::automation::ControlRequest;
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx)).with_agents(agents);
+    let ctx = crate::testing::ui_context();
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "A"}));
+    tx.send(req).unwrap();
+    a.run_control(&ctx);
+    for _ in 0..3 {
+        crate::testing::app_frame(&mut a, &ctx, egui::RawInput::default());
+    }
+    assert!(is_open(&a));
+    let read_root = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<String>("integrations.readRoot"));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/everything");
+    let refused = confirm(&mut a).expect_err("the agent folder edited while automation drove the window is not saved");
+    assert!(refused.contains("person at the keyboard"), "{refused}");
+    assert!(saved.lock().unwrap().is_empty(), "nothing saved");
+    assert!(is_open(&a), "the window stays open");
+    assert_ne!(read_root(&a).as_deref(), Some("/everything"), "the edit is undone in the window");
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/later");
+    a.ui.answering_control = true;
+    assert!(confirm(&mut a).is_err(), "an OK automation sends");
+    a.ui.answering_control = false;
+    assert_eq!(read_root(&a).as_deref(), Some("/later"), "an OK automation sends leaves the draft as it is");
+    assert!(confirm(&mut a).is_err(), "the window stays guarded while it is open");
+    assert!(saved.lock().unwrap().is_empty(), "still nothing saved");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/chosen");
+    confirm(&mut a).unwrap();
+    assert_eq!(saved.lock().unwrap().last().map(|s| s.read_root.clone()), Some("/chosen".to_string()), "the person's own edit");
+}
+
+/// An OK a control request sends saves no agent setting the person changed, and leaves their edit in the window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.prefs.as_mut().unwrap().draft.set("integrations.readRoot", &"/mine");
+    a.ui.answering_control = true;
+    let r = confirm(&mut a);
+    a.ui.answering_control = false;
+    assert!(r.is_err(), "{r:?}");
+    assert!(saved.lock().unwrap().is_empty());
+    assert_eq!(a.prefs.as_ref().and_then(|w| w.draft.get::<String>("integrations.readRoot")).as_deref(), Some("/mine"));
+    confirm(&mut a).unwrap();
+    assert_eq!(saved.lock().unwrap().last().map(|s| s.read_root.clone()), Some("/mine".to_string()));
+}
+
+/// OK sends only the agent settings changed in the window: one changed through `prefs.agents` while Preferences is
+/// open keeps its new value.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use std::sync::{Arc, Mutex};
+    let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
+    let into = saved.clone();
+    let save: crate::agents::SaveFn = Box::new(move |s| {
+        into.lock().unwrap().push(s.clone());
+        Ok(())
+    });
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(true, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    a.run("prefs.agents", json!({"readRoot": "/elsewhere"})).unwrap();
+    a.prefs.as_mut().unwrap().draft.set("integrations.whenAppClosed", &"error");
+    confirm(&mut a).unwrap();
+    let last = saved.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
+    assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
 }

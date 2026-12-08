@@ -598,6 +598,8 @@ mod tests {
         let (mut app, dir) = setup("all", &["photo.png", "other.png"]);
         let (a, b, c) = (place(&mut app, &dir.join("photo.png")), place(&mut app, &dir.join("photo.png")), place(&mut app, &dir.join("other.png")));
         app.run("select.set", json!({"ids": [a]})).unwrap();
+        assert!(!crate::menus::enabled(&app, "ui.relinkDialog"), "Relink… is dimmed without a picker");
+        crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
         assert!(crate::menus::enabled(&app, "ui.relinkDialog"));
         app.run("ui.relinkDialog", json!({})).unwrap();
         let f = fields(&app);

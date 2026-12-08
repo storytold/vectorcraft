@@ -1,10 +1,10 @@
 //! COLR colour glyphs: drawn as their layers (or, for paints documents have no form for, their
 //! image), which the type's fill doesn't paint, except in the layers in the foreground colour.
 
+use craft_geom::Point;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLR_SWEEP_CHAR, colr_family, colr_font};
 
 use crate::*;

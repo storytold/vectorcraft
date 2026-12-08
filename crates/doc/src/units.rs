@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{Deserialize, Serialize};
 
 /// Measurement units (display only; the model is always in points).
@@ -203,20 +205,24 @@ impl Unit {
     ///
     /// Text with more than 128 `+ - * /` signs ([`arithmetic_signs`], a multiplication sign counted
     /// as `*`) reads as nothing.
+    ///
+    /// Digits may be any Unicode 16 decimal digits ([`ascii_digits`]): `१२ mm` is `12 mm`, `૪૫*૨` is `45*2`.
     pub fn parse(self, s: &str) -> Option<f64> {
         if arithmetic_signs(s) > MAX_MEASURE_OPERATORS {
             return None;
         }
-        parse_measure(&times_as_asterisks(s), self).filter(|v| v.is_finite())
+        let s = ascii_digits(s)?;
+        parse_measure(&times_as_asterisks(&s), self).filter(|v| v.is_finite())
     }
 
     /// Parse a measurement with decimal points or commas and no input locale. Refuse a
     /// number that looks like a grouped integer, even when it is part of an expression.
     pub fn parse_with_decimal_comma(self, text: &str) -> Option<f64> {
-        if text.contains(',') && times_as_asterisks(text).split(['+', '-', '*', '/']).any(thousands_operand) {
+        let text = ascii_digits(text)?;
+        if text.contains(',') && times_as_asterisks(&text).split(['+', '-', '*', '/']).any(thousands_operand) {
             return None;
         }
-        self.parse(&decimal_point(text))
+        self.parse(&decimal_point(&text))
     }
     /// The value naming this unit in the Units preferences (`points`, `millimeters`,
     /// `feetInches`).
@@ -414,9 +420,26 @@ fn percent(s: &str) -> Option<f64> {
 /// (#3837), and each number of a sum reads its own separator, so `100.5 mm-0,5` (a comma typed
 /// after the value the field shows) is 100 mm (#5684). A number written with both separators has
 /// two points once read, so `1,000.5` and `1.234,5` are refused rather than guessed at; so is a
-/// number that reads as thousands ([`thousands`]).
-pub fn decimal_point(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains(',') && !thousands(text) { text.replace(',', ".").into() } else { text.into() }
+/// number that reads as thousands ([`thousands`]). Digits in other scripts come back as ASCII
+/// ([`ascii_digits`]), so `१,०००` is refused as `1,000` is; text mixing digit sets in one number
+/// comes back as it is, for the parser to refuse.
+pub fn decimal_point(text: &str) -> Cow<'_, str> {
+    let Some(text) = ascii_digits(text) else { return text.into() };
+    if text.contains(',') && !thousands(&text) { text.replace(',', ".").into() } else { text }
+}
+
+/// `text` with every Unicode 16 decimal digit (Devanagari `०-९`, Gujarati `૦-૯`, Bengali,
+/// Arabic-Indic, full-width, …) written as its ASCII digit, so `१२.५ mm` reads as `12.5 mm`. A
+/// number here is a run of digits, `.` and `,`, and must use one digit set: `1२` and `૧२` are
+/// `None`. Operators, unit suffixes and other characters are left as they are.
+pub fn ascii_digits(text: &str) -> Option<Cow<'_, str>> {
+    craft_i18n::ascii_digits(text, |c| matches!(c, '.' | ',')).ok()
+}
+
+/// [`ascii_digits`] for text that holds a single number, exponent and unit included: every digit
+/// must come from one set, so `१e२` is `1e2` and `१e2` is `None`.
+pub fn ascii_digits_one_number(text: &str) -> Option<Cow<'_, str>> {
+    craft_i18n::ascii_digits(text, |_| true).ok()
 }
 
 /// Does the operand contain a thousands comma? Check both parts of a compact pica value and
@@ -455,9 +478,10 @@ pub fn finite_in_every_unit(pt: f64) -> bool {
 }
 
 /// A unitless field value (percent, degrees, counts) with the same `+ - * /` arithmetic as
-/// [`Unit::parse`] (`45*2`, `45x2`, `100/3`); text other than digits, `.` and operators reads as
-/// nothing.
+/// [`Unit::parse`] (`45*2`, `45x2`, `100/3`, `४५*२`); text other than digits, `.` and operators
+/// reads as nothing.
 pub fn parse_number(s: &str) -> Option<f64> {
+    let s = ascii_digits(s)?;
     if !s.chars().all(|c| c.is_ascii_digit() || " .+-*/xX×".contains(c)) {
         return None;
     }

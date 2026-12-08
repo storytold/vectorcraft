@@ -1,10 +1,10 @@
 //! Original ordinary Selection body drags against a live, centered stroke (#6595).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Prefs, Session, ViewInfo};
-use vectorcraft_geom::{Point, Rect, Vec2};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 struct Fixture {
@@ -131,8 +131,8 @@ fn stroke_edge_opt_in_body_drag_targets_visible_outline() {
 
 // Additional original scenes. Setup may edit appearance data through the public Session API;
 // every observed snap is produced by a real drawing, Selection move, or bounding-box gesture.
+use craft_geom::{FillRule, PathData};
 use vectorcraft_doc::{Effect, WidthProfile};
-use vectorcraft_geom::{FillRule, PathData};
 use vectorcraft_tools::Mods;
 
 fn choose(f: &mut Fixture, ids: &[NodeId]) {

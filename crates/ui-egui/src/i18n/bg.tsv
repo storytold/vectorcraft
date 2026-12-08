@@ -1319,6 +1319,7 @@ font-technology	Variable	Променливи
 @msg	a drag or an undo group is open; finish it before running a script	има отворено влачене или група за отмяна; завършете го, преди да изпълните скрипт
 @msg	the script left a document that cannot be kept	скриптът остави документ, който не може да се запази
 @msg	the script is no longer in the Scripts folder	скриптът вече не е в папката Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Скриптът иска да изключи предупреждението, което се показва преди изпълнението на скрипт, избран с Файл › Скриптове › Друг скрипт… След това избраните по-късно скриптове ще се изпълняват без него. Да се изключи ли предупреждението?
 @msg	the script's run is no longer available	изпълнението на скрипта вече не е налично
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	неуспешна команда промени стъпки за отмяна, които не можаха да се възстановят, затова скриптът беше спрян
 @msg	a recovery copy could not be written, so the script was not run	не можа да се запише копие за възстановяване, затова скриптът не беше изпълнен
@@ -2623,6 +2624,9 @@ font-technology	Variable	Променливи
 	No document open	Няма отворен документ
 	No document open.	Няма отворен документ.
 	No filter plug-ins installed	Няма инсталирани плъгини за филтри
+	No panel plug-ins installed	Няма инсталирани плъгини за панели
+	This plug-in is no longer installed.	Този плъгин вече не е инсталиран.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Файлът е по-голям от 4 MiB – най-много, което може да получи панел на плъгин.
 	No fonts are available.	Няма налични шрифтове.
 	No gradient swatches	Няма образци на разградки
 	No graphic styles	Няма графични стилове
@@ -2936,6 +2940,8 @@ font-technology	Variable	Променливи
 	Append adds the default set after the current sets instead.	С „Добавяне“ наборът по подразбиране се добавя след текущите набори.
 	Append	Добавяне
 	Plug-in Info	Информация за приставката
+	Plug-in Panel	Панел на плъгин
+	Plug-in Panel Event	Събитие в панел на плъгин
 	Plug-ins	Приставки
 	Plug-in…	Приставка…
 	Point Sample	Точкова проба

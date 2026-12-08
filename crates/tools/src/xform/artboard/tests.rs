@@ -93,7 +93,7 @@ fn moving_never_snaps_to_itself_or_the_art_it_carries() {
     let mut d = two_boards();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -120,7 +120,7 @@ fn moving_snaps_to_the_art_a_locked_artboard_keeps() {
     d.artboards.push(locked);
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(650.0, 50.0, 660.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -513,7 +513,7 @@ fn scale_art_resizes_proportionally_without_snapping_to_its_art() {
     let mut d = two_boards();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let art = vectorcraft_geom::shapes::rectangle(Rect::new(700.0, 50.0, 710.0, 60.0));
+    let art = craft_geom::shapes::rectangle(Rect::new(700.0, 50.0, 710.0, 60.0));
     d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -830,7 +830,7 @@ fn artboard_with_sloping_stroke(a: Point, b: Point) -> vectorcraft_doc::Document
     let mut appearance = vectorcraft_doc::Appearance::default_art();
     appearance.set_fill(vectorcraft_color::Paint::None);
     appearance.stroke_mut().unwrap().width = 10.0;
-    d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::line(a, b), appearance)).unwrap();
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, craft_geom::shapes::line(a, b), appearance)).unwrap();
     d
 }
 
@@ -884,8 +884,7 @@ fn review_462530_stroke(d: &mut vectorcraft_doc::Document, x: f64, width: f64, y
     let mut appearance = vectorcraft_doc::Appearance::default_art();
     appearance.set_fill(vectorcraft_color::Paint::None);
     appearance.stroke_mut().unwrap().width = width;
-    d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::line(Point::new(x, y0), Point::new(x, y1)), appearance))
-        .unwrap();
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, craft_geom::shapes::line(Point::new(x, y0), Point::new(x, y1)), appearance)).unwrap();
     id
 }
 
@@ -1063,7 +1062,7 @@ fn review_462630_corner_scene() -> vectorcraft_doc::Document {
     let layer = doc.layers[0].id;
     let node = vectorcraft_doc::Node::path(
         doc.alloc_id(),
-        vectorcraft_geom::shapes::line(Point::new(-100.0, -100.0 + intercept), Point::new(20.0, 20.0 + intercept)),
+        craft_geom::shapes::line(Point::new(-100.0, -100.0 + intercept), Point::new(20.0, 20.0 + intercept)),
         appearance,
     );
     doc.insert(Some(layer), 0, node).unwrap();
@@ -1092,7 +1091,7 @@ fn review_462630_anchor_scene(anchor: f64) -> vectorcraft_doc::Document {
     let mut doc = vectorcraft_doc::Document::new(500.0, 500.0);
     doc.artboards[0].rect = Rect::new(0.0, 0.0, 20.0, 20.0);
     review_462530_stroke(&mut doc, -8.5, 20.0, -1000.0, 2000.0); // right painted edge1.5
-    let mut triangle = vectorcraft_geom::BezPath::new();
+    let mut triangle = craft_geom::BezPath::new();
     triangle.move_to((anchor, 10.0));
     triangle.line_to((-50.0, -30.0));
     triangle.line_to((-50.0, 50.0));
@@ -1100,7 +1099,7 @@ fn review_462630_anchor_scene(anchor: f64) -> vectorcraft_doc::Document {
     let appearance =
         vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
     let layer = doc.layers[0].id;
-    let node = vectorcraft_doc::Node::path(doc.alloc_id(), vectorcraft_geom::PathData::from_bezpath(&triangle), appearance);
+    let node = vectorcraft_doc::Node::path(doc.alloc_id(), craft_geom::PathData::from_bezpath(&triangle), appearance);
     doc.insert(Some(layer), usize::MAX, node).unwrap();
     doc
 }
@@ -1161,12 +1160,8 @@ fn review_597368_horizontal_edge(d: &mut vectorcraft_doc::Document, x0: f64, x1:
     let mut appearance = vectorcraft_doc::Appearance::default_art();
     appearance.set_fill(vectorcraft_color::Paint::None);
     appearance.stroke_mut().unwrap().width = 10.0;
-    d.insert(
-        Some(layer),
-        0,
-        vectorcraft_doc::Node::path(id, vectorcraft_geom::shapes::line(Point::new(x0, y - 5.0), Point::new(x1, y - 5.0)), appearance),
-    )
-    .unwrap();
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, craft_geom::shapes::line(Point::new(x0, y - 5.0), Point::new(x1, y - 5.0)), appearance))
+        .unwrap();
     id
 }
 
@@ -1174,7 +1169,7 @@ fn review_597368_painted(d: &vectorcraft_doc::Document, id: vectorcraft_doc::Nod
     let node = d.node(id).unwrap();
     let path = node.path_data().unwrap();
     assert!(path.nearest(contact).unwrap().4 > tol, "CONTROL: the source centerline cannot explain this contour contact");
-    let painted = vectorcraft_effects::stroke::outline_region(path, vectorcraft_geom::FillRule::NonZero, node.appearance.stroke().unwrap());
+    let painted = vectorcraft_effects::stroke::outline_region(path, craft_geom::FillRule::NonZero, node.appearance.stroke().unwrap());
     assert!(painted.nearest(contact).unwrap().4 < 1e-7, "CONTROL: the expected contact is on the actual painted stroke: {contact:?}");
 }
 
@@ -1284,7 +1279,7 @@ fn review_597942_resize_scene(edge: Option<f64>, anchors: &[f64]) -> vectorcraft
         review_462530_stroke(&mut d, edge - 10.0, 20.0, -1000.0, 2000.0);
     }
     for &x in anchors {
-        let mut path = vectorcraft_geom::BezPath::new();
+        let mut path = craft_geom::BezPath::new();
         path.move_to((x, 10.0));
         path.line_to((-50.0, -30.0));
         path.line_to((-50.0, 50.0));
@@ -1292,7 +1287,7 @@ fn review_597942_resize_scene(edge: Option<f64>, anchors: &[f64]) -> vectorcraft
         let appearance =
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
         let layer = d.layers[0].id;
-        let node = vectorcraft_doc::Node::path(d.alloc_id(), vectorcraft_geom::PathData::from_bezpath(&path), appearance);
+        let node = vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::PathData::from_bezpath(&path), appearance);
         d.insert(Some(layer), usize::MAX, node).unwrap();
     }
     d
@@ -1343,7 +1338,7 @@ fn review_597942_shift_board(edge: Option<f64>, bleed: bool, legacy: bool, on: b
         let appearance =
             vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
         let left = if bleed { 212.0 } else { 202.0 };
-        let path = vectorcraft_geom::shapes::rectangle(Rect::new(left, 200.0, left + 20.0, 220.0));
+        let path = craft_geom::shapes::rectangle(Rect::new(left, 200.0, left + 20.0, 220.0));
         let node = vectorcraft_doc::Node::path(d.alloc_id(), path, appearance);
         d.insert(Some(layer), usize::MAX, node).unwrap();
     }
