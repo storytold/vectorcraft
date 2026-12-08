@@ -6201,7 +6201,7 @@ already walks Image Trace. Short agent entry points:
   Symbol Type, `static` by default for the command and `dynamic` by default in the Symbol Options dialog;
   `alignToPixelGrid` is Symbol Options › Align to Pixel Grid, off by default: when it is on, the horizontal and
   vertical straight segments of the paths in the symbol's art snap to whole points (half points for an odd centered
-  stroke) as the art is drawn at the symbol's natural size, its stroke weights become whole points, and each instance
+  stroke) as the art is drawn at the symbol's natural size, its stroke weights of 1 pt or more become whole points, and each instance
   placed at that size, reflected across one axis or not, moves to whole points and goes back to them after every move;
   VectorCraft leaves a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's
   art, where it is, snaps the art again after it is edited, and does not count
@@ -10613,15 +10613,18 @@ the help page,
 It returns `{ids}`, the objects whose property changed. While the property is on:
 
 - The object's horizontal and vertical straight segments sit on whole points, or on half points when a stroke centered
-  on the path has an odd weight, so that the stroke's edges fall on the pixel grid. A stroke that is hidden or has no
-  paint does not count. Its stroke weights are whole points, at least 1.
+  on the path has an odd weight, so that the edges of a stroke of whole points fall on the pixel grid. A stroke that is
+  hidden or has no paint does not count. Its stroke weights of 1 pt or more are whole points; a weight below 1 pt is
+  kept as it was set (VectorCraft's own rule), and its painted edges fall between grid lines. Its segments snap to
+  half points when another visible, painted, centered stroke on the object has an odd weight, and to whole points
+  otherwise.
 - Every move, scale, rotation, reflection, shear, Transform Each, Align or Distribute move (of objects or of
   direct-selected anchors), Transform panel change, move of direct-selected anchors or of one anchor
   (`path.moveAnchor`), new anchors from `path.setAnchors`, live shape change (`object.setLiveShape`), move of a
   compound path's path on its own, and artboard move or resize that carries the art (`artboard.move` with
   `moveArt`, `artboard.setProps` with art, Rearrange Artboards) snaps those segments again, as do the art copies of `artboard.move` with `copy` and Duplicate
   Artboards, the copies that `edit.duplicate` and the paste commands move, and `object.slice.move` of an object slice,
-  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds the new weight. An
+  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds a new weight of 1 pt or more. An
   appearance edit that adds, removes, hides, repaints or reweighs a stroke snaps them again too:
   `appearance.setItem`, `appearance.addStroke`, `appearance.removeItem`, `appearance.clear`,
   `appearance.reduceToBasic`, `appearance.showAllHidden`, `appearance.transfer` (both objects), `appearance.copyFrom`
