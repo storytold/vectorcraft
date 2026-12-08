@@ -5904,6 +5904,19 @@ and is saved with the preferences. Any other value is an error and changes nothi
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
 ```
 
+## Interface direction
+
+Preferences › User Interface › Direction (`prefs.set {key: "uiDirection", value}`) chooses which way the interface is
+laid out. `language`, the default, follows the interface language: Arabic and Persian are laid out right to left,
+other languages left to right. `ltr` and `rtl` choose one direction for every language. In a right-to-left interface
+the framework mirrors its rows, docks, menus, tabs, lists and directional icons, and egui's own widgets run right to
+left. The change shows at once, in Preferences before OK too, and is saved with the preferences.
+Preferences saved without the key use `language`. Any other value is an error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiDirection","value":"rtl"}}}
+```
+
 ## Docking toolbars made with New Toolbar
 
 A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
@@ -18152,7 +18165,7 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 {"name":"run_command","arguments":{"command":"object.blend.spine.moveAnchor","params":{"id":40,"anchor":1,"x":150,"y":20}}}
 ```
 
-`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?}`
+`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, defaults?}`
 sets the options of every selected blend, or of the blend `id` alone. Each blend takes only the options given and
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `spacing` without `value`, `steps` or `distance` keeps the count of a blend already in that
@@ -18160,7 +18173,9 @@ mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
-spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
+spacing and orientation new blends start with; `defaults: true` sets them while blends are selected too, and leaves
+those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). Object › Blend
+› Make's OK runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
