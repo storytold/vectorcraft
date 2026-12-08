@@ -491,7 +491,10 @@ impl Renderer {
             // In Outline view, the glyph outlines that effects make of the live type in `a` draw
             // filled, as the type does ([`Self::draw_node`]).
             let outer = self.outline_type_ids.len();
-            live_type_ids(f.symbols, a, &mut self.outline_type_ids);
+            // A copy whose live type took ids of its own is made, and its art evaluated, again
+            // each frame.
+            let retagged = outline_type_art(f.symbols, a, &mut self.outline_type_ids);
+            let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
             self.draw_object_fx_art(ctx, f, a, cache);
             self.outline_type_ids.truncate(outer);
         } else {
@@ -1134,16 +1137,48 @@ pub(super) fn carried(n: &Node, carry: &effects::Carry) -> Option<Arc<Node>> {
 }
 
 /// Add to `out` the ids of the live type in `n`, its members and the art of the symbols its
-/// instances show. An id that a group of type converted to outlines there also has is left out:
-/// generated art (an Intertwine group's copies, a symbol's art) can give live type and outlined
-/// type the same id, and glyph outlines with that id then draw hollow.
-pub(crate) fn live_type_ids(symbols: &SymbolBoxes<'_>, n: &Node, out: &mut Vec<vectorcraft_doc::NodeId>) {
+/// instances show, and return the object to draw for `n` in Outline view. Generated art (an
+/// Intertwine group's copies, a symbol's art) can give live type and a group of type converted to
+/// outlines the same id. The live type in `n` and its members then takes ids of its own, counted
+/// down from the top of the id range, in a copy of `n` that is returned: the glyph outlines that
+/// effects make of it carry those ids, and the converted type keeps the shared id and draws hollow.
+/// Live type with such an id in a symbol's art keeps it, is left out of `out`, and its glyph
+/// outlines draw hollow.
+pub(crate) fn outline_type_art(symbols: &SymbolBoxes<'_>, n: &Arc<Node>, out: &mut Vec<vectorcraft_doc::NodeId>) -> Option<Arc<Node>> {
     let mut ids = TypeIds::default();
     type_ids(symbols, n, &mut ids);
-    out.extend(ids.live.into_iter().filter(|id| !ids.outlined.contains(id)));
+    out.extend(ids.live.iter().copied().filter(|id| !ids.outlined.contains(id)));
+    if !ids.live.iter().any(|id| ids.outlined.contains(id)) {
+        return None;
+    }
+    let mut art = (**n).clone();
+    let mut next = u64::MAX;
+    retag_live_type(&mut art, &ids.outlined, &mut next, out);
+    Some(Arc::new(art))
 }
 
-/// The ids [`live_type_ids`] reads.
+/// Give the live type in `n` and its members whose id is in `shared` the id `next`, counting
+/// down, and add each new id to `out` ([`outline_type_art`]).
+fn retag_live_type(
+    n: &mut Node,
+    shared: &std::collections::HashSet<vectorcraft_doc::NodeId>,
+    next: &mut u64,
+    out: &mut Vec<vectorcraft_doc::NodeId>,
+) {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        if shared.contains(&n.id) {
+            n.id = vectorcraft_doc::NodeId(*next);
+            out.push(n.id);
+            *next -= 1;
+        }
+        return;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        retag_live_type(Arc::make_mut(c), shared, next, out);
+    }
+}
+
+/// The ids [`outline_type_art`] reads.
 #[derive(Default)]
 struct TypeIds<'a> {
     /// Live type.

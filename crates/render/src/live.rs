@@ -622,9 +622,10 @@ impl Renderer {
             | NodeKind::Group { .. }
             | NodeKind::Layer { .. } => {
                 let type_outer = self.outline_type_ids.len();
-                if f.opts.outline {
-                    crate::fx::live_type_ids(f.symbols, a, &mut self.outline_type_ids);
-                }
+                // In Outline view, a copy whose live type took ids of its own is made, and
+                // evaluated, again each frame.
+                let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
+                let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));

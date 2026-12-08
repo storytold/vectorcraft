@@ -364,7 +364,8 @@ fn outline_view_clips_color_glyph_layers_to_their_clip_box() {
 
 /// Generated art can give live type and type converted to outlines the same id (an Intertwine
 /// group's copies give every object id 0): the converted type stays hollow while the live type
-/// is filled.
+/// is filled, with an effect that keeps the type live (Gaussian Blur) and with one that converts
+/// it to glyph outlines (Offset Path).
 #[test]
 fn outline_view_leaves_outlined_type_hollow_beside_live_type_with_its_id() {
     let _fonts = crate::tests_fontchange::fonts_steady();
@@ -372,19 +373,22 @@ fn outline_view_leaves_outlined_type_hollow_beside_live_type_with_its_id() {
     let square = Rect::new(100.0, 10.0, 150.0, 50.0);
     let square_inside = deep_inside_rect(square);
     assert!(interior.len() > 50 && square_inside.len() > 500, "{} and {} pixels", interior.len(), square_inside.len());
-    let img = outline_view(|d| {
-        let zero = vectorcraft_doc::NodeId(0);
-        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-        let mut outlined = Node::group(zero, vec![Arc::new(Node::path(zero, craft_geom::shapes::rectangle(square), black))]);
-        outlined.extras_mut().type_outlines = true;
-        let live = Node::new(zero, NodeKind::Text(Box::new(live_h())));
-        let mut art = Node::group(zero, vec![Arc::new(live), Arc::new(outlined)]);
-        let mut appearance = (*art.appearance).clone();
-        appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2}), visible: true });
-        art.appearance = appearance.into();
-        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copy".into(), art: Arc::new(art) });
-        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copy".into(), xf: Affine::IDENTITY })
-    });
-    assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "the live type is filled");
-    assert!(square_inside.iter().all(|&(x, y)| white(img.pixel(x, y))), "the outlined type is hollow");
+    let effects = [("blur.gaussian", serde_json::json!({"radius": 2})), ("path.offsetPath", serde_json::json!({"offset": 0}))];
+    for (effect, params) in effects {
+        let img = outline_view(|d| {
+            let zero = vectorcraft_doc::NodeId(0);
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut outlined = Node::group(zero, vec![Arc::new(Node::path(zero, craft_geom::shapes::rectangle(square), black))]);
+            outlined.extras_mut().type_outlines = true;
+            let live = Node::new(zero, NodeKind::Text(Box::new(live_h())));
+            let mut art = Node::group(zero, vec![Arc::new(live), Arc::new(outlined)]);
+            let mut appearance = (*art.appearance).clone();
+            appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+            art.appearance = appearance.into();
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copy".into(), art: Arc::new(art) });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copy".into(), xf: Affine::IDENTITY })
+        });
+        assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "the live type is filled, {effect}");
+        assert!(square_inside.iter().all(|&(x, y)| white(img.pixel(x, y))), "the outlined type is hollow, {effect}");
+    }
 }
