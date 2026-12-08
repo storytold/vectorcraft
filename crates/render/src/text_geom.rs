@@ -1,8 +1,8 @@
 use super::{Affine, Arc, BezPath, Node, Rect, Shape, TextObject, kurbo, lru};
+use craft_geom::{FillRule, PathData};
 use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::OnceLock;
-use vectorcraft_geom::{FillRule, PathData};
 
 type GlyphOutline = (Range<usize>, BezPath);
 

@@ -93,7 +93,7 @@ impl AutomationRoots {
 
     /// Roots that grant no access of either kind: inside [`confine`] with them, every path a
     /// command reads or writes is refused.
-    pub(crate) fn none() -> Arc<Self> {
+    pub fn none() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new() })
     }
 
@@ -124,6 +124,11 @@ impl AutomationRoots {
         if roots.iter().any(|r| inside(real, &r.resolved)) { Ok(()) } else { Err(refused(roots, &real.display().to_string(), access)) }
     }
 
+    /// The folders of the kind `access`, as people read them.
+    pub fn folders(&self, access: Access) -> impl Iterator<Item = &Path> {
+        self.of(access).iter().map(|r| r.shown.as_path())
+    }
+
     /// The roots of the kind `access`.
     fn of(&self, access: Access) -> &[Root] {
         match access {
@@ -149,6 +154,20 @@ impl AutomationRoots {
             out
         };
         Arc::new(Self { read: both(&self.read, &other.read), write: both(&self.write, &other.write) })
+    }
+
+    /// Whether these roots grant everything `other` grants: each root of `other` lies inside one of
+    /// these roots of the same kind.
+    pub(crate) fn contains(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&self.write, &other.write)
+    }
+
+    /// Whether these roots and `other` let the same files be read: each read root of either lies
+    /// inside a read root of the other.
+    pub(crate) fn same_reads(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&other.read, &self.read)
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
@@ -281,6 +300,59 @@ impl ScopeHandle {
     pub fn capture_now() -> Self {
         let scope = resolved(SCOPE.with(|s| s.borrow().clone()), PROCESS.get());
         Self(Some(scope), GATE.with(|g| g.borrow().clone()), GATE_READS_EXEMPT.with(std::cell::Cell::get))
+    }
+
+    /// Whether this scope allows everything `other` allows: its roots are none, or each root of
+    /// `other` lies inside one of its roots of the same kind, and its script gate is none or the
+    /// same gate.
+    fn covers(&self, other: &Self) -> bool {
+        let gate = match (&self.1, &other.1) {
+            (None, _) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(_), None) => false,
+        };
+        gate && self.roots_cover(other)
+    }
+
+    /// Whether this scope's roots are none, or each root of `other` lies inside one of its roots
+    /// of the same kind.
+    fn roots_cover(&self, other: &Self) -> bool {
+        match (self.roots(), other.roots()) {
+            (None, _) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.contains(&b),
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Whether this scope allows everything the calling thread's scope allows
+    /// ([`ScopeHandle::covers`]) and the calling thread's roots cover this scope's roots too, so
+    /// work run in the calling thread's scope reaches the same files this scope reaches.
+    pub(crate) fn matches_current(&self) -> bool {
+        let current = Self::capture();
+        self.covers(&current) && current.roots_cover(self)
+    }
+
+    /// Whether this scope and `other` allow the same: each covers the other, and reads are exempt
+    /// from the gate in both or in neither.
+    pub fn same(&self, other: &Self) -> bool {
+        self.2 == other.2 && self.covers(other) && other.covers(self)
+    }
+
+    /// Whether this scope and `other` let the same files be read: the same script gates, reads
+    /// exempt from them in both or in neither, and read roots that each lie inside the other's
+    /// ([`AutomationRoots::same_reads`]). Write roots are not compared.
+    pub fn same_reads(&self, other: &Self) -> bool {
+        let gates = match (&self.1, &other.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let roots = match (self.roots(), other.roots()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.same_reads(&b),
+            _ => false,
+        };
+        gates && self.2 == other.2 && roots
     }
 
     /// Run `f` in the captured scope.
@@ -561,6 +633,7 @@ pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
 
 /// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
 /// is in force ([`with_write_guard`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn writes_checked() -> bool {
     current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
@@ -592,7 +665,7 @@ pub(crate) fn finish_recording_writes(succeeded: bool) -> Vec<String> {
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
-fn resolve(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("automation path rejected: path is empty".into());
     }
@@ -1431,6 +1504,27 @@ mod tests {
         let read_only = AutomationRoots::new(&[&base.join("in")], &[]).unwrap().unwrap();
         let e = read_only.check(&s(base.join("in/x.svg")), Access::Write).unwrap_err();
         assert!(e.contains("write authority is absent"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn no_roots_refuse_every_path() {
+        let (base, roots) = folders("no-roots");
+        let file = s(base.join("in/a.svg"));
+        let none = AutomationRoots::none();
+        assert_eq!(none.describe(), "read none; write none");
+        confine(Some(&none), || {
+            assert!(check_read(&file).unwrap_err().contains("read authority is absent"));
+            assert!(check_write(&s(base.join("out/x.png"))).unwrap_err().contains("write authority is absent"));
+            assert_eq!(unconfined(|| check_read(&file)), Ok(()), "the app's own folders");
+        });
+        // Inside roots in force, a path in them is refused too.
+        confine(Some(&roots), || {
+            assert_eq!(check_read(&file), Ok(()));
+            assert!(confine(Some(&none), || check_read(&file)).is_err());
+            assert_eq!(check_read(&file), Ok(()), "restored after the inner scope");
+        });
+        assert_eq!(check_read(&file), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 

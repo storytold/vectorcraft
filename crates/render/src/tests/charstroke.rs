@@ -1,10 +1,10 @@
 //! Strokes on type: character strokes take their join, cap and dashes, and object strokes on type
 //! take every stroke option, as path strokes do.
 
+use craft_geom::{PathData, Point};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
 use vectorcraft_doc::{AppearanceItem, AreaFit, Dash, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{PathData, Point};
 
 use crate::tests_fontchange::fonts_steady;
 use crate::*;

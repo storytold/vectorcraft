@@ -615,7 +615,7 @@ pub(crate) fn anchors_moved(was: &Node, now: &Node) -> bool {
 
 /// Whether `was` and `now` have the same subpaths, anchor counts and closed subpaths, and `f` holds
 /// for each pair of their anchors and handles. Stops at the first pair for which `f` does not hold.
-fn anchor_pairs(was: &vectorcraft_geom::PathData, now: &vectorcraft_geom::PathData, mut f: impl FnMut(kurbo::Point, kurbo::Point) -> bool) -> bool {
+fn anchor_pairs(was: &craft_geom::PathData, now: &craft_geom::PathData, mut f: impl FnMut(kurbo::Point, kurbo::Point) -> bool) -> bool {
     was.subpaths.len() == now.subpaths.len()
         && was.subpaths.iter().zip(&now.subpaths).all(|(a, b)| {
             a.closed == b.closed

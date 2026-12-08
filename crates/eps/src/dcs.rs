@@ -10,10 +10,10 @@
 //! plate pixel is ink) into one [`Separated`] image, with the clipping path the main file's
 //! composite is drawn through.
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, MAX_PLATES, MAX_SAMPLES, Separated};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 /// Where a plate's program is.
 #[derive(Clone, Debug, PartialEq)]
@@ -381,7 +381,7 @@ fn resample(img: &PlateImage, w: u32, h: u32, onto: Affine) -> Vec<u8> {
         for x in 0..w as usize {
             let at = match to_plate {
                 Some(m) => {
-                    let p = m * vectorcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                    let p = m * craft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
                     let inside = p.x >= 0.0 && p.y >= 0.0 && p.x < sw as f64 && p.y < sh as f64;
                     inside.then(|| (p.y as usize).min(sh - 1) * sw + (p.x as usize).min(sw - 1))
                 }
@@ -474,15 +474,15 @@ fn first_clip(d: &Document) -> Option<Node> {
     for outer in clips.iter().rev() {
         if let (NodeKind::Path { path: o, rule: or, .. }, NodeKind::Path { path, rule, .. }) = (&outer.kind, &mut innermost.kind) {
             *path = vectorcraft_pathops::boolean(path, *rule, o, *or, vectorcraft_pathops::BoolOp::Intersect);
-            *rule = vectorcraft_geom::FillRule::NonZero;
+            *rule = craft_geom::FillRule::NonZero;
         }
     }
     // An even-odd clipping path is kept as the same area under the nonzero rule, the rule of the
     // clip groups the Links commands make and match again.
-    if let NodeKind::Path { path, rule: rule @ vectorcraft_geom::FillRule::EvenOdd, .. } = &mut innermost.kind
-        && let Ok(nonzero) = vectorcraft_pathops::try_boolean_n(&[(&*path, vectorcraft_geom::FillRule::EvenOdd)], |inside| !inside.is_empty())
+    if let NodeKind::Path { path, rule: rule @ craft_geom::FillRule::EvenOdd, .. } = &mut innermost.kind
+        && let Ok(nonzero) = vectorcraft_pathops::try_boolean_n(&[(&*path, craft_geom::FillRule::EvenOdd)], |inside| !inside.is_empty())
     {
-        (*path, *rule) = (nonzero, vectorcraft_geom::FillRule::NonZero);
+        (*path, *rule) = (nonzero, craft_geom::FillRule::NonZero);
     }
     Some(innermost)
 }

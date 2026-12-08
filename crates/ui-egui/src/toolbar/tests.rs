@@ -86,6 +86,11 @@ fn cells(app: &VectorcraftApp, nodes: &[Node]) -> Vec<egui::Rect> {
     found
 }
 
+/// Whether a control is shown whole: one a scrolling body hides, wholly or in part, has bounds of no area.
+fn shown(r: &egui::Rect) -> bool {
+    r.width() > 0.0 && r.height() > 0.0
+}
+
 use crate::testing::windowed;
 
 /// The open tool-options dialog: its id and the fields automation reads.
@@ -259,10 +264,13 @@ fn polygon_and_star_canvas_counts_persist_without_new_toolbar_dialogs() {
                 app.select_tool(tool);
             }
             let view = app.view_info();
+            // Each round starts clear of the last shape, whose center point and side widget (a live
+            // star's too) take a press.
+            let (dx, dy) = [(0.0, 0.0), (150.0, 150.0), (0.0, 180.0)][round];
             for (kind, x, y) in [
-                (vectorcraft_tools::PointerKind::Down, 50.0, 50.0),
-                (vectorcraft_tools::PointerKind::Drag, 90.0, 90.0),
-                (vectorcraft_tools::PointerKind::Up, 90.0, 90.0),
+                (vectorcraft_tools::PointerKind::Down, 50.0 + dx, 50.0 + dy),
+                (vectorcraft_tools::PointerKind::Drag, 90.0 + dx, 90.0 + dy),
+                (vectorcraft_tools::PointerKind::Up, 90.0 + dx, 90.0 + dy),
             ] {
                 app.session.pointer(&vectorcraft_tools::PointerEvent::new(kind, x, y), view).unwrap();
             }
@@ -434,10 +442,10 @@ fn row_sizes(rects: &[egui::Rect]) -> Vec<usize> {
 fn the_columns_command_toggles_or_sets_the_toolbar_columns() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let ctx = reader();
-    // 700 pt: too short for the single column, which scrolls instead of turning into two.
+    // 700 pt: too short for the single column, which scrolls instead of turning into two. The buttons it shows whole.
     let laid_out = |app: &mut VectorcraftApp, t0: f64| {
         let nodes = settled(app, &ctx, t0, 700.0);
-        cells(app, &nodes)
+        cells(app, &nodes).into_iter().filter(shown).collect::<Vec<_>>()
     };
     assert_eq!(app.run("window.toolbarColumns", json!({})).unwrap(), json!(true));
     let two = laid_out(&mut app, 0.0);
@@ -884,14 +892,14 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     let nodes = settled(&mut app, &ctx, 0.0, height);
     let rail = nodes.iter().find(|n| n.role() == Role::Toolbar && n.label() == Some("Tools")).and_then(bounds).expect("the rail is drawn");
     let tools = cells(&app, &nodes);
-    let in_view: Vec<&egui::Rect> = tools.iter().filter(|r| r.bottom() <= rail.bottom() + 0.5).collect();
+    let in_view: Vec<&egui::Rect> = tools.iter().filter(|r| shown(r) && r.bottom() <= rail.bottom() + 0.5).collect();
     assert!(in_view.len() < tools.len(), "the window is too short for every tool: {} of {}", in_view.len(), tools.len());
     let pitch = tools[1].top() - tools[0].top();
     let lowest = in_view.iter().map(|r| r.bottom()).fold(f32::MIN, f32::max);
     let bottom = rail.bottom();
     assert!(bottom - lowest < pitch, "the tools fill the rail to its bottom: the last in view ends at {lowest}, the rail at {bottom}");
     let proxy = named_rect(&nodes, "Fill and Stroke");
-    assert!(proxy.top() >= rail.bottom() - 0.5, "Fill and Stroke starts out of view: {proxy:?} under {rail:?}");
+    assert!(!shown(&proxy) && proxy.top() >= lowest, "Fill and Stroke starts out of view under the tools: {proxy:?} under {rail:?}");
 
     let wheel = Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
@@ -906,7 +914,62 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     }
     let nodes = settled(&mut app, &ctx, 2.0, height);
     let proxy = named_rect(&nodes, "Fill and Stroke");
-    let last = cells(&app, &nodes).into_iter().max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
-    assert!(proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
+    let last = cells(&app, &nodes).into_iter().filter(shown).max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
+    assert!(shown(&proxy) && proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
+}
+
+/// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
+/// whole pixels at 1x, 1.5x and 2x, and leave an inline gap on each side inside a tool button and an icon cell as the
+/// app draws them at UI scales 1 and 2.
+#[test]
+fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
+    use craft::theme::{AppSizes, Size};
+    use craft::ui::runtime::env::{Env, RootEnv};
+    use craft::ui::testing::Fixture;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    let tokens = |sizes: Arc<AppSizes>, density: Size| {
+        let seen = Rc::new(Cell::new(None));
+        let seen_in = Rc::clone(&seen);
+        let mut fixture = Fixture::new(move |ui| {
+            let env = Env::of(ui);
+            let t = env.tokens.tokens();
+            seen_in.set(Some((t.size.icon.lg, t.space.gap.inline)));
+        });
+        let mut root = RootEnv::new().density(density);
+        root.sizes = sizes;
+        fixture.root(root);
+        fixture.frame(vec![]);
+        seen.get().expect("the fixture drew a frame")
+    };
+    for density in [Size::Compact, Size::Comfortable] {
+        let (glyph, _) = tokens(crate::theme::app_sizes(), density);
+        let (framework, _) = tokens(Arc::new(AppSizes::default()), density);
+        assert!(glyph <= framework, "{density:?}: {glyph}-point rail glyphs, the framework's {framework}");
+        for ppp in [1.0_f32, 1.5, 2.0] {
+            let pixels = glyph * ppp;
+            assert!((pixels - pixels.round()).abs() < 1e-3, "{density:?}: a {glyph}-point glyph covers {pixels} pixels at {ppp}x");
+        }
+    }
+    let (glyph, gap) = tokens(crate::theme::app_sizes(), Size::Compact);
+    for scale in [1.0_f32, 2.0] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.session.prefs.ui_scaling = f64::from(scale);
+        let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+        assert_eq!(ctx.zoom_factor(), scale, "the frames run at UI scale {scale}");
+        let tool = tool_rect(&nodes, "selection");
+        let swatches = tl!("Swatches").to_string();
+        let cell = nodes
+            .iter()
+            .find(|n| n.role() == Role::Button && n.label() == Some(swatches.as_str()))
+            .and_then(bounds)
+            .expect("the icon column draws Swatches");
+        for (what, r) in [("tool button", tool), ("icon cell", cell)] {
+            let side = r.width().min(r.height());
+            assert!(glyph + 2.0 * gap <= side + 0.01, "scale {scale}: a {glyph}-point glyph and {gap}-point gaps fit the {what} {r:?}");
+        }
+    }
 }

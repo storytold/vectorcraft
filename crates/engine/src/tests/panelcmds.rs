@@ -132,20 +132,20 @@ fn artboards_are_added_and_duplicated_on_a_side() {
     let src = board(&s, 0);
     let before = undo(&s);
     assert_eq!(s.execute("artboard.new", &json!({"beside": 0, "side": "bottom"})).unwrap()["index"], 1);
-    assert_eq!(board(&s, 1), src + vectorcraft_geom::Vec2::new(0.0, src.height() + 20.0), "same size, 20 pt below");
+    assert_eq!(board(&s, 1), src + craft_geom::Vec2::new(0.0, src.height() + 20.0), "same size, 20 pt below");
     assert_eq!(undo(&s), before + 1, "one undo step");
     assert!(!s.doc().unwrap().doc.artboard_has_art(board(&s, 1)), "the new artboard is empty");
     s.execute("artboard.new", &json!({"beside": 0, "side": "left"})).unwrap();
-    assert_eq!(board(&s, 2), src + vectorcraft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
+    assert_eq!(board(&s, 2), src + craft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
     s.execute("artboard.new", &json!({"side": "top"})).unwrap();
-    assert_eq!(board(&s, 3), board(&s, 2) + vectorcraft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
+    assert_eq!(board(&s, 3), board(&s, 2) + craft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
     s.execute("artboard.new", &json!({"side": "top", "beside": null, "x": null})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
 
     let before = undo(&s);
     let out = s.execute("artboard.duplicate", &json!({"index": 0, "side": "right", "art": true})).unwrap();
     assert_eq!(out["index"], 4);
-    let dv = vectorcraft_geom::Vec2::new(src.width() + 20.0, 0.0);
+    let dv = craft_geom::Vec2::new(src.width() + 20.0, 0.0);
     assert_eq!(board(&s, 4), src + dv, "the copy sits 20 pt right of the artboard it copies");
     let copies: Vec<NodeId> = out["ids"].as_array().unwrap().iter().map(|v| NodeId(v.as_u64().unwrap())).collect();
     assert_eq!(copies.len(), 1);
@@ -1136,6 +1136,30 @@ fn new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it() {
     batches_and_isolation_keep_new_art_protected(&mut s, pasted);
 }
 
+/// A compound path pasted onto a locked artboard takes a path through node.move while it is still
+/// selected, and is refused as a destination once the selection leaves it out.
+#[test]
+fn node_move_into_new_compound_path_on_a_locked_artboard() {
+    let mut s = session();
+    let p = rect(&mut s);
+    let q = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let c = NodeId(s.execute("shape.rectangle", &json!({"x": 300, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let e = NodeId(s.execute("shape.rectangle", &json!({"x": 340, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [c.0, e.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 400, "height": 400})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 1, "locked": true})).unwrap();
+    let pasted = ids(&s.execute("edit.paste", &json!({"center": [1200, 200]})).unwrap()["ids"]);
+    assert_eq!(pasted.len(), 2);
+    let compound = s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>(), [compound], "the new compound path is selected");
+    s.execute("node.move", &json!({"id": p.0, "parent": compound, "index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(p), Some(NodeId(compound)), "new art takes the path");
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("node.move", &json!({"id": q.0, "parent": compound, "index": 0})).is_err(), "no longer new art");
+    assert_ne!(s.doc().unwrap().doc.parent_of(q), Some(NodeId(compound)));
+}
+
 /// The batch, isolation and group cases of [`new_art_on_a_locked_artboard_stays_editable_until_the_selection_leaves_it`],
 /// with the pasted art `pasted` selected.
 fn batches_and_isolation_keep_new_art_protected(s: &mut Session, pasted: Vec<u64>) {
@@ -1228,7 +1252,7 @@ fn locked_art_session(on: bool) -> Session {
 }
 
 /// The bounds of every object in the document, and how many objects the clipboard holds.
-fn art_and_clipboard(s: &Session) -> (Vec<Option<vectorcraft_geom::Rect>>, usize) {
+fn art_and_clipboard(s: &Session) -> (Vec<Option<craft_geom::Rect>>, usize) {
     let mut art = vec![];
     for layer in &s.doc().unwrap().doc.layers {
         layer.walk(&mut |n| {
@@ -2381,8 +2405,8 @@ fn delete_empty_artboards_check_matches_measuring_after_varied_changes() {
 /// [`Document::any_artboard_without_art`] answers as asking [`Document::artboard_has_art`] of each.
 #[test]
 fn empty_artboard_checks_match_the_visual_bounds_on_varied_strokes() {
+    use craft_geom::Rect;
     use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
-    use vectorcraft_geom::Rect;
     let mut seed: u64 = 0xa27b_0a2d_e6b7;
     let mut next = |n: u64| {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

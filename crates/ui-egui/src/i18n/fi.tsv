@@ -376,6 +376,9 @@
 	As Multiple Assets	Useina resursseina
 	Plug-ins	Laajennukset
 	No filter plug-ins installed	Suodinlaajennuksia ei ole asennettu
+	No panel plug-ins installed	Paneelilaajennuksia ei ole asennettu
+	This plug-in is no longer installed.	Tätä laajennusta ei ole enää asennettu.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Tiedosto on suurempi kuin 4 MiB, eikä laajennuksen paneeli saa enempää.
 	Install Plug-in…	Asenna laajennus…
 	Open this setting's help page	Avaa tämän asetuksen ohjesivu
 	Reload Plug-ins	Lataa laajennukset uudelleen
@@ -4151,6 +4154,8 @@ theme	Appearance	Ulkoasu
 	Install Plug-in	Asenna laajennus
 	List Plug-ins	Luettele laajennukset
 	Plug-in Info	Laajennuksen tiedot
+	Plug-in Panel	Laajennuksen paneeli
+	Plug-in Panel Event	Laajennuksen paneelin tapahtuma
 	Remove Plug-in	Poista laajennus
 	Run Plug-in	Suorita laajennus
 	Smooth	Tasainen
@@ -5334,6 +5339,8 @@ liquify-list-end	{0}, {1}	{0} ja {1}
 @msg	there is no script engine named {name}	skriptimoottoria nimeltä {name} ei ole
 @msg	`answers` must be a list of answers	`answers` on oltava vastausten luettelo
 @msg	`answers` has more than {MAX_ANSWERS} answers	kohteessa `answers` on yli {MAX_ANSWERS} vastausta
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} skriptipalettien tapahtumaa odottaa jo; tätä ei säilytetty
+@msg	The list's items changed before the choice was taken	Luettelon kohteet muuttuivat ennen kuin valinta otettiin vastaan
 @msg	`answers` is larger than 1 MiB	`answers` on suurempi kuin 1 MiB
 @msg	must be an object with `kind` and `value`	on oltava objekti, jossa on `kind` ja `value`
 @msg	must have exactly `kind` and `value`	siinä on oltava täsmälleen `kind` ja `value`

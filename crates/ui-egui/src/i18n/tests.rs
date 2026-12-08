@@ -12,6 +12,91 @@ fn translated() -> Vec<Lang> {
     Lang::all().filter(|l| l.complete_menus()).collect()
 }
 
+/// The embedded catalogs unpacked, as `I18n::from_owned` takes them; every one must unpack.
+fn unpacked() -> Vec<(String, String, String)> {
+    CATALOGS
+        .iter()
+        .map(|&(code, bytes, len, _)| (code.to_string(), String::new(), unpack(bytes, len).unwrap_or_else(|e| panic!("{code}: {e}"))))
+        .collect()
+}
+
+/// The embedded entry of `code`: (code, compressed text, text length).
+fn packed(code: &str) -> (&'static str, &'static [u8], usize) {
+    CATALOGS.iter().find(|c| c.0 == code).map(|&(code, bytes, len, _)| (code, bytes, len)).unwrap_or_else(|| panic!("{code} embedded"))
+}
+
+/// Each embedded name is the `@id language.name` row of its catalog, so the language list and the
+/// Preferences dropdown need no catalog unpacked.
+#[test]
+fn embedded_names_are_each_catalogs_language_name_row() {
+    let (i18n, _) = I18n::from_owned(unpacked(), &CATALOGS.iter().map(|c| c.0).collect::<Vec<_>>());
+    for &(code, _, _, name) in CATALOGS {
+        let lang = i18n.from_code(code).unwrap_or_else(|| panic!("{code} offered"));
+        assert!(!name.is_empty(), "{code}: no name embedded");
+        assert_eq!(name, i18n.name(lang), "{code}");
+    }
+}
+
+/// A catalog is embedded compressed and unpacks to its source file byte for byte.
+#[test]
+fn embedded_catalogs_are_compressed_and_unpack_to_their_source() {
+    for code in ["de", "ja"] {
+        let (_, bytes, len) = packed(code);
+        let source = std::fs::read_to_string(format!("{}/src/i18n/{code}.tsv", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(len, source.len(), "{code}");
+        assert!(bytes.len() * 2 < len, "{code}: {} bytes embedded for {len}", bytes.len());
+        assert_eq!(unpack(bytes, len).as_deref(), Ok(source.as_str()), "{code}");
+    }
+}
+
+/// Bytes that do not unpack to exactly the recorded length of UTF-8 text, or a length over the
+/// limit, give an error instead of a catalog.
+#[test]
+fn unpacking_rejects_a_catalog_that_does_not_match_its_record() {
+    use std::io::Write as _;
+    let (_, bytes, len) = packed("de");
+    assert!(unpack(bytes, len - 1).is_err(), "more text than recorded");
+    assert!(unpack(bytes, len + 1).is_err(), "less text than recorded");
+    assert!(unpack(&bytes[..bytes.len() / 2], len).is_err(), "cut short");
+    assert!(unpack(b"not a catalog", 13).is_err(), "not Brotli");
+    let over = unpack(bytes, MAX_CATALOG_BYTES + 1).unwrap_err();
+    assert!(over.contains("limit"), "{over}");
+    let mut not_utf8 = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut not_utf8, 4096, 9, 22);
+        encoder.write_all(&[b'a', 0xff, b'b']).unwrap();
+    }
+    assert!(unpack(&not_utf8, 3).is_err(), "not UTF-8");
+}
+
+/// Building the catalog set unpacks nothing: a catalog that does not unpack is found only when its
+/// language is first looked up in. It then shows English and is reported; the others load.
+#[test]
+fn a_catalog_is_unpacked_only_when_its_language_is_looked_up_in() {
+    static LIST: std::sync::LazyLock<Vec<CatalogEntry>> = std::sync::LazyLock::new(|| {
+        let (de, ja) = (packed("de"), packed("ja"));
+        vec![(de.0, de.1, de.2, "Deutsch"), ("fr", b"not a catalog", 13, "Français"), (ja.0, ja.1, ja.2, "日本語")]
+    });
+    static UNPACKS: AtomicUsize = AtomicUsize::new(0);
+    fn counted(packed: &[u8], len: usize) -> Result<String, String> {
+        UNPACKS.fetch_add(1, Ordering::SeqCst);
+        unpack(packed, len)
+    }
+    let (i18n, problems) = I18n::from_sources(sources(LIST.as_slice(), counted), &["de", "fr", "ja"]);
+    assert!(problems.is_empty(), "nothing unpacked yet: {problems:?}");
+    let fr = i18n.from_code("fr").unwrap();
+    assert_eq!(i18n.name(fr), "Français");
+    assert_eq!(i18n.languages().len(), 4);
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 0, "building, codes and names unpack nothing");
+    assert_eq!(i18n.t(fr, "Layers"), "Layers");
+    let de = i18n.from_code("de").unwrap();
+    assert_ne!(i18n.t(de, "Layers"), "Layers");
+    assert_eq!(UNPACKS.load(Ordering::SeqCst), 2, "only the two languages looked up in");
+    let found = i18n.check_all();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("fr/app: "), "{found:?}");
+}
+
 /// (language, context, English source, the term the language's glossary gives it). One row per
 /// rule: a term for a concept, a punctuation mark's typography.
 const TERMS: &[(&str, &str, &str, &str)] = &[
@@ -143,20 +228,77 @@ fn messages_translate_in_every_complete_language() {
     assert_eq!(message(lang("de"), &saved(2)), "/out/art with notes.pdf mit 2 Hinweisen gespeichert: a note");
 }
 
-/// Gujarati has no face to show it on the web unless one is bundled, so the web does not offer
-/// it then; every other build offers it.
+/// On the web a language is offered only when a face draws each of its scripts: Latin, Cyrillic
+/// and Greek always, any other script only with a face tagged with it (the union tags `Jpan` and
+/// `Kore` count for their parts). Every other build offers every language.
 #[test]
-fn gujarati_web_selection_requires_a_bundled_interface_font() {
-    let codes = |web, font| {
-        let (i18n, problems) = I18n::new(EMBEDDED, &offered_codes(web, font));
+fn web_offers_a_language_only_when_its_scripts_have_a_face() {
+    let codes = |web, faces: &[&[&str]]| {
+        let (i18n, problems) = I18n::from_owned(unpacked(), &offered_codes(web, faces));
         assert!(problems.is_empty(), "{problems:?}");
         i18n.languages().into_iter().map(|l| i18n.code(l).to_string()).collect::<Vec<_>>()
     };
-    let gu = "gu".to_string();
-    assert!(!codes(true, false).contains(&gu));
-    assert!(codes(true, true).contains(&gu));
-    assert!(codes(false, false).contains(&gu));
-    assert!(codes(true, false).contains(&"hi".to_string()));
+    let has = |list: &[String], code: &str| list.iter().any(|c| c == code);
+    let bare = codes(true, &[]);
+    for code in ["de", "ru", "el"] {
+        assert!(has(&bare, code), "{code}: drawn by the interface's own faces: {bare:?}");
+    }
+    for code in ["gu", "hi", "ja", "ko"] {
+        assert!(!has(&bare, code), "{code}: no face draws it: {bare:?}");
+    }
+    let gujarati = codes(true, &[&["Gujr"]]);
+    assert!(has(&gujarati, "gu") && !has(&gujarati, "hi"), "{gujarati:?}");
+    let japanese = codes(true, &[&["Jpan", "Latn"]]);
+    assert!(has(&japanese, "ja") && has(&japanese, "zh-hans") && !has(&japanese, "ko"), "Korean needs Hangul too: {japanese:?}");
+    assert!(has(&codes(true, &[&["Hang", "Kore"]]), "ko"));
+    let native = codes(false, &[]);
+    for code in ["gu", "hi", "ja"] {
+        assert!(has(&native, code), "{code}: the desktop falls back to installed fonts: {native:?}");
+    }
+    assert!(!has_face_for("lo", &[]));
+    assert!(!has_face_for("lo", &[&["Thai"]]), "a Thai face does not draw Lao");
+    assert!(has_face_for("lo", &[&["Laoo"]]));
+}
+
+/// The web build embeds only its Japanese interface face and serves the rest (the `startup` and
+/// `demand` lines of `crates/text/web-fonts.txt`): with those, it offers every language the
+/// craft-fonts checkout has faces for, and it has a face for Gujarati and Lao where the checkout
+/// has one. An older checkout that lacks a face leaves that language out on the web only.
+#[test]
+fn web_serves_a_face_for_every_offered_language() {
+    let has = |script: &str| vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script(script));
+    if !has("Jpan") {
+        eprintln!("skipped: built without craft-fonts");
+        return;
+    }
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    for (code, script) in [("gu", "Gujr"), ("lo", "Laoo")] {
+        if has(script) {
+            assert!(has_face_for(code, &web), "{code}: the checkout has a {script} face, but the web does not serve it");
+        }
+    }
+    let checkout: Vec<&[&str]> = vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).collect();
+    let drawable: Vec<_> = offered_codes(false, &[]).into_iter().filter(|code| has_face_for(code, &checkout)).collect();
+    assert_eq!(offered_codes(true, &web), drawable);
+}
+
+/// Persian is offered in the picker by its own name, on the desktop and on the web, a saved `fa`
+/// preference restores it, and the system locales of Iran and Afghanistan select it.
+#[test]
+fn persian_is_offered_and_a_saved_preference_restores_it() {
+    let fa = lang("fa");
+    assert_eq!(fa.name(), "فارسی");
+    assert!(Lang::for_picker().contains(&fa));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"fa") && offered_codes(false, &[]).contains(&"fa"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "fa" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), fa);
+    assert_eq!(tr(fa, "Layers"), "لایه‌ها");
+    for tag in ["fa", "FA", "fa-IR", "fa_IR.UTF-8", "fa-AF"] {
+        assert_eq!(shared().match_tag(tag), Some(fa), "{tag}");
+    }
 }
 
 /// A numbered built-in name shows its name before the number translated and the number as it
@@ -173,16 +315,39 @@ fn numbered_labels_translate_the_name_before_the_number() {
     assert_eq!(numbered_label(Lang::EN, "Grays 12"), "Grays 12");
 }
 
+/// Arabic is offered: the picker lists it, a saved `ar` preference selects it, and its catalog
+/// counts as complete. The web offers it only with an Arabic face to draw it, as Gujarati.
 #[test]
-fn arabic_is_preparatory_and_unavailable_to_users() {
-    assert_eq!(Lang::from_code("ar"), None);
-    assert!(!Lang::for_picker().iter().any(|l| l.code() == "ar"));
-    assert_eq!(Lang::from_pref("ar"), Lang::from_pref("auto"));
+fn arabic_is_offered_and_a_saved_preference_restores_it() {
+    let ar = Lang::from_code("ar").expect("Arabic is offered");
+    assert!(Lang::for_picker().contains(&ar));
+    assert_eq!(Lang::from_pref("ar"), ar);
+    assert!(ar.complete_menus());
+    assert_eq!(tr(ar, "Layers"), "الطبقات");
+    assert!(offered_codes(false, &[]).contains(&"ar"));
+    assert!(!offered_codes(true, &[&["Gujr", "Jpan", "Hang"]]).contains(&"ar"));
+    assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
+}
+
+/// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
+/// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
+/// has the face.
+#[test]
+fn web_offers_arabic_with_the_served_arabic_face() {
+    if !vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.has_script("Arab")) {
+        eprintln!("skipped: built without craft-fonts, or one without an Arabic face");
+        return;
+    }
+    let mut web: Vec<&[&str]> = vectorcraft_text::WEB_FONTS.iter().filter(|w| w.startup || w.demand).map(|w| w.scripts).collect();
+    web.push(&["Jpan"]);
+    assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
+    assert!(offered_codes(true, &web).contains(&"ar"));
+    assert!(!has_face_for("ar", &[&["Jpan"]]), "without it, nothing draws Arabic on the web");
 }
 
 #[test]
 fn arabic_plural_rule_and_catalog_infrastructure() {
-    let (i18n, problems) = I18n::new(EMBEDDED, &["ar"]);
+    let (i18n, problems) = I18n::from_owned(unpacked(), &["ar"]);
     assert!(problems.is_empty(), "{problems:?}");
     let ar = i18n.from_code("ar").expect("ar offered in custom instance");
     assert_eq!(i18n.name(ar), "العربية");
@@ -219,7 +384,7 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
 fn bundled_catalogs_are_consistent() {
     let problems = shared().check_all();
     assert!(problems.is_empty(), "{problems:#?}");
-    for (code, _, app) in EMBEDDED {
+    for (code, _, app) in unpacked() {
         for line in app.lines() {
             let mut columns = line.split('\t');
             let (Some("@id"), Some(id)) = (columns.next(), columns.next()) else { continue };
@@ -258,7 +423,7 @@ fn unescaped(column: &str) -> String {
 #[test]
 fn message_translations_keep_their_english_edges() {
     let mut wrong = Vec::new();
-    for (code, _, catalog) in EMBEDDED {
+    for (code, _, catalog) in unpacked() {
         for line in catalog.lines() {
             let mut columns = line.splitn(3, '\t');
             let (Some(ctx @ ("@msg" | "@msgplural")), Some(src), Some(tr)) = (columns.next(), columns.next(), columns.next()) else { continue };
@@ -2050,7 +2215,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg",
+    "nl", "da", "id", "bg", "gu", "fa", "ar",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
@@ -2693,7 +2858,7 @@ fn pickers_name_file_types_in_the_interface_language() {
 /// (context, English source) of the labels [`untranslated_report`] lists for a language without
 /// their rows: the file dialogs' filter names, the status bar's timings, New Document's preset
 /// name, the contributor tooltips, the gradient kind in a swatch's description, the printer mark
-/// styles and the label of the 3D gizmo's light.
+/// styles, the label of the 3D gizmo's light and Preflight's Screen output.
 const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("file-filter", "All readable files"),
     ("file-filter", "All placeable files"),
@@ -2721,4 +2886,5 @@ const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("mark-style", "Japanese"),
     ("", "Roman"),
     ("lighting", "Light"),
+    ("preflight-output", "Screen"),
 ];

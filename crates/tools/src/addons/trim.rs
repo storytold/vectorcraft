@@ -1,7 +1,7 @@
 //! Trim at Crossings Tool (Path Precision Tools): a click removes the stretch of the path under the
 //! pointer between the places where other paths, or the path itself, cross it; a drag draws a
-//! rectangle and removes every stretch it touches; an Alt-drag draws a freehand line and removes
-//! every stretch it crosses. Each runs `addon.pathtools.trim` on release, as one undo step, on
+//! freehand line, as the Knife does, and removes every stretch it crosses; an Alt-drag draws a
+//! rectangle and removes every stretch it touches. Each runs `addon.pathtools.trim` on release, as one undo step, on
 //! every path that can be edited, selected or not. Escape during a drag removes nothing.
 //!
 //! Hovering shows in red the stretch a click would remove while finding its crossings takes at
@@ -10,9 +10,9 @@
 
 pub mod plan;
 
+use craft_geom::{BezPath, PathData, Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{BezPath, PathData, Point, Rect};
 use vectorcraft_pathops::addons::pathtools as pt;
 
 use self::plan::{Limits, Pick, Stretches};
@@ -49,7 +49,7 @@ pub struct TrimTool {
     /// Where the press started, while the button is down.
     start: Option<Point>,
     end: Point,
-    /// An Alt-drag's freehand line (empty for a rectangle).
+    /// A drag's freehand line (empty for an Alt-drag's rectangle).
     line: Vec<Point>,
     freehand: bool,
     /// The pointer went `MIN_DRAG_PX` or more from the press: the gesture is a drag from then on.
@@ -169,7 +169,7 @@ impl Tool for TrimTool {
             PointerKind::Down => {
                 self.start = Some(ev.pos);
                 self.end = ev.pos;
-                self.freehand = ev.mods.alt;
+                self.freehand = !ev.mods.alt;
                 self.moved = false;
                 self.line = if self.freehand { vec![ev.pos] } else { vec![] };
                 // Until the pointer moves away, the press is a click at this point.
@@ -266,9 +266,9 @@ impl Tool for TrimTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
+    use craft_geom::kurbo::{ParamCurve, PathSeg};
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Document, Node, Selection};
-    use vectorcraft_geom::kurbo::{ParamCurve, PathSeg};
-    use vectorcraft_geom::shapes;
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
         PointerEvent::new(kind, x, y)
@@ -292,12 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_trims_what_its_rectangle_touches_and_escape_drops_it() {
+    fn an_alt_drag_trims_what_its_rectangle_touches_and_escape_drops_it() {
         let (d, _) = doc_with_rect();
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
+        let alt = Mods { alt: true, ..Mods::default() };
         let mut t = TrimTool::default();
-        t.pointer(&cx, &ev(PointerKind::Down, 160.0, 130.0));
+        t.pointer(&cx, &ev(PointerKind::Down, 160.0, 130.0).with_mods(alt));
         assert!(t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 90.0)).is_empty(), "nothing runs while dragging");
         assert!(matches!(
             t.overlays(&cx).as_slice(),
@@ -316,53 +317,55 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_that_comes_back_near_the_press_stays_a_rectangle() {
+    fn an_alt_drag_that_comes_back_near_the_press_stays_a_rectangle() {
         let (d, _) = doc_with_rect();
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
+        let alt = Mods { alt: true, ..Mods::default() };
         let mut t = TrimTool::default();
-        t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 20.0, 20.0));
         t.pointer(&cx, &ev(PointerKind::Drag, 1.0, 1.0));
         assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Marquee(r)] if *r == Rect::new(0.0, 0.0, 1.0, 1.0)));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
         assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"rect": [0.0, 0.0, 1.0, 1.0]}))]);
         // A drag that stays within a pixel or two is still a click.
-        t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 2.0, 0.0));
         let up = t.pointer(&cx, &ev(PointerKind::Up, 1.0, 1.0));
         assert!(matches!(up.as_slice(), [Action::Exec(_, v)] if v.get("at").is_some()), "{up:?}");
     }
 
     #[test]
-    fn an_alt_drag_trims_what_its_line_crosses() {
+    fn a_drag_trims_what_its_freehand_line_crosses() {
         let (d, _) = doc_with_rect();
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
         let alt = Mods { alt: true, ..Mods::default() };
         let mut t = TrimTool::default();
-        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0).with_mods(alt));
-        t.pointer(&cx, &ev(PointerKind::Drag, 10.2, 10.0).with_mods(alt));
-        t.pointer(&cx, &ev(PointerKind::Drag, 40.0, 30.0));
-        assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Path { .. }]));
-        // Alt at the press decides; points less than a pixel apart are one.
-        let up = t.pointer(&cx, &ev(PointerKind::Up, 80.0, 30.0));
+        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 10.2, 10.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 40.0, 30.0).with_mods(alt));
+        assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Path { .. }]), "the line, not a marquee");
+        // Alt at the press decides, so pressing it during the drag keeps the line; points less
+        // than a pixel apart are one.
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 80.0, 30.0).with_mods(alt));
         assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"points": [[10.0, 10.0], [40.0, 30.0], [80.0, 30.0]]}))]);
-        // An Alt-click is a click.
-        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0).with_mods(alt));
-        let up = t.pointer(&cx, &ev(PointerKind::Up, 10.0, 10.0).with_mods(alt));
+        // A click is a click.
+        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 10.0, 10.0));
         assert!(matches!(up.as_slice(), [Action::Exec(_, v)] if v.get("at").is_some()), "{up:?}");
         // So is one that moves a pixel or two, and one that goes away and comes back is a line.
-        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0).with_mods(alt));
-        t.pointer(&cx, &ev(PointerKind::Drag, 12.0, 10.0).with_mods(alt));
-        let up = t.pointer(&cx, &ev(PointerKind::Up, 12.0, 11.0).with_mods(alt));
+        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 12.0, 10.0));
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 12.0, 11.0));
         assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"at": [10.0, 10.0], "tolerance": 4.0}))]);
-        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0).with_mods(alt));
-        t.pointer(&cx, &ev(PointerKind::Drag, 40.0, 10.0).with_mods(alt));
-        let up = t.pointer(&cx, &ev(PointerKind::Up, 10.0, 11.0).with_mods(alt));
+        t.pointer(&cx, &ev(PointerKind::Down, 10.0, 10.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 40.0, 10.0));
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 10.0, 11.0));
         assert_eq!(up, vec![Action::Exec(COMMAND.into(), json!({"points": [[10.0, 10.0], [40.0, 10.0], [10.0, 11.0]]}))]);
         // A line past the cap is dropped rather than cut short.
-        t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0).with_mods(alt));
+        t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0));
         for i in 1..=MAX_POINTS {
             t.pointer(&cx, &ev(PointerKind::Drag, i as f64 * 2.0, 0.0));
         }
@@ -551,15 +554,15 @@ mod tests {
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
         let mut t = TrimTool::default();
-        // A rectangle across the ellipse's top: its upper half.
-        t.pointer(&cx, &ev(PointerKind::Down, 190.0, 90.0));
+        let alt = Mods { alt: true, ..Mods::default() };
+        // An Alt rectangle across the ellipse's top: its upper half.
+        t.pointer(&cx, &ev(PointerKind::Down, 190.0, 90.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 210.0, 110.0));
         assert!(matches!(shown(&t, &cx).as_slice(), [e] if ends_are(*e, (100.0, 150.0), (300.0, 150.0))));
         t.pointer(&cx, &ev(PointerKind::Up, 210.0, 110.0));
         assert!(shown(&t, &cx).is_empty(), "the release drops the preview");
-        // An Alt line through the ellipse's left side and the line's left end.
-        let alt = Mods { alt: true, ..Mods::default() };
-        t.pointer(&cx, &ev(PointerKind::Down, 60.0, 140.0).with_mods(alt));
+        // A line through the ellipse's left side and the line's left end.
+        t.pointer(&cx, &ev(PointerKind::Down, 60.0, 140.0));
         t.pointer(&cx, &ev(PointerKind::Drag, 110.0, 160.0));
         assert_eq!(shown(&t, &cx).len(), 2, "the line's end and the ellipse's lower half");
         t.key(&cx, ToolKey::Escape, Mods::default());
@@ -569,7 +572,7 @@ mod tests {
         let many: Vec<PathData> = (0..=PREVIEW.paths).map(|i| open(&[(0.0, i as f64 * 2.0), (100.0, i as f64 * 2.0)])).collect();
         let (d, _) = doc_of(many);
         let cx = crate::testutil::cx(&d, &sel, &p);
-        t.pointer(&cx, &ev(PointerKind::Down, 50.0, -10.0));
+        t.pointer(&cx, &ev(PointerKind::Down, 50.0, -10.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 60.0, 500.0));
         assert!(shown(&t, &cx).is_empty());
         assert!(matches!(t.overlays(&cx).as_slice(), [Overlay::Marquee(_)]));
@@ -601,14 +604,15 @@ mod tests {
         let (d, _) = doc_of(vec![row(0.0), row(10.0), row(20.0)]);
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
+        let alt = Mods { alt: true, ..Mods::default() };
         let mut t = TrimTool::default();
-        t.pointer(&cx, &ev(PointerKind::Down, -1.0, -1.0));
+        t.pointer(&cx, &ev(PointerKind::Down, -1.0, -1.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 80.0, 21.0));
         assert!(shown(&t, &cx).is_empty());
         t.pointer(&cx, &ev(PointerKind::Drag, 80.0, 5.0));
         assert!(shown(&t, &cx).is_empty());
         t.pointer(&cx, &ev(PointerKind::Up, 80.0, 5.0));
-        t.pointer(&cx, &ev(PointerKind::Down, -1.0, -1.0));
+        t.pointer(&cx, &ev(PointerKind::Down, -1.0, -1.0).with_mods(alt));
         t.pointer(&cx, &ev(PointerKind::Drag, 80.0, 5.0));
         assert_eq!(shown(&t, &cx).len(), 1);
     }

@@ -11,8 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use vectorcraft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveNearest, PathSeg};
-use vectorcraft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape as _, SubPath};
+use craft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveNearest, PathSeg};
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape as _, SubPath};
 use vectorcraft_pathops::{Adjacency, DEFAULT_PRECISION, SHAPE_BUILDER_MAX_SEGMENTS, Shape, adjacency, find_gaps, interior_point, unite_all};
 
 /// Most panels one blank may have. Its hinges are the edges of a planar graph on its panels, so there

@@ -20,10 +20,10 @@ use craft::ui::fonts::FontRef;
 use craft::ui::primitives::{DocRun, DocText, Draw, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
-use vectorcraft_geom::{BezPath, Point, Rect};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_tools::Overlay;
 
@@ -65,6 +65,11 @@ const WAVE_MAX: usize = 4_000;
 /// The most words underlined in one text object: past it the rest of the object isn't checked, so a
 /// long story of unknown words costs one check's worth.
 const MAX_UNDERLINED: usize = 1_000;
+
+/// The radius of a missing link's badge and the size of its question mark, in screen points: the
+/// same at every zoom.
+const MISSING_BADGE_RADIUS: f32 = 7.0;
+const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
@@ -158,6 +163,9 @@ pub(crate) struct Marks {
     fade: Vec<[Pos2; 4]>,
     bleed: Vec<BezPath>,
     artboard_marks: Vec<BezPath>,
+    /// View › Show Missing Links: each visible missing linked image or placed document in view, as
+    /// its box on the screen and where its badge sits (the box's top left corner in the document).
+    pub(crate) missing: Vec<([Pos2; 4], Pos2)>,
 }
 
 /// Drops the hidden-character and spelling memos and the text nodes they hold.
@@ -194,6 +202,8 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         return m;
     };
     let key = (st.uid, st.revision);
+    // The link watcher's last scan: nothing here reads files.
+    m.missing = missing_links(st, view);
     if fades && let Some(shown) = app.view() {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
     }
@@ -308,6 +318,18 @@ fn text_nodes(layers: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut out = Vec::new();
     walk(layers, &mut out);
     out
+}
+
+/// The missing links [`DocState::marked_missing_links`] marks in view: each one's box on the screen
+/// (following a turned view) and its badge's place.
+fn missing_links(st: &DocState, view: &CanvasView) -> Vec<([Pos2; 4], Pos2)> {
+    st.marked_missing_links()
+        .into_iter()
+        .filter_map(|id| st.doc.node(id))
+        .filter(|n| in_view(n, view))
+        .filter_map(|n| n.geometric_bounds())
+        .map(|b| (view.quad(b), view.to_screen(Point::new(b.x0, b.y0))))
+        .collect()
 }
 
 /// Whether `n`'s box meets the part of the document the view shows (the box round the view's
@@ -447,7 +469,7 @@ impl HiddenMarks {
         // The ascent of the line holding `byte`, which sizes the mark.
         let ascent = |byte: usize| lay.lines.iter().find(|l| (l.start..l.end).contains(&byte)).or(lay.lines.first()).map_or(0.0, |l| l.ascent);
         let place = |mark: HiddenMark, at: Point, anchor: MarkAnchor, byte: usize| PlacedMark::new(mark, tx.xf * at, anchor, ascent(byte));
-        let along = |angle: f64| vectorcraft_geom::Vec2::new(angle.cos(), angle.sin());
+        let along = |angle: f64| craft_geom::Vec2::new(angle.cos(), angle.sin());
         let mut out = vec![];
         // A list marker's glyphs and a hyphen the layout adds at a break (length 0) stand for no
         // character. Glyphs before the start of an open path draw nothing. A character drawn with
@@ -549,6 +571,8 @@ pub(crate) struct ArtMarks<'a> {
     arm_color: [u8; 3],
     /// The print tiles.
     tiles: &'a [Tile],
+    /// The missing links' boxes and badges.
+    missing: &'a [([Pos2; 4], Pos2)],
 }
 
 impl<'a> ArtMarks<'a> {
@@ -565,6 +589,7 @@ impl<'a> ArtMarks<'a> {
             arms: &marks.arms,
             arm_color: marks.arm_color,
             tiles: &marks.tiles,
+            missing: &marks.missing,
         }
         .label(label)
     }
@@ -600,9 +625,8 @@ impl Component for ArtMarks<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let style = &cx.style;
         let draw = ui.draw();
-        for quad in self.fade {
-            draw.data_fill(&PaintShape::Polygon(quad.to_vec()), FADE_OUTSIDE);
-        }
+        let pieces: Vec<_> = self.fade.iter().map(|quad| quad.to_vec()).collect();
+        draw.data_fill_tiled(&pieces, FADE_OUTSIDE);
         let bleed = self.bleed.iter().map(|path| (path, style.bleed));
         for (path, color) in bleed.chain(self.artboard_marks.iter().map(|path| (path, style.marks))) {
             for (points, closed) in path_runs(&self.view, path) {
@@ -624,6 +648,9 @@ impl Component for ArtMarks<'_> {
         }
         for tile in self.tiles {
             paint_tile(&draw, tile);
+        }
+        for (quad, at) in self.missing {
+            paint_missing(&draw, quad, *at, style.bad);
         }
     }
 
@@ -652,6 +679,16 @@ fn paint_tile(draw: &Draw<'_>, tile: &Tile) {
     draw.stroke(&PaintShape::Path(tile.edge.clone()), StrokeWidth::Hairline, color);
     let run = [DocRun::new(tile.label.as_str(), FontRef::proportional(), TILE_NUMBER_SIZE, color)];
     let room = egui::Rect::from_min_size(tile.at, Vec2::new(TILE_NUMBER_SIZE * 0.7 * tile.label.len().max(1) as f32, TILE_NUMBER_SIZE * 1.4));
+    draw.doc(room, &DocText::new(&run));
+}
+
+/// One missing link: a thick outline round its box and, at the box's corner, a filled badge with a
+/// question mark, so the mark doesn't rely on its colour alone.
+fn paint_missing(draw: &Draw<'_>, quad: &[Pos2; 4], at: Pos2, color: StyleColor) {
+    draw.stroke(&PaintShape::Path(ring(quad.to_vec(), true)), StrokeWidth::Thick, color);
+    draw.fill(&PaintShape::Circle(at, MISSING_BADGE_RADIUS), color);
+    let run = [DocRun::new("?", FontRef::proportional(), MISSING_BADGE_TEXT, DataColor::new(Color32::WHITE))];
+    let room = egui::Rect::from_min_size(at - Vec2::new(MISSING_BADGE_TEXT * 0.3, MISSING_BADGE_TEXT * 0.7), Vec2::splat(MISSING_BADGE_TEXT * 1.4));
     draw.doc(room, &DocText::new(&run));
 }
 
@@ -845,10 +882,10 @@ const COMB_SCALE: f64 = 2000.0;
 /// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
 /// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
 /// and a line through the teeth's tips, in the path's layer color. At most
-/// [`vectorcraft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use vectorcraft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
+    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];

@@ -7,6 +7,7 @@
 //!
 //! [`fold`] finds the panels and hinges of a flat packaging blank from its fold lines.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod fold;
 mod solid;
@@ -26,7 +27,8 @@ pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
-    Mesh, MeshPart, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, revolve_mesh, revolve_mesh_surface,
+    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
+    revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
 };
 mod shadow;
 pub use shadow::{
@@ -34,8 +36,8 @@ pub use shadow::{
     plane_shadowed, revolve_facets_shadowed, revolve_shadowed,
 };
 
-use vectorcraft_geom::kurbo::{ParamCurveArclen, ParamCurveDeriv};
-use vectorcraft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
+use craft_geom::kurbo::{ParamCurveArclen, ParamCurveDeriv};
+use craft_geom::{BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
 
 /// Resource limits shared by desktop, CLI and browser evaluation.
 const MAX_PROFILE_POINTS: usize = 16_384;
@@ -313,6 +315,23 @@ impl Revolve {
         [ch * cr, -ch * sr, if o.light_behind { -sh } else { sh }]
     }
 
+    /// The directional lights the surface is shaded with: its [`Revolve::lights`], or the one light
+    /// its single-light settings describe.
+    pub fn active_lights(self) -> Vec<Light> {
+        let o = self.sanitized();
+        match o.lights {
+            Some(lights) => lights.iter().copied().collect(),
+            None => vec![Light {
+                rotation: o.light_rotation,
+                height: o.light_height,
+                behind: o.light_behind,
+                color: o.light_color,
+                intensity: o.light_intensity,
+                softness: o.light_softness,
+            }],
+        }
+    }
+
     /// Light-direction orbits as (centre, cosine basis, sine basis), in view space.
     /// The first changes the Rotation at the current Height: a circle on the page. The second
     /// changes the Height at the current Rotation; its parameter runs 0..90 degrees.
@@ -440,7 +459,7 @@ pub fn revolve_surface_size(path: &PathData, bounds: Rect, options: Revolve) -> 
 
 /// The length of contour `sp` that sweeps a surface about `axis`: every segment but those that lie
 /// wholly on the axis.
-fn swept_length(sp: &vectorcraft_geom::SubPath, axis: f64) -> f64 {
+fn swept_length(sp: &craft_geom::SubPath, axis: f64) -> f64 {
     let segments = if sp.closed { sp.anchors.len() } else { sp.anchors.len().saturating_sub(1) };
     (0..segments)
         .map(|i| {
@@ -1040,7 +1059,7 @@ impl HoleSearch {
         if self.contours.get(own).and_then(|c| c.2).is_none() {
             return Ok(vec![]);
         }
-        let line = vectorcraft_geom::kurbo::Line::new(a, b);
+        let line = craft_geom::kurbo::Line::new(a, b);
         let reach = Rect::from_points(a, b);
         let mut out = vec![];
         for j in self.candidates(own, reach)? {
@@ -1241,7 +1260,7 @@ fn cut_region(points: &[Point], closed: bool, axis: f64) -> Vec<Vec<Point>> {
     if ring.len() < 3 {
         return vec![];
     }
-    let crossed = PathData::new(vec![vectorcraft_geom::SubPath::polyline(&ring, true)]);
+    let crossed = PathData::new(vec![craft_geom::SubPath::polyline(&ring, true)]);
     // A loop thinner than 0.000001 pt is left out, as the solids' rings leave out such debris.
     match vectorcraft_pathops::try_unite_all_with(&[(&crossed, FillRule::NonZero)], 1e-6) {
         Ok(loops) => loops
@@ -1329,7 +1348,7 @@ fn cut_face(at: &Sweeping, regions: &[&Vec<Point>], step: usize, eye: Option<f64
     if drawn.iter().flatten().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return Err("Revolve projection is not finite".into());
     }
-    face.outline = Some(PathData::new(drawn.iter().map(|c| vectorcraft_geom::SubPath::polyline(c, true)).collect()));
+    face.outline = Some(PathData::new(drawn.iter().map(|c| craft_geom::SubPath::polyline(c, true)).collect()));
     Ok(Some(face))
 }
 
@@ -1389,8 +1408,7 @@ fn cut_loops(contours: &[(Vec<Point>, bool)], rule: FillRule, axis: f64) -> Resu
         [] => {}
         [one] => out.extend(outlined(cut_region(one, true, axis))),
         _ => {
-            let subpaths =
-                rings.iter().map(|r| cut_ring(r, true, axis)).filter(|r| r.len() >= 3).map(|r| vectorcraft_geom::SubPath::polyline(&r, true));
+            let subpaths = rings.iter().map(|r| cut_ring(r, true, axis)).filter(|r| r.len() >= 3).map(|r| craft_geom::SubPath::polyline(&r, true));
             let path = PathData::new(subpaths.collect());
             let filled = vectorcraft_pathops::try_unite_all_with(&[(&path, rule)], 1e-6).map_err(|_| TOO_COMPLEX_PROFILE.to_string())?;
             // The union gives outlines counterclockwise and holes clockwise. A loop thinner than

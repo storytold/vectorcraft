@@ -7,11 +7,11 @@
 #[cfg(test)]
 mod tests;
 
+use craft_geom::kurbo::Affine;
+use craft_geom::{FillRule, PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_geom::kurbo::Affine;
-use vectorcraft_geom::{FillRule, PathData, Point, SubPath};
 use vectorcraft_pathops::addons::pathtools as pt;
 
 use super::super::super::object::choice;
