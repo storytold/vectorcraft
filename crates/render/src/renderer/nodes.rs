@@ -605,6 +605,23 @@ impl Renderer {
                 self.draw_children(ctx, f, children, knockout)
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
+                // Inside live type (a color glyph's clip box), the clipping path draws hollow and
+                // clips the filled layers, as it does in Preview.
+                if self.outline_type
+                    && let Some((clip, rest)) = children.split_first()
+                    && let Some(region) = self.clip_of(clip)
+                {
+                    self.outline_type = false;
+                    self.draw_outline_member(ctx, f, clip);
+                    self.outline_type = true;
+                    let comp = Composite { clip: Some((&region.0, region.1)), ..Default::default() };
+                    self.group(ctx, f, comp, &mut |r, c, fr| {
+                        for m in rest {
+                            r.draw_outline_member(c, fr, m);
+                        }
+                    });
+                    return;
+                }
                 // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
                 let piece = n.warp_piece_image();
                 for c in children {

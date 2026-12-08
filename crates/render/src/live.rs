@@ -623,7 +623,7 @@ impl Renderer {
             | NodeKind::Layer { .. } => {
                 let type_outer = self.outline_type_ids.len();
                 if f.opts.outline {
-                    crate::fx::live_type_ids(f.symbols, a, &mut Default::default(), &mut self.outline_type_ids);
+                    crate::fx::live_type_ids(f.symbols, a, &mut self.outline_type_ids);
                 }
                 let items = self.live_expanded(f.symbols, a, cache);
                 // An evaluation the cache did not keep is made again in the next frame.

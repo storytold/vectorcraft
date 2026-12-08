@@ -327,3 +327,64 @@ fn outline_view_leaves_color_glyph_clip_boxes_hollow() {
     assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "live color glyph layers are filled");
     assert!(box_only.iter().all(|&(x, y)| white(img.pixel(x, y))), "the clip box stays hollow");
 }
+
+/// A COLRv1 glyph's clip box that cuts through its layer clips the filled layer in Outline view:
+/// the layer is filled inside the box and draws nothing outside it.
+#[test]
+fn outline_view_clips_color_glyph_layers_to_their_clip_box() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLR_CLIPPED_FAMILY, colr_clipped_font};
+    let _fonts = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_clipped_font().expect("the synthetic COLR font builds"));
+    let style = CharStyle { font_family: COLR_CLIPPED_FAMILY.into(), size: 100.0, ..Default::default() };
+    let t = TextObject::point(Point::new(20.0, 130.0), &COLOUR_CHAR.to_string(), style);
+    let geom = crate::text_geom::text_geom(&t);
+    fn paths(n: &Node, clips: &mut BezPath, layers: &mut BezPath) {
+        if let NodeKind::Path { path, clipping, .. } = &n.kind {
+            if *clipping { &mut *clips } else { &mut *layers }.extend(path.to_bezpath());
+        }
+        for c in n.children().into_iter().flatten() {
+            paths(c, clips, layers);
+        }
+    }
+    let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
+    for (_, art) in &geom.colours {
+        paths(art, &mut clips, &mut layers);
+    }
+    clips.apply_affine(t.xf);
+    layers.apply_affine(t.xf);
+    let edge = clips.bounding_box().x1;
+    let (inside, outside): (Vec<_>, Vec<_>) = deep_inside(&layers).into_iter().partition(|&(x, _)| f64::from(x) + 0.5 < edge);
+    let inside: Vec<_> = inside.into_iter().filter(|&(x, _)| f64::from(x) + 4.5 < edge).collect();
+    let outside: Vec<_> = outside.into_iter().filter(|&(x, _)| f64::from(x) - 3.5 > edge).collect();
+    assert!(inside.len() > 50 && outside.len() > 50, "the clip box cuts the layer: {} and {} pixels", inside.len(), outside.len());
+    let img = outline_view(|d| Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    assert!(inside.iter().all(|&(x, y)| dark(img.pixel(x, y))), "the layer is filled inside its clip box");
+    assert!(outside.iter().all(|&(x, y)| white(img.pixel(x, y))), "the layer is clipped outside its clip box");
+}
+
+/// Generated art can give live type and type converted to outlines the same id (an Intertwine
+/// group's copies give every object id 0): the converted type stays hollow while the live type
+/// is filled.
+#[test]
+fn outline_view_leaves_outlined_type_hollow_beside_live_type_with_its_id() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let interior = deep_inside(&outlined_h());
+    let square = Rect::new(100.0, 10.0, 150.0, 50.0);
+    let square_inside = deep_inside_rect(square);
+    assert!(interior.len() > 50 && square_inside.len() > 500, "{} and {} pixels", interior.len(), square_inside.len());
+    let img = outline_view(|d| {
+        let zero = vectorcraft_doc::NodeId(0);
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut outlined = Node::group(zero, vec![Arc::new(Node::path(zero, craft_geom::shapes::rectangle(square), black))]);
+        outlined.extras_mut().type_outlines = true;
+        let live = Node::new(zero, NodeKind::Text(Box::new(live_h())));
+        let mut art = Node::group(zero, vec![Arc::new(live), Arc::new(outlined)]);
+        let mut appearance = (*art.appearance).clone();
+        appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2}), visible: true });
+        art.appearance = appearance.into();
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copy".into(), art: Arc::new(art) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copy".into(), xf: Affine::IDENTITY })
+    });
+    assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "the live type is filled");
+    assert!(square_inside.iter().all(|&(x, y)| white(img.pixel(x, y))), "the outlined type is hollow");
+}
