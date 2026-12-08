@@ -99,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 21] = [
+const CHAR_FEATURES: [Key; 22] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -117,6 +117,7 @@ const CHAR_FEATURES: [Key; 21] = [
     ("StrokeColor", "54", Kind::Paint),
     ("FillFlag", "56", Kind::Other),
     ("StrokeFlag", "57", Kind::Other),
+    ("StrokeOverPrint", "60", Kind::Other),
     ("LineCap", "61", Kind::Other),
     ("LineJoin", "62", Kind::Other),
     ("LineWidth", "63", Kind::Other),
@@ -359,6 +360,15 @@ mod tests {
              /DocumentObjects << /OriginalNormalParagraphFeatures << /MojiKumiTable 0 /Kinsoku /nil >> >>",
         );
         assert_eq!(numbered(named), parse("/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> ] >> >> /1 << /3 << /28 0 /27 /nil >> >>"));
+    }
+
+    #[test]
+    fn a_run_s_stroke_overprint_by_name_is_key_60() {
+        let doc = numbered(parse(
+            "/DocumentObjects << /TextObjects [ << /Model << /StyleRun << /RunArray [ << /RunData << /StyleSheet << \
+             /Features << /StrokeFlag true /StrokeOverPrint true >> >> >> /Length 2 >> ] >> >> >> ] >>",
+        ));
+        assert_eq!(doc, parse("/1 << /1 [ << /0 << /6 << /0 [ << /0 << /0 << /6 << /57 true /60 true >> >> >> /1 2 >> ] >> >> >> ] >>"));
     }
 
     #[test]

@@ -641,6 +641,8 @@ struct Style {
     stroke_join: LineJoin,
     /// Key 64, the stroke's miter limit (a multiple of the stroke weight).
     stroke_miter_limit: f64,
+    /// Key 60 true: the stroke overprints (Overprint Stroke).
+    overprint_stroke: bool,
     /// Key 12, the case: 1 Small Caps, 2 All Caps.
     caps: u8,
     /// The size of Small Caps, in percent of the font size: the document's ([`Scripts`]).
@@ -1214,6 +1216,7 @@ impl Texts {
                 _ => LineJoin::Miter,
             },
             stroke_miter_limit: num("64").filter(|v| v.is_finite() && *v >= 1.0).map_or(10.0, |v| v.min(500.0)),
+            overprint_stroke: matches!(pick("60"), Some(Val::Bool(true))),
             caps: num("12").filter(|v| *v == 1.0 || *v == 2.0).map_or(0, |v| v as u8),
             small_caps_size: self.scripts.small_caps,
             position: match num("13") {
@@ -1892,6 +1895,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         stroke_cap,
         stroke_join,
         stroke_miter_limit,
+        overprint_stroke: s.stroke.is_some() && s.overprint_stroke,
         all_caps: s.caps == 2,
         small_caps: (s.caps == 1).then_some(s.small_caps_size),
         position: s.position,
@@ -3069,6 +3073,7 @@ mod tests {
                     stroke_cap: LineCap::Butt,
                     stroke_join: LineJoin::Miter,
                     stroke_miter_limit: 10.0,
+                    overprint_stroke: false,
                     caps: 0,
                     small_caps_size: DocSetup::default().small_caps_size,
                     position: CharPosition::Normal,
