@@ -197,8 +197,8 @@ impl StackDialog for ArtboardOptionsDialog {
         let mut form = FormDialog::new(tl!("Artboard Options"), Bind::bound(&mut self.value))
             .accept_stays_open(true)
             .ok_enabled(!self.held.is_waiting());
-        // The Color Picker opened over this one dims the window around the canvas, which its eyedropper would capture;
-        // a scrim of this one under it would darken every colour it picks.
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
         if stack.has_child(id) {
             form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
         }

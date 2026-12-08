@@ -86,8 +86,8 @@ impl StackDialog for NavigatorOptionsDialog {
         let id = self.id;
         let requested = RefCell::new(None);
         let mut form = FormDialog::new(tl!("Navigator Panel Options"), Bind::bound(&mut self.value)).opened(Bind::bound(&mut self.open));
-        // The Color Picker opened over this one dims the window around the canvas, which its eyedropper would capture;
-        // a scrim of this one under it would darken every colour it picks.
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
         if stack.has_child(id) {
             form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
         }

@@ -279,8 +279,8 @@ impl StackDialog for DimensionDialog {
         if let Some(reason) = invalid {
             dialog = dialog.ok_reason(reason);
         }
-        // The Color Picker opened over this one dims the window around the canvas, which its eyedropper would capture;
-        // a scrim of this one under it would darken every colour it picks.
+        // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
+        // it would darken every colour it picks.
         if stack.has_child(id) {
             dialog = dialog.shaped(|dialog| dialog.backdrop(Backdrop::None));
         }
