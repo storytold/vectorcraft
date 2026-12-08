@@ -835,6 +835,16 @@ fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields 
     }
 }
 
+/// Before each `ui.dialog.set`: loads the tool settings of a machine that earlier requests chose, so the fields the
+/// next request names are judged against that request alone.
+pub(crate) fn sync(app: &mut VectorcraftApp) {
+    if app.cut_dialog.is_some()
+        && let Some(fields) = fields_of(app)
+    {
+        sync_machine(app, fields);
+    }
+}
+
 /// Once per frame while Cut is open: answers Dry Run, loads a newly chosen machine's tool settings, and
 /// runs `cut.preview` again when the fields, the selection or the document have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {

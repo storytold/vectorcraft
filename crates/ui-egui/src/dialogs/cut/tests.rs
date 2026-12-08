@@ -221,6 +221,27 @@ fn a_tool_setting_given_with_a_machine_is_kept_at_the_value_it_had() {
 }
 
 #[test]
+fn a_tool_setting_from_an_earlier_request_does_not_hold_the_next_machine_s_value() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"passes": 2}, "generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let request = |app: &mut VectorcraftApp, key: &str, value: Value| {
+        let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": key, "value": value}]}));
+        let craft::automation::Reply::Done(reply) = crate::control::handle(app, &ctx, &req) else { panic!("expected an immediate reply") };
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    // Two requests before the next frame: the passes the dialog already holds, then the machine alone.
+    request(&mut app, "passes", json!(2));
+    request(&mut app, "machine", json!("generic-gpgl"));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(3));
+}
+
+#[test]
 fn ok_with_a_machine_chosen_in_the_same_request_uses_that_machine_s_tool_settings() {
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-machine-ok");
     for (speed, want) in [(None, &b"!4\x03"[..]), (Some(6), &b"!6\x03"[..])] {
