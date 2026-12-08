@@ -1436,6 +1436,42 @@ fn sampling_ring_hides_when_the_click_would_not_sample() {
     assert!(sampling_ring_hidden(&app, &shift), "another tool");
 }
 
+/// A Live Paint Bucket stop pick whose stop is still selected samples into it. Once that stop is cleared, the click
+/// only switches back, so the ring stays hidden.
+#[test]
+fn sampling_ring_hides_when_an_armed_stop_pick_only_switches_back() {
+    let mut app = blank();
+    app.select_tool("livePaintBucket");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "linear"})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("stop", &json!("livePaintBucket"));
+    let shift = held(true, false, false, false);
+    assert!(!sampling_ring_hidden(&app, &shift), "the selected stop still takes a sample");
+    app.run("gradient.selectStop", json!({"index": null})).unwrap();
+    assert!(sampling_ring_hidden(&app, &shift), "the click only switches back to the bucket");
+}
+
+/// Picked mesh points take a Shift-click on other art as a fill, so the bottom half is that point's colour even
+/// when the Stroke well is in front. A Shift-click on the mesh itself samples into that well, and a mesh has no
+/// stroke, so the bottom half is empty.
+#[test]
+fn sampling_ring_bottom_is_the_picked_mesh_point_on_other_art() {
+    let mut app = blank();
+    let mesh = id_of(&app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap());
+    app.run("object.mesh.create", json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    let other = id_of(&app.run("shape.rectangle", json!({"x": 200, "y": 200, "width": 40, "height": 40})).unwrap());
+    app.run("paint.setFill", json!({"ids": [other.0], "color": "#ff0000"})).unwrap();
+    app.run("select.set", json!({"ids": [mesh.0]})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}]));
+    app.run("paint.toggleActive", json!({"fill": false})).unwrap();
+    let on_other = sampling_colors(&mut app, Point::new(220.0, 220.0));
+    let on_mesh = sampling_colors(&mut app, Point::new(30.0, 30.0));
+    assert_eq!(hex(on_other.1), Some("#ffffff".to_string()), "other art writes the picked point's fill");
+    assert_eq!(on_mesh.1, None, "the mesh has no stroke for the well in front");
+}
+
 /// The mesh of the anchor marks the canvas keeps.
 fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");

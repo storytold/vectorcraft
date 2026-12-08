@@ -1250,16 +1250,28 @@ pub(crate) struct SampledColor {
 
 /// Whether the Shift sampling ring stays hidden. General › Show Sampling Ring turns it off. A click in these states
 /// does not sample into the active fill or stroke: Shift+Alt appends an appearance, Space pans or turns the view,
-/// Cmd lends a selection tool, Presentation Mode and a busy tool take the press, and an armed Image Trace or Brush
-/// Key Color pick uses the click itself.
+/// Cmd lends a selection tool, Presentation Mode and a busy tool take the press, an armed Image Trace or Brush
+/// Key Color pick uses the click itself, and an armed stop pick whose stop is no longer selected only switches back.
 pub(super) fn sampling_ring_hidden(app: &VectorcraftApp, held: &Mods) -> bool {
     if !app.session.prefs.show_sampling_ring || app.ui.presenting() || app.session.tool_busy() || app.session.tool_id() != "eyedropper" {
         return true;
     }
-    if !held.shift || held.alt || held.space || held.cmd || eyedropper_pick_owns_the_click(app) {
+    if !held.shift || held.alt || held.space || held.cmd || eyedropper_pick_owns_the_click(app) || armed_stop_pick_only_switches_back(app) {
         return true;
     }
     false
+}
+
+/// An Eyedropper pick armed for a stop of a tool's gradient (the Live Paint Bucket, the Shape Builder's fill) whose
+/// stop is no longer selected: the click switches back and does not sample ([`vectorcraft_tools::xform::EyedropperTool`]).
+fn armed_stop_pick_only_switches_back(app: &VectorcraftApp) -> bool {
+    if app.session.tool_returns_to().is_none() || !app.session.tool_paints(!app.session.fill_active) {
+        return false;
+    }
+    let vectorcraft_color::Paint::Gradient(g) = crate::panels::active_paint(app) else {
+        return true;
+    };
+    app.session.selected_stop().is_none_or(|i| i >= g.gradient.stops.len())
 }
 
 /// Image Trace's Ignore Color pick and Brush Options' Key Color pick spend the next click on themselves.
@@ -1272,15 +1284,16 @@ fn eyedropper_pick_owns_the_click(app: &VectorcraftApp) -> bool {
 
 /// The two colours of the Shift sampling ring at `at`. The top is the single colour a Shift-click would sample
 /// there, a point on a gradient included. The bottom is the solid that click replaces, or the selected gradient
-/// stop while a stop pick is armed. A gradient, a pattern or None behind the active proxy leaves the bottom empty.
+/// stop while a stop pick is armed. Picked mesh points on other art replace those points' fill, whichever well is
+/// in front. A gradient, a pattern or None behind the active proxy leaves the bottom empty.
 pub(super) fn sampling_colors(app: &mut VectorcraftApp, at: Point) -> (Option<vectorcraft_color::Color>, Option<vectorcraft_color::Color>) {
-    (sampled_color(app, at), sampling_bottom(app))
+    (sampled_color(app, at), sampling_bottom(app, at))
 }
 
 /// [`Session::eyedropper_sample_color`] at `at`, again only when the document, the point or the view that a sample
 /// depends on has changed.
 fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_color::Color> {
-    let Some(st) = app.session.active() else { return None };
+    let st = app.session.active()?;
     let doc = (st.uid, st.revision);
     let isolation = st.isolation;
     let view = app.view_info();
@@ -1305,9 +1318,9 @@ fn sampled_color(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_colo
     color
 }
 
-/// The colour a Shift-click replaces: the selected gradient stop while the stop eyedropper is out, otherwise the
-/// solid behind the active proxy.
-fn sampling_bottom(app: &VectorcraftApp) -> Option<vectorcraft_color::Color> {
+/// The colour a Shift-click replaces: the selected gradient stop while the stop eyedropper is out, the fill of
+/// picked mesh points when the click writes those points, otherwise the solid behind the active proxy.
+fn sampling_bottom(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_color::Color> {
     let paint = crate::panels::active_paint(app);
     if stop_sampling(app)
         && let vectorcraft_color::Paint::Gradient(g) = &paint
@@ -1316,7 +1329,28 @@ fn sampling_bottom(app: &VectorcraftApp) -> Option<vectorcraft_color::Color> {
     {
         return Some(stop.color);
     }
+    if let Some(color) = mesh_point_fill_written_at(app, at) {
+        return Some(color);
+    }
     paint.color()
+}
+
+/// The fill of the first picked mesh point when a Shift-click at `at` writes those points. None when the pointer is
+/// on one of those meshes: that click samples into the well in front instead.
+fn mesh_point_fill_written_at(app: &mut VectorcraftApp, at: Point) -> Option<vectorcraft_color::Color> {
+    if app.session.tool_id() != "eyedropper" || app.session.tool_options().get("stop").and_then(|v| v.as_str()).is_some() {
+        return None;
+    }
+    let points = app.session.fill_mesh_points();
+    if points.is_empty() {
+        return None;
+    }
+    let view = app.view_info();
+    let source = app.session.hover_object(at, Mods { shift: true, ..Mods::default() }, view);
+    if source.is_some_and(|id| points.iter().any(|(mesh, _)| *mesh == id)) {
+        return None;
+    }
+    app.session.proxy_paints().0.color()
 }
 
 /// Shift with the Eyedropper is sampling into a gradient stop (the panel's stop eyedropper).
