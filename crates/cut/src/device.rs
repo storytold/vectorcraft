@@ -1,5 +1,5 @@
-//! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of the
-//! Graphtec and Silhouette vendor id or of Roland DG's, a serial port, a raw network socket (port
+//! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of a
+//! vendor id the machine table lists ([`is_usb_cutter`]), a serial port, a raw network socket (port
 //! 9100 by default), or a file such as a printer device.
 //!
 //! A stopgap, as [`crate::send`] is: the craft-libs pin bump that brings the shared machine layer
@@ -28,8 +28,6 @@ use crate::send::Port;
 
 /// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
 pub const USB_VENDOR: u16 = 0x0B4D;
-/// The USB vendor ids a USB cutter is looked for under.
-pub const USB_VENDORS: [u16; 2] = [USB_VENDOR, crate::ROLAND_USB_VENDOR];
 /// The network port when an address gives none: the raw printing port.
 pub const NETWORK_PORT: u16 = 9100;
 /// The serial speeds taken, bits per second.
@@ -303,31 +301,31 @@ fn bracketed(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
 }
 
-/// The USB cutters connected, of the [`USB_VENDORS`]. None on a system without USB support, such
-/// as FreeBSD.
+/// Whether a USB device of `vendor` is listed as a cutter: [`USB_VENDOR`], or the vendor id of a
+/// machine in [`crate::MACHINES`] (the CAMEO 5 Alpha line and Roland DG have their own).
+pub fn is_usb_cutter(vendor: u16) -> bool {
+    vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb.is_some_and(|(v, _)| v == vendor))
+}
+
+/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes. None on a system without USB
+/// support, such as FreeBSD.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))]
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     Ok(Vec::new())
 }
 
-/// The USB cutters connected, of the [`USB_VENDORS`].
+/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
     Ok(devices
-        .filter(|d| is_cutter_vendor(d.vendor_id()))
+        .filter(|d| is_usb_cutter(d.vendor_id()))
         .map(|d| {
             let location = location(&d);
             let product = usb_name(d.vendor_id(), d.product_id(), d.product_string());
             Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
         })
         .collect())
-}
-
-/// Whether a USB device of vendor id `vendor` is looked at as a cutter.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
-fn is_cutter_vendor(vendor: u16) -> bool {
-    USB_VENDORS.contains(&vendor)
 }
 
 /// The name a USB cutter is listed by: the product name it reports, else the name of the machine
@@ -365,7 +363,7 @@ impl UsbPort {
         let info = nusb::list_devices()
             .wait()
             .map_err(io::Error::from)?
-            .filter(|d| is_cutter_vendor(d.vendor_id()))
+            .filter(|d| is_usb_cutter(d.vendor_id()))
             .find(|d| at.is_none_or(|l| location(d) == l))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
         let device = info.open().wait().map_err(io::Error::from)?;
