@@ -1,6 +1,8 @@
 //! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of a
 //! vendor id the machine table lists ([`is_usb_cutter`]), a serial port, a raw network socket (port
-//! 9100 by default), or a file such as a printer device.
+//! 9100 by default), or a file such as a printer device. USB goes through nusb on Linux, Android,
+//! macOS and Windows, and through the system's libusb on FreeBSD (`device/libusb.rs`); on other
+//! systems a USB connection fails with an error.
 //!
 //! A stopgap, as [`crate::send`] is: the craft-libs pin bump that brings the shared machine layer
 //! (<https://github.com/storytold/stencilcraft/issues/216>) replaces this module.
@@ -15,12 +17,22 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nusb::MaybeFuture as _;
-use nusb::descriptors::TransferType;
-use nusb::io::{EndpointRead, EndpointWrite};
-use nusb::transfer::{Bulk, Direction, In, Out};
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
+use nusb::{
+    MaybeFuture as _,
+    descriptors::TransferType,
+    io::{EndpointRead, EndpointWrite},
+    transfer::{Bulk, Direction, In, Out},
+};
 
 use crate::send::Port;
+
+#[cfg(target_os = "freebsd")]
+mod libusb;
+#[cfg(target_os = "freebsd")]
+use libusb::UsbPort;
+#[cfg(target_os = "freebsd")]
+pub use libusb::usb_cutters;
 
 /// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
 pub const USB_VENDOR: u16 = 0x0B4D;
@@ -35,6 +47,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting to a network address may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
 const USB_BUFFER: usize = 4096;
 /// The most unread input dropped before a status query.
 const DISCARD_BYTES: usize = 64 * 1024;
@@ -64,7 +77,10 @@ impl Connection {
     /// Opens the port.
     pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
             Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
+            Self::Usb { .. } => Err(no_usb()),
             Self::Serial { path, baud } => {
                 check_baud(*baud)?;
                 let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
@@ -279,7 +295,54 @@ pub fn is_usb_cutter(vendor: u16) -> bool {
     vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb.is_some_and(|(v, _)| v == vendor))
 }
 
+/// The error for a USB connection on a system this build has no USB support for.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
+fn no_usb() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "USB is not available on this system: connect the cutter by serial port or network")
+}
+
+/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes; an error on a system this
+/// build has no USB support for.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")))]
+pub fn usb_cutters() -> io::Result<Vec<Found>> {
+    Err(no_usb())
+}
+
+/// An endpoint of a USB interface, as a backend reads it from the interface's descriptor.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UsbEndpoint {
+    address: u8,
+    bulk: bool,
+    out: bool,
+}
+
+/// The addresses of the first bulk OUT and the first bulk IN endpoint of `endpoints`, or an error
+/// when the interface lacks either.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn bulk_pair(endpoints: impl IntoIterator<Item = UsbEndpoint>) -> io::Result<(u8, u8)> {
+    let (mut out, mut inward) = (None, None);
+    for ep in endpoints.into_iter().filter(|ep| ep.bulk) {
+        if ep.out {
+            out = out.or(Some(ep.address));
+        } else {
+            inward = inward.or(Some(ep.address));
+        }
+    }
+    match (out, inward) {
+        (Some(out), Some(inward)) => Ok((out, inward)),
+        _ => Err(io::Error::new(io::ErrorKind::Unsupported, "the USB device has no bulk endpoints to send a job through")),
+    }
+}
+
+/// The location of a USB device, as [`Connection::Usb`] holds it: `bus-address`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn usb_location(bus: impl std::fmt::Display, address: u8) -> String {
+    format!("{bus}-{address}")
+}
+
 /// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
     Ok(devices
@@ -298,15 +361,18 @@ pub fn serial_ports(baud: u32) -> io::Result<Vec<Found>> {
     Ok(ports.into_iter().map(|p| Found { name: p.port_name.clone(), connection: Connection::Serial { path: p.port_name, baud } }).collect())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 fn location(d: &nusb::DeviceInfo) -> String {
-    format!("{}-{}", d.bus_id(), d.device_address())
+    usb_location(d.bus_id(), d.device_address())
 }
 
 /// Bulk out and in on interface 0 of a USB cutter.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 struct UsbPort {
     pipes: Option<(EndpointWrite<Bulk>, EndpointRead<Bulk>)>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 impl UsbPort {
     fn open(at: Option<&str>) -> io::Result<Self> {
         let info = nusb::list_devices()
@@ -318,19 +384,12 @@ impl UsbPort {
         let device = info.open().wait().map_err(io::Error::from)?;
         // The system may have bound a printer driver to the interface.
         let interface = device.detach_and_claim_interface(0).wait().map_err(io::Error::from)?;
-        let (mut out, mut inward) = (None, None);
-        for ep in interface.descriptor().into_iter().flat_map(|d| d.endpoints().collect::<Vec<_>>()) {
-            if ep.transfer_type() != TransferType::Bulk {
-                continue;
-            }
-            match ep.direction() {
-                Direction::Out => out = out.or(Some(ep.address())),
-                Direction::In => inward = inward.or(Some(ep.address())),
-            }
-        }
-        let (Some(out), Some(inward)) = (out, inward) else {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "the USB device has no bulk endpoints to send a job through"));
-        };
+        let endpoints = interface.descriptor().into_iter().flat_map(|d| d.endpoints().collect::<Vec<_>>()).map(|ep| UsbEndpoint {
+            address: ep.address(),
+            bulk: ep.transfer_type() == TransferType::Bulk,
+            out: ep.direction() == Direction::Out,
+        });
+        let (out, inward) = bulk_pair(endpoints)?;
         let writer = interface.endpoint::<Bulk, Out>(out).map_err(io::Error::from)?.writer(USB_BUFFER).with_write_timeout(WRITE_TIMEOUT);
         let reader = interface.endpoint::<Bulk, In>(inward).map_err(io::Error::from)?.reader(USB_BUFFER).with_read_timeout(READ_TIMEOUT);
         Ok(Self { pipes: Some((writer, reader)) })
@@ -369,6 +428,7 @@ fn timed_out_is_empty(read: io::Result<usize>) -> io::Result<usize> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 impl Port for UsbPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let (writer, _) = self.pipes()?;

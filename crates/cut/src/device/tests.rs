@@ -16,6 +16,41 @@ fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
     assert!(!is_usb_cutter(0x1234));
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn endpoint(address: u8, bulk: bool, out: bool) -> UsbEndpoint {
+    UsbEndpoint { address, bulk, out }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_cutter_is_sent_to_through_its_first_bulk_endpoints() {
+    // An interrupt endpoint comes first, and a second bulk pair after the first.
+    let endpoints = [
+        endpoint(0x83, false, false),
+        endpoint(0x01, true, true),
+        endpoint(0x82, true, false),
+        endpoint(0x03, true, true),
+        endpoint(0x84, true, false),
+    ];
+    assert_eq!(bulk_pair(endpoints).unwrap(), (0x01, 0x82));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_device_without_a_bulk_endpoint_each_way_is_refused() {
+    let no_in = [endpoint(0x01, true, true), endpoint(0x81, false, false)];
+    assert_eq!(bulk_pair(no_in).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    let no_out = [endpoint(0x81, true, false), endpoint(0x02, false, true)];
+    assert_eq!(bulk_pair(no_out).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    assert!(bulk_pair([]).is_err());
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_usb_location_is_the_bus_and_the_address() {
+    assert_eq!(usb_location(3, 12), "3-12");
+}
+
 #[test]
 fn a_network_address_takes_the_raw_port_when_it_gives_none() {
     assert_eq!(socket_addresses("127.0.0.1").unwrap(), [one("127.0.0.1:9100")]);
