@@ -555,7 +555,9 @@ fn a_dialog_leaves_the_window_undimmed_under_its_picker() {
     for _ in 0..3 {
         let _ = draw(&mut app);
     }
-    assert!(!dimmed(&draw(&mut app)), "the dialog under the picker paints no scrim over the canvas or the panels");
+    let under_picker = painted_scrims(&draw(&mut app));
+    assert!(!under_picker.iter().any(|rect| rect.contains(canvas)), "the dialog under the picker paints no scrim over the canvas");
+    assert!(!under_picker.iter().any(|rect| rect.contains(panel)), "the dialog under the picker paints no scrim over the panels");
 
     assert!(app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, picker)));
     for _ in 0..3 {
