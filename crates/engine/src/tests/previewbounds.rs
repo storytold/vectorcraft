@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -710,8 +710,8 @@ fn objects_selected_whole_with_anchors_turn_about_the_box_of_their_offset_shape(
         geometric(&s, a).center()
     };
     // On, the box runs from (90, 90) to (300, 210); off, from (100, 100) to (300, 200).
-    assert!(center_after(true).distance(vectorcraft_geom::Point::new(240.0, 150.0)) < 1e-6, "{:?}", center_after(true));
-    assert!(center_after(false).distance(vectorcraft_geom::Point::new(250.0, 150.0)) < 1e-6, "{:?}", center_after(false));
+    assert!(center_after(true).distance(craft_geom::Point::new(240.0, 150.0)) < 1e-6, "{:?}", center_after(true));
+    assert!(center_after(false).distance(craft_geom::Point::new(250.0, 150.0)) < 1e-6, "{:?}", center_after(false));
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, CmykLut, lab};
 use vectorcraft_color::{Color, Paint};
@@ -17,7 +18,6 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
     TextKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
 use crate::{Error, InputKind, Result};
 

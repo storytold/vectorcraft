@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::{
     ColorKey, GlobalAdjust, Method, Preserve, Rng, RowMap, WeighUnit, cluster, row_shares, same_ink, weigh as weigh_rows,
@@ -13,7 +14,6 @@ use vectorcraft_color::recolor::{
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::swatches::{node_colors, node_paints, override_paints};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use super::colorcmds::{NotChanged, Recolor, Scope, edit_if_changed, keeping_series_paint, left_out};
 use super::{CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, color_value, has_doc, index, str_param, switch_or, text_param};
@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recolor Artwork",
             ["Edit", "Edit Colors"],
             None,
-            "{map: rows [{from: [colour keys (recolor.colors) or \"#rrggbb\" (every colour shown as that hex); may be empty: an empty row recolours nothing, adds no library swatch and gives `group` no colour unless `added`], to: colour (hex, key, {c,m,y,k} or {l,a,b}) | null (in from, to and groupColors, #rrggbbaa and #rgba are refused), exclude?: false (the row's colours are kept), tint?: 100 (percent; with limitTo, art linked to the global or spot swatch the new color is takes this share of its tint), added?: false (an empty row's new color is a color added to `group`)}] | {\"key or #rrggbb\": colour, …} (one row per colour), method?: \"exact\" (default)|\"preserveTints\"|\"scaleTints\"|\"tintsShades\"|\"hueShift\" (how a row's colours take its new colour, relative to the row's darkest, average or most saturated colour), limitTo?: swatch library id or name; or \"document\" (the document's swatches): new colours snap to its nearest colour, group?: colour group to rewrite, groupColors?: [colour | null | \"keep\"] (what the color swatches of `group` are rewritten with, in order: a gradient, pattern or None swatch keeps its place and paint; a null removing the color swatch at its place and \"keep\" leaving that swatch its colour, without the Global Adjust (past the color swatches it adds nothing); default: the new colors of the rows with current colors, in order, then those of the empty rows with `added`, excluded rows left out), rename?: the group's new name, includeImages?: true, includePatterns?: true, globalAdjust?: {saturation?: 0, brightness?: 0, temperature?: 0, luminosity?: 0} (Global Adjust: percent from -100 to 100, 0 changes nothing; every colour a row that isn't excluded recolours, and the group's new colours, take the same change after the row's new colour: saturation scales HSB saturation by 1 + saturation/100, brightness moves HSB brightness that share of the way to full or to black, temperature adds 0.2 × temperature/100 to red and takes it from blue, luminosity moves Lab lightness that share of the way to 100 or 0 keeping a and b; with limitTo each row's new colour takes the change before it snaps to the library)} recolour the selection (gradients, text, meshes, image pixels and pattern tiles included; each new colour keeps the model of the one it replaces (model?: \"keep\" default | \"new\" (the new colour's own model, so a CMYK colour replacing RGB art gives CMYK art) | \"document\" (the document's colour mode)), except a library swatch's with limitTo: art takes the swatch itself, linked to a global or spot colour at its tints, and the swatch joins the document's swatches; art linked to a global swatch of `group` that is rewritten with its row's new color stays linked to it, at its tint, unless the row converts the color into the art's model; other recolored art, and art in a row linked to a global swatch of `group` that is rewritten with another color, keeps its row's new color and loses its swatch link) and the group, as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, swatches: [names added to the document's swatches], relinked?: with group, the other paints linked to its global swatches that took their new colors, note?: set when a colour kept a model other than its new colour's (see model), notChanged: {locked, hidden} (as edit.colors.invert), warning?: set when notChanged counts any object}",
+            "{map: rows [{from: [colour keys (recolor.colors) or \"#rrggbb\" (every colour shown as that hex); may be empty: an empty row recolours nothing, adds no library swatch and gives `group` no colour unless `added`], to: colour (hex, key, {c,m,y,k} or {l,a,b}) | null (in from, to and groupColors, #rrggbbaa and #rgba are refused), exclude?: false (the row's colours are kept), tint?: 100 (percent; with limitTo or swatch, art linked to the global or spot swatch the new color is takes this share of its tint), added?: false (an empty row's new color is a color added to `group`), swatch?: {name, library?: swatch library id or name; \"document\" (default)} (the swatch the new color was picked from: of the swatches with the name, the first with the row's new color (as a color key); while it is a global or spot swatch and there is no globalAdjust (or limitTo is given), the row's art takes the swatch as with limitTo, linked to it at its tints; a process swatch, or a swatch or library that is not there, links nothing; with limitTo the library's swatch of the row's new color comes first; a global swatch of `group` that is rewritten with another color links nothing, and the row's art keeps the row's new color; a null `swatch` is no swatch, and any other `swatch` that is not {name, library?} is an error)}] | {\"key or #rrggbb\": colour, …} (one row per colour), method?: \"exact\" (default)|\"preserveTints\"|\"scaleTints\"|\"tintsShades\"|\"hueShift\" (how a row's colours take its new colour, relative to the row's darkest, average or most saturated colour), limitTo?: swatch library id or name; or \"document\" (the document's swatches): new colours snap to its nearest colour, group?: colour group to rewrite, groupColors?: [colour | null | \"keep\"] (what the color swatches of `group` are rewritten with, in order: a gradient, pattern or None swatch keeps its place and paint; a null removing the color swatch at its place and \"keep\" leaving that swatch its colour, without the Global Adjust (past the color swatches it adds nothing); default: the new colors of the rows with current colors, in order, then those of the empty rows with `added`, excluded rows left out), rename?: the group's new name, includeImages?: true, includePatterns?: true, globalAdjust?: {saturation?: 0, brightness?: 0, temperature?: 0, luminosity?: 0} (Global Adjust: percent from -100 to 100, 0 changes nothing; every colour a row that isn't excluded recolours, and the group's new colours, take the same change after the row's new colour: saturation scales HSB saturation by 1 + saturation/100, brightness moves HSB brightness that share of the way to full or to black, temperature adds 0.2 × temperature/100 to red and takes it from blue, luminosity moves Lab lightness that share of the way to 100 or 0 keeping a and b; with limitTo each row's new colour takes the change before it snaps to the library)} recolour the selection (gradients, text, meshes, image pixels and pattern tiles included; each new colour keeps the model of the one it replaces (model?: \"keep\" default | \"new\" (the new colour's own model, so a CMYK colour replacing RGB art gives CMYK art) | \"document\" (the document's colour mode)), except a library swatch's with limitTo: art takes the swatch itself, linked to a global or spot colour at its tints, and the swatch joins the document's swatches; art linked to a global swatch of `group` that is rewritten with its row's new color stays linked to it, at its tint, unless the row converts the color into the art's model; other recolored art, and art in a row linked to a global swatch of `group` that is rewritten with another color, keeps its row's new color and loses its swatch link) and the group, as one undo step (none when nothing changes). On a path directly in a graph series, the graph also stores the new paint of the topmost visible fill and stroke, and on a graph label the new paint of its characters and rows for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {changed, swatches: [names added to the document's swatches], swatchesNotFound?: [names of rows' `swatch` that are not there, which linked nothing], relinked?: with group, the other paints linked to its global swatches that took their new colors, note?: set when a colour kept a model other than its new colour's (see model), notChanged: {locked, hidden} (as edit.colors.invert), warning?: set when notChanged counts any object}",
             has_doc,
             apply
         ),
@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Randomize Colors",
             [],
             None,
-            "{map: rows as recolor.apply (an excluded row, or a row whose from is empty, keeps its new color), order?: true (shuffle the new colours among the rows that aren't excluded and hold current colors), saturationBrightness?: false (random saturation and brightness, hue kept), seed?: 0} → {map: the rows with their new colours as keys}",
+            "{map: rows as recolor.apply (an excluded row, or a row whose from is empty, keeps its new color), order?: true (shuffle the new colours among the rows that aren't excluded and hold current colors), saturationBrightness?: false (random saturation and brightness, hue kept), seed?: 0} → {map: the rows with their new colours as keys; a row's tint and swatch move with its new color and are dropped when the color changes}",
             always,
             randomize
         ),
@@ -130,7 +130,7 @@ impl Pick {
 }
 
 /// A filled region: its outline and fill rule.
-type Region = (vectorcraft_geom::BezPath, vectorcraft_geom::FillRule);
+type Region = (craft_geom::BezPath, craft_geom::FillRule);
 
 /// An image the Color Theme Picker reads: its pixels, where it lies, the marquee it is read in
 /// (`None`: all of it) and the region the clip groups around it show (`None`: unclipped). An
@@ -140,7 +140,7 @@ type Region = (vectorcraft_geom::BezPath, vectorcraft_geom::FillRule);
 struct ImageRead<'a> {
     blob: &'a vectorcraft_doc::ImageBlob,
     /// Pixel space to the page: the image's transform, or a distorted image's projective map.
-    map: vectorcraft_geom::Homography,
+    map: craft_geom::Homography,
     size: (f64, f64),
     area: Option<Rect>,
     clip: Option<Vec<Region>>,
@@ -183,12 +183,11 @@ struct Theme<'a> {
 
 /// The region both `a` and `b` (each a union of regions) cover, filled non-zero.
 fn intersect_regions(a: &[Region], b: &[Region]) -> Vec<Region> {
-    let paths: Vec<vectorcraft_geom::PathData> = a.iter().chain(b).map(|(bp, _)| vectorcraft_geom::PathData::from_bezpath(bp)).collect();
-    let inputs: Vec<(&vectorcraft_geom::PathData, vectorcraft_geom::FillRule)> =
-        paths.iter().zip(a.iter().chain(b)).map(|(p, (_, rule))| (p, *rule)).collect();
+    let paths: Vec<craft_geom::PathData> = a.iter().chain(b).map(|(bp, _)| craft_geom::PathData::from_bezpath(bp)).collect();
+    let inputs: Vec<(&craft_geom::PathData, craft_geom::FillRule)> = paths.iter().zip(a.iter().chain(b)).map(|(p, (_, rule))| (p, *rule)).collect();
     let split = a.len();
     let both = vectorcraft_pathops::boolean_n(&inputs, |inside| inside.iter().any(|i| *i < split) && inside.iter().any(|i| *i >= split));
-    if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), vectorcraft_geom::FillRule::NonZero)] }
+    if both.subpaths.is_empty() { vec![] } else { vec![(both.to_bezpath(), craft_geom::FillRule::NonZero)] }
 }
 
 impl<'a> Theme<'a> {
@@ -277,7 +276,7 @@ impl<'a> Theme<'a> {
                         area.is_none_or(|a| a.contains(p))
                             && clip.as_ref().is_none_or(|rs| {
                                 tested.set(tested.get().saturating_add(cost));
-                                rs.iter().any(|(bp, rule)| vectorcraft_geom::hit::fill_contains(bp, *rule, p))
+                                rs.iter().any(|(bp, rule)| craft_geom::hit::fill_contains(bp, *rule, p))
                             })
                     }) as Box<dyn Fn(f64, f64) -> bool + '_>
                 })
@@ -286,7 +285,7 @@ impl<'a> Theme<'a> {
                 .iter()
                 .zip(&keeps)
                 .map(|(r, keep)| {
-                    use vectorcraft_geom::kurbo::Shape;
+                    use craft_geom::kurbo::Shape;
                     let (w, h) = r.size;
                     let inv = r.map.inverse();
                     // The box sampled: the marquee, cut to the clipping paths' bounds, so a small
@@ -416,7 +415,7 @@ impl<'a> Theme<'a> {
                 };
                 let size = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
                 // A distorted image's pixels are where its projective map puts them.
-                let map = n.image_map().unwrap_or_else(|| vectorcraft_geom::Homography::from_affine(im.xf));
+                let map = n.image_map().unwrap_or_else(|| craft_geom::Homography::from_affine(im.xf));
                 self.queue_image(ImageRead { blob, map, size, area, clip: self.clip.clone(), colorize });
                 return;
             }
@@ -521,7 +520,7 @@ impl<'a> Theme<'a> {
     /// box (cut to `area`) meets a region of it: the region's outline crosses the box, or a point
     /// on a 9 × 9 grid over the part of the box inside the region's bounds lies in the region.
     fn shows(&self, n: &Node, area: Option<Rect>) -> bool {
-        use vectorcraft_geom::kurbo::Shape;
+        use craft_geom::kurbo::Shape;
         let Some(regions) = &self.clip else { return true };
         let Some(b) = n.visual_bounds_with(&self.boxes) else { return false };
         let b = area.map_or(b, |r| b.intersect(r));
@@ -533,14 +532,14 @@ impl<'a> Theme<'a> {
         // fill: a point along the outline, or (filled) a point of a 9 × 9 grid over the part of the
         // box inside a region's bounds that lies in both its fill and the region, must show.
         let filled = has_fill(n);
-        let outline: Option<(Vec<&vectorcraft_geom::PathData>, vectorcraft_geom::FillRule)> = match &n.kind {
+        let outline: Option<(Vec<&craft_geom::PathData>, craft_geom::FillRule)> = match &n.kind {
             NodeKind::Path { path, rule, .. } => Some((vec![path], *rule)),
             NodeKind::Compound { children, rule } => Some((children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).collect(), *rule)),
             _ => None,
         };
         if let Some((paths, own_rule)) = outline {
-            use vectorcraft_geom::ParamCurve;
-            use vectorcraft_geom::kurbo::ParamCurveArclen;
+            use craft_geom::ParamCurve;
+            use craft_geom::kurbo::ParamCurveArclen;
             // The work all these tests do is bounded: past it, objects count as shown.
             if self.work.get() > THEME_WORK {
                 return true;
@@ -554,10 +553,10 @@ impl<'a> Theme<'a> {
                 }
                 self.work.set(self.work.get() + cost);
                 regions.iter().any(|(bp, rule)| {
-                    vectorcraft_geom::hit::fill_contains(bp, *rule, p) || half > 0.0 && vectorcraft_geom::hit::stroke_contains(bp, 0.0, half, p)
+                    craft_geom::hit::fill_contains(bp, *rule, p) || half > 0.0 && craft_geom::hit::stroke_contains(bp, 0.0, half, p)
                 })
             };
-            let mut fill = vectorcraft_geom::BezPath::new();
+            let mut fill = craft_geom::BezPath::new();
             for p in &paths {
                 fill.extend(p.to_bezpath().elements().iter().copied());
             }
@@ -573,7 +572,7 @@ impl<'a> Theme<'a> {
                 / 2.0;
             // With a marquee, only the outline inside it (within the stroke's reach) counts.
             let picked = area.map(|r| r.inflate(half, half));
-            let segs: Vec<(vectorcraft_geom::PathSeg, f64)> = fill
+            let segs: Vec<(craft_geom::PathSeg, f64)> = fill
                 .segments()
                 .take(4096)
                 .map(|s| {
@@ -597,17 +596,17 @@ impl<'a> Theme<'a> {
                         valid(&g)
                             && (0..81).any(|i| {
                                 let p = Point::new(g.x0 + g.width() * f64::from(i % 9) / 8.0, g.y0 + g.height() * f64::from(i / 9) / 8.0);
-                                in_region(p) && vectorcraft_geom::hit::fill_contains(&fill, own_rule, p)
+                                in_region(p) && craft_geom::hit::fill_contains(&fill, own_rule, p)
                             })
                     });
         }
         regions.iter().any(|(bp, rule)| {
             let g = b.intersect(bp.bounding_box());
             valid(&g)
-                && (vectorcraft_geom::hit::intersects_rect(&vectorcraft_geom::PathData::from_bezpath(bp), b)
+                && (craft_geom::hit::intersects_rect(&craft_geom::PathData::from_bezpath(bp), b)
                     || (0..81).any(|i| {
                         let p = Point::new(g.x0 + g.width() * f64::from(i % 9) / 8.0, g.y0 + g.height() * f64::from(i / 9) / 8.0);
-                        vectorcraft_geom::hit::fill_contains(bp, *rule, p)
+                        craft_geom::hit::fill_contains(bp, *rule, p)
                     }))
         })
     }
@@ -620,29 +619,29 @@ impl<'a> Theme<'a> {
         let filled = || has_fill(n);
         let half = stroke_reach(n);
         let near = r.inflate(half, half);
-        let crosses = |paths: &[&vectorcraft_geom::PathData], rule: vectorcraft_geom::FillRule| {
-            paths.iter().any(|p| vectorcraft_geom::hit::intersects_rect(p, near))
+        let crosses = |paths: &[&craft_geom::PathData], rule: craft_geom::FillRule| {
+            paths.iter().any(|p| craft_geom::hit::intersects_rect(p, near))
                 || filled() && {
-                    let mut bp = vectorcraft_geom::BezPath::new();
+                    let mut bp = craft_geom::BezPath::new();
                     for p in paths {
                         bp.extend(p.to_bezpath().elements().iter().copied());
                     }
                     // A point on a 5 × 5 grid over the part of the marquee in the path's box lies
                     // in its fill.
-                    use vectorcraft_geom::kurbo::Shape;
+                    use craft_geom::kurbo::Shape;
                     let g = r.intersect(bp.bounding_box());
                     g.width() >= 0.0
                         && g.height() >= 0.0
                         && (0..25).any(|i| {
                             let p = Point::new(g.x0 + g.width() * f64::from(i % 5) / 4.0, g.y0 + g.height() * f64::from(i / 5) / 4.0);
-                            vectorcraft_geom::hit::fill_contains(&bp, rule, p)
+                            craft_geom::hit::fill_contains(&bp, rule, p)
                         })
                 }
         };
         match &n.kind {
             NodeKind::Path { path, rule, .. } => boxed && crosses(&[path], *rule),
             NodeKind::Compound { children, rule } => {
-                let paths: Vec<&vectorcraft_geom::PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).collect();
+                let paths: Vec<&craft_geom::PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).collect();
                 boxed && crosses(&paths, *rule)
             }
             _ => boxed,
@@ -671,7 +670,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
         }
     }
     fn walk(n: &Node, depth: usize, out: &mut Vec<Region>, budget: &mut usize) {
-        use vectorcraft_geom::kurbo::Shape;
+        use craft_geom::kurbo::Shape;
         // The mask art's root masks even when it is hidden.
         // Guides draw nothing.
         if depth > MAX_THEME_DEPTH || depth > 0 && (!n.visible || n.opacity <= 0.0) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
@@ -686,7 +685,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
             });
         if effects {
             if let Some(b) = n.visual_bounds() {
-                out.push((b.to_path(0.1), vectorcraft_geom::FillRule::NonZero));
+                out.push((b.to_path(0.1), craft_geom::FillRule::NonZero));
             }
             return;
         }
@@ -706,7 +705,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
             .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))));
         let boxed = |out: &mut Vec<Region>| {
             if let Some(b) = n.geometric_bounds() {
-                out.push((b.to_path(0.1), vectorcraft_geom::FillRule::NonZero));
+                out.push((b.to_path(0.1), craft_geom::FillRule::NonZero));
             }
         };
         match &n.kind {
@@ -717,7 +716,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                 // A stroke shows the art along it: its outline with round ends and corners, a
                 // dashed stroke read as solid (the most it can show).
                 if let Some(half) = stroke {
-                    let paths: Vec<&vectorcraft_geom::PathData> = match &n.kind {
+                    let paths: Vec<&craft_geom::PathData> = match &n.kind {
                         NodeKind::Path { path, .. } => vec![path],
                         NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).collect(),
                         _ => vec![],
@@ -728,7 +727,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                         let segments = p.to_bezpath().elements().len();
                         if *budget < segments {
                             if let Some(b) = p.bounds().filter(|_| half.is_finite()) {
-                                out.push((b.inflate(half, half).to_path(0.1), vectorcraft_geom::FillRule::NonZero));
+                                out.push((b.inflate(half, half).to_path(0.1), craft_geom::FillRule::NonZero));
                             }
                             continue;
                         }
@@ -741,7 +740,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                             10.0,
                         );
                         if !region.subpaths.is_empty() {
-                            out.push((region.to_bezpath(), vectorcraft_geom::FillRule::NonZero));
+                            out.push((region.to_bezpath(), craft_geom::FillRule::NonZero));
                         }
                     }
                 }
@@ -1535,6 +1534,9 @@ struct Row {
     /// `added`: with no current colors, the new color is a color added to the group, which it
     /// joins after the colors of the rows with current colors.
     added: bool,
+    /// `swatch`: the library key ("document" for the document's swatches) and the name of the
+    /// swatch the new color was picked from.
+    swatch: Option<(String, String)>,
 }
 
 /// The color model a row's colors take (`model`): each color's own, the new color's, or the
@@ -1590,7 +1592,9 @@ fn parse_rows(p: &Value, cmd: &str) -> Result<Vec<Row>> {
     match p.get("map") {
         Some(Value::Object(m)) => m
             .iter()
-            .map(|(k, v)| Ok(Row { from: vec![cur(&json!(k))?], to: new(Some(v))?, exclude: false, tint: 1.0, model: None, added: false }))
+            .map(|(k, v)| {
+                Ok(Row { from: vec![cur(&json!(k))?], to: new(Some(v))?, exclude: false, tint: 1.0, model: None, added: false, swatch: None })
+            })
             .collect(),
         Some(Value::Array(rows)) => rows
             .iter()
@@ -1603,7 +1607,21 @@ fn parse_rows(p: &Value, cmd: &str) -> Result<Vec<Row>> {
                 let tint = (super::number_or(r, "tint", 100.0, cmd)? / 100.0).clamp(0.0, 1.0) as f32;
                 let model = ModelRule::param(r, cmd)?;
                 let added = switch_or(r, "added", false, cmd)?;
-                Ok(Row { from, to: new(r.get("to"))?, exclude: switch_or(r, "exclude", false, cmd)?, tint, model, added })
+                let swatch = match r.get("swatch") {
+                    None | Some(Value::Null) => None,
+                    Some(w) => {
+                        let name = w.get("name").and_then(Value::as_str).filter(|n| !n.is_empty());
+                        let library = match w.get("library") {
+                            None | Some(Value::Null) => Some(super::swatchlib::DOCUMENT_SWATCHES),
+                            Some(l) => l.as_str().filter(|l| !l.is_empty()),
+                        };
+                        match (name, library) {
+                            (Some(n), Some(l)) => Some((l.to_string(), n.to_string())),
+                            _ => return Err(bad(cmd, format!("a row's `swatch` must be {{name, library?}} with a name and a library id: {w}"))),
+                        }
+                    }
+                };
+                Ok(Row { from, to: new(r.get("to"))?, exclude: switch_or(r, "exclude", false, cmd)?, tint, model, added, swatch })
             })
             .collect(),
         _ => Err(bad(cmd, "missing `map` (rows [{from, to}] or {current: new})")),
@@ -1681,7 +1699,9 @@ impl ColorMap {
             };
             let i = out.rows.len();
             let colors: Vec<Color> = r.from.iter().map(Match::color).collect();
-            let link = links.get(n).cloned().flatten();
+            // A global swatch of the rewritten group that takes another color links nothing, and the
+            // row recolors as it would with no swatch (its tint of the swatch left out).
+            let link = links.get(n).cloned().flatten().filter(|l| !(l.global && out.group.iter().any(|g| g.name == l.name && g.shown != l.color)));
             // Colors that can't link to the swatch take the row's tint of it too.
             let mapped = link.as_ref().filter(|l| l.global && l.tint < 1.0).map_or(to, |l| to.tinted(l.tint));
             out.rows.push(RowMap::new(method, &colors, mapped).with_own_model(r.model.unwrap_or(model) != ModelRule::Keep));
@@ -1792,10 +1812,33 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         Some(k) => super::swatchlib::library_swatches(s, k).unwrap_or_default(),
         None => vec![],
     };
+    // A row's own `swatch`, the one its new color was picked from: of the swatches with its name, the
+    // first with the row's new color (as a color key, which rounds), when that one is a global or
+    // spot swatch and no Global Adjust changes the colors the row maps. A swatch or library that is
+    // not there (deleted since the pick) links nothing, and the result names it. Limit to Library's
+    // swatch of that color comes first.
+    let same = |a: Color, b: Color| ColorKey::of(&a) == ColorKey::of(&b);
+    let mut not_found: Vec<String> = vec![];
+    let picked: Vec<Option<Swatch>> = rows
+        .iter()
+        .map(|r| {
+            let (lib, name) = r.swatch.as_ref()?;
+            let list = super::swatchlib::library_swatches(s, lib).filter(|l| l.iter().any(|w| w.name == *name));
+            if list.is_none() {
+                not_found.push(name.clone());
+            }
+            let to = r.new_color()?;
+            let w = list?.into_iter().find(|w| w.name == *name && w.paint.color().is_some_and(|c| same(c, to)))?;
+            Some(w).filter(|w| (w.global || w.spot) && mapped_adjust.is_identity())
+        })
+        .collect();
     // A row with no current colors recolors nothing, so its swatch does not join the document.
     let row_swatches: Vec<Option<Swatch>> = rows
         .iter()
-        .map(|r| r.new_color().filter(|_| !r.from.is_empty()).and_then(|c| lib_swatches.iter().find(|w| w.paint.color() == Some(c)).cloned()))
+        .zip(picked)
+        .map(|(r, own)| {
+            r.new_color().filter(|_| !r.from.is_empty()).and_then(|c| lib_swatches.iter().find(|w| w.paint.color() == Some(c)).cloned().or(own))
+        })
         .collect();
     // While an object of a dynamic symbol instance's art is selected, the selection is refused, as
     // `selected_roots` refuses it.
@@ -1872,19 +1915,28 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         // The rows' library swatches join the document (one it has with that name and colour is
         // used as it is).
         let mut added = vec![];
+        // Each library swatch added under a free name, with its library name: rows that took two
+        // library swatches of one name both find theirs again.
+        let mut renamed: Vec<(String, Swatch)> = vec![];
         let links: Vec<Option<Link>> = row_swatches
             .iter()
             .zip(&rows)
             .map(|(w, row)| {
                 let w = w.as_ref()?;
+                // A swatch is the same one when its paint, Global and spot are.
+                let alike = |x: &Swatch| x.paint == w.paint && x.global == w.global && x.spot == w.spot;
                 let name = match d.swatch(&w.name) {
-                    Some(x) if x.paint == w.paint => w.name.clone(),
-                    _ => {
-                        let name = d.free_swatch_name(&w.name);
-                        d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
-                        added.push(name.clone());
-                        name
-                    }
+                    Some(x) if alike(x) => w.name.clone(),
+                    _ => match renamed.iter().find(|(_, x)| x.name == w.name && alike(x)) {
+                        Some((name, _)) => name.clone(),
+                        None => {
+                            let name = d.free_swatch_name(&w.name);
+                            d.swatches.push(Swatch { name: name.clone(), ..w.clone() });
+                            added.push(name.clone());
+                            renamed.push((name.clone(), w.clone()));
+                            name
+                        }
+                    },
                 };
                 let color = d.global_color(&name).filter(|_| w.global).or(w.paint.color())?;
                 Some(Link { name, global: w.global, color, tint: row.tint })
@@ -1932,6 +1984,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let mut out = json!({ "changed": changed, "swatches": added });
     not_changed.report(&mut out);
+    if !not_found.is_empty() {
+        out["swatchesNotFound"] = json!(not_found);
+    }
     if let Some(e) = edit {
         e.defaults(s)?;
         out["relinked"] = json!(e.relinked());
@@ -1950,21 +2005,21 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
     let rows = parse_rows(p, C)?;
     let mut rng = Rng::new(super::menucmds::whole_or(p, "seed", 0, C)?);
     let (order, saturation_brightness) = (switch_or(p, "order", true, C)?, switch_or(p, "saturationBrightness", false, C)?);
-    // Each new color with its row's tint and model: a tint moves with its color, and goes when
-    // the color changes; a model moves with its color. A row with no current colors recolors
-    // nothing, so it keeps its new color and takes no other row's.
+    // Each new color with its row's tint, model and swatch: a tint and a swatch move with their
+    // color, and go when the color changes; a model moves with its color. A row with no current
+    // colors recolors nothing, so it keeps its new color and takes no other row's.
     let takes = |r: &Row| !r.from.is_empty() && r.new_color().is_some();
-    let mut news: Vec<(Color, f32, Option<ModelRule>)> =
-        rows.iter().filter(|r| takes(r)).filter_map(|r| r.new_color().map(|c| (c, r.tint, r.model))).collect();
+    type New = (Color, f32, Option<ModelRule>, Option<(String, String)>);
+    let mut news: Vec<New> = rows.iter().filter(|r| takes(r)).filter_map(|r| r.new_color().map(|c| (c, r.tint, r.model, r.swatch.clone()))).collect();
     if order {
         rng.shuffle(&mut news);
     }
     if saturation_brightness {
         news = news
             .into_iter()
-            .map(|(c, tint, model)| {
+            .map(|(c, tint, model, swatch)| {
                 let n = rng.saturation_brightness(c);
-                (n, if ColorKey::of(&n) == ColorKey::of(&c) { tint } else { 1.0 }, model)
+                if ColorKey::of(&n) == ColorKey::of(&c) { (n, tint, model, swatch) } else { (n, 1.0, model, None) }
             })
             .collect();
     }
@@ -1972,8 +2027,11 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
     let map: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let (to, tint, model) =
-                if takes(r) { news.next().map_or((None, 1.0, None), |(c, t, m)| (Some(c), t, m)) } else { (r.to, r.tint, r.model) };
+            let (to, tint, model, swatch) = if takes(r) {
+                news.next().map_or((None, 1.0, None, None), |(c, t, m, w)| (Some(c), t, m, w))
+            } else {
+                (r.to, r.tint, r.model, r.swatch.clone())
+            };
             let mut row = json!({"from": r.from.iter().map(Match::to_json).collect::<Vec<_>>(), "to": to.as_ref().map(key_str)});
             if r.exclude {
                 row["exclude"] = json!(true);
@@ -1983,6 +2041,9 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(m) = model {
                 row["model"] = json!(m.id());
+            }
+            if let Some((library, name)) = swatch {
+                row["swatch"] = json!({"name": name, "library": library});
             }
             if r.added {
                 row["added"] = json!(true);
@@ -1997,8 +2058,8 @@ fn randomize(_: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use std::sync::Arc;
 
+    use craft_geom::{Affine, BezPath, FillRule, shapes};
     use vectorcraft_doc::{Appearance, ImageBlob, MAX_SYMBOL_NODES, PatternDef, Symbol};
-    use vectorcraft_geom::{Affine, BezPath, FillRule, shapes};
 
     use super::*;
 
@@ -2264,7 +2325,7 @@ mod tests {
         bp.close_path();
         ImageRead {
             blob,
-            map: vectorcraft_geom::Homography::from_affine(Affine::IDENTITY),
+            map: craft_geom::Homography::from_affine(Affine::IDENTITY),
             size: (size, size),
             area: None,
             clip: Some(vec![(bp, FillRule::NonZero)]),

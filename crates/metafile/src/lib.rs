@@ -1,4 +1,5 @@
-//! Windows metafiles: hand-written EMF and WMF writers and readers.
+//! Windows metafiles: hand-written EMF and WMF writers and readers, and a QuickDraw picture (PICT)
+//! writer and reader.
 //!
 //! [`export`] writes the visible art over one region of a document (an artboard) as a metafile,
 //! and [`export_regions`] one metafile per region:
@@ -13,6 +14,9 @@
 //!   placeable header that gives the size; WMF has no clipping paths, transparency, dashes on wide
 //!   lines or gradients, so clipped art is written whole, images over white, dashes as separate
 //!   lines and gradients and patterns as one colour (each loss comes back as a warning).
+//! - **PICT**: the art WMF gets, as a QuickDraw version 2 picture in device units of up to 16 to a
+//!   point: fills are polygons cut to the picture's frame, strokes their filled outlines, and images
+//!   24-bit pixel maps over white (see `pict`).
 //!
 //! [`import`] reads either format (an EMF with its EMF+ records too, through `craft_metafile`)
 //! into a document of one artboard (the picture's frame) and one layer: paths with fills and
@@ -20,38 +24,44 @@
 //! A picture cut short by a reader limit, images and pattern brushes that can't be read, clips
 //! that can't be applied and raster operations other than a plain copy each add a warning.
 //! [`import_pict`] reads QuickDraw pictures (PICT, versions 1 and 2) into the same kind of
-//! document.
+//! document, and [`import_cgm`] the first picture of a binary Computer Graphics Metafile (CGM).
 //!
 //! [`painted_layers`] gives the same walk's fills and strokes, layer by layer, to writers of other
 //! formats.
 //!
 //! The app walks its document and maps its drawing operations to the shared writers.
+#![doc(test(attr(deny(unsafe_code))))]
 
 #[cfg(test)]
 mod bytes;
 mod dib;
 mod encode;
 mod import;
+mod pict;
 mod scene;
 
+use craft_geom::Rect;
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
 
-/// A Windows metafile format.
+/// A metafile format: the Windows metafiles, and QuickDraw pictures, which [`export`] writes and
+/// [`is_pict`] and [`import_pict`] read ([`sniff`] and [`import`] read only the Windows formats).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Enhanced Metafile (32-bit coordinates, Bézier curves, paths and clipping).
     Emf,
     /// Windows Metafile with a placeable header (16-bit coordinates, polygons).
     Wmf,
+    /// QuickDraw picture, version 2, in a PICT file (16-bit coordinates, polygons).
+    Pict,
 }
 
 impl Kind {
-    /// The format id (`emf`, `wmf`).
+    /// The format id (`emf`, `wmf`, `pict`).
     pub fn id(self) -> &'static str {
         match self {
             Self::Emf => "emf",
             Self::Wmf => "wmf",
+            Self::Pict => "pict",
         }
     }
 }
@@ -92,11 +102,21 @@ pub fn check_regions(regions: &[Rect]) -> Result<(), String> {
     Ok(())
 }
 
+/// [`check_regions`] for `kind`: a PICT picture's frame is also at most 32,767 points on a side.
+pub fn check_regions_for(regions: &[Rect], kind: Kind) -> Result<(), String> {
+    check_regions(regions)?;
+    if kind == Kind::Pict {
+        regions.iter().try_for_each(|r| pict::check_region(r.abs()))?;
+    }
+    Ok(())
+}
+
 /// Write the visible art of `doc` over each of `regions` as `kind`, one metafile per region in the
 /// same order, each as [`export`] writes it over that region. The live effects are applied once
-/// for all of them. When any region is empty, nothing is written and the result is an error.
+/// for all of them. When any region is empty (or, for PICT, over 32,767 points on a side),
+/// nothing is written and the result is an error.
 pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Vec<Output>, String> {
-    check_regions(regions)?;
+    check_regions_for(regions, kind)?;
     let regions: Vec<Rect> = regions.iter().map(|r| r.abs()).collect();
     if regions.is_empty() {
         return Ok(Vec::new());
@@ -118,14 +138,14 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
 #[derive(Clone, Debug)]
 pub enum Painted {
     Fill {
-        path: vectorcraft_geom::BezPath,
-        rule: vectorcraft_geom::FillRule,
+        path: craft_geom::BezPath,
+        rule: craft_geom::FillRule,
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: the one colour of a gradient or pattern).
         paint: Option<vectorcraft_color::Paint>,
     },
     Stroke {
-        path: vectorcraft_geom::BezPath,
+        path: craft_geom::BezPath,
         rgb: [u8; 3],
         /// The solid paint `rgb` comes from (`None`: the one colour of a gradient or pattern).
         paint: Option<vectorcraft_color::Paint>,
@@ -231,6 +251,19 @@ pub fn is_pict(bytes: &[u8]) -> bool {
 /// whose one artboard is the picture's frame.
 pub fn import_pict(bytes: &[u8]) -> Result<Picture, String> {
     let mut p = import::import_pict(bytes)?;
+    p.document.limit_depth_noting(&mut p.warnings);
+    Ok(p)
+}
+
+/// Do `bytes` start like a binary CGM: BEGIN METAFILE, then METAFILE VERSION?
+pub fn is_cgm(bytes: &[u8]) -> bool {
+    craft_metafile::is_cgm(bytes)
+}
+
+/// Read the first picture of a binary Computer Graphics Metafile (CGM, ISO/IEC 8632-3) into a
+/// document whose one artboard is the picture's VDC extent.
+pub fn import_cgm(bytes: &[u8]) -> Result<Picture, String> {
+    let mut p = import::import_cgm(bytes)?;
     p.document.limit_depth_noting(&mut p.warnings);
     Ok(p)
 }

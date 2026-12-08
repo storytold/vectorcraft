@@ -2,9 +2,9 @@
 //! hyphenation, OpenType features, area type options.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -562,8 +562,13 @@ fn caret_up_down_keeps_column() {
     let (top, _) = caret_position(&l, b);
     let down = caret_vertical(&l, b, 1, top.x);
     assert_eq!(l.line_of(down), 3);
+    // The caret lands on the stop of line 3 nearest the column, not on a neighbor.
     let (t2, _) = caret_position(&l, down);
-    assert!((t2.x - top.x).abs() < 12.0, "{} vs {}", t2.x, top.x);
+    let nearest = (l.lines[3].start..=l.lines[3].end)
+        .filter(|&i| COPY.is_char_boundary(i) && l.line_of(i) == 3)
+        .map(|i| (caret_position(&l, i).0.x - top.x).abs())
+        .fold(f64::INFINITY, f64::min);
+    assert!(((t2.x - top.x).abs() - nearest).abs() < 1e-6, "{} vs {} (nearest stop {nearest} away)", t2.x, top.x);
     let up = caret_vertical(&l, down, -1, top.x);
     assert_eq!(up, b);
     assert_eq!(caret_vertical(&l, b, -10, top.x), 0);
@@ -1267,34 +1272,32 @@ fn hyphenation_zone_breaks_before_the_word_with_the_single_line_composer() {
     assert_eq!(line_texts(&every, &layout(db(), &every)), without);
 }
 
-/// The default Hyphenation options keep the line breaks of hyphenated text: the copy twice over
-/// at three widths, ragged and justified, with either composer. The constant is an FNV-1a hash of
-/// each line's end and whether it ends with a hyphen. It changed once since: justified lines
-/// follow the default Justification options (word spacing up to 133%, where the composer used
-/// to stretch spaces to 150%), and the every-line composer no longer gives up on loose lines.
+/// With the default Hyphenation options, ragged and justified, with either composer: "The
+/// language" in a frame that holds "The lan-" breaks as "The lan-" and "guage", only the first
+/// line ends with a hyphen. The 6-letter "garden" (longer than the default 5 letters) breaks the
+/// same way, as "The gar-" and "den".
 #[test]
 fn default_hyphenation_options_keep_the_line_breaks() {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |v: u64| {
-        for b in v.to_le_bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
+    let ends_with_hyphen = |l: &TextLayout| -> Vec<bool> {
+        l.lines.iter().map(|li| li.glyph_end > li.glyph_start && l.glyphs.get(li.glyph_end - 1).is_some_and(|g| g.len == 0)).collect()
     };
-    for width in [150.0, 190.0, 240.0] {
-        for justify in [Justify::Left, Justify::JustifyLeft] {
-            for composer in [Composer::SingleLine, Composer::EveryLine] {
-                let mut t = area(&COPY.repeat(2), style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
-                t.para.hyphenate = true;
-                t.para.composer = composer;
-                let l = layout(db(), &t);
-                for li in &l.lines {
-                    let hyphenated = li.glyph_end > li.glyph_start && l.glyphs.get(li.glyph_end - 1).is_some_and(|g| g.len == 0);
-                    mix(li.end as u64 * 2 + u64::from(hyphenated));
-                }
-            }
+    for justify in [Justify::Left, Justify::JustifyLeft] {
+        for composer in [Composer::SingleLine, Composer::EveryLine] {
+            let mut t = the_language("language", composer);
+            t.para.justify = justify;
+            let l = layout(db(), &t);
+            assert_eq!(line_texts(&t, &l), ["The lan", "guage"], "{justify:?} {composer:?}");
+            assert_eq!(ends_with_hyphen(&l), [true, false], "{justify:?} {composer:?}");
+            let w = natural_width("The gar-", 12.0).max(natural_width("garden", 12.0)) + 1.0;
+            assert!(w < natural_width("The garden", 12.0));
+            let mut t = area("The garden", style(12.0), Rect::new(0.0, 0.0, w, 400.0), justify);
+            t.para.hyphenate = true;
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            assert_eq!(line_texts(&t, &l), ["The gar", "den"], "{justify:?} {composer:?}");
+            assert_eq!(ends_with_hyphen(&l), [true, false], "{justify:?} {composer:?}");
         }
     }
-    assert_eq!(hash, 4_188_642_633_634_327_633);
 }
 
 /// The longest run of consecutive lines of `l` that end with a hyphen.
@@ -1792,7 +1795,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
 /// glyph without its rotation.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
-    let slanted = vectorcraft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
+    let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
     for on_path in [false, true] {
         for rotation in [0.0, 45.0, 85.0, 90.0, 95.0, -90.0] {
             let at = |shift: f64| {
@@ -1826,7 +1829,9 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
             let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
-            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
         }
     }
 }

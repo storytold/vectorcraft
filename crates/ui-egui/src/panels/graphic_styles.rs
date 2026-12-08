@@ -34,6 +34,7 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
 use craft::ui::style::DataColor;
+use craft_geom::{Affine, Point, shapes};
 use egui::{Color32, Rect, TextureHandle, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
@@ -45,7 +46,6 @@ use vectorcraft_doc::{
 };
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::{styled_node, stylelib};
-use vectorcraft_geom::{Affine, Point, shapes};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::{alt_held, selection_len};
@@ -270,7 +270,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
-        Preview::Square => Node::path(id, shapes::rectangle(vectorcraft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default()),
+        Preview::Square => Node::path(id, shapes::rectangle(craft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default()),
         Preview::Text => {
             let style = CharStyle { size: 54.0, ..Default::default() };
             let mut n = Node::new(id, NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Aa", style))));
@@ -282,8 +282,8 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     };
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, styled_node(&shape, g, look.override_chars)).ok()?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
-    let mut img = crate::canvas::color_image(&img);
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
+    let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
     }
@@ -384,8 +384,8 @@ fn render_object(app: &VectorcraftApp, doc: &Document, n: &Node, g: &GraphicStyl
     } else {
         styled_node(n, g, app.session.prefs.override_char_color)
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail(doc, &styled, px, Some([255; 4])))?;
-    let mut img = crate::canvas::color_image(&img);
+    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words(doc, &styled, px, Some([255; 4])))?;
+    let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
     }
@@ -1004,6 +1004,9 @@ impl LibraryKind for GraphicStyleLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.style_libraries.path(id).map(str::to_string)
     }
+    fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
+        Arc::ptr_eq(a, b)
+    }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibStyle>> {
         lib.iter().map(|s| Row { name: &s.style().name, item: Some(s) }).collect()
     }
@@ -1318,13 +1321,17 @@ mod tests {
         // The large preview on the selected rectangle.
         let st = app.session.active().unwrap();
         let n = st.doc.node(st.selection.objects[0]).unwrap();
+        crate::canvas::clear_handed_over();
         let img = render_object(&app, &st.doc, n, &empty, 60).unwrap();
+        crate::canvas::assert_handed_over(&img, "the large preview with the slash");
         assert!(red(px(&img, 30, 30)));
         assert!(dark(px(&img, 1, 30)), "{:?}", px(&img, 1, 30));
         assert_eq!(px(&img, 10, 10), Color32::WHITE);
         // A style that paints keeps its own look there, without the slash.
         let blue = GraphicStyle::new("Blue", Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 1.0));
+        crate::canvas::clear_handed_over();
         let img = render_object(&app, &st.doc, n, &blue, 60).unwrap();
+        crate::canvas::assert_handed_over(&img, "the large preview");
         assert_eq!(px(&img, 30, 30), Color32::from_rgb(0, 0, 255));
     }
 
@@ -1753,7 +1760,8 @@ mod tests {
         let app = panel.app();
         let names: Vec<Vec<String>> =
             app.session.documents().iter().map(|st| st.doc.graphic_styles.iter().map(|g| g.name.clone()).collect()).collect();
-        assert!(names.iter().all(|n| n.iter().any(|g| g == "Mine")), "no style is renamed: {names:?}");
+        let kept = names.iter().filter(|n| n.iter().any(|g| g == "Mine")).count();
+        assert_eq!(kept, 2, "both documents keep their style named Mine: {names:?}");
     }
 
     /// The New and Delete buttons name what an Alt-click does, and an Alt-click does it: New asks for a name, Delete

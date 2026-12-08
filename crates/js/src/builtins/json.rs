@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use super::{Builder, ELEMENT_BYTES, arg, data, key_of, length_of, method, new_array, new_string, to_integer};
+use super::{Builder, ELEMENT_BYTES, arg, data, key_of, method, new_array, new_string, to_integer};
 use crate::heap::{Class, Key, OBJECT_BYTES, OPEN, ObjId, Object, Prop, key, string_bytes};
 use crate::interp::{Desc, ErrorType, Hint, Interp, JsResult};
 use crate::string_builtins::flat_charged;
@@ -326,6 +326,7 @@ struct Walk {
     name: Key,
     val: Value,
     keys: Vec<Key>,
+    _held_keys: Option<crate::interp::HeldBytes>,
     next: usize,
 }
 
@@ -335,23 +336,35 @@ fn enter(interp: &mut Interp, holder: ObjId, name: Key) -> JsResult<Walk> {
     let val = interp.get_from(holder, &name, &Value::Object(holder))?;
     interp.temp_roots.push(val.clone());
     let mut keys = Vec::new();
+    let mut held_keys = None;
     if let Value::Object(o) = val {
-        if interp.heap.object(o).is_some_and(|x| matches!(x.class, Class::Array { .. })) {
-            let len = length_of(interp, o)?;
-            interp.reserve_heap((len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+        if interp.is_array(&val)? {
+            let len = super::collections::length_of(interp, o)?;
+            if len > (interp.limits.heap_bytes / crate::heap::PROP_BYTES) as u64 {
+                return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Heap));
+            }
+            if len > interp.fuel {
+                return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
+            }
+            let mut held = crate::interp::HeldBytes::new(interp);
+            held.add(interp, (len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+            held_keys = Some(held);
+            keys = Vec::with_capacity(len as usize);
             for i in 0..len {
                 interp.use_fuel()?;
-                keys.push(key_of(f64::from(i)));
+                keys.push(key_of(i as f64));
             }
         } else {
-            for k in interp.own_keys(o)? {
+            let crate::interp::HeldKeys { keys: names, held, .. } = interp.own_keys(o)?;
+            held_keys = Some(held);
+            for k in names {
                 if interp.get_own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
                     keys.push(k);
                 }
             }
         }
     }
-    Ok(Walk { holder, name, val, keys, next: 0 })
+    Ok(Walk { holder, name, val, keys, _held_keys: held_keys, next: 0 })
 }
 
 /// Walks the parsed value bottom-up, calling the reviver for each property and replacing or
@@ -401,6 +414,7 @@ fn revive(interp: &mut Interp, v: Value, reviver: &Value) -> JsResult<Value> {
 struct Settings {
     replacer: Option<Value>,
     properties: Option<Vec<Key>>,
+    _held_properties: Option<crate::interp::HeldBytes>,
     gap: Vec<u16>,
 }
 
@@ -415,6 +429,7 @@ enum Item {
 struct Writing {
     obj: ObjId,
     keys: Vec<Key>,
+    _held_keys: Option<crate::interp::HeldBytes>,
     array: bool,
     next: usize,
     count: usize,
@@ -460,12 +475,14 @@ fn stringify_rooted(interp: &mut Interp, args: &[Value]) -> JsResult<Value> {
 
 /// Reads the replacer and the space argument (section 15.12.3, steps 4 to 8).
 fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Settings> {
-    let mut s = Settings { replacer: None, properties: None, gap: Vec::new() };
+    let mut s = Settings { replacer: None, properties: None, _held_properties: None, gap: Vec::new() };
     if let Value::Object(r) = replacer {
         if interp.is_callable(replacer) {
             s.replacer = Some(replacer.clone());
-        } else if interp.heap.object(*r).is_some_and(|o| matches!(o.class, Class::Array { .. })) {
-            s.properties = Some(property_list(interp, *r)?);
+        } else if interp.is_array(replacer)? {
+            let (keys, held) = property_list(interp, *r)?;
+            s.properties = Some(keys);
+            s._held_properties = Some(held);
         }
     }
     let space = unwrap_primitive(interp, space, false)?.unwrap_or_else(|| space.clone());
@@ -481,13 +498,18 @@ fn settings(interp: &mut Interp, replacer: &Value, space: &Value) -> JsResult<Se
 }
 
 /// The property names a replacer array lists, without repeats (section 15.12.3, step 4.b).
-fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<Vec<Key>> {
-    let len = length_of(interp, r)?;
+/// Each name kept is charged to the heap for as long as the returned holder lives.
+fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<(Vec<Key>, crate::interp::HeldBytes)> {
+    let len = super::collections::length_of(interp, r)?;
+    if len > interp.fuel {
+        return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
+    }
+    let mut held = crate::interp::HeldBytes::new(interp);
     let mut list: Vec<Key> = Vec::new();
     let mut seen = HashSet::new();
     for i in 0..len {
         interp.use_fuel()?;
-        let v = interp.get_from(r, &key_of(f64::from(i)), &Value::Object(r))?;
+        let v = interp.get_from(r, &key_of(i as f64), &Value::Object(r))?;
         let item = match &v {
             Value::String(s) => Some(s.clone()),
             Value::Number(_) => Some(interp.primitive_to_str(&v)),
@@ -511,10 +533,11 @@ fn property_list(interp: &mut Interp, r: ObjId) -> JsResult<Vec<Key>> {
             }
             // The list lives until the call returns, so its names are rooted.
             interp.temp_roots.push(Value::String(s));
+            held.add(interp, ELEMENT_BYTES)?;
             list.push(k);
         }
     }
-    Ok(list)
+    Ok((list, held))
 }
 
 /// Steps 1 to 4 and 10 of Str (section 15.12.3): reads `holder[key]`, applies `toJSON` and the
@@ -628,26 +651,35 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     if w.open.contains(&o) {
         return Err(interp.type_error("JSON.stringify cannot write a structure that contains itself"));
     }
-    let array = interp.heap.object(o).is_some_and(|x| matches!(x.class, Class::Array { .. }));
+    // A proxy whose target is an array is written as one (ECMA-262 2020 section 24.5.2.1).
+    let array = interp.is_array(&Value::Object(o))?;
+    let mut held_keys = None;
     let keys = if array {
-        let len = length_of(interp, o)?;
+        let len = super::collections::length_of(interp, o)?;
         // Every element is written as at least `null` and a comma, so a length that cannot fit
         // is refused before anything is listed.
-        if u64::from(len).saturating_mul(5) > (interp.limits.heap_bytes / 4) as u64 {
+        if len.saturating_mul(5) > (interp.limits.heap_bytes / 4) as u64 {
             return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Heap));
         }
-        interp.reserve_heap((len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+        if len > interp.fuel {
+            return Err(crate::interp::Abrupt::Limit(crate::LimitKind::Fuel));
+        }
+        let mut held = crate::interp::HeldBytes::new(interp);
+        held.add(interp, (len as usize).saturating_mul(crate::heap::PROP_BYTES))?;
+        held_keys = Some(held);
         let mut keys = Vec::with_capacity(len as usize);
         for i in 0..len {
             interp.use_fuel()?;
-            keys.push(key_of(f64::from(i)));
+            keys.push(key_of(i as f64));
         }
         keys
     } else if let Some(list) = &settings.properties {
         list.clone()
     } else {
+        let crate::interp::HeldKeys { keys: names, held, .. } = interp.own_keys(o)?;
+        held_keys = Some(held);
         let mut keys = Vec::new();
-        for k in interp.own_keys(o)? {
+        for k in names {
             if interp.get_own_property(o, &k)?.is_some_and(|p| p.enumerable()) {
                 keys.push(k);
             }
@@ -658,7 +690,7 @@ fn open(interp: &mut Interp, settings: &Settings, w: &mut Writer, o: ObjId) -> J
     let stepback = w.indent.len();
     w.indent.extend_from_slice(&settings.gap);
     w.out.push_str(interp, if array { "[" } else { "{" })?;
-    w.stack.push(Writing { obj: o, keys, array, next: 0, count: 0, stepback });
+    w.stack.push(Writing { obj: o, keys, _held_keys: held_keys, array, next: 0, count: 0, stepback });
     Ok(())
 }
 
