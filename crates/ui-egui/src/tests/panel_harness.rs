@@ -509,6 +509,12 @@ impl Panel {
         self.look_role(name, role).rect
     }
 
+    /// The bounds the platform tree gives the control of `role` named `name` in the latest frame, cut by every clip above
+    /// it, or `None` when the tree has no bounds for it.
+    pub(crate) fn seen_rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<Rect> {
+        self.fixture.platform_tree().bounds_of(self.look_role(name, role).node)
+    }
+
     /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
     pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())

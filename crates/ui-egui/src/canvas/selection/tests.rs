@@ -1248,6 +1248,75 @@ fn a_selected_path_is_outlined_once() {
     }
 }
 
+/// The widths of the lines among `shapes` that pass within half a point of every corner in `corners`.
+fn widths_tracing(shapes: &[egui::Shape], corners: &[egui::Pos2]) -> Vec<f32> {
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Path(path) if corners.iter().all(|corner| path.points.iter().any(|p| p.distance(*corner) < 0.5)) => Some(path.stroke.width),
+            _ => None,
+        })
+        .filter(|width| *width > 0.0)
+        .collect()
+}
+
+fn widest(widths: &[f32]) -> f32 {
+    widths.iter().copied().fold(0.0, f32::max)
+}
+
+// With two objects selected, the key object (`select.key`) is drawn with a line at least twice as heavy as the line
+// around the other selected object, so the key can be told apart from the rest of the selection (#11168).
+#[test]
+fn the_key_object_is_outlined_at_least_twice_as_heavy_as_the_other_selected_object() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    // Triangles, so the bounding box does not trace them.
+    let plain = [(40.0, 60.0), (140.0, 60.0), (90.0, 160.0)];
+    let keyed = [(220.0, 60.0), (320.0, 60.0), (270.0, 160.0)];
+    let d = |c: [(f64, f64); 3]| format!("M{} {} L{} {} L{} {} Z", c[0].0, c[0].1, c[1].0, c[1].1, c[2].0, c[2].1);
+    let a = id_of(&app.run("path.create", json!({"d": d(plain)})).unwrap());
+    let b = id_of(&app.run("path.create", json!({"d": d(keyed)})).unwrap());
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("select.key", json!({"id": b.0})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let shapes = canvas_shapes(&mut app, &ctx, false);
+    let view = app.canvas_view().unwrap();
+    let screen = |c: [(f64, f64); 3]| c.map(|(x, y)| view.to_screen(Point::new(x, y)));
+    let (line, key) = (widths_tracing(&shapes, &screen(plain)), widths_tracing(&shapes, &screen(keyed)));
+    assert!(!line.is_empty() && !key.is_empty(), "both objects are outlined: {line:?} {key:?}");
+    assert!(widest(&key) >= 2.0 * widest(&line), "the key line is {key:?} wide over a selection line {line:?} wide");
+}
+
+// A key anchor (Align to Key Anchor) is framed with a line at least twice as heavy as the selection's line around its
+// path, as heavy as a key object's outline.
+#[test]
+fn the_key_anchor_frame_is_at_least_twice_as_heavy_as_the_selection_line() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let corners = [(100.0, 40.0), (200.0, 60.0), (150.0, 160.0)];
+    let id = id_of(&app.run("path.create", json!({"d": "M100 40 L200 60 L150 160 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    app.run("select.key", json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let shapes = canvas_shapes(&mut app, &ctx, false);
+    let view = app.canvas_view().unwrap();
+    let line = widths_tracing(&shapes, &corners.map(|(x, y)| view.to_screen(Point::new(x, y))));
+    let anchor = view.to_screen(Point::new(150.0, 160.0));
+    let frames: Vec<f32> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.rect.center().distance(anchor) < 0.5 => Some(rect.stroke.width),
+            _ => None,
+        })
+        .collect();
+    assert!(!line.is_empty() && !frames.is_empty(), "the path is outlined and the key anchor framed: {line:?} {frames:?}");
+    assert!(widest(&frames) >= 2.0 * widest(&line), "the key anchor's frame is {frames:?} wide over a selection line {line:?} wide");
+}
+
 // The canvas tessellates the anchor marks once and paints the kept mesh while nothing they show changes: frames that
 // change nothing tessellate none, and a new selection, a scroll of the view and a new zoom each tessellate them once.
 #[test]
