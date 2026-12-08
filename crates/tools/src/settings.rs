@@ -51,6 +51,7 @@ const ROWS: &[Row] = &[
     (&["mirrorCut"], None, &["axis", "keep"]),
     (&["puppetWarp"], None, &["showMesh", "expand"]),
     (&["arc"], None, &["closed", "lengthX", "lengthY", "reference", "baseAlong", "slope", "fillArc"]),
+    (&[crate::select_by_path::ID], None, &[crate::select_by_path::IGNORE_FILL_AREAS]),
     (&[crate::three_point_arc::ID], None, &["direction", "join", "tangentSnap"]),
     (&["spiral"], None, &["decay", "segments", "clockwise"]),
     // The grids' Tool Options: the dividers and switches the drag uses, the Default Size and

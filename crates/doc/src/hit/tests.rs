@@ -1637,6 +1637,14 @@ fn painted_far_away(_: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, A
             let frame = shapes::rectangle(Rect::new(-100.0, -100.0, 200.0, 200.0)).to_bezpath();
             vec![(frame, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)))]
         }
+        NodeKind::Image(im) if im.key == "FillAndStrokeFrame" => {
+            let fill_rect = shapes::rectangle(Rect::new(-20.0, -20.0, 120.0, 120.0)).to_bezpath();
+            let stroke_rect = shapes::rectangle(Rect::new(-40.0, -40.0, 140.0, 140.0)).to_bezpath();
+            vec![
+                (fill_rect, FillRule::NonZero, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK)))),
+                (stroke_rect, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0))),
+            ]
+        }
         _ => vec![],
     }
 }
@@ -4249,6 +4257,37 @@ fn touched_by_path_handles_curved_and_line_curve_cusps_without_disconnected_fill
         !touched_by_path_in_view(&d, &[Point::new(0.0, 20.0), Point::new(0.0, 80.0)], None, false, false).contains(&gap_child_id),
         "drag along canceled EvenOdd edge must not sample across 2^-38 gap into separate fill"
     );
+
+    // 5. Long 10M-pt drag must not bridge a narrow 0.005-pt unfilled gap between mask rectangles.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let fill_only = || Appearance { items: vec![AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK)))], ..Appearance::default() };
+    let left_m = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 100.0)), Appearance::default());
+    let right_m = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.005, 0.0, 20.0, 100.0)), Appearance::default());
+    let long_mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(left_m), Arc::new(right_m)], rule: FillRule::NonZero });
+    let in_gap = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.001, 20.0, 10.004, 80.0)), fill_only());
+    let in_gap_id = in_gap.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(long_mask), Arc::new(in_gap)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_by_path_in_view(&d, &[Point::new(-5_000_000.0, 50.0), Point::new(5_000_000.0, 50.0)], None, false, false).contains(&in_gap_id),
+        "10M-pt drag must preserve 0.005-pt unfilled gap between clip intervals"
+    );
+
+    // 6. Drag running 5e-7 pts outside a clip mask must not be retained as boundary contact.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let rect_mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let outside_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, 10.0, -2.5e-7, 90.0)), fill_only());
+    let outside_child_id = outside_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(rect_mask), Arc::new(outside_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_by_path_in_view(&d, &[Point::new(-5e-7, 20.0), Point::new(-5e-7, 80.0)], None, false, false).contains(&outside_child_id),
+        "exterior drag 5e-7 pts outside mask must not select hidden child"
+    );
 }
 
 #[test]
@@ -4282,6 +4321,15 @@ fn touched_by_path_handles_width_profile_step_boundaries_precisely() {
             .is_empty(),
         "drag stopping just short of step on zero-width side must not snap to wide side"
     );
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(64.0, 8.0), Point::new(64.0, 12.0)], None, false, false),
+        [step_id],
+        "vertical drag intersecting the rendered width-step face hits even when fa == fb"
+    );
+    assert!(
+        touched_by_path_in_view(&d, &[Point::new(64.0, 12.0), Point::new(64.0, 15.0)], None, false, false).is_empty(),
+        "vertical drag above the rendered width-step face misses"
+    );
 
     // Distinct nearby knots (0.5 and 0.5 + 2^-24) must not be collapsed into a step at 0.5.
     let mut d = Document::new(400.0, 400.0);
@@ -4304,4 +4352,85 @@ fn touched_by_path_handles_width_profile_step_boundaries_precisely() {
         touched_by_path_in_view(&d, &[Point::new(64.0, 6.0), Point::new(64.0 + 2.0_f64.powi(-19), 9.0)], None, false, false).is_empty(),
         "distinct nearby width-profile knots must stay at their own positions instead of snapping width to 0.5"
     );
+}
+
+#[test]
+fn touched_by_path_ignores_fill_areas_when_requested() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let ignore = PathTouchOptions { ignore_fills: true, ..PathTouchOptions::default() };
+    let normal = PathTouchOptions::default();
+
+    // 1. Filled rectangle with 10-pt stroke: interior misses, outline & stroke hit.
+    let rect_id = d.alloc_id();
+    let mut ap = Appearance::default_art();
+    ap.items.push(AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 10.0)));
+    d.insert(Some(l), 0, Node::path(rect_id, shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 110.0)), ap)).unwrap();
+    let interior = [Point::new(40.0, 40.0), Point::new(80.0, 80.0)];
+    assert_eq!(touched_by_path(&d, &interior, normal), [rect_id], "normal mode hits filled path interior");
+    assert!(touched_by_path(&d, &interior, ignore).is_empty(), "ignore_fills skips filled path interior");
+    assert_eq!(
+        touched_by_path(&d, &[Point::new(7.0, 40.0), Point::new(7.0, 80.0)], ignore),
+        [rect_id],
+        "ignore_fills still hits painted stroke outside the centerline"
+    );
+    assert_eq!(touched_by_path(&d, &[Point::new(0.0, 60.0), Point::new(20.0, 60.0)], ignore), [rect_id], "ignore_fills still hits path outline");
+
+    // 2. Filled compound path: interior misses, outer or inner contour hits.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let outer = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let hole = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Appearance::default());
+    let mut comp = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd });
+    comp.appearance = Appearance::default_art().into();
+    let comp_id = comp.id;
+    d.insert(Some(l), 0, comp).unwrap();
+    let comp_fill_drag = [Point::new(10.0, 10.0), Point::new(30.0, 30.0)];
+    assert_eq!(touched_by_path(&d, &comp_fill_drag, normal), [comp_id]);
+    assert!(touched_by_path(&d, &comp_fill_drag, ignore).is_empty(), "ignore_fills skips compound fill interior");
+    assert_eq!(touched_by_path(&d, &[Point::new(35.0, 50.0), Point::new(45.0, 50.0)], ignore), [comp_id], "ignore_fills hits compound contour edge");
+
+    // 3. Image with painted fill & stroke effects: interior & painted fill miss, frame edge & painted stroke hit.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "FillAndStrokeFrame".into(),
+        width: 100,
+        height: 100,
+        xf: vectorcraft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(img_id, NodeKind::Image(Box::new(im)))).unwrap();
+    assert_eq!(touched_by_path(&d, &[Point::new(30.0, 30.0), Point::new(70.0, 70.0)], normal), [img_id]);
+    assert_eq!(
+        touched_by_path(&d, &[Point::new(-15.0, 30.0), Point::new(-10.0, 70.0)], normal),
+        [img_id],
+        "normal mode hits image painted fill effect"
+    );
+    assert!(touched_by_path(&d, &[Point::new(30.0, 30.0), Point::new(70.0, 70.0)], ignore).is_empty(), "ignore_fills skips image interior");
+    assert!(
+        touched_by_path(&d, &[Point::new(-15.0, 30.0), Point::new(-10.0, 70.0)], ignore).is_empty(),
+        "ignore_fills skips image painted fill effect"
+    );
+    assert_eq!(touched_by_path(&d, &[Point::new(-5.0, 50.0), Point::new(5.0, 50.0)], ignore), [img_id], "ignore_fills hits image frame outline");
+    assert_eq!(
+        touched_by_path(&d, &[Point::new(-41.0, 30.0), Point::new(-41.0, 70.0)], ignore),
+        [img_id],
+        "ignore_fills hits image painted stroke effect"
+    );
+
+    // 4. Gradient mesh: interior misses under ignore_fills, outer outline hits.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mesh_id = d.alloc_id();
+    let area = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 120.0));
+    let mesh = crate::GradientMesh::for_path_with(&area, 2, 2, &|_| (Color::BLACK, 1.0)).unwrap();
+    d.insert(Some(l), 0, Node::new(mesh_id, NodeKind::Mesh(mesh))).unwrap();
+    assert_eq!(touched_by_path(&d, &[Point::new(40.0, 40.0), Point::new(90.0, 90.0)], normal), [mesh_id]);
+    assert!(touched_by_path(&d, &[Point::new(40.0, 40.0), Point::new(90.0, 90.0)], ignore).is_empty(), "ignore_fills skips mesh interior");
+    assert_eq!(touched_by_path(&d, &[Point::new(10.0, 70.0), Point::new(30.0, 70.0)], ignore), [mesh_id], "ignore_fills hits mesh outline");
 }

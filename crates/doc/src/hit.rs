@@ -2703,8 +2703,21 @@ pub fn compound_part_at(n: &Node, p: Point, tol: f64) -> Option<NodeId> {
 /// the selection tools' clicks. Except in outline, a path or compound path with geometry effects, and
 /// the members of a group or layer with geometry effects of its own, are touched where the art those
 /// effects draw lies ([`set_drawn_art`]), as clicks hit them.
+/// Options for [`touched_by_path`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PathTouchOptions {
+    /// Isolation scope (same as [`HitOptions::scope`]).
+    pub scope: Option<NodeId>,
+    /// Outline view mode (same as [`HitOptions::outline`]).
+    pub outline: bool,
+    /// Leave out guide paths (same as [`HitOptions::skip_guides`]).
+    pub skip_guides: bool,
+    /// Ignore filled interiors when selecting (outline and painted strokes remain selectable).
+    pub ignore_fills: bool,
+}
+
 pub fn marquee(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, leaves, false, false, false)
+    marquee_with(doc, Probe::Rect(r), scope, leaves, Rules { whole_compounds: false, skip_guides: false, ignore_fills: false }, false)
 }
 
 /// [`marquee`] in the view the canvas shows: with `outline` (Outline view), and below a layer
@@ -2713,22 +2726,36 @@ pub fn marquee(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool) -> 
 /// are hidden, as [`HitOptions::skip_guides`]), the paths made into guides are not touched, at the
 /// top or inside a group, so a group is not taken for a guide in it (#8538).
 pub fn marquee_in_view(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, leaves, false, outline, skip_guides)
+    marquee_with(doc, Probe::Rect(r), scope, leaves, Rules { whole_compounds: false, skip_guides, ignore_fills: false }, outline)
 }
 
 /// Candidates for whole-object enclosure by a loop bounded by `r`. Eligibility and group
 /// traversal follow [`marquee_in_view`]; compounds contribute the complete path they paint.
 pub fn enclosure_candidates(doc: &Document, r: Rect, scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, true, true, outline, skip_guides)
+    marquee_with(doc, Probe::Rect(r), scope, true, Rules { whole_compounds: true, skip_guides, ignore_fills: false }, outline)
+}
+
+/// Individual leaf objects touched along the polyline `points` under [`PathTouchOptions`].
+/// Paths and compounds count where the polyline crosses their outline or painted stroke, and
+/// their painted fill unless `opt.outline` or `opt.ignore_fills` is set; text, images, meshes,
+/// and symbol instances follow painted/bounds hit rules under `opt.scope` (isolation), layers,
+/// clipping masks, `opt.skip_guides`, and `opt.ignore_fills`.
+pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) -> Vec<NodeId> {
+    let Some(probe) = Probe::from_path(points) else { return Vec::new() };
+    marquee_with(
+        doc,
+        probe,
+        opt.scope,
+        true,
+        Rules { whole_compounds: true, skip_guides: opt.skip_guides, ignore_fills: opt.ignore_fills },
+        opt.outline,
+    )
 }
 
 /// Individual leaf objects touched along the polyline `points` in the current canvas view.
-/// Paths and compounds count where the polyline crosses their outline or enters their painted
-/// fill/stroke (respecting `outline`); text, images, and symbol instances follow painted/bounds hit
-/// rules under `scope` (isolation), layers, clipping masks, and `skip_guides`.
+/// Convenience wrapper around [`touched_by_path`] with `ignore_fills: false`.
 pub fn touched_by_path_in_view(doc: &Document, points: &[Point], scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    let Some(probe) = Probe::from_path(points) else { return Vec::new() };
-    marquee_with(doc, probe, scope, true, true, outline, skip_guides)
+    touched_by_path(doc, points, PathTouchOptions { scope, outline, skip_guides, ignore_fills: false })
 }
 
 /// What a marquee or drag path probes: an axis-aligned rectangle ([`Probe::Rect`]), or a list of
@@ -2963,7 +2990,8 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
                 }
                 for end_pt in [seg.start(), seg.end()] {
                     let nr = line.nearest(end_pt, 1e-9);
-                    if nr.distance_sq <= 1e-12 {
+                    let end_tol = 1e-12 * end_pt.x.abs().max(end_pt.y.abs()).max(1.0);
+                    if nr.distance_sq <= end_tol * end_tol {
                         let t = nr.t.clamp(0.0, 1.0);
                         ts.push(t);
                         touch_ts.push(t);
@@ -2971,11 +2999,11 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
                 }
             }
             ts.sort_by(f64::total_cmp);
-            ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+            ts.dedup_by(|a, b| *a == *b);
             let before = intervals.len();
             for w in ts.windows(2) {
                 let (t0, t1) = (w[0], w[1]);
-                if t1 - t0 <= 1e-9 {
+                if t1 <= t0 {
                     continue;
                 }
                 let mid = line.eval(0.5 * (t0 + t1));
@@ -2987,8 +3015,7 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
             }
             // Keep isolated corner/tangent contacts only when they touch an effective fill boundary.
             for t in touch_ts {
-                if !intervals[before..].iter().any(|&(a, b)| t >= a - 1e-9 && t <= b + 1e-9) && point_on_effective_boundary(*rule, segs, line.eval(t))
-                {
+                if !intervals[before..].iter().any(|&(a, b)| t >= a && t <= b) && point_on_effective_boundary(*rule, segs, line.eval(t)) {
                     intervals.push((t, t));
                 }
             }
@@ -3000,7 +3027,7 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
         let mut merged: Vec<(f64, f64)> = Vec::new();
         for (t0, t1) in intervals {
             if let Some(last) = merged.last_mut()
-                && t0 <= last.1 + 1e-9
+                && t0 <= last.1
             {
                 last.1 = last.1.max(t1);
             } else {
@@ -3163,7 +3190,8 @@ fn nearby_incident_segments(segs: &[PathSeg], p: Point, max_step: f64) -> Option
         d_min = d_min.min(d);
         nearby.push((s, nr.t.clamp(0.0, 1.0), d));
     }
-    if d_min > 1e-6 {
+    let contact_tol = 1e-12 * p.x.abs().max(p.y.abs()).max(1.0);
+    if d_min > contact_tol {
         return None;
     }
     let incident_tol = (4.0 * d_min).max(1e-15);
@@ -3261,13 +3289,15 @@ fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bo
 }
 
 /// What a marquee ([`marquee_with`]) takes, besides where it is: whether a compound path is
-/// touched by every path it paints (`whole_compounds`, for an enclosing loop's candidates), and
+/// touched by every path it paints (`whole_compounds`, for an enclosing loop's candidates),
 /// whether the paths made into guides are left out (`skip_guides`: Lock Guides is on or the
-/// guides are hidden, [`HitOptions::skip_guides`] for the marquee).
+/// guides are hidden, [`HitOptions::skip_guides`] for the marquee), and whether path-probe
+/// selection ignores filled interiors (`ignore_fills`).
 #[derive(Clone, Copy)]
 struct Rules {
     whole_compounds: bool,
     skip_guides: bool,
+    ignore_fills: bool,
 }
 
 impl Rules {
@@ -3282,17 +3312,8 @@ fn previews_off(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Layer { preview: false, .. })
 }
 
-fn marquee_with(
-    doc: &Document,
-    probe: Probe,
-    scope: Option<NodeId>,
-    leaves: bool,
-    whole_compounds: bool,
-    outline: bool,
-    skip_guides: bool,
-) -> Vec<NodeId> {
+fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: bool, rules: Rules, outline: bool) -> Vec<NodeId> {
     let _walk = ArtWalk::open();
-    let rules = Rules { whole_compounds, skip_guides };
     let mut out = Vec::new();
     // The locks first: they copy the kept art boxes that `symbols` takes, and `symbols` keeps theirs.
     let locks = doc.locked_artboards_kept();
@@ -3456,7 +3477,7 @@ fn marquee_with(
                 Probe::Rect(r) => vectorcraft_geom::hit::intersects_rect(path, *r),
                 Probe::Path { segs, bounds } => {
                     let bp = path.to_bezpath();
-                    let fill = (!outline && n.appearance.has_visible_fill()).then_some(*rule);
+                    let fill = (!outline && !rules.ignore_fills && n.appearance.has_visible_fill()).then_some(*rule);
                     let stroke = if outline { StrokeTest::None } else { StrokeTest::Appearance(&n.appearance, *rule) };
                     path_touches_bezpath(&bp, fill, stroke, segs, *bounds)
                 }
@@ -3491,7 +3512,7 @@ fn marquee_with(
                     if bp.elements().is_empty() {
                         return false;
                     }
-                    let fill = (!outline && n.appearance.has_visible_fill()).then_some(*rule);
+                    let fill = (!outline && !rules.ignore_fills && n.appearance.has_visible_fill()).then_some(*rule);
                     let stroke = if outline { StrokeTest::None } else { StrokeTest::Appearance(&n.appearance, *rule) };
                     path_touches_bezpath(&bp, fill, stroke, segs, *bounds)
                 }
@@ -3504,37 +3525,45 @@ fn marquee_with(
             // instance walked outside that instance's box, it is touched only by its own art
             // ([`ArtOnly`]) and those shapes.
             NodeKind::SymbolInstance { .. } => {
-                !ArtOnly::on() && box_touches(n, s, probe) || !outline && (instance_art_touches(n, s, probe, rules) || painted_touches(n, s, probe))
+                !ArtOnly::on() && box_touches(n, s, probe)
+                    || !outline && (instance_art_touches(n, s, probe, rules) || painted_touches(n, s, probe, rules.ignore_fills))
             }
-            // An image is touched by its frame (exact quad on path probes; outline-only in Outline
-            // mode when Show Images in Outline Mode is off), and outside it where its own fills and
-            // strokes paint.
+            // An image is touched by its frame (exact quad on path probes; outline-only when
+            // ignoring fill areas or in Outline mode with Show Images in Outline Mode off), and
+            // outside it where its own fills and strokes paint.
             NodeKind::Image(_) => {
                 let frame_hit = match probe {
                     Probe::Rect(_) => box_touches(n, s, probe),
                     Probe::Path { segs, bounds } => {
                         if let Some(frame) = n.image_frame() {
-                            let fill = (!(outline && !s.document().setup.outline_images)).then_some(FillRule::NonZero);
+                            let fill = (!rules.ignore_fills && !(outline && !s.document().setup.outline_images)).then_some(FillRule::NonZero);
                             path_touches_bezpath(&frame, fill, StrokeTest::None, segs, *bounds)
                         } else {
                             box_touches(n, s, probe)
                         }
                     }
                 };
-                frame_hit || !outline && painted_touches(n, s, probe)
+                frame_hit || !outline && painted_touches(n, s, probe, rules.ignore_fills)
             }
+            NodeKind::Mesh(m) => match probe {
+                Probe::Path { segs, bounds } if rules.ignore_fills || outline => {
+                    let bp = if outline { m.lines().to_bezpath() } else { m.outline().to_bezpath() };
+                    path_touches_bezpath(&bp, None, StrokeTest::None, segs, *bounds)
+                }
+                _ => box_touches(n, s, probe),
+            },
             _ => box_touches(n, s, probe),
         }
     }
     /// Does `probe` touch the shapes that the fills and strokes of image or symbol
     /// instance `n` paint ([`image_paint`]), where clicks hit them ([`hit_painted`])? Only when
     /// `probe` meets the reach of `n` ([`Node::reach_bounds_with`]).
-    fn painted_touches(n: &Node, s: &SymbolBoxes, probe: &Probe) -> bool {
+    fn painted_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, ignore_fills: bool) -> bool {
         n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b))
             && image_paint(Some(s.document()), n).iter().any(|(bp, rule, item)| match probe {
                 Probe::Rect(r) => vectorcraft_geom::hit::intersects_rect(&PathData::from_bezpath(bp), *r),
                 Probe::Path { segs, bounds } => match item {
-                    AppearanceItem::Fill(_) => path_touches_bezpath(bp, Some(*rule), StrokeTest::None, segs, *bounds),
+                    AppearanceItem::Fill(_) => !ignore_fills && path_touches_bezpath(bp, Some(*rule), StrokeTest::None, segs, *bounds),
                     AppearanceItem::Stroke(st) => st.width > 0.0 && path_touches_bezpath(bp, None, StrokeTest::Layer(st, *rule), segs, *bounds),
                 },
             })
@@ -3658,7 +3687,7 @@ fn marquee_with(
 type Top<'a> = (&'a std::sync::Arc<Node>, Option<Probe>, bool, Option<Probe>, Option<Rc<HashSet<NodeId>>>);
 
 /// The part of a marquee `r` in which it can touch the children of `parent`. For a clip group or a
-/// layer with a clipping mask, this is what [`marquee_in_clip`] returns for the plain shapes of its
+/// layer with a clipping mask, this is what [`probe_in_clip`] returns for the plain shapes of its
 /// clipping path ([`clip_regions`]; None when the marquee misses them); otherwise it is all of `r`.
 pub fn marquee_in(parent: &Node, r: Rect) -> Option<Rect> {
     match probe_in_parent(parent, &Probe::Rect(r), true) {

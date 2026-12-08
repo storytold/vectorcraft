@@ -671,11 +671,14 @@ impl StrokeLayer {
                 let (l0, r0) = pr.at(0.0);
                 seg_max_f = seg_max_f.max(l0.max(r0));
             }
-            // Check every profile knot lying on this reachable segment directly.
-            for &(t, _, _) in &pr.points {
+            // Check every profile knot lying on this reachable segment directly (O(log K + K_seg)).
+            let lo_k = (f0 - 1e-9).max(0.0);
+            let hi_k = (f1 + 1e-9).min(1.0);
+            let start = pr.points.partition_point(|q| q.0.clamp(0.0, 1.0) < lo_k);
+            for &(t, _, _) in &pr.points[start..] {
                 let frac = t.clamp(0.0, 1.0);
-                if frac < f0 - 1e-9 || frac > f1 + 1e-9 {
-                    continue;
+                if frac > hi_k {
+                    break;
                 }
                 let local = (frac * total - prefix[i]).clamp(0.0, lens[i]);
                 let u = if lens[i] <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
@@ -783,30 +786,9 @@ impl StrokeLayer {
                         return true;
                     }
                 }
-                // Check actual step discontinuities in `[f_lo, f_hi]` using the same `1e-9` step
-                // grouping as `WidthProfile::around` (keeping distinct nearby knots separate).
-                let pts = &pr.points;
-                let mut k = 0;
-                while k < pts.len() {
-                    let t_step = pts[k].0.clamp(0.0, 1.0);
-                    let mut end_k = k;
-                    while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
-                        end_k += 1;
-                    }
-                    if end_k > k && t_step >= f_lo && t_step <= f_hi {
-                        let lam = ((t_step - fa) / (fb - fa)).clamp(0.0, 1.0);
-                        let pt = qa.lerp(qb, lam);
-                        let y_at_t = ya + (yb - ya) * lam;
-                        let bf = if is_left { pts[k].1 } else { pts[k].2 };
-                        let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
-                        let hit_before = t_step > f_lo && y_at_t <= half * bf.max(0.0);
-                        let hit_after = t_step < f_hi && y_at_t <= half * af.max(0.0);
-                        if (hit_before || hit_after) && sub.on_side(pt, y_at_t) {
-                            return true;
-                        }
-                    }
-                    k = end_k + 1;
-                }
+            }
+            if profile_step_hits_line(sub, pr, is_left, (fa, fb), (ya, yb), (qa, qb)) {
+                return true;
             }
         }
         false
@@ -1259,15 +1241,71 @@ impl SubpathCtx<'_> {
 
 /// Exact upper bound on `left.max(right)` of `pr` over `[lo, hi]`, using the fact that
 /// Fritsch-Carlson cubic Hermite interpolation is monotone between consecutive knots.
+/// Check step discontinuities of `pr` in `[fa, fb]` (including constant-position drags resting
+/// directly on a step face), using the same `1e-9` step grouping as `WidthProfile::around`.
+fn profile_step_hits_line(
+    sub: &SubpathCtx<'_>,
+    pr: &WidthProfile,
+    is_left: bool,
+    (fa, fb): (f64, f64),
+    (ya, yb): (f64, f64),
+    (qa, qb): (Point, Point),
+) -> bool {
+    let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
+    let has_span = (fb - fa).abs() > 1e-12;
+    let pts = &pr.points;
+    let mut k = pts.partition_point(|q| q.0.clamp(0.0, 1.0) < f_lo - 1e-9);
+    if k < pts.len() {
+        while k > 0 && (pts[k].0 - pts[k - 1].0).abs() <= 1e-9 {
+            k -= 1;
+        }
+    }
+    while k < pts.len() {
+        let t_step = pts[k].0.clamp(0.0, 1.0);
+        if t_step > f_hi + 1e-9 {
+            break;
+        }
+        let mut end_k = k;
+        while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
+            end_k += 1;
+        }
+        if end_k > k {
+            let bf = if is_left { pts[k].1 } else { pts[k].2 };
+            let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
+            let step_w = sub.half * bf.max(af).max(0.0);
+            if has_span {
+                if t_step >= f_lo && t_step <= f_hi {
+                    let lam = ((t_step - fa) / (fb - fa)).clamp(0.0, 1.0);
+                    let pt = qa.lerp(qb, lam);
+                    let y_at_t = ya + (yb - ya) * lam;
+                    if y_at_t <= step_w && sub.on_side(pt, y_at_t) {
+                        return true;
+                    }
+                }
+            } else if (t_step - 0.5 * (fa + fb)).abs() <= 1e-12 {
+                let (y_near, pt_near) = if ya <= yb { (ya, qa) } else { (yb, qb) };
+                if y_near <= step_w && sub.on_side(pt_near, y_near) {
+                    return true;
+                }
+            }
+        }
+        k = end_k + 1;
+    }
+    false
+}
+
 fn profile_max_on_range(pr: &WidthProfile, lo: f64, hi: f64) -> f64 {
     let (l0, r0) = pr.at(lo);
     let (l1, r1) = pr.at(hi);
     let mut max_f = l0.max(r0).max(l1.max(r1)).max(0.0);
-    for &(t, l, r) in &pr.points {
+    let pts = &pr.points;
+    let start = pts.partition_point(|q| q.0.clamp(0.0, 1.0) < lo);
+    for &(t, l, r) in &pts[start..] {
         let t = t.clamp(0.0, 1.0);
-        if t >= lo && t <= hi {
-            max_f = max_f.max(l).max(r);
+        if t > hi {
+            break;
         }
+        max_f = max_f.max(l).max(r);
     }
     max_f
 }
