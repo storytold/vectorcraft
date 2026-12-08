@@ -618,6 +618,11 @@ mod win {
         format!("the copied bitmap is over {MAX_BYTES} bytes")
     }
 
+    /// Why a bitmap the clipboard lists is not read when none of its formats can be copied.
+    fn not_copied() -> String {
+        "the copied bitmap can't be copied off the clipboard".to_string()
+    }
+
     /// The size the clipboard reports for format `id`, while it is open.
     fn size_of(id: u32) -> Option<usize> {
         raw::size(id).map(NonZeroUsize::get)
@@ -660,8 +665,8 @@ mod win {
     /// Copy both bitmap formats while the clipboard is open, then decode them in preference order.
     /// `size` gives each format's size before `get` copies it, and a format of more than
     /// [`MAX_BYTES`] is not copied ([`copy_within`]) and the next one is tried. An error when the
-    /// clipboard holds a bitmap and each is over [`MAX_BYTES`]; the work that comes back gives one
-    /// when none decodes.
+    /// clipboard holds a bitmap and none of its formats is copied: one is over [`MAX_BYTES`], or
+    /// `get` gives nothing for each. The work that comes back gives one when none decodes.
     pub(super) fn read_dibs(
         mut size: impl FnMut(u32) -> Option<usize>,
         mut get: impl FnMut(u32) -> Option<Vec<u8>>,
@@ -669,8 +674,11 @@ mod win {
         let sizes: Vec<_> = DIBS.into_iter().map(|id| (id, size(id))).collect();
         let dibs: Vec<_> = sizes.iter().filter_map(|&(id, n)| copy_within(n, MAX_BYTES, || get(id))).collect();
         if dibs.is_empty() {
-            let over = sizes.iter().any(|(_, n)| n.is_some_and(|n| n > MAX_BYTES));
-            return if over { Err(too_large()) } else { Ok(None) };
+            return match sizes.iter().filter_map(|&(_, n)| n).max() {
+                None => Ok(None),
+                Some(n) if n > MAX_BYTES => Err(too_large()),
+                Some(_) => Err(not_copied()),
+            };
         }
         Ok(Some(ClipboardRead::Later(Box::new(move || match dibs.iter().find_map(|dib| dib_png(dib)) {
             Some(f) => Ok(Some(f)),
@@ -681,13 +689,17 @@ mod win {
     /// One flavour, while the clipboard is open. A device-independent bitmap is copied here, and
     /// the work that comes back decodes each captured format in preference order. Text whose
     /// UTF-16 block could come to more than [`MAX_BYTES`] as UTF-8 ([`utf8_most`]) is not read.
-    /// An error when the clipboard's bitmap can't be read ([`read_dibs`]).
+    /// An error when the clipboard's bitmap can't be read ([`read_dibs`]), and when it lists a
+    /// bitmap format and none can be copied.
     fn read_one(mime: &'static str) -> Result<Option<ClipboardRead>, String> {
         let read = match mime {
             BITMAP => match read_registered(PNG) {
                 Some(png) => Some((PNG, png)),
                 None => {
                     let png_over = formats_of(PNG).filter(|id| raw::is_format_avail(*id)).any(|id| size_of(id).is_some_and(|n| n > MAX_BYTES));
+                    // A format the clipboard lists can still give no size or data: its owner
+                    // renders it only when asked, and can fail to.
+                    let listed = formats_of(PNG).chain(DIBS).any(raw::is_format_avail);
                     let dibs = read_dibs(size_of, |id| {
                         let mut dib = vec![];
                         raw::get_vec(id, &mut dib).ok()?;
@@ -695,6 +707,7 @@ mod win {
                     })?;
                     return match dibs {
                         None if png_over => Err(too_large()),
+                        None if listed => Err(not_copied()),
                         dibs => Ok(dibs),
                     };
                 }
@@ -1251,6 +1264,8 @@ mod portable {
         reads: super::loads::Asker<Request, Answer>,
         /// How long the worker's reads wait.
         waits: Waits,
+        /// Whether the clipboard offers a type ([`offers`]).
+        offers: fn(&'static str) -> bool,
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -1283,11 +1298,13 @@ mod portable {
         fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             let wait = super::loads::left(self.sent, self.waits.image, Instant::now());
             super::loads::wait_for_answer(&self.answer, wait)?;
-            Ok(self.paste_answered(ours, mimes))
+            self.paste_answered(ours, mimes)
         }
 
-        /// [`Self::paste`] once the answer has come.
-        fn paste_answered(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Option<Flavour> {
+        /// [`Self::paste`] once the answer has come. An error when the clipboard's text or bitmap
+        /// can't be read (a read that gets no answer, a bitmap that can't be made a PNG) and
+        /// nothing else is pasted; a clipboard that holds neither ([`not_held`]) pastes nothing.
+        fn paste_answered(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             let fresh = |request: Request| {
                 self.reads
                     .ask(request)
@@ -1311,7 +1328,7 @@ mod portable {
                 // Copy's format that gets no answer leaves the worker busy for the files' read.
                 let files = answer.take_if(|a| a.request() == Request::Files).unwrap_or_else(|| fresh(Request::Files));
                 if let Some(f) = copied_file(files.files(), mimes) {
-                    return Some(f);
+                    return Ok(Some(f));
                 }
                 files_read = true;
                 // The text is read before a bitmap check for the same reason: a bitmap read that
@@ -1327,7 +1344,7 @@ mod portable {
                 _ => false,
             };
             if held {
-                return None;
+                return Ok(None);
             }
             let mut read = |request: Request| match answer
                 .take_if(|a| a.request() == request)
@@ -1338,17 +1355,35 @@ mod portable {
                 None => fresh(request),
             };
             if !files_read && let Some(f) = copied_file(read(Request::Files).files(), mimes) {
-                return Some(f);
+                return Ok(Some(f));
             }
-            let text = if mimes.contains(&TEXT) { read(Request::Text).text().ok().filter(|t| !t.is_empty()) } else { None };
-            let bitmap = |read: &mut dyn FnMut(Request) -> Answer| image_flavour(read(Request::Image).image().ok()?);
-            match text {
+            // The first read that fails, said when nothing else is pasted.
+            let mut failed = None;
+            let offers = self.offers;
+            let text = if mimes.contains(&TEXT) {
+                held_or_failed(read(Request::Text).text(), TEXT, offers, &mut failed).filter(|t| !t.is_empty())
+            } else {
+                None
+            };
+            let bitmap = |read: &mut dyn FnMut(Request) -> Answer, failed: &mut Option<String>| {
+                let flavour = image_flavour(held_or_failed(read(Request::Image).image(), BITMAP, offers, failed)?);
+                if flavour.is_none() {
+                    failed.get_or_insert_with(|| NOT_PNG.to_string());
+                }
+                flavour
+            };
+            let pasted = match text {
                 Some(t) if mimes.contains(&BITMAP) && (t.trim().is_empty() || vectorcraft_engine::cmd::clipboard::names_a_picture(&t)) => {
-                    bitmap(&mut read).or(Some(Flavour { mime: TEXT, data: t.into_bytes() }))
+                    bitmap(&mut read, &mut failed).or(Some(Flavour { mime: TEXT, data: t.into_bytes() }))
                 }
                 Some(t) => Some(Flavour { mime: TEXT, data: t.into_bytes() }),
-                None if mimes.contains(&BITMAP) => bitmap(&mut read),
+                None if mimes.contains(&BITMAP) => bitmap(&mut read, &mut failed),
                 None => None,
+            };
+            match (pasted, failed) {
+                (Some(f), _) => Ok(Some(f)),
+                (None, Some(why)) => Err(why),
+                (None, None) => Ok(None),
             }
         }
     }
@@ -1382,6 +1417,72 @@ mod portable {
     fn image_flavour(img: arboard::ImageData<'static>) -> Option<Flavour> {
         let (width, height) = (u32::try_from(img.width).ok()?, u32::try_from(img.height).ok()?);
         png_flavour(&image::RgbaImage::from_raw(width, height, img.bytes.into_owned())?)
+    }
+
+    /// Why a bitmap the clipboard gives is not pasted when [`image_flavour`] can't make it a PNG.
+    const NOT_PNG: &str = "the copied bitmap can't be made a PNG";
+
+    /// Whether an arboard read of `mime` (text, or the bitmap) failed with `why` because the
+    /// clipboard holds nothing of that kind, rather than because what it holds couldn't be read.
+    /// arboard's X11 read says the clipboard holds none of it when the app that copied doesn't
+    /// answer as well: `offers` tells those apart, giving whether the clipboard offers `mime`.
+    fn not_held(why: &str, mime: &'static str, offers: fn(&'static str) -> bool) -> bool {
+        why == arboard::Error::ContentNotAvailable.to_string() && !offers(mime)
+    }
+
+    /// Whether the clipboard offers `mime` (text, or a bitmap as PNG), its types read as
+    /// [`Offered::read`] reads them; false where they can't be read, and on other systems than
+    /// Linux, whose arboard reads tell an absent type from one that couldn't be read.
+    fn offers(mime: &'static str) -> bool {
+        #[cfg(target_os = "linux")]
+        return Offered::read(super::loads::LOAD_WAIT).is_some_and(|o| super::wayland::wire_type(mime, &o.types).is_some());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = mime;
+            false
+        }
+    }
+
+    /// What an arboard read of `mime` gave; `None` when it failed, with why kept in `failed`
+    /// when nothing was kept there before and the clipboard holds something of that kind
+    /// ([`not_held`]).
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+    fn held_or_failed<T>(read: Result<T, String>, mime: &'static str, offers: fn(&'static str) -> bool, failed: &mut Option<String>) -> Option<T> {
+        read.map_err(|why| {
+            if !not_held(&why, mime, offers) {
+                failed.get_or_insert(why);
+            }
+        })
+        .ok()
+    }
+
+    /// The work that makes a paste's flavour of arboard's bitmap read `read`: nothing when the
+    /// clipboard holds no bitmap ([`not_held`], `offers` as it says), an error when the read
+    /// fails otherwise (it gets no answer) or the bitmap can't be made a PNG.
+    fn bitmap_work(read: ImageWork, offers: fn(&'static str) -> bool) -> super::MakeFlavour {
+        Box::new(move || match read() {
+            Ok(img) => image_flavour(img).map(Some).ok_or_else(|| NOT_PNG.to_string()),
+            Err(why) if not_held(&why, BITMAP, offers) => Ok(None),
+            Err(why) => Err(why),
+        })
+    }
+
+    /// Whether arboard's `image_later` only sends the bitmap read, as on Linux and the BSDs,
+    /// rather than reading the bitmap.
+    const BITMAP_READ_SENT: bool =
+        cfg!(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"));
+
+    /// What a paste reads of arboard's bitmap, `later` being what `image_later` gave: work that
+    /// makes its flavour ([`bitmap_work`]). Where the read is only sent ([`BITMAP_READ_SENT`]),
+    /// `None` when it can't be sent, which leaves the paste to the read that got no answer
+    /// ([`Clipboard::read_deferred`]). Elsewhere the bitmap was read: `None` when the clipboard
+    /// holds none ([`not_held`]), and work that gives the error when it can't be read.
+    fn bitmap_read(later: Result<ImageWork, String>) -> Option<ClipboardRead> {
+        match later {
+            Ok(read) => Some(ClipboardRead::Later(bitmap_work(read, offers))),
+            Err(why) if BITMAP_READ_SENT || not_held(&why, BITMAP, offers) => None,
+            Err(why) => Some(ClipboardRead::Later(Box::new(move || Err(why)))),
+        }
     }
 
     impl Arboard {
@@ -1430,7 +1531,7 @@ mod portable {
                 Ok(answer) => answer,
                 Err(why) => {
                     if why != super::loads::GONE {
-                        self.unanswered = Some(Unanswered { request, answer, sent, reads: self.reads.asker(), waits: self.reads.waits() });
+                        self.unanswered = Some(Unanswered { request, answer, sent, reads: self.reads.asker(), waits: self.reads.waits(), offers });
                     }
                     Answer::failed(request, why)
                 }
@@ -1798,7 +1899,9 @@ mod portable {
     /// core protocol's paste does ([`pick_pasted`](super::wayland::pick_pasted)), its reads ending
     /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after it starts at most; an X11 owner's text offered
     /// only as `STRING` is read at the text's place ([`pick_pasted_x11`](super::wayland::pick_pasted_x11)).
-    /// `None` otherwise, and arboard reads the clipboard.
+    /// The work gives an error when nothing is pasted and a read fails
+    /// ([`picked_or_failed`](super::wayland::picked_or_failed)). `None` otherwise, and arboard
+    /// reads the clipboard.
     #[cfg(target_os = "linux")]
     fn read_together(mimes: &[&'static str]) -> Option<ClipboardRead> {
         if !mimes.iter().any(|m| matches!(*m, SVG | PDF)) {
@@ -1808,11 +1911,12 @@ mod portable {
         let mimes = mimes.to_vec();
         Some(ClipboardRead::Later(Box::new(move || {
             let end = Instant::now() + super::loads::IMAGE_WAIT;
-            let read = |wire: &str| offered.data(wire, end);
-            Ok(match offered.x11 {
-                Some(_) => super::wayland::pick_pasted_x11(&offered.types, &mimes, read),
-                None => super::wayland::pick_pasted(&offered.types, &mimes, read),
-            })
+            // Each type read is one the clipboard offers: no data is a transfer that failed.
+            let read = |wire: &str| offered.data(wire, end).ok_or_else(|| format!("the clipboard's {wire} can't be read"));
+            match offered.x11 {
+                Some(_) => super::wayland::picked_or_failed(|read| super::wayland::pick_pasted_x11(&offered.types, &mimes, read), read),
+                None => super::wayland::picked_or_failed(|read| super::wayland::pick_pasted(&offered.types, &mimes, read), read),
+            }
         })))
     }
 
@@ -1902,15 +2006,7 @@ mod portable {
                 }
                 match *m {
                     TEXT => cb.get_text().ok().filter(|t| !t.is_empty()).map(|t| ClipboardRead::Now(Flavour { mime: TEXT, data: t.into_bytes() })),
-                    BITMAP => {
-                        let read = cb.image_later().ok()?;
-                        // A bitmap the clipboard gives that can't be made a PNG can't be read; a read
-                        // that gives none is nothing to paste.
-                        Some(ClipboardRead::Later(Box::new(move || {
-                            let Ok(img) = read() else { return Ok(None) };
-                            image_flavour(img).map(Some).ok_or_else(|| "the copied bitmap can't be made a PNG".to_string())
-                        })))
-                    }
+                    BITMAP => bitmap_read(cb.image_later()),
                     _ => None,
                 }
             })
@@ -2463,6 +2559,60 @@ mod portable {
             drop(release);
         }
 
+        /// The late answer comes, and the bitmap the paste then reads again gets no answer: the
+        /// paste can't read it, which is an error, not nothing to paste. A clipboard that holds no
+        /// bitmap pastes nothing.
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_late_paste_whose_bitmap_read_fails_is_an_error() {
+            let not_available = || Answer::Image(Err(arboard::Error::ContentNotAvailable.to_string()));
+            // The clipboard offers what `offers` says it does.
+            let paste_after_check = |image: fn() -> Answer, offers: fn(&'static str) -> bool| {
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Image => image(),
+                    Request::Text => Answer::Text(Err(arboard::Error::ContentNotAvailable.to_string())),
+                    Request::Files => Answer::Files(vec![]),
+                });
+                assert!(cb.read_waiting(Request::Image, Duration::ZERO).image().is_err());
+                let mut unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the check's read is kept for the paste");
+                unanswered.offers = offers;
+                let paste = std::thread::spawn(move || unanswered.paste(None, &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+                drop(release);
+                paste.join().unwrap()
+            };
+            assert!(paste_after_check(|| Answer::Image(Err("no answer".into())), |_| false).is_err(), "the paste says the bitmap can't be read");
+            assert!(matches!(paste_after_check(not_available, |_| false), Ok(None)), "no bitmap pastes nothing");
+            // arboard's X11 read says it finds no bitmap when the app that copied doesn't answer.
+            assert!(paste_after_check(not_available, |mime| mime == BITMAP).is_err(), "a bitmap offered and not sent can't be read");
+        }
+
+        /// A bitmap read that fails because the read gets no answer is an error; one that finds no
+        /// bitmap is nothing to paste, unless the clipboard offers one: arboard's X11 read says it
+        /// finds none when the app that copied doesn't answer as well.
+        #[test]
+        fn a_bitmap_read_that_fails_is_an_error_and_no_bitmap_is_nothing() {
+            let not_available = || -> Result<arboard::ImageData<'static>, String> { Err(arboard::Error::ContentNotAvailable.to_string()) };
+            assert!(bitmap_work(Box::new(|| Err("no answer".to_string())), |_| false)().is_err());
+            assert!(matches!(bitmap_work(Box::new(not_available), |_| false)(), Ok(None)));
+            assert!(bitmap_work(Box::new(not_available), |mime| mime == BITMAP)().is_err(), "a bitmap offered and not sent can't be read");
+            let img = arboard::ImageData { width: 2, height: 1, bytes: Cow::Owned(vec![0; 8]) };
+            assert_eq!(bitmap_work(Box::new(move || Ok(img)), |_| false)().map(|f| f.map(|f| f.mime)), Ok(Some(PNG)));
+        }
+
+        /// A bitmap that `image_later` reads and can't read is the paste's error; where it only
+        /// sends the read, a read that can't be sent leaves the paste to the read kept unanswered.
+        #[test]
+        fn a_bitmap_read_that_cant_be_made_is_an_error_where_it_is_read() {
+            let failed = bitmap_read(Err("the bitmap can't be decoded".into()));
+            if BITMAP_READ_SENT {
+                assert!(failed.is_none());
+            } else {
+                let Some(ClipboardRead::Later(work)) = failed else { panic!("the error is kept for the paste") };
+                assert!(work().is_err());
+            }
+            assert!(bitmap_read(Err(arboard::Error::ContentNotAvailable.to_string())).is_none(), "no bitmap is nothing to paste");
+        }
+
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         #[test]
         fn a_paste_after_an_unanswered_text_read_finds_a_bitmap_copied_here() {
@@ -2886,6 +3036,33 @@ mod wayland {
         copied(offered, mimes, &mut read).or_else(|| pick_with(offered, mimes, read, true))
     }
 
+    /// What `pick` takes, `read` reading each type it tries: an error, the first read that
+    /// failed, when it takes nothing and a read failed, since the clipboard offered that type.
+    /// An SVG, PDF or PNG that comes empty counts as a read that failed. Text or a file list that
+    /// pastes nothing (empty, or naming no file that is art) leaves the others to be tried.
+    pub(super) fn picked_or_failed(
+        pick: impl FnOnce(&mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour>,
+        mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<Option<Flavour>, String> {
+        let mut failed = None;
+        let picked = pick(&mut |wire: &str| match read(wire) {
+            Ok(data) if data.is_empty() && [SVG, PDF, PNG].iter().any(|t| wire.eq_ignore_ascii_case(t)) => {
+                failed.get_or_insert_with(|| format!("the clipboard's {wire} is empty"));
+                None
+            }
+            Ok(data) => Some(data),
+            Err(why) => {
+                failed.get_or_insert(why);
+                None
+            }
+        });
+        match (picked, failed) {
+            (Some(f), _) => Ok(Some(f)),
+            (None, Some(why)) => Err(why),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// The text of an X11 owner's `STRING` offer: its bytes read as ISO Latin-1, as arboard reads
     /// them, with line ends as `\n`. None when `offered` has no `STRING` or its data is empty.
     fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
@@ -3093,7 +3270,8 @@ mod wayland {
         /// `waits.image` after the read was sent: the clipboard read again as [`pick_pasted`] reads
         /// it, each read waiting as long, `waits.load` ([`LOAD_WAIT`]) at least, since the app that
         /// answers late may have lost the clipboard meanwhile. An error when the answer doesn't
-        /// come: the app that copied never sent its data. None when the clipboard holds this
+        /// come: the app that copied never sent its data; and when nothing is pasted and one of
+        /// those reads fails ([`picked_or_failed`]). None when the clipboard holds this
         /// connection's Copy.
         pub(super) fn paste(self, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             let left = |now: Instant| left(self.sent, self.waits.image, now);
@@ -3105,9 +3283,14 @@ mod wayland {
                 }
                 seen.offered.clone()
             };
-            Ok(pick_pasted(&offered, mimes, |wire| {
-                wait_for_answer(&self.reads.ask(wire.to_string()).ok()?, self.waits.load.max(left(Instant::now()))).ok()?.ok()
-            }))
+            let pasted = picked_or_failed(
+                |read| pick_pasted(&offered, mimes, read),
+                |wire| wait_for_answer(&self.reads.ask(wire.to_string())?, self.waits.load.max(left(Instant::now())))?,
+            );
+            match pasted {
+                Err(_) if lock(&self.seen).ours => Ok(None),
+                pasted => pasted,
+            }
         }
     }
 
@@ -3144,7 +3327,8 @@ mod wayland {
         /// What a paste of one of `mimes` reads: the files a file manager copied, else the first of
         /// `mimes` the clipboard offers. A file list is asked for here and read, with the files,
         /// by the work that comes back, which pastes the first file that is art ([`copied`]) and
-        /// else reads `mimes` as [`pick`] does. Text is read here, `waits.load` ([`LOAD_WAIT`]) at
+        /// else reads `mimes` as [`pick`] does, an error when nothing is pasted and one of its
+        /// reads fails ([`picked_or_failed`]). Text is read here, `waits.load` ([`LOAD_WAIT`]) at
         /// most, and pasted unless it is empty; SVG, PDF and PNG are asked for here and waited for,
         /// `waits.image` at most, by the work that comes back. When that read fails or is empty,
         /// the work reads the rest of `mimes` as [`pick`] does. Each read the work makes after the
@@ -3157,18 +3341,27 @@ mod wayland {
                     let sent = Instant::now();
                     let answer = self.loads.ask(list.clone()).ok()?;
                     self.unanswered = None;
-                    let (reads, mimes) = (self.loads.asker(), mimes.to_vec());
+                    let (reads, seen, mimes) = (self.loads.asker(), self.seen.clone(), mimes.to_vec());
                     return Some(ClipboardRead::Later(Box::new(move || {
                         let left = || load.max(left(sent, wait, Instant::now()));
                         // The list asked for here is read from its answer, every other type anew.
                         let mut first = Some((list, answer));
-                        Ok(pick_pasted(&offered, &mimes, |wire| {
-                            let answer = match first.take_if(|(list, _)| list.as_str() == wire) {
-                                Some((_, answer)) => answer,
-                                None => reads.ask(wire.to_string()).ok()?,
-                            };
-                            wait_for_answer(&answer, left()).ok()?.ok()
-                        }))
+                        let pasted = picked_or_failed(
+                            |read| pick_pasted(&offered, &mimes, read),
+                            |wire| {
+                                let answer = match first.take_if(|(list, _)| list.as_str() == wire) {
+                                    Some((_, answer)) => answer,
+                                    None => reads.ask(wire.to_string())?,
+                                };
+                                wait_for_answer(&answer, left())?
+                            },
+                        );
+                        // A type offered that can't be read, and nothing else pasted, can't be read,
+                        // unless the clipboard holds this connection's Copy by now.
+                        match pasted {
+                            Err(_) if lock(&seen).ours => Ok(None),
+                            pasted => pasted,
+                        }
                     })));
                 }
             }
@@ -3903,6 +4096,73 @@ mod wayland {
             assert!(work().is_err());
         }
 
+        /// The reads a pick makes can fail: when nothing else pastes, the first failure is the
+        /// paste's error, not nothing to paste. A type that reads pastes as before.
+        #[test]
+        fn a_pick_whose_reads_fail_is_an_error_unless_another_type_pastes() {
+            use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+            let fail = |_: &str| Err::<Vec<u8>, _>("the transfer failed".to_string());
+            let both = offered(&[SVG, PNG]);
+            assert_eq!(picked_or_failed(|read| pick_pasted(&both, &PASTE_ORDER, read), fail).err(), Some("the transfer failed".to_string()));
+            assert!(picked_or_failed(|read| pick_pasted_x11(&both, &PASTE_ORDER, read), fail).is_err());
+            let with_text = offered(&[SVG, "text/plain", PNG]);
+            let read = |wire: &str| if wire == "text/plain" { Ok(b"words".to_vec()) } else { Err("the transfer failed".to_string()) };
+            let f = picked_or_failed(|r| pick_pasted(&with_text, &PASTE_ORDER, r), read).unwrap().expect("the text is pasted");
+            assert_eq!((f.mime, f.data), (TEXT, b"words".to_vec()));
+            // Nothing offered that a paste reads, and no read made: nothing to paste.
+            let other = offered(&["application/x-other"]);
+            assert!(matches!(picked_or_failed(|r| pick_pasted(&other, &PASTE_ORDER, r), fail), Ok(None)));
+            // A PNG that comes empty can't be read; an empty file list and empty text are nothing.
+            let empty = |_: &str| Ok::<_, String>(vec![]);
+            let list_and_png = offered(&["text/uri-list", PNG]);
+            assert!(picked_or_failed(|r| pick_pasted(&list_and_png, &PASTE_ORDER, r), empty).is_err());
+            let list_and_text = offered(&["text/uri-list", "text/plain"]);
+            assert!(matches!(picked_or_failed(|r| pick_pasted(&list_and_text, &PASTE_ORDER, r), empty), Ok(None)));
+        }
+
+        /// A clipboard offering `types` whose PNG read fails, its text reads "words" and every other
+        /// type empty; each read is answered at once.
+        fn reads_failing_png(types: &[&str]) -> Reads {
+            let loads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, |wire: String| match wire.as_str() {
+                PNG => Err("the clipboard's data is larger than 64 MiB".to_string()),
+                "text/plain" => Ok(b"words".to_vec()),
+                _ => Ok(vec![]),
+            })
+            .unwrap();
+            Reads::new(loads, Arc::new(Mutex::new(Seen::offering(types))))
+        }
+
+        /// A file list that names no file, beside a PNG whose read fails: the paste can't read the
+        /// picture, which is an error, not nothing to paste. Text beside them still pastes.
+        #[test]
+        fn a_file_list_paste_whose_picture_read_fails_is_an_error() {
+            use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+            let mut reads = reads_failing_png(&["text/uri-list", PNG]);
+            let Some(ClipboardRead::Later(work)) = reads.read(&PASTE_ORDER) else { panic!("the file list is asked for") };
+            assert!(work().is_err());
+            let mut reads = reads_failing_png(&["text/uri-list", "text/plain", PNG]);
+            assert_eq!(paste(&mut reads, &PASTE_ORDER), Some((TEXT, b"words".to_vec())));
+        }
+
+        /// Once a late text read is answered, the paste reads the clipboard again: empty text and
+        /// a PNG whose read fails can't be pasted, which is an error, not nothing to paste.
+        #[test]
+        fn a_late_paste_whose_reads_fail_is_an_error() {
+            use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let loads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, move |wire: String| {
+                let _ = gate.recv();
+                if wire == PNG { Err("the clipboard's data is larger than 64 MiB".to_string()) } else { Ok(vec![]) }
+            })
+            .unwrap();
+            let mut reads = Reads::new(loads, Arc::new(Mutex::new(Seen::offering(&["text/plain", PNG]))));
+            assert!(reads.text(Duration::ZERO).is_err());
+            let late = reads.unanswered(&PASTE_ORDER).expect("the text read is kept for the paste");
+            let paste = std::thread::spawn(move || late.paste(&PASTE_ORDER));
+            drop(release);
+            assert!(paste.join().unwrap().is_err(), "the paste says the picture can't be read");
+        }
+
         /// Reads of a clipboard holding `data` by type, answered at once; each read waits for its
         /// answer with no limit.
         fn reads_holding(data: Vec<(String, Vec<u8>)>) -> Reads {
@@ -4486,6 +4746,9 @@ mod tests {
         assert!(over.is_err(), "a bitmap over the limit is an error");
         let none = win::read_dibs(|_| None, |_| panic!("not copied"));
         assert!(matches!(none, Ok(None)), "no bitmap reads nothing");
+        // A bitmap the clipboard reports a size for but gives no data for can't be read either.
+        let lost = win::read_dibs(|id| (id == CF_DIBV5).then_some(3), |_| None);
+        assert!(lost.is_err(), "a bitmap that can't be copied is an error");
     }
 
     #[test]
