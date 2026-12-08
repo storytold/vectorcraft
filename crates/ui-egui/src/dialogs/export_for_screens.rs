@@ -221,7 +221,7 @@ pub fn open(app: &mut VectorcraftApp) {
         pending: None,
         renaming_in: None,
         tab_shown: None,
-        items_had_keys: false,
+        items_view_rect: None,
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
@@ -567,8 +567,8 @@ pub(crate) struct ExportForScreensDialog {
     renaming_in: Option<(u64, u64)>,
     /// The tab the last pass showed (its index in [`TABS`]); `None` before the first pass.
     tab_shown: Option<usize>,
-    /// On the tab the last pass showed, an item's rename editor was open or the keyboard focus was on the grid or list.
-    items_had_keys: bool,
+    /// The bounds of the grid or list the last pass showed.
+    items_view_rect: Option<egui::Rect>,
     /// A committed artboard or asset name: ((document uid, reverts), what it names, name), for the pump to run.
     rename: Option<((u64, u64), Renamed, String)>,
     /// The lead and anchor of the Artboards and the Assets view, by tab.
@@ -585,10 +585,14 @@ impl ExportForScreensDialog {
     /// The left pane: the tabs, the artboards or assets, the view switch, Clear Selection and the prefix.
     fn items_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let tab = TABS.iter().position(|k| *k == text(fields, "tab")).unwrap_or(0);
-        // A tab set from the fields (`ui.dialog.set`) while a name is being edited, or while an item has the keyboard
-        // focus, takes away the editor or the item: the tab strip takes the keyboard focus, so the next Enter goes to
-        // the strip and not to Export or Download.
-        let interrupted = self.items_had_keys && self.tab_shown.is_some_and(|shown| shown != tab);
+        // A tab set from the fields (`ui.dialog.set`) while the keyboard focus is on the grid or list of the tab shown
+        // last (an item or its rename editor) takes away the editor or the item: the tab strip takes the keyboard focus,
+        // so the next Enter goes to the strip and not to Export or Download. Focus that has already moved out of the
+        // grid or list stays where it is.
+        let interrupted = self.tab_shown.is_some_and(|shown| shown != tab)
+            && self.items_view_rect.is_some_and(|rect| {
+                ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| rect.contains(r.rect.center()))
+            });
         let titles = Items(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
         let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
         if interrupted {
@@ -603,7 +607,7 @@ impl ExportForScreensDialog {
             fields.insert("tab".into(), json!(k));
         }
         self.tab_shown = TABS.iter().position(|k| *k == text(fields, "tab")).or(Some(0));
-        self.items_had_keys = false;
+        self.items_view_rect = None;
         if text(fields, "tab") == "assets" {
             self.asset_items(ui, fields);
         } else {
@@ -662,7 +666,7 @@ impl ExportForScreensDialog {
             paint: &paint,
         };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0]);
-        self.items_had_keys = picks.renaming || picks.focused;
+        self.items_view_rect = picks.view_rect;
         for key in picks.toggled {
             if let Some(b) = items.index_of(&key).and_then(|at| on.get_mut(at)) {
                 *b ^= true;
@@ -702,7 +706,7 @@ impl ExportForScreensDialog {
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
         let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1]);
-        self.items_had_keys = picks.renaming || picks.focused;
+        self.items_view_rect = picks.view_rect;
         if picks.rename_began {
             self.renaming_in = Some((key.0, reverts));
         }
@@ -760,10 +764,8 @@ struct Picks {
     toggled: Vec<u64>,
     /// A rename began.
     rename_began: bool,
-    /// A shown item's rename editor was open as the pass began.
-    renaming: bool,
-    /// The keyboard focus is on the grid or the list, an item or its rename editor.
-    focused: bool,
+    /// The bounds of the grid or list shown in this pass.
+    view_rect: Option<egui::Rect>,
     /// A committed rename: the item and the name typed.
     renamed: Option<(u64, String)>,
 }
@@ -811,7 +813,6 @@ impl Shelf<'_> {
                 .max_rows(LIST_ROWS)
                 .selection(Bind::bound(&mut selection));
             let out = view.show_items(ui, items, &mut |key, icx| {
-                picks.renaming |= icx.row.renaming;
                 let at = at(key);
                 let name = caption(at);
                 ListRow::new(name.clone())
@@ -844,8 +845,7 @@ impl Shelf<'_> {
             if let Some(key) = reveal {
                 grid = grid.reveal(key);
             }
-            let out = grid.show_items(ui, items, &mut |key, icx| {
-                picks.renaming |= icx.row.renaming;
+            let out = grid.show_items(ui, items, &mut |key, _| {
                 let at = at(key);
                 Tile::new(caption(at)).check(state(at)).thumb(ThumbAspect::SQUARE, move |cx, rect| paint(at, cx, rect))
             });
@@ -857,8 +857,7 @@ impl Shelf<'_> {
             }
             out.response.response.rect
         };
-        let ctx = ui.ctx();
-        picks.focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| view_rect.contains(r.rect.center()));
+        picks.view_rect = Some(view_rect);
         // A click picks the item it lands on as the lead; the checks alone say which items are selected.
         (lead.lead, lead.anchor) = (selection.lead, selection.anchor);
         // Space on a selected item flips that item first and then the other selected items to the same value. The

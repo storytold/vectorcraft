@@ -1674,6 +1674,50 @@ fn a_tab_switch_after_a_canceled_rename_keeps_the_focus() {
     }
 }
 
+/// A tab set from the fields in the frame where Tab moves the keyboard focus from an artboard tile to the next control
+/// leaves the focus on that control.
+#[test]
+fn a_tab_switch_as_the_focus_leaves_the_items_keeps_the_focus() {
+    for view in ["grid", "list"] {
+        let mut seen = Vec::new();
+        for switch in [false, true] {
+            let (mut app, _) = app(2, true);
+            let mut w = Window::default();
+            w.names(&mut app);
+            open(&mut app);
+            set(&mut app, "view", json!(view));
+            w.press(&mut app, "1  Artboard 1", Role::ListItem);
+            if switch {
+                set(&mut app, "tab", json!("assets"));
+            }
+            let tab =
+                |pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+            w.run(&mut app, vec![tab(true), tab(false)]);
+            seen.push(w.focused(&mut app));
+        }
+        assert!(seen[0].as_deref().is_some_and(|name| !name.starts_with("1  ")), "{view}: Tab leaves the items: {seen:?}");
+        assert_eq!(seen[1], seen[0], "{view}: the tab switch leaves the focus where Tab put it");
+    }
+}
+
+/// A tab set from the fields immediately after an item click moves the live keyboard focus to the tab strip.
+#[test]
+fn a_tab_switch_immediately_after_an_item_click_focuses_the_strip() {
+    for view in ["grid", "list"] {
+        let (mut app, _) = app(2, true);
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        let at = w.at(&mut app, "1  Artboard 1", Role::ListItem);
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        w.run(&mut app, vec![egui::Event::PointerMoved(at), button(true), button(false)]);
+        set(&mut app, "tab", json!("assets"));
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Assets"), "{view}");
+    }
+}
+
 /// In a window of the default size and in one of the app's least size, every control of the dialog stays between its
 /// sides, the format rows stay in the right column, and in the default window the Formats heading's buttons end at
 /// the column's right edge.
