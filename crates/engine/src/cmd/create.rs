@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius, onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), sides=6, rotation?: deg clockwise (0: a corner straight up)} → {id}",
             has_doc,
             polygon
         ),
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1, radius2, onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), points=5, rotation?: deg clockwise (0: a point straight up)} → {id}: a live star whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -637,11 +637,32 @@ fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
     }
 }
 
+fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
+    if p.get("edgeLength").is_none() {
+        return Ok(None);
+    }
+    let edge = f64_req(p, "edgeLength", command)?;
+    if edge <= 0.0 {
+        return Err(bad(command, "edgeLength must be greater than zero"));
+    }
+    Ok(Some(edge))
+}
+
 fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
-    let c = Point::new(f64_req(p, "cx", "shape.polygon")?, f64_req(p, "cy", "shape.polygon")?);
-    let r = f64_req(p, "radius", "shape.polygon")?.abs();
-    check_numbers(p, &["rotation"], "shape.polygon")?;
-    let sides = count_or(p, "sides", 6, "shape.polygon")?.clamp(3, 1000) as u32;
+    const C: &str = "shape.polygon";
+    let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
+    check_numbers(p, &["rotation"], C)?;
+    let sides = count_or(p, "sides", 6, C)?.clamp(3, 1000) as u32;
+    let r = match edge_length(p, C)? {
+        Some(edge) => {
+            check_numbers(p, &["radius"], C)?;
+            edge / (2.0 * (std::f64::consts::PI / f64::from(sides)).sin())
+        }
+        None => f64_req(p, "radius", C)?.abs(),
+    };
+    if !r.is_finite() {
+        return Err(bad(C, "edgeLength gives a radius outside the supported range"));
+    }
     let rot = f64_or(p, "rotation", 0.0);
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
@@ -649,11 +670,27 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn star(s: &mut Session, p: &Value) -> Result<Value> {
-    let c = Point::new(f64_req(p, "cx", "shape.star")?, f64_req(p, "cy", "shape.star")?);
-    let r1 = f64_req(p, "radius1", "shape.star")?.abs();
-    check_numbers(p, &["radius2", "rotation"], "shape.star")?;
-    let r2 = f64_or(p, "radius2", r1 / 2.0).abs();
-    let n = count_or(p, "points", 5, "shape.star")?.clamp(2, 1000) as u32;
+    const C: &str = "shape.star";
+    let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
+    let edge = edge_length(p, C)?;
+    let mut r1 = if edge.is_some() && p.get("radius1").is_none() { 1.0 } else { f64_req(p, "radius1", C)?.abs() };
+    check_numbers(p, &["radius2", "rotation"], C)?;
+    let mut r2 = f64_or(p, "radius2", r1 / 2.0).abs();
+    let n = count_or(p, "points", 5, C)?.clamp(2, 1000) as u32;
+    if let Some(edge) = edge {
+        let largest = r1.max(r2);
+        if largest == 0.0 {
+            return Err(bad(C, "edgeLength needs at least one nonzero radius"));
+        }
+        let (outer, inner) = (r1 / largest, r2 / largest);
+        let half_angle = std::f64::consts::PI / (2.0 * f64::from(n));
+        let unit_edge = (outer - inner).hypot(2.0 * (outer * inner).sqrt() * half_angle.sin());
+        let scale = edge / unit_edge;
+        (r1, r2) = (scale * outer, scale * inner);
+        if !r1.is_finite() || !r2.is_finite() {
+            return Err(bad(C, "edgeLength gives radii outside the supported range"));
+        }
+    }
     let rot = f64_or(p, "rotation", 0.0);
     // A quarter or whole turn (a Constrain Angle of 90°, say) turns the upright star exactly.
     let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
