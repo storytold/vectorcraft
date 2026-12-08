@@ -14123,7 +14123,9 @@ Send, in the desktop app only, sends the program `cut.export` would write to a c
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
 `first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
-(`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
+(`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows and
+macOS only; on other systems, such as FreeBSD, the dialog does not offer it, `serial` is the default, and a `usb` send
+fails with an error. The job goes out in the background while the dialog shows its
 progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
 reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
 marks waits for the machine to find them before the cut is sent. A status query is sent only once the one before it
