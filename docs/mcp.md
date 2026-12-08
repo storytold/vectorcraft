@@ -5904,6 +5904,19 @@ and is saved with the preferences. Any other value is an error and changes nothi
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
 ```
 
+## Interface direction
+
+Preferences › User Interface › Direction (`prefs.set {key: "uiDirection", value}`) chooses which way the interface is
+laid out. `language`, the default, follows the interface language: Arabic and Persian are laid out right to left,
+other languages left to right. `ltr` and `rtl` choose one direction for every language. In a right-to-left interface
+the framework mirrors its rows, docks, menus, tabs, lists and directional icons, and egui's own widgets run right to
+left. The change shows at once, in Preferences before OK too, and is saved with the preferences.
+Preferences saved without the key use `language`. Any other value is an error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiDirection","value":"rtl"}}}
+```
+
 ## Docking toolbars made with New Toolbar
 
 A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
@@ -9133,7 +9146,8 @@ A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
 or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
-an appearance Expand Appearance expands (`object.expand.info`'s `appearance`); `object.expand` itself still bakes
+an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
+`object`, `fill` and `stroke` all false; `object.expand` itself still bakes
 effects and outlines strokes in one step.
 
 ```json
@@ -9377,9 +9391,11 @@ the defaults before that; Cancel and an OK that fails leave the kept choices as 
 launches. Choosing Object → Expand… in the in-window menu bar with Alt (Option on macOS) held sends `immediate: true`, which expands the selection
 at once with those choices, or the defaults before any OK, in one undo step, as OK in the dialog would
 ([the help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html)
-describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When none of the kept
-choices has something to expand in the selection, `immediate: true` opens the dialog on them instead and changes
-nothing. A selection with appearance attributes refuses both, as the dimmed menu item does. An `immediate` of null is
+describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When the selection has
+something for one of Object, Fill and Stroke but none of the kept choices turns that option on, `immediate: true` opens
+the dialog on them instead and changes nothing. Both refuse, as the dimmed menu item does, a selection with appearance
+attributes, a selection with nothing for any of Object, Fill and Stroke (`Expand: nothing to expand`), and an object
+selected in a dynamic symbol instance's art (`object.expand`'s refusal of it). An `immediate` of null is
 treated as omitted, and any other value that is not true or false is an error.
 
 ```json
@@ -18149,7 +18165,7 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 {"name":"run_command","arguments":{"command":"object.blend.spine.moveAnchor","params":{"id":40,"anchor":1,"x":150,"y":20}}}
 ```
 
-`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?}`
+`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, defaults?}`
 sets the options of every selected blend, or of the blend `id` alone. Each blend takes only the options given and
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `spacing` without `value`, `steps` or `distance` keeps the count of a blend already in that
@@ -18157,7 +18173,9 @@ mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
-spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
+spacing and orientation new blends start with; `defaults: true` sets them while blends are selected too, and leaves
+those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). Object › Blend
+› Make's OK runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
@@ -18784,9 +18802,10 @@ Tools:
   keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,
   on any path that can be edited, selected or not. A click runs `addon.pathtools.trim` with `at`, for the path within 4
-  screen pixels of the pointer. A drag draws a rectangle and runs it with `rect` on release; once the pointer has
-  gone 3 screen pixels from the press, the gesture stays a drag even when it ends near the press. An Alt-drag draws a
-  freehand line and runs it with `points` on release; a line of more than 65,536 points is dropped. Nothing changes
+  screen pixels of the pointer. A drag draws a freehand line, as the Knife does, and runs it with `points` on release;
+  a line of more than 65,536 points is dropped. An Alt-drag draws a rectangle and runs it with `rect` on release.
+  Alt at the press decides which. Once the pointer has gone 3 screen pixels from the press, the gesture stays a drag
+  even when it ends near the press. Nothing changes
   while dragging, and Escape during a drag removes nothing. Hovering draws in red the stretch a click there would
   remove. It draws nothing when a click would remove nothing, or when finding the path's crossings takes more than a
   twentieth of the work a click may do. A drag draws in red every stretch its release would remove while it reaches at
