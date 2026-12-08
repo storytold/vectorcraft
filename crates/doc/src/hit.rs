@@ -3020,6 +3020,21 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
 /// Returns `true` when `p` lies on a contour of `bp` and at least one immediately adjacent angular
 /// sector around `p` is filled under `rule` (without stepping across another contour).
 fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p: Point) -> bool {
+    let seg_dir = |s: PathSeg, u: f64, forward: bool| -> vectorcraft_geom::Vec2 {
+        let exact = match s {
+            PathSeg::Line(l) => l.p1 - l.p0,
+            PathSeg::Quad(q) => (q.p1 - q.p0) * (2.0 * (1.0 - u)) + (q.p2 - q.p1) * (2.0 * u),
+            PathSeg::Cubic(c) => {
+                let om = 1.0 - u;
+                (c.p1 - c.p0) * (3.0 * om * om) + (c.p2 - c.p1) * (6.0 * om * u) + (c.p3 - c.p2) * (3.0 * u * u)
+            }
+        };
+        if exact.hypot2() > 1e-24 {
+            return if forward { exact } else { -exact };
+        }
+        let step = if forward { (u + 1e-5).min(1.0) } else { (u - 1e-5).max(0.0) };
+        s.eval(step) - s.eval(u)
+    };
     let mut angles: Vec<f64> = Vec::new();
     for &s in segs {
         if !s.bounding_box().inflate(1e-6, 1e-6).contains(p) {
@@ -3030,14 +3045,14 @@ fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p
             continue;
         }
         let u = nr.t.clamp(0.0, 1.0);
-        if u < 1.0 - 1e-6 {
-            let v = s.eval((u + 1e-5).min(1.0)) - s.eval(u);
+        if u < 1.0 - 1e-9 {
+            let v = seg_dir(s, u, true);
             if v.hypot2() > 1e-24 {
                 angles.push(v.y.atan2(v.x));
             }
         }
-        if u > 1e-6 {
-            let v = s.eval((u - 1e-5).max(0.0)) - s.eval(u);
+        if u > 1e-9 {
+            let v = seg_dir(s, u, false);
             if v.hypot2() > 1e-24 {
                 angles.push(v.y.atan2(v.x));
             }
@@ -3047,8 +3062,8 @@ fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p
         return false;
     }
     angles.sort_by(f64::total_cmp);
-    angles.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
-    if angles.len() >= 2 && (angles[0] + std::f64::consts::TAU - *angles.last().unwrap_or(&0.0)).abs() <= 1e-4 {
+    angles.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    if angles.len() >= 2 && (angles[0] + std::f64::consts::TAU - *angles.last().unwrap_or(&0.0)).abs() <= 1e-12 {
         angles.pop();
     }
     let bisectors: Vec<f64> = if angles.len() == 1 {

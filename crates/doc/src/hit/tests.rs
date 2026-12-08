@@ -4105,4 +4105,45 @@ fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and
         [taper_id],
         "drag grazing width-profile bulge between knots hits"
     );
+    // Sub-1e-12 tangent graze at x=20 hits analytically.
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(17.0, 5.3125 - 1e-13), Point::new(26.0, 8.125 - 1e-13)], None, false, false),
+        [taper_id],
+        "1e-13 tangent graze against cubic width profile hits"
+    );
+    // Asymmetric width profile: wide left side does not starve right-side hit detection.
+    let mut asym = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    asym.profile = Some(crate::WidthProfile { points: vec![(0.0, 2.0, 0.0), (0.4, 0.0, 1.0), (1.0, 0.0, 0.0)] });
+    d.node_mut(taper_id).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(asym)], ..Appearance::default() }.into();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(5.0, 1.5325), Point::new(26.0, 8.095)], None, false, false),
+        [taper_id],
+        "asymmetric profile hits on applicable right side"
+    );
+
+    // 9. Sharp 5e-5 rad clip triangle tip preserves its filled sector on corner contact.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let sharp_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            bp.line_to((100.0, 0.005));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let tip_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (sharp_mask_id, tip_child_id) = (sharp_mask.id, tip_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(sharp_mask), Arc::new(tip_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false),
+        [sharp_mask_id, tip_child_id],
+        "sharp clip corner contact selects clipped child"
+    );
 }

@@ -698,7 +698,114 @@ impl StrokeLayer {
                 }
                 continue;
             }
-            // Bounded priority branch-and-bound on ca..cb to catch hits between profile knots.
+            // Exact analytical solution for straight segments: on each side of `l`, the signed
+            // clearance `y(t) - half * h_k(t)` is piecewise cubic, so its extrema are closed-form
+            // quadratic roots of `dh_k/dt = (dy/dt) / half`.
+            if let PathSeg::Line(l) = seg {
+                let seg_vec = l.p1 - l.p0;
+                let seg_len = seg_vec.hypot();
+                if seg_len > 1e-12 && half > 0.0 {
+                    let dir = seg_vec / seg_len;
+                    let ln = Vec2::new(dir.y, -dir.x);
+                    let sa_side = (ca - l.p0).dot(ln);
+                    let sb_side = (cb - l.p0).dot(ln);
+                    let mut pieces: [(Point, Point); 2] = [(ca, cb), (ca, cb)];
+                    let piece_count = if sa_side * sb_side < 0.0 {
+                        let t_cross = sa_side / (sa_side - sb_side);
+                        let mid = ca.lerp(cb, t_cross);
+                        if self.hits(bp, rule, mid, 0.0) {
+                            return true;
+                        }
+                        pieces[0] = (ca, mid);
+                        pieces[1] = (mid, cb);
+                        2
+                    } else {
+                        1
+                    };
+                    for &(pa, pb) in &pieces[..piece_count] {
+                        let xa = (pa - l.p0).dot(dir) / seg_len;
+                        let xb = (pb - l.p0).dot(dir) / seg_len;
+                        let (l0, l1) = if (xb - xa).abs() <= 1e-12 {
+                            if (0.0..=1.0).contains(&xa) { (0.0, 1.0) } else { continue }
+                        } else {
+                            let t0 = (0.0 - xa) / (xb - xa);
+                            let t1 = (1.0 - xa) / (xb - xa);
+                            let (lo, hi) = (t0.min(t1).max(0.0), t0.max(t1).min(1.0));
+                            if lo > hi {
+                                continue;
+                            }
+                            (lo, hi)
+                        };
+                        let (qa, qb) = (pa.lerp(pb, l0), pa.lerp(pb, l1));
+                        if self.hits(bp, rule, qa, 0.0) || self.hits(bp, rule, qb, 0.0) {
+                            return true;
+                        }
+                        let is_left = (qa.lerp(qb, 0.5) - l.p0).dot(ln) >= 0.0;
+                        let sign = if is_left { 1.0 } else { -1.0 };
+                        let ya = sign * (qa - l.p0).dot(ln);
+                        let yb = sign * (qb - l.p0).dot(ln);
+                        let fa = (f0 + (f1 - f0) * ((qa - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        let fb = (f0 + (f1 - f0) * ((qb - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                        if (fb - fa).abs() > 1e-12 {
+                            let target_slope = ((yb - ya) / (fb - fa)) / half;
+                            for t in pr.slope_roots(is_left, fa.min(fb), fa.max(fb), target_slope) {
+                                let lam = ((t - fa) / (fb - fa)).clamp(0.0, 1.0);
+                                if self.hits(bp, rule, qa.lerp(qb, lam), 0.0) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Side-aware priority branch-and-bound on ca..cb for curved segments, with golden-section
+            // refinement whenever an interval still permits contact at the subdivision cutoff.
+            let side_clearance = |lam: f64| -> f64 {
+                let p = ca.lerp(cb, lam);
+                let n = seg.nearest(p, 1e-9);
+                let (lw, rw) = profile_at(pr, segs, &lens, total, closed, i, n.t);
+                let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
+                let tn = tangent(&seg, n.t);
+                let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+                let factor = if at_end {
+                    lw.max(rw)
+                } else if left {
+                    lw
+                } else {
+                    rw
+                };
+                n.distance_sq.sqrt() - half * factor.max(0.0)
+            };
+            let refine_interval = |mut a_l: f64, mut b_l: f64| -> bool {
+                const INV_PHI: f64 = 0.618_033_988_749_894_9;
+                let mut c_l = b_l - (b_l - a_l) * INV_PHI;
+                let mut d_l = a_l + (b_l - a_l) * INV_PHI;
+                let mut fc = side_clearance(c_l);
+                let mut fd = side_clearance(d_l);
+                for _ in 0..32 {
+                    if fc <= 0.0 && self.hits(bp, rule, ca.lerp(cb, c_l), 0.0) {
+                        return true;
+                    }
+                    if fd <= 0.0 && self.hits(bp, rule, ca.lerp(cb, d_l), 0.0) {
+                        return true;
+                    }
+                    if fc < fd {
+                        b_l = d_l;
+                        d_l = c_l;
+                        fd = fc;
+                        c_l = b_l - (b_l - a_l) * INV_PHI;
+                        fc = side_clearance(c_l);
+                    } else {
+                        a_l = c_l;
+                        c_l = d_l;
+                        fc = fd;
+                        d_l = a_l + (b_l - a_l) * INV_PHI;
+                        fd = side_clearance(d_l);
+                    }
+                }
+                self.hits(bp, rule, ca.lerp(cb, 0.5 * (a_l + b_l)), 0.0)
+            };
             let mut queue: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 1.0)];
             let mut evals = 0usize;
             while let Some((_, l0, l1)) = queue.pop() {
@@ -710,37 +817,22 @@ impl StrokeLayer {
                 if d <= full && self.hits(bp, rule, pm, 0.0) {
                     return true;
                 }
-                if evals >= 64 {
-                    break;
-                }
                 let half_len = 0.5 * (l1 - l0) * sub_len;
-                let max_w = half
-                    * match seg {
-                        PathSeg::Line(_) => {
-                            let t_a = seg.nearest(ca.lerp(cb, l0), 1e-9).t.clamp(0.0, 1.0);
-                            let t_b = seg.nearest(ca.lerp(cb, l1), 1e-9).t.clamp(0.0, 1.0);
-                            let (lo, hi) = (f0 + (f1 - f0) * t_a.min(t_b), f0 + (f1 - f0) * t_a.max(t_b));
-                            let mut m = profile_max_on_range(pr, lo, hi);
-                            if closed && i + 1 == segs.len() && hi >= 1.0 - 1e-9 {
-                                let (lz, rz) = pr.at(0.0);
-                                m = m.max(lz.max(rz));
-                            }
-                            m
-                        }
-                        _ => seg_max_f,
-                    };
-                if d - half_len > max_w || half_len <= 1e-4 {
+                let max_w = half * seg_max_f;
+                if d - half_len > max_w {
                     continue;
                 }
-                // Explore the child with smaller lower bound `d_child - w_child` first (pop takes last).
-                let score = |la: f64, lb: f64| {
-                    let p = ca.lerp(cb, 0.5 * (la + lb));
-                    let n = seg.nearest(p, 1e-9);
-                    let (lw, rw) = profile_at(pr, segs, &lens, total, closed, i, n.t);
-                    n.distance_sq.sqrt() - half * lw.max(rw).max(0.0)
-                };
-                let s_left = score(l0, lm);
-                let s_right = score(lm, l1);
+                if half_len <= 1e-4 || evals >= 64 {
+                    if refine_interval(l0, l1) {
+                        return true;
+                    }
+                    if evals >= 64 {
+                        break;
+                    }
+                    continue;
+                }
+                let s_left = side_clearance(0.5 * (l0 + lm));
+                let s_right = side_clearance(0.5 * (lm + l1));
                 if s_left < s_right {
                     queue.push((s_right, lm, l1));
                     queue.push((s_left, l0, lm));
@@ -748,7 +840,6 @@ impl StrokeLayer {
                     queue.push((s_left, l0, lm));
                     queue.push((s_right, lm, l1));
                 }
-                // Keep best candidates at the end so `pop()` always expands the tightest gap first.
                 queue.sort_by(|x, y| y.0.total_cmp(&x.0));
             }
         }
