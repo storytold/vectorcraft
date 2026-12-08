@@ -225,8 +225,12 @@ fn the_transparency_grid_follows_each_document_and_the_view_menu_label() {
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
     app.run("prefs.set", json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
     assert!(visible(&app));
-    assert!(frames_of(&app, false).iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
-    assert!(frames_of(&app, true).iter().all(|f| !matches!(f.fill, Some(PageFill::Checker(_)))));
+    let normal_frames = frames_of(&app, false);
+    assert_eq!(normal_frames.len(), 1, "the normal-view artboard frame");
+    assert!(matches!(normal_frames[0].fill, Some(PageFill::Checker(_))));
+    let outline_frames = frames_of(&app, true);
+    assert_eq!(outline_frames.len(), 1, "the outline-view artboard frame");
+    assert!(!matches!(outline_frames[0].fill, Some(PageFill::Checker(_))));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Hide Transparency Grid");
     assert_eq!(app.run("view.transparencyGrid", json!({})).unwrap(), json!({"on": false}));
     assert!(!visible(&app));
