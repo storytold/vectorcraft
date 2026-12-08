@@ -1,8 +1,9 @@
 //! The system clipboard with every format Copy offers and Paste reads
 //! (`Services::clipboard`).
 //!
-//! - Windows: text, SVG, PDF, PNG and an opaque bitmap (for apps that don't read PNG) in one go;
-//!   Paste reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
+//! - Windows: text, SVG, PDF, an enhanced metafile (`CF_ENHMETAFILE`, the vector art office and
+//!   drawing apps read), PNG and an opaque bitmap (for apps that don't read PNG) in one go; Paste
+//!   reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
 //!   vector art (`CF_ENHMETAFILE`; the system makes one of a `CF_METAFILEPICT`), a bitmap as PNG,
 //!   else as the device-independent bitmap that screenshots and most apps copy (`CF_DIBV5`,
 //!   `CF_DIB`; the system makes them of a `CF_BITMAP`).
@@ -34,6 +35,10 @@ use std::path::PathBuf;
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, FILE_HEAD, Flavour, PDF, PNG, SVG, TEXT, file_flavour};
+
+/// Does this platform's system clipboard carry enhanced metafiles, so Copy offers one
+/// ([`Session::clipboard_metafile`](vectorcraft_engine::Session::clipboard_metafile))? Windows only.
+pub const CARRIES_METAFILES: bool = cfg!(windows);
 
 /// This platform's system clipboard. On Linux, `window`'s Wayland connection carries text, SVG, PDF
 /// and PNG where arboard can't open (GNOME has no data-control protocol, a Flatpak there no X11).
@@ -452,7 +457,9 @@ mod win {
 
     use std::path::PathBuf;
 
-    use windows::Win32::Graphics::Gdi::{GetEnhMetaFileBits, HENHMETAFILE};
+    use windows::Win32::Foundation::{ERROR_INVALID_DATA, HANDLE};
+    use windows::Win32::Graphics::Gdi::{DeleteEnhMetaFile, GetEnhMetaFileBits, HENHMETAFILE, SetEnhMetaFileBits};
+    use windows::Win32::System::DataExchange::SetClipboardData;
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
@@ -523,6 +530,10 @@ mod win {
                     };
                     if f.mime == TEXT {
                         set(raw::set_string_with(&String::from_utf8_lossy(&f.data), NoClear));
+                        continue;
+                    }
+                    if f.mime == EMF {
+                        set(set_enhmetafile(&f.data));
                         continue;
                     }
                     for id in formats_of(&f.mime) {
@@ -596,6 +607,32 @@ mod win {
     /// [`MAX_BYTES`]; a larger one is skipped and the next tried.
     fn read_registered(mime: &str) -> Option<Vec<u8>> {
         formats_of(mime).filter(|id| raw::is_format_avail(*id)).find_map(|id| copy_registered(id, MAX_BYTES).filter(|data| !data.is_empty()))
+    }
+
+    /// Puts the EMF file `emf` on the clipboard, while it is open, as its enhanced metafile
+    /// (`CF_ENHMETAFILE`). The clipboard owns the metafile once it takes it; one it refuses is
+    /// deleted.
+    #[allow(unsafe_code)]
+    fn set_enhmetafile(emf: &[u8]) -> clipboard_win::SysResult<()> {
+        if u32::try_from(emf.len()).is_err() {
+            return Err(clipboard_win::ErrorCode::new_system(ERROR_INVALID_DATA.0 as i32));
+        }
+        // SAFETY: the call reads `emf` (whose length fits a u32, checked above) and makes a new
+        // metafile from a copy of it.
+        let handle = unsafe { SetEnhMetaFileBits(emf) };
+        if handle.is_invalid() {
+            return Err(clipboard_win::ErrorCode::last_system());
+        }
+        // SAFETY: the clipboard is open, and `handle` is a metafile this function made.
+        if unsafe { SetClipboardData(formats::CF_ENHMETAFILE, Some(HANDLE(handle.0))) }.is_ok() {
+            return Ok(());
+        }
+        let e = clipboard_win::ErrorCode::last_system();
+        // SAFETY: the clipboard did not take `handle`, so it is still this function's to delete.
+        unsafe {
+            let _ = DeleteEnhMetaFile(Some(handle));
+        }
+        Err(e)
     }
 
     /// The enhanced metafile the clipboard holds, while it is open, as the bytes of an EMF file; at

@@ -13002,13 +13002,15 @@ They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike
 
 ## Clipboard formats
 
-Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type.
+Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type. In the
+Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
-(`copyAsSvg`), `application/pdf` (`copyAsPdf`) and `image/png` (always; PDF and PNG need objects with an
-area). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
-`clipboard.exportSvg` would refuse the SVG. Each one has a query command:
+(`copyAsSvg`), `application/pdf` (`copyAsPdf`), `image/emf` (where the system clipboard carries enhanced
+metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
+read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
+`clipboard.exportSvg` would refuse the SVG. Each one but the EMF has a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,
 transparent around them). As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`

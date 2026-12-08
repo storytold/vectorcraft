@@ -1,6 +1,6 @@
 //! The system clipboard's formats: Copy and Cut publish every flavour the engine makes
 //! ([`Session::clipboard_flavours`](vectorcraft_engine::Session::clipboard_flavours): text, SVG,
-//! PDF, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
+//! PDF, an EMF where the system clipboard carries one, PNG), and a Paste first turns what another app copied (SVG, PDF, EPS, an EMF, text, a bitmap,
 //! or a copied file that is one of them or a DXF, DWG or HP-GL file) into the internal clipboard
 //! with the `clipboard.import*` commands. Both go through [`VectorcraftApp::clipboard`]. Where the host can read its clipboard only
 //! inside a paste event (the web) Copy publishes SVG text and Paste takes SVG text, and the pictures
@@ -329,7 +329,7 @@ impl VectorcraftApp {
         // An SVG that would name a linked image's file outside the read roots of the automation
         // that asked for the Copy is left out (decided now: the formats are made later).
         let svg = self.session.prefs.copy_as_svg && !self.session.clipboard_svg_refused();
-        let (clip, pdf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf);
+        let (clip, pdf, emf) = (self.session.clipboard.clone(), self.session.prefs.copy_as_pdf, self.session.clipboard_metafile);
         let latest = self.clipboard_publishing.latest.clone();
         let n = latest.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.clipboard_publishing.pending = true;
@@ -341,7 +341,7 @@ impl VectorcraftApp {
         let work = move |_: Writer| {
             // These formats are not made when a later Copy or Cut, or a copy through egui, dropped them.
             if latest.load(Ordering::SeqCst) == n {
-                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf);
+                let (formats, warnings) = clip.flavours_with_warnings(svg, pdf, emf);
                 // The receiver is gone only when the job was dropped unapplied.
                 let _ = tx.send((formats.into_iter().map(platform_flavor).collect::<Vec<_>>(), warnings));
             }

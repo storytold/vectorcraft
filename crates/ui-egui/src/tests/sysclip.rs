@@ -9,7 +9,7 @@ use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, PDF, PNG, SVG, TEXT};
+use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, PDF, PNG, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::engine_flavour;
@@ -546,6 +546,31 @@ fn a_copy_while_the_worker_saves_writes_the_formats_at_once() {
     drop(hold);
     background::wait_all(&mut app);
     assert_eq!(board.lock().unwrap().writes, 1);
+}
+
+/// Where the system clipboard carries enhanced metafiles (Windows), Copy writes an EMF of the
+/// copied art after the SVG and before the PNG, and that EMF alone pastes back as the path.
+#[test]
+fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
+    let (mut app, board, hold) = app_with_busy_worker("");
+    app.session.clipboard_metafile = true;
+    copy_rect(&mut app);
+    drop(hold);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [TEXT, SVG, EMF, PNG]);
+    let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
+    copy_elsewhere(&board, vec![(EMF, emf)]);
+    run(&mut app, "edit.paste", json!({}));
+    let pasted = pasted(&app);
+    let (mut paths, mut images) = (0, 0);
+    for n in &pasted {
+        n.walk(&mut |c| match c.kind {
+            NodeKind::Path { .. } => paths += 1,
+            NodeKind::Image(_) => images += 1,
+            _ => {}
+        });
+    }
+    assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
 }
 
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
