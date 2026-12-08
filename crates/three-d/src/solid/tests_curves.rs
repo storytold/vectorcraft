@@ -1,4 +1,4 @@
-use vectorcraft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Rect};
 
 use super::build::Turn;
 use super::*;
@@ -78,9 +78,9 @@ fn curves(p: &PathData) -> Vec<CubicBez> {
 /// `b` flattened to within 1e-6 pt, each point moved by `map`.
 fn fine(b: &BezPath, map: impl Fn(Point) -> Point) -> Vec<Vec<Point>> {
     let mut out: Vec<Vec<Point>> = vec![];
-    vectorcraft_geom::kurbo::flatten(b, 1e-6, |el| match el {
-        vectorcraft_geom::kurbo::PathEl::MoveTo(p) => out.push(vec![map(p)]),
-        vectorcraft_geom::kurbo::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|r| r.push(map(p))),
+    craft_geom::kurbo::flatten(b, 1e-6, |el| match el {
+        craft_geom::kurbo::PathEl::MoveTo(p) => out.push(vec![map(p)]),
+        craft_geom::kurbo::PathEl::LineTo(p) => out.last_mut().into_iter().for_each(|r| r.push(map(p))),
         _ => {}
     });
     out

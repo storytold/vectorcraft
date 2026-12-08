@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile};
-use vectorcraft_geom::{Affine, Homography, PathData, Point, Rect};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{PinSet, arap, collect_points, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with};
@@ -26,7 +26,9 @@ pub use perspective::perspective_click;
 use perspective::{
     attach, edit_text, grid_set, grid_show, persp_draw, persp_move, persp_nudge, persp_transform, plane_match, plane_move, plane_set, release,
 };
-pub(crate) use perspective::{finish_edit_text, grid_kept, grid_of, perspective_rewrite, silent, store_grid, transform_again};
+pub(crate) use perspective::{
+    finish_edit_text, grid_kept, grid_of, only_grid_view_changed, perspective_rewrite, silent, store_grid, transform_again,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![

@@ -135,6 +135,108 @@ fn raster_export_rejects_invalid_ppi() {
     }
 }
 
+/// The pixel size in a PNG's IHDR.
+fn png_size(path: &str) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap();
+    let be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+    (be(16), be(20))
+}
+
+/// #10577: `convert` and `run --export` take `--width`, `--height` and `--background` for raster
+/// outputs and leave them out of other formats.
+#[test]
+fn raster_export_takes_width_height_and_background() {
+    let source = tmp("size.vectorcraft");
+    ok(&[
+        "run",
+        "--cmd",
+        "file.new",
+        "--params",
+        r#"{"width":100,"height":50}"#,
+        "--cmd",
+        "document.setup",
+        "--params",
+        r#"{"backgroundContents":"white"}"#,
+        "--cmd",
+        "shape.rectangle",
+        "--params",
+        r#"{"x":40,"y":20,"width":20,"height":10}"#,
+        "--export",
+        &source,
+    ]);
+    let wide = tmp("wide.png");
+    ok(&["convert", &source, &wide, "--width", "400"]);
+    assert_eq!(png_size(&wide), (400, 200));
+    let high = tmp("high.png");
+    ok(&["convert", &source, &high, "--height", "100", "--ppi", "300"]);
+    assert_eq!(png_size(&high), (200, 100));
+    let both = tmp("both.png");
+    ok(&["convert", &source, &both, "--width", "300", "--height", "10"]);
+    assert_eq!(png_size(&both), (300, 150), "--width wins over --height");
+    let run = tmp("run.png");
+    ok(&["run", "--in", &source, "--export", &run, "--width", "64"]);
+    assert_eq!(png_size(&run), (64, 32));
+
+    let clear = tmp("clear.png");
+    ok(&["convert", &source, &clear, "--background", "transparent"]);
+    let img = vectorcraft_testkit::raster::Image::from_png(&std::fs::read(&clear).unwrap()).unwrap();
+    assert_eq!(img.pixel(0, 0)[3], 0, "--background transparent wins over the document's white background");
+    let orange = tmp("orange.png");
+    ok(&["run", "--in", &source, "--export", &orange, "--background", "#ff8800"]);
+    let img = vectorcraft_testkit::raster::Image::from_png(&std::fs::read(&orange).unwrap()).unwrap();
+    vectorcraft_testkit::raster::assert_pixel(&img, 0, 0, [255, 136, 0, 255], 1);
+
+    // Other formats leave the options out.
+    let svg = tmp("size.svg");
+    let plain = tmp("plain.svg");
+    let r: Value = serde_json::from_str(&ok(&["convert", &source, &svg, "--width", "400", "--height", "9", "--background", "#ff8800"])).unwrap();
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.as_str().is_some_and(|s| ["width", "height", "background"].iter().any(|k| s.contains(k)))), "{r}");
+    ok(&["convert", &source, &plain]);
+    assert_eq!(std::fs::read(&svg).unwrap(), std::fs::read(&plain).unwrap());
+}
+
+#[test]
+fn raster_export_warns_when_width_is_clamped() {
+    let source = tmp("clamped-size.vectorcraft");
+    ok(&["run", "--cmd", "file.new", "--params", r#"{"width":16,"height":8}"#, "--export", &source]);
+    let output = tmp("clamped-width.png");
+    let r: Value = serde_json::from_str(&ok(&["convert", &source, &output, "--width", "1920"])).unwrap();
+    assert_eq!(png_size(&output).0, 1024);
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|s| s.contains("1920"))), "{r}");
+    for path in [source, output] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn raster_export_rejects_invalid_width_height_and_background() {
+    for (flag, value, message) in [
+        ("--width", "0", "positive finite number"),
+        ("--width", "abc", "positive finite number"),
+        ("--height", "-5", "positive finite number"),
+        ("--background", "chartreuse-ish", "background"),
+    ] {
+        let source = tmp("reject.vectorcraft");
+        ok(&["run", "--export", &source]);
+        let png = tmp("reject.png");
+        for args in [vec!["run", "--in", &source, "--export", &png, flag, value], vec!["convert", &source, &png, flag, value]] {
+            let out = Command::new(crate::bin()).args(&args).output().unwrap();
+            assert!(!out.status.success(), "{args:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(message), "{args:?}: {out:?}");
+        }
+    }
+    // A bad or missing background is refused for formats that leave it out too, so it can't take
+    // the next flag as its value.
+    let source = tmp("reject.vectorcraft");
+    let svg = tmp("reject.svg");
+    for args in [vec!["convert", &source, &svg, "--background", "--outline-text"], vec!["convert", &source, &svg, "--background"]] {
+        let out = Command::new(crate::bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--background needs"), "{args:?}: {out:?}");
+    }
+}
+
 #[test]
 fn help_lists_readable_formats() {
     let out = ok(&["--help"]);
@@ -275,4 +377,71 @@ fn convert_and_run_write_ait_templates() {
     let one = Command::new(crate::bin()).args(["convert", &pdf, &tmp("one.ait"), "--artboard", "0"]).output().unwrap();
     assert!(!one.status.success());
     assert!(String::from_utf8_lossy(&one.stderr).contains("every artboard"), "{}", String::from_utf8_lossy(&one.stderr));
+}
+
+/// A DWG drawing opens through a worker copy of the program, so a damaged one ends in an error from
+/// `info`, never in a crash. craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD on
+/// aarch64.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn info_reads_a_dwg_and_a_damaged_one_is_an_error_not_a_crash() {
+    let dxf = tmp("plan.dxf");
+    make(&dxf, 120, 80);
+    craft_dwg::allow_in_process();
+    let dwg = craft_dwg::dxf_to_dwg_as(&std::fs::read(&dxf).unwrap(), "AC1018").unwrap();
+    let good = tmp("plan.dwg");
+    std::fs::write(&good, &dwg).unwrap();
+    // The DWG comes in as the DXF it was written from.
+    let (v, from) = (info(&good), info(&dxf));
+    assert!(v["kinds"]["Path"].as_u64().is_some_and(|n| n > 0), "{v}");
+    assert_eq!((&v["kinds"], &v["artboards"][0]["rect"]), (&from["kinds"], &from["artboards"][0]["rect"]), "{v}\n{from}");
+
+    let n = dwg.len();
+    let mut damaged = vec![dwg[..n / 3].to_vec(), dwg[..2 * n / 3].to_vec(), dwg[..16].to_vec()];
+    let mut overwritten = dwg.clone();
+    overwritten[n / 2..(n / 2 + 64).min(n)].fill(0xFF);
+    damaged.push(overwritten);
+    let mut flipped = dwg.clone();
+    flipped.iter_mut().skip(32).step_by(97).for_each(|b| *b ^= 0xA5);
+    damaged.push(flipped);
+    for (i, bytes) in damaged.iter().enumerate() {
+        let path = tmp(&format!("damaged-{i}.dwg"));
+        std::fs::write(&path, bytes).unwrap();
+        let out = Command::new(crate::bin()).args(["info", &path]).output().unwrap();
+        // A process ended by a signal has no exit code.
+        assert!(out.status.code().is_some(), "damaged file {i}: {:?}", out.status);
+        // The file cut to a third and the one cut to its header can't be read; the reader may
+        // recover the others.
+        if i == 0 || i == 2 {
+            assert!(!out.status.success(), "damaged file {i} is refused: {}", String::from_utf8_lossy(&out.stdout));
+        }
+        if !out.status.success() {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("DWG"), "damaged file {i}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+}
+
+/// A DWG worker started with a deadline (as `thumbnail` starts one) exits with code 1 once the
+/// deadline passes, even while it still waits for its drawing, and at once when it has already
+/// passed, so `thumbnail`'s exit leaves no conversion running.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_dwg_worker_with_a_time_limit_exits_when_the_time_is_up() {
+    let now = std::time::SystemTime::now();
+    for until in [now + std::time::Duration::from_secs(1), now - std::time::Duration::from_secs(1)] {
+        let millis = until.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis().to_string();
+        let mut worker = Command::new(crate::bin())
+            .args(["--dwg-worker", "--dwg-worker-until", &millis])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its input stays open, so the worker never gets the whole request.
+        let input = worker.stdin.take();
+        let out = worker.wait_with_output().unwrap();
+        drop(input);
+        assert_eq!(out.status.code(), Some(1), "{:?}", out.status);
+        // It stops without answering, so no partial drawing reaches the caller.
+        assert!(out.stdout.is_empty(), "{} bytes written", out.stdout.len());
+    }
 }

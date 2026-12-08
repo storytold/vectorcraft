@@ -4,10 +4,10 @@
 //! Expand's Stroke option and Flatten Transparency's Convert All Strokes to Outlines apply the
 //! object's geometry effects and each stroke's own to the path before outlining that stroke.
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, Rect};
 
 use crate::*;
 
@@ -185,7 +185,7 @@ fn the_live_effect_outlines_the_stroke_it_sits_on() {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 400, 300, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 400, 300, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// Pixels whose color differs by more than `tol` in any channel.

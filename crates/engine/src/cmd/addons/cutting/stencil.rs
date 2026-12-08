@@ -11,9 +11,9 @@ mod tests;
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{FillRule, PathData};
 use vectorcraft_pathops::addons::stencil::{BRIDGE_WIDTH_RANGE, BridgeDirection, BridgeSpec, MAX_BRIDGES_PER_ISLAND, stencil_bridges};
 
 use super::super::super::edit::selected_roots;

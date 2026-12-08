@@ -5,9 +5,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use super::{selectable_ids, step_target, walk_visits};
 use crate::Session;

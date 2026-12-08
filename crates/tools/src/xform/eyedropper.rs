@@ -41,12 +41,12 @@
 
 use std::collections::HashSet;
 
+use craft_geom::hit::fill_contains;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::paint_owner;
 use crate::params::color_json;
@@ -56,6 +56,8 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 pub struct EyedropperTool {
     /// Sampling for the selected gradient stop: the tool to switch back to afterwards.
     stop: Option<String>,
+    /// Sampling for the selected freeform point: the tool to switch back to afterwards.
+    point: Option<String>,
     /// The Type tool's highlighted range while sampling, including its selection overlay.
     text_selection: crate::text::TypeTool,
     /// Brush Options › Key Color (Hue Shift): sample into the dialog, then [`Self::stop`].
@@ -88,7 +90,7 @@ fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
 
 /// The colour of `paint` at `p` (gradients are sampled along their vector, radial ones honouring
 /// their aspect ratio).
-pub fn paint_color_at(paint: &Paint, bounds: Option<vectorcraft_geom::Rect>, p: Point) -> Option<Color> {
+pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point) -> Option<Color> {
     match paint {
         Paint::Solid { color, .. } => Some(*color),
         Paint::Gradient(g) => {
@@ -567,7 +569,13 @@ impl Tool for EyedropperTool {
             }
             Click::Back(back) => {
                 self.stop = None;
+                self.point = None;
                 vec![Action::SwitchTool(back)]
+            }
+            Click::SamplePoint(color, _, index, back) => {
+                self.point = None;
+                let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
+                vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
             }
             Click::MeshPoints(id, points, color) => {
                 let params = json!({ "id": id.0, "points": points, "color": color_json(&color), "keepModel": true });
@@ -605,6 +613,9 @@ impl Tool for EyedropperTool {
         let mut options = if selected.get("editing").is_some_and(|v| !v.is_null()) { selected } else { json!({}) };
         if let Some(o) = options.as_object_mut() {
             o.insert("stop".into(), json!(self.stop));
+            if let Some(back) = &self.point {
+                o.insert("freeformPoint".into(), json!(back));
+            }
             o.insert("brushKeyColor".into(), json!(self.brush_key_color));
             if let Some(binding) = &self.image_trace_ignore_color {
                 o.insert("imageTraceIgnoreColor".into(), binding.clone());
@@ -621,7 +632,18 @@ impl Tool for EyedropperTool {
     /// Type tool or a tool that picks mesh points.
     fn set_option(&mut self, key: &str, value: &Value) {
         match key {
-            "stop" => self.stop = value.as_str().map(str::to_string),
+            "stop" => {
+                self.stop = value.as_str().map(str::to_string);
+                if self.stop.is_some() {
+                    self.point = None;
+                }
+            }
+            "freeformPoint" => {
+                self.point = value.as_str().map(str::to_string);
+                if self.point.is_some() {
+                    self.stop = None;
+                }
+            }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
             "imageTraceIgnoreColor" => self.image_trace_ignore_color = (!value.is_null()).then(|| value.clone()),
             "meshPoints" => self.mesh_points = crate::meshedit::points_of(value),
@@ -633,7 +655,7 @@ impl Tool for EyedropperTool {
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         use crate::option_check as c;
         match key {
-            "stop" => c::string_or_null(key, value),
+            "stop" | "freeformPoint" => c::string_or_null(key, value),
             "brushKeyColor" => c::boolean(key, value),
             "textSelection" => self.text_selection.check_option(key, value),
             _ => Err(c::unknown(key)),
@@ -663,6 +685,9 @@ impl Tool for EyedropperTool {
         if key != ToolKey::Escape || !self.picking() {
             return vec![];
         }
+        if let Some(back) = self.point.take() {
+            return vec![Action::SwitchTool(back)];
+        }
         if let Some(binding) = self.image_trace_ignore_color.take() {
             let back = self.stop.take().unwrap_or_else(|| "selection".to_string());
             return vec![Action::Dialog("imageTraceIgnoreColor".into(), json!({ "binding": binding, "cancel": true })), Action::SwitchTool(back)];
@@ -678,7 +703,7 @@ impl Tool for EyedropperTool {
     }
 
     fn returns_to(&self) -> Option<&str> {
-        self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none())
+        self.point.as_deref().or_else(|| self.stop.as_deref().filter(|_| !self.brush_key_color && self.image_trace_ignore_color.is_none()))
     }
 
     /// Escape is the tool's while a pick is armed, so it switches back and ends nothing else.
@@ -697,9 +722,10 @@ enum Click {
     ImageTrace(Value),
     /// Brush Options › Key Color: this color, sampled from this object.
     BrushKeyColor(Color, NodeId),
-    /// A pick for a stop of the gradient a tool paints with (the Live Paint Bucket's, the Shape
-    /// Builder's fill) that is no longer selected switches back to that tool unsampled.
+    /// The pick's target is no longer valid. Return to the previous tool without sampling.
     Back(String),
+    /// This color, sampled from this object, goes to the armed freeform point.
+    SamplePoint(Color, NodeId, usize, String),
     /// The fill color goes to these points of this selected gradient mesh.
     MeshPoints(NodeId, Vec<usize>, Color),
     /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
@@ -715,19 +741,28 @@ impl Click {
     fn object(&self) -> Option<NodeId> {
         match self {
             Click::ImageTrace(_) | Click::Back(_) => None,
-            Click::BrushKeyColor(_, id) | Click::MeshPoints(id, ..) | Click::CopyFrom(id, _) | Click::Sample { source: id, .. } => Some(*id),
+            Click::BrushKeyColor(_, id)
+            | Click::SamplePoint(_, id, ..)
+            | Click::MeshPoints(id, ..)
+            | Click::CopyFrom(id, _)
+            | Click::Sample { source: id, .. } => Some(*id),
         }
     }
 }
 
 impl EyedropperTool {
-    /// Is a gradient stop, Brush Key Color or Image Trace Ignore Color pick armed?
+    /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
-        self.stop.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
+        self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
     }
 
     /// What a click at `p` with `mods` does, or None when it does nothing.
     fn click(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Click> {
+        if let Some(back) = &self.point {
+            let Some(index) = cx.freeform_point else { return Some(Click::Back(back.clone())) };
+            let (color, source) = sample_at(cx, p)?;
+            return Some(Click::SamplePoint(color, source, index, back.clone()));
+        }
         if let Some(binding) = &self.image_trace_ignore_color {
             return Some(Click::ImageTrace(binding.clone()));
         }
@@ -1167,7 +1202,7 @@ mod tests {
             key: "px".into(),
             width: 3,
             height: 1,
-            xf: vectorcraft_geom::Affine::scale(10.0),
+            xf: craft_geom::Affine::scale(10.0),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -1189,7 +1224,7 @@ mod tests {
         assert!(EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &click).is_empty());
         // Distorted with its left and right swapped, the blue pixel is drawn at the left.
         d.node_mut(l).unwrap().visible = true;
-        let q = [(30.0, 0.0), (0.0, 0.0), (0.0, 10.0), (40.0, 10.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
+        let q = [(30.0, 0.0), (0.0, 0.0), (0.0, 10.0), (40.0, 10.0)].map(|(x, y)| craft_geom::Point::new(x, y));
         d.node_mut(id).unwrap().set_image_corners(q).unwrap();
         let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
@@ -1210,7 +1245,7 @@ mod tests {
             key: "ink".into(),
             width: 2,
             height: 1,
-            xf: vectorcraft_geom::Affine::scale(10.0),
+            xf: craft_geom::Affine::scale(10.0),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -1233,16 +1268,16 @@ mod tests {
     }
 
     /// An unstroked rectangle filled with `fill`, with id 0 (as pattern and symbol art is).
-    fn filled_rect(r: vectorcraft_geom::Rect, fill: Paint) -> std::sync::Arc<Node> {
+    fn filled_rect(r: craft_geom::Rect, fill: Paint) -> std::sync::Arc<Node> {
         let mut a = vectorcraft_doc::Appearance::default();
         a.set_fill(fill);
-        std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(0), vectorcraft_geom::shapes::rectangle(r), a))
+        std::sync::Arc::new(Node::path(vectorcraft_doc::NodeId(0), craft_geom::shapes::rectangle(r), a))
     }
 
     /// [`doc_with_rect`] plus the pattern "Halves": a 20 × 10 tile, red on its left half and blue
     /// on its right half.
     fn doc_with_halves() -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId) {
-        use vectorcraft_geom::Rect;
+        use craft_geom::Rect;
         let (mut d, id) = doc_with_rect();
         let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
         let mut def = vectorcraft_doc::PatternDef::new(
@@ -1258,7 +1293,7 @@ mod tests {
     /// pattern's own transform puts it, however small the tiles are.
     #[test]
     fn shift_click_samples_the_pattern_tile_under_the_cursor() {
-        use vectorcraft_geom::Affine;
+        use craft_geom::Affine;
         let (mut d, id) = doc_with_halves();
         d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Halves".into(), xf: Affine::translate((5.0, 0.0)) });
         let (s, p) = (Selection::default(), paint());
@@ -1273,9 +1308,9 @@ mod tests {
         // Art 300 pt wide on a 1 pt tile: about 90,000 tiles reach every point.
         let mut wide = vectorcraft_doc::PatternDef::new(
             "Wide",
-            vec![filled_rect(vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))],
+            vec![filled_rect(craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))],
         );
-        wide.tile = vectorcraft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
+        wide.tile = craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0);
         let mut wide_doc = d.clone();
         wide_doc.patterns.push(wide);
         wide_doc.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Wide"));
@@ -1295,7 +1330,7 @@ mod tests {
     /// pattern moves with each tile. A symbol instance is sampled from its symbol's art.
     #[test]
     fn shift_click_samples_patterns_and_symbols_inside_art() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_halves();
         // A 30 pt tile filled with "Halves": every other tile starts halfway through a "Halves" tile.
         let mut outer = vectorcraft_doc::PatternDef::new(
@@ -1328,7 +1363,7 @@ mod tests {
     /// pattern in its art left where the document puts it when the instance moves.
     #[test]
     fn symbol_samples_follow_the_instances_stain_and_placement() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_halves();
         let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Red".into(), art: filled_rect(Rect::new(0.0, 0.0, 20.0, 10.0), red) });
@@ -1362,9 +1397,9 @@ mod tests {
     /// the stain; and a pattern tile is sampled wherever its symbol art reaches.
     #[test]
     fn symbol_art_decides_where_an_instance_paints() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::NodeId;
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_rect();
         let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
         let pair =
@@ -1396,9 +1431,9 @@ mod tests {
     /// 10 pt red corner square stays 10 pt, so 15 pt in from the corner shows the green art behind it.
     #[test]
     fn a_scaled_nine_slice_instance_is_sampled_as_it_is_drawn() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::{NodeId, SymbolNineSlice};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_rect();
         let green = filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
         let red = filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
@@ -1421,9 +1456,9 @@ mod tests {
     /// as if each were drawn in nine.
     #[test]
     fn a_large_nine_slice_instance_with_its_art_in_one_cell_is_sampled() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::{NodeId, SymbolNineSlice};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_rect();
         let mut art = vec![filled_rect(Rect::new(0.0, 0.0, 100.0, 100.0), Paint::solid(Color::rgb(0.0, 1.0, 0.0)))];
         art.extend((0..40_000).map(|_| filled_rect(Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)))));
@@ -1442,8 +1477,8 @@ mod tests {
     /// the gray the canvas draws them with.
     #[test]
     fn deep_and_missing_patterns_sample_as_the_canvas_draws_them() {
+        use craft_geom::Rect;
         use vectorcraft_doc::pattern::pattern_paint;
-        use vectorcraft_geom::Rect;
         let (mut d, id) = doc_with_rect();
         // "P0" to "P2": a 10 pt tile filled with the next; "P3" a green tile.
         for i in 0..4 {
@@ -1466,9 +1501,9 @@ mod tests {
     /// below it.
     #[test]
     fn art_nested_past_the_limit_gives_no_color() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::{NodeId, Symbol};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, _) = doc_with_rect();
         // "Deep0" to "Deep19": one instance of the next; "Deep20" a green square over the white
         // rectangle.
@@ -1491,8 +1526,8 @@ mod tests {
     /// the color of what lies below it.
     #[test]
     fn too_many_tiles_over_the_point_give_no_color() {
+        use craft_geom::{PathData, Rect, SubPath};
         use vectorcraft_doc::pattern::pattern_paint;
-        use vectorcraft_geom::{PathData, Rect, SubPath};
         let (mut d, _) = doc_with_rect();
         // An L 0.1 pt thick along the top and left of (0, 0)–(200, 200) on 1 pt tiles: thousands of
         // tiles reach (150.5, 150.5), and none of them paints it.
@@ -1516,9 +1551,9 @@ mod tests {
     /// art's bounds without its symbols.
     #[test]
     fn symbol_art_far_outside_its_tile_samples_as_the_canvas_draws_it() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::NodeId;
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_rect();
         // A 20 pt tile holding an instance of a 10 pt green square that sits 100 pt right of it.
         // The canvas lists only the tile over a point, whose square lies 100 pt away, so it draws
@@ -1541,17 +1576,17 @@ mod tests {
     /// trying every tile or instance at every level or running out of stack.
     #[test]
     fn nested_patterns_and_symbols_sample_within_the_work_limit() {
+        use craft_geom::{Affine, Rect};
         use std::sync::Arc;
         use vectorcraft_doc::pattern::pattern_paint;
         use vectorcraft_doc::{NodeId, Symbol};
-        use vectorcraft_geom::{Affine, Rect};
         let (mut d, id) = doc_with_rect();
         // "Gap": an L 0.1 pt thick along the top and left of (0, 0)–(20, 20) on 1 pt tiles, which
         // reaches every point from hundreds of tiles and paints none at x.5, y.5.
         let l: Vec<Point> = [(0.0, 0.0), (20.0, 0.0), (20.0, 0.1), (0.1, 0.1), (0.1, 20.0), (0.0, 20.0)].map(|(x, y)| Point::new(x, y)).into();
         let mut el = (*filled_rect(Rect::new(0.0, 0.0, 1.0, 1.0), Paint::solid(Color::BLACK))).clone();
         if let NodeKind::Path { path, .. } = &mut el.kind {
-            *path = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&l, true));
+            *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&l, true));
         }
         let mut gap = vectorcraft_doc::PatternDef::new("Gap", vec![Arc::new(el)]);
         gap.tile = Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -1612,10 +1647,10 @@ mod tests {
     /// objects, also when it is the first one in that art and hits nothing.
     #[test]
     fn hit_tests_in_tile_art_count_the_symbols_they_may_measure() {
+        use craft_geom::{Affine, PathData, Rect, SubPath};
         use std::sync::Arc;
         use vectorcraft_doc::pattern::pattern_paint;
         use vectorcraft_doc::{NodeId, Symbol};
-        use vectorcraft_geom::{Affine, PathData, Rect, SubPath};
         let (mut d, id) = doc_with_rect();
         // Tile art: an L 0.1 pt thick along the top and left of (0, 0)–(200, 200), which no 1 pt
         // tile places over (150.5, 150.5) though the art of a thousand tiles reaches it, and below
@@ -1649,9 +1684,9 @@ mod tests {
     /// A gap in an object's top pattern fill shows the object's own fill below it.
     #[test]
     fn a_gap_in_a_top_fill_samples_the_fill_below() {
+        use craft_geom::Rect;
         use vectorcraft_doc::pattern::pattern_paint;
         use vectorcraft_doc::{AppearanceItem, FillLayer};
-        use vectorcraft_geom::Rect;
         // The rectangle (100, 100)–(200, 200) filled with red 10 pt squares 20 pt apart over blue.
         let (mut d, id) = doc_with_rect();
         let mut gappy =
@@ -1721,10 +1756,10 @@ mod tests {
     /// colorize paint.
     #[test]
     fn samples_give_the_measured_proxy_paints_colors() {
+        use craft_geom::Rect;
+        use craft_geom::shapes::rectangle;
         use std::sync::Arc;
         use vectorcraft_doc::{AppearanceItem, CharStyle, FillLayer, StrokeLayer, TextObject};
-        use vectorcraft_geom::Rect;
-        use vectorcraft_geom::shapes::rectangle;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let square = |id| Node::path(id, rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
@@ -1799,8 +1834,8 @@ mod tests {
     /// art of another pattern.
     #[test]
     fn a_gap_in_a_pattern_samples_what_lies_below() {
+        use craft_geom::Rect;
         use vectorcraft_doc::pattern::pattern_paint;
-        use vectorcraft_geom::Rect;
         // The white rectangle (100, 100)–(200, 200), under one filled with red 10 pt squares 20 pt apart.
         let (mut d, _) = doc_with_rect();
         let mut gappy =
@@ -1832,7 +1867,7 @@ mod tests {
         // of the stroke over the fill.
         let shape = &mut d.node_mut(top).unwrap().appearance;
         shape.set_fill(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
-        shape.set_stroke(Paint::Pattern { pattern: "Gappy".into(), xf: vectorcraft_geom::Affine::translate((-5.0, 0.0)) });
+        shape.set_stroke(Paint::Pattern { pattern: "Gappy".into(), xf: craft_geom::Affine::translate((-5.0, 0.0)) });
         shape.stroke_mut().unwrap().width = 20.0;
         assert_eq!((at(&d, 103.0), at(&d, 107.0)), ("#ff0000".to_string(), "#0000ff".to_string()));
     }
@@ -1904,7 +1939,7 @@ mod tests {
         let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
         d.insert(Some(l), 0, Node::new(id, NodeKind::Mesh(mesh))).unwrap();
         let top = d.alloc_id();
-        let mut cover = (*filled_rect(vectorcraft_geom::Rect::new(140.0, 140.0, 160.0, 160.0), Paint::solid(Color::BLACK))).clone();
+        let mut cover = (*filled_rect(craft_geom::Rect::new(140.0, 140.0, 160.0, 160.0), Paint::solid(Color::BLACK))).clone();
         cover.id = top;
         d.insert(Some(l), usize::MAX, cover).unwrap();
         let mut p = paint();
@@ -1941,7 +1976,7 @@ mod tests {
     fn gradient_sampled_along_vector() {
         let g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
         let paint = Paint::Gradient(Box::new(g));
-        let r = vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 10.0);
+        let r = craft_geom::Rect::new(0.0, 0.0, 100.0, 10.0);
         assert_eq!(paint_color_at(&paint, Some(r), Point::new(0.0, 5.0)).unwrap().to_hex(), "#ffffff");
         assert_eq!(paint_color_at(&paint, Some(r), Point::new(100.0, 5.0)).unwrap().to_hex(), "#000000");
     }
@@ -1955,7 +1990,7 @@ mod tests {
         let id = d.alloc_id();
         // Type turned 90°: its baseline runs down from (100, 100).
         let mut t = TextObject::point(Point::ZERO, "Gradient", CharStyle { size: 20.0, ..Default::default() });
-        t.xf = vectorcraft_geom::Affine::translate((100.0, 100.0)) * vectorcraft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2);
+        t.xf = craft_geom::Affine::translate((100.0, 100.0)) * craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2);
         let mut g = GradientPaint::new(Gradient::default());
         g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
         t.runs[0].style.fill = Paint::Gradient(Box::new(g));
@@ -1981,15 +2016,15 @@ mod tests {
     }
 
     /// An unstroked rectangle of `d` filled with `color`.
-    fn solid_rect(d: &mut vectorcraft_doc::Document, r: vectorcraft_geom::Rect, color: Color) -> Node {
+    fn solid_rect(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect, color: Color) -> Node {
         let a = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 0.0);
-        Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), a)
+        Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), a)
     }
 
     /// [`doc_with_rect`] plus a green rectangle (290, 290)–(430, 350) and, over it, `live` made by
     /// `make` from the document.
     fn doc_with_live_over_green(make: impl FnOnce(&mut vectorcraft_doc::Document) -> Node) -> vectorcraft_doc::Document {
-        use vectorcraft_geom::Rect;
+        use craft_geom::Rect;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let green = solid_rect(&mut d, Rect::new(290.0, 290.0, 430.0, 350.0), Color::rgb(0.0, 1.0, 0.0));
@@ -2003,8 +2038,8 @@ mod tests {
     /// samples what lies below.
     #[test]
     fn shift_click_samples_the_blend_step_under_the_cursor() {
+        use craft_geom::Rect;
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         // Red (300, 300)–(320, 320) and blue (400, 300)–(420, 320) with 1 step, half red and half
         // blue, at x 350 to 370.
         let d = doc_with_live_over_green(|d| {
@@ -2031,8 +2066,8 @@ mod tests {
     /// from all art it names none.
     #[test]
     fn shift_hover_names_the_object_the_sample_comes_from() {
+        use craft_geom::Rect;
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         let d = doc_with_live_over_green(|d| {
             let red = solid_rect(d, Rect::new(300.0, 300.0, 320.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
             let blue = solid_rect(d, Rect::new(400.0, 300.0, 420.0, 320.0), Color::rgb(0.0, 0.0, 1.0));
@@ -2055,10 +2090,10 @@ mod tests {
     /// not evaluated.
     #[test]
     fn blend_steps_count_before_the_blend_is_evaluated() {
+        use craft_geom::Rect;
         use vectorcraft_doc::Document;
         use vectorcraft_doc::blend::blend_steps_made;
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         let blend = |d: &mut Document, steps: u32| {
             let red = solid_rect(d, Rect::new(300.0, 300.0, 320.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
             let blue = solid_rect(d, Rect::new(400.0, 300.0, 420.0, 320.0), Color::rgb(0.0, 0.0, 1.0));
@@ -2096,9 +2131,9 @@ mod tests {
     /// steps makes more than 2,000, though its blends have 220 steps between their own keys.
     #[test]
     fn steps_that_copy_a_nested_blend_count_before_it_is_evaluated() {
+        use craft_geom::Rect;
         use vectorcraft_doc::Document;
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         let blend = |d: &mut Document, keys: Vec<Node>, steps: u32| {
             let spec = BlendSpec { spacing: BlendSpacing::Steps(steps), ..Default::default() };
             Node::new(d.alloc_id(), NodeKind::Blend { children: keys.into_iter().map(std::sync::Arc::new).collect(), spec: Box::new(spec) })
@@ -2134,7 +2169,7 @@ mod tests {
     /// are drawn, and the rectangle below where they leave the point empty.
     #[test]
     fn shift_hover_names_the_envelope_where_its_art_is_drawn() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let d = doc_with_live_over_green(|d| {
             let red = solid_rect(d, Rect::new(300.0, 300.0, 420.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
             let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
@@ -2182,8 +2217,8 @@ mod tests {
     /// below.
     #[test]
     fn shift_click_samples_symbol_art_in_a_blends_steps() {
+        use craft_geom::{Affine, Rect};
         use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
-        use vectorcraft_geom::{Affine, Rect};
         // A red 20 pt square at the symbol's origin, placed at x 300 and 400, with 1 step at x 350.
         let d = doc_with_live_over_green(|d| {
             let art = solid_rect(d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::rgb(1.0, 0.0, 0.0));
@@ -2207,8 +2242,8 @@ mod tests {
     /// there hits the blend and samples what it draws.
     #[test]
     fn shift_click_samples_blend_art_turned_past_its_bounds() {
+        use craft_geom::Rect;
         use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-        use vectorcraft_geom::Rect;
         let (mut d, _) = doc_with_rect();
         let l = d.layers[0].id;
         let green = solid_rect(&mut d, Rect::new(20.0, 20.0, 280.0, 280.0), Color::rgb(0.0, 1.0, 0.0));
@@ -2255,11 +2290,11 @@ mod tests {
     /// there hits the envelope and samples the stroke.
     #[test]
     fn shift_click_samples_an_envelopes_stroke_past_its_bounds() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let mut id = None;
         let d = doc_with_live_over_green(|d| {
             let a = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 10.0);
-            let red = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 420.0, 320.0)), a);
+            let red = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 420.0, 320.0)), a);
             let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
             let content = vec![std::sync::Arc::new(red)];
             let n = Node::new(
@@ -2288,7 +2323,7 @@ mod tests {
     /// in its bounds that they leave empty samples what lies below.
     #[test]
     fn shift_click_samples_the_envelopes_distorted_contents() {
-        use vectorcraft_geom::{Affine, Rect};
+        use craft_geom::{Affine, Rect};
         let d = doc_with_live_over_green(|d| {
             let red = solid_rect(d, Rect::new(300.0, 300.0, 420.0, 320.0), Color::rgb(1.0, 0.0, 0.0));
             let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };

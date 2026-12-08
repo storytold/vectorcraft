@@ -489,7 +489,7 @@ mod tests {
             self.app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().bool(key))).unwrap()
         }
 
-        fn bounds(&self) -> vectorcraft_geom::Rect {
+        fn bounds(&self) -> craft_geom::Rect {
             self.app.session.doc().unwrap().doc.layers[0].children().unwrap()[0].geometric_bounds().unwrap()
         }
 
