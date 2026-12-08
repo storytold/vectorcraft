@@ -14034,8 +14034,10 @@ width), and a `mediaLength` past the longest cut the machine makes along the fee
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
 `toolSpeed` and `toolForce` are set only in the GP-GL languages, `toolAcceleration` and `toolCondition` only in
 `"gpgl"`, and `bladeOffset` (mm, from 0 to 2; default 0.9) only in the Silhouette ones: given in another language, or
-for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range (1 to
-255 without a machine) is refused too. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
+for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range is
+refused too. Without a machine, a Silhouette language takes only the forces every machine of that generation
+takes: 1 to 33 for `"silhouetteLegacy"`, `"silhouetteCameo3"` and `"silhouetteCameo4"`. Other steps are from 1 to
+255 without a machine. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
 all, and `toolCondition` names the machine's tool condition to cut with (from 1 to the machine's `conditions`, or 1
 to 8 without a machine); the speed, force and acceleration given are set on that condition. A Graphtec machine takes
 its speed in cm/s and only the speeds its `speeds` lists, as each series' user manual gives them (for example the

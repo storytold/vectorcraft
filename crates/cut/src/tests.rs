@@ -1185,6 +1185,18 @@ fn a_gpgl_force_past_what_silhouette_takes_is_refused() {
 }
 
 #[test]
+fn planning_a_silhouette_force_without_a_machine_checks_the_generation_range() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {
+        let options =
+            Options { language: Language::Silhouette(generation), tooling: Tooling { force: Some(48), ..Tooling::default() }, ..Options::default() };
+        assert!(matches!(plan(&[&line], &options), Err(Error::Invalid(m)) if m.contains("the force must be from 1 to 33")));
+        let top = Options { tooling: Tooling { force: Some(33), ..options.tooling }, ..options };
+        assert!(plan(&[&line], &top).is_ok());
+    }
+}
+
+#[test]
 fn a_silhouette_force_without_a_machine_stays_within_what_every_machine_takes() {
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     let encode = |force: u32, machine: Option<&'static Machine>| {

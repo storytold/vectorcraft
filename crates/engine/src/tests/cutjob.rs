@@ -953,6 +953,15 @@ fn a_machine_sets_the_language_and_media_and_checks_the_tool() {
 }
 
 #[test]
+fn cut_preview_refuses_a_silhouette_force_outside_the_generation_range_without_a_machine() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let params = json!({"ids": [l], "language": "silhouetteCameo4", "toolForce": 48});
+    let error = s.execute("cut.preview", &params).unwrap_err().to_string();
+    assert!(error.contains("the force must be from 1 to 33"), "{error}");
+}
+
+#[test]
 fn a_graphtec_machine_lists_its_tool_conditions_and_a_gpgl_job_sets_them() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);

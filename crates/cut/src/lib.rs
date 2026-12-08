@@ -625,12 +625,7 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
             // A force planned for plain GP-GL, or planned without a machine, is refused when a
             // Silhouette machine of the generation does not take it. A plan made for this dialect
             // and a machine had its force checked against that machine's range when it was planned.
-            let strongest = MACHINES
-                .iter()
-                .filter(|m| m.languages.contains(&Language::Silhouette(generation)))
-                .filter_map(|m| m.force.as_ref().map(|r| *r.end()))
-                .min()
-                .unwrap_or(0);
+            let strongest = silhouette_max_force(generation);
             let mut carried =
                 plan.job.operations.iter().filter_map(|o| o.settings.force).filter(|_| plan.speed_in_tooling || !plan.force_for_machine);
             if let Some(force) = carried.find(|f| !(1..=strongest).contains(f)) {
@@ -834,6 +829,17 @@ fn check_options(o: &Options) -> Result<(), Error> {
     check_tooling(o)
 }
 
+/// The strongest force every Silhouette machine of `generation` takes, in its own steps: the range
+/// a force planned without a machine is held to.
+fn silhouette_max_force(generation: Generation) -> u32 {
+    MACHINES
+        .iter()
+        .filter(|m| m.languages.contains(&Language::Silhouette(generation)))
+        .filter_map(|m| m.force.as_ref().map(|r| *r.end()))
+        .min()
+        .unwrap_or(0)
+}
+
 /// An error when the tooling sets what the language does not, or what the machine leaves to its
 /// panel, or a value outside the range taken.
 fn check_tooling(o: &Options) -> Result<(), Error> {
@@ -861,12 +867,16 @@ fn check_tooling(o: &Options) -> Result<(), Error> {
             (None, None) => STEPS,
         };
         if !range.contains(&v) {
-            return Err(Error::Invalid(format!("the {what} must be from {} to {}", range.start(), range.end())));
+            return Err(Error::Invalid(format!("the {what} must be from {} to {}: {what} {v} was given", range.start(), range.end())));
         }
         Ok(())
     };
     steps(t.speed, "speed", language.sets_speed(), o.machine.and_then(|m| m.speed.as_ref()))?;
-    steps(t.force, "force", language.sets_force(), o.machine.and_then(|m| m.force.as_ref()))?;
+    let force_range = match (o.machine, language) {
+        (None, Language::Silhouette(generation)) => Some(1..=silhouette_max_force(generation)),
+        _ => o.machine.and_then(|m| m.force.clone()),
+    };
+    steps(t.force, "force", language.sets_force(), force_range.as_ref())?;
     let conditions = o.machine.and_then(|m| m.conditions);
     steps(t.acceleration, "acceleration", language.sets_acceleration(), conditions.map(|c| &c.acceleration))?;
     if let (Some(c), Some(m), Some(speed)) = (conditions, o.machine, t.speed)
