@@ -212,12 +212,13 @@ fn nightly_window_state() -> Option<std::path::PathBuf> {
     nightly_root().map(|root| root.join("eframe"))
 }
 
-/// The saved window placement (the framework's `window.json`): beside the preferences, as it always
-/// was, or inside a nightly's private profile so the two channels never move each other's windows.
+/// The saved window placement (the framework's `window.json`): beside the preferences
+/// ([`prefs::placement_store`]), or inside a nightly's private profile so the two channels never
+/// move each other's windows.
 fn placement_store() -> Store {
     match nightly_root() {
         Some(root) => Store::at(&root.join(craft::window::restore::FILE_NAME)),
-        None => Store::open("vectorcraft"),
+        None => prefs::placement_store(),
     }
 }
 
@@ -687,12 +688,12 @@ fn main() -> std::process::ExitCode {
     // don't rotate away the user's own logs.
     if let Some(logger) = logger {
         match log_dir().filter(|_| prefs_enabled()) {
-            Some(dir) => match logger.attach_dir(&dir) {
+            Some(dir) => match logging::attach(logger, &dir) {
                 Ok(path) => log::info!("VectorCraft {}, log file {}", vectorcraft_ui_egui::os_window::version(), path.display()),
                 // Standard error only by now (`attach_dir` gave up on the file); unlike `eprintln!`, never panics.
                 Err(e) => log::warn!("no log file: {e}"),
             },
-            None => logger.no_file(),
+            None => logger.stderr_only(),
         }
     }
     let previous_nightly_unclean = previous_nightly_session_was_unclean(nightly);
@@ -931,10 +932,8 @@ fn main() -> std::process::ExitCode {
                     restore_main_window(window, &windows.monitors(), &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
                 let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
-                let spec = match start_pen(&winit_window) {
-                    Some(pen) => spec.pen(pen),
-                    None => spec,
-                };
+                let mut services = services(winit_window.clone());
+                let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, start_pen(&winit_window));
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {
                     let ctx = ctx.clone();
@@ -974,7 +973,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_new_doc_profiles(&mut session);
                 prefs_dir::attach_proof_setups(&mut session);
                 prefs_dir::attach_script_data(&mut session);
-                let mut app = VectorcraftApp::new(session, services(winit_window.clone()));
+                let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;

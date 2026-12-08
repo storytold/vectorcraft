@@ -269,7 +269,7 @@ fn undated(bytes: &[u8]) -> Vec<u8> {
 
 /// The bytes of each export format (PDF without the embedded native document, which keeps the
 /// guides, and without its dates), and the box Fit All in Window fits (the art and every artboard).
-fn exports(s: &mut Session) -> (Vec<(String, Vec<u8>)>, Option<vectorcraft_geom::Rect>) {
+fn exports(s: &mut Session) -> (Vec<(String, Vec<u8>)>, Option<craft_geom::Rect>) {
     let files = [json!({"format": "svg"}), json!({"format": "pdf", "preserveEditing": false}), json!({"format": "png"}), json!({"format": "psd"})]
         .iter()
         .map(|p| {

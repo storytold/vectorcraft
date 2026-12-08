@@ -1,9 +1,9 @@
 //! File → Place of a text file (Text Import Options), an RTF file or a Word document: the text set
 //! as area type.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 

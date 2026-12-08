@@ -237,8 +237,8 @@ pub fn map_document_colors(doc: &mut Document, f: &mut dyn FnMut(&Color, Link) -
 mod tests {
     use super::*;
     use crate::{NodeId, SymbolOverride};
+    use craft_geom::Affine;
     use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop, Swatch, SwatchGroup};
-    use vectorcraft_geom::Affine;
 
     /// A document with spot swatch `Gold` and process swatch `Teal`.
     fn gold_doc() -> Document {
@@ -357,7 +357,7 @@ mod tests {
         g.freeform = Some(Freeform { points: vec![point], ..Default::default() });
         let mut n = Node::path(
             NodeId(1),
-            vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
             crate::Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
         );
         let mut seen = vec![];

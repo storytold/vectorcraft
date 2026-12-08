@@ -940,7 +940,7 @@ pub fn selector(
 static GRAPHICS_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// Note whether each panic comes from the graphics stack, so [`finish`] can tell a failing adapter
-/// from a bug. The default hook still prints it.
+/// from a bug. The hook installed before it (`logging::install`) still logs it.
 pub fn watch_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1140,8 +1140,32 @@ pub fn finish(outcome: Result<eframe::Result, String>, startup: &Startup) -> Res
 /// The new app queues them with `take_open_handoff`. This start retains the paths if the restart
 /// fails.
 fn restart(skip: &str, software: bool) -> std::io::Result<()> {
+    restart_with(skip, software, crate::logging::installed(), |c| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            Err(c.exec())
+        }
+        #[cfg(not(unix))]
+        {
+            c.spawn().map(|_| ())
+        }
+    })
+}
+
+/// [`restart`] with `logger` (the installed one, if any) and `launch`, which starts `c`.
+pub(crate) fn restart_with(
+    skip: &str,
+    software: bool,
+    logger: Option<&craft::platform::logs::AppLogger>,
+    launch: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     log::logger().flush();
     let mut c = std::process::Command::new(std::env::current_exe()?);
+    // The new app moves this run's log to `vectorcraft.1.log` (`docs/development.md`).
+    if let Some(logger) = logger {
+        crate::logging::hand_over_from(logger);
+    }
     c.args(std::env::args_os().skip(1)).env(SKIP_ENV, skip);
     if software {
         c.envs(fallback_env().iter().copied());
@@ -1164,18 +1188,18 @@ fn restart(skip: &str, software: bool) -> std::io::Result<()> {
             None
         }
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        let error = c.exec();
+    let started = launch(&mut c);
+    if started.is_err() {
         #[cfg(target_os = "macos")]
         if let Some(path) = handoff {
             let _ = std::fs::remove_file(path);
         }
-        Err(error)
+        if let Some(logger) = logger {
+            // This run goes on writing its log: keep the next start from moving it away.
+            crate::logging::take_back_from(logger);
+        }
     }
-    #[cfg(not(unix))]
-    c.spawn().map(|_| ())
+    started
 }
 
 /// Names the file in which a start that [`restart`]s hands the new app the files macOS asked it

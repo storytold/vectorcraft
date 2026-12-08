@@ -19,10 +19,10 @@ use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
+use craft_geom::{Affine, Rect, Shape, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::pattern::{Overlap, PatternDef, TileType};
 use vectorcraft_doc::{Document, Node};
-use vectorcraft_geom::{Affine, Rect, Shape, Vec2};
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
@@ -259,7 +259,7 @@ fn rasterize(
     ink: Ink,
     images: (bool, bool, bool),
 ) -> (Pixmap, bool) {
-    rasterize_as(r, doc, def, (region, size), ink, images, |r, ctx| r.finish(ctx, r.raster))
+    rasterize_as(r, doc, def, (region, size, true), ink, images, |r, ctx| r.finish(ctx, r.raster))
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -268,7 +268,7 @@ fn rasterize_as<T>(
     r: &mut Renderer,
     doc: &Document,
     def: &PatternDef,
-    (region, size): (Rect, (u16, u16)),
+    (region, size, exact_pans): (Rect, (u16, u16), bool),
     ink: Ink,
     (mark_undecoded_images, smooth_images, three_d_draft): (bool, bool, bool),
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
@@ -296,6 +296,7 @@ fn rasterize_as<T>(
         let v = view * def.instance_xf(o);
         let frame = Frame {
             mt: false,
+            exact_pans,
             patch: None,
             doc,
             symbols: &symbols,
@@ -488,7 +489,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let side = w.max(h);
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
-    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px)), Ink::Display, (false, true, false), P::finish))?;
+    let (pixels, _) = with_tile_renderer(|r| rasterize_as(r, doc, def, (region, (px, px), true), Ink::Display, (false, true, false), P::finish))?;
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }
 
@@ -502,7 +503,7 @@ impl Renderer {
         self.group(ctx, f, comp, &mut |r, c, fr| {
             for o in offsets {
                 let moved = Affine::translate(*o);
-                let frame = Frame { view: fr.view * moved, visible: fr.visible - *o, output: fr.output * moved, ..*fr };
+                let frame = Frame { exact_pans: true, view: fr.view * moved, visible: fr.visible - *o, output: fr.output * moved, ..*fr };
                 for a in children {
                     r.draw_arc(c, &frame, a);
                 }
@@ -522,7 +523,9 @@ impl Renderer {
             let dim = (def.dim_copies / 100.0).clamp(0.0, 1.0);
             let (before, after) = def.preview_offsets_dimmed_sides();
             self.draw_dimmed_pattern_copies(ctx, f, dim, &before, &children);
-            self.draw_arc(ctx, f, layer);
+            // The tile and its copies share the art's raster cache, so each draws at its own pixel phase.
+            let frame = Frame { exact_pans: true, ..*f };
+            self.draw_arc(ctx, &frame, layer);
             self.draw_dimmed_pattern_copies(ctx, f, dim, &after, &children);
         } else {
             self.draw_arc(ctx, f, layer);
