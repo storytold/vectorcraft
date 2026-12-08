@@ -1774,23 +1774,29 @@ mod tests {
     fn a_freeform_point_popover_recolors_the_point_across_mixed_fills() {
         let mut app = app();
         let first = app.session.active().unwrap().selection.objects[0];
-        let second = app.run("shape.rectangle", json!({"x": 210, "y": 100, "width": 80, "height": 90})).unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 160, "y": 100, "width": 80, "height": 90})).unwrap();
         let second = NodeId(second["id"].as_u64().unwrap());
         let ids = [first, second];
-        for (id, x, neighbor) in [(first, 100.0, "#ffdf90"), (second, 210.0, "#f08030")] {
+        for (id, x, neighbor) in [(first, 100.0, "#ffdf90"), (second, 160.0, "#f08030")] {
             let points = json!([
                 {"at": [x + 10.0, 112.0], "color": neighbor},
-                {"at": [x + 40.0, 145.0], "color": "#006633", "opacity": 0.7, "spread": 0.25},
                 {"at": [x + 70.0, 170.0], "color": "#663399"}
             ]);
             app.run("paint.setFill", json!({"id": id.0, "keepModel": true, "gradient": {"kind": "freeform", "freeform": {"points": points}}}))
                 .unwrap();
         }
         app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
-        let index = 1;
-        app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+        app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+        // Adding a point also refreshes the stops used by the proxy's mixed-paint comparison.
+        let added = app
+            .run("paint.freeform.addPoint", json!({"at": [180, 145], "color": "#006633", "keepModel": true, "opacity": 0.7, "spread": 0.25}))
+            .unwrap();
+        let index = 2;
+        assert_eq!(added["index"], json!(index));
+        assert_eq!(app.session.selected_freeform_point(), Some(index));
         let before = ids.map(|id| node_fill(&app, id));
         assert_ne!(before[0], before[1], "the two gradients differ in color and placement");
+        assert_eq!(app.session.proxy_mixed(), (true, false));
         assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Paint(None, None)));
         let undo = app.session.active().unwrap().history.undo.len();
         open_at(&mut app, index, opener());
