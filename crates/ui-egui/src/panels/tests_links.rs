@@ -608,6 +608,7 @@ fn edit_original_opens_image_and_document_files_only() {
         "Art.SVG",
         "scan.dib",
         "photo.PDD",
+        "photo.JFIF",
         "run.exe",
         "run.bat",
         "photo.png.lnk",
@@ -623,7 +624,7 @@ fn edit_original_opens_image_and_document_files_only() {
     }
     let ok = |f: &str| super::links::openable_original(&dir.0.join(f).to_string_lossy()).is_ok();
     assert!(ok("photo.png") && ok("Art.SVG"));
-    assert!(ok("scan.dib") && ok("photo.PDD"), "BMP and Photoshop files by their other names");
+    assert!(ok("scan.dib") && ok("photo.PDD") && ok("photo.JFIF"), "BMP, Photoshop and JPEG files by their other names");
     // A format's id is not one of its extensions.
     for f in [
         "run.exe",
