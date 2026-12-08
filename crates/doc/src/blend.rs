@@ -942,9 +942,11 @@ pub struct PathPair {
 }
 
 impl PathPair {
-    /// `starts`: the anchor of each path's first subpath its blend starts from (the Blend tool's
-    /// clicks); with neither, closed subpaths start where they twist least.
+    /// `starts`: the anchor of each path its blend starts from (the Blend tool's clicks), counted
+    /// through its subpaths in order; the subpath holding it starts there. Subpaths with neither
+    /// start, when closed, start where they twist least.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
+        let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
         let cb = b.bounds().map(|r| r.center()).unwrap_or_default();
@@ -962,16 +964,15 @@ impl PathPair {
             // error away from the point.
             let points = (point_of(&sa), point_of(&sb));
             let (mut oa, mut ob) = (Orient::of(&sa), Orient::of(&sb));
-            let explicit = i == 0 && (starts.0.is_some() || starts.1.is_some());
-            if explicit {
-                if let Some(s) = starts.0 {
-                    oa.start_at(&sa, s);
-                    start_at(&mut sa, s);
-                }
-                if let Some(s) = starts.1 {
-                    ob.start_at(&sb, s);
-                    start_at(&mut sb, s);
-                }
+            let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
+            let explicit = ka.is_some() || kb.is_some();
+            if let Some(s) = ka {
+                oa.start_at(&sa, s);
+                start_at(&mut sa, s);
+            }
+            if let Some(s) = kb {
+                ob.start_at(&sb, s);
+                start_at(&mut sb, s);
             }
             let closed = sa.closed && sb.closed && sa.anchors.len() > 2 && sb.anchors.len() > 2;
             if closed && (sa.area() * sb.area()) < 0.0 {
@@ -1065,6 +1066,60 @@ pub(crate) fn node_path(n: &Node) -> Option<(PathData, FillRule, Option<Vec<usiz
     }
 }
 
+/// The subpath of `p` holding its anchor `s` (counted through the subpaths in order), and the
+/// anchor's index in it.
+fn locate(p: &PathData, mut s: usize) -> Option<(usize, usize)> {
+    for (k, sp) in p.subpaths.iter().enumerate() {
+        if s < sp.anchors.len() {
+            return Some((k, s));
+        }
+        s -= sp.anchors.len();
+    }
+    None
+}
+
+/// The paths a key object's start anchor ([`BlendSpec::starts`]) is counted through, in order: a
+/// path, a compound path's members, and the paths and compound paths in a group or clipping group
+/// (its children in stacking order, depth first). Each comes with whether it shows (it and every
+/// group around it are visible). Other objects, blends among them, hold none.
+pub fn start_paths(n: &Node) -> Vec<(&PathData, bool)> {
+    fn walk<'a>(n: &'a Node, shown: bool, out: &mut Vec<(&'a PathData, bool)>) {
+        let shown = shown && n.visible;
+        match &n.kind {
+            NodeKind::Path { path, .. } => out.push((path, shown)),
+            NodeKind::Compound { children, .. } => out.extend(children.iter().filter_map(|c| c.path_data().map(|p| (p, shown && c.visible)))),
+            NodeKind::Group { children, .. } => children.iter().for_each(|c| walk(c, shown, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    walk(n, true, &mut out);
+    out
+}
+
+/// How many anchors key object `n` has for a start to name (see [`start_paths`]).
+pub fn start_anchor_count(n: &Node) -> usize {
+    start_paths(n).iter().flat_map(|(p, _)| &p.subpaths).map(|s| s.anchors.len()).sum()
+}
+
+/// Where key object `n`'s start anchor `s` is (see [`start_paths`]).
+pub fn start_point(n: &Node, s: usize) -> Option<Point> {
+    start_paths(n).iter().flat_map(|(p, _)| &p.subpaths).flat_map(|sp| &sp.anchors).nth(s).map(|a| a.p)
+}
+
+/// The child of `children` that start `s` of their group falls in, and the start counted in it.
+fn child_start(children: &[Arc<Node>], s: Option<usize>) -> Option<(usize, usize)> {
+    let mut s = s?;
+    for (i, c) in children.iter().enumerate() {
+        let k = start_anchor_count(c);
+        if s < k {
+            return Some((i, s));
+        }
+        s -= k;
+    }
+    None
+}
+
 // =====================================================================================
 // Object interpolation
 // =====================================================================================
@@ -1155,11 +1210,14 @@ impl Lerp {
             {
                 let (oa, ob) = (center_of(a), center_of(b));
                 let n = ca.len().max(cb.len());
+                // A start goes to the child holding it, counted in that child.
+                let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
+                let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
                 let children = (0..n)
                     .filter_map(|i| match (ca.get(i), cb.get(i)) {
-                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (None, None))),
-                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (None, None))),
-                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (None, None))),
+                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (at(sa, i), at(sb, i)))),
+                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (at(sa, i), at(sa, i)))),
+                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (at(sb, i), at(sb, i)))),
                         (None, None) => None,
                     })
                     .collect();
@@ -2434,6 +2492,45 @@ mod tests {
         let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0)], false));
         let m = PathPair::new(&line(0.0), &line(100.0), (None, Some(1))).at(0.5);
         assert_eq!(m.subpaths[0].anchors[0].p, Point::new(55.0, 0.0));
+    }
+
+    /// A start past the first subpath's anchors starts a later subpath, of a path, of a compound
+    /// path's later member or of a path in a group: anchor 4 is the second square's first.
+    #[test]
+    fn clicked_start_points_on_later_subpaths_pair_up() {
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let turned = |x: f64| {
+            let mut s = square(x);
+            s.subpaths[0].anchors.rotate_left(2);
+            s
+        };
+        let two = |x: f64, second: PathData| PathData::new(square(x).subpaths.into_iter().chain(second.subpaths).collect());
+        let (a, b) = (two(0.0, square(20.0)), two(100.0, turned(120.0)));
+        let height = |p: &PathData| PathData::single(p.subpaths[1].clone()).bounds().unwrap().height();
+        // Both second squares started at their anchor 0: opposite corners pair, the step is a point.
+        assert!(height(&PathPair::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
+        // b's second square started at its first corner again: like corners pair.
+        assert!((height(&PathPair::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        // The first squares keep their own pairing either way.
+        assert!(
+            (PathData::single(PathPair::new(&a, &b, (Some(4), Some(4))).at(0.5).subpaths[0].clone()).bounds().unwrap().height() - 10.0).abs() < 1e-6
+        );
+        // The same through a compound path's second member and a group's second path.
+        let leaf = |p: PathData| Arc::new(Node::path(NodeId(0), p, Appearance::default_art()));
+        let compound = |x: f64, second: PathData| {
+            Node::new(NodeId(0), NodeKind::Compound { children: vec![leaf(square(x)), leaf(second)], rule: FillRule::NonZero })
+        };
+        let group = |x: f64, second: PathData| Node::new(NodeId(0), NodeKind::Group { children: vec![leaf(square(x)), leaf(second)], clip: false });
+        let second_height = |n: &Node| match &n.kind {
+            NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } => children[1].geometric_bounds().unwrap().height(),
+            _ => panic!("not a compound path or group: {n:?}"),
+        };
+        for (a, b) in [(compound(0.0, square(20.0)), compound(100.0, turned(120.0))), (group(0.0, square(20.0)), group(100.0, turned(120.0)))] {
+            assert_eq!(start_anchor_count(&a), 8);
+            assert_eq!(start_point(&b, 6), Some(Point::new(120.0, 0.0)));
+            assert!(second_height(&Lerp::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
+            assert!((second_height(&Lerp::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        }
     }
 
     /// A live rectangle `w` by `h` at `(x, 0)` with every corner radius `r`.
