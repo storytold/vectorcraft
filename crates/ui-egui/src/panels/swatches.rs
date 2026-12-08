@@ -453,9 +453,9 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     }
     super::proxy(app, ui);
     // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
-    // base color. The panel menu's Show Recent Colors hides the row.
+    // base color. The panel menu's Show Recent Colors hides the row, which wraps at the grid's width in a popover.
     if app.ui.swatches_show_recent_colors
-        && let Some(c) = super::recent_colors(app, ui)
+        && let Some(c) = super::recent_colors(app, ui, (columns > 0).then_some(usize::from(columns)))
     {
         super::color_guide::choose_base(app, c);
         apply_click(app, ui, json!({"color": color_json(&c)}));

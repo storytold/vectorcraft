@@ -266,8 +266,9 @@ pub(crate) fn accepts(d: &Document, parent: Option<NodeId>, n: &Node) -> bool {
     }
 }
 
-/// Whether `id` or a container around it is locked.
-pub(crate) fn locked_within(d: &Document, id: NodeId) -> bool {
+/// Whether `id` or a container around it is locked: `layer.move` and `guide.setLayer` put nothing in
+/// such a layer or group.
+pub fn locked_within(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).unwrap_or_default().iter().any(|a| d.node(*a).is_some_and(|n| n.locked))
 }
 

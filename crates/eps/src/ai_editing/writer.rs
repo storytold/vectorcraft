@@ -381,7 +381,7 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             bound: vec![],
-            texts: texts::TextDoc::default(),
+            texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),

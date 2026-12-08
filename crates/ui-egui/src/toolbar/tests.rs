@@ -918,3 +918,58 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     assert!(shown(&proxy) && proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
 }
+
+/// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
+/// whole pixels at 1x, 1.5x and 2x, and leave an inline gap on each side inside a tool button and an icon cell as the
+/// app draws them at UI scales 1 and 2.
+#[test]
+fn rail_and_icon_column_glyphs_leave_room_in_their_buttons() {
+    use craft::theme::{AppSizes, Size};
+    use craft::ui::runtime::env::{Env, RootEnv};
+    use craft::ui::testing::Fixture;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    let tokens = |sizes: Arc<AppSizes>, density: Size| {
+        let seen = Rc::new(Cell::new(None));
+        let seen_in = Rc::clone(&seen);
+        let mut fixture = Fixture::new(move |ui| {
+            let env = Env::of(ui);
+            let t = env.tokens.tokens();
+            seen_in.set(Some((t.size.icon.lg, t.space.gap.inline)));
+        });
+        let mut root = RootEnv::new().density(density);
+        root.sizes = sizes;
+        fixture.root(root);
+        fixture.frame(vec![]);
+        seen.get().expect("the fixture drew a frame")
+    };
+    for density in [Size::Compact, Size::Comfortable] {
+        let (glyph, _) = tokens(crate::theme::app_sizes(), density);
+        let (framework, _) = tokens(Arc::new(AppSizes::default()), density);
+        assert!(glyph <= framework, "{density:?}: {glyph}-point rail glyphs, the framework's {framework}");
+        for ppp in [1.0_f32, 1.5, 2.0] {
+            let pixels = glyph * ppp;
+            assert!((pixels - pixels.round()).abs() < 1e-3, "{density:?}: a {glyph}-point glyph covers {pixels} pixels at {ppp}x");
+        }
+    }
+    let (glyph, gap) = tokens(crate::theme::app_sizes(), Size::Compact);
+    for scale in [1.0_f32, 2.0] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.session.prefs.ui_scaling = f64::from(scale);
+        let nodes = settled(&mut app, &ctx, 0.0, 2000.0);
+        assert_eq!(ctx.zoom_factor(), scale, "the frames run at UI scale {scale}");
+        let tool = tool_rect(&nodes, "selection");
+        let swatches = tl!("Swatches").to_string();
+        let cell = nodes
+            .iter()
+            .find(|n| n.role() == Role::Button && n.label() == Some(swatches.as_str()))
+            .and_then(bounds)
+            .expect("the icon column draws Swatches");
+        for (what, r) in [("tool button", tool), ("icon cell", cell)] {
+            let side = r.width().min(r.height());
+            assert!(glyph + 2.0 * gap <= side + 0.01, "scale {scale}: a {glyph}-point glyph and {gap}-point gaps fit the {what} {r:?}");
+        }
+    }
+}

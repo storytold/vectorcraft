@@ -2,8 +2,12 @@
 //! speed and force ranges and tools.
 //!
 //! The rows follow the machine table of storytold/stencilcraft (`crates/machine/machines.toml`,
-//! Apache-2.0), which gives the source of each value. The speed and force ranges of the CAMEO 5
-//! line and the Portrait 3 and 4 follow the machine profiles of OpenCutter
+//! Apache-2.0), which gives the source of each value. For the Graphtec machines that table gives the
+//! widest media each one loads ([`Machine::media_load_mm`]), and the widest cut
+//! ([`Machine::media_width_mm`]) comes from Graphtec's specifications (CE7000 User Manual, Main
+//! Specifications, "Max. Cut Area"; CE6000 series datasheet, "Maximum cutting area"). The GCC rows
+//! take their cutting widths from GCC's product pages ([`crate::gcc`]). The speed and force ranges
+//! of the CAMEO 5 line and the Portrait 3 and 4 follow the machine profiles of OpenCutter
 //! (<https://github.com/MortyNiners/opencutter>, `src/opencutter/machines/`), and the CAMEO 5 Alpha
 //! rows Silhouette America's specifications of each machine. No row has been checked on the machine
 //! itself ([`Machine::verified`]).
@@ -100,6 +104,9 @@ pub struct Machine {
     pub languages: &'static [Language],
     /// The widest media it cuts across, mm; `None` when not published.
     pub media_width_mm: Option<f64>,
+    /// The widest media it loads, mm, where that is wider than it cuts ([`Machine::media_width_mm`]);
+    /// `None`: the same.
+    pub media_load_mm: Option<f64>,
     /// The longest cut along the feed, mm; `None` when not published.
     pub media_length_mm: Option<f64>,
     /// The speeds a program may set, in the machine's own steps; `None`: set on the machine's panel.
@@ -138,6 +145,7 @@ pub fn machine(id: &str) -> Option<&'static Machine> {
 const HPGL_GPGL: &[Language] = &[Language::Hpgl, Language::Gpgl];
 const GPGL: &[Language] = &[Language::Gpgl];
 const HPGL: &[Language] = &[Language::Hpgl];
+const DMPL: &[Language] = &[Language::Dmpl];
 const LEGACY: &[Language] = &[Language::Silhouette(Generation::Legacy)];
 const CAMEO3: &[Language] = &[Language::Silhouette(Generation::Cameo3)];
 const CAMEO4: &[Language] = &[Language::Silhouette(Generation::Cameo4)];
@@ -152,13 +160,15 @@ const CAMEO4_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, T
 const GRAPHTEC_NOTES: &str =
     "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps). Force and speed are set on the machine's panel.";
 
-/// A Graphtec cutting plotter of media width `width` mm.
-const fn graphtec(id: &'static str, name: &'static str, width: f64) -> Machine {
+/// A Graphtec cutting plotter that cuts at most `width` mm across and loads media up to `loads` mm
+/// wide.
+const fn graphtec(id: &'static str, name: &'static str, width: f64, loads: f64) -> Machine {
     Machine {
         id,
         name,
         languages: HPGL_GPGL,
         media_width_mm: Some(width),
+        media_load_mm: Some(loads),
         media_length_mm: None,
         speed: None,
         force: None,
@@ -167,6 +177,27 @@ const fn graphtec(id: &'static str, name: &'static str, width: f64) -> Machine {
         usb: None,
         verified: false,
         notes: GRAPHTEC_NOTES,
+    }
+}
+
+const GCC_NOTES: &str = "HP-GL at 40 steps to the millimeter. Force, speed and blade offset are set on the machine's panel. Which USB product id the model reports is not known.";
+
+/// A GCC cutting plotter whose cutting width is `width` mm.
+const fn gcc(id: &'static str, name: &'static str, width: f64) -> Machine {
+    Machine {
+        id,
+        name,
+        languages: HPGL,
+        media_width_mm: Some(width),
+        media_load_mm: None,
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE_PEN,
+        usb: None,
+        verified: false,
+        notes: GCC_NOTES,
     }
 }
 
@@ -189,6 +220,7 @@ const fn silhouette(
         name,
         languages,
         media_width_mm: Some(width),
+        media_load_mm: None,
         media_length_mm: Some(length),
         speed: Some(1..=max_speed),
         force: Some(1..=max_force),
@@ -206,12 +238,13 @@ const ALPHA_VENDOR: u16 = 0x3844;
 const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 25] = [
+pub static MACHINES: [Machine; 48] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
         languages: HPGL,
         media_width_mm: None,
+        media_load_mm: None,
         media_length_mm: None,
         speed: None,
         force: None,
@@ -226,6 +259,7 @@ pub static MACHINES: [Machine; 25] = [
         name: "Generic GP-GL cutter",
         languages: GPGL,
         media_width_mm: None,
+        media_load_mm: None,
         media_length_mm: None,
         speed: Some(1..=10),
         force: None,
@@ -235,13 +269,28 @@ pub static MACHINES: [Machine; 25] = [
         verified: false,
         notes: "Any GP-GL cutter at 0.1 mm steps. Speed 1 to 10 is a share of the machine's top speed; force is set on its panel. Give the loaded media's size.",
     },
-    graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 484.0),
-    graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 712.0),
-    graphtec("graphtec-ce6000-120", "Graphtec CE6000-120", 1346.0),
-    graphtec("graphtec-ce7000-40", "Graphtec CE7000-40", 484.0),
-    graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 712.0),
-    graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1372.0),
-    graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1626.0),
+    Machine {
+        id: "generic-dmpl",
+        name: "Generic DMPL cutter",
+        languages: DMPL,
+        media_width_mm: None,
+        media_load_mm: None,
+        media_length_mm: None,
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE_PEN,
+        usb: None,
+        verified: false,
+        notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked against a published manual: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
+    },
+    graphtec("graphtec-ce6000-40", "Graphtec CE6000-40", 375.0, 484.0),
+    graphtec("graphtec-ce6000-60", "Graphtec CE6000-60", 603.0, 712.0),
+    graphtec("graphtec-ce6000-120", "Graphtec CE6000-120", 1213.0, 1346.0),
+    graphtec("graphtec-ce7000-40", "Graphtec CE7000-40", 375.0, 484.0),
+    graphtec("graphtec-ce7000-60", "Graphtec CE7000-60", 603.0, 712.0),
+    graphtec("graphtec-ce7000-130", "Graphtec CE7000-130", 1270.0, 1372.0),
+    graphtec("graphtec-ce7000-160", "Graphtec CE7000-160", 1524.0, 1626.0),
     silhouette("silhouette-portrait", "Silhouette Portrait", LEGACY, 206.0, 3000.0, 10, 33, 1, RATCHET_PEN, 0x1123),
     silhouette("silhouette-portrait-2", "Silhouette Portrait 2", LEGACY, 203.0, 3000.0, 10, 33, 1, AUTOBLADE_PEN, 0x1132),
     silhouette("silhouette-portrait-3", "Silhouette Portrait 3", CAMEO4, 203.0, 18290.0, 10, 33, 1, PORTRAIT3_TOOLS, 0x113a),
@@ -270,6 +319,7 @@ pub static MACHINES: [Machine; 25] = [
         name: "Silhouette Curio 2",
         languages: &[],
         media_width_mm: None,
+        media_load_mm: None,
         media_length_mm: None,
         speed: None,
         force: None,
@@ -279,4 +329,27 @@ pub static MACHINES: [Machine; 25] = [
         verified: false,
         notes: "Listed by its USB ids only. No program is written for the Curio 2 yet: how it takes its bed's work area, tool height and media thickness is not known.",
     },
+    gcc("gcc-expert-ii-24", "GCC Expert II 24", 600.0),
+    gcc("gcc-expert-ii-24-lx", "GCC Expert II 24 LX", 600.0),
+    gcc("gcc-expert-ii-52", "GCC Expert II 52", 1320.0),
+    gcc("gcc-expert-ii-52-lx", "GCC Expert II 52 LX", 1320.0),
+    gcc("gcc-jaguar-v-61", "GCC Jaguar V 61", 610.0),
+    gcc("gcc-jaguar-v-61-lx", "GCC Jaguar V 61 LX", 610.0),
+    gcc("gcc-jaguar-v-101", "GCC Jaguar V 101", 1016.0),
+    gcc("gcc-jaguar-v-101-lx", "GCC Jaguar V 101 LX", 1016.0),
+    gcc("gcc-jaguar-v-132", "GCC Jaguar V 132", 1320.0),
+    gcc("gcc-jaguar-v-132-lx", "GCC Jaguar V 132 LX", 1320.0),
+    gcc("gcc-jaguar-v-163", "GCC Jaguar V 163", 1627.0),
+    gcc("gcc-jaguar-v-163-lx", "GCC Jaguar V 163 LX", 1627.0),
+    gcc("gcc-jaguar-v-183-lx", "GCC Jaguar V 183 LX", 1830.0),
+    gcc("gcc-jaguar-vi-61", "GCC Jaguar VI 61", 618.0),
+    gcc("gcc-jaguar-vi-101", "GCC Jaguar VI 101", 1018.0),
+    gcc("gcc-jaguar-vi-137", "GCC Jaguar VI 137", 1380.0),
+    gcc("gcc-jaguar-vi-163", "GCC Jaguar VI 163", 1633.0),
+    gcc("gcc-jaguar-vi-183", "GCC Jaguar VI 183", 1838.0),
+    gcc("gcc-rx-ii-61", "GCC RX II 61", 610.0),
+    // The product page's table gives 1010 mm and GCC's catalog 1016 mm: the narrower is kept.
+    gcc("gcc-rx-ii-101s", "GCC RX II 101S", 1010.0),
+    gcc("gcc-rx-ii-132s", "GCC RX II 132S", 1320.0),
+    gcc("gcc-rx-ii-183s", "GCC RX II 183S", 1830.0),
 ];
