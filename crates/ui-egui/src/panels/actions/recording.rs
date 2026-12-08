@@ -156,6 +156,102 @@ pub(crate) fn after_recorded_command(app: &mut VectorcraftApp, r: Result<Value, 
     r
 }
 
+/// The step of a file the app writes itself for an engine command (Save, Save As, Save a Copy,
+/// Save as Template, Export As, Save as PDF, Export Selection and the other exports that write
+/// through a save panel or an options dialog), made once its path and options are known and
+/// journaled once the file is written ([`WrittenStep::journal`]).
+pub(crate) struct WrittenStep {
+    id: String,
+    params: Value,
+    /// The journal entry the recording in progress started at when the step was made, if any.
+    recording: Option<usize>,
+    /// The journal's length when the bytes or artwork were prepared before the save panel opened
+    /// (`made_at` in [`WrittenStep::new`]).
+    made_at: Option<usize>,
+    /// Whether the write was given a PDF password, which an action does not keep.
+    has_password: bool,
+}
+
+/// The status when a save or export given a PDF password is written but not recorded.
+pub(super) const PASSWORD_NOT_RECORDED: &str = "The file was written but is not a step of the action: an action does not keep PDF passwords";
+
+/// The status when bytes made before the save panel opened are written after the document changed.
+pub(super) const CHANGED_NOT_RECORDED: &str =
+    "The file was written but is not a step of the action: the document changed while its save panel was open";
+
+/// The PDF passwords a save or an export may be given, in its `security` settings.
+const PDF_PASSWORDS: [&str; 2] = ["openPassword", "permissionsPassword"];
+
+/// Takes the PDF passwords out of `v` and the objects in it → whether one that is not empty was there.
+fn remove_pdf_passwords(v: &mut Value) -> bool {
+    let mut found = false;
+    match v {
+        Value::Object(m) => {
+            for key in PDF_PASSWORDS {
+                found |= m.remove(key).is_some_and(|p| p.as_str().is_none_or(|p| !p.is_empty()));
+            }
+            for v in m.values_mut() {
+                found |= remove_pdf_passwords(v);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                found |= remove_pdf_passwords(v);
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+impl WrittenStep {
+    /// The step for engine command `id` with `params`, the file's `path` among them, before the
+    /// file is written. `acknowledgeLoss` is left out, so a played step that would write over a file
+    /// whose reading left things out is refused, and so are PDF passwords. `made_at` is the journal's
+    /// length when the exported bytes or artwork were prepared, if before the save panel opened.
+    /// Err, and the file is not to be written, when the recording in progress would keep a step
+    /// that does not fit in its action ([`recording_room`]).
+    pub(crate) fn new(app: &mut VectorcraftApp, id: &str, mut params: Value, made_at: Option<usize>) -> Result<Self, String> {
+        if !params.is_object() {
+            params = json!({});
+        }
+        if let Some(o) = params.as_object_mut() {
+            o.remove("acknowledgeLoss");
+        }
+        let has_password = remove_pdf_passwords(&mut params);
+        let recording = app.ui.recording.as_ref().map(|(_, _, start)| *start);
+        let changed = made_at.is_some_and(|len| len != app.session.journal.len());
+        if recording.is_some() && !has_password && !changed {
+            recording_room(app, id, &params)?;
+        }
+        Ok(Self { id: id.to_string(), params, recording, made_at, has_password })
+    }
+
+    /// Once the file is written: journals the step, so an action recording it writes the file again
+    /// when it plays and Batch can point it at its destination folder
+    /// ([`vectorcraft_engine::Session::journal_written`]). A save or an export that was canceled,
+    /// refused or failed writes nothing and is not journaled. A write that a recording did not see
+    /// start, or that started in another recording, is not journaled either. A write given a PDF
+    /// password, or of bytes made before the journal changed (`made_at` in [`WrittenStep::new`]), is not
+    /// journaled, and while an action records the status bar says why. The recording's limits are
+    /// checked as for a dialog's commit ([`after_journaled_edit`]).
+    pub(crate) fn journal(self, app: &mut VectorcraftApp) {
+        if app.ui.recording.as_ref().map(|(_, _, start)| *start) != self.recording {
+            return;
+        }
+        let changed = self.made_at.is_some_and(|len| len != app.session.journal.len());
+        if self.has_password || changed {
+            if self.recording.is_some() {
+                app.status(if self.has_password { PASSWORD_NOT_RECORDED } else { CHANGED_NOT_RECORDED });
+            }
+            return;
+        }
+        if app.session.journal_written(&self.id, &self.params) {
+            after_journaled_edit(app);
+        }
+    }
+}
+
 /// After an edit that journals without [`before_recorded_command`]'s check (a script run's
 /// commands, a tool's or a panel's edit, a dialog's commit): when the journal changed since the
 /// last check and the steps that the recording in progress keeps no longer fit in its action

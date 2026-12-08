@@ -6835,6 +6835,25 @@ already walks Image Trace. Short agent entry points:
   `ui.action.stop` keeps the steps that fit. A stop that playback reaches
   then is not recorded, and the status bar shows the reason. `ui.action.stop` leaves out any recorded steps still past
   either limit and shows which one in the status bar.
+  A save or an export that the app writes through its save panel or an options dialog is recorded once the file is
+  written, as the engine command it stands for with the params it ran with, the picked `path` and the chosen options
+  among them: File › Save as `document.save`, Save As, Save a Copy and Save as Template as `file.saveAs`,
+  `file.saveCopy` and `file.saveAsTemplate`, Export As and the PNG and SVG exports as `document.export` with its
+  `format`, an export of the selection as `document.exportSelection`, and Save as PDF, Save for Office Documents, Text
+  Export, Export Cut File and a print to a file as the command that made their bytes. A save or export whose panel or
+  options dialog is canceled, that is refused, or whose write fails is not recorded, and neither is a download on the
+  web. A Save of the document's own file in its own format records no `path`, so the step saves the document it plays
+  on (a document converted from an older version or restored by Data Recovery keeps the `path`). A save that keeps its
+  `path` records the format it resolved when none was given, and an SVG export to a `.svgz` name records the `svgz`
+  format it wrote. The recorded step leaves out `acknowledgeLoss`.
+  Three kinds of write are written and not recorded, and the status bar says why: a save or export given a PDF password
+  (`openPassword` or `permissionsPassword`); an export whose bytes or artwork were made before its save panel opened,
+  when the journal changed while the panel was open; and an export of the selection that also writes an image map or
+  linked images. These writes do not check the recording's limits. While an action records, Background Save and
+  Background Export do not apply: the file is written before the command returns, so its step comes before the edits
+  that follow it. A save or export whose step would not fit in the action is an error with the reason and writes
+  nothing. Playing the action writes the file again. In `action.batch`, `overrideSave` points the Save and Save As
+  steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,
   `color` its Button Mode color and `automaticAlignTo` how its Align steps play, as `ui.action.new` takes them; a param

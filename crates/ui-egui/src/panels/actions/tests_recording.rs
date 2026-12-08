@@ -205,3 +205,376 @@ fn an_action_records_a_message_and_shows_it_again_when_played() {
     assert_eq!(app.session.take_toasts(), vec![Toast::new("Step done", Level::Success)]);
     assert_eq!(undo_steps(&app), undo, "a message adds no undo step");
 }
+
+/// A folder of its own for one test's files, empty.
+fn scratch_folder(test: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("vectorcraft-actions-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// `app` writing and reading files on disk, as the desktop app does, also from a background save
+/// or export.
+fn with_disk(mut app: VectorcraftApp) -> VectorcraftApp {
+    app.services.write = Some(Box::new(|path: &str, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.services.write_shared = Some(std::sync::Arc::new(|path: &str, bytes: &[u8]| std::fs::write(path, bytes).map_err(|e| e.to_string())));
+    app.services.read = Some(Box::new(|path: &str| std::fs::read(path).map_err(|e| e.to_string())));
+    app
+}
+
+/// The steps of the action the last recording made, the set's last action.
+fn recorded_steps(app: &VectorcraftApp) -> Vec<ActionStep> {
+    set_actions(app, 0).pop().map(|a| a.steps).unwrap_or_default()
+}
+
+/// Save As, Save a Copy and Save given while an action records are its steps, as the engine
+/// commands they stand for with their paths (none for a Save of the document's own file), in the
+/// order they were given, also with Background Save on, and playing the action writes the files
+/// again.
+#[test]
+fn saves_while_recording_are_steps_that_write_the_files_again() {
+    let dir = scratch_folder("saves");
+    let (poster, copy) = (dir.join("Poster.vectorcraft"), dir.join("Copy.vectorcraft"));
+    let (poster, copy) = (poster.to_string_lossy().into_owned(), copy.to_string_lossy().into_owned());
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_save = true;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": poster})).unwrap();
+    app.run("file.saveCopy", json!({"path": copy})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    // A Save that automation asks for resolves the document's own file as its path.
+    app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.ui.answering_control = true;
+    app.run("file.save", json!({})).unwrap();
+    app.ui.answering_control = false;
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let ids: Vec<String> = recorded_steps(&app).iter().map(|s| s.command.clone()).collect();
+    assert_eq!(ids, ["file.saveAs", "file.saveCopy", "shape.rectangle", "document.save", "shape.rectangle", "document.save"]);
+    let steps = recorded_steps(&app);
+    assert_eq!((&steps[0].params["path"], &steps[1].params["path"]), (&json!(poster), &json!(copy)));
+    for save in [&steps[3], &steps[5]] {
+        assert_eq!(save.params.get("path"), None, "a Save of the document's own file saves the document it plays on");
+    }
+    for file in [&poster, &copy] {
+        std::fs::remove_file(file).unwrap();
+    }
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let last = set_actions(&app, 0).len() - 1;
+    play(&mut app, 0, last).unwrap();
+    assert!(std::path::Path::new(&poster).is_file() && std::path::Path::new(&copy).is_file(), "playing the action writes both files");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Export As, the PNG export, Save as PDF and Export Selection given while an action records are
+/// steps that name their files and the formats they wrote, in the order they were given, also with
+/// Background Export on, and playing the action writes the files again.
+#[test]
+fn exports_while_recording_are_steps_that_write_the_files_again() {
+    let dir = scratch_folder("exports");
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (svg, png, pdf, sel) = (file("Art.svgz"), file("Art.png"), file("Art.pdf"), file("Selection.png"));
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_export = true;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.exportAs", json!({"path": svg, "format": "svg"})).unwrap();
+    app.run("file.export.png", json!({"path": png, "ppi": 72})).unwrap();
+    app.run("file.export.pdf", json!({"path": pdf})).unwrap();
+    app.run("document.exportSelection", json!({"path": sel, "format": "png"})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps: Vec<(String, Value, Value)> =
+        recorded_steps(&app).into_iter().map(|s| (s.command, s.params["path"].clone(), s.params["format"].clone())).collect();
+    assert_eq!(
+        steps,
+        [
+            ("document.export".to_string(), json!(svg), json!("svgz")),
+            ("document.export".into(), json!(png), json!("png")),
+            ("document.exportPdf".into(), json!(pdf), Value::Null),
+            ("document.exportSelection".into(), json!(sel), json!("png")),
+        ]
+    );
+    assert_eq!(recorded_steps(&app)[1].params["ppi"], json!(72), "the step keeps the export's options");
+    for f in [&svg, &png, &pdf, &sel] {
+        std::fs::remove_file(f).unwrap();
+    }
+    let last = set_actions(&app, 0).len() - 1;
+    play(&mut app, 0, last).unwrap();
+    for f in [&svg, &png, &pdf, &sel] {
+        assert!(std::path::Path::new(f).is_file(), "playing the action writes {f}");
+    }
+    assert!(std::fs::read(&svg).unwrap().starts_with(&[0x1f, 0x8b]), "the played step writes the SVG compressed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recorded Save As and PNG export played by Batch with Override Save and Override Export write
+/// each source file's copy and image into the destination folder, under the source file's name.
+#[test]
+fn recorded_saves_and_exports_play_in_batch_into_the_destination_folder() {
+    let dir = scratch_folder("batch");
+    let (src, dest) = (dir.join("src"), dir.join("dest"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": src.join("One.vectorcraft").to_string_lossy()})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": file("Recorded.vectorcraft")})).unwrap();
+    app.run("file.export.png", json!({"path": file("Recorded.png"), "ppi": 72})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let commands: Vec<Value> = recorded_steps(&app).into_iter().map(|s| json!({"command": s.command, "params": s.params})).collect();
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    let r = app
+        .session
+        .execute(
+            "action.batch",
+            &json!({
+                "folder": src.to_string_lossy(),
+                "destination": "none",
+                "destinationFolder": dest.to_string_lossy(),
+                "overrideSave": true,
+                "overrideExport": true,
+                "commands": commands
+            }),
+        )
+        .unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    let mut written: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    written.sort();
+    assert_eq!(written, ["One.png", "One.vectorcraft"], "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A save or a Save as PDF whose save panel is canceled while an action records writes nothing
+/// and is not a step; one whose panel is answered is a step with the picked path.
+#[test]
+fn a_save_panel_records_only_the_file_it_picks() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.saveCopy", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})).unwrap();
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert_eq!(app.run("file.saveCopy", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.answer_saved("/docs/Picked.vectorcraft", None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), ["file.saveCopy"], "the canceled panels are no steps");
+    assert_eq!(steps[0].params["path"], json!("/docs/Picked.vectorcraft"));
+}
+
+/// A Save As whose save options dialog follows the save panel records the options chosen there
+/// with the picked path, once the file is written.
+#[test]
+fn a_save_as_records_the_options_its_dialog_chose() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.saveAs", json!({})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.answer_saved("/docs/Picked.vectorcraft", None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(recorded_steps_now(&app).is_empty(), "nothing is written while the options dialog is open");
+    let options =
+        crate::tests::picks::open_dialogs(&app).into_iter().rfind(|d| d.key.as_deref() == Some("saveOptions")).expect("the save options follow");
+    crate::tests::picks::answer_dialog(&mut app, options.id, &[], true);
+    crate::tests::picks::poll(&mut app, &ctx);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), ["file.saveAs"]);
+    assert_eq!(steps[0].params["path"], json!("/docs/Picked.vectorcraft"));
+    assert!(steps[0].params.get("options").is_some_and(Value::is_object), "the dialog's options are in the step: {}", steps[0].params);
+}
+
+/// A save or an export recorded as the 10,001st step of an action writes nothing, and its
+/// error and the status bar name the limit; the recording goes on.
+#[test]
+fn a_save_or_export_past_the_step_limit_writes_nothing() {
+    let dir = scratch_folder("limit");
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 0..files::MAX_ACTION_STEPS {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    let journal = app.session.journal.len();
+    let limit = "the action already has 10,000 steps";
+    for (id, name) in [("file.saveAs", "Poster.vectorcraft"), ("file.exportAs", "Art.svg"), ("file.export.pdf", "Art.pdf")] {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        assert_eq!(app.run(id, json!({"path": path})).unwrap_err(), limit, "{id}");
+        assert!(!std::path::Path::new(&path).exists(), "{id} writes nothing");
+        assert_eq!((app.session.journal.len(), app.ui.status.as_str()), (journal, limit), "{id}");
+    }
+    assert!(app.ui.recording.is_some(), "the recording goes on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Save as PDF given a password while an action records writes the file, is not a step (an
+/// action file would hold the password, and a step without it would write an unprotected PDF),
+/// and the status bar says why.
+#[test]
+fn a_pdf_with_a_password_is_written_but_not_recorded() {
+    let dir = scratch_folder("password");
+    let pdf = dir.join("Locked.pdf").to_string_lossy().into_owned();
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.export.pdf", json!({"path": pdf, "security": {"openPassword": "secret"}})).unwrap();
+    assert!(std::path::Path::new(&pdf).is_file(), "the PDF is written");
+    assert_eq!(app.ui.status, recording::PASSWORD_NOT_RECORDED);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(recorded_steps(&app).is_empty(), "{:?}", recorded_steps(&app));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bytes made before the save panel opened are written once a file is picked, but are not a step
+/// when the document changed while the panel was open: the played step would export the changed
+/// document. The status bar says why.
+#[test]
+fn an_export_whose_document_changed_while_its_panel_was_open_is_not_recorded() {
+    stale_exports("stale", false);
+}
+
+/// An export whose step is left out because the document changed while its save panel was open
+/// is written even when that change filled the action's last free step.
+#[test]
+fn a_stale_export_is_written_when_an_edit_fills_the_last_recording_slot() {
+    stale_exports("stale-full", true);
+}
+
+/// Save as PDF while an action records, with an edit made while its save panel is open (with
+/// `full`, into the action's last free step): the file the panel picks is written, it is not a
+/// step, and the status bar says why.
+fn stale_exports(test: &str, full: bool) {
+    let dir = scratch_folder(test);
+    let path = dir.join("Art.pdf").to_string_lossy().into_owned();
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let mut app = with_disk(app);
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    if full {
+        for _ in 0..files::MAX_ACTION_STEPS - 1 {
+            app.session.journal.push(("object.group".to_string(), json!({})));
+        }
+    }
+    app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let journal = app.session.journal.len();
+    picker.answer_saved(&path, None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(std::path::Path::new(&path).is_file(), "the PDF made before the edit is written");
+    assert_eq!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+    assert_eq!(app.session.journal.len(), journal, "the export is not journaled");
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    if !full {
+        let ids: Vec<String> = recorded_steps(&app).into_iter().map(|s| s.command).collect();
+        assert_eq!(ids, ["shape.rectangle"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Export Selection that writes an image map beside its image writes both files and is not a
+/// step, since a played `document.exportSelection` writes one file; the status bar says why.
+#[test]
+fn a_selection_export_with_an_image_map_is_written_but_not_recorded() {
+    let dir = scratch_folder("selection-map");
+    let jpg = dir.join("Selection.jpg").to_string_lossy().into_owned();
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("attributes.set", json!({"url": "https://example.com/", "imageMap": "rectangle"})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.exportAs", json!({"path": jpg, "format": "jpg", "exportSelection": true, "imageMap": "client"})).unwrap();
+    assert!(std::path::Path::new(&jpg).is_file());
+    assert!(dir.join("Selection.html").is_file());
+    assert_eq!(app.ui.status, crate::io::export::SIDECARS_NOT_RECORDED);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(recorded_steps(&app).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Save As to a name without a known extension and without a `format` records the format the
+/// save resolved and wrote, so playing it on another document writes that format again.
+#[test]
+fn a_save_without_a_recognized_extension_records_its_resolved_format() {
+    let dir = scratch_folder("resolved-format");
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let path = file("Copy.unknown");
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": file("Original.svg"), "format": "svg", "svg": {"decimals": 3}})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": path, "svg": {"decimals": 3}})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps[0].params["format"], json!("vectorcraft"), "{}", steps[0].params);
+    assert_eq!(steps[0].params["path"], json!(path));
+    let written = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let last = set_actions(&app, 0).len() - 1;
+    play(&mut app, 0, last).unwrap();
+    let played = std::fs::read(&path).unwrap();
+    assert_eq!(played.get(..4), written.get(..4), "playback writes the format the save wrote");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Save to the document's own file in another format keeps its path in the step: a Save without
+/// a path in that format would not write the file when played.
+#[test]
+fn a_save_to_its_own_file_in_another_format_keeps_the_path() {
+    let dir = scratch_folder("own-format");
+    let poster = dir.join("Poster.vectorcraft").to_string_lossy().into_owned();
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": poster})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.save", json!({"path": poster, "format": "vectorcraft"})).unwrap();
+    app.run("file.save", json!({"path": poster, "format": "svg"})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), ["document.save", "document.save"]);
+    assert_eq!(steps[0].params.get("path"), None, "its own format saves the document it plays on");
+    assert_eq!(steps[1].params["path"], json!(poster), "another format keeps the path");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Save to the document's own file without a `format` compares the format the save resolves
+/// from the name with the document's own before it leaves the path out of the step.
+#[test]
+fn a_save_to_its_own_file_resolves_the_extension_before_removing_the_path() {
+    let dir = scratch_folder("own-extension");
+    let poster = dir.join("Poster.vectorcraft").to_string_lossy().into_owned();
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": poster, "format": "svg", "svg": {"decimals": 3}})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.save", json!({"path": poster})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps[0].params["path"], json!(poster));
+    assert_eq!(steps[0].params["format"], json!("vectorcraft"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The steps the recording in progress has journaled so far.
+fn recorded_steps_now(app: &VectorcraftApp) -> Vec<(String, Value)> {
+    recording::recording_start(app).map(|start| app.session.journal_for_action(start)).unwrap_or_default()
+}

@@ -93,7 +93,8 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
-    let export = Export { f, selection, params: params.clone(), doc, own_title, uid };
+    let made_at = app.session.journal.len();
+    let export = Export { f, selection, params: params.clone(), doc, own_title, uid, made_at };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
 }
 
@@ -105,12 +106,13 @@ struct Export {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     own_title: bool,
     uid: u64,
+    made_at: usize,
 }
 
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, doc, own_title, uid } = export;
+    let Export { f, selection, params, doc, own_title, uid, made_at } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -159,10 +161,20 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let rerun = with_path(&again, &path);
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
+    let recording = app.ui.recording.as_ref().map(|(_, _, start)| *start);
+    let encoded = if selection && recording.is_some() && !is_web(app) {
+        Some(progress::scope(&reporting, || fileio::encode_all(&doc, f.id, &params)).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let sidecars = encoded.as_ref().is_some_and(|enc| enc.files.len() > 1 || !enc.linked.is_empty() || !enc.maps.is_empty());
     let work = move |write: Writer| {
         progress::scope(&reporting, || {
             cancel::check().map_err(|e| e.to_string())?;
-            let enc = fileio::encode_all(&doc, f.id, &params).map_err(|e| e.to_string())?;
+            let enc = match encoded {
+                Some(enc) => enc,
+                None => fileio::encode_all(&doc, f.id, &params).map_err(|e| e.to_string())?,
+            };
             cancel::check().map_err(|e| e.to_string())?;
             let replaced = replaced_files(exists.as_ref(), &path, &allowed, enc.named(&doc, &path).iter().map(|(p, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -182,8 +194,29 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             Ok(out)
         })
     };
-    let enabled = app.session.prefs.background_export;
+    // While an action records, the files are written before the command returns, so its step comes
+    // before the edits that follow it, from the document it wrote.
+    let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
     let failed = target.clone();
+    // The step an action records once the files are written: the engine command with the options
+    // the export ran with, the format it wrote (an SVG given a .svgz name is compressed) and its
+    // file. A download on the web writes no file that a played step could write again.
+    let recorded = if is_web(app) || sidecars {
+        None
+    } else {
+        let mut step = rerun.clone();
+        if let Some(o) = step.as_object_mut() {
+            o.remove(EXPORT_SELECTION);
+            o.insert("format".into(), json!(f.id));
+        }
+        match crate::panels::actions::WrittenStep::new(app, cmd, step, Some(made_at)) {
+            Ok(step) => Some(step),
+            Err(e) => {
+                app.status(e.clone());
+                return Err(e);
+            }
+        }
+    };
     let mut r = background::run_with_progress(app, enabled, label, None, Some(progress), work, move |app, r| {
         // A file written before the Cancel arrived is reported as written.
         if r.is_err() && asked.cancelled() {
@@ -209,6 +242,12 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             view_file(app, path);
         }
         show_with_notes(app, status, warnings);
+        // After the status: a recording whose steps no longer fit names its limit there.
+        if let Some(step) = recorded {
+            step.journal(app);
+        } else if sidecars && app.ui.recording.as_ref().map(|(_, _, start)| *start) == recording {
+            app.status(SIDECARS_NOT_RECORDED);
+        }
         Ok(r)
     })?;
     if r.get("path").is_none() {
@@ -274,6 +313,33 @@ pub(crate) fn take_output(v: &mut Value) -> Result<Vec<u8>, String> {
         _ => None,
     };
     bytes.ok_or_else(|| "no data".into())
+}
+
+/// The status when an Export Selection that writes more than its one file (an image map, linked
+/// images) is written but not recorded: a played `document.exportSelection` writes one file.
+pub(crate) const SIDECARS_NOT_RECORDED: &str =
+    "The files were written but are not a step of the action: a played Export Selection writes only one file";
+
+/// The step of command `id`, run from journal entry `at` on for bytes whose file is not known yet:
+/// its journal entry is taken back, to be journaled with that file once written
+/// ([`written_step`]), and not at all when the save panel is canceled or the write fails, nor for a
+/// download on the web → its id, params and the journal's length once taken back.
+pub(crate) fn take_back_step(app: &mut VectorcraftApp, at: usize, id: &str) -> Option<(String, Value, usize)> {
+    let params = app.session.take_back_journaled(at, id)?;
+    (!is_web(app)).then(|| (id.to_string(), params, app.session.journal.len()))
+}
+
+/// The step that [`take_back_step`] took back, given the `path` its bytes are written to; Err, and
+/// the file is not to be written, when it does not fit in the action that records.
+pub(crate) fn written_step(
+    app: &mut VectorcraftApp,
+    taken: Option<&(String, Value, usize)>,
+    path: &str,
+) -> Result<Option<crate::panels::actions::WrittenStep>, String> {
+    match taken {
+        Some((id, step, len)) => Ok(Some(crate::panels::actions::WrittenStep::new(app, id, with_path(step, path), Some(*len))?)),
+        None => Ok(None),
+    }
 }
 
 /// The file an Export Selection writes, picked in a save panel (the web: the suggested name): a
@@ -352,16 +418,25 @@ fn write_output(
 ) -> Result<Value, String> {
     // The document the bytes are made from: the save panel can answer after another one is active.
     let uid = app.session.active().map(|st| st.uid);
+    let at = app.session.journal.len();
     let mut v = app.session.execute(id, &params).map_err(|e| e.to_string())?;
     // `file.print` past its `maxPages` composes nothing: its `{pages, format}` is the answer and no
     // file is written.
     if params.get("maxPages").is_some() && v.get("dataBase64").is_none() {
         return Ok(v);
     }
+    // The command was journaled without the file its bytes go to.
+    let recorded = take_back_step(app, at, id);
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
+        let step = written_step(app, recorded.as_ref(), &path)?;
         write_reporting(app, &path, &bytes)?;
-        then(app, path, v)
+        let r = then(app, path, v);
+        // After the status `then` sets: a recording whose steps no longer fit names its limit there.
+        if let Some(step) = step {
+            step.journal(app);
+        }
+        r
     };
     match path {
         Some(p) => write(app, p),
@@ -394,14 +469,21 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     }
     let view = params.get("viewAfterSaving").and_then(Value::as_bool).unwrap_or(false);
     let given = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
+    let at = app.session.journal.len();
     let mut v = app.session.execute("document.exportPdf", &params).map_err(|e| e.to_string())?;
+    // Journaled again with its file once written, as [`write_output`] does.
+    let recorded = take_back_step(app, at, "document.exportPdf");
     let bytes = take_output(&mut v)?;
     let finish = move |app: &mut VectorcraftApp, path: String| {
+        let step = written_step(app, recorded.as_ref(), &path)?;
         write_reporting(app, &path, &bytes)?;
         if view {
             view_file(app, &path);
         }
         report_saved(app, &path, &v);
+        if let Some(step) = step {
+            step.journal(app);
+        }
         v["path"] = Value::String(path);
         Ok(v)
     };
