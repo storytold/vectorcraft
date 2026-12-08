@@ -655,7 +655,10 @@ holds it; `__canSteps` says whether `steps` is, which also needs
 `gradient: "objects"`. `ui.dialog.confirm` runs `object.expand` with them as
 one undo step. While the selection has an appearance Expand Appearance expands (effects, several fills or strokes, a
 brush: `object.expand.info`'s `appearance`), the menu item is dimmed with a tooltip to use Object → Expand Appearance
-first, and `ui.expandDialog` refuses with that message (#3089).
+first, and `ui.expandDialog` refuses with that message (#3089). While none of `object`, `fill` and `stroke` has
+anything to expand (`object.expand.info` reports all three false, as for a path with a solid fill and no stroke), the
+menu item is dimmed and `ui.expandDialog` refuses with `Expand: nothing to expand`, the error `object.expand` gives
+(#11253).
 These `__can*` fields update when the dialog next draws, so read them with `ui.inspect` after the next frame,
 not from the reply to `ui.dialog.set`.
 
