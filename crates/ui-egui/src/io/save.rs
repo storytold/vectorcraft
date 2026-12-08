@@ -25,6 +25,7 @@ use super::{
     background, dialogs, fileio, json, progress, svg_options,
 };
 use crate::file_asks::{self, Owner};
+use crate::panels::actions::WriteSnapshot;
 
 /// What runs once a save is written, failed or cancelled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -138,6 +139,8 @@ pub(crate) struct Saves {
     pub(crate) written_beside: HashMap<u64, Vec<String>>,
     /// The files the OK of the replace question allows the save it runs again to replace.
     pub(crate) replace_files_ok: Vec<String>,
+    /// The original snapshot for the export command a confirmation runs again.
+    pub(super) export_retry: Option<WriteSnapshot>,
     #[cfg(not(target_arch = "wasm32"))]
     done: HashMap<u64, SaveDone>,
 }
@@ -167,6 +170,7 @@ impl Saves {
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
+            export_retry: None,
             #[cfg(not(target_arch = "wasm32"))]
             done: HashMap::new(),
         }
@@ -1390,17 +1394,28 @@ fn acknowledged(p: &Value) -> Value {
 /// out (hidden text, art or layers VectorCraft can't read yet): asks first, and OK runs `command`
 /// with `params` and `acknowledgeLoss` → `{pending}` while it asks, `None` when nothing is lost.
 pub(crate) fn ask_before_losing(app: &mut VectorcraftApp, path: &str, command: &str, params: &Value) -> Option<Value> {
+    ask_before_losing_with(app, path, params, |app, message, detail, mut params| {
+        if command != "file.save" {
+            params["path"] = json!(path);
+        }
+        dialogs::confirm::ask_in_document(app, message, detail, command, params);
+    })
+}
+
+/// Ask before overwriting a file that opened with losses, passing the acknowledged params to the prompt.
+pub(super) fn ask_before_losing_with(
+    app: &mut VectorcraftApp,
+    path: &str,
+    params: &Value,
+    ask: impl FnOnce(&mut VectorcraftApp, &str, &str, Value),
+) -> Option<Value> {
     let st = app.session.active()?;
     let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
     // The question's Cancel has no step of the flow to answer: the OK runs the command again.
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(st.uid);
     let (message, detail) = losing_question(path, &what);
-    let mut params = acknowledged(params);
-    if command != "file.save" {
-        params["path"] = json!(path);
-    }
-    dialogs::confirm::ask_in_document(app, &message, &detail, command, params);
+    ask(app, &message, &detail, acknowledged(params));
     Some(json!({ "pending": dialogs::confirm::KIND }))
 }
 
@@ -1602,6 +1617,9 @@ fn write_plan(
         let in_place = id == "document.save"
             && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path.as_deref() == Some(path) && st.format == format);
         let mut params = json!({"path": path, "format": format, "options": job.plan().options});
+        if !in_place && job.plan().options.is_empty() {
+            params["useRememberedOptions"] = json!(false);
+        }
         if let Some(modified) = again.1.get("modified") {
             params["modified"] = modified.clone();
         }

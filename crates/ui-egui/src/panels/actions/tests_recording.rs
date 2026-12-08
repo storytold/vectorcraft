@@ -320,6 +320,8 @@ fn recorded_saves_and_exports_play_in_batch_into_the_destination_folder() {
     std::fs::create_dir_all(&dest).unwrap();
     let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let mut app = with_disk(app_with_sets());
+    // The source file is on disk before the batch reads the folder.
+    app.session.prefs.background_save = false;
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("file.saveAs", json!({"path": src.join("One.vectorcraft").to_string_lossy()})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
@@ -564,6 +566,88 @@ fn a_pending_pdf_export_does_not_join_the_next_recording() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An export waiting for permission to replace artboard files keeps its recording and journal marker.
+#[test]
+fn an_artboard_export_confirmation_keeps_its_recording_snapshot() {
+    for next_recording in [false, true] {
+        let mut app = crate::testing::windowed(app_with_sets());
+        let files = with_files(&mut app, "");
+        app.session.prefs.background_export = false;
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| p == "/tmp/Art-B.png"));
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "B"})).unwrap();
+        app.run(START_RECORDING, json!({})).unwrap();
+        let r = app.run("file.exportAs", json!({"path": "/tmp/Art.png", "useArtboards": true})).unwrap();
+        let key = crate::dialogs::confirm::REPLACE_FILES;
+        assert_eq!(r["pending"], key);
+        assert!(files.borrow().is_empty());
+        let dialog = crate::tests::picks::open_dialogs(&app).into_iter().find(|d| d.key.as_deref() == Some(key)).unwrap();
+        if next_recording {
+            app.run(STOP_RECORDING, json!({})).unwrap();
+            app.run(START_RECORDING, json!({})).unwrap();
+        } else {
+            app.run("shape.rectangle", json!({"x": 210, "y": 10, "width": 20, "height": 20})).unwrap();
+        }
+        let steps = recorded_steps_now(&app);
+        crate::tests::picks::answer_dialog(&mut app, dialog.id, &[], true);
+        assert!(files.borrow().contains_key("/tmp/Art-B.png"), "approval writes the artboard file");
+        assert_eq!(recorded_steps_now(&app), steps);
+        if !next_recording {
+            assert_eq!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+        }
+    }
+}
+
+/// Canceling another PDF export after it encodes its bytes preserves the first export's step.
+#[test]
+fn a_pending_pdf_export_is_recorded_after_another_export_is_canceled() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().unwrap();
+    let files = with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 0..2 {
+        assert_eq!(app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})).unwrap(), json!({"pending": "fileDialog"}));
+    }
+    picker.cancel();
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(recorded_steps_now(&app).is_empty());
+    picker.answer_saved("/tmp/First.pdf", None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(files.borrow().contains_key("/tmp/First.pdf"));
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].command, "document.exportPdf");
+    assert_eq!(steps[0].params["path"], "/tmp/First.pdf");
+}
+
+/// A PDF export keeps its recording when the destination requires an overwrite warning.
+#[test]
+fn a_pdf_export_overwrite_warning_keeps_its_recording_snapshot() {
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().unwrap();
+    let path = "/tmp/Imported.pdf";
+    let files = with_files(&mut app, "");
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    st.imported_from = Some(path.into());
+    st.import_losses = vec!["hidden type".into()];
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})).unwrap(), json!({"pending": "fileDialog"}));
+    picker.answer_saved(path, None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    let key = crate::dialogs::confirm::KIND;
+    let dialog = crate::tests::picks::open_dialogs(&app).into_iter().find(|d| d.key.as_deref() == Some(key)).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    crate::tests::picks::answer_dialog(&mut app, dialog.id, &[], true);
+    assert!(files.borrow().contains_key(path));
+    assert!(recorded_steps_now(&app).is_empty());
+}
+
 /// Both Export Selection routes record and replay the format written when the request gives null.
 #[test]
 fn a_selection_export_with_a_null_format_records_the_written_format() {
@@ -664,6 +748,65 @@ fn an_in_place_save_plays_on_a_document_saved_in_another_format() {
     assert!(std::fs::read_to_string(&playback).unwrap().contains("<svg"));
     assert_eq!(std::fs::read(&original).unwrap(), before);
     assert_eq!(recorded_steps(&app)[0].params, json!({}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Action playback stops at an in-place Save when the active document has no file to save to.
+#[test]
+fn an_in_place_save_fails_playback_without_a_file_of_its_own() {
+    let dir = scratch_folder("play-without-file");
+    let original = dir.join("Original.vectorcraft");
+    let export = dir.join("Later.png");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_save = false;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": original.to_string_lossy()})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.save", json!({"path": original.to_string_lossy()})).unwrap();
+    app.run("file.export.png", json!({"path": export.to_string_lossy(), "ppi": 72})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    std::fs::remove_file(&export).unwrap();
+    assert_eq!(recorded_steps(&app)[0].params, json!({}));
+    let last = set_actions(&app, 0).len() - 1;
+    for (converted, recovered) in [(false, false), (true, false), (false, true)] {
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        if converted || recovered {
+            let st = app.session.active_mut().unwrap();
+            st.path = Some(original.to_string_lossy().into_owned());
+            st.converted = converted;
+            st.recovered = recovered;
+        }
+        let reply = app.session.execute("document.save", &json!({})).unwrap();
+        assert!(reply.get("path").is_none() && reply["dataBase64"].is_string());
+        assert_eq!(play(&mut app, 0, last).unwrap_err(), "action step 1 (`document.save`) failed: the document has no file of its own to save to");
+        assert!(!export.exists(), "playback stops before the export");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recorded PDF copy made with defaults ignores the PDF options remembered by the playback document.
+#[test]
+fn a_fixed_save_with_default_options_ignores_playback_documents_options() {
+    let dir = scratch_folder("fixed-save-default-options");
+    let copy = dir.join("Copy.pdf");
+    let playback = dir.join("Playback.pdf");
+    let mut app = with_disk(app_with_sets());
+    app.session.prefs.background_save = false;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.saveCopy", json!({"path": copy.to_string_lossy()})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let encrypted = |path: &std::path::Path| {
+        assert!(std::fs::metadata(path).unwrap().len() < 1024 * 1024);
+        std::fs::read(path).unwrap().windows(b"/Encrypt".len()).any(|bytes| bytes == b"/Encrypt")
+    };
+    assert!(!encrypted(&copy));
+    app.run("file.saveAs", json!({"path": playback.to_string_lossy(), "security": {"openPassword": "secret"}})).unwrap();
+    assert!(encrypted(&playback));
+    std::fs::remove_file(&copy).unwrap();
+    let last = set_actions(&app, 0).len() - 1;
+    play(&mut app, 0, last).unwrap();
+    assert!(!encrypted(&copy), "playback writes the copy with the original default security settings");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

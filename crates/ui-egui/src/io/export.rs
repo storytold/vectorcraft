@@ -1,5 +1,5 @@
 use super::save::{
-    ask_before_losing, ask_to_replace_files, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
+    ask_before_losing_with, checks_replaced, export_path, is_web, notes_of, remember_active_artboard, replaced_files, report_saved,
     report_write_error, saved_status, show_with_notes, target_path, target_path_keeping, view_file, with_path, write_encoded, write_named,
     write_reporting,
 };
@@ -62,6 +62,7 @@ pub fn hide_exports(app: &mut VectorcraftApp) -> Value {
 /// Black › Printing / Exporting set to rich black, RGB files draw a CMYK black as RGB black, as in
 /// `document.export`.
 pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<String>, params: &Value) -> Result<Value, String> {
+    let retry = app.saves.export_retry.take();
     // Options given as anything but an object are none: the path and format still reach the
     // encoder (an exporter plug-in is told the file it writes).
     let params = &if params.is_object() { params.clone() } else { json!({}) };
@@ -94,9 +95,26 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
-    let made_at = WriteSnapshot::capture(app);
+    let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     let export = Export { f, selection, params: params.clone(), doc, own_title, uid, made_at };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
+}
+
+/// Runs the export command again with the snapshot from before the confirmation.
+fn retry_export(app: &mut VectorcraftApp, command: &str, params: Value, made_at: WriteSnapshot) -> Result<Value, String> {
+    let previous = app.saves.export_retry.replace(made_at);
+    let result = app.run(command, params);
+    app.saves.export_retry = previous;
+    result
+}
+
+/// Asks before overwriting a file that opened with losses and keeps the export's snapshot through OK.
+fn ask_export_before_losing(app: &mut VectorcraftApp, path: &str, command: &'static str, params: &Value, made_at: WriteSnapshot) -> Option<Value> {
+    ask_before_losing_with(app, path, params, |app, message, detail, params| {
+        let params = with_path(&params, path);
+        let then = Box::new(move |app: &mut VectorcraftApp| retry_export(app, command, params, made_at));
+        crate::dialogs::confirm::ask_in_document_then(app, message, detail, then);
+    })
 }
 
 /// What an [`export`] has made ready before it knows the file.
@@ -123,7 +141,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             o.insert(EXPORT_SELECTION.into(), json!(true));
         }
     }
-    if let Some(r) = ask_before_losing(app, &path, "file.exportAs", &again) {
+    if let Some(r) = ask_export_before_losing(app, &path, "file.exportAs", &again, made_at) {
         return Ok(r);
     }
     // An SVG given a .svgz name is written compressed.
@@ -228,7 +246,14 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         // Nothing written: asked first.
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
-            return Ok(ask_to_replace_files(app, uid, &files, &allowed_before, "file.exportAs", &rerun, asked_access));
+            let (scope, automated) = asked_access;
+            scope.run(|| {
+                crate::file_asks::as_automated(app, automated, |app| {
+                    let then = Box::new(move |app: &mut VectorcraftApp| retry_export(app, "file.exportAs", rerun, made_at));
+                    crate::dialogs::confirm::ask_replace_files_then(app, uid, &files, &allowed_before, then);
+                });
+            });
+            return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
         }
         let what = match r["files"].as_array() {
             Some(files) => format!("{} files", files.len()),
@@ -471,8 +496,10 @@ fn write_output(
 /// out, asks first, for a given path and for one the save panel picked, and runs
 /// `file.export.pdf` again on OK.
 pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, String> {
+    let retry = app.saves.export_retry.take();
+    let before = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
     if let Some(path) = params.get("path").and_then(Value::as_str)
-        && let Some(r) = ask_before_losing(app, path, "file.export.pdf", &params)
+        && let Some(r) = ask_export_before_losing(app, path, "file.export.pdf", &params, before)
     {
         return Ok(r);
     }
@@ -481,7 +508,11 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let at = app.session.journal.len();
     let mut v = app.session.execute("document.exportPdf", &params).map_err(|e| e.to_string())?;
     // This command always writes PDF. The picked file's extension does not select a format.
-    let recorded = take_back_step(app, at, "document.exportPdf", None);
+    let mut recorded = take_back_step(app, at, "document.exportPdf", None);
+    if let (Some(made_at), Some((_, _, snapshot))) = (retry, recorded.as_mut()) {
+        *snapshot = made_at;
+    }
+    let made_at = recorded.as_ref().map_or_else(|| WriteSnapshot::capture(app), |(_, _, snapshot)| *snapshot);
     let bytes = take_output(&mut v)?;
     let finish = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;
@@ -499,7 +530,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     match given {
         Some(p) => finish(app, p),
         None => target_path(app, None, "pdf", move |app, picked| {
-            if let Some(r) = ask_before_losing(app, &picked, "file.export.pdf", &params) {
+            if let Some(r) = ask_export_before_losing(app, &picked, "file.export.pdf", &params, made_at) {
                 return Ok(r);
             }
             finish(app, picked)

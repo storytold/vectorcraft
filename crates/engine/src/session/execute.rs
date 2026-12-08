@@ -462,8 +462,8 @@ impl Session {
     /// entry too → the params it was journaled with, None when it was not taken back.
     pub fn take_back_journaled(&mut self, at: usize, id: &str) -> Option<Value> {
         let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
-        let params = self.journal.get(last).filter(|(entry, _)| entry == id).map(|(_, p)| p.clone())?;
-        self.journal.truncate(last);
+        self.journal.get(last).filter(|(entry, _)| entry == id)?;
+        let (_, params) = self.journal.pop_provisional()?;
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {
                 g.journal.retain(|&(n, _)| n < last);

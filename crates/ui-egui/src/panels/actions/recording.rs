@@ -166,7 +166,7 @@ pub(crate) struct WriteSnapshot {
 }
 
 impl WriteSnapshot {
-    /// Captures the current recording and journal before a save panel can open.
+    /// Captures the current recording and journal before a destination picker or confirmation can open.
     pub(crate) fn capture(app: &VectorcraftApp) -> Self {
         Self { recording: recording_id(app), journal: (app.session.journal.rewrites(), app.session.journal.len()) }
     }
@@ -196,7 +196,7 @@ pub(crate) struct WrittenStep {
     params: Value,
     /// The recording in progress when the step was prepared, if any.
     recording: Option<u64>,
-    /// The snapshot of the journal for an export prepared before the save panel opened.
+    /// The snapshot of the journal when the export was prepared.
     made_at: Option<WriteSnapshot>,
     /// Whether the write was given a PDF password, which an action does not keep.
     has_password: bool,
@@ -205,9 +205,10 @@ pub(crate) struct WrittenStep {
 /// The status when a save or export given a PDF password is written but not recorded.
 pub(super) const PASSWORD_NOT_RECORDED: &str = "The file was written but is not a step of the action: an action does not keep PDF passwords";
 
-/// The status when bytes made before the save panel opened are written after the document changed.
+/// The status when an export prepared before its save panel or replace question opened is written
+/// after the document changed.
 pub(super) const CHANGED_NOT_RECORDED: &str =
-    "The file was written but is not a step of the action: the document changed while its save panel was open";
+    "The file was written but is not a step of the action: the document changed while the export waited for an answer";
 
 /// The PDF passwords a save or an export may be given, in its `security` settings.
 const PDF_PASSWORDS: [&str; 2] = ["openPassword", "permissionsPassword"];
