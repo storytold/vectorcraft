@@ -58,17 +58,22 @@ pub(crate) enum ClipboardRead {
     Later(MakeFlavour),
 }
 
-/// Makes a flavour from bytes read off the clipboard, on any thread; `None` when it can't be made.
-pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Option<Flavour> + Send>;
+/// Makes a flavour from bytes read off the clipboard, on any thread: `Ok(None)` when there is
+/// nothing to paste, and why when what the clipboard holds can't be read (a bitmap that can't be
+/// decoded, an app that never sends its data).
+pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Result<Option<Flavour>, String> + Send>;
 
-/// The platform's form of [`MakeFlavour`].
+/// The platform's form of [`MakeFlavour`] for [`ClipboardBackend::read_later`].
 type LaterFlavor = Box<dyn FnOnce() -> Option<Flavor> + Send>;
+
+/// The platform's form of [`MakeFlavour`] for [`ClipboardBackend::try_read_later`].
+type TryLaterFlavor = craft::platform::clipboard::TryLaterRead;
 
 impl ClipboardRead {
     /// The flavour, made at once when it is work.
-    pub(crate) fn flavour(self) -> Option<Flavour> {
+    pub(crate) fn flavour(self) -> Result<Option<Flavour>, String> {
         match self {
-            Self::Now(f) => Some(f),
+            Self::Now(f) => Ok(Some(f)),
             Self::Later(make) => make(),
         }
     }
@@ -95,23 +100,43 @@ fn bounded(flavour: Flavour, limit: u64) -> Result<Flavor, ClipboardError> {
     Ok(Flavor::new(flavour.mime, flavour.data))
 }
 
-/// The first of `mimes` as `read` reads it, at most `limit` bytes of it.
-fn read_flavor(mimes: &[&str], limit: u64, read: impl FnOnce(&[&'static str]) -> Option<ClipboardRead>) -> Result<Option<Flavor>, ClipboardError> {
-    read(&engine_mimes(mimes)).and_then(ClipboardRead::flavour).map(|f| bounded(f, limit)).transpose()
+/// The first of `mimes` as `read` reads it, at most `limit` bytes of it. `read` gives why the
+/// clipboard can't be read (another app keeps it busy), and so does this.
+fn read_flavor(
+    mimes: &[&str],
+    limit: u64,
+    read: impl FnOnce(&[&'static str]) -> Result<Option<ClipboardRead>, String>,
+) -> Result<Option<Flavor>, ClipboardError> {
+    let Some(read) = read(&engine_mimes(mimes)).map_err(ClipboardError::Other)? else { return Ok(None) };
+    read.flavour().map_err(ClipboardError::Other)?.map(|f| bounded(f, limit)).transpose()
 }
 
-/// [`read_flavor`] with the slow part of the read left in the work that comes back.
+/// [`read_flavor`] with the slow part of the read left in the work that comes back, which gives
+/// the read's error.
+fn try_read_later_flavor(
+    mimes: &[&str],
+    limit: u64,
+    read: impl FnOnce(&[&'static str]) -> Result<Option<ClipboardRead>, String>,
+) -> Result<Option<TryLaterFlavor>, ClipboardError> {
+    let Some(read) = read(&engine_mimes(mimes)).map_err(ClipboardError::Other)? else { return Ok(None) };
+    Ok(Some(Box::new(move || read.flavour().map_err(ClipboardError::Other)?.map(|f| bounded(f, limit)).transpose())))
+}
+
+/// [`try_read_later_flavor`] whose work gives `None` when the read fails.
 fn read_later_flavor(
     mimes: &[&str],
     limit: u64,
-    read: impl FnOnce(&[&'static str]) -> Option<ClipboardRead>,
+    read: impl FnOnce(&[&'static str]) -> Result<Option<ClipboardRead>, String>,
 ) -> Result<Option<LaterFlavor>, ClipboardError> {
-    Ok(read(&engine_mimes(mimes)).map(|read| -> LaterFlavor { Box::new(move || read.flavour().and_then(|f| bounded(f, limit).ok())) }))
+    Ok(try_read_later_flavor(mimes, limit, read)?.map(|work| -> LaterFlavor { Box::new(move || work().ok().flatten()) }))
 }
 
 /// The clipboard's bitmap as RGBA8, at most `limit` bytes of it before it is decoded. Only a PNG is
 /// decoded here: the app takes any other bitmap through [`read_flavor`].
-fn read_image_flavor(limit: u64, read: impl FnOnce(&[&'static str]) -> Option<ClipboardRead>) -> Result<Option<ClipboardImage>, ClipboardError> {
+fn read_image_flavor(
+    limit: u64,
+    read: impl FnOnce(&[&'static str]) -> Result<Option<ClipboardRead>, String>,
+) -> Result<Option<ClipboardImage>, ClipboardError> {
     let Some(flavor) = read_flavor(&[BITMAP], limit, read)? else { return Ok(None) };
     let Some(img) = decode_png(&flavor.data) else { return Ok(None) };
     let (width, height) = (img.width(), img.height());
@@ -456,8 +481,8 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
-        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
-        read_later_flavor, utf8_most, windows_formats,
+        SVG, TEXT, TryLaterFlavor, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor,
+        read_image_flavor, read_later_flavor, try_read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -493,14 +518,21 @@ mod win {
 
     impl Clipboard {
         /// A device-independent bitmap is copied off the clipboard here and decoded and encoded
-        /// as PNG by the work that comes back.
-        fn read_deferred(&mut self, mimes: &[&'static str]) -> Option<ClipboardRead> {
+        /// as PNG by the work that comes back. An error when the clipboard can't be opened (another
+        /// app keeps it open) or a bitmap it holds is over [`MAX_BYTES`].
+        fn read_deferred(&mut self, mimes: &[&'static str]) -> Result<Option<ClipboardRead>, String> {
             let files = file_paths()?;
             // The files are read with the clipboard closed again, not keeping other apps waiting.
-            copied_file(files, mimes).map(ClipboardRead::Now).or_else(|| {
-                let _open = clipboard_win::Clipboard::new_attempts(10).ok()?;
-                mimes.iter().find_map(|m| read_one(m))
-            })
+            if let Some(f) = copied_file(files, mimes) {
+                return Ok(Some(ClipboardRead::Now(f)));
+            }
+            let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| format!("the clipboard can't be opened: {e}"))?;
+            for m in mimes {
+                if let Some(read) = read_one(m)? {
+                    return Ok(Some(read));
+                }
+            }
+            Ok(None)
         }
     }
 
@@ -546,12 +578,16 @@ mod win {
             read_later_flavor(mimes, limit, |m| self.read_deferred(m))
         }
 
+        fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterFlavor>, ClipboardError> {
+            try_read_later_flavor(mimes, limit, |m| self.read_deferred(m))
+        }
+
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
             read_image_flavor(limit, |m| self.read_deferred(m))
         }
 
         fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
-            Ok(file_paths().filter(|files| !files.is_empty()))
+            Ok(file_paths().ok().filter(|files| !files.is_empty()))
         }
 
         fn has(&mut self, mimes: &[&str]) -> bool {
@@ -565,16 +601,21 @@ mod win {
         }
     }
 
-    /// The files copied in a file manager, listed with the clipboard open only that long; `None`
+    /// The files copied in a file manager, listed with the clipboard open only that long; an error
     /// when it can't be opened. Empty when it holds no file list, or one of more than MAX_BYTES or
     /// MAX_URIS files: the list is counted before its names are copied.
-    fn file_paths() -> Option<Vec<PathBuf>> {
-        let _open = clipboard_win::Clipboard::new_attempts(10).ok()?;
+    fn file_paths() -> Result<Vec<PathBuf>, String> {
+        let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| format!("the clipboard can't be opened: {e}"))?;
         let mut files = vec![];
         if copy_registered(formats::CF_HDROP, MAX_BYTES).is_some_and(|block| drop_files_within(&block, MAX_URIS)) {
             let _ = raw::get_file_list_path(&mut files);
         }
-        Some(files)
+        Ok(files)
+    }
+
+    /// Why a bitmap the clipboard holds is not read.
+    fn too_large() -> String {
+        format!("the copied bitmap is over {MAX_BYTES} bytes")
     }
 
     /// The size the clipboard reports for format `id`, while it is open.
@@ -618,45 +659,63 @@ mod win {
 
     /// Copy both bitmap formats while the clipboard is open, then decode them in preference order.
     /// `size` gives each format's size before `get` copies it, and a format of more than
-    /// [`MAX_BYTES`] is not copied ([`copy_within`]) and the next one is tried.
-    pub(super) fn read_dibs(mut size: impl FnMut(u32) -> Option<usize>, mut get: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<ClipboardRead> {
-        let dibs: Vec<_> = DIBS.into_iter().filter_map(|id| copy_within(size(id), MAX_BYTES, || get(id))).collect();
-        (!dibs.is_empty()).then_some(ClipboardRead::Later(Box::new(move || dibs.iter().find_map(|dib| dib_png(dib)))))
+    /// [`MAX_BYTES`] is not copied ([`copy_within`]) and the next one is tried. An error when the
+    /// clipboard holds a bitmap and each is over [`MAX_BYTES`]; the work that comes back gives one
+    /// when none decodes.
+    pub(super) fn read_dibs(
+        mut size: impl FnMut(u32) -> Option<usize>,
+        mut get: impl FnMut(u32) -> Option<Vec<u8>>,
+    ) -> Result<Option<ClipboardRead>, String> {
+        let sizes: Vec<_> = DIBS.into_iter().map(|id| (id, size(id))).collect();
+        let dibs: Vec<_> = sizes.iter().filter_map(|&(id, n)| copy_within(n, MAX_BYTES, || get(id))).collect();
+        if dibs.is_empty() {
+            let over = sizes.iter().any(|(_, n)| n.is_some_and(|n| n > MAX_BYTES));
+            return if over { Err(too_large()) } else { Ok(None) };
+        }
+        Ok(Some(ClipboardRead::Later(Box::new(move || match dibs.iter().find_map(|dib| dib_png(dib)) {
+            Some(f) => Ok(Some(f)),
+            None => Err("the copied bitmap can't be decoded".to_string()),
+        }))))
     }
 
     /// One flavour, while the clipboard is open. A device-independent bitmap is copied here, and
     /// the work that comes back decodes each captured format in preference order. Text whose
     /// UTF-16 block could come to more than [`MAX_BYTES`] as UTF-8 ([`utf8_most`]) is not read.
-    fn read_one(mime: &'static str) -> Option<ClipboardRead> {
-        let (mime, mut data) = match mime {
+    /// An error when the clipboard's bitmap can't be read ([`read_dibs`]).
+    fn read_one(mime: &'static str) -> Result<Option<ClipboardRead>, String> {
+        let read = match mime {
             BITMAP => match read_registered(PNG) {
-                Some(png) => (PNG, png),
+                Some(png) => Some((PNG, png)),
                 None => {
-                    return read_dibs(size_of, |id| {
+                    let png_over = formats_of(PNG).filter(|id| raw::is_format_avail(*id)).any(|id| size_of(id).is_some_and(|n| n > MAX_BYTES));
+                    let dibs = read_dibs(size_of, |id| {
                         let mut dib = vec![];
                         raw::get_vec(id, &mut dib).ok()?;
                         Some(dib)
-                    });
+                    })?;
+                    return match dibs {
+                        None if png_over => Err(too_large()),
+                        dibs => Ok(dibs),
+                    };
                 }
             },
-            TEXT => {
-                let text = copy_within(size_of(formats::CF_UNICODETEXT).map(utf8_most), MAX_BYTES, || {
-                    let mut text = vec![];
-                    raw::get_string(&mut text).ok()?;
-                    Some(text)
-                })?;
-                (TEXT, text)
-            }
-            EMF => (EMF, read_enhmetafile()?),
-            m => (m, read_registered(m)?),
+            TEXT => copy_within(size_of(formats::CF_UNICODETEXT).map(utf8_most), MAX_BYTES, || {
+                let mut text = vec![];
+                raw::get_string(&mut text).ok()?;
+                Some(text)
+            })
+            .map(|text| (TEXT, text)),
+            EMF => read_enhmetafile().map(|emf| (EMF, emf)),
+            m => read_registered(m).map(|data| (m, data)),
         };
+        let Some((mime, mut data)) = read else { return Ok(None) };
         // Memory blocks can be longer than the data: SVG text ends at its first NUL.
         if mime == SVG
             && let Some(end) = data.iter().position(|b| *b == 0)
         {
             data.truncate(end);
         }
-        (!data.is_empty()).then_some(ClipboardRead::Now(Flavour { mime, data }))
+        Ok((!data.is_empty()).then_some(ClipboardRead::Now(Flavour { mime, data })))
     }
 }
 
@@ -1017,8 +1076,8 @@ mod portable {
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     use super::loads::Waits;
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Flavor, Flavour, LaterFlavor, PNG, TEXT, copied_file, decode_png,
-        engine_mimes, png_flavour, read_flavor, read_image_flavor, read_later_flavor, takes_files,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Flavor, Flavour, LaterFlavor, PNG, TEXT, TryLaterFlavor,
+        copied_file, decode_png, engine_mimes, png_flavour, read_flavor, read_image_flavor, read_later_flavor, takes_files, try_read_later_flavor,
     };
     #[cfg(any(test, target_os = "linux"))]
     use super::{PDF, SVG};
@@ -1210,7 +1269,8 @@ mod portable {
         /// `waits.image` ([`IMAGE_WAIT`](super::loads::IMAGE_WAIT)) after it was sent, as long as a
         /// paste's bitmap read waits. Once it comes,
         /// the same read is made again, since the clipboard may have changed hands meanwhile.
-        /// `None`, so the paste takes the internal clipboard, when that answer doesn't come or the
+        /// An error when that answer doesn't come: the app that copied never sent its data. `None`,
+        /// so the paste takes the internal clipboard, when the
         /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
         /// there; when that takes a read of its own, copied files are read before it, and before a
         /// bitmap read the text as well. Otherwise
@@ -1220,9 +1280,14 @@ mod portable {
         /// text, else the bitmap, and the bitmap when it is asked for and the text is blank or only
         /// names a picture (`adopt_system_clipboard_or_defer` in `vectorcraft-ui-egui`). Those reads
         /// wait as [`follow_up_wait`] says.
-        fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Option<Flavour> {
+        fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             let wait = super::loads::left(self.sent, self.waits.image, Instant::now());
-            super::loads::wait_for_answer(&self.answer, wait).ok()?;
+            super::loads::wait_for_answer(&self.answer, wait)?;
+            Ok(self.paste_answered(ours, mimes))
+        }
+
+        /// [`Self::paste`] once the answer has come.
+        fn paste_answered(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Option<Flavour> {
             let fresh = |request: Request| {
                 self.reads
                     .ask(request)
@@ -1304,7 +1369,7 @@ mod portable {
         /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after its read was sent; then the clipboard is
         /// read again and pasted as at once, unless it holds the Copy made here
         /// ([`super::wayland::Unanswered::paste`]).
-        fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Option<Flavour> {
+        fn paste(self, ours: Option<&Ours>, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             match self {
                 Self::Arboard(unanswered) => unanswered.paste(ours, mimes),
                 #[cfg(target_os = "linux")]
@@ -1744,10 +1809,10 @@ mod portable {
         Some(ClipboardRead::Later(Box::new(move || {
             let end = Instant::now() + super::loads::IMAGE_WAIT;
             let read = |wire: &str| offered.data(wire, end);
-            match offered.x11 {
+            Ok(match offered.x11 {
                 Some(_) => super::wayland::pick_pasted_x11(&offered.types, &mimes, read),
                 None => super::wayland::pick_pasted(&offered.types, &mimes, read),
-            }
+            })
         })))
     }
 
@@ -1839,7 +1904,12 @@ mod portable {
                     TEXT => cb.get_text().ok().filter(|t| !t.is_empty()).map(|t| ClipboardRead::Now(Flavour { mime: TEXT, data: t.into_bytes() })),
                     BITMAP => {
                         let read = cb.image_later().ok()?;
-                        Some(ClipboardRead::Later(Box::new(move || image_flavour(read().ok()?))))
+                        // A bitmap the clipboard gives that can't be made a PNG can't be read; a read
+                        // that gives none is nothing to paste.
+                        Some(ClipboardRead::Later(Box::new(move || {
+                            let Ok(img) = read() else { return Ok(None) };
+                            image_flavour(img).map(Some).ok_or_else(|| "the copied bitmap can't be made a PNG".to_string())
+                        })))
                     }
                     _ => None,
                 }
@@ -1929,15 +1999,19 @@ mod portable {
         }
 
         fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-            read_flavor(mimes, limit, |m| self.read_now_or_later(m))
+            read_flavor(mimes, limit, |m| Ok(self.read_now_or_later(m)))
         }
 
         fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<LaterFlavor>, ClipboardError> {
-            read_later_flavor(mimes, limit, |m| self.read_deferred(m))
+            read_later_flavor(mimes, limit, |m| Ok(self.read_deferred(m)))
+        }
+
+        fn try_read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<TryLaterFlavor>, ClipboardError> {
+            try_read_later_flavor(mimes, limit, |m| Ok(self.read_deferred(m)))
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
-            read_image_flavor(limit, |m| self.read_now_or_later(m))
+            read_image_flavor(limit, |m| Ok(self.read_now_or_later(m)))
         }
 
         /// The copied files of arboard's clipboard; the Wayland core protocol reads its file list
@@ -2361,13 +2435,32 @@ mod portable {
                 let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the check's read is kept for the paste");
                 let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &[BITMAP]));
                 drop(release);
-                paste.join().ok().flatten()
+                paste.join().unwrap().unwrap()
             };
             // Another app's bitmap is pasted, not the art copied here.
             let pasted = paste_after_check(3).expect("the new bitmap is pasted");
             assert_eq!((pasted.mime, decode_png(&pasted.data).map(|i| i.dimensions())), (PNG, Some((3, 1))));
             // The bitmap copied here: the paste takes the internal clipboard.
             assert!(paste_after_check(2).is_none());
+        }
+
+        /// The app that copied never sends the data a paste waits for: the paste can't read it,
+        /// which is an error, not nothing to paste (nothing would paste the internal clipboard).
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_whose_late_answer_never_comes_is_an_error() {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let no_wait = Waits { load: Duration::ZERO, image: Duration::ZERO };
+            let reads = Loads::spawn("test", Duration::ZERO, no_wait, move |request| {
+                let _ = gate.recv();
+                Answer::failed(request, "none".into())
+            })
+            .unwrap();
+            let mut cb = Arboard { reads, unanswered: None, cb: () };
+            assert!(cb.read_waiting(Request::Image, Duration::ZERO).image().is_err());
+            let unanswered = cb.unanswered(&[BITMAP]).expect("the read is kept for the paste");
+            assert!(unanswered.paste(None, &[BITMAP]).is_err(), "the paste says the clipboard can't be read");
+            drop(release);
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -2385,7 +2478,7 @@ mod portable {
                 let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
                 let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
                 drop(release);
-                paste.join().ok().flatten()
+                paste.join().unwrap().unwrap()
             };
             // The bitmap copied here: the paste takes the internal clipboard, not a picture of it.
             assert!(paste_after_copy(2, 0).is_none());
@@ -2418,7 +2511,7 @@ mod portable {
             let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
             let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
             drop(release);
-            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((PNG, png)));
+            assert_eq!(paste.join().unwrap().unwrap().map(|f| (f.mime, f.data)), Some((PNG, png)));
             // The files were read before any bitmap read that could leave the worker busy.
             assert_eq!(*asked.lock().unwrap(), [Request::Text, Request::Text, Request::Files]);
         }
@@ -2441,7 +2534,7 @@ mod portable {
             let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the files read is kept for the paste");
             let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
             drop(release);
-            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
+            assert_eq!(paste.join().unwrap().unwrap().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
             // The text was read before the bitmap read that could leave the worker busy.
             assert_eq!(*asked.lock().unwrap(), [Request::Files, Request::Files, Request::Text, Request::Image]);
         }
@@ -2464,7 +2557,7 @@ mod portable {
                 let ours = Ours::Text("copied here".into());
                 let paste = std::thread::spawn(move || unanswered.paste(Some(&ours), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
                 drop(release);
-                paste.join().ok().flatten()
+                paste.join().unwrap().unwrap()
             };
             let pasted = paste_after_check("copied elsewhere").expect("the other app's text is pasted");
             assert_eq!((pasted.mime, pasted.data), (TEXT, b"copied elsewhere".to_vec()));
@@ -2483,7 +2576,7 @@ mod portable {
             let unanswered = cb.unanswered(&[TEXT]).expect("the file-list read is kept for the paste");
             let paste = std::thread::spawn(move || unanswered.paste(None, &[TEXT]));
             drop(release);
-            assert_eq!(paste.join().ok().flatten().map(|f| f.data), Some(b"late text".to_vec()));
+            assert_eq!(paste.join().unwrap().unwrap().map(|f| f.data), Some(b"late text".to_vec()));
 
             // A paste of text alone pastes text that names a picture, not the picture.
             let (mut cb, release) = slow_owner(|request| match request {
@@ -2495,7 +2588,7 @@ mod portable {
             let unanswered = cb.unanswered(&[TEXT]).expect("the text read is kept for the paste");
             let paste = std::thread::spawn(move || unanswered.paste(None, &[TEXT]));
             drop(release);
-            let pasted = paste.join().ok().flatten().expect("the text is pasted");
+            let pasted = paste.join().unwrap().unwrap().expect("the text is pasted");
             assert_eq!((pasted.mime, pasted.data), (TEXT, b"<img src=\"art.png\">".to_vec()));
 
             // The app that answers late may have lost the clipboard meanwhile: the paste reads it
@@ -2510,7 +2603,7 @@ mod portable {
             let unanswered = cb.unanswered(&[TEXT]).expect("the text read is kept for the paste");
             let paste = std::thread::spawn(move || unanswered.paste(None, &[TEXT]));
             drop(release);
-            assert_eq!(paste.join().ok().flatten().map(|f| f.data), Some(b"new owner".to_vec()));
+            assert_eq!(paste.join().unwrap().unwrap().map(|f| f.data), Some(b"new owner".to_vec()));
 
             // An answer that came before the paste may be old: it is dropped, not pasted.
             let (mut cb, release) = slow_owner(|request| Answer::failed(request, "not asked".into()));
@@ -2562,7 +2655,7 @@ mod portable {
                 }
                 let paste = std::thread::spawn(move || late.paste(None, &PASTE_ORDER));
                 drop(release);
-                paste.join().ok().flatten()
+                paste.join().unwrap().unwrap()
             };
             let pasted = paste_after_check("copied elsewhere", false).expect("the other app's text is pasted");
             assert_eq!((pasted.mime, pasted.data), (TEXT, b"copied elsewhere".to_vec()));
@@ -2598,7 +2691,7 @@ mod portable {
             let late = Late::Wayland(reads.unanswered(&[TEXT]).expect("the read is kept for the paste"));
             let paste = std::thread::spawn(move || late.paste(None, &[TEXT]));
             drop(release);
-            assert_eq!(paste.join().ok().flatten().map(|f| f.data), Some(b"new owner".to_vec()));
+            assert_eq!(paste.join().unwrap().unwrap().map(|f| f.data), Some(b"new owner".to_vec()));
         }
 
         #[test]
@@ -2999,21 +3092,22 @@ mod wayland {
         /// What a paste of one of `mimes` takes once this read's answer comes, waiting for it until
         /// `waits.image` after the read was sent: the clipboard read again as [`pick_pasted`] reads
         /// it, each read waiting as long, `waits.load` ([`LOAD_WAIT`]) at least, since the app that
-        /// answers late may have lost the clipboard meanwhile. None when the answer doesn't come or
-        /// the clipboard holds this connection's Copy.
-        pub(super) fn paste(self, mimes: &[&'static str]) -> Option<Flavour> {
+        /// answers late may have lost the clipboard meanwhile. An error when the answer doesn't
+        /// come: the app that copied never sent its data. None when the clipboard holds this
+        /// connection's Copy.
+        pub(super) fn paste(self, mimes: &[&'static str]) -> Result<Option<Flavour>, String> {
             let left = |now: Instant| left(self.sent, self.waits.image, now);
-            let _late = wait_for_answer(&self.answer, left(Instant::now())).ok()?;
+            let _late = wait_for_answer(&self.answer, left(Instant::now()))?;
             let offered = {
                 let seen = lock(&self.seen);
                 if seen.ours {
-                    return None;
+                    return Ok(None);
                 }
                 seen.offered.clone()
             };
-            pick_pasted(&offered, mimes, |wire| {
+            Ok(pick_pasted(&offered, mimes, |wire| {
                 wait_for_answer(&self.reads.ask(wire.to_string()).ok()?, self.waits.load.max(left(Instant::now()))).ok()?.ok()
-            })
+            }))
         }
     }
 
@@ -3068,13 +3162,13 @@ mod wayland {
                         let left = || load.max(left(sent, wait, Instant::now()));
                         // The list asked for here is read from its answer, every other type anew.
                         let mut first = Some((list, answer));
-                        pick_pasted(&offered, &mimes, |wire| {
+                        Ok(pick_pasted(&offered, &mimes, |wire| {
                             let answer = match first.take_if(|(list, _)| list.as_str() == wire) {
                                 Some((_, answer)) => answer,
                                 None => reads.ask(wire.to_string()).ok()?,
                             };
                             wait_for_answer(&answer, left()).ok()?.ok()
-                        })
+                        }))
                     })));
                 }
             }
@@ -3090,11 +3184,17 @@ mod wayland {
                 let (reads, seen, rest) = (self.loads.asker(), self.seen.clone(), mimes.get(i + 1..).unwrap_or_default().to_vec());
                 Some(ClipboardRead::Later(Box::new(move || {
                     if let Some(f) = wait_for_answer(&answer, wait).ok().and_then(Result::ok).and_then(|data| flavour(mime, data)) {
-                        return Some(f);
+                        return Ok(Some(f));
                     }
                     let offered = lock(&seen).offered.clone();
                     let left = || load.max(left(sent, wait, Instant::now()));
-                    pick(&offered, &rest, |wire| wait_for_answer(&reads.ask(wire.to_string()).ok()?, left()).ok()?.ok())
+                    // The clipboard offered `mime`: when neither it nor the rest of `mimes` can be
+                    // read, it can't be read, unless the clipboard holds this connection's Copy by now.
+                    match pick(&offered, &rest, |wire| wait_for_answer(&reads.ask(wire.to_string()).ok()?, left()).ok()?.ok()) {
+                        Some(f) => Ok(Some(f)),
+                        None if lock(&seen).ours => Ok(None),
+                        None => Err(format!("the clipboard's {mime} can't be read")),
+                    }
                 })))
             })
         }
@@ -3753,7 +3853,7 @@ mod wayland {
                 // The paste check enables Paste from the types alone.
                 assert!(reads.has(&PASTE_ORDER));
                 let Some(ClipboardRead::Later(work)) = reads.read(&PASTE_ORDER) else { panic!("{mime} is read off the UI thread") };
-                assert_eq!(work().map(|f| (f.mime, f.data)), Some((mime, data[0].1.to_vec())));
+                assert_eq!(work().map(|f| f.map(|f| (f.mime, f.data))), Ok(Some((mime, data[0].1.to_vec()))));
             }
             let mut reads = reads_of(TEXT_ONLY);
             assert!(reads.has(&[TEXT]) && !reads.has(&[BITMAP, SVG]));
@@ -3783,16 +3883,16 @@ mod wayland {
                 // Held while the work runs, as the clipboard is.
                 let mut reads = reads_of(data);
                 let Some(ClipboardRead::Later(work)) = reads.read(&PASTE_ORDER) else { panic!("the SVG is asked for") };
-                assert_eq!(work().map(|f| (f.mime, f.data)), Some((mime, bytes.to_vec())));
+                assert_eq!(work().map(|f| f.map(|f| (f.mime, f.data))), Ok(Some((mime, bytes.to_vec()))));
             }
-            // A failed PNG read, last of all, pastes nothing.
+            // A failed PNG read, last of all, can't be read: an error, not nothing to paste.
             let mut reads = reads_of(EMPTY_PNG);
             let Some(ClipboardRead::Later(work)) = reads.read(&PASTE_ORDER) else { panic!("the PNG is asked for") };
-            assert!(work().is_none());
+            assert!(work().is_err());
         }
 
         #[test]
-        fn a_read_that_fails_pastes_nothing() {
+        fn a_read_that_fails_is_an_error_not_nothing() {
             let loads = Loads::spawn("test", Duration::ZERO, Waits::UNTIL_ANSWERED, |_: String| {
                 Err::<Vec<u8>, _>("the clipboard's data is larger than 64 MiB".to_string())
             })
@@ -3800,7 +3900,7 @@ mod wayland {
             let mut reads = Reads::new(loads, Arc::new(Mutex::new(Seen::offering(&[PNG, "text/plain"]))));
             assert_eq!(reads.text(Duration::MAX), Err("the clipboard's data is larger than 64 MiB".to_string()));
             let Some(ClipboardRead::Later(work)) = reads.read(&[BITMAP]) else { panic!("the PNG is asked for") };
-            assert!(work().is_none());
+            assert!(work().is_err());
         }
 
         /// Reads of a clipboard holding `data` by type, answered at once; each read waits for its
@@ -3824,7 +3924,7 @@ mod wayland {
         fn paste(reads: &mut Reads, mimes: &[&'static str]) -> Option<(&'static str, Vec<u8>)> {
             match reads.read(mimes)? {
                 ClipboardRead::Now(f) => Some((f.mime, f.data)),
-                ClipboardRead::Later(work) => work().map(|f| (f.mime, f.data)),
+                ClipboardRead::Later(work) => work().ok().flatten().map(|f| (f.mime, f.data)),
             }
         }
 
@@ -4336,9 +4436,10 @@ mod tests {
                 get(id)
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(captured, [CF_DIBV5, CF_DIB]);
-        let flavour = read.flavour().unwrap();
+        let flavour = read.flavour().unwrap().unwrap();
         assert_eq!(flavour.mime, PNG);
         assert_eq!(pixels(&decode_png(&flavour.data).unwrap()), [RED]);
         // A bitmap larger than the limit is not copied, and the other one still pastes.
@@ -4350,9 +4451,10 @@ mod tests {
                 get(id)
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(captured, [CF_DIB]);
-        assert_eq!(read.flavour().map(|f| f.mime), Some(PNG));
+        assert_eq!(read.flavour().unwrap().map(|f| f.mime), Some(PNG));
         // Each format has the limit to itself: a first one at the limit that doesn't decode
         // leaves the second to paste.
         captured.clear();
@@ -4363,9 +4465,27 @@ mod tests {
                 get(id)
             },
         )
+        .unwrap()
         .unwrap();
         assert_eq!(captured, [CF_DIBV5, CF_DIB]);
-        assert_eq!(read.flavour().map(|f| f.mime), Some(PNG));
+        assert_eq!(read.flavour().unwrap().map(|f| f.mime), Some(PNG));
+    }
+
+    /// A bitmap that none of the formats decodes, and one whose every format is over the limit,
+    /// can't be read: the read says so instead of reading nothing. A clipboard without a bitmap
+    /// reads nothing.
+    #[test]
+    #[cfg(windows)]
+    fn a_dib_that_cant_be_read_is_an_error_not_nothing() {
+        use clipboard_win::formats::CF_DIBV5;
+
+        let broken = |id: u32| (id == CF_DIBV5).then(|| vec![40, 0, 0]);
+        let read = win::read_dibs(|id| broken(id).map(|d| d.len()), broken).unwrap().unwrap();
+        assert!(read.flavour().is_err(), "a bitmap that doesn't decode is an error");
+        let over = win::read_dibs(|id| (id == CF_DIBV5).then_some(MAX_BYTES + 1), |_| panic!("not copied"));
+        assert!(over.is_err(), "a bitmap over the limit is an error");
+        let none = win::read_dibs(|_| None, |_| panic!("not copied"));
+        assert!(matches!(none, Ok(None)), "no bitmap reads nothing");
     }
 
     #[test]
