@@ -12250,7 +12250,9 @@ effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with
 with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
 where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
 a drag places at the dragged size) and
-`press_key` (Left/Right/Up/Down cycle, Escape discards the current file). The place tool's state includes a
+`press_key` (Left/Right/Up/Down cycle, Escape discards the current file). Headless, a click's placement notes
+(`warnings` from `file.place`), if any, appear as one `{"status": "message"}` entry in the `pointer_gesture`
+reply's `requests`. The place tool's state includes a
 read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
 read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
 It stays with that file when other files are placed or discarded; `current` indexes the remaining files.

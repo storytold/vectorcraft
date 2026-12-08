@@ -1274,6 +1274,29 @@ fn hpgl_cursor_click_keeps_native_size_and_drag_keeps_every_page() {
     }
 }
 
+/// A headless click of the place cursor shows the notes of the HP-GL plot it places, as the
+/// `warnings` that `file.place` returns for the pages it leaves out at the canvas edge.
+#[test]
+fn hpgl_cursor_click_reports_canvas_edge_warning() {
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    let mut entry = file("pages.plt", pages.as_bytes());
+    let mut s = session();
+    let queued = s.execute("file.place.queue", &json!({"files": [entry]})).unwrap();
+    let w = queued["files"][0]["width"].as_f64().unwrap();
+    let h = queued["files"][0]["height"].as_f64().unwrap();
+
+    entry["at"] = json!([10.0 + w / 2.0, 10.0 + h / 2.0]);
+    let result = session().execute("file.place", &entry).unwrap();
+    let warnings = result["warnings"].as_array().unwrap();
+    assert!(!warnings.is_empty(), "{result}");
+    let expected = warnings.iter().map(|warning| warning.as_str().unwrap()).collect::<Vec<_>>().join("; ");
+
+    let view = ViewInfo::default();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 10.0, 10.0), view).unwrap();
+    let requests = s.pointer(&PointerEvent::new(PointerKind::Up, 10.0, 10.0), view).unwrap();
+    assert!(requests.contains(&UiRequest::Status(expected)), "{requests:?}");
+}
+
 /// A plot detected by content keeps native path sizes when clicked without a file extension.
 #[test]
 fn extensionless_hpgl_cursor_click_keeps_native_size() {
