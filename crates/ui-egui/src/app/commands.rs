@@ -113,7 +113,11 @@ impl VectorcraftApp {
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
-            return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+            let e = vectorcraft_engine::EngineError::PluginBusy.to_string();
+            if id == "file.newProfiles.applyDefaults" {
+                self.set_profile_defaults_status(&e);
+            }
+            return Err(e);
         }
         // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
         if crate::plugin_runs::routes(self, id) {
@@ -195,8 +199,14 @@ impl VectorcraftApp {
         // In debug builds the app's own calls are held to the params descriptions too (#1442): a
         // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
         // checked ([`Self::replay`]).
-        if cfg!(debug_assertions) && !self.session.replaying() {
-            menus::check_params(&self.session, id, &params)?;
+        if cfg!(debug_assertions)
+            && !self.session.replaying()
+            && let Err(e) = menus::check_params(&self.session, id, &params)
+        {
+            if id == "file.newProfiles.applyDefaults" {
+                self.set_profile_defaults_status(&e);
+            }
+            return Err(e);
         }
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
@@ -293,7 +303,7 @@ impl VectorcraftApp {
         // While an action records, a command that the recording would keep as a step runs only
         // when the step fits in the action.
         if let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
-            self.ui.status = e.clone();
+            self.set_command_error(id, &e);
             return Err(e);
         }
         let spot_base = panels::color_guide::before_command(self);
@@ -313,7 +323,7 @@ impl VectorcraftApp {
         // File › Revert replaces the document in its tab, keeps the tab's view and starts the tool afresh.
         self.follow_artboard_tool(artboards);
         match &r {
-            Err(e) => self.ui.status = e.clone(),
+            Err(e) => self.set_command_error(id, e),
             Ok(v) => {
                 if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
                     self.show_trace_notes(v);
@@ -400,9 +410,9 @@ impl VectorcraftApp {
         self.trace_runs.notes_status = Some((self.ui.status.clone(), self.ui.status_sets));
     }
 
-    /// Before command `id`'s warning shows: choosing a data set, or stepping to one, clears the status bar, and the
-    /// reply's `warning` then shows when no object is bound to a variable the data set has a value for. Use Profile
-    /// Defaults clears the warning an earlier run of it left, while the status bar still shows it.
+    /// Choosing or stepping to a data set clears the status bar before the reply's `warning` appears if no object is
+    /// bound to a variable the data set has a value for. A successful Use Profile Defaults run clears the previous
+    /// run's warning or error if the status bar still shows it.
     fn clear_command_status(&mut self, id: &str) {
         match id {
             "dataset.select" | "dataset.next" | "dataset.prev" => self.status(""),
@@ -414,12 +424,26 @@ impl VectorcraftApp {
         }
     }
 
+    fn set_profile_defaults_status(&mut self, message: &str) {
+        self.status(message);
+        self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
+    }
+
+    fn set_command_error(&mut self, id: &str, error: &str) {
+        if id == "file.newProfiles.applyDefaults" {
+            self.set_profile_defaults_status(error);
+        } else {
+            self.ui.status = error.to_string();
+            self.ui.profile_defaults_warning = None;
+        }
+    }
+
     fn set_command_warning(&mut self, id: &str, warning: &str) {
         if id == "file.newProfiles.applyDefaults" {
-            self.status(warning);
-            self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
+            self.set_profile_defaults_status(warning);
         } else {
             self.ui.status = warning.to_string();
+            self.ui.profile_defaults_warning = None;
         }
         if id != "text.replaceFont" {
             self.ui.replace_font_warning = None;

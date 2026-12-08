@@ -2190,3 +2190,37 @@ fn use_profile_defaults_says_what_the_profile_could_not_bring() {
     menu.click_menu_item("Web");
     assert_eq!(menu.app().ui.status, "Find Font warning");
 }
+
+/// File › Use Profile Defaults › Print shows an error when the Print profile's file contains invalid bytes. A later Web
+/// click without warnings clears the error if it is still shown and preserves a status set in the meantime.
+#[test]
+fn use_profile_defaults_clears_a_previous_error_after_a_successful_retry() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let root = vectorcraft_testkit::TempDir::new("menu-use-profile-defaults-retry");
+    let dir = root.join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Print.vectorcraft"), b"invalid document").unwrap();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.attach_new_doc_profiles(dir);
+    app.run("file.new", json!({"profile": null})).unwrap();
+
+    let mut menu = Panel::new(app, draw_use_profile_defaults);
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    let status = menu.app().ui.status.clone();
+    assert!(status.contains("the Print profile can't be read"), "the status bar shows the Print error: {status:?}");
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    assert!(menu.app().ui.status.is_empty());
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    assert_eq!(menu.app().ui.status, status);
+    menu.app().ui.status = "Find Font warning".to_string();
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    assert_eq!(menu.app().ui.status, "Find Font warning");
+}

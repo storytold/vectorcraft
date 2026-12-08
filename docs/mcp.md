@@ -12167,7 +12167,8 @@ with the defaults.
   profile's file can't be read, its [Normal Character Style] has attributes `charStyle.new` does not take, or the
   composite font it names can't join the document's composite fonts (`type.compositeFonts.set` checks them the same
   way). File › Use Profile Defaults lists the profiles in New Document's order and runs the command for the one you
-  choose; its rows are grayed out when no document is open. After a row runs, the status bar lists the `warnings`.
+  choose. Its rows are grayed out when no document is open. The status bar shows the error or lists the `warnings`.
+  A successful retry without warnings clears the previous error or warning if the status bar still shows it.
 - Under automation roots, `file.newProfiles.edit` needs write and read access to the profile's file and
   `file.newProfiles.reset` needs write access. An error names the file whole only inside the read roots, and
   otherwise by its file name.
