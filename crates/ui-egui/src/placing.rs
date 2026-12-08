@@ -38,10 +38,8 @@ struct Paste {
     /// The paste command and its params.
     id: String,
     params: Value,
-    /// What it pastes (`None`: a bitmap the host converts couldn't be converted, or the paste
-    /// waited behind another one without a bitmap of its own, and it takes the internal clipboard
-    /// as it was when the paste started, as at once).
-    pasted: Option<Pasted>,
+    /// The clipboard read result. A successful read with no data uses the saved internal clipboard.
+    pasted: Result<Option<Pasted>, String>,
     /// The view's center when the paste started, which the pasted objects are centered on.
     center: Option<[f64; 2]>,
     /// The objects selected when the paste started, which Paste in Front and Paste in Back paste
@@ -55,8 +53,7 @@ struct Paste {
     /// The latest Copy or Cut when the paste started ([`crate::sysclip::Publishing::latest`]).
     copied: u64,
     forget_unwritten: bool,
-    /// The internal clipboard when the paste started, which it pastes when [`Self::pasted`] is
-    /// `None`.
+    /// The internal clipboard when the paste started.
     clipboard: Clipboard,
 }
 
@@ -421,13 +418,15 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let (id, params) = (id.to_string(), p.clone());
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
-        let pasted = flavour?.map(|f| {
-            if crate::sysclip::imports_as_image(f.mime) {
-                let (mime, read) = crate::sysclip::read_bitmap(f);
-                Pasted::Image(mime, read)
-            } else {
-                Pasted::Flavour(f)
-            }
+        let pasted = flavour.map(|flavour| {
+            flavour.map(|f| {
+                if crate::sysclip::imports_as_image(f.mime) {
+                    let (mime, read) = crate::sysclip::read_bitmap(f);
+                    Pasted::Image(mime, read)
+                } else {
+                    Pasted::Flavour(f)
+                }
+            })
         });
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
     })?;
@@ -548,6 +547,11 @@ pub fn poll(app: &mut VectorcraftApp) {
 /// [`crate::place::run`] and [`crate::place::queue`] place files read at once; an error shows in
 /// the status bar as it does then.
 fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
+    if let Ok(Read::Paste(paste)) = &r
+        && paste.forget_unwritten
+    {
+        app.clipboard_publishing.forget_unwritten(paste.copied);
+    }
     let Some(i) = app.session.documents().iter().position(|st| st.uid == p.doc) else {
         let name = &p.name;
         if p.paste {
@@ -573,14 +577,9 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         return;
     }
     if p.paste {
-        if let Ok(Read::Paste(paste)) = &r
-            && paste.forget_unwritten
-        {
-            app.clipboard_publishing.forget_unwritten(paste.copied);
-        }
         let error = match &r {
             Ok(Read::Paste(paste)) => match &paste.pasted {
-                Some(Pasted::Image(_, Err(e))) => Some(e.as_str()),
+                Err(e) | Ok(Some(Pasted::Image(_, Err(e)))) => Some(e.as_str()),
                 _ => None,
             },
             Err(e) => Some(e.as_str()),
@@ -591,7 +590,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
                 && ch.left.is_none()
             {
                 let selection = match &r {
-                    Ok(Read::Paste(paste)) => paste.selection.clone(),
+                    Ok(Read::Paste(paste)) if paste.pasted.is_ok() => paste.selection.clone(),
                     _ => None,
                 };
                 ch.left = Some(selection.unwrap_or_else(|| ch.context.0.clone()));
@@ -689,12 +688,13 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
     let adopted = match paste.pasted {
-        Some(Pasted::Image(mime, read)) => app.adopt_image_read(mime, paste.center, read),
-        Some(Pasted::Flavour(f)) => app.adopt_flavour(&f, paste.center),
-        None => {
+        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
+        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
         }
+        Err(e) => Err(e),
     };
     let chain = paste.chain;
     let selection = paste.selection.or_else(|| app.placing.chains.get_mut(&chain).and_then(|ch| ch.left.take()));

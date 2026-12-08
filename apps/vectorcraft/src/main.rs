@@ -185,7 +185,7 @@ fn adapter_summary(info: &eframe::wgpu::AdapterInfo) -> String {
 }
 
 /// The window's options: the app draws the title bar when `custom_titlebar`, else the desktop does.
-fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
+fn native_options(custom_titlebar: bool, windows: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(vectorcraft_ui_egui::os_window::name())
@@ -201,6 +201,7 @@ fn native_options(custom_titlebar: bool) -> eframe::NativeOptions {
         // A nightly keeps its own window state in its private profile; a stable build lets eframe
         // keep it where it always did.
         persistence_path: nightly_window_state(),
+        clipboard_shortcuts: !windows,
         ..Default::default()
     }
 }
@@ -787,7 +788,7 @@ fn main() -> std::process::ExitCode {
         if engine_pref("systemTitleBar").and_then(|v| v.as_bool()).unwrap_or(false) { TitleBarPref::System } else { TitleBarPref::Integrated };
     let decision = decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, titlebar_pref);
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
-    let options = native_options(custom_titlebar);
+    let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]
     let options = {
         let mut options = options;
@@ -978,7 +979,11 @@ fn main() -> std::process::ExitCode {
                 let mut app = VectorcraftApp::new(session, services);
                 load_prefs(&mut app, &settings);
                 let fonts = vectorcraft_ui_egui::configure_ui_fonts(ctx, app.ui_language(), None);
+                #[cfg(windows)]
+                ctx.add_plugin(host_services::WindowsClipboardKeys::default());
                 embed::install(ctx, spec, &fonts).map_err(|e| e.to_string())?;
+                #[cfg(windows)]
+                host_services::install_clipboard_focus(ctx);
                 egui_extras::install_image_loaders(ctx);
                 host.clone().install(ctx);
                 app.host = Arc::new(host);

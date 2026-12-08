@@ -54,6 +54,13 @@ impl eframe::App for App {
         super::windows_symbol_chars::raw_input_hook(raw);
         self.app.raw_input(ctx, raw);
         file_access::unconfined(|| embed::before_input(ctx, |out| self.app.frame_input(out)));
+        #[cfg(windows)]
+        {
+            vectorcraft_ui_egui::sysclip::clear_shortcut_offers(ctx);
+            if let Some(error) = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))) {
+                self.app.status(format!("Couldn't paste from the clipboard: {error}"));
+            }
+        }
         BEACON.enter(Stage::Idle);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

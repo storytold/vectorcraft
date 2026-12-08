@@ -140,6 +140,13 @@ pub(crate) fn fake_clipboard_services() -> Services {
     Services { clipboard: Some(Box::new(fake().0)), ..Default::default() }
 }
 
+pub(crate) fn write_refusing_clipboard(held: &str) -> impl ClipboardBackend {
+    let (fake, board) = fake();
+    copy_elsewhere(&board, vec![(TEXT, held.as_bytes().to_vec())]);
+    refuse_writes(&board, true);
+    fake
+}
+
 /// An app with a document and a fake system clipboard, the view centred on (250, 180).
 pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     let (fake, board) = fake();

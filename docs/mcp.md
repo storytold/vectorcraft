@@ -13085,9 +13085,15 @@ Linux's image are encoded as PNG there, and the bitmap is read as `clipboard.imp
 centered where the view was and goes where new art went (the current layer, the isolated group, the object Draw
 Inside drew into), and Paste in Front and Paste in Back paste next
 to the objects selected when it was given (a second paste given before the first is pasted goes next to the first).
-A Copy or Cut made meanwhile keeps the internal clipboard it made. On Windows, the paste worker also reads text
-and vector formats for a paste from the menus or keys outside text editing. VectorCraft cancels that paste if a new
-copy replaces the system clipboard before the read. `edit.paste*` over MCP and scripts reads the bitmap at once.
+A Copy or Cut made meanwhile keeps the internal clipboard it made. On Windows, for a paste from the menus or keys
+outside text editing, VectorCraft uses its internal copy without opening the system clipboard when the clipboard's
+sequence number matches the copy it published. The paste worker reads pictures, text, and vector formats from other
+clipboard offers. If a click and a canvas paste shortcut arrive together, VectorCraft captures the clipboard offer
+when it receives the shortcut and waits for the click to settle focus. When Cut or Copy precedes a plain text paste
+in the same input batch, the editor publishes the copied text before VectorCraft captures the paste's offer. If an
+offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
+includes changes caused by another app requesting a delayed format.
+`edit.paste*` over MCP and scripts reads the bitmap at once.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.

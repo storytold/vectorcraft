@@ -60,24 +60,41 @@ pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -
 }
 
 #[cfg(windows)]
+pub(crate) use win::{capture_offer, prepare_shortcut_paste, shortcut_text};
+#[cfg(windows)]
 pub use win::{prepare_paste, written_sequence};
 
 #[cfg(any(windows, test))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ClipboardStamp {
-    sequence: u32,
-    owner: Option<usize>,
+pub(crate) struct ClipboardStamp {
+    pub(crate) sequence: u32,
+    pub(crate) owner: Option<usize>,
+    pub(crate) formats: Option<Vec<u32>>,
 }
 
-/// Tests whether a captured stamp is current or falls within sequence changes recorded by our reads.
+/// Prepares a system clipboard operation only when the sequence does not identify our internal copy.
 #[cfg(any(windows, test))]
-fn same_offer(copied: ClipboardStamp, current: ClipboardStamp, rendered: Option<(ClipboardStamp, u32)>) -> bool {
+fn prepare_external_offer<T>(sequence: u32, ours: Option<u32>, prepare: impl FnOnce() -> Option<T>) -> Option<T> {
+    if sequence != 0 && Some(sequence) == ours {
+        return None;
+    }
+    prepare()
+}
+
+/// Matches the captured owner, format list when available, and sequence. We also accept sequence
+/// advances observed while we held the clipboard open for a read. An advance outside those reads
+/// can mean either that another reader requested a delayed format or that the owner copied again.
+/// In either case the user must retry the paste.
+#[cfg(any(windows, test))]
+pub(crate) fn same_offer(copied: &ClipboardStamp, current: &ClipboardStamp, rendered: Option<&(ClipboardStamp, u32)>) -> bool {
     copied.sequence != 0
+        && current.sequence != 0
         && copied.owner == current.owner
-        && (copied == current
+        && copied.formats.as_ref().is_none_or(|formats| current.formats.as_ref() == Some(formats))
+        && (copied.sequence == current.sequence
             || rendered.is_some_and(|(first, last)| {
                 first.owner == current.owner
-                    && last == current.sequence
+                    && first.formats == current.formats
+                    && *last == current.sequence
                     && copied.sequence.wrapping_sub(first.sequence) <= last.wrapping_sub(first.sequence)
             }))
 }
@@ -147,14 +164,17 @@ fn read_later_flavor(
 #[cfg(any(windows, test))]
 fn read_on_any_thread_later(
     available: bool,
-    mut read: impl FnMut(&[&'static str]) -> Result<Option<ClipboardRead>, String> + Send + 'static,
+    mut read: impl FnMut(&[&'static str]) -> Result<Option<ClipboardRead>, ClipboardError> + Send + 'static,
     limit: impl Fn(&Flavour) -> u64 + Send + 'static,
 ) -> Option<DeferredClipboardRead> {
     if !available {
         return None;
     }
     Some(Box::new(move |mimes| {
-        let read = read(&engine_mimes(mimes))?;
+        let read = read(&engine_mimes(mimes)).map_err(|error| match error {
+            ClipboardError::Other(message) => message,
+            error => error.to_string(),
+        })?;
         Ok(read.and_then(ClipboardRead::flavour).and_then(|f| {
             let limit = limit(&f);
             bounded(f, limit).ok()
@@ -636,7 +656,7 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
 mod win {
     use std::num::{NonZeroU32, NonZeroUsize};
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Mutex, MutexGuard, TryLockError};
+    use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
     use std::time::Duration;
 
     use clipboard_win::{formats, options::NoClear, raw};
@@ -650,9 +670,9 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, ClipboardStamp, Cursor, DeferredClipboardRead, EMF, Flavor, Flavour,
-        LaterFlavor, MAX_BYTES, MAX_URIS, PNG, SVG, TEXT, copied_file, copy_dibs, copy_within, decode_png, dib_image, drop_files_within, engine_mimes,
-        enhmetafile_bits, png_flavour, read_flavor, read_image_flavor, read_later_flavor, read_on_any_thread_later, same_offer, utf8_most,
-        windows_formats,
+        LaterFlavor, MAX_BYTES, MAX_URIS, PNG, SVG, TEXT, copied_file, copy_dibs, copy_within, decode_png, dib_image, drop_files_within,
+        engine_mimes, enhmetafile_bits, png_flavour, prepare_external_offer, read_flavor, read_image_flavor, read_later_flavor,
+        read_on_any_thread_later, same_offer, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -667,25 +687,59 @@ mod win {
         NonZeroU32::new(WRITTEN_SEQUENCE.load(Ordering::Relaxed)).map(NonZeroU32::get)
     }
 
-    fn stamp() -> ClipboardStamp {
-        ClipboardStamp { sequence: raw::seq_num().map_or(0, NonZeroU32::get), owner: raw::get_owner().map(|owner| owner.as_ptr().addr()) }
+    fn stamp(formats: Option<Vec<u32>>) -> ClipboardStamp {
+        ClipboardStamp { sequence: raw::seq_num().map_or(0, NonZeroU32::get), owner: raw::get_owner().map(|owner| owner.as_ptr().addr()), formats }
+    }
+
+    fn open_stamp() -> ClipboardStamp {
+        let formats: Vec<_> = raw::EnumFormats::new().collect();
+        stamp((raw::count_formats() == Some(formats.len())).then_some(formats))
     }
 
     /// Captures the offer using metadata and leaves all reads to the paste worker.
     pub fn prepare_paste(mimes: &[&str], ours: Option<u32>) -> Option<DeferredClipboardRead> {
-        let copied = stamp();
-        let available = Some(copied.sequence) != ours && (Clipboard.has(mimes) || copied != stamp());
-        let limits = ClipboardLimits::default();
-        read_on_any_thread_later(
-            available,
-            move |mimes| {
-                Clipboard.read_deferred(mimes, Some(copied), OpenMode::Wait).map_err(|error| match error {
-                    ClipboardError::Other(message) => message,
-                    error => error.to_string(),
-                })
-            },
-            move |f| if f.mime == SVG || f.mime.starts_with("text/") { limits.text_bytes } else { limits.image_bytes },
-        )
+        prepare_external_offer(raw::seq_num().map_or(0, NonZeroU32::get), ours, || {
+            let (copied, available) = match OpenClipboard::new(OpenMode::Snapshot) {
+                Ok(_open) => (open_stamp(), Clipboard.has(mimes)),
+                Err(_) => (stamp(None), true),
+            };
+            prepare_shortcut_paste(Arc::new(copied), ours, available)
+        })
+    }
+
+    /// Captures an offer without waiting for the clipboard or requesting data.
+    pub(crate) fn capture_offer() -> ClipboardStamp {
+        let copied = stamp(None);
+        prepare_external_offer(copied.sequence, written_sequence(), || {
+            let _open = OpenClipboard::new(OpenMode::Snapshot).ok()?;
+            Some(open_stamp())
+        })
+        .unwrap_or(copied)
+    }
+
+    /// Checks a shortcut's captured offer and reads its formats on the paste worker.
+    pub(crate) fn prepare_shortcut_paste(copied: Arc<ClipboardStamp>, ours: Option<u32>, available: bool) -> Option<DeferredClipboardRead> {
+        prepare_external_offer(copied.sequence, ours, || {
+            let limits = ClipboardLimits::default();
+            read_on_any_thread_later(
+                available,
+                move |mimes| Clipboard.read_deferred(mimes, Some(&copied), OpenMode::Wait),
+                move |f| if f.mime == SVG || f.mime.starts_with("text/") { limits.text_bytes } else { limits.image_bytes },
+            )
+        })
+    }
+
+    /// Reads only Unicode text for a keyboard paste into a text editor.
+    pub(crate) fn shortcut_text(copied: Option<&ClipboardStamp>) -> Result<Option<String>, ClipboardError> {
+        let text = match with_unchanged(copied, OpenMode::Try, || read_one(TEXT)) {
+            Err(_) if copied.is_none() => None,
+            result => result?,
+        };
+        Ok(text
+            .and_then(ClipboardRead::flavour)
+            .and_then(|text| String::from_utf8(text.data).ok())
+            .map(|text| text.replace("\r\n", "\n"))
+            .filter(|text| !text.is_empty()))
     }
 
     /// How an open takes [`CLIPBOARD_LOCK`].
@@ -695,6 +749,8 @@ mod win {
         Wait,
         /// Gives up after about 50 ms, as a failed open does: the UI thread.
         Try,
+        /// Tries once without waiting to capture metadata on the UI thread.
+        Snapshot,
     }
 
     /// Keeps the lock held until the clipboard closes, with fields dropped in declaration order.
@@ -712,9 +768,10 @@ mod win {
                     Ok(lock) => lock,
                     Err(poisoned) => poisoned.into_inner(),
                 },
-                OpenMode::Try => {
+                OpenMode::Try | OpenMode::Snapshot => {
+                    let attempts = if matches!(mode, OpenMode::Snapshot) { 1 } else { 10 };
                     let mut lock = None;
-                    for attempt in 0..10 {
+                    for attempt in 1..=attempts {
                         match CLIPBOARD_LOCK.try_lock() {
                             Ok(guard) => {
                                 lock = Some(guard);
@@ -725,7 +782,7 @@ mod win {
                                 break;
                             }
                             Err(TryLockError::WouldBlock) => {
-                                if attempt < 9 {
+                                if attempt < attempts {
                                     std::thread::sleep(Duration::from_millis(5));
                                 }
                             }
@@ -734,7 +791,8 @@ mod win {
                     lock.ok_or(ClipboardError::Busy)?
                 }
             };
-            let clipboard = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
+            let retries = if matches!(mode, OpenMode::Snapshot) { 0 } else { 10 };
+            let clipboard = clipboard_win::Clipboard::new_attempts(retries).map_err(|_| ClipboardError::Busy)?;
             Ok(Self { _clipboard: clipboard, rendered: lock })
         }
     }
@@ -773,7 +831,7 @@ mod win {
         fn read_deferred(
             &mut self,
             mimes: &[&'static str],
-            copied: Option<ClipboardStamp>,
+            copied: Option<&ClipboardStamp>,
             mode: OpenMode,
         ) -> Result<Option<ClipboardRead>, ClipboardError> {
             let files = with_unchanged(copied, mode, file_paths)?;
@@ -785,22 +843,23 @@ mod win {
         }
     }
 
-    /// Runs a read with the clipboard open. Delayed rendering can advance the sequence number
-    /// during the read. We record the sequence range before closing the clipboard, while other
-    /// apps cannot open it to make a new copy. Later reads accept a captured sequence in that
-    /// range only if the owner and the last recorded sequence still match.
-    fn with_unchanged<T>(copied: Option<ClipboardStamp>, mode: OpenMode, read: impl FnOnce() -> T) -> Result<T, ClipboardError> {
+    /// Checks the captured offer and reads it while the clipboard is open. Records any sequence
+    /// advances during the read so the same paste can read more formats after delayed rendering.
+    fn with_unchanged<T>(copied: Option<&ClipboardStamp>, mode: OpenMode, read: impl FnOnce() -> T) -> Result<T, ClipboardError> {
         let mut open = OpenClipboard::new(mode)?;
-        let changed = || ClipboardError::Other("the system clipboard changed".into());
-        let before = stamp();
-        if copied.is_some_and(|copied| !same_offer(copied, before, *open.rendered)) {
+        let changed = || ClipboardError::Other("the system clipboard changed. Try pasting again.".into());
+        let before = open_stamp();
+        if copied.is_some_and(|copied| !same_offer(copied, &before, open.rendered.as_ref())) {
             return Err(changed());
         }
         let value = read();
-        let after = stamp();
+        let after = stamp(None);
         if before.sequence != 0 && after.sequence != 0 && before.owner == after.owner {
-            let first =
-                open.rendered.filter(|(first, last)| first.owner == before.owner && *last == before.sequence).map_or(before, |(first, _)| first);
+            let first = open
+                .rendered
+                .take()
+                .filter(|(first, last)| first.owner == before.owner && first.formats == before.formats && *last == before.sequence)
+                .map_or(before, |(first, _)| first);
             *open.rendered = Some((first, after.sequence));
         } else {
             *open.rendered = None;
@@ -4972,14 +5031,52 @@ mod tests {
     /// the offer a queued paste captured; a new copy, or another owner, does not.
     #[test]
     fn delayed_rendering_keeps_the_offer_for_queued_reads() {
-        let stamp = |sequence| ClipboardStamp { sequence, owner: Some(1) };
+        let stamp = |sequence| ClipboardStamp { sequence, owner: Some(1), formats: None };
         let rendered = Some((stamp(10), 12));
-        assert!(same_offer(stamp(10), stamp(12), rendered));
-        assert!(same_offer(stamp(11), stamp(12), rendered));
-        assert!(same_offer(stamp(12), stamp(12), None));
-        assert!(!same_offer(stamp(10), stamp(13), rendered));
-        assert!(!same_offer(stamp(9), stamp(12), rendered));
-        assert!(!same_offer(stamp(10), ClipboardStamp { sequence: 12, owner: Some(2) }, rendered));
-        assert!(same_offer(stamp(u32::MAX), stamp(1), Some((stamp(u32::MAX), 1))));
+        assert!(same_offer(&stamp(10), &stamp(12), rendered.as_ref()));
+        assert!(same_offer(&stamp(11), &stamp(12), rendered.as_ref()));
+        assert!(same_offer(&stamp(12), &stamp(12), None));
+        assert!(!same_offer(&stamp(10), &stamp(13), rendered.as_ref()));
+        assert!(!same_offer(&stamp(9), &stamp(12), rendered.as_ref()));
+        assert!(!same_offer(&stamp(10), &ClipboardStamp { owner: Some(2), ..stamp(12) }, rendered.as_ref()));
+        assert!(same_offer(&stamp(u32::MAX), &stamp(1), Some(&(stamp(u32::MAX), 1))));
+    }
+
+    #[test]
+    fn queued_reads_require_a_retry_when_another_reader_renders_the_offer() {
+        let stamp = |sequence, formats| ClipboardStamp { sequence, owner: Some(1), formats: Some(formats) };
+        let copied = stamp(10, vec![1, 2]);
+        assert!(same_offer(&copied, &stamp(10, vec![1, 2]), None));
+        assert!(!same_offer(&copied, &stamp(12, vec![1, 2]), None));
+        assert!(same_offer(&copied, &stamp(12, vec![1, 2]), Some(&(stamp(10, vec![1, 2]), 12))));
+        assert!(!same_offer(&copied, &stamp(12, vec![1, 3]), None));
+        assert!(!same_offer(&copied, &stamp(12, vec![2, 1]), None));
+    }
+
+    #[test]
+    fn a_second_copy_from_the_same_owner_with_identical_formats_is_rejected() {
+        let stamp = |sequence| ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1, 2]) };
+        let copied = stamp(10);
+        let rendered = Some((stamp(10), 12));
+        assert!(!same_offer(&copied, &stamp(13), rendered.as_ref()));
+    }
+
+    #[test]
+    fn an_internal_paste_skips_the_busy_system_clipboard() {
+        let ours = Some(10);
+        let internal: Option<DeferredClipboardRead> = prepare_external_offer(10, ours, || panic!("an internal paste must skip the system clipboard"));
+        assert!(internal.is_none());
+
+        let mut external = prepare_external_offer(11, ours, || read_on_any_thread_later(true, |_| Err(ClipboardError::Busy), |_| u64::MAX))
+            .unwrap_or_else(|| panic!("a different sequence must prepare a system clipboard read"));
+        let Err(error) = external(&[BITMAP]) else { panic!("the external read must report contention") };
+        assert_eq!(error, ClipboardError::Busy.to_string());
+    }
+
+    #[test]
+    fn a_busy_deferred_read_returns_an_error() {
+        let mut read = read_on_any_thread_later(true, |_| Err(ClipboardError::Busy), |_| u64::MAX).expect("the clipboard has an offer");
+        let Err(error) = read(&[BITMAP]) else { panic!("the busy read must fail") };
+        assert_eq!(error, ClipboardError::Busy.to_string());
     }
 }

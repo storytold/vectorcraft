@@ -33,6 +33,41 @@ pub type DeferredClipboardRead = Box<dyn FnMut(&[&str]) -> Result<Option<Flavor>
 /// Returns `None` if the clipboard holds that copy or has none of the formats.
 pub type PrepareClipboardRead = Box<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead>>;
 
+#[cfg(windows)]
+type ShortcutOffer = std::sync::Arc<dyn Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync>;
+
+#[cfg(windows)]
+type ShortcutOffers = Vec<(u64, ShortcutOffer)>;
+
+/// Saves a deferred shortcut's clipboard offer under the input time the runtime reports in `Fired::time`.
+#[cfg(windows)]
+pub fn remember_shortcut_offer(
+    ctx: &egui::Context,
+    time: f64,
+    offer: impl Fn(&[&str], Option<u32>) -> Option<DeferredClipboardRead> + Send + Sync + 'static,
+) {
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"))
+            .push((time.to_bits(), std::sync::Arc::new(offer)));
+    });
+}
+
+/// Clears offers after the app has dispatched the runtime's frame output.
+#[cfg(windows)]
+pub fn clear_shortcut_offers(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers")));
+}
+
+/// Returns the captured offer for a replayed paste key.
+#[cfg(windows)]
+pub(crate) fn shortcut_offer(ctx: &egui::Context, time: f64) -> Option<PrepareClipboardRead> {
+    let offer = ctx.data_mut(|data| {
+        let offers = data.get_temp_mut_or_default::<ShortcutOffers>(egui::Id::unique("vectorcraft.clipboard.shortcut_offers"));
+        offers.iter().find(|(at, _)| *at == time.to_bits()).map(|(_, offer)| std::sync::Arc::clone(offer))
+    })?;
+    Some(Box::new(move |mimes, ours| offer(mimes, ours)))
+}
+
 /// Makes a flavor off the UI thread and reports whether the text saved after a failed write changed.
 pub(crate) type MakeFlavour = Box<dyn FnOnce() -> (Result<Option<Flavour>, String>, bool) + Send>;
 
@@ -714,9 +749,13 @@ impl VectorcraftApp {
             _ => (None, false),
         };
         Ok(Some(Box::new(move || {
-            let result = choose_paste_flavour(first(), || {
-                if picture_busy { Err(ClipboardError::Busy.to_string()) } else { Ok(picture.and_then(|read| read())) }
-            });
+            let result =
+                choose_paste_flavour(
+                    first(),
+                    || {
+                        if picture_busy { Err(ClipboardError::Busy.to_string()) } else { Ok(picture.and_then(|read| read())) }
+                    },
+                );
             let result = if picture_busy && matches!(result, Ok(None)) { Err(ClipboardError::Busy.to_string()) } else { result };
             (result, false)
         })))
