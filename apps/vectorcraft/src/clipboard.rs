@@ -1384,8 +1384,8 @@ mod portable {
         }
     }
 
-    /// Return an empty list for `ContentNotAvailable` if the clipboard offers no file list.
-    /// X11 can also return this error when an offered file list times out.
+    /// Return an empty list for `ContentNotAvailable` if the clipboard offers no `text/uri-list`.
+    /// X11 can also return this error when an offered `text/uri-list` times out.
     fn file_list_result(result: Result<Vec<PathBuf>, arboard::Error>, offers: impl FnOnce(&'static str) -> bool) -> Result<Vec<PathBuf>, String> {
         match result {
             Err(arboard::Error::ContentNotAvailable) if !offers(super::FILE_LIST) => Ok(vec![]),
@@ -1497,13 +1497,13 @@ mod portable {
 
         /// What a paste of one of `mimes` takes, once this read's answer comes, waiting for it until
         /// `waits.image` ([`IMAGE_WAIT`](super::loads::IMAGE_WAIT)) after it was sent, as long as a
-        /// paste's bitmap read waits. Once it comes,
-        /// the same read is made again, since the clipboard may have changed hands meanwhile.
+        /// paste's bitmap read waits. Once the answer comes, the paste repeats the read unless it
+        /// was for copied files and none of `mimes` can take them.
         /// An error when that answer doesn't come: the app that copied never sent its data. `None`,
         /// so the paste takes the internal clipboard, when the
         /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
-        /// there; when that takes a read of its own, copied files are read before it, and before a
-        /// bitmap read the text as well. Otherwise
+        /// there; when that takes a read of its own, the paste reads any requested files first.
+        /// It also reads any requested text before a bitmap check. Otherwise
         /// the clipboard is read as
         /// [`Clipboard::read_now_or_later`] and the paste read it, the new answer standing in for
         /// the read it answers: copied files, else
@@ -1525,8 +1525,9 @@ mod portable {
                     .and_then(|a| super::loads::wait_for_answer(&a, follow_up_wait(self.waits, request, self.sent, Instant::now())))
                     .unwrap_or_else(|why| Answer::failed(request, why))
             };
+            let take_files = takes_files(mimes);
             // The late answer may come from an app that lost the clipboard while it was awaited.
-            let mut answer = Some(fresh(self.request));
+            let mut answer = (self.request != Request::Files || take_files).then(|| fresh(self.request));
             // The Copy made here is read as it was written, whatever the late read was: a Copy's
             // text read that answers late leaves a bitmap Copy with no text to compare.
             let written = match ours {
@@ -1545,14 +1546,16 @@ mod portable {
                     None
                 }
             };
-            if let Some(written) = written.filter(|w| answer.as_ref().is_some_and(|a| a.request() != *w)) {
-                // Copied files are read first: a Copy made here writes none, and a read of the
-                // Copy's format that gets no answer leaves the worker busy for the files' read.
-                let files = answer.take_if(|a| a.request() == Request::Files).unwrap_or_else(|| fresh(Request::Files));
-                if let Some(f) = paste_files(files) {
-                    return Ok(Some(f));
+            if let Some(written) = written.filter(|w| answer.as_ref().is_none_or(|a| a.request() != *w)) {
+                if take_files {
+                    // Copied files are read first: a Copy made here writes none, and a read of the
+                    // Copy's format that gets no answer leaves the worker busy for the files' read.
+                    let files = answer.take_if(|a| a.request() == Request::Files).unwrap_or_else(|| fresh(Request::Files));
+                    if let Some(f) = paste_files(files) {
+                        return Ok(Some(f));
+                    }
+                    files_read = true;
                 }
-                files_read = true;
                 // The text is read before a bitmap check for the same reason: a bitmap read that
                 // gets no answer leaves the worker busy for the text's read.
                 if written == Request::Image && mimes.contains(&TEXT) && !answer.as_ref().is_some_and(|a| a.request() == Request::Text) {
@@ -1576,7 +1579,10 @@ mod portable {
                 Some(answer) => answer,
                 None => fresh(request),
             };
-            if !files_read && let Some(f) = paste_files(read(Request::Files)) {
+            if take_files
+                && !files_read
+                && let Some(f) = paste_files(read(Request::Files))
+            {
                 return Ok(Some(f));
             }
             let offers = self.offers;
@@ -1650,14 +1656,14 @@ mod portable {
         why == arboard::Error::ContentNotAvailable.to_string() && !offers(mime)
     }
 
-    /// Check whether the Linux clipboard offers `mime` as text, PNG, or a file list.
+    /// Check whether the Linux clipboard offers `mime` as text, PNG, or `text/uri-list`.
     /// Use the same type query as [`Offered::read`] and account for unanswered X11 queries
     /// ([`listed_or_unanswered`]). Return false on other systems.
     fn offers(mime: &'static str) -> bool {
         #[cfg(target_os = "linux")]
         {
             if on_data_control() {
-                return super::data_control::offered().is_some_and(|types| super::wayland::wire_type(mime, &types).is_some());
+                return super::data_control::offered().is_some_and(|types| arboard_offers_type(mime, &types));
             }
             let Some(x11) = super::x11::Reader::connect() else { return false };
             listed_or_unanswered(mime, x11.targets_answered(super::loads::LOAD_WAIT), || x11.owned())
@@ -1669,6 +1675,15 @@ mod portable {
         }
     }
 
+    /// Check for arboard's file-list type or the matching text or bitmap type.
+    #[cfg(target_os = "linux")]
+    fn arboard_offers_type(mime: &str, types: &[String]) -> bool {
+        match mime {
+            super::FILE_LIST => types.iter().any(|ty| ty == super::FILE_LIST),
+            _ => super::wayland::wire_type(mime, types).is_some(),
+        }
+    }
+
     /// Whether an X11 clipboard offers `mime`, `types` being what its owner says it offers
     /// ([`Reader::targets_answered`](super::x11::Reader::targets_answered)): not when nobody owns
     /// it, the owner refuses to say or its list is too long. An owner that doesn't answer may
@@ -1676,7 +1691,7 @@ mod portable {
     #[cfg(target_os = "linux")]
     fn listed_or_unanswered(mime: &'static str, types: Result<Option<Vec<String>>, super::x11::Unanswered>, owned: impl FnOnce() -> bool) -> bool {
         match types {
-            Ok(types) => types.is_some_and(|types| super::wayland::wire_type(mime, &types).is_some()),
+            Ok(types) => types.is_some_and(|types| arboard_offers_type(mime, &types)),
             Err(super::x11::Unanswered) => owned(),
         }
     }
@@ -1707,7 +1722,7 @@ mod portable {
 
     /// Return work that makes the bitmap flavour, or `Ok(None)` if the clipboard holds no bitmap.
     /// Return other errors to the caller, including when a busy worker cannot take the request.
-    fn bitmap_read(later: Result<ImageWork, String>) -> Result<Option<ClipboardRead>, String> {
+    fn bitmap_read(later: Result<ImageWork, String>, offers: fn(&'static str) -> bool) -> Result<Option<ClipboardRead>, String> {
         match later {
             Ok(read) => Ok(Some(ClipboardRead::Later(bitmap_work(read, offers)))),
             Err(why) if not_held(&why, BITMAP, offers) => Ok(None),
@@ -1715,8 +1730,8 @@ mod portable {
         }
     }
 
-    /// Try copied files first, then the requested formats. Keep the first read error when no
-    /// format can be read.
+    /// Try copied files when `mimes` accepts them, then try the requested formats. Keep the first
+    /// read error when no format can be read.
     fn read_arboard_paste<B>(
         cb: &mut B,
         mimes: &[&'static str],
@@ -1724,15 +1739,17 @@ mod portable {
         text: impl Fn(&mut B) -> Result<String, String>,
         image_later: impl Fn(&mut B) -> Result<ImageWork, String>,
     ) -> Result<Option<ClipboardRead>, String> {
-        let mut failed = match file_list(cb) {
-            Ok(paths) => {
-                if let Some(f) = copied_file(paths, mimes) {
-                    return Ok(Some(ClipboardRead::Now(f)));
+        let mut failed = None;
+        if takes_files(mimes) {
+            match file_list(cb) {
+                Ok(paths) => {
+                    if let Some(f) = copied_file(paths, mimes) {
+                        return Ok(Some(ClipboardRead::Now(f)));
+                    }
                 }
-                None
+                Err(why) => failed = Some(why),
             }
-            Err(why) => Some(why),
-        };
+        }
         let read = mimes.iter().find_map(|&mime| {
             #[cfg(target_os = "macos")]
             if let Some(f) = super::mac::read(mime) {
@@ -1744,7 +1761,7 @@ mod portable {
                     Err(why) if not_held(&why, TEXT, offers) => Ok(None),
                     Err(why) => Err(why),
                 },
-                BITMAP => bitmap_read(image_later(cb)),
+                BITMAP => bitmap_read(image_later(cb), offers),
                 _ => Ok(None),
             };
             match read {
@@ -2891,21 +2908,39 @@ mod portable {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn an_unavailable_x11_file_list_is_an_error_when_offered() {
+        fn an_unavailable_x11_file_list_is_an_error_when_uri_list_is_offered() {
             let read = |target: &str| {
-                file_list_result(Err(arboard::Error::ContentNotAvailable), |mime| {
-                    listed_or_unanswered(mime, Ok(Some(vec![target.to_string()])), || panic!("the list answers"))
-                })
+                let files = |_: &mut ()| {
+                    file_list_result(Err(arboard::Error::ContentNotAvailable), |mime| {
+                        listed_or_unanswered(mime, Ok(Some(vec![target.to_string()])), || panic!("the list answers"))
+                    })
+                };
+                read_arboard_paste(&mut (), &[SVG], files, |_| panic!("no text is asked for"), |_| panic!("no bitmap is asked for"))
             };
-            assert_eq!(read("text/uri-list"), Err(arboard::Error::ContentNotAvailable.to_string()));
-            assert_eq!(read("x-special/gnome-copied-files"), Err(arboard::Error::ContentNotAvailable.to_string()));
-            assert_eq!(read("UTF8_STRING"), Ok(vec![]));
+            assert_eq!(read("text/uri-list").err(), Some(arboard::Error::ContentNotAvailable.to_string()));
+            assert!(matches!(read("x-special/gnome-copied-files"), Ok(None)));
+            assert!(matches!(read("TEXT/URI-LIST"), Ok(None)));
+            assert!(matches!(read("UTF8_STRING"), Ok(None)));
         }
 
         #[test]
         fn a_bitmap_read_keeps_a_read_failure() {
-            assert!(bitmap_read(Err("the bitmap can't be decoded".into())).is_err());
-            assert!(matches!(bitmap_read(Err(arboard::Error::ContentNotAvailable.to_string())), Ok(None)), "no bitmap is nothing to paste");
+            let not_available = || Err(arboard::Error::ContentNotAvailable.to_string());
+            assert!(bitmap_read(Err("the bitmap can't be decoded".into()), |_| false).is_err());
+            assert!(matches!(bitmap_read(not_available(), |_| false), Ok(None)), "no bitmap is nothing to paste");
+            assert!(bitmap_read(not_available(), |mime| mime == BITMAP).is_err(), "a bitmap offered and not sent can't be read");
+        }
+
+        #[test]
+        fn a_text_only_paste_skips_the_file_list() {
+            let mut asked_for_files = false;
+            let files = |_: &mut ()| {
+                asked_for_files = true;
+                Err("the file list reader is busy".into())
+            };
+            let read = read_arboard_paste(&mut (), &[TEXT], files, |_| Ok("clipboard text".into()), |_| panic!("no bitmap is asked for"));
+            assert!(!asked_for_files, "a text-only paste does not ask for copied files");
+            assert!(matches!(read, Ok(Some(ClipboardRead::Now(f))) if f.mime == TEXT && f.data.as_slice() == b"clipboard text"));
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
@@ -3006,6 +3041,29 @@ mod portable {
             assert_eq!(paste.join().unwrap().unwrap().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
             // The text was read before the bitmap read that could leave the worker busy.
             assert_eq!(*asked.lock().unwrap(), [Request::Files, Request::Files, Request::Text, Request::Image]);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_text_only_late_paste_skips_the_file_list() {
+            for ours in [None, Some(Ours::Image(2, 1))] {
+                let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let seen = asked.clone();
+                let (mut cb, release) = slow_owner(move |request| {
+                    seen.lock().unwrap().push(request);
+                    match request {
+                        Request::Text => Answer::Text(Ok("copied elsewhere".into())),
+                        Request::Files => Answer::Files(Err("the file list could not be read".into())),
+                        Request::Image => Answer::failed(request, "no bitmap".into()),
+                    }
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let late = Late::Arboard(cb.unanswered(&[TEXT]).expect("the text read is kept for the paste"));
+                drop(release);
+                let pasted = late.paste(ours.as_ref(), &[TEXT]).unwrap().expect("the text is pasted");
+                assert_eq!((pasted.mime, pasted.data), (TEXT, b"copied elsewhere".to_vec()));
+                assert!(!asked.lock().unwrap().contains(&Request::Files), "a text-only late paste does not ask for copied files");
+            }
         }
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
