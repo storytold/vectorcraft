@@ -15,13 +15,22 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nusb::MaybeFuture as _;
-use nusb::descriptors::TransferType;
-use nusb::io::{EndpointRead, EndpointWrite};
-use nusb::transfer::{Bulk, Direction, In, Out};
+// nusb builds for these systems only (crates/cut/Cargo.toml); every `cfg` on USB code here repeats
+// this list.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
+use nusb::{
+    MaybeFuture as _,
+    descriptors::TransferType,
+    io::{EndpointRead, EndpointWrite},
+    transfer::{Bulk, Direction, In, Out},
+};
 
 use crate::send::Port;
 
+/// Whether this build sends to USB cutters: on Linux, Android, Windows and macOS, the systems nusb
+/// has a backend for. Elsewhere, such as on FreeBSD, [`usb_cutters`] and a [`Connection::Usb`] send
+/// fail with [`io::ErrorKind::Unsupported`].
+pub const USB: bool = cfg!(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"));
 /// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
 pub const USB_VENDOR: u16 = 0x0B4D;
 /// The network port when an address gives none: the raw printing port.
@@ -35,6 +44,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long connecting to a network address may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 const USB_BUFFER: usize = 4096;
 /// The most unread input dropped before a status query.
 const DISCARD_BYTES: usize = 64 * 1024;
@@ -64,7 +74,10 @@ impl Connection {
     /// Opens the port.
     pub fn open(&self) -> io::Result<Box<dyn Port + Send>> {
         match self {
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
             Self::Usb { location } => Ok(Box::new(UsbPort::open(location.as_deref())?)),
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
+            Self::Usb { .. } => Err(no_usb()),
             Self::Serial { path, baud } => {
                 check_baud(*baud)?;
                 // Held until the port and a drain still running on it have ended, as a file send's
@@ -315,7 +328,9 @@ pub fn is_usb_cutter(vendor: u16) -> bool {
     vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb.is_some_and(|(v, _)| v == vendor))
 }
 
-/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes.
+/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes. On a system nusb has no
+/// backend for, such as FreeBSD, this is an [`io::ErrorKind::Unsupported`] error.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
     Ok(devices
@@ -328,21 +343,37 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
         .collect())
 }
 
+/// The USB cutters connected: an [`io::ErrorKind::Unsupported`] error, since nusb has no backend
+/// for this system.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
+pub fn usb_cutters() -> io::Result<Vec<Found>> {
+    Err(no_usb())
+}
+
+/// The error for a USB listing or send on a system nusb has no backend for.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
+fn no_usb() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "USB cutters are not available on this system: connect the cutter by serial port or network")
+}
+
 /// The serial ports on this computer, at `baud`.
 pub fn serial_ports(baud: u32) -> io::Result<Vec<Found>> {
     let ports = serialport::available_ports().map_err(io::Error::from)?;
     Ok(ports.into_iter().map(|p| Found { name: p.port_name.clone(), connection: Connection::Serial { path: p.port_name, baud } }).collect())
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 fn location(d: &nusb::DeviceInfo) -> String {
     format!("{}-{}", d.bus_id(), d.device_address())
 }
 
 /// Bulk out and in on interface 0 of a USB cutter.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 struct UsbPort {
     pipes: Option<(EndpointWrite<Bulk>, EndpointRead<Bulk>)>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 impl UsbPort {
     fn open(at: Option<&str>) -> io::Result<Self> {
         let info = nusb::list_devices()
@@ -405,6 +436,7 @@ fn timed_out_is_empty(read: io::Result<usize>) -> io::Result<usize> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 impl Port for UsbPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let (writer, _) = self.pipes()?;
