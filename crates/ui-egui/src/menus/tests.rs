@@ -2196,6 +2196,7 @@ fn use_profile_defaults_says_what_the_profile_could_not_bring() {
 }
 
 /// Playing a recorded Use Profile Defaults step shows the name of an unusable color profile in the status bar.
+/// Choosing Web from the File menu clears that warning.
 #[test]
 fn playing_recorded_profile_defaults_shows_the_profile_warning() {
     use crate::panels::actions::{PLAY_ACTION, START_RECORDING, STOP_RECORDING};
@@ -2218,6 +2219,12 @@ fn playing_recorded_profile_defaults_shows_the_profile_warning() {
     app.status("");
     app.run(PLAY_ACTION, json!({"action": recording["name"]})).unwrap();
     assert!(app.ui.status.contains(&broken), "the status bar names the color profile: {:?}", app.ui.status);
+    drop(app);
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    let status = menu.app().ui.status.clone();
+    assert!(status.is_empty(), "the status bar still shows {status:?}");
 }
 
 /// File › Use Profile Defaults › Print shows an error when the Print profile's file contains invalid bytes. A later Web

@@ -38,16 +38,19 @@ fn reply_warning(id: &str, v: &Value) -> Option<String> {
 }
 
 /// The status bar shows the first warning in a batch or panel event reply, looking at the reply before its steps.
-/// Batch results follow the order of the commands in `params`.
-fn command_status_warning(id: &str, params: &Value, v: &Value) -> Option<String> {
+/// Batch results follow the order of the commands in `params`. The warning is returned with its command ID.
+fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &Value) -> Option<(String, &'a str)> {
     match id {
-        "command.batch" => reply_warning(id, v).or_else(|| {
+        "command.batch" => reply_warning(id, v).map(|warning| (warning, id)).or_else(|| {
             let results = v.get("results")?.as_array()?;
             let steps = params.get("commands")?.as_array()?;
-            results.iter().zip(steps).find_map(|(result, step)| reply_warning(step["command"].as_str().unwrap_or_default(), result))
+            results.iter().zip(steps).find_map(|(result, step)| {
+                let source_id = step["command"].as_str().unwrap_or_default();
+                reply_warning(source_id, result).map(|warning| (warning, source_id))
+            })
         }),
-        "plugin.panelEvent" => panels::command_warning(v).map(str::to_string),
-        _ => reply_warning(id, v),
+        "plugin.panelEvent" => panels::command_warning(v).map(|warning| (warning.to_string(), id)),
+        _ => reply_warning(id, v).map(|warning| (warning, id)),
     }
 }
 
@@ -57,7 +60,7 @@ fn command_status_warning(id: &str, params: &Value, v: &Value) -> Option<String>
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
     for id in ["cut.export", "file.newProfiles.applyDefaults"] {
-        assert_eq!(command_status_warning(id, &Value::Null, &reply).as_deref(), Some("Preview warning; Profile warning; Font warning"));
+        assert_eq!(command_status_warning(id, &Value::Null, &reply), Some(("Preview warning; Profile warning; Font warning".to_string(), id)));
     }
 }
 
@@ -71,20 +74,22 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
     let preview_result = json!({"language": "hpgl", "pathCount": 1, "warnings": ["Preview list warning"]});
     let cases = [
         (
-            json!({"command": "file.newProfiles.applyDefaults", "params": {"name": "Print"}}),
+            "file.newProfiles.applyDefaults",
+            json!({"name": "Print"}),
             json!({"name": "Print", "changed": true, "warnings": ["Profile warning", "Font warning"]}),
             "Profile warning; Font warning",
         ),
         (
-            json!({"command": "cut.export", "params": {}}),
+            "cut.export",
+            json!({}),
             json!({"language": "hpgl", "pathCount": 1, "warnings": ["Cut warning", "Encoding warning"]}),
             "Cut warning; Encoding warning",
         ),
     ];
-    for (step, result, expected) in cases {
-        let params = json!({"commands": [preview, step]});
+    for (id, step_params, result, expected) in cases {
+        let params = json!({"commands": [preview, {"command": id, "params": step_params}]});
         let reply = json!({"results": [preview_result, result]});
-        assert_eq!(command_status_warning("command.batch", &params, &reply).as_deref(), Some(expected));
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_string(), id)));
     }
 }
 
@@ -406,8 +411,8 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                if let Some(w) = command_status_warning(id, &params, v).as_deref() {
-                    self.set_command_warning(id, w);
+                if let Some((warning, source_id)) = command_status_warning(id, &params, v) {
+                    self.set_command_warning(id, source_id, &warning);
                 }
             }
         }
@@ -476,8 +481,8 @@ impl VectorcraftApp {
         }
     }
 
-    fn set_command_warning(&mut self, id: &str, warning: &str) {
-        if id == "file.newProfiles.applyDefaults" {
+    fn set_command_warning(&mut self, id: &str, source_id: &str, warning: &str) {
+        if source_id == "file.newProfiles.applyDefaults" {
             self.set_profile_defaults_status(warning);
         } else {
             self.ui.status = warning.to_string();
