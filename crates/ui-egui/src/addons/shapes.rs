@@ -16,9 +16,9 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
+use craft_geom::shapes::EllipseMode;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::shapes::EllipseMode;
 use vectorcraft_tools::addons::box3d::{self, CustomShape};
 
 use crate::VectorcraftApp;
@@ -663,7 +663,7 @@ mod cancel_tests {
         panel.frame();
         panel.click_role("TL", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("4.125");
+        panel.type_text(&crate::tests::regional_text("4.125"));
         panel.frame();
         let proposed = panel.app().session.tool_options();
         assert_ne!(proposed["cornerRadii"], before["cornerRadii"]);

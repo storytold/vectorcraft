@@ -11,14 +11,18 @@ pub struct Interaction {
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
-    /// The document's [`crate::DocState::revision`] when the interaction began. The previews change the document's
-    /// revision, and this value stays the same until the interaction ends.
+    /// The baseline document's [`crate::DocState::revision`]. Previews keep this value; replacing or changing the
+    /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
     pub(crate) tool: bool,
+    /// A dialog's live preview began it: a command from outside the dialog runs as a step of its
+    /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
+    /// (a `file.*` command still runs inside it).
+    pub dialog: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
@@ -69,6 +73,11 @@ pub struct Interaction {
     /// A switch to another document keeps the previews as one undo step in this one, as a panel field's scrub keeps
     /// its edits; otherwise the switch cancels the interaction, as it does a drag.
     pub keep_on_switch: bool,
+    /// The selected gradient stop, midpoint and freeform point for the interaction's document baseline: the undo step
+    /// keeps them. Rebasing onto an outside command's document also takes the marks that command left.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
+    /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
+    pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
 }
 
 impl Interaction {
@@ -100,6 +109,10 @@ pub(crate) struct HeldInteraction {
     /// The new-art paints when the command began: a change the command makes to them stays when
     /// the interaction's next preview or a cancel puts back the paints it began with.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The command's own selection steps went into the journal before it ran.
+    pub(crate) journaled: bool,
+    /// The command returned an error.
+    pub(crate) refused: bool,
 }
 
 /// The per-document state an interaction puts back when it is canceled, besides the document and
@@ -174,6 +187,8 @@ pub(crate) struct PreviewCopies {
 pub struct UndoGroup {
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
+    /// The selected gradient stop, midpoint and freeform point when the group began.
+    pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The document before the group's first edit, as the undo step that edit recorded keeps it.
     pub(crate) first: Option<Arc<Document>>,
     /// The numbers of the journal entries made in the group's document while it was open: a canceled

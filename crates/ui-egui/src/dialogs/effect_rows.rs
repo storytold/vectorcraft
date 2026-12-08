@@ -185,10 +185,12 @@ pub(super) fn scribble(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 /// Drop Shadow: the generic rows with step arrows, then the Color/Darkness choice and its two fields.
 pub(super) fn drop_shadow(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let shades = SHADES.iter().map(|(label, value)| ((*value).to_owned(), data_label(label))).collect();
-    let rows = generic(cx, fields)
-        .into_iter()
-        .filter(|p| !matches!(p.key.as_str(), "shade" | "color" | "darkness"))
-        .map(|p| if matches!(p.key.as_str(), "opacity" | "x" | "y" | "blur") { p.step_arrows(StepArrows::Leading) } else { p });
+    let rows = generic(cx, fields).into_iter().filter_map(|p| match p.key.as_str() {
+        "shade" | "color" | "darkness" => None,
+        "opacity" => Some(p.bounds(Some(0.0), Some(100.0)).unit(UnitKind::Percent).step_arrows(StepArrows::Leading)),
+        "x" | "y" | "blur" => Some(p.step_arrows(StepArrows::Leading)),
+        _ => Some(p),
+    });
     rows.chain([
         Param::new("shade", Label::Empty, ParamKind::radio(shades, None)),
         Param::new("color", lbl!("Color"), ParamKind::color(None)).enabled_when("shade", "color").under_option("color"),

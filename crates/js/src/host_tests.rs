@@ -25,6 +25,31 @@ fn non_finite_indexer_keys_reach_the_host_unchanged() {
 }
 
 #[test]
+fn a_host_class_named_like_a_built_in_global_leaves_the_built_in() {
+    let mut r = Realm::with_options(Options { es2015: true, ..Options::default() }, Limits { fuel: 10_000_000, ..Limits::default() });
+    let name: HostFunction = Rc::new(|_| Ok(Data::String("art".into())));
+    let class = HostClass {
+        name: "Symbol".into(),
+        parent: None,
+        members: vec![("name".into(), HostMember::Get(name))],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Symbol", &[1.0]))]).unwrap();
+    let source = "[typeof Symbol(), typeof Symbol.iterator, it.name, it instanceof Symbol].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("symbol|symbol|art|false".into()));
+}
+
+#[test]
+fn a_host_class_replaces_an_existing_global_other_than_symbol() {
+    let mut r = realm(1_000_000);
+    let class = HostClass { name: "Math".into(), parent: None, members: vec![], info: Vec::new(), index: None, construct: None };
+    r.define_host_classes(vec![class], vec![("it".into(), host_ref("Math", &[1.0]))]).unwrap();
+    assert_eq!(r.run("it instanceof Math && it.constructor === Math").unwrap(), JsValue::Bool(true));
+}
+
+#[test]
 fn host_receivers_obey_limits_lowered_after_the_object_was_created() {
     for limits in [DataLimits { depth: 64, bytes: 1_000, entries: 2 }, DataLimits { depth: 64, bytes: 1, entries: 100 }] {
         for expression in ["it[0]", "0 in it", "it.method()", "it.take(it)"] {
@@ -1130,6 +1155,41 @@ fn objects_of_a_host_class_report_its_available_members_as_their_own() {
 }
 
 #[test]
+fn a_member_a_class_declares_hides_the_one_its_parent_declares() {
+    let mut r = realm(1_000_000);
+    let value: HostFunction = Rc::new(|_| Ok(Data::Number(1.0)));
+    let missing: HostFunction = Rc::new(|_| Err(HostError::Error("not here yet".into())));
+    let base = HostClass {
+        name: "Base".into(),
+        parent: None,
+        members: vec![
+            ("size".to_string(), HostMember::Get(value.clone())),
+            ("later".to_string(), HostMember::Unavailable(missing.clone())),
+            ("kept".to_string(), HostMember::Get(value.clone())),
+        ],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    let leaf = HostClass {
+        name: "Leaf".into(),
+        parent: Some("Base".into()),
+        members: vec![("size".to_string(), HostMember::Unavailable(missing)), ("later".to_string(), HostMember::Get(value))],
+        info: Vec::new(),
+        index: None,
+        construct: None,
+    };
+    r.define_host_classes(vec![base, leaf], vec![("it".into(), host_ref("Leaf", &[1.0]))]).unwrap();
+    r.start(
+        "var read; try { it.size; read = 'read'; } catch (e) { read = 'threw'; }\
+         [it.hasOwnProperty('size'), it.propertyIsEnumerable('size'), read, it.hasOwnProperty('later'),\
+          it.propertyIsEnumerable('later'), it.hasOwnProperty('kept')].join()",
+    )
+    .unwrap();
+    assert_eq!(finish(&mut r, 1_000_000).0.unwrap(), JsValue::String("false,false,threw,true,true,true".into()));
+}
+
+#[test]
 fn an_unavailable_member_hides_the_member_its_parent_class_has() {
     let mut r = realm(1_000_000);
     let value: HostFunction = Rc::new(|_| Ok(Data::Number(1.0)));
@@ -1516,4 +1576,118 @@ proptest::proptest! {
         let JsValue::String(out) = r.run(&s).unwrap() else { panic!() };
         proptest::prop_assert!(matches!(out.as_str(), "ok" | "RangeError" | "TypeError"), "{}", out);
     }
+}
+
+/// A realm whose global `it` is a `Child` that inherits the File property `file` from `Base`. The
+/// setter records each path it is given and refuses one containing `bad`; `clear()` sets the
+/// property to null and `touch()` does nothing.
+fn file_property_realm() -> (Realm, Rc<RefCell<Vec<String>>>) {
+    file_property_realm_indexed(false)
+}
+
+/// [`file_property_realm`], with an indexer on `Child` when `indexed` that gives the last path the
+/// setter was given when it is called.
+fn file_property_realm_indexed(indexed: bool) -> (Realm, Rc<RefCell<Vec<String>>>) {
+    let mut r = realm(10_000_000);
+    let parse: HostFunction = Rc::new(|a| {
+        let fs = match a.first() {
+            Some(Data::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let name = fs.trim_start_matches('/').to_string();
+        let fields = [("fs", fs.clone()), ("uri", fs), ("name", name.clone()), ("display", name), ("path", "/".into()), ("parent", "/".into())];
+        Ok(Data::Object(fields.into_iter().map(|(k, v)| (k.to_string(), Data::String(v))).collect()))
+    });
+    let messages = ["notOpen", "badMode"].map(|k| (k.to_string(), HostItem::Value(Data::String(k.into()))));
+    r.define_file_classes(vec![
+        ("text".into(), HostItem::Object(messages.to_vec())),
+        ("current".into(), HostItem::Function(Rc::new(|_| Ok(Data::String("/".into()))))),
+        ("parse".into(), HostItem::Function(parse)),
+    ])
+    .unwrap();
+    let stored = Rc::new(RefCell::new(Data::Null));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let (get_stored, set_stored, clear_stored) = (stored.clone(), stored.clone(), stored);
+    let log = seen.clone();
+    let get: HostFunction = Rc::new(move |_| Ok(get_stored.borrow().clone()));
+    let set: HostFunction = Rc::new(move |args| {
+        let path = args.last().and_then(file_ref_path).unwrap_or("?").to_string();
+        if path.contains("bad") {
+            return Err(HostError::Error(format!("{path} is refused")));
+        }
+        log.borrow_mut().push(path.clone());
+        *set_stored.borrow_mut() = file_ref(&path);
+        Ok(Data::Undefined)
+    });
+    let clear: HostFunction = Rc::new(move |_| {
+        *clear_stored.borrow_mut() = Data::Null;
+        Ok(Data::Undefined)
+    });
+    let info = MemberInfo { data_type: "File".into(), ..MemberInfo::default() };
+    let base = HostClass {
+        name: "Base".into(),
+        parent: None,
+        members: vec![
+            ("file".into(), HostMember::Property { get, set }),
+            ("clear".into(), HostMember::Method(clear)),
+            ("touch".into(), HostMember::Method(Rc::new(|_| Ok(Data::Undefined)))),
+        ],
+        info: vec![("file".into(), info)],
+        index: None,
+        construct: None,
+    };
+    let last = seen.clone();
+    let index: Option<HostFunction> =
+        indexed.then(|| -> HostFunction { Rc::new(move |_| Ok(last.borrow().last().map_or(Data::Null, |p| Data::String(p.clone())))) });
+    let child = HostClass { name: "Child".into(), parent: Some("Base".into()), members: vec![], info: Vec::new(), index, construct: None };
+    r.define_host_classes(vec![base, child], vec![("it".into(), host_ref("Child", &[1.0]))]).unwrap();
+    (r, seen)
+}
+
+#[test]
+fn an_inherited_file_property_follows_its_files_new_path() {
+    let (mut r, seen) = file_property_realm();
+    r.run("var f = new File('/a'); it.file = f; f.changePath('/b'); it.touch();").unwrap();
+    assert_eq!(*seen.borrow(), ["/a", "/b"]);
+}
+
+#[test]
+fn an_indexed_read_follows_a_file_propertys_new_path() {
+    let (mut r, seen) = file_property_realm_indexed(true);
+    assert_eq!(r.run("var f = new File('/a'); it.file = f; f.changePath('/b'); it[0]").unwrap(), JsValue::String("/b".into()));
+    assert_eq!(*seen.borrow(), ["/a", "/b"]);
+}
+
+#[test]
+fn the_getter_gives_its_own_value_once_the_host_changes_a_file_property() {
+    let (mut r, _) = file_property_realm();
+    let source = "var f = new File('/a'); it.file = f; var same = it.file === f; it.clear(); [same, it.file === null].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("true|true".into()));
+}
+
+#[test]
+fn a_path_change_does_not_restore_a_property_the_host_cleared() {
+    let (mut r, seen) = file_property_realm();
+    let source = "var f = new File('/a'); it.file = f; it.clear(); f.changePath('/b'); it.touch(); it.file === null";
+    assert_eq!(r.run(source).unwrap(), JsValue::Bool(true));
+    assert_eq!(*seen.borrow(), ["/a"]);
+}
+
+#[test]
+fn a_refused_path_change_is_thrown_once() {
+    let (mut r, seen) = file_property_realm();
+    let source = "var f = new File('/a'); it.file = f; f.changePath('/bad'); var first = 'none'; try { it.touch(); } catch (e) { first = e.message; }\n\
+                  it.touch(); it.file = new File('/good'); first";
+    let JsValue::String(first) = r.run(source).unwrap() else { panic!("not a string") };
+    assert!(first.contains("refused"), "{first}");
+    assert_eq!(*seen.borrow(), ["/a", "/good"]);
+}
+
+#[test]
+fn a_file_whose_prototype_changes_is_no_longer_tracked() {
+    let (mut r, seen) = file_property_realm();
+    r.set_es2015(true);
+    let source = "var f = new File('/a'); it.file = f; Reflect.setPrototypeOf(f, Object.prototype); it.touch(); it.touch(); it.file !== f && it.file instanceof File";
+    assert_eq!(r.run(source).unwrap(), JsValue::Bool(true));
+    assert_eq!(*seen.borrow(), ["/a"]);
 }

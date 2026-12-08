@@ -145,13 +145,20 @@ pub(crate) fn keep_compound_aligned(d: &mut Document, id: NodeId, sc: Scaling) {
 /// [`keep_compound_aligned`] for the object at `path` in `d`'s tree, found already: the compound
 /// path is read at the parent's place, without looking either object up by id.
 pub(crate) fn keep_compound_aligned_at(d: &mut Document, path: &[usize], sc: Scaling) {
-    let Some((_, up)) = path.split_last() else { return };
-    if up.is_empty() || !d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned) {
+    if !in_aligned_compound(d, path) {
         return;
     }
-    if let Some(n) = d.node_mut_at(up) {
+    if let Some(n) = path.split_last().and_then(|(_, up)| d.node_mut_at(up)) {
         snap_object(n, sc);
     }
+}
+
+/// Whether the object at `path` in `d`'s tree is a path of a pixel-aligned compound path, which
+/// [`keep_compound_aligned_at`] snaps after a transform of the path.
+pub(crate) fn in_aligned_compound(d: &Document, path: &[usize]) -> bool {
+    path.split_last().is_some_and(|(_, up)| {
+        !up.is_empty() && d.node_at(up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }) && n.extras().pixel_aligned)
+    })
 }
 
 /// After any edit ([`Session::edit`]): snap each pixel-aligned object that the edit changed or added
@@ -512,9 +519,11 @@ fn holds_aligned(n: &Node) -> bool {
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_aligned(c)))
 }
 
-/// Snap pixel-aligned object `n` to the pixel grid: its stroke weights become whole points (at
-/// least 1), and its horizontal and vertical straight segments move to whole points, or to half
-/// points when a centered stroke has an odd weight, so that the stroke's edges fall on the grid.
+/// Snap pixel-aligned object `n` to the pixel grid: its stroke weights of 1 point or more become
+/// whole points ([`round_strokes`]), and its horizontal and vertical straight segments move to whole points, or to half
+/// points when a centered stroke has an odd weight, so that the edges of a whole-point stroke fall on the grid. A weight
+/// below 1 point is kept, and its painted edges fall between grid lines. Its segments snap to half points when another
+/// visible, painted, centered stroke on the object has an odd weight, and to whole points otherwise.
 /// A compound path snaps each of its paths. Placed gradients and linked opacity masks of an object
 /// whose anchors moved follow it ([`follow_snap`]).
 fn snap_object(n: &mut Node, sc: Scaling) {
@@ -574,10 +583,11 @@ fn follow_snap(n: &mut Node, before: Option<Rect>, sc: Scaling) {
     }
 }
 
-/// Round the stroke weights of `n` to whole points, at least 1 (strokes without weight stay
-/// without). Returns whether a visible, painted centered stroke has an odd weight.
+/// Round the stroke weights of `n` of 1 point or more to whole points. A weight below 1 point
+/// keeps its value, and a stroke without weight stays without. Returns whether a visible, painted
+/// centered stroke has an odd weight.
 fn round_strokes(n: &mut Node) -> bool {
-    let rounds = |w: f64| if w > 0.0 { w.round().max(1.0) } else { w };
+    let rounds = |w: f64| if w >= 1.0 { w.round() } else { w };
     let needs = n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if rounds(st.width) != st.width));
     if needs {
         for item in &mut n.appearance.items {
@@ -598,13 +608,18 @@ fn round_strokes(n: &mut Node) -> bool {
 /// Snap path object `n`'s horizontal and vertical straight segments ([`snap_segments`]). A path
 /// with Live Corners snaps the outline its corners are cut from. Another live shape is moved and
 /// scaled as a whole instead, from its path's bounds to the bounds of the snapped path, so that it
-/// stays a live shape. Returns whether it changed.
+/// stays a live shape. Relative radii of corners the snap straightens or bends are converted as an
+/// anchor edit converts them ([`vectorcraft_doc::rebase_relative_radii`]). Returns whether it changed.
 fn snap_path_node(n: &mut Node, half: bool, sc: Scaling) -> bool {
     let NodeKind::Path { path, live, .. } = &mut n.kind else { return false };
     let Some(shape) = live.as_deref_mut() else { return snap_segments(path, half) };
-    if let LiveShape::Path { base, .. } = shape {
+    if let LiveShape::Path { base, radii, radii_relative, .. } = shape {
+        let before = radii_relative.then(|| base.clone());
         if !snap_segments(base, half) {
             return false;
+        }
+        if let Some(before) = before {
+            vectorcraft_doc::rebase_relative_radii(&before, base, radii);
         }
         *path = shape.to_path();
         return true;

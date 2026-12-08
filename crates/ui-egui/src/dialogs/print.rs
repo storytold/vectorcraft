@@ -36,16 +36,17 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
 use craft::ui::shell::WindowDialogs;
 use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
+use craft_geom::Rect as DRect;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
-use vectorcraft_geom::Rect as DRect;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PrintArtboards, PrintImage, PrintLayers, PrintOverprints, PrintScaling,
     PrintSettings,
 };
 
 use super::form;
+use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
@@ -789,6 +790,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
             p.set_field("__summary.options", options.into());
             p.set_field("__summary.warnings", warnings.into());
             p.set_field("__inks", FieldValue::Json(inks));
+            for (key, on) in bitmap_companions(&d.settings) {
+                p.set_field(key, on.into());
+            }
         });
     }
     // Physical printing waits until the dialog has applied the discovered list.
@@ -1046,6 +1050,20 @@ fn scaling_ids(tiles: bool) -> Vec<&'static str> {
     PrintScaling::ALL.iter().filter(|s| s.tiles() == tiles).map(|s| s.id()).collect()
 }
 
+/// Set by the pump while Print as Bitmap is on for composite output: Advanced › Resolution takes input.
+const BITMAP_ON: &str = "__bitmap.on";
+/// Set by the pump while `advanced.bitmapResolution` is 0: the note on the raster effects resolution shows.
+const BITMAP_AT_DOCUMENT: &str = "__bitmap.atDocument";
+
+/// The values of [`BITMAP_ON`] and [`BITMAP_AT_DOCUMENT`] for the print settings `settings`.
+fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
+    let composite = settings["output"]["mode"].as_str() != Some(OutputMode::Separations.id());
+    let on = composite && settings["advanced"]["printAsBitmap"].as_bool() == Some(true);
+    // 0, the default, leaves the resolution to the document.
+    let at_document = settings["advanced"]["bitmapResolution"].as_f64().is_none_or(|ppi| ppi == 0.0);
+    [(BITMAP_ON, on), (BITMAP_AT_DOCUMENT, at_document)]
+}
+
 /// A summary line that the pump fills (`key` is a `__` companion of the fields), selectable and named `label`.
 fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
@@ -1177,7 +1195,7 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         std::iter::once((String::new(), tl!(SAME_AS_SOURCE).into())).chain(lists.profiles.iter().map(|p| (p.clone(), p.clone().into()))).collect();
     let intents = Intent::ALL
         .iter()
-        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), tl!(i.label()).into()))
+        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), intent_label(*i).into()))
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
@@ -1195,7 +1213,11 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         length("margin", tl!("Unprintable margin:")),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed.")),
         flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
-        note("bitmapNote", tl!("Each page prints as one image, at the document's raster effects resolution.")),
+        Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
+            .bounds(Some(0.0), Some(vectorcraft_pdf::MAX_BITMAP_RESOLUTION))
+            .unit(UnitKind::PixelsPerInch)
+            .enabled_when(BITMAP_ON, true),
+        note("bitmapNote", tl!("Each page prints as one image, at the document's raster effects resolution.")).visible_when(BITMAP_AT_DOCUMENT, true),
         Param::section(tl!("Overprint and Transparency Flattener Options")),
         pick::<PrintOverprints>("advanced.overprints", tl!("Overprints:")).enabled_when_in("output.mode", composite),
         Param::new("advanced.flattenerPreset", tl!("Preset:"), ParamKind::choice(flatteners, None)),
@@ -1391,11 +1413,11 @@ pub(super) fn option_label(option: &str) -> String {
     std::iter::once(SECTIONS.get(section).copied().unwrap_or_default().to_string()).chain(keys).collect::<Vec<_>>().join(" › ")
 }
 
-/// Changed options (`{option, value}`) with their choices as the dialog names them
-/// (`tileFull` → "Tile Full Pages").
+/// Changed options (`{option, value}`) with their choices as the dialog names them, in the UI
+/// language (`tileFull` → "Tile Full Pages").
 pub(super) fn labelled(changed: &mut [Value]) {
     fn label<T: Choice>(id: &str) -> Option<&'static str> {
-        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).copied()
+        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).map(|l| tl!(*l))
     }
     for c in changed {
         let Some(id) = c["value"].as_str() else { continue };
@@ -1412,7 +1434,7 @@ pub(super) fn labelled(changed: &mut [Value]) {
             "output.image" => label::<PrintImage>(id),
             "graphics.fonts" => label::<FontDownload>(id),
             "advanced.overprints" => label::<PrintOverprints>(id),
-            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(|i| i.label()),
+            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(intent_label),
             _ => None,
         };
         if let Some(l) = named {

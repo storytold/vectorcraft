@@ -697,7 +697,7 @@ fn no_art(name: &str) -> String {
 }
 
 /// Tile `i` of `p` ([`TILE_NAMES`] order): its art and its repeat frame, when it has art.
-fn tile(p: &brush::PatternBrush, i: usize) -> Option<(&Node, Option<vectorcraft_geom::Rect>)> {
+fn tile(p: &brush::PatternBrush, i: usize) -> Option<(&Node, Option<craft_geom::Rect>)> {
     match i {
         0 => Some((&p.side, p.side_frame)),
         1 => p.outer_corner.as_ref().map(|n| (n, p.outer_corner_frame)),
@@ -709,7 +709,7 @@ fn tile(p: &brush::PatternBrush, i: usize) -> Option<(&Node, Option<vectorcraft_
 
 /// Gives tile `i` of `p` ([`TILE_NAMES`] order) the art `art` and the repeat frame `frame`. The tile
 /// no longer comes from a pattern swatch, and a corner draws its own art.
-fn set_tile(p: &mut brush::PatternBrush, i: usize, art: Node, frame: Option<vectorcraft_geom::Rect>) {
+fn set_tile(p: &mut brush::PatternBrush, i: usize, art: Node, frame: Option<craft_geom::Rect>) {
     match i {
         0 => (p.side, p.side_frame, p.side_swatch) = (art, frame, None),
         1 => (p.outer_corner, p.outer_corner_frame, p.outer_corner_swatch, p.outer_source) = (Some(art), frame, None, None),
@@ -735,11 +735,8 @@ fn placed_art(b: &Brush, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Node>
                 let Some((art, frame)) = tile(pb, i) else { continue };
                 let mut children = vec![];
                 if let Some(f) = frame {
-                    let marker = Node::path(
-                        NodeId(0),
-                        vectorcraft_geom::shapes::rectangle(f),
-                        vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0),
-                    );
+                    let marker =
+                        Node::path(NodeId(0), craft_geom::shapes::rectangle(f), vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0));
                     children.push(Arc::new(marker));
                 }
                 children.push(Arc::new(art.clone()));
@@ -747,7 +744,7 @@ fn placed_art(b: &Brush, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Node>
                 g.name = Some((*tile_name).to_string());
                 let Some(r) = g.geometric_bounds_with(symbols) else { continue };
                 // Each tile sits right of the one before it, centered on the line y = 0.
-                g.transform(vectorcraft_geom::Affine::translate((x - r.x0, -r.center().y)), false);
+                g.transform(craft_geom::Affine::translate((x - r.x0, -r.center().y)), false);
                 x += r.width() + TILE_GAP;
                 tiles.push(Arc::new(g));
             }
@@ -770,7 +767,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = d.symbol_boxes();
     let mut art = placed_art(&b, &symbols).ok_or_else(|| bad(C, no_art(&name)))?;
     if let Some(r) = art.geometric_bounds_with(&symbols) {
-        art.transform(vectorcraft_geom::Affine::translate(at - r.center()), false);
+        art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
     let id = s.edit("Place Brush Art", |d, sel| {
@@ -788,7 +785,7 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
 /// rectangle's bounds, when `n` is a path of one closed subpath through the four corners of its
 /// bounds in order around them (either way), without curves, whose fills and strokes paint nothing
 /// and that has no other appearance.
-pub(crate) fn frame_marker(n: &Node) -> Option<vectorcraft_geom::Rect> {
+pub(crate) fn frame_marker(n: &Node) -> Option<craft_geom::Rect> {
     let NodeKind::Path { path, guide: false, clipping: false, .. } = &n.kind else { return None };
     let unpainted = n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|i| match i {
@@ -811,14 +808,14 @@ pub(crate) fn frame_marker(n: &Node) -> Option<vectorcraft_geom::Rect> {
 /// rectangle at its back marks the tile's frame, [`frame_marker`], and is left out of the art; a
 /// group left with one member gives that member), and so is each member of a group whose members
 /// are all such groups; any other art is the side tile.
-fn tiles_of(art: Node) -> Vec<(usize, Node, Option<vectorcraft_geom::Rect>)> {
+fn tiles_of(art: Node) -> Vec<(usize, Node, Option<craft_geom::Rect>)> {
     let named = |c: &Node| matches!(c.kind, NodeKind::Group { clip: false, .. }) && c.name.as_deref().is_some_and(|n| TILE_NAMES.contains(&n));
     let tiles = match &art.kind {
         _ if named(&art) => vec![Arc::new(art)],
         NodeKind::Group { children, clip: false } if !children.is_empty() && children.iter().all(|c| named(c)) => children.clone(),
         _ => return vec![(0, art, None)],
     };
-    let mut out: Vec<(usize, Node, Option<vectorcraft_geom::Rect>)> = vec![];
+    let mut out: Vec<(usize, Node, Option<craft_geom::Rect>)> = vec![];
     for t in tiles {
         let Some(i) = t.name.as_deref().and_then(|n| TILE_NAMES.iter().position(|x| *x == n)) else { continue };
         let mut g = (*t).clone();
@@ -947,8 +944,8 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::PathData;
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::PathData;
 
     /// The collector with a linear search of its output, kept to compare results with.
     fn listed_targets(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {

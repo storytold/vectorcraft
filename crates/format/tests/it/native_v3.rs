@@ -4,10 +4,10 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ColorProfiles, Composer, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask, Symbol};
 use vectorcraft_format::{FormatError, SaveOptions, VERSION, is_compressed, load, preview, save, save_with, sniff};
-use vectorcraft_geom::Affine;
 use vectorcraft_testkit::fixtures;
 use vectorcraft_testkit::invariants::{check_native_roundtrip, doc_json, json_approx_eq};
 
@@ -234,7 +234,7 @@ fn all_four_composers_round_trip() {
     use vectorcraft_doc::{TextKind, TextObject};
     let one = |c: Composer| {
         let mut d = Document::new(200.0, 200.0);
-        let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "ક\u{ACD}ક", Default::default());
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "ક\u{ACD}ક", Default::default());
         t.para.composer = c;
         t.kind = TextKind::Point;
         let id = d.alloc_id();

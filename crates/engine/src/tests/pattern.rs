@@ -1,10 +1,10 @@
 //! Pattern swatches, pattern editing mode and Repeat, driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{PATTERN_EDIT_LAYER, RepeatKind, TileType, pattern_paint};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tests_menucmds::place_undecodable_png;
@@ -245,7 +245,7 @@ fn replace_art_gives_a_pattern_new_tile_art() {
     assert_eq!(def.art[0].appearance, node(&s, blue).appearance);
     assert_ne!(def.art[0].id, blue, "a copy with an id of its own");
     // The red square's bounds start at (0, 0) and the blue rectangle's at (100, 100).
-    assert_eq!(def.tile, old.tile + vectorcraft_geom::Vec2::new(100.0, 100.0), "the tile moves with the art");
+    assert_eq!(def.tile, old.tile + craft_geom::Vec2::new(100.0, 100.0), "the tile moves with the art");
     assert_eq!((def.tile_type, &def.name), (old.tile_type, &old.name), "the options stay");
     assert_eq!((d.patterns.len(), place(&s), d.swatches_iter().count()), (1, at, swatches), "no new pattern or swatch");
     assert!(is_pattern(&node(&s, filled).appearance.fill_paint(), "Dots"), "the filled art keeps the pattern");
@@ -845,15 +845,15 @@ fn move_tile_with_art_moves_the_tile_when_all_of_the_art_moves() {
     s.execute("pattern.options", &json!({"moveTileWithArt": true})).unwrap();
     assert_eq!(s.execute("pattern.list", &json!({})).unwrap()["patterns"][0]["moveTileWithArt"], true);
     s.execute("object.move", &json!({"dx": 3, "dy": 4})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(3.0, 4.0));
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(3.0, 4.0));
     s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, -1, 2]})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(2.0, 6.0));
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(2.0, 6.0));
     let k = s.prefs.keyboard_increment;
     s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(2.0 + k, 6.0));
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(2.0 + k, 6.0));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(tile(&s), start + vectorcraft_geom::Vec2::new(3.0, 4.0), "undo puts the tile back");
+    assert_eq!(tile(&s), start + craft_geom::Vec2::new(3.0, 4.0), "undo puts the tile back");
     let moved = tile(&s);
 
     sel(&mut s, &art[..1]);
@@ -891,7 +891,7 @@ fn move_tile_with_art_counts_a_group_whose_members_all_moved() {
     assert_eq!(doc(&s).pattern("G").unwrap().tile, start, "one member of two");
     sel(&mut s, &members);
     s.execute("object.move", &json!({"dx": 0, "dy": 5})).unwrap();
-    assert_eq!(doc(&s).pattern("G").unwrap().tile, start + vectorcraft_geom::Vec2::new(0.0, 5.0), "every member");
+    assert_eq!(doc(&s).pattern("G").unwrap().tile, start + craft_geom::Vec2::new(0.0, 5.0), "every member");
 }
 
 /// Move Tile with Art moves the tile as far as the art moved: when the art is aligned to the pixel
@@ -1003,7 +1003,7 @@ fn paint_outside_the_layers(s: &mut Session, name: &str) {
     let t = id_of(&s.execute("text.create", &json!({"x": 20, "y": 300, "text": "Hi"})).unwrap());
     let p = pattern_paint(name);
     let d = doc_mut(s);
-    let shape = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+    let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
     let art = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::basic(p.clone(), Paint::None, 0.0));
     d.symbols.push(vectorcraft_doc::Symbol { name: "Sym".into(), art: Arc::new(art.clone()), dynamic: false });
     d.patterns.push(vectorcraft_doc::pattern::PatternDef::new("Other", vec![Arc::new(art.clone())]));
@@ -1455,7 +1455,7 @@ fn pdf_export_writes_patterns_nested_too_deep_as_tiles_with_a_warning() {
     use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
     use vectorcraft_doc::{Appearance, Document};
     let square = |paint: Paint| {
-        Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
+        Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
     };
     let mut d = Document::new(100.0, 100.0);
     d.patterns.push(PatternDef::new("P0", vec![Arc::new(square(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))))]));
@@ -1853,8 +1853,8 @@ fn mirror_axis_drag_previews_once_and_undo_redo_preserve_source() {
     let h = crate::tests::history(&s);
     let mut d = mirror_press(&mut s, axis.center);
     for dx in [20.0, 30.0, 40.0] {
-        mirror_drag(&mut s, &mut d, axis.center + vectorcraft_geom::Vec2::new(dx, 0.0), Mods::default());
-        assert!(close(mirror_axis(&s).center, axis.center + vectorcraft_geom::Vec2::new(dx, 0.0)));
+        mirror_drag(&mut s, &mut d, axis.center + craft_geom::Vec2::new(dx, 0.0), Mods::default());
+        assert!(close(mirror_axis(&s).center, axis.center + craft_geom::Vec2::new(dx, 0.0)));
     }
     s.apply_actions(d.finish()).unwrap();
     assert_eq!(crate::tests::history(&s).0, h.0 + 1);
@@ -1877,7 +1877,7 @@ fn mirror_axis_rotation_snaps_and_escape_restores_document_and_history() {
     let h = crate::tests::history(&s);
     let axis = mirror_axis(&s);
     let end = axis.ends[1];
-    let destination = axis.center + vectorcraft_geom::Vec2::new(70.0, 60.0);
+    let destination = axis.center + craft_geom::Vec2::new(70.0, 60.0);
     let shift = Mods { shift: true, ..Default::default() };
     let mut d = mirror_press(&mut s, end);
     mirror_drag(&mut s, &mut d, destination, shift);

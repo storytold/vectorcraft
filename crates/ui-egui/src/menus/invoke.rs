@@ -364,6 +364,13 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         }
         return true;
     }
+    // Make (Blend): Blend Options on the blend it makes, previewed live; OK makes it.
+    if id == crate::dialogs::blend_options::MAKE_CMD && p.as_object().is_none_or(|o| o.is_empty()) {
+        if let Err(e) = crate::dialogs::blend_options::open_make(app) {
+            app.status(e);
+        }
+        return true;
+    }
     // Blend Options…: its dialog, on the selected blend's options.
     if id == "object.blend.options" && p.as_object().is_none_or(|o| o.is_empty()) {
         if let Err(e) = crate::dialogs::blend_options::open(app) {

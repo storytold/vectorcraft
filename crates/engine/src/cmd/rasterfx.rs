@@ -17,13 +17,13 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Rect};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_render::effects::{self, RasterFx};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
@@ -71,7 +71,11 @@ fn resolution(v: &Value) -> Result<f64> {
             "screen" => 72.0,
             "medium" => 150.0,
             "high" => 300.0,
-            other => other.trim_end_matches("ppi").trim().parse::<f64>().map_err(|_| bad(C, format!("unknown resolution `{v}`")))?,
+            // Digits of other scripts read as ASCII digits do (`"३००"` is 300), as number fields read them,
+            // with one digit set for the whole value, exponent included (`"१e2"` is refused).
+            other => vectorcraft_doc::ascii_digits_one_number(other.trim_end_matches("ppi").trim())
+                .and_then(|n| n.parse::<f64>().ok())
+                .ok_or_else(|| bad(C, format!("unknown resolution `{v}`")))?,
         },
         v => v.as_f64().ok_or_else(|| bad(C, "resolution must be a number or screen|medium|high"))?,
     };

@@ -6,9 +6,9 @@
 
 use std::collections::HashSet;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Pick, Stretches};
 
 use super::super::super::draw2::replace_with_pieces;

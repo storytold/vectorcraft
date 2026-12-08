@@ -164,6 +164,66 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+#[test]
+fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const TO_AREA: &str = "Convert To Area Type";
+    const TO_POINT: &str = "Convert To Point Type";
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let point = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    let area = app.run("text.create", json!({"x": 20, "y": 100, "text": "Area type", "area": {"width": 120, "height": 60}})).unwrap()["id"].clone();
+    let rectangle = app.run("shape.rectangle", json!({"x": 160, "y": 40, "width": 40, "height": 40})).unwrap()["id"].clone();
+
+    app.run("select.set", json!({"ids": [point.clone()]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click_menu_item(TO_AREA);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_POINT));
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    menu.click_menu_item(TO_POINT);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [point.clone(), area]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(menu.menu_item_enabled(TO_POINT));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": []})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle.clone()]})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle, point]})).unwrap();
+    let group = menu.app().run("object.group", json!({})).unwrap()["id"].clone();
+    menu.app().run("select.set", json!({"ids": [group]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+}
+
 /// The Window menu keeps one check column: the labels of checked and unchecked panels, of plain
 /// commands and of submenus all start at the same x.
 #[test]
@@ -1106,7 +1166,7 @@ fn saved_views_store_and_restore_the_view() {
     {
         let v = app.view_mut().unwrap();
         v.zoom = 3.0;
-        v.center = vectorcraft_geom::Point::new(120.0, 80.0);
+        v.center = craft_geom::Point::new(120.0, 80.0);
     }
     app.run("view.saved.new", json!({"name": "Detail"})).unwrap();
     assert!(enabled(&app, "view.goto1") && !enabled(&app, "view.goto2"));
@@ -1176,7 +1236,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     for i in 1..=25 {
         {
             let v = app.view_mut().unwrap();
-            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, vectorcraft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
+            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, craft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
         }
         invoke(&mut app, "view.saved.new", json!({}));
         answer_open(&mut app, json!({}), true);
@@ -1195,7 +1255,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     answer_open(&mut app, json!({}), false);
     {
         let v = app.view_mut().unwrap();
-        (v.zoom, v.center, v.rotation) = (1.0, vectorcraft_geom::Point::new(0.0, 0.0), 0.0);
+        (v.zoom, v.center, v.rotation) = (1.0, craft_geom::Point::new(0.0, 0.0), 0.0);
     }
     assert_eq!(app.run("view.goto25", json!({})).unwrap()["name"], "View 25");
     let v = app.view().unwrap();
@@ -1229,6 +1289,30 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app.run("file.new", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app
+}
+
+#[test]
+fn graph_menu_requires_a_live_graph_and_explicit_ids_still_work() {
+    let mut app = app_with_a_rectangle();
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let commands = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+    assert!(enabled(&app, "graph.design"));
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120})).unwrap();
+    let graph = vectorcraft_doc::NodeId(graph["id"].as_u64().unwrap());
+    let state = app.session.active().unwrap();
+    let member = state.doc.node(graph).unwrap().children().unwrap()[0].id;
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.set", json!({"ids": [member.0]})).unwrap();
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.none", json!({})).unwrap();
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    let data = app.session.execute("graph.setData", &json!({"id": graph.0})).unwrap();
+    assert!(data["csv"].is_string());
+    assert_eq!(app.session.active().unwrap().selection.objects, [rectangle]);
 }
 
 /// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
@@ -1525,7 +1609,7 @@ fn zoom_to_selection_centres_the_selection() {
     assert_eq!(center(&app), start, "off: the view's centre stays");
     app.run("prefs.set", json!({"key": "zoomToSelection", "value": true})).unwrap();
     app.run("view.zoomOut", json!({})).unwrap();
-    assert_eq!(center(&app), vectorcraft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
+    assert_eq!(center(&app), craft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
 }
 
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.
@@ -1648,6 +1732,38 @@ fn plugin_lists_show_a_disabled_row_when_nothing_is_installed() {
     craft::menu::tidy(&mut empty);
     assert!(submenu(&empty, "Open With").is_some_and(|o| row(o, crate::dialogs::plugin::NO_IMPORTERS)), "{empty:?}");
     assert!(row(&empty, crate::dialogs::plugin::NO_FILTERS), "{empty:?}");
+}
+
+/// #11179: Object › Plug-ins has no Enclosing Lasso or Polygonal Lasso submenu, and no menu item
+/// selects either tool. Both tools stay in the Lasso tool's group, in the command palette and
+/// selectable with `tool.select`. Smart Pen keeps its submenu.
+#[test]
+fn plugins_menu_has_no_lasso_tool_submenus() {
+    fn selects(nodes: &[Node], tool: &str) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Item(it) => it.command.id == "tool.select" && it.command.params["tool"] == tool,
+            Node::Submenu { children, .. } => selects(children, tool),
+            _ => false,
+        })
+    }
+    let object = menu_nodes("Object");
+    let plugins = submenu_nodes(&object, "Plug-ins").expect("Object › Plug-ins is in the bar");
+    for label in ["Enclosing Lasso", "Polygonal Lasso"] {
+        assert!(submenu_nodes(plugins, label).is_none(), "{label} has no submenu");
+    }
+    assert!(submenu_nodes(plugins, "Smart Pen").is_some(), "Smart Pen keeps its submenu");
+
+    let all: Vec<Node> = menu_tree().into_iter().flat_map(|(_, children)| children).collect();
+    let palette = crate::palette::items();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for id in [vectorcraft_tools::addons::enclosing_lasso::ID, vectorcraft_tools::addons::polygonal_lasso::ID] {
+        assert!(!selects(&all, id), "no menu item selects {id}");
+        assert_eq!(vectorcraft_tools::catalog::group_of(id), vectorcraft_tools::catalog::group_of("lasso"), "{id} is in the Lasso group");
+        assert!(palette.iter().any(|(_, p)| *p == format!("tool:{id}")), "the palette lists {id}");
+        app.run("tool.select", json!({"tool": id})).unwrap();
+        assert_eq!(app.session.tool_id(), id);
+    }
 }
 
 /// #543: Object › Image Trace › Make and Make and Expand trace with the Default preset at once,

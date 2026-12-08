@@ -18,9 +18,11 @@ pub mod colormgmt;
 pub mod colortheme;
 pub mod compositefonts;
 mod compoundshape;
+pub mod conceptvector;
 pub(crate) mod create;
 mod css;
 mod cut;
+pub mod cutjob;
 pub(crate) mod dimension;
 pub(crate) mod distortcmds;
 mod docinfo;
@@ -125,11 +127,11 @@ pub mod webexport;
 mod wireframe;
 mod xform;
 
+use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::{Affine, Point};
 
 use crate::{EngineError, Result, Session};
 
@@ -365,6 +367,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(panelcmds::specs());
         v.extend(artboardalign::specs());
         v.extend(buildcmds::specs());
+        v.extend(conceptvector::specs());
         v.extend(shaper::specs());
         v.extend(brushsym::specs());
         v.extend(patterncmds::specs());
@@ -416,6 +419,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(plugin_generated::specs());
         v.extend(scripts::specs());
         v.extend(cut::specs());
+        v.extend(cutjob::specs());
         v.extend(halftone::specs());
         v.extend(perspgrid::specs());
         v.extend(shortcutset::specs());
@@ -886,6 +890,8 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop};
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
+/// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
+pub use layer::locked_within;
 pub(crate) use object::bounds_rewrite;
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.

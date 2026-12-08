@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::links::{Align, Preserve, hash_bytes};
@@ -33,7 +34,6 @@ use vectorcraft_doc::{
     Appearance, DataValue, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument, PlacementOptions,
     StoredPlace, StoredRoot,
 };
-use vectorcraft_geom::{Affine, FillRule, Homography, PathData, Rect, shapes};
 
 use super::fileio::{self, RasterImage, absolute_path, file_created, file_stamp, read_file, write_file};
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, ids_param, object_param, str_param, switch_or, text_param};
@@ -709,13 +709,16 @@ pub(crate) fn files_to_find(st: &crate::DocState, ids: Option<&[NodeId]>) -> Vec
 
 /// Keep `full` (a file's pixels) as image `key` of `d`, unless pixels are there already; a
 /// preview there is kept, and a linked image gets the one `full` carries ([`readable`] makes it
-/// when the file is read). Nothing is decoded here.
+/// when the file is read). A linked image's preview keeps the file's clipping path
+/// ([`fileio::preview_with_clip`]), a preview kept from a document saved without it included.
+/// Nothing is decoded here.
 pub(crate) fn store_image(d: &mut Document, key: &str, full: ImageBlob, linked: bool) {
     let made = full.proxy.clone().filter(|_| linked);
     let blob = match d.images.get(key) {
         Some(b) if !b.is_proxy() => ImageBlob { proxy: b.proxy.clone().or(made), ..b.clone() },
         old => ImageBlob { proxy: old.and_then(|b| b.proxy.clone()).or(made), ..full },
     };
+    let blob = if linked { fileio::preview_with_clip(blob) } else { blob };
     d.images.insert(key.to_string(), blob);
 }
 
@@ -837,9 +840,10 @@ type FileClip = (PathData, FillRule);
 
 /// The clipping path the file of image content `blob` draws it through, in its pixel space, as it
 /// was kept when the file was read: a DCS file's ([`ImageBlob::separated_clip`]) or a PSD or PSB
-/// file's ([`fileio::image_clip`]).
+/// file's ([`fileio::image_clip`]). While `blob` is a saved preview, the path is the one it keeps
+/// ([`fileio::preview_with_clip`]).
 fn file_clip(blob: &ImageBlob) -> Option<FileClip> {
-    if let Some(path) = blob.separated_clip() {
+    if let Some(path) = blob.separated_clip().or_else(|| fileio::preview_dcs_clip(blob)) {
         return Some((path, FillRule::NonZero));
     }
     fileio::image_clip(blob).map(|path| (path, FillRule::EvenOdd))
@@ -893,7 +897,7 @@ fn clip_path_of(d: &Document, id: NodeId) -> Option<(&PathData, FillRule)> {
 /// Do `a` and `b` have the same subpaths, each closed or open alike, and the same anchors, each
 /// within a thousandth of a point?
 fn same_path(a: &PathData, b: &PathData) -> bool {
-    let near = |p: vectorcraft_geom::Point, q: vectorcraft_geom::Point| p.distance(q) < 1e-3;
+    let near = |p: craft_geom::Point, q: craft_geom::Point| p.distance(q) < 1e-3;
     a.anchor_count() == b.anchor_count()
         && a.subpaths.len() == b.subpaths.len()
         && a.subpaths.iter().zip(&b.subpaths).all(|(x, y)| x.closed == y.closed)
@@ -1399,10 +1403,10 @@ fn refill_distorted(
 /// of it, and one past it to the far side. `None` when a point maps to no finite page point.
 pub(super) fn warped(path: &PathData, map: &Homography) -> Option<PathData> {
     let [[a, b, c], [d, e, f], [g, h, i]] = map.0;
-    let apply = |p: vectorcraft_geom::Point| {
+    let apply = |p: craft_geom::Point| {
         let w = g * p.x + h * p.y + i;
         let w = if w.abs() < 1e-9 { 1e-9_f64.copysign(w) } else { w };
-        let q = vectorcraft_geom::Point::new((a * p.x + b * p.y + c) / w, (d * p.x + e * p.y + f) / w);
+        let q = craft_geom::Point::new((a * p.x + b * p.y + c) / w, (d * p.x + e * p.y + f) / w);
         q.is_finite().then_some(q)
     };
     let mut out = path.clone();
@@ -2046,6 +2050,36 @@ fn set_found_paths(d: &mut Document, base: LinkBase) {
         if let Some(Some((path, relative))) = found.get(&(l.path.clone(), l.relative.clone())) {
             l.path = path.clone();
             l.relative = relative.clone();
+        }
+    });
+}
+
+/// Sets each relative link path of `d`, a document read from `base`, whose file is not found to
+/// that path under `base`'s folder, so the link still looks for its file there once the art is
+/// placed into a document in another folder.
+pub(crate) fn anchor_missing_relative(d: &mut Document, base: LinkBase) {
+    if base.doc.is_none() {
+        return;
+    }
+    editing_brush_art(d, |d| {
+        let mut anchored: BTreeMap<String, String> = BTreeMap::new();
+        let mut look = |l: &LinkInfo| {
+            if Path::new(&l.path).is_relative()
+                && !anchored.contains_key(&l.path)
+                && locate(l, base).is_none()
+                && let Ok(path) = fileio::document_path(&l.path, base.doc)
+            {
+                anchored.insert(l.path.clone(), path);
+            }
+        };
+        d.visit_images(|_, im| im.link.iter().for_each(&mut look));
+        d.visit_placed(|_, p| look(&p.link));
+        if !anchored.is_empty() {
+            d.update_links(|l| {
+                if let Some(path) = anchored.get(&l.path) {
+                    l.path = path.clone();
+                }
+            });
         }
     });
 }
@@ -3061,6 +3095,22 @@ fn unembed_bytes(blob: &vectorcraft_doc::ImageBlob, ext: &str) -> std::result::R
     if same { Ok(blob.bytes.to_vec()) } else { convert_image(&blob.bytes, ext) }
 }
 
+/// `path` with `.ext` added when it has no extension: the file Unembed writes for a `path` given.
+fn with_unembed_extension(path: &str, ext: &str) -> String {
+    if fileio::extension(path).is_empty() { format!("{path}.{ext}") } else { path.to_string() }
+}
+
+/// The file `links.unembed {id, path}` writes embedded image `id` of the active document to: `path`
+/// with the extension of the format the image is stored in added when `path` has none. `None` when
+/// `id` is not an embedded image there.
+pub fn unembed_path(s: &Session, id: u64, path: &str) -> Option<String> {
+    let st = s.doc().ok()?;
+    let doc = with_brush_art(&st.doc);
+    let im = image_of(&doc, NodeId(id)).filter(|im| im.link.is_none())?;
+    let blob = st.doc.images.get(&im.key)?;
+    Some(with_unembed_extension(path, stored_extension(blob)))
+}
+
 fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "links.unembed";
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
@@ -3097,7 +3147,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
         let stem = Path::new(&name).file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
         return Ok(json!({ "name": format!("{stem}.{ext}"), "dataBase64": vectorcraft_format::base64_encode(&bytes) }));
     };
-    let path = absolute_path(&if fileio::extension(path).is_empty() { format!("{path}.{ext}") } else { path.to_string() });
+    let path = absolute_path(&with_unembed_extension(path, &ext));
     // Read before writing: pixels that can't be read leave no file behind.
     let img = linked_image(&bytes, Some(&path))?;
     write_file(&path, &bytes)?;
@@ -3554,7 +3604,7 @@ mod tests {
     /// past the map's horizon, each mapped as a distort maps a path's point.
     #[test]
     fn points_past_the_horizon_are_mapped_as_a_distort_maps_them() {
-        use vectorcraft_geom::{Anchor, Point, SubPath};
+        use craft_geom::{Anchor, Point, SubPath};
         // w = 1 + x / 100: the horizon is the line x = -100.
         let map = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.01, 0.0, 1.0]]);
         let (at, handle, on) = (Point::new(0.0, 0.0), Point::new(-200.0, 0.0), Point::new(-100.0, 5.0));

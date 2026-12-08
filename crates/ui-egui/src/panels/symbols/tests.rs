@@ -13,8 +13,9 @@ fn symbols(app: &mut VectorcraftApp) -> Vec<String> {
 }
 
 /// Pixels of `img` that something paints opaquely, and those of them that are red.
-fn painted(img: &vectorcraft_render::Rendered) -> (usize, usize) {
-    let painted: Vec<&[u8; 4]> = img.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
+fn painted(img: &vectorcraft_render::Rendered<Vec<u32>>) -> (usize, usize) {
+    let bytes: &[u8] = bytemuck::cast_slice(&img.pixels);
+    let painted: Vec<&[u8; 4]> = bytes.as_chunks::<4>().0.iter().filter(|p| p[3] > 200).collect();
     let red = painted.iter().filter(|p| p[0] > 150 && p[1] < 80 && p[2] < 80).count();
     (painted.len(), red)
 }
@@ -45,7 +46,7 @@ fn mapped_art_fills_its_box_in_the_box_s_proportions() {
     let img = render_art(&mut r, doc, "Wide", art, (40, 40)).expect("the art");
     let (painted, red) = painted(&img);
     assert!(red * 10 >= 40 * 40 * 9 && red == painted, "{painted} painted, {red} red");
-    assert!(render_art(&mut r, doc, "Wide", vectorcraft_geom::Rect::new(0.0, 0.0, 0.0, 10.0), (40, 40)).is_none());
+    assert!(render_art(&mut r, doc, "Wide", craft_geom::Rect::new(0.0, 0.0, 0.0, 10.0), (40, 40)).is_none());
 }
 
 /// A symbol that nests another (a library's included) shows the nested art in its
@@ -1320,6 +1321,26 @@ fn an_imported_symbols_thumbnail_frames_its_whole_art() {
     assert!(orange(inset_x, inset_y) && orange(w - 1 - inset_x, h - 1 - inset_y), "{w} × {h}");
 }
 
+/// Both pictures of a symbol become images in the pixels they were rendered into.
+#[test]
+fn a_symbols_pictures_are_handed_to_their_images_without_a_copy() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Wide"})).unwrap();
+    let doc = &*s.doc().unwrap().doc;
+    let art = vectorcraft_effects::graphic_bounds(doc, "Wide").expect("the art's bounds");
+    let pictures = SymbolPictures { doc, name: "Wide" };
+    for (what, key) in [
+        ("the symbol", SymbolThumb::Symbol { key: 1 }),
+        ("its art", SymbolThumb::Art { key: 1, w: 40, h: 30, art: [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits) }),
+    ] {
+        crate::canvas::clear_handed_over();
+        let ThumbRender::Ready(image) = pictures.render(&key, &ThumbRequest::for_cell(40.0, 1.0)) else { panic!("{what} renders at once") };
+        crate::canvas::assert_handed_over(&image, what);
+    }
+}
+
 /// A document with symbol "Leaf", whose instance stands where its rectangle was, and symbol
 /// "Dot", which no instance uses; "Dot" is current.
 fn leaf_and_dot() -> VectorcraftApp {
@@ -1379,7 +1400,7 @@ fn edit_symbol_from_the_panel_centers_the_art_on_the_active_artboard_or_the_view
     std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards.clear();
     // A view with no artboard to fit to is never fitted.
     if let Some(v) = app.view_mut() {
-        (v.fitted, v.center) = (false, vectorcraft_geom::Point::new(1000.0, 1000.0));
+        (v.fitted, v.center) = (false, craft_geom::Point::new(1000.0, 1000.0));
     }
     app.run("symbol.edit", json!({"name": "Dot"})).unwrap();
     assert_eq!(editing_art(&app), Some([985.0, 985.0, 1015.0, 1015.0]));
@@ -1627,7 +1648,7 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     app.run("object.rotate", json!({"angle": 30})).unwrap();
     assert!(row_enabled(&app), "a turned instance enables it");
     fire_menu_row(&mut app, "symbol.instance.resetTransform", None, Mods::NONE);
-    let close = |a: vectorcraft_geom::Affine, b: vectorcraft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9);
+    let close = |a: craft_geom::Affine, b: craft_geom::Affine| a.as_coeffs().iter().zip(b.as_coeffs()).all(|(x, y)| (x - y).abs() < 1e-9);
     assert!(close(xf(&app), master), "the menu row resets the instance: {:?} vs {master:?}", xf(&app));
     // The Control bar's Reset.
     let mut p = harness(app, symbol_bar);
