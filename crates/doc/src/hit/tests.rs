@@ -1633,6 +1633,10 @@ fn painted_far_away(_: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, A
             let square = shapes::rectangle(Rect::new(300.0, 0.0, 320.0, 20.0)).to_bezpath();
             vec![(square, FillRule::NonZero, AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)))))]
         }
+        NodeKind::Image(im) if im.key == "StrokeFrame" => {
+            let frame = shapes::rectangle(Rect::new(-100.0, -100.0, 200.0, 200.0)).to_bezpath();
+            vec![(frame, FillRule::NonZero, AppearanceItem::Stroke(crate::StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)))]
+        }
         _ => vec![],
     }
 }
@@ -3844,4 +3848,88 @@ fn touched_by_path_keeps_compounds_whole_and_respects_guides_and_clips() {
     assert!(touched_by_path_in_view(&d, &outside_clip, None, false, false).is_empty());
     let inside_clip = [Point::new(220.0, 50.0), Point::new(240.0, 50.0)];
     assert_eq!(touched_by_path_in_view(&d, &inside_clip, None, false, false), [child_id]);
+}
+
+#[test]
+fn touched_by_path_handles_collinear_strokes_painted_items_and_nonrect_clips() {
+    set_image_paint(painted_far_away);
+
+    // 1. Collinear overlap in both directions (drag containing segment and segment containing drag).
+    let mut d = Document::new(400.0, 400.0);
+    let line_id = stroked(&mut d, &[(0.0, 0.0), (100.0, 0.0)], false);
+    assert_eq!(touched_by_path_in_view(&d, &[Point::new(-20.0, 0.0), Point::new(120.0, 0.0)], None, true, false), [line_id]);
+    assert_eq!(touched_by_path_in_view(&d, &[Point::new(20.0, 0.0), Point::new(80.0, 0.0)], None, true, false), [line_id]);
+    assert!(touched_by_path_in_view(&d, &[Point::new(-20.0, 0.0), Point::new(-5.0, 0.0)], None, true, false).is_empty());
+
+    // 2. Full drag segment against painted stroke caps (round, butt, square).
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let make_cap = |cap: crate::LineCap| {
+        let mut st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+        st.cap = cap;
+        Appearance { items: vec![AppearanceItem::Stroke(st)], ..Appearance::default() }
+    };
+    let round_id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(round_id, shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)), make_cap(crate::LineCap::Round))).unwrap();
+    let cap_drag = [Point::new(105.0, -20.0), Point::new(105.0, 20.0)];
+    assert_eq!(touched_by_path_in_view(&d, &cap_drag, None, false, false), [round_id], "crosses round cap");
+    assert!(touched_by_path_in_view(&d, &[Point::new(105.0, -20.0), Point::new(105.0, -12.0)], None, false, false).is_empty());
+    d.node_mut(round_id).unwrap().appearance = make_cap(crate::LineCap::Butt).into();
+    assert!(touched_by_path_in_view(&d, &cap_drag, None, false, false).is_empty(), "butt cap ends at x=100");
+    d.node_mut(round_id).unwrap().appearance = make_cap(crate::LineCap::Square).into();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(107.0, 12.0), Point::new(112.0, 7.0)], None, false, false),
+        [round_id],
+        "diagonal drag clips square cap corner"
+    );
+
+    // 3. Stroke-only painted shape on an Image does not hit empty interior space.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "StrokeFrame".into(),
+        width: 100,
+        height: 100,
+        xf: vectorcraft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(img_id, NodeKind::Image(Box::new(im)))).unwrap();
+    assert!(
+        touched_by_path_in_view(&d, &[Point::new(-50.0, 40.0), Point::new(-30.0, 60.0)], None, false, false).is_empty(),
+        "empty space inside enlarged stroke rectangle must not select image"
+    );
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(-105.0, 50.0), Point::new(-95.0, 50.0)], None, false, false),
+        [img_id],
+        "crossing the enlarged stroke edge selects image"
+    );
+
+    // 4. Non-rectangular triangular clip restricts path segments to the actual triangle, not its bounding box.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let tri_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            bp.line_to((0.0, 100.0));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let hidden_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(75.0, 75.0, 90.0, 90.0)), Appearance::default_art());
+    let visible_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default_art());
+    let (mask_id, hidden_id, visible_id) = (tri_mask.id, hidden_child.id, visible_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(tri_mask), Arc::new(hidden_child), Arc::new(visible_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    let exit_drag = [Point::new(10.0, 10.0), Point::new(80.0, 40.0), Point::new(80.0, 80.0)];
+    let hit = touched_by_path_in_view(&d, &exit_drag, None, false, false);
+    assert_eq!(hit, [mask_id, visible_id], "crosses mask hypotenuse and visible child, never hidden clipped-away child");
+    assert!(!hit.contains(&hidden_id));
 }

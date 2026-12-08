@@ -5,7 +5,7 @@
 
 use vectorcraft_geom::bez::{CORNER_COS, has_length, kink, segments, subpaths, tangent, unit};
 use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::kurbo::{ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
+use vectorcraft_geom::kurbo::{Line, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest};
 use vectorcraft_geom::{BezPath, FillRule, ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 
 use crate::{Appearance, ArrowAlign, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
@@ -496,6 +496,132 @@ impl StrokeLayer {
         false
     }
 
+    /// Does this stroke along `bp` (filled with `rule`) paint anywhere along the segment `a..b`?
+    /// Covers round and square caps, miter and bevel joins, curve tangents, arrowheads, dots,
+    /// alignment, and width profiles along the full segment rather than endpoints only.
+    pub fn hits_segment(&self, bp: &BezPath, rule: FillRule, a: Point, b: Point) -> bool {
+        if self.width.is_nan() || self.width <= 0.0 {
+            return false;
+        }
+        if a == b {
+            return self.hits(bp, rule, a, 0.0);
+        }
+        let reach = self.reach();
+        let els = bp.elements();
+        let line = Line::new(a, b);
+        let proj = |p: Point| line.eval(line.nearest(p, 1e-9).t);
+        let in_box = reach.is_finite() && segment_meets_rect(a, b, bp.bounding_box().inflate(reach, reach));
+        if !in_box && reach.is_finite() {
+            return self.draws_dots() && subpaths(bp).into_iter().any(|(r, closed)| self.dot_hits_segment(bp, rule, (&els[r], closed), a, b, &line));
+        }
+        if self.hits(bp, rule, a, 0.0) || self.hits(bp, rule, b, 0.0) {
+            return true;
+        }
+        if head_ends(self, bp).into_iter().any(|(at, out, end)| self.head_hits_segment(at, out, end, a, b, &line)) {
+            return true;
+        }
+        let normal = Vec2::new(-(b.y - a.y), b.x - a.x);
+        let dash_caps = match self.cap {
+            LineCap::Butt => None,
+            _ if !self.dash.as_ref().is_some_and(Dash::is_dashed) => None,
+            LineCap::Round => Some(1.0),
+            LineCap::Square => Some(std::f64::consts::SQRT_2),
+        };
+        for (r, closed) in subpaths(bp) {
+            let segs = drawn(&els[r.clone()]);
+            if segs.is_empty() {
+                if self.dot_hits_segment(bp, rule, (&els[r], closed), a, b, &line) {
+                    return true;
+                }
+                continue;
+            }
+            let (half, region) = self.body(closed);
+            let full = half * self.profile_max() * dash_caps.unwrap_or(1.0);
+            let on_side = |pt: Point| region.is_none_or(|inside| fill_contains(bp, rule, pt) == inside);
+            for &seg in &segs {
+                if full.is_finite() && !segment_meets_rect(a, b, Shape::bounding_box(&seg).inflate(full, full)) {
+                    continue;
+                }
+                if self.hits(bp, rule, proj(seg.start()), 0.0) || self.hits(bp, rule, proj(seg.end()), 0.0) {
+                    return true;
+                }
+                for u in curve_tangent_extrema(seg, normal).into_iter().flatten() {
+                    if self.hits(bp, rule, proj(seg.eval(u)), 0.0) {
+                        return true;
+                    }
+                }
+                if self.profile.is_some() && [0.25, 0.5, 0.75].into_iter().any(|u| self.hits(bp, rule, proj(seg.eval(u)), 0.0)) {
+                    return true;
+                }
+            }
+            if full <= 0.0 {
+                continue;
+            }
+            if self.join == LineJoin::Miter
+                && joints(&segs, closed).any(|(at, t_in, t_out)| {
+                    miter(at, t_in, t_out, full, self.miter_limit)
+                        .and_then(|[p1, tip, p2]| segment_in_convex(&[at, p1, tip, p2], a, b))
+                        .is_some_and(on_side)
+                })
+            {
+                return true;
+            }
+            if self.cap == LineCap::Square
+                && !closed
+                && ends(&segs).into_iter().flatten().any(|(at, dir)| {
+                    let n = Vec2::new(-dir.y, dir.x) * full;
+                    segment_in_convex(&[at + n, at + n + dir * full, at - n + dir * full, at - n], a, b).is_some()
+                })
+            {
+                return true;
+            }
+            if self.profile.is_none()
+                && self.stops_at_corners(closed)
+                && self.join != LineJoin::Round
+                && joints(&segs, closed).any(|(at, t_in, t_out)| {
+                    bevel(at, t_in, t_out, half).and_then(|([p1, p2], _)| segment_in_convex(&[at, p1, p2], a, b)).is_some_and(on_side)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn dot_hits_segment(&self, bp: &BezPath, rule: FillRule, sub: (&[vectorcraft_geom::PathEl], bool), a: Point, b: Point, line: &Line) -> bool {
+        if !self.draws_dots() || vectorcraft_geom::kurbo::segments(sub.0.iter().copied()).any(|s| has_length(&s)) {
+            return false;
+        }
+        let Some(at) = sub.0.first().and_then(vectorcraft_geom::PathEl::end_point) else { return false };
+        let (half, _) = self.body(sub.1);
+        let sample = match self.cap {
+            LineCap::Square => {
+                let sq = Rect::new(at.x - half, at.y - half, at.x + half, at.y + half);
+                let Some((ca, cb)) = clip_segment_to_rect(a, b, sq) else { return false };
+                ca.lerp(cb, 0.5)
+            }
+            _ => line.eval(line.nearest(at, 1e-9).t),
+        };
+        self.dot_contains(bp, rule, sub, sample, 0.0)
+    }
+
+    fn head_hits_segment(&self, at: Point, out: Vec2, end: bool, a: Point, b: Point, line: &Line) -> bool {
+        let Some(kind) = (if end { &self.end_arrow } else { &self.start_arrow }) else { return false };
+        let hw = self.arrow_weight(end);
+        match self.arrow_align {
+            ArrowAlign::Tip => self.head_contains(at, out, end, line.eval(line.nearest(at, 1e-9).t), 0.0),
+            ArrowAlign::Extend => {
+                let to_local = |p: Point| {
+                    let v = p - at;
+                    Point::new(v.dot(out), v.cross(out))
+                };
+                let half_w = kind.half_width() * hw;
+                let r = Rect::new(-kind.reach() * hw, -half_w, kind.length() * hw + self.width / 2.0, half_w);
+                segment_meets_rect(to_local(a), to_local(b), r)
+            }
+        }
+    }
+
     /// Does this stroke draw a dot for a subpath that never leaves its first point? A round or a
     /// projecting cap draws one on a stroke without a dash pattern or a width profile.
     fn draws_dots(&self) -> bool {
@@ -631,6 +757,110 @@ impl Appearance {
     pub fn stroke_hit(&self, bp: &BezPath, rule: FillRule, p: Point, tol: f64) -> bool {
         self.painted_strokes().any(|s| s.hits(bp, rule, p, tol))
     }
+
+    /// Does a visible stroke of this appearance along `bp` (filled with `rule`) paint anywhere
+    /// along the segment `a..b` ([`StrokeLayer::hits_segment`])?
+    pub fn stroke_hit_segment(&self, bp: &BezPath, rule: FillRule, a: Point, b: Point) -> bool {
+        self.painted_strokes().any(|s| s.hits_segment(bp, rule, a, b))
+    }
+}
+
+/// Interior parameters `u` in `(0, 1)` where the curve tangent of `seg` is orthogonal to `normal`
+/// (local distance extrema to a line with normal `normal`).
+fn curve_tangent_extrema(seg: PathSeg, normal: Vec2) -> [Option<f64>; 2] {
+    let valid = |u: f64| (u.is_finite() && u > 1e-9 && u < 1.0 - 1e-9).then_some(u);
+    match seg {
+        PathSeg::Line(_) => [None, None],
+        PathSeg::Quad(q) => {
+            let d0 = (q.p1 - q.p0).dot(normal);
+            let d1 = (q.p2 - q.p1).dot(normal);
+            let den = d0 - d1;
+            if den.abs() <= 1e-12 { [None, None] } else { [valid(d0 / den), None] }
+        }
+        PathSeg::Cubic(c) => {
+            let d0 = (c.p1 - c.p0).dot(normal);
+            let d1 = (c.p2 - c.p1).dot(normal);
+            let d2 = (c.p3 - c.p2).dot(normal);
+            let a = d0 - 2.0 * d1 + d2;
+            let b = 2.0 * (d1 - d0);
+            if a.abs() <= 1e-12 {
+                return if b.abs() <= 1e-12 { [None, None] } else { [valid(-d0 / b), None] };
+            }
+            let disc = b * b - 4.0 * a * d0;
+            if disc < 0.0 {
+                return [None, None];
+            }
+            let s = disc.sqrt();
+            [valid((-b - s) / (2.0 * a)), valid((-b + s) / (2.0 * a))]
+        }
+    }
+}
+
+/// If segment `a..b` intersects the closed convex polygon `poly` (at least 3 vertices), returns a
+/// point on the segment inside or on `poly`.
+fn segment_in_convex(poly: &[Point], a: Point, b: Point) -> Option<Point> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+    let center = poly.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n as f64;
+    let center = center.to_point();
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for i in 0..n {
+        let p = poly[i];
+        let e = poly[(i + 1) % n] - p;
+        let mut inward = Vec2::new(-e.y, e.x);
+        if (center - p).dot(inward) < 0.0 {
+            inward = -inward;
+        }
+        let num = (a - p).dot(inward);
+        let den = d.dot(inward);
+        if den.abs() <= 1e-12 {
+            if num < -1e-9 {
+                return None;
+            }
+        } else {
+            let t = -num / den;
+            if den > 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 + 1e-9 {
+                return None;
+            }
+        }
+    }
+    let tm = 0.5 * (t0.clamp(0.0, 1.0) + t1.clamp(0.0, 1.0));
+    Some(a + d * tm)
+}
+
+fn clip_segment_to_rect(a: Point, b: Point, r: Rect) -> Option<(Point, Point)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-d.x, a.x - r.x0), (d.x, r.x1 - a.x), (-d.y, a.y - r.y0), (d.y, r.y1 - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+fn segment_meets_rect(a: Point, b: Point, r: Rect) -> bool {
+    clip_segment_to_rect(a, b, r).is_some()
 }
 
 /// How many symbol instances [`crate::Node::has_slanted_stroke_corners`] looks into for one object
