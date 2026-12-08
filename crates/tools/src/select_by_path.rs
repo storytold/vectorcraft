@@ -34,6 +34,7 @@ pub struct SelectByPathTool {
     active: bool,
     dragged: bool,
     ignore_fill_areas: bool,
+    active_ignore_fills: bool,
     live_ids: Vec<NodeId>,
     live_alt_only: bool,
     live_alt_ids: Vec<NodeId>,
@@ -42,13 +43,14 @@ pub struct SelectByPathTool {
 }
 
 impl SelectByPathTool {
-    fn touch_options(&self, cx: &ToolContext) -> PathTouchOptions {
-        PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ignore_fills: self.ignore_fill_areas || cx.path_only }
+    fn touch_options(cx: &ToolContext, ignore_fills: bool) -> PathTouchOptions {
+        PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ignore_fills }
     }
 
     fn clear_drag(&mut self) {
         self.active = false;
         self.dragged = false;
+        self.active_ignore_fills = false;
         self.points.clear();
         self.live_ids.clear();
         self.live_alt_only = false;
@@ -91,6 +93,7 @@ impl Tool for SelectByPathTool {
                 self.clear_drag();
                 self.points.push(ev.pos);
                 self.active = true;
+                self.active_ignore_fills = self.ignore_fill_areas || cx.path_only;
                 self.live_alt_only = ev.mods.alt && !ev.mods.shift;
                 Vec::new()
             }
@@ -117,14 +120,14 @@ impl Tool for SelectByPathTool {
                 let mut changed = alt_only != self.live_alt_only || alt_stale || !was_dragged;
                 self.live_alt_only = alt_only;
                 if !was_dragged {
-                    for id in touched_by_path(cx.doc, &self.points, self.touch_options(cx)) {
+                    for id in touched_by_path(cx.doc, &self.points, Self::touch_options(cx, self.active_ignore_fills)) {
                         if !self.live_ids.contains(&id) {
                             self.live_ids.push(id);
                             changed = true;
                         }
                     }
                 } else if pushed && let Some(prev) = prev {
-                    for id in touched_by_path(cx.doc, &[prev, ev.pos], self.touch_options(cx)) {
+                    for id in touched_by_path(cx.doc, &[prev, ev.pos], Self::touch_options(cx, self.active_ignore_fills)) {
                         if !self.live_ids.contains(&id) {
                             self.live_ids.push(id);
                             changed = true;
@@ -138,6 +141,7 @@ impl Tool for SelectByPathTool {
             }
             PointerKind::Up if self.active => {
                 let dragged = self.dragged;
+                let ignore_fills = self.active_ignore_fills;
                 let points = std::mem::take(&mut self.points);
                 self.clear_drag();
                 let Some(&start) = points.first() else {
@@ -146,7 +150,7 @@ impl Tool for SelectByPathTool {
                 let max_span = points.iter().map(|&p| p.distance(start)).fold(0.0_f64, f64::max).max(ev.pos.distance(start));
                 if !dragged && max_span < cx.tol(2.0) {
                     let mut opt = cx.selection_hit_options();
-                    if self.ignore_fill_areas {
+                    if ignore_fills {
                         opt.path_only = true;
                         opt.unfilled_interiors = false;
                     }
@@ -157,7 +161,7 @@ impl Tool for SelectByPathTool {
                 if path.len() < MAX_POINTS && path.last().is_none_or(|&last| last != ev.pos) {
                     path.push(ev.pos);
                 }
-                let ids = touched_by_path(cx.doc, &path, self.touch_options(cx));
+                let ids = touched_by_path(cx.doc, &path, Self::touch_options(cx, ignore_fills));
                 selection_action(cx, ids, ev.mods)
             }
             _ => Vec::new(),
@@ -436,6 +440,16 @@ mod tests {
         tool.pointer(&c, &ev(PointerKind::Drag, 120.0, 150.0, Mods::default()));
         let hit = tool.pointer(&c, &ev(PointerKind::Up, 120.0, 150.0, Mods::default()));
         assert_eq!(hit, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0] }))]);
+
+        // Changing ignoreFillAreas mid-drag keeps the press-time fill policy consistent through release.
+        tool.set_option(IGNORE_FILL_AREAS, &json!(false));
+        tool.pointer(&c, &ev(PointerKind::Down, 120.0, 120.0, Mods::default()));
+        tool.pointer(&c, &ev(PointerKind::Drag, 180.0, 180.0, Mods::default()));
+        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::DashedPath { .. }] if paths.len() == 1));
+        tool.set_option(IGNORE_FILL_AREAS, &json!(true));
+        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::DashedPath { .. }] if paths.len() == 1));
+        let release = tool.pointer(&c, &ev(PointerKind::Up, 180.0, 180.0, Mods::default()));
+        assert_eq!(release, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0] }))]);
     }
 
     #[test]
