@@ -957,7 +957,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.arrange.cascade",
         "Cascade",
         "",
-        "{} put every open document in a floating window of its own and stack the windows from the upper left of the document area to its lower right, 30 pt apart, in tab order, each fitted to its window, the current document's in front; on the desktop each is an OS window, on the web and Wayland a window inside the app's window; returns {floating} (document indices)",
+        "{} put every open document in a floating window of its own and stack the windows from the upper left of the document area to its lower right (from the upper right to the lower left in a right-to-left interface), 30 pt apart, in tab order, each fitted to its window, the current document's in front; on the desktop each is an OS window, on the web and Wayland a window inside the app's window; returns {floating} (document indices)",
     ),
     (
         "window.arrange.tile",
