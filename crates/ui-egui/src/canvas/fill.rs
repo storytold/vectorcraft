@@ -1,6 +1,6 @@
 use craft::behavior::CanvasView;
+use craft_geom::{Affine, Point};
 use egui::{Color32, Pos2, Shape, pos2, vec2};
-use vectorcraft_geom::{Affine, Point};
 
 use super::cursor::only_view_differs;
 use super::{VectorcraftApp, color_image_owned};

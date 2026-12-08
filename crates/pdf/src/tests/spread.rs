@@ -3,9 +3,9 @@
 //! shape needs (axial and radial shadings, which PDF/A allows); a conic's sweep shading runs over
 //! one run and repeats or reflects it. Read back, each draws as the canvas draws the gradient.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_testkit::raster::render_artboard;
 
 use crate::*;
@@ -236,17 +236,21 @@ fn a_perceptual_spot_gradient_too_long_once_repeated_is_an_image() {
     }
 }
 
-/// A gradient that repeats with no stops (a file can hold one) exports, filled and stroked.
+/// A gradient that repeats with no stops (a file can hold one) exports, filled and stroked, as the
+/// same gradient that pads does.
 #[test]
 fn a_spread_gradient_without_stops_exports() {
     for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
-        let g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 3, ..Gradient::new(kind, vec![]) });
-        let paint = Paint::Gradient(Box::new(g));
-        let mut d = Document::new(200.0, 200.0);
-        let (l, id) = (d.layers[0].id, d.alloc_id());
-        let ap = Appearance::basic(paint.clone(), paint, 4.0);
-        d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), ap)).unwrap();
-        export(&d, &PdfOptions::default()).unwrap();
+        let written = |spread: GradientSpread| {
+            let g = GradientPaint::new(Gradient { spread, repeats: 3, ..Gradient::new(kind, vec![]) });
+            let paint = Paint::Gradient(Box::new(g));
+            let mut d = Document::new(200.0, 200.0);
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let ap = Appearance::basic(paint.clone(), paint, 4.0);
+            d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), ap)).unwrap();
+            uncompressed(&d, &PdfOptions { created: Some(0), ..PdfOptions::uncompressed() })
+        };
+        assert_eq!(written(GradientSpread::Repeat), written(GradientSpread::Pad), "{kind:?}");
     }
 }
 

@@ -1,10 +1,10 @@
 //! Editing envelopes on the canvas: Edit Contents hit-testing, mesh points and handles.
 
+use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::live::{self, EnvelopeMap};
 use vectorcraft_doc::{EnvelopeKind, Node, NodeKind};
-use vectorcraft_geom::{Affine, Point, Vec2};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::*;

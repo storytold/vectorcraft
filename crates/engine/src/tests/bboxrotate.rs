@@ -2,9 +2,9 @@
 //! handles turn with them, sizes are measured along their own axes, and Reset Bounding Box squares
 //! the box to the page again.
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect};
 use vectorcraft_tools::bbox::Handle;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -129,7 +129,7 @@ fn free_transform_handles_turn_with_the_object_and_scale_along_its_axes() {
     let b = selection_box(&s);
     // The Right handle of the turned box, dragged 50 pt further out along the object's own x axis.
     let right = b.to_doc() * Handle::Right.pos(b.rect);
-    let to = b.to_doc() * (Handle::Right.pos(b.rect) + vectorcraft_geom::Vec2::new(50.0, 0.0));
+    let to = b.to_doc() * (Handle::Right.pos(b.rect) + craft_geom::Vec2::new(50.0, 0.0));
     let n = undo_len(&s);
     s.select_tool("freeTransform", ViewInfo::default()).unwrap();
     drag_with(&mut s, &[right, to, to], Mods::default());
@@ -155,7 +155,7 @@ fn free_transform_shears_along_the_turned_side() {
     // started (a Cmd press is the temporary Selection tool) slides that side along itself; the
     // bottom side stays.
     let top = b.to_doc() * Handle::Top.pos(b.rect);
-    let along = b.to_doc() * (Handle::Top.pos(b.rect) + vectorcraft_geom::Vec2::new(20.0, 0.0));
+    let along = b.to_doc() * (Handle::Top.pos(b.rect) + craft_geom::Vec2::new(20.0, 0.0));
     let shift = along - top;
     let v = ViewInfo::default();
     s.select_tool("freeTransform", v).unwrap();
@@ -178,7 +178,7 @@ fn free_transform_distort_starts_from_the_turned_box() {
     let [tl, tr, br, bl] = b.corners();
     s.select_tool("freeTransform", ViewInfo::default()).unwrap();
     s.set_tool_option("mode", &json!("distort"));
-    let to = br + vectorcraft_geom::Vec2::new(10.0, 20.0);
+    let to = br + craft_geom::Vec2::new(10.0, 20.0);
     let n = undo_len(&s);
     drag_with(&mut s, &[br, to, to], Mods::default());
     assert_eq!(undo_len(&s), n + 1);
@@ -203,7 +203,7 @@ fn direction(from: Point, to: Point) -> f64 {
 }
 
 fn near_deg(a: f64, b: f64) -> bool {
-    vectorcraft_geom::normalize_deg(a - b).abs() < 1e-6
+    craft_geom::normalize_deg(a - b).abs() < 1e-6
 }
 
 fn json_points(pts: [Point; 4]) -> Value {
@@ -404,7 +404,7 @@ fn distort_angles_undo_redo_and_reopen_together() {
     assert!(near(b.angle, 30.0) && near(b.rect.width(), 100.0) && near(b.rect.height(), 100.0), "{b:?}");
     // The next handle drag scales along the turned box: the Right handle 50 pt further out.
     let right = b.to_doc() * Handle::Right.pos(b.rect);
-    let to = b.to_doc() * (Handle::Right.pos(b.rect) + vectorcraft_geom::Vec2::new(50.0, 0.0));
+    let to = b.to_doc() * (Handle::Right.pos(b.rect) + craft_geom::Vec2::new(50.0, 0.0));
     s.select_tool("selection", ViewInfo::default()).unwrap();
     drag_with(&mut s, &[right, to, to], Mods::default());
     let nb = selection_box(&s);
@@ -553,7 +553,7 @@ fn reset_bounding_box_squares_the_objects_inside_a_group() {
     // The group and both members, in one step.
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 3);
     assert_eq!(undo_len(&s), n + 1);
-    assert!(object_angles(&s).iter().all(|a| *a == 0.0), "{:?}", object_angles(&s));
+    assert_eq!(object_angles(&s), [0.0; 3], "the group and both members");
     s.execute("object.ungroup", &json!({})).unwrap();
     assert_eq!(selection_box(&s).angle, 0.0);
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 0);
@@ -709,9 +709,11 @@ fn reset_bounding_box_squares_every_box_rotate_bounding_box_turned() {
     let art = (anchors(&s, a), anchors(&s, c));
     // The group, the masked object, its mask's art and the other rectangle.
     assert_eq!(s.execute("object.rotateBoundingBox", &json!({"angle": 25})).unwrap()["changed"], 4);
-    assert!(object_angles(&s).iter().all(|x| near(*x, 25.0)), "{:?}", object_angles(&s));
+    let turned = object_angles(&s);
+    assert_eq!(turned.len(), 4, "{turned:?}");
+    assert!(turned.iter().all(|x| near(*x, 25.0)), "{turned:?}");
     assert_eq!(s.execute("object.resetBoundingBox", &json!({})).unwrap()["changed"], 4);
-    assert!(object_angles(&s).iter().all(|x| *x == 0.0), "{:?}", object_angles(&s));
+    assert_eq!(object_angles(&s), [0.0; 4]);
     assert_eq!((anchors(&s, a), anchors(&s, c)), art);
 }
 

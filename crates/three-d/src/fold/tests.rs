@@ -1,6 +1,6 @@
 use super::*;
+use craft_geom::Rect;
 use proptest::prelude::*;
-use vectorcraft_geom::Rect;
 
 const TOL: f64 = 0.1;
 

@@ -12,10 +12,10 @@
 //! ([`KEY`]) with a fingerprint of the outline they drew. Moved, turned or scaled by any tool it
 //! stays editable ([`ParametricShape::recover`]); once its anchors are edited it is a plain path.
 
+use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use vectorcraft_pathops::addons::pathtools::shapes::fingerprint;
 pub use vectorcraft_pathops::addons::pathtools::shapes::{MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind};
 
@@ -77,7 +77,7 @@ pub fn apply(mut s: ParametricShape, p: &Value) -> Result<ParametricShape, Strin
         }
     }
     if let Some(r) = num("rotation")? {
-        s.rotation = vectorcraft_geom::normalize_deg(r);
+        s.rotation = craft_geom::normalize_deg(r);
     }
     if let Some(n) = num("count")? {
         if n.fract() != 0.0 || !(f64::from(MIN_COUNT)..=f64::from(MAX_COUNT)).contains(&n) {
@@ -215,7 +215,7 @@ fn grips(cx: &ToolContext, s: &ParametricShape) -> Vec<(Grip, Point)> {
 fn angle(c: Point, p: Point, shift: bool) -> f64 {
     let d = p - c;
     let deg = d.x.atan2(-d.y).to_degrees();
-    vectorcraft_geom::normalize_deg(if shift { (deg / 45.0).round() * 45.0 } else { deg })
+    craft_geom::normalize_deg(if shift { (deg / 45.0).round() * 45.0 } else { deg })
 }
 
 /// A drag under way.

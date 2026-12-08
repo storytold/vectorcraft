@@ -13,6 +13,11 @@ pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
     /// True when a real UI is attached (`ui.*` methods like `ui.key` / `ui.inspect` work).
     fn has_ui(&self) -> bool;
+    /// Whether a real UI is attached, as [`Self::has_ui`], or why the backend could not reach the
+    /// window (a launch that timed out, a failed handshake).
+    fn ui(&self) -> Result<bool, String> {
+        Ok(self.has_ui())
+    }
     /// Short human description ("headless", "remote 127.0.0.1:7979").
     fn describe(&self) -> String;
 }
@@ -118,6 +123,12 @@ impl Remote {
 
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if method == crate::agents::FOLDERS_METHOD {
+            return Err(format!(
+                "the app at {} was started with --control, so agent folders don't apply: its own --automation-read-root and --automation-write-root, if given, confine it",
+                self.addr
+            ));
+        }
         let addr = self.addr.clone();
         #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
         let root_limit = self.root_limit.clone();
