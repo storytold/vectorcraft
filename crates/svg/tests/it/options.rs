@@ -138,7 +138,8 @@ fn internal_css_fills_read_without_the_style_sheet() {
     let css = export(&d, &ExportOptions { styling: Styling::InternalCss, ..Default::default() });
     let (start, end) = (css.find("<style").expect("a style sheet"), css.find("</style>").expect("its end") + "</style>".len());
     let bare = render(&format!("{}{}", &css[..start], &css[end..]));
-    assert!(at(&bare, 35, 35).iter().all(|&c| c > 240), "the unfilled shape stays unpainted: {:?}", at(&bare, 35, 35));
+    let [r, g, b] = at(&bare, 35, 35);
+    assert!(r > 240 && g > 240 && b > 240, "the unfilled shape stays unpainted: {:?}", [r, g, b]);
     let [r, g, b] = at(&bare, 80, 80);
     assert!(r > 200 && g < 60 && b < 60, "the filled shape keeps its colour: {:?}", [r, g, b]);
     let plain = render(&export(&d, &ExportOptions::default()));
