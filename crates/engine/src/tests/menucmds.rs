@@ -4095,6 +4095,14 @@ fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
     s.execute("type.changeCase", &json!({"case": "title", "ids": [a.0, b.0]})).unwrap();
     let words: Vec<String> = story.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect()).collect();
     assert_eq!(plain(&s, a) + &plain(&s, b), words.join(" "));
+    // Characters selected in the second frame read the frame before them: the sentence began there,
+    // so sentence case leaves the second frame's first word in lower case.
+    s.execute("type.changeCase", &json!({"case": "lower", "ids": [a.0, b.0]})).unwrap();
+    let second = plain(&s, b);
+    let first = second.len() - second.trim_start().len();
+    let word = first + second[first..].find(' ').unwrap_or(second.len() - first);
+    s.execute("type.changeCase", &json!({"case": "sentence", "id": b.0, "start": first, "end": word})).unwrap();
+    assert_eq!(plain(&s, b), second, "the sentence started in the first frame");
 }
 
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring
