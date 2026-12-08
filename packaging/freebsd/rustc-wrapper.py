@@ -22,11 +22,11 @@ A negative value counts back from the number of CPUs, as in Cargo.
 
 The wrapper uses `.rustc-wrapper.lock` in CARGO_TARGET_DIR when it is an absolute path.
 When CARGO_TARGET_DIR is unset, empty, or relative, it uses `.rustc-wrapper.lock` in the folder
-`rustc-wrapper-<uid>` inside TMPDIR when that is an absolute path to a folder, and inside /tmp
-otherwise. The wrapper creates the folder with mode 0700 less the umask. It stops with an error
-if the path is a symbolic link, the path does not name a folder, another user owns the folder,
-or the folder has any group or other permission bits. The wrapper creates the lock file there
-with mode 0600. In CARGO_TARGET_DIR the lock file is created with mode 0666 less the umask, so
+`rustc-wrapper-<uid>` inside TMPDIR when that is an absolute path to a folder the user can write
+to, and inside /tmp otherwise. The wrapper creates the folder with mode 0700 less the umask. It
+stops with an error if the path is a symbolic link, the path does not name a folder, another user
+owns the folder, or the folder has any group or other permission bits. The wrapper creates the
+lock file there with mode 0600. In CARGO_TARGET_DIR the lock file is created with mode 0666 less the umask, so
 other accounts that build in the same folder can take the lock. The wrapper opens the lock file
 with O_NOFOLLOW in both places. Builds that use different lock files do not wait for each other:
 two builds with different absolute CARGO_TARGET_DIR values, or with different TMPDIR values and no
@@ -55,10 +55,10 @@ def crate_name(args):
 
 
 def private_folder(environ):
-    """The folder `rustc-wrapper-<uid>` in TMPDIR when that is an absolute path to a folder, else in /tmp."""
+    """The folder `rustc-wrapper-<uid>` in a usable absolute TMPDIR, or in /tmp otherwise."""
     temp = Path(environ.get("TMPDIR", ""))
     try:
-        usable = temp.is_absolute() and temp.is_dir()
+        usable = temp.is_absolute() and temp.is_dir() and os.access(temp, os.W_OK | os.X_OK)
     except OSError:
         usable = False
     if not usable:

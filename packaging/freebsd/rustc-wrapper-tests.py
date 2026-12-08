@@ -159,6 +159,14 @@ class RustcWrapperTests(unittest.TestCase):
             folder = wrapper.private_folder({"TMPDIR": "/inaccessible/tmp"})
         self.assertEqual(folder, Path("/tmp") / f"rustc-wrapper-{os.geteuid()}")
 
+    def test_a_tmpdir_without_write_or_search_access_falls_back_to_tmp(self):
+        wrapper = load_wrapper()
+        temp = Path(self.dir.name).resolve() / "tmp"
+        temp.mkdir()
+        with patch.object(wrapper.os, "access", return_value=False):
+            folder = wrapper.private_folder({"TMPDIR": str(temp)})
+        self.assertEqual(folder, Path("/tmp") / f"rustc-wrapper-{os.geteuid()}")
+
     def test_an_absolute_target_dir_keeps_its_mode_where_the_private_folder_would_be(self):
         temp = Path(self.dir.name) / "tmp"
         target = temp / f"rustc-wrapper-{os.geteuid()}"
