@@ -359,6 +359,57 @@ fn a_pasted_bitmap_that_cant_be_read_off_the_ui_thread_reports_as_at_once() {
     }
 }
 
+/// A system clipboard that another app holds open: every read is `Busy`, as on Windows while an app
+/// that waits for the app that copied to render its data has the clipboard open.
+struct Occupied;
+
+impl ClipboardBackend for Occupied {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+    fn has(&mut self, _: &[&str]) -> bool {
+        true
+    }
+    fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        Err(ClipboardError::Busy)
+    }
+}
+
+/// While another app holds the system clipboard open, Paste can't tell what it holds: the paste
+/// fails with a message and pastes nothing, instead of pasting the art copied here before, which
+/// a copy in another app may have replaced. A Paste the user gives says so too, and nothing waits
+/// to be read.
+#[test]
+fn a_paste_while_another_app_holds_the_clipboard_open_says_so() {
+    for (background, user) in [(false, false), (true, true)] {
+        let mut app = app(background);
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.clipboard = Clipboard::new(Occupied);
+        app.run("edit.copy", json!({})).unwrap();
+        crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
+        assert!(!app.session.clipboard.is_empty());
+        let before = state(&app);
+        let busy = "Couldn't paste from the clipboard: the clipboard is busy";
+        if user {
+            crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        } else {
+            assert_eq!(app.run("edit.paste", json!({})), Err(busy.to_string()));
+        }
+        assert!(app.placing.pending.is_empty(), "user: {user}");
+        assert_eq!(app.ui.status, busy, "user: {user}");
+        assert!(state(&app) == before, "user: {user}: nothing is pasted");
+    }
+}
+
 /// A pasted bitmap whose header asks for more than the decoder allows, and a PNG cut short, are
 /// refused off the UI thread with a message, as at once, and leave the document as it was.
 #[test]

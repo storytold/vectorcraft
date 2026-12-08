@@ -5,7 +5,9 @@
 //!   Paste reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
 //!   vector art (`CF_ENHMETAFILE`; the system makes one of a `CF_METAFILEPICT`), a bitmap as PNG,
 //!   else as the device-independent bitmap that screenshots and most apps copy (`CF_DIBV5`,
-//!   `CF_DIB`; the system makes them of a `CF_BITMAP`).
+//!   `CF_DIB`; the system makes them of a `CF_BITMAP`). A read while another app holds the
+//!   clipboard open is `Busy`, and a Paste that reads it reports that instead of pasting the internal
+//!   clipboard.
 //! - macOS: text, SVG, PDF and PNG in one go: arboard writes the text, else the PNG as TIFF, and
 //!   the other formats are added to the same pasteboard item ([`pasteboard_additions`]); Paste
 //!   reads text and bitmaps, the pasteboard's SVG, PDF and EPS as vector art (#1499) and its PNG
@@ -456,8 +458,8 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
-        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
-        read_later_flavor, utf8_most, windows_formats,
+        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, engine_mimes, enhmetafile_bits, png_flavour, read_flavor,
+        read_image_flavor, read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -493,14 +495,17 @@ mod win {
 
     impl Clipboard {
         /// A device-independent bitmap is copied off the clipboard here and decoded and encoded
-        /// as PNG by the work that comes back.
-        fn read_deferred(&mut self, mimes: &[&'static str]) -> Option<ClipboardRead> {
-            let files = file_paths()?;
+        /// as PNG by the work that comes back. `Busy` when the clipboard can't be opened: another
+        /// app holds it open (one that waits for the app that copied to render its data, for
+        /// example).
+        fn read_deferred(&mut self, mimes: &[&'static str]) -> Result<Option<ClipboardRead>, ClipboardError> {
+            let files = file_paths().ok_or(ClipboardError::Busy)?;
             // The files are read with the clipboard closed again, not keeping other apps waiting.
-            copied_file(files, mimes).map(ClipboardRead::Now).or_else(|| {
-                let _open = clipboard_win::Clipboard::new_attempts(10).ok()?;
-                mimes.iter().find_map(|m| read_one(m))
-            })
+            if let Some(file) = copied_file(files, mimes) {
+                return Ok(Some(ClipboardRead::Now(file)));
+            }
+            let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
+            Ok(mimes.iter().find_map(|m| read_one(m)))
         }
     }
 
@@ -539,19 +544,23 @@ mod win {
         }
 
         fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-            read_flavor(mimes, limit, |m| self.read_deferred(m))
+            let read = self.read_deferred(&engine_mimes(mimes))?;
+            read_flavor(mimes, limit, |_| read)
         }
 
         fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<LaterFlavor>, ClipboardError> {
-            read_later_flavor(mimes, limit, |m| self.read_deferred(m))
+            let read = self.read_deferred(&engine_mimes(mimes))?;
+            read_later_flavor(mimes, limit, |_| read)
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
-            read_image_flavor(limit, |m| self.read_deferred(m))
+            let read = self.read_deferred(&[BITMAP])?;
+            read_image_flavor(limit, |_| read)
         }
 
         fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
-            Ok(file_paths().filter(|files| !files.is_empty()))
+            let files = file_paths().ok_or(ClipboardError::Busy)?;
+            Ok(Some(files).filter(|files| !files.is_empty()))
         }
 
         fn has(&mut self, mimes: &[&str]) -> bool {
