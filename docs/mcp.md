@@ -12211,7 +12211,11 @@ with the defaults.
   gives it, and new type in the profile's font. It returns `{name, changed, warnings?}`, and an error when the
   profile's file can't be read, its [Normal Character Style] has attributes `charStyle.new` does not take, or the
   composite font it names can't join the document's composite fonts (`type.compositeFonts.set` checks them the same
-  way).
+  way). File › Use Profile Defaults lists the profiles in New Document's order and runs the command for the one you
+  choose. Its rows are grayed out when no document is open. The status bar shows the error or lists the `warnings`.
+  A successful retry from the File menu without warnings clears the previous error or warning if the status bar still
+  shows it. During action playback, the status bar lists the profile's warnings when its step supplies the first
+  warning in the batch.
 - Under automation roots, `file.newProfiles.edit` needs write and read access to the profile's file and
   `file.newProfiles.reset` needs write access. An error names the file whole only inside the read roots, and
   otherwise by its file name.
@@ -12317,8 +12321,12 @@ Placement does not trim composite font or character set names as `type.composite
 
 `file.place.info` describes a file without placing it and `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
-with `pointer_gesture` (a click places at 100% with the top-left corner there, a drag at the dragged size) and
-`press_key` (Left/Right/Up/Down cycle, Escape discards the current file). The place tool's state includes a
+with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
+where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
+a drag places at the dragged size) and
+`press_key` (Left/Right/Up/Down cycle, Escape discards the current file). Headless, a click's placement notes
+(`warnings` from `file.place`), if any, appear as one `{"status": "message"}` entry in the `pointer_gesture`
+reply's `requests`. The place tool's state includes a
 read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
 read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
 It stays with that file when other files are placed or discarded; `current` indexes the remaining files.
@@ -13942,8 +13950,15 @@ without a picture with "the CGM file holds no picture". CGM can't be written: `d
 
 ## HP-GL import
 
-`document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer, with the
-artboard round the art. A file whose extension no other format reads opens as HP-GL when it starts with plotter
+`document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer. With
+`document.open`, each page with art gets its own artboard round its art; `PG` or `FR` with no art since the previous
+advance makes no page or artboard. The artboards stand in rows from left to right, 20 pt apart, their tops aligned;
+the first page that doesn't fit and every page after it are left out, with a warning. `file.place` places the art of every page
+as one group, each page in its own place in the same rows, past the 1,000th page too. Placed at its size, the pages that would
+pass the canvas's edge (±4,000,000 pt) where the group goes (centered on `at`, else on the first artboard's center as
+it is when the group is placed, or where `replace` puts it) are left out from the first such page on, with a warning; placed into a `rect`, which scales the group
+to fit, it keeps them all. A click of the place cursor places a plot at its size (as `at`), and a drag scales it into the
+dragged box. A file whose extension no other format reads opens as HP-GL when it starts with plotter
 instructions. Older HP-GL files are read by the HP-GL/2 rules for the instructions the two share. The reader follows
 the [HP-GL/2 and HP RTL Reference Guide](https://support.hp.com/sg-en/document/c01121263).
 
@@ -13955,11 +13970,17 @@ and width (`PW`, `WU`; 0.35 mm by default), with the line type (`LT`, `UL`) as a
 paths, and edged ones (`EA`, `ER`, `EW`, `EP`) become stroked paths. Encoded polylines (`PE`) are read, and printer
 escape sequences and PJL lines around the instructions are skipped.
 
-Two rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
-from the origin, so P2 lies there when the file sets no scaling points.
+These rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
+from the origin, so P2 lies there when the file sets no scaling points. A page advance with no art since the last one
+starts no page. A row ends where the next artboard would pass 4,000,000 pt and the next row starts 20 pt below it.
+The first page that would still pass 4,000,000 pt is left out, with the pages after it and a warning. If the plot has more
+than 1,000 pages, the importer merges the later pages onto the last artboard with the 1,000th page if they fit together
+and warns that it merged them. If the combined art does not fit on the canvas, the last artboard holds the 1,000th page
+alone if it fits. The importer leaves out every later page, even those that would fit, and warns that it left out pages
+that do not fit on the canvas. `file.place` splits the plot into the same pages and keeps them by the rules
+given above.
 `SP0` draws nothing. Labels, the symbols of symbol mode (`SM`) and raster images are not drawn, the input window
-(`IW`) does not clip the art, the art of later pages is drawn over the first page, and hatched and patterned fills are
-filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
+(`IW`) does not clip the art, and hatched and patterned fills are filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
 instructions is refused with "not an HP-GL file".
 
 ```json
