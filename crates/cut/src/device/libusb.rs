@@ -10,7 +10,7 @@ use rusb::{Direction, GlobalContext, TransferType};
 
 use super::{
     Connection, Found, READ_TIMEOUT, USB_BUFFER, UsbEndpoint, WRITE_TIMEOUT, bulk_pair, closed, drain, is_usb_cutter, timed_out_is_empty,
-    usb_location,
+    usb_location, usb_name,
 };
 use crate::send::Port;
 
@@ -28,11 +28,8 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
         }
         let location = usb_location(device.bus_number(), device.address());
         // The product name is read from the device, which a user without access to it cannot open.
-        let product = device
-            .open()
-            .ok()
-            .and_then(|h| h.read_product_string_ascii(&d).ok())
-            .unwrap_or_else(|| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()));
+        let reported = device.open().ok().and_then(|h| h.read_product_string_ascii(&d).ok());
+        let product = usb_name(d.vendor_id(), d.product_id(), reported.as_deref());
         found.push(Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } });
     }
     Ok(found)
