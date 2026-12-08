@@ -560,14 +560,30 @@ fn grow(sp: &mut SubPath, n: usize) {
 }
 
 /// Run open subpath `open` from its end nearer the start of `closed`, each measured within its
-/// own box scaled to unit size (as [`best_rotation`] compares them). `o` turns with it.
+/// own box scaled to unit size (as [`best_rotation`] compares them). When both ends are equally
+/// near, it runs from the end with the smaller x (then the smaller y). `o` turns with it.
 fn face_start(open: &mut SubPath, o: &mut Orient, closed: &SubPath) {
     let (q, c) = (normalised(open), normalised(closed));
-    if let (Some(&first), Some(&last), Some(&start)) = (q.first(), q.last(), c.first())
-        && (last - start).hypot2() < (first - start).hypot2()
-    {
-        open.reverse();
-        o.reverse();
+    if let (Some(&first), Some(&last), Some(&start)) = (q.first(), q.last(), c.first()) {
+        let (to_last, to_first) = ((last - start).hypot2(), (first - start).hypot2());
+        let flip = if (to_last - to_first).abs() <= 1e-9 { (last.x, last.y) < (first.x, first.y) } else { to_last < to_first };
+        if flip {
+            open.reverse();
+            o.reverse();
+        }
+    }
+}
+
+/// Pad a subpath to `n` anchors with anchors on its last one, joined to it by segments of no
+/// length, so that its shape stays as it is (the last anchor's out handle moves to the last pad).
+fn pad(sp: &mut SubPath, n: usize) {
+    let len = sp.anchors.len();
+    let Some(last) = sp.anchors.last_mut().filter(|_| len < n) else { return };
+    let h_out = std::mem::replace(&mut last.h_out, last.p);
+    let fill = Anchor::corner(last.p);
+    sp.anchors.extend(std::iter::repeat_n(fill, n - len));
+    if let Some(l) = sp.anchors.last_mut() {
+        l.h_out = h_out;
     }
 }
 
@@ -1084,6 +1100,10 @@ impl PathPair {
             let m = sa.anchors.len().max(sb.anchors.len());
             grow(&mut sa, m);
             grow(&mut sb, m);
+            // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
+            // length at its end, so that pairing the anchors drops none of the other side's.
+            pad(&mut sa, m);
+            pad(&mut sb, m);
             if closed && !explicit {
                 let r = best_rotation(&sa, &sb);
                 if r != 0 && (ob.closed || ob.fold.is_some()) {
@@ -2619,6 +2639,37 @@ mod tests {
         for (y, want) in ys.iter().zip([100.0, 100.0 + 100.0 / 3.0, 100.0 + 200.0 / 3.0, 200.0]) {
             assert!((y - want).abs() < 1e-3, "anchors at thirds: {ys:?}");
         }
+    }
+
+    /// A line whose ends lie equally near the start of the closed shape it blends to gives the
+    /// same steps whichever way it was drawn.
+    #[test]
+    fn a_line_with_ends_equally_near_the_closed_start_blends_alike_either_way() {
+        let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, -100.0), Point::new(100.0, 100.0), Point::new(-100.0, 100.0)], true));
+        let line = |x0: f64, x1: f64| PathData::single(SubPath::polyline(&[Point::new(x0, 0.0), Point::new(x1, 0.0)], false));
+        let sorted = |p: PathData| {
+            let mut v: Vec<(i64, i64)> = p.subpaths[0].anchors.iter().map(|a| ((a.p.x * 1e6).round() as i64, (a.p.y * 1e6).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let right = PathPair::new(&triangle, &line(-100.0, 100.0), (None, None)).at(0.5);
+        let left = PathPair::new(&triangle, &line(100.0, -100.0), (None, None)).at(0.5);
+        assert_eq!(sorted(right), sorted(left), "the line's direction does not change the steps");
+    }
+
+    /// An open subpath of many anchors, run along itself and back, can outgrow the closed one it
+    /// pairs with by more than `grow` adds: every step still holds all of its anchors, the way
+    /// back included.
+    #[test]
+    fn a_long_line_blended_to_a_square_keeps_its_way_back() {
+        let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+        let n = 10_600;
+        let pts: Vec<Point> = (0..n).map(|i| Point::new(350.0, 100.0 + i as f64 / 100.0)).collect();
+        let line = PathData::single(SubPath::polyline(&pts, false));
+        let step = PathPair::new(&square, &line, (None, None)).at(0.5);
+        let sp = &step.subpaths[0];
+        assert!(sp.closed);
+        assert_eq!(sp.anchors.len(), 2 * n - 2, "every anchor of the line out and back is in the step");
     }
 
     /// A live rectangle `w` by `h` at `(x, 0)` with every corner radius `r`.
