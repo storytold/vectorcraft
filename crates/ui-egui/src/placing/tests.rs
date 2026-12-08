@@ -2613,3 +2613,31 @@ fn a_restored_selection_keeps_new_art_on_a_locked_artboard() {
     assert_eq!(st.selection.objects, vec![drawn], "the new art is selected again");
     assert!(st.selection.new_art.contains(&drawn), "it is still new art");
 }
+
+/// A picture dropped while a panel shows in its icon column's flyout is placed while the flyout stays open: the flyout
+/// asks nothing, so the read does not wait for it to close and the status bar does not stay at "Placing" (#10738).
+#[test]
+fn a_file_dropped_while_a_panel_shows_in_its_flyout_is_placed() {
+    let mut app = app(true);
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let p = json!({"path": saved("flyout", "photo.png", &picture(Png, 30, 20)), "at": [200, 150]});
+    start(&mut app, &p, true).unwrap();
+    read_finished(&app);
+    frame(&mut app);
+    assert!(app.placing.pending.is_empty(), "the file was placed");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    assert!(!app.ui.status.starts_with("Placing"), "{}", app.ui.status);
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
