@@ -52,7 +52,7 @@ pub(super) struct Outlined {
     pub color: Color32,
     /// The outlines, in document units.
     pub paths: Vec<BezPath>,
-    /// The key object's outline, drawn after the paths at the medium stroke.
+    /// The key object's outline, drawn after the paths at the heavy stroke.
     pub key: Option<BezPath>,
     /// [`outline_revision`] of `paths`, `key` and `color`.
     pub revision: u64,
@@ -578,7 +578,7 @@ struct DotsStyle {
     /// The side of a selected anchor's square.
     side: f32,
     /// The width of the key anchor's frame.
-    medium: f32,
+    heavy: f32,
 }
 
 /// The dots of the selection, painted over the canvas: no pointer, key or accessibility node.
@@ -601,7 +601,7 @@ impl Component for SelectionDots<'_> {
     type Output = Response;
 
     fn style(cx: &StyleCx<'_>, _: SelectionDotsStyleKey) -> DotsStyle {
-        DotsStyle { metrics: Metrics::new(), side: cx.tokens.size.handle.sm, medium: cx.tokens.stroke.medium }
+        DotsStyle { metrics: Metrics::new(), side: cx.tokens.size.handle.sm, heavy: cx.tokens.stroke.heavy }
     }
 
     fn measure(&mut self, _: &MeasureCx<'_, Self>) -> egui::Vec2 {
@@ -625,7 +625,7 @@ impl Component for SelectionDots<'_> {
             let key = side + KEY_ANCHOR_GROW;
             painter.painter.add(Shape::rect_filled(square(at, key), 0.0, color));
             let frame = square(at, key + 2.0 * KEY_ANCHOR_GAP);
-            painter.painter.add(Shape::rect_stroke(frame, 0.0, Stroke::new(style.medium, color), StrokeKind::Outside));
+            painter.painter.add(Shape::rect_stroke(frame, 0.0, Stroke::new(style.heavy, color), StrokeKind::Outside));
         }
     }
 

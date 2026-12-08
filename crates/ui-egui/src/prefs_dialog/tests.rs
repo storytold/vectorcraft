@@ -1637,7 +1637,7 @@ fn ai_integrations_page_saves_the_agent_settings_on_ok() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1665,7 +1665,7 @@ fn ok_does_not_save_agent_settings_edited_while_automation_drove_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1712,7 +1712,7 @@ fn ok_sent_by_automation_keeps_the_persons_agent_edit_unsaved_in_the_window() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1740,7 +1740,7 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     use std::sync::{Arc, Mutex};
     let saved: Arc<Mutex<Vec<AgentSettings>>> = Arc::default();
     let into = saved.clone();
-    let save: crate::agents::SaveFn = Box::new(move |s| {
+    let save: crate::agents::SaveFn = Box::new(move |s, _| {
         into.lock().unwrap().push(s.clone());
         Ok(())
     });
@@ -1754,4 +1754,106 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     let last = saved.lock().unwrap().last().cloned().unwrap();
     assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
     assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
+}
+
+/// Without the suite's `AI-MCP` flag, "Let AI agents use this window" is ticked only by the person: an agent's click
+/// through the control channel reaches the window and leaves it off, and the person's own click turns it on.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn only_the_persons_click_lets_agents_use_the_window() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    const NAME: &str = "Let AI agents use this window";
+    fn pass(a: &mut VectorcraftApp, events: Vec<Event>) -> egui::accesskit::TreeUpdate {
+        let ctx = a.ui_ctx.clone().expect("a window context");
+        let time = ctx.input(|i| i.time) + 0.1;
+        let raw = RawInput {
+            events,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
+            focused: true,
+            ..Default::default()
+        };
+        crate::testing::app_frame(a, &ctx, raw).platform_output.accesskit_update.expect("an accessibility tree")
+    }
+    let on = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.draft.get::<bool>("integrations.connectAgents")).unwrap_or(false);
+    let save: crate::agents::SaveFn = Box::new(|_, _| Ok(()));
+    let agents = crate::agents::Agents::new(None, "VectorCraft test".into(), AgentSwitch::fixed(false, false), AgentSettings::default(), save)
+        .with_default_folder(None);
+    let mut a = app().with_agents(agents);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    for _ in 0..4 {
+        pass(&mut a, vec![]);
+    }
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    // Named by role too, so no other node with the same name (a label beside it) makes the target ambiguous.
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.click", json!({"control": {"name": NAME, "role": "CheckBox"}}));
+    if let craft::automation::Reply::Done(r) = crate::control::handle(&mut a, &ctx, &request) {
+        assert_eq!(r["ok"], true, "the agent's click: {r}");
+    }
+    for _ in 0..3 {
+        pass(&mut a, vec![]);
+    }
+    assert!(a.prefs.as_ref().is_some_and(|w| w.automated), "the agent's click reached the window");
+    assert!(!on(&a), "an agent's click doesn't let agents in");
+    cancel(&mut a);
+    open(&mut a, Some(crate::agents::PAGE_TITLE));
+    let mut tree = pass(&mut a, vec![]);
+    for _ in 0..3 {
+        tree = pass(&mut a, vec![]);
+    }
+    let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(NAME) && n.bounds().is_some()).expect("the checkbox, by its name");
+    let b = node.bounds().unwrap();
+    let at = Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+    pass(&mut a, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        pass(&mut a, vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    pass(&mut a, vec![]);
+    assert!(on(&a), "the person's click");
+}
+
+/// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
+/// widgets are laid out right to left.
+fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    crate::testing::app_frame(a, &ctx, egui::RawInput::default());
+    let root = a.frame_input(craft::ui::runtime::frame::take_output(&ctx)).root.direction.is_rtl();
+    (root, ctx.global_style().right_to_left)
+}
+
+/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
+/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+#[test]
+fn direction_follows_the_language_unless_set() {
+    let mut a = app();
+    assert_eq!(a.session.prefs.ui_direction, "language");
+    assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
+    for rtl in ["ar", "fa"] {
+        a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
+        assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
+    }
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "ltr"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "Left to Right keeps a Persian interface left to right");
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "en"})).unwrap();
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "Right to Left lays an English interface out right to left");
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "language"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "back to the language's direction");
+}
+
+/// Direction chosen in Preferences shows before OK, Cancel puts the saved one back, and OK keeps it.
+#[test]
+fn direction_shows_before_ok_and_cancel_restores_it() {
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "the draft's direction shows while the window is open");
+    cancel(&mut a);
+    assert_eq!(interface_rtl(&mut a), (false, false), "Cancel puts the saved direction back");
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_direction, "rtl");
+    assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
 }

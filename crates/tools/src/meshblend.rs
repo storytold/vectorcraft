@@ -1,7 +1,8 @@
 //! Blend tool (W) and Mesh tool (U).
 //!
 //! - Blend: click object A, then object B → `object.blend.make {ids: [A, B]}`; clicking an anchor
-//!   point of a path blends from that point (`starts`). Each further click adds the object as one
+//!   point blends from that point (`starts`), on any subpath of a path, a compound path's member
+//!   or a path in a group. Each further click adds the object as one
 //!   more key of the new blend (as does clicking a blend first). Double-click or Alt-click opens
 //!   Blend Options (dialog `blendOptions`). Clicking empty canvas or pressing Escape starts over.
 //!   A press on a widget of the selected blend drags it ([`crate::blendwidget`]).
@@ -42,7 +43,8 @@ fn hit_top(cx: &ToolContext, p: Point) -> Option<(NodeId, NodeId)> {
 /// The dialog the Blend tool's double-click, Alt-click and toolbar button open.
 const BLEND_OPTIONS: &str = "blendOptions";
 
-/// What the Blend tool picks: an object and the anchor of its first subpath clicked, if any.
+/// What the Blend tool picks: an object and the anchor clicked, if any, counted through the
+/// object's paths and subpaths ([`vectorcraft_doc::blend::start_paths`]).
 type Pick = (NodeId, Option<usize>);
 
 #[derive(Default)]
@@ -57,19 +59,17 @@ pub struct BlendTool {
     widget: Option<BlendWidgetDrag>,
 }
 
-/// The anchor of the first subpath of path or compound path `id` (its first member's) nearest
-/// `p`, within the click tolerance.
+/// The anchor of object `id` nearest `p`, within the click tolerance: on any of its paths (a
+/// path, a compound path's members, the paths in a group) and any of their subpaths, counted as
+/// [`vectorcraft_doc::blend::start_paths`] counts them. Hidden paths are not picked.
 fn anchor_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<usize> {
     let n = cx.doc.node(id)?;
-    let path = match &n.kind {
-        NodeKind::Path { path, .. } => path,
-        NodeKind::Compound { children, .. } => children.first()?.path_data()?,
-        _ => return None,
-    };
     let tol = cx.tol(5.0);
-    let d = |a: &craft_geom::Anchor| a.p.distance(p);
-    let (i, a) = path.subpaths.first()?.anchors.iter().enumerate().min_by(|x, y| d(x.1).total_cmp(&d(y.1)))?;
-    (d(a) <= tol).then_some(i)
+    let anchors = vectorcraft_doc::blend::start_paths(n)
+        .into_iter()
+        .flat_map(|(path, shown)| path.subpaths.iter().flat_map(|s| &s.anchors).map(move |a| (a.p, shown)));
+    let (i, d) = anchors.enumerate().filter(|(_, (_, shown))| *shown).map(|(i, (a, _))| (i, a.distance(p))).min_by(|x, y| x.1.total_cmp(&y.1))?;
+    (d <= tol).then_some(i)
 }
 
 /// The object the Blend tool picks at `p` (the top object hit) and the anchor clicked.
@@ -153,13 +153,7 @@ impl Tool for BlendTool {
         }
         let Some((id, start)) = self.first(cx) else { return vec![] };
         let Some(n) = cx.doc.node(id) else { return vec![] };
-        let at = match (start, &n.kind) {
-            (Some(i), NodeKind::Path { path, .. }) => path.subpaths.first().and_then(|s| s.anchors.get(i)).map(|a| a.p),
-            (Some(i), NodeKind::Compound { children, .. }) => {
-                children.first().and_then(|c| c.path_data()).and_then(|p| p.subpaths.first()).and_then(|s| s.anchors.get(i)).map(|a| a.p)
-            }
-            _ => None,
-        };
+        let at = start.and_then(|i| vectorcraft_doc::blend::start_point(n, i));
         let Some(p) = at.or_else(|| n.geometric_bounds().map(|b| b.center())) else { return vec![] };
         vec![Overlay::Anchor { p, color: FEEDBACK, filled: true, size: 6.0 }]
     }
@@ -521,6 +515,54 @@ mod tests {
             vec![Action::Dialog("blendOptions".into(), json!({}))]
         );
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, 10.0, 10.0)), vec![Action::Dialog("blendOptions".into(), json!({}))]);
+    }
+
+    /// An anchor click reaches a path in a group, a compound path's later member and a path's later
+    /// subpath: the start counts the anchors before it (each square has 4), and the feedback
+    /// marks the clicked anchor. An existing blend has no anchors to click.
+    #[test]
+    fn blend_tool_anchor_clicks_reach_nested_paths() {
+        use craft_geom::{PathData, Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Node};
+        let square = |x: f64| rectangle(Rect::new(x, 300.0, x + 50.0, 350.0));
+        let leaf = |id: NodeId, x: f64| Arc::new(Node::path(id, square(x), Appearance::default_art()));
+        let two = |x: f64| PathData::new(square(x).subpaths.into_iter().chain(square(x + 100.0).subpaths).collect());
+        type Make<'a> = &'a dyn Fn(&mut vectorcraft_doc::Document, NodeId) -> Node;
+        let kinds: [Make; 3] = [
+            &|d, id| Node::new(id, NodeKind::Group { children: vec![leaf(d.alloc_id(), 0.0), leaf(d.alloc_id(), 100.0)], clip: false }),
+            &|d, id| {
+                Node::new(id, NodeKind::Compound { children: vec![leaf(d.alloc_id(), 0.0), leaf(d.alloc_id(), 100.0)], rule: Default::default() })
+            },
+            &|_, id| Node::path(id, two(0.0), Appearance::default_art()),
+        ];
+        for make in kinds {
+            let (mut d, a) = doc_with_rect();
+            let l = d.layers[0].id;
+            let k = d.alloc_id();
+            let key = make(&mut d, k);
+            d.insert(Some(l), 1, key).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            let c = cx(&d, &s, &p);
+            let mut t = BlendTool::default();
+            // The later square's top left, then a's bottom right.
+            assert_eq!(t.cursor(&c, Point::new(100.0, 300.0), Mods::default()), Cursor::BlendAnchor);
+            assert_eq!(
+                t.pointer(&c, &PointerEvent::new(PointerKind::Down, 101.0, 299.0)),
+                vec![Action::Exec("select.set".into(), json!({"ids": [k.0]}))]
+            );
+            assert!(matches!(t.overlays(&c).as_slice(), [Overlay::Anchor { p, .. }] if *p == Point::new(100.0, 300.0)));
+            let acts = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
+            assert_eq!(acts, vec![Action::Exec("object.blend.make".into(), json!({"ids": [k.0, a.0], "starts": [4, 2]}))]);
+        }
+        // A blend's keys are not picked by their anchors.
+        let (mut d, _) = doc_with_rect();
+        let l = d.layers[0].id;
+        let (g, k1, k2) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+        let blend = Node::new(g, NodeKind::Blend { children: vec![leaf(k1, 0.0), leaf(k2, 100.0)], spec: Default::default() });
+        d.insert(Some(l), 1, blend).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        assert_ne!(BlendTool::default().cursor(&cx(&d, &s, &p), Point::new(100.0, 300.0), Mods::default()), Cursor::BlendAnchor);
     }
 
     #[test]

@@ -74,6 +74,21 @@ fn a_gradient_stop_and_a_freeform_point_keep_the_panels_model_in_a_cmyk_document
     assert_eq!(g.freeform.map(|f| f.points[0].color), Some(orange));
 }
 
+/// With nothing selected, a freeform gradient fill is the default for new art: the panel edits its stops, since it
+/// lies on no object.
+#[test]
+fn a_freeform_default_paints_stop_is_the_target() {
+    let mut app = app();
+    app.session.fill_active = true;
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    let tgt = target_with(&app, false);
+    assert!(matches!(tgt, Target::Stop { index: 0, .. }), "a stop is the target");
+    apply(&mut app, &tgt, Color::rgb8(255, 128, 0), Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 128, 0));
+}
+
 /// In a CMYK document the menu's Create New Swatch saves the color the panel shows in that color's
 /// model: an RGB object gives an RGB swatch, and CMYK, gray and spot colors give swatches of their
 /// own colors.

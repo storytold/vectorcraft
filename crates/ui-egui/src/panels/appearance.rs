@@ -541,8 +541,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Menu::new(tl!("Add New Effect")).opened_by(opener, Trigger::Click).show(ui, |ui, _| fx_menu(app, ui));
         }
     }
-    // A flyout measures its body in a pass that draws no rows: with no links or swatches to hang from, the popups
-    // would close, so they wait for the pass that draws.
+    // A floating window or a flyout measures its body in a pass that draws no rows. With no swatch or link to hang
+    // from there, the popovers would close, so they run only in the pass that draws the rows.
     if !ui.is_sizing_pass() {
         show_swatch_popup(app, ui, &pass.swatches);
         show_row_popup(app, ui, &pass.links, body);
@@ -1417,14 +1417,21 @@ fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
 }
 
 /// A row's name link was clicked: the row is selected and the panel that edits it opens as its
-/// popover (an effect edits itself); new art's Fill:/Stroke: first makes that paint of the next
-/// object the one the Color panel edits.
+/// popover (an effect edits itself; a fill with a gradient opens the Gradient panel on its stops); new art's
+/// Fill:/Stroke: first makes that paint of the next object the one the Color panel edits.
 fn follow_link(app: &mut VectorcraftApp, node: Option<&Node>, key: RowKey) {
     match key {
         RowKey::Item(i) => {
             select_row(app, Sel::Item(i));
-            let stroke = node.and_then(|n| n.appearance.items.get(i)).is_some_and(|it| !it.is_fill());
-            open_row_popup(app, if stroke { "stroke" } else { "color" }, key);
+            let item = node.and_then(|n| n.appearance.items.get(i));
+            let stroke = item.is_some_and(|it| !it.is_fill());
+            let gradient = item.is_some_and(|it| matches!(it.paint(), Paint::Gradient(_)));
+            let panel = match (stroke, gradient) {
+                (true, _) => "stroke",
+                (false, true) => "gradient",
+                (false, false) => "color",
+            };
+            open_row_popup(app, panel, key);
         }
         RowKey::ItemOpacity(_) | RowKey::Opacity => {
             select_row(app, key.sel());

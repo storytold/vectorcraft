@@ -124,6 +124,12 @@ pub(crate) struct Saves {
     /// Each save in place clears it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) hold_answers: bool,
+    /// Tests: the next save in place compares its file on a thread (the file's stamp changed at the
+    /// same length since the version the app recorded, whose digest is taken). When `hold_answers`
+    /// keeps a step that thread gave before the save looked, the thread's wake is awaited too.
+    /// Each save in place clears it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) held_from_thread: bool,
     /// Tests: how many answers the app has taken from comparisons' threads. Each thread wakes the
     /// window once after it sends its answer, so [`wait_for_answers`] waits for that many wakes.
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -152,6 +158,8 @@ impl Saves {
             held: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             hold_answers: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            held_from_thread: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             answers: 0,
             watch: FileWatch::new(Wake::new(move || watched.wake())),
@@ -700,6 +708,9 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     let uid = st.uid;
     let template = s.mode == SaveMode::Template;
     let id = first.format.id;
+    // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
+    // document, or one saved in another format, keeps the file it was read from (#11305).
+    let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
     let document = SaveDocument {
         key: uid,
         name: s.name.clone(),
@@ -714,13 +725,13 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     let compare = compare_for(st.path.as_deref());
     let filters = document.filters.clone();
     // A save of the document's own file in place compares it first; while it does, the flow's step is Picking.
-    let compares = s.target == SaveTarget::InPlace && document.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p));
+    let compares = target == SaveTarget::InPlace && document.path.as_deref().is_some_and(|p| !is_mail_temp_copy(p));
     let own = document.path.clone();
     let ui = app.ui_ctx.clone();
-    let mut step = app.saves.start(app.host.files(), document.clone(), (s.target, compare), ui.clone());
+    let mut step = app.saves.start(app.host.files(), document.clone(), (target, compare), ui.clone());
     if matches!(step, SaveStep::Busy) && app.background.busy_with(uid) {
         background::wait_all(app);
-        step = app.saves.start(app.host.files(), document, (s.target, compare), ui);
+        step = app.saves.start(app.host.files(), document, (target, compare), ui);
     }
     if matches!(step, SaveStep::Busy) {
         return Err(SAVE_IN_PROGRESS.english.into());
@@ -728,8 +739,17 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     #[cfg(test)]
     if compares && std::mem::take(&mut app.saves.hold_answers) && !matches!(step, SaveStep::Picking) {
         app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
-        // The step may be synchronous (an unchanged stamp, a different length, or StampOnly).
-        // The flow does not say whether a thread ran: a fast thread's wake is not awaited here.
+        // The step may be synchronous (an unchanged stamp, a different length, or StampOnly), or
+        // come from a comparison thread that answered before the flow looked. The flow does not
+        // say which, so the test says when the comparison runs on a thread: that thread wakes the
+        // window after its answer, and the wake is awaited.
+        if std::mem::take(&mut app.saves.held_from_thread) {
+            app.saves.answers += 1;
+        }
+    }
+    #[cfg(test)]
+    if compares {
+        app.saves.held_from_thread = false;
     }
     let then = app.saves.done.remove(&uid).and_then(|d| d.then);
     let done = SaveDone {
@@ -758,6 +778,9 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
 
 /// The status once a save running in the background was canceled.
 pub const SAVE_CANCELED: &str = "Save canceled";
+
+/// The error of a save that names no file to write, outside the web.
+pub(crate) const NO_FILE_TO_SAVE: &str = "no file to save to: choose one with Save As";
 
 /// File › Cancel Save (the progress window's Cancel): every save running in the background stops
 /// before it replaces its file. The file stays as it was, and the document keeps its file, format
@@ -1540,6 +1563,12 @@ fn write_plan(
     retry: Option<super::read_only_save::Retry>,
 ) -> Result<Value, String> {
     let uid = app.session.active().ok_or("no document")?.uid;
+    // Only the web writes a save that names no file, as a download; elsewhere such a save would
+    // write nothing and leave the document modified (#11305).
+    if plan.path.is_none() && !is_web(app) {
+        report_write_error(app, false, &plan.name, NO_FILE_TO_SAVE);
+        return Err(NO_FILE_TO_SAVE.into());
+    }
     // Saves of one document finish in order.
     if app.background.busy_with(uid) {
         background::wait_all(app);
@@ -1738,4 +1767,31 @@ fn write_plan(
         r["warnings"] = json!(warnings);
     }
     Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vectorcraft_engine::Session;
+
+    use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
+    use crate::{Services, VectorcraftApp};
+
+    /// Outside the web, a save that names no file is refused: nothing is written and the document
+    /// stays modified (#11305).
+    #[test]
+    fn a_save_that_names_no_file_is_refused_outside_the_web() {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        let st = app.session.active_mut().unwrap();
+        st.path = Some("/art/poster.vectorcraft".into());
+        st.converted = true;
+        let pathless = plan(&app, SaveMode::Save, &json!({})).unwrap();
+        assert_eq!(pathless.path, None);
+        assert_eq!(write_plan(&mut app, pathless, ("file.save", json!({})), None), Err(NO_FILE_TO_SAVE.to_string()));
+        assert!(picker.written().is_empty());
+        assert!(app.session.active().unwrap().is_dirty());
+    }
 }

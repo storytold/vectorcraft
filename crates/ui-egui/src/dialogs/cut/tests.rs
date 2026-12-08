@@ -169,6 +169,38 @@ fn choosing_a_machine_loads_its_tool_settings() {
 }
 
 #[test]
+fn the_blade_depth_goes_out_only_for_a_blade_the_machine_adjusts() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "toolDepth", json!(6));
+    let sends_depth = |app: &mut VectorcraftApp| {
+        let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+        dry["transcript"].as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|l| l.starts_with("TF")))
+    };
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "TF6,1"), "{dry}");
+    // A ratchet blade is set by hand: the depth the field still holds is not sent.
+    set(&mut app, "tool", json!("ratchet"));
+    assert!(!sends_depth(&mut app));
+    assert!(fields(&app).text(ERROR).is_none());
+    // The older dialect sets no depth either.
+    set(&mut app, "machine", json!("silhouette-cameo-2"));
+    assert!(!sends_depth(&mut app));
+}
+
+#[test]
+fn a_machine_with_no_program_shows_why() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-curio-2"));
+    assert!(
+        fields(&app).text(ERROR).is_some_and(|e| e.contains("no program is written for the Silhouette Curio 2")),
+        "{:?}",
+        fields(&app).text(ERROR)
+    );
+    assert!(fields(&app).get(PREVIEW).is_none());
+}
+
+#[test]
 fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
     let mut app = opened();
     set(&mut app, "machine", json!("silhouette-cameo-4"));
@@ -198,6 +230,47 @@ fn a_machine_chosen_before_the_first_frame_loads_its_tool_settings() {
     app.run("ui.cutDryRun", json!({})).unwrap();
     assert_eq!(fields(&app).int("passes"), Some(3));
     assert_eq!(app.ui.cut["presets"]["generic-gpgl"]["passes"], 3);
+}
+
+#[test]
+fn a_tool_setting_given_with_a_machine_is_kept_at_the_value_it_had() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"passes": 2}, "generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(2));
+    // The machine and the passes the dialog already holds, in one request: the passes given win.
+    put(&mut app, "machine", json!("generic-gpgl"));
+    put(&mut app, "passes", json!(2));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(2));
+    // The machine alone, in a later request, brings its own passes.
+    set(&mut app, "machine", json!("generic-hpgl"));
+    set(&mut app, "machine", json!("generic-gpgl"));
+    assert_eq!(fields(&app).int("passes"), Some(3));
+}
+
+#[test]
+fn a_tool_setting_from_an_earlier_request_does_not_hold_the_next_machine_s_value() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"passes": 2}, "generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let request = |app: &mut VectorcraftApp, key: &str, value: Value| {
+        let (req, _) = craft::automation::ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": key, "value": value}]}));
+        let craft::automation::Reply::Done(reply) = crate::control::handle(app, &ctx, &req) else { panic!("expected an immediate reply") };
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    // Two requests before the next frame: the passes the dialog already holds, then the machine alone.
+    request(&mut app, "passes", json!(2));
+    request(&mut app, "machine", json!("generic-gpgl"));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(3));
 }
 
 #[test]
@@ -410,6 +483,43 @@ fn a_file_or_device_name_is_sent_to_as_typed() {
     assert_eq!(connection(&f), Ok(vectorcraft_cut::device::Connection::File { path: "job.plt ".into() }));
     f.set("devicePath", "  ");
     assert_eq!(connection(&f), Err("enter the file or device to send the job to".to_string()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn usb_is_offered_and_taken_by_default_only_where_the_build_sends_to_usb() {
+    let usb = vectorcraft_cut::device::USB;
+    assert_eq!(usb, cfg!(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")));
+    let default = if usb { "usb" } else { "serial" };
+    let none = DialogFields::from_pairs([("devicePath", "job.plt")]);
+    assert_eq!(connection_kind(&none), default);
+    // A saved choice of USB is kept, and refused by a build without USB until another is chosen.
+    let saved = DialogFields::from_pairs([("connection", "usb")]);
+    assert_eq!(connection_kind(&saved), "usb");
+    let sent = if usb {
+        Ok(vectorcraft_cut::device::Connection::Usb { location: None })
+    } else {
+        Err("USB cutters are not available on this system: choose another connection".to_string())
+    };
+    assert_eq!(connection(&saved), sent);
+    let network = DialogFields::from_pairs([("connection", "network")]);
+    assert_eq!(connection_kind(&network), "network");
+    let rows = connection_rows(&Catalog::default(), &none);
+    let kinds = rows.iter().find(|r| r.key == "connection").map(|r| match &r.kind {
+        ParamKind::Choice { options, .. } => options.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        other => panic!("the connection row is not a choice: {other:?}"),
+    });
+    let expected: &[&str] = if usb { &["usb", "serial", "network", "file"] } else { &["serial", "network", "file"] };
+    assert_eq!(kinds.as_deref(), Some(expected));
+    let rows = connection_rows(&Catalog::default(), &saved);
+    let choice = rows.iter().find(|r| r.key == "connection").unwrap();
+    let ParamKind::Choice { options, .. } = &choice.kind else { panic!("the connection row is not a choice") };
+    let label = options.iter().find(|(id, _)| id == "usb").map(|(_, label)| label.as_str());
+    assert_eq!(label, Some(if usb { "USB" } else { "USB (unavailable)" }));
+    let rows = connection_rows(&Catalog::default(), &network);
+    let choice = rows.iter().find(|r| r.key == "connection").unwrap();
+    let ParamKind::Choice { options, .. } = &choice.kind else { panic!("the connection row is not a choice") };
+    assert_eq!(options.iter().any(|(id, _)| id == "usb"), usb);
 }
 
 #[test]
@@ -659,6 +769,34 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     assert!(!is_open(&app));
     assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+}
+
+#[test]
+fn opening_cut_again_while_a_send_runs_keeps_the_send() {
+    use std::io::Read as _;
+
+    let mut app = opened();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // A Silhouette machine is asked for its status, which this cutter never answers.
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
+    send_pressed(&mut app);
+    let mut cutter = accept_send(&app, &listener);
+    let mut init = [0u8; 2];
+    cutter.read_exact(&mut init).expect("the send initialized the machine");
+    let control = Arc::clone(&app.cut_dialog.as_ref().unwrap().sending.as_ref().unwrap().control);
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_some(), "the send still runs");
+    assert!(!control.canceled());
+    assert!(fields(&app).get(SENDING).is_some(), "the dialog still shows the send");
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    frame(&mut app);
+    assert!(control.canceled());
 }
 
 #[test]

@@ -1538,6 +1538,27 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
+/// unchecks it, and a second click turns it on again.
+#[test]
+fn the_trim_tool_s_join_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::addons::trim::ID);
+    let mut bar = control_shown(app);
+    let join = |bar: &Shown| bar.app().session.tool_options()["join"].clone();
+    assert_eq!(join(&bar), json!(true));
+    let target = bar.named("Join");
+    assert!(bar.checked(&target), "Join starts checked");
+    for want in [false, true] {
+        bar.click("Join").settle();
+        assert_eq!(join(&bar), json!(want));
+        let target = bar.named("Join");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
 /// Editing Mode.
 fn isolation_button(bar: &mut Shown) -> Option<Target> {
@@ -2965,6 +2986,25 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     assert!(seen.iter().all(|s| s[2..].iter().all(|f| *f == s[1])), "the four fields show or go together");
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
     assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without the fields");
+    left_first(&mut bar, "a rectangle", x, "Opacity:");
+}
+
+/// With one stroked path selected, the X, Y, W and H fields leave the Control bar after the path's width profile,
+/// Recolor Artwork and Opacity: every width that shows one of those shows the fields too.
+#[test]
+fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"d": "M10 10 L60 40"})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = [BAR_FIELDS[0], "Profile", "Recolor Artwork", "Opacity:"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(s[0] || !s[1..].iter().any(|shown| *shown), "{:?} show only with the fields: {s:?}", &names[1..]);
+    }
 }
 
 /// With type selected, the Character and Paragraph groups leave the Control bar before Opacity and the Style group: at
@@ -3540,6 +3580,8 @@ fn the_control_bar_shows_the_global_edit_options() {
     rect(&mut app, 100.0, 40.0);
     rect(&mut app, 200.0, 80.0);
     let mut bar = control_shown(app);
+    // A bar wide enough for every member: at 1600 points the inline fields take the room the dropdown leaves first.
+    bar.room(egui::vec2(2400.0, 300.0));
     // Whether the latest frame shows the options' Results line.
     let results = |bar: &Shown| bar.names().iter().chain(bar.texts().iter().map(|t| &t.text)).any(|t| t.starts_with("Result"));
     bar.app().run("select.set", json!({"ids": []})).unwrap();
@@ -3712,5 +3754,44 @@ fn control_bar_swatch_popovers_fit_their_swatches() {
             assert!(popover(&bar, chip).is_none(), "{chip}: Escape closes the popover");
         }
         assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
+    }
+}
+
+/// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
+/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
+/// every node the bar keeps lies inside it.
+#[test]
+fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    bar.room(egui::vec2(1600.0, 300.0)).settle();
+    for field in [x, y, w, h] {
+        assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
+    }
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
+        assert!(bar.find(name).is_some(), "1700: {name} shows: {:?}", bar.names());
+    }
+    let profile = bar.find("Profile").unwrap();
+    let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
+    assert_eq!(named, 0, "the closed picker paints no name");
+    bar.frame(vec![egui::Event::PointerMoved(profile.rect.center())]);
+    bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+    let tip = "Variable Width Profile: Uniform";
+    assert!(bar.texts().iter().any(|t| t.text == tip), "the tooltip reads {tip}: {:?}", bar.texts());
+    bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+    bar.room(egui::vec2(1000.0, 300.0)).settle();
+    assert!([x, y, w, h].iter().all(|field| bar.find(field).is_none()), "1000: the fields leave: {:?}", bar.names());
+    for key in bar.tree().keys() {
+        if let Some(t) = bar.fixture.target(key) {
+            let name = bar.tree().name_of(key);
+            assert!(t.rect.left() >= 0.0 && t.rect.right() <= 1000.0, "1000: {name:?} at {:?} lies inside the bar", t.rect);
+        }
     }
 }

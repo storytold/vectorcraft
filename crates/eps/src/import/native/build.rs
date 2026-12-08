@@ -200,6 +200,14 @@ impl ReadText {
     }
 }
 
+/// Sets Document Setup `setup` to the Superscript, Subscript and Small Caps proportions of the text
+/// document `texts`, which its type is set at. Without a text document, `setup` keeps its own.
+fn take_type_proportions(setup: &mut vectorcraft_doc::DocSetup, texts: Option<&Texts>) {
+    if let Some(t) = texts {
+        t.scripts().apply(setup);
+    }
+}
+
 /// Is nothing in `structure` waiting on the page: no object unread (the page's art takes its
 /// place), no placed file with another placement, no live envelope with the drawn art it replaced
 /// (the comparison with the page chooses between them), no linked image showing a placeholder
@@ -509,6 +517,7 @@ pub(super) fn build_weighing(
     // placed files that show it.
     let as_outlines = page_type_elsewhere(infos.is_empty(), infos.iter().all(|i| !i.shown), &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
     let texts = text.texts_with(data, text_paints, &page_widths);
+    take_type_proportions(&mut doc.setup, texts);
     // Each story is read once, however many text objects name it.
     let mut read: std::collections::BTreeMap<u32, Option<Arc<Story>>> = Default::default();
     let stories: Vec<Option<Arc<Story>>> = infos
@@ -1626,6 +1635,7 @@ fn settle_blank_stories(
             for (left_out, note) in [
                 (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
                 (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
+                (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
             ] {
                 if left_out && !notes.iter().any(|n| n == note) {
                     notes.push(note.into());
