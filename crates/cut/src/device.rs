@@ -17,6 +17,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+// nusb builds for these systems only (crates/cut/Cargo.toml); FreeBSD goes through `libusb`. Every
+// `cfg` on USB code here repeats one of these lists.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows"))]
 use nusb::{
     MaybeFuture as _,
@@ -34,6 +36,10 @@ use libusb::UsbPort;
 #[cfg(target_os = "freebsd")]
 pub use libusb::usb_cutters;
 
+/// Whether this build sends to USB cutters: on Linux, Android, macOS and Windows through nusb, and
+/// on FreeBSD through the system's libusb. Elsewhere [`usb_cutters`] and a [`Connection::Usb`] send
+/// fail with [`io::ErrorKind::Unsupported`].
+pub const USB: bool = cfg!(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"));
 /// The USB vendor id of Graphtec, whose cutters Silhouette's are built on.
 pub const USB_VENDOR: u16 = 0x0B4D;
 /// The network port when an address gives none: the raw printing port.
