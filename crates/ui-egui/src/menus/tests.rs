@@ -2149,6 +2149,17 @@ fn draw_use_profile_defaults(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     craft::menu::MenuBarUi::new(&bar).show(ui);
 }
 
+fn write_print_profile_with_broken_color_profile(app: &mut VectorcraftApp, dir: &std::path::Path) -> String {
+    let saved = app.session.execute("file.saveCopy", &json!({"compress": false})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    let broken = format!("Profile RGB broken 8350 {}", std::process::id());
+    file["profiles"] = json!({ broken.clone(): {"mime": "application/vnd.iccprofile", "data": "AAAA"} });
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("Print.vectorcraft"), serde_json::to_vec(&file).unwrap()).unwrap();
+    broken
+}
+
 /// A color profile in the profile's file that can't be used is named in the status bar after File › Use Profile
 /// Defaults, as New Document names it, and a later profile without warnings clears it.
 #[test]
@@ -2161,14 +2172,7 @@ fn use_profile_defaults_says_what_the_profile_could_not_bring() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.session.attach_new_doc_profiles(dir.clone());
     app.run("file.new", json!({"profile": null})).unwrap();
-    // A Print profile whose file carries damaged color profile data.
-    let saved = app.session.execute("file.saveCopy", &json!({"compress": false})).unwrap();
-    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
-    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
-    let broken = format!("Profile RGB broken 8350 {}", std::process::id());
-    file["profiles"] = json!({ broken.clone(): {"mime": "application/vnd.iccprofile", "data": "AAAA"} });
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("Print.vectorcraft"), serde_json::to_vec(&file).unwrap()).unwrap();
+    let broken = write_print_profile_with_broken_color_profile(&mut app, &dir);
     app.ui.status.clear();
 
     let mut menu = Panel::new(app, draw_use_profile_defaults);
@@ -2189,6 +2193,31 @@ fn use_profile_defaults_says_what_the_profile_could_not_bring() {
     menu.click(USE_PROFILE_DEFAULTS);
     menu.click_menu_item("Web");
     assert_eq!(menu.app().ui.status, "Find Font warning");
+}
+
+/// Playing a recorded Use Profile Defaults step shows the name of an unusable color profile in the status bar.
+#[test]
+fn playing_recorded_profile_defaults_shows_the_profile_warning() {
+    use crate::panels::actions::{PLAY_ACTION, START_RECORDING, STOP_RECORDING};
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let root = vectorcraft_testkit::TempDir::new("recorded-use-profile-defaults");
+    let dir = root.join("profiles");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.attach_new_doc_profiles(dir.clone());
+    app.run("file.new", json!({"profile": null})).unwrap();
+    let recording = app.run(START_RECORDING, json!({})).unwrap();
+
+    let mut menu = Panel::new(app, draw_use_profile_defaults);
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    let mut app = menu.app();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let broken = write_print_profile_with_broken_color_profile(&mut app, &dir);
+    app.status("");
+    app.run(PLAY_ACTION, json!({"action": recording["name"]})).unwrap();
+    assert!(app.ui.status.contains(&broken), "the status bar names the color profile: {:?}", app.ui.status);
 }
 
 /// File › Use Profile Defaults › Print shows an error when the Print profile's file contains invalid bytes. A later Web

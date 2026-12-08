@@ -12168,7 +12168,9 @@ with the defaults.
   composite font it names can't join the document's composite fonts (`type.compositeFonts.set` checks them the same
   way). File › Use Profile Defaults lists the profiles in New Document's order and runs the command for the one you
   choose. Its rows are grayed out when no document is open. The status bar shows the error or lists the `warnings`.
-  A successful retry without warnings clears the previous error or warning if the status bar still shows it.
+  A successful retry from the File menu without warnings clears the previous error or warning if the status bar still
+  shows it. During action playback, the status bar lists the profile's warnings when its step supplies the first
+  warning in the batch.
 - Under automation roots, `file.newProfiles.edit` needs write and read access to the profile's file and
   `file.newProfiles.reset` needs write access. An error names the file whole only inside the read roots, and
   otherwise by its file name.

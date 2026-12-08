@@ -27,12 +27,8 @@ fn listed_warnings(id: &str, v: &Value) -> Option<String> {
     (!listed.is_empty()).then_some(listed)
 }
 
-/// The warning the status bar shows for the reply `v` of command `id`: a batch's or panel event's first step warning,
-/// else the reply's `warning` followed by its [`listed_warnings`].
-fn command_status_warning(id: &str, v: &Value) -> Option<String> {
-    if matches!(id, "command.batch" | "plugin.panelEvent") {
-        return panels::command_warning(v).map(str::to_string);
-    }
+/// The reply's `warning` followed by its [`listed_warnings`].
+fn reply_warning(id: &str, v: &Value) -> Option<String> {
     let warning = v.get("warning").and_then(Value::as_str);
     match (warning, listed_warnings(id, v)) {
         (Some(warning), Some(listed)) => Some(format!("{warning}; {listed}")),
@@ -41,12 +37,54 @@ fn command_status_warning(id: &str, v: &Value) -> Option<String> {
     }
 }
 
+/// The status bar shows the first warning in a batch or panel event reply, looking at the reply before its steps.
+/// Batch results follow the order of the commands in `params`.
+fn command_status_warning(id: &str, params: &Value, v: &Value) -> Option<String> {
+    match id {
+        "command.batch" => reply_warning(id, v).or_else(|| {
+            let results = v.get("results")?.as_array()?;
+            let steps = params.get("commands")?.as_array()?;
+            results.iter().zip(steps).find_map(|(result, step)| reply_warning(step["command"].as_str().unwrap_or_default(), result))
+        }),
+        "plugin.panelEvent" => panels::command_warning(v).map(str::to_string),
+        _ => reply_warning(id, v),
+    }
+}
+
+/// A direct command reply can show both its preview warning and its list of warnings.
 #[cfg(test)]
 #[test]
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
     for id in ["cut.export", "file.newProfiles.applyDefaults"] {
-        assert_eq!(command_status_warning(id, &reply).as_deref(), Some("Preview warning; Profile warning; Font warning"));
+        assert_eq!(command_status_warning(id, &Value::Null, &reply).as_deref(), Some("Preview warning; Profile warning; Font warning"));
+    }
+}
+
+/// A batch joins the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
+#[cfg(test)]
+#[test]
+fn command_status_warning_reads_listed_warnings_in_a_batch() {
+    use serde_json::json;
+
+    let preview = json!({"command": "cut.preview", "params": {}});
+    let preview_result = json!({"language": "hpgl", "pathCount": 1, "warnings": ["Preview list warning"]});
+    let cases = [
+        (
+            json!({"command": "file.newProfiles.applyDefaults", "params": {"name": "Print"}}),
+            json!({"name": "Print", "changed": true, "warnings": ["Profile warning", "Font warning"]}),
+            "Profile warning; Font warning",
+        ),
+        (
+            json!({"command": "cut.export", "params": {}}),
+            json!({"language": "hpgl", "pathCount": 1, "warnings": ["Cut warning", "Encoding warning"]}),
+            "Cut warning; Encoding warning",
+        ),
+    ];
+    for (step, result, expected) in cases {
+        let params = json!({"commands": [preview, step]});
+        let reply = json!({"results": [preview_result, result]});
+        assert_eq!(command_status_warning("command.batch", &params, &reply).as_deref(), Some(expected));
     }
 }
 
@@ -368,7 +406,7 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                if let Some(w) = command_status_warning(id, v).as_deref() {
+                if let Some(w) = command_status_warning(id, &params, v).as_deref() {
                     self.set_command_warning(id, w);
                 }
             }
