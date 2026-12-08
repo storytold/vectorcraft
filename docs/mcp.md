@@ -14205,8 +14205,9 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or a vendor id a machine in `cut.machines`
-lists (Roland DG's 0B75, the CAMEO 5 Alpha line's 3844) connected when the dialog opened, each named by the
+`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
+`cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
+product id is in the table) connected when the dialog opened, each named by the
 product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows,

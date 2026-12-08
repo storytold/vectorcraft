@@ -18,12 +18,12 @@ use crate::send::Port;
 /// of 0, so the shortest wait it takes is 1 ms.
 const DISCARD_WAIT: Duration = Duration::from_millis(1);
 
-/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes.
+/// The USB cutters connected, of the ids [`is_usb_cutter`] takes.
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let mut found = Vec::new();
     for device in rusb::devices().map_err(usb_error)?.iter() {
         let Ok(d) = device.device_descriptor() else { continue };
-        if !is_usb_cutter(d.vendor_id()) {
+        if !is_usb_cutter(d.vendor_id(), d.product_id()) {
             continue;
         }
         let location = usb_location(device.bus_number(), device.address());
@@ -52,7 +52,7 @@ impl UsbPort {
         let devices = rusb::devices().map_err(usb_error)?;
         let device = devices
             .iter()
-            .filter(|d| d.device_descriptor().is_ok_and(|desc| is_usb_cutter(desc.vendor_id())))
+            .filter(|d| d.device_descriptor().is_ok_and(|desc| is_usb_cutter(desc.vendor_id(), desc.product_id())))
             .find(|d| at.is_none_or(|l| usb_location(d.bus_number(), d.address()) == l))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
         let config = device.active_config_descriptor().map_err(usb_error)?;

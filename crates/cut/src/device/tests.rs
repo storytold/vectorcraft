@@ -8,12 +8,29 @@ fn one(address: &str) -> SocketAddr {
 }
 
 #[test]
-fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
-    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb).map(|(vendor, _)| vendor);
-    assert_eq!(alpha, Some(0x3844));
-    assert!(is_usb_cutter(0x3844));
-    assert!(is_usb_cutter(USB_VENDOR));
-    assert!(!is_usb_cutter(0x1234));
+fn a_usb_device_with_the_ids_of_a_machine_in_the_table_is_taken_as_a_cutter() {
+    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb);
+    assert_eq!(alpha, Some((0x3844, 0x0001)));
+    assert!(is_usb_cutter(0x3844, 0x0001));
+    assert!(is_usb_cutter(0x3844, 0x0002));
+    // Any device of Graphtec's vendor id is taken, listed or not.
+    assert!(is_usb_cutter(USB_VENDOR, 0x1137));
+    assert!(is_usb_cutter(USB_VENDOR, 0xffff));
+    assert!(!is_usb_cutter(0x1234, 0x0001));
+}
+
+#[test]
+fn a_usb_device_of_a_machine_vendor_with_an_unlisted_product_is_not_a_cutter() {
+    // A Roland DG or CAMEO 5 Alpha vendor id alone does not make a device a cutter: the
+    // maker's printers and scanners carry it too.
+    assert!(!is_usb_cutter(crate::ROLAND_USB_VENDOR, 0x0001));
+    assert!(!is_usb_cutter(0x3844, 0x0003));
+    // Every Roland machine in the table is still taken.
+    let roland: Vec<_> = crate::MACHINES.iter().filter_map(|m| m.usb).filter(|&(vendor, _)| vendor == crate::ROLAND_USB_VENDOR).collect();
+    assert!(!roland.is_empty());
+    for (vendor, product) in roland {
+        assert!(is_usb_cutter(vendor, product), "{vendor:04x}:{product:04x}");
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
@@ -64,9 +81,9 @@ fn a_network_address_takes_the_raw_port_when_it_gives_none() {
 
 #[test]
 fn a_roland_usb_cutter_is_found_and_named_from_the_machine_table() {
-    assert!(is_usb_cutter(0x0b75));
-    assert!(is_usb_cutter(0x0b4d));
-    assert!(!is_usb_cutter(0x05ac));
+    assert!(is_usb_cutter(0x0b75, 0x017d));
+    assert!(is_usb_cutter(0x0b4d, 0x017d));
+    assert!(!is_usb_cutter(0x05ac, 0x017d));
     // A device that reports no product name takes the name of the machine with its ids.
     assert_eq!(usb_name(0x0b75, 0x017d, None), "Roland GX-24");
     assert_eq!(usb_name(0x0b75, 0x0163, Some("  ")), "Roland GX-640");
