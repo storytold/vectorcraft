@@ -74,21 +74,15 @@ fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, ok: bool) {
     crate::dialogs::host::pump(app, ctx);
 }
 
-/// The target-mark rule: each of the four looks (neither, targeted, an appearance, both) differs,
-/// and the dot sits clear of the inner ring, drawn in the theme's thin stroke, when both show.
+/// The four target/appearance combinations remain distinct, with the appearance diamond clear of
+/// the inner target ring in the theme's thin stroke.
 #[test]
 fn target_circle_marks_follow_targeted_and_styled() {
-    use rows::{TARGET_DOT, TARGET_DOT_IN_RING, TARGET_RING, target_marks};
+    use rows::{APPEARANCE_MARK, APPEARANCE_MARK_IN_RING, TARGET_RING, target_marks};
     assert_eq!(target_marks(false, false), (None, None));
     assert_eq!(target_marks(true, false), (Some(TARGET_RING), None));
-    assert_eq!(target_marks(false, true), (None, Some(TARGET_DOT)));
-    let (ring, dot) = target_marks(true, true);
-    assert_eq!((ring, dot), (Some(TARGET_RING), Some(TARGET_DOT_IN_RING)));
-    let thin = std::rc::Rc::new(std::cell::Cell::new(f32::INFINITY));
-    let seen = std::rc::Rc::clone(&thin);
-    let mut fixture = craft::ui::testing::Fixture::new(move |ui| seen.set(craft::ui::runtime::env::Env::of(ui).tokens.stroke.thin));
-    fixture.root(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None)).frame(vec![]);
-    assert!(TARGET_DOT_IN_RING + 0.5 < TARGET_RING - thin.get() / 2.0, "the dot covers the ring");
+    assert_eq!(target_marks(false, true), (None, Some(APPEARANCE_MARK)));
+    assert_eq!(target_marks(true, true), (Some(TARGET_RING), Some(APPEARANCE_MARK_IN_RING)));
 }
 
 /// A document with two rectangles on one layer → (app, layer, [bottom, top]).
@@ -347,7 +341,7 @@ fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
 /// guide kind's ruler, and both glyphs are in the app's icon set.
 #[test]
 fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -361,7 +355,7 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
     };
     let (across, down) = (icon_of(false), icon_of(true));
     assert_ne!(across, down, "the two kinds of guide rows look alike");
-    register_app_icons(&crate::icons::APP_ICONS);
+    crate::icons::register();
     for icon in [&across, &down] {
         assert!(has_icon(icon), "{icon:?} is in no icon set, so the row draws nothing");
     }
@@ -666,6 +660,58 @@ fn the_footer_counts_the_layers() {
 /// Names object `id` `name`, so its target circle is "Target {name}".
 fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
+}
+
+/// A row dragged over a locked layer's row shows no drop mark, and the release moves nothing, as
+/// `layer.move` refuses it; over an unlocked layer's row it shows the box and goes in.
+#[test]
+fn a_row_dragged_onto_a_locked_layer_shows_no_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag::{self, DropMark};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let source = app.session.active().unwrap().doc.layers[0].id;
+    name_row(&mut app, source, "Source");
+    let a = id(run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})));
+    let b = id(run(&mut app, "shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = id(run(&mut app, "object.group", json!({})));
+    name_row(&mut app, group, "Moved");
+    run(&mut app, "select.none", json!({}));
+    let new_layer = |app: &mut VectorcraftApp, name: &str| {
+        run(app, "layer.new", json!({}));
+        let layer = app.session.active().unwrap().current_layer().unwrap();
+        name_row(app, layer, name);
+        run(app, "shape.rectangle", json!({"x": 120, "y": 120, "width": 30, "height": 30}));
+        run(app, "select.none", json!({}));
+        layer
+    };
+    let open = new_layer(&mut app, "Open");
+    let locked = new_layer(&mut app, "Locked");
+    run(&mut app, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    expand(&mut app, &json!({})).unwrap();
+    let parent = |panel: &Panel| panel.app().session.active().unwrap().doc.parent_of(group);
+
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let row = |panel: &mut Panel, name: &str| panel.rect_role(name, Role::TREE_ITEM).center();
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Locked"));
+    panel.drag_hold_between(from, to);
+    assert!(drag::active::<craft::layers::ui::panel::LayersDrag<RowId>>(panel.ctx()).is_some(), "the group row is held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the locked layer's row shows no mark");
+    panel.release();
+    assert_eq!(parent(&panel), Some(source), "the group stays in its layer");
+    assert_eq!(undo_len(&panel.app()), history, "the refused drop records no step");
+
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Open"));
+    panel.drag_hold_between(from, to);
+    assert!(matches!(drag::mark(panel.ctx()), Some(DropMark::Into(_))), "the unlocked layer's row takes the group with a box");
+    panel.release();
+    assert_eq!(parent(&panel), Some(open));
 }
 
 #[test]
@@ -980,6 +1026,45 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     let st = app.session.active().unwrap();
     let tree = DocLayers::new(&app, st);
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
+}
+
+/// A collapsed row's held-art mark stays legible next to a full selection and inside the hit cell.
+#[test]
+fn a_collapsed_layers_held_art_mark_is_legible_and_distinct() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Color32, Rect, Shape};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 320, "height": 240})).unwrap();
+    app.run("layer.new", json!({"name": "Empty", "color": "#20f1da"})).unwrap();
+    app.run("layer.new", json!({"name": "Full", "color": "#e33acf"})).unwrap();
+    let full = app.run("shape.rectangle", json!({"x": 35, "y": 80, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("layer.new", json!({"name": "Partial", "color": "#e3c33a"})).unwrap();
+    let held = app.run("shape.rectangle", json!({"x": 35, "y": 120, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 35, "height": 25})).unwrap();
+    app.run("select.set", json!({"ids": [full, held]})).unwrap();
+    app.run("ui.layersExpand", json!({"open": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    for pixels_per_point in [1.0, 1.5] {
+        let (shapes, _) = panel.paint_at(pixels_per_point);
+        let cell = |row: &str| panel.rect(&format!("Select art of {row}"));
+        let mark = |cell: Rect, fill| {
+            shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == fill && cell.contains(rect.rect.center()) => Some(rect.rect),
+                _ => None,
+            })
+        };
+        let held_cell = cell("Partial");
+        let full_cell = cell("Full");
+        let held = mark(held_cell, Color32::from_rgb(227, 195, 58)).expect("collapsed partial layer's mark");
+        let full = mark(full_cell, Color32::from_rgb(227, 58, 207)).expect("full selection mark");
+        assert!(held.width() >= 0.75 * full.width(), "the held mark remains easy to see at {pixels_per_point} px/pt");
+        assert!(held.width() < full.width(), "full and partial selection remain visibly different");
+        assert!(held_cell.contains_rect(held) && full_cell.contains_rect(full));
+        assert!(held_cell.width() > full.width() && held_cell.size() == full_cell.size());
+        assert!(mark(cell("Empty"), Color32::from_rgb(32, 241, 218)).is_none());
+    }
 }
 
 /// A layer with no selectable art shows no square, whatever else is selected.
@@ -1329,6 +1414,156 @@ fn a_target_circle_drop_after_file_revert_leaves_the_restored_appearance_in_plac
     assert_eq!(fill(&panel.app(), b), red, "a target circle drag started after the revert still moves the appearance");
 }
 
+/// The cardinal four-point outline actually painted by the native cell, independently of its constants.
+fn appearance_diamond(shape: &egui::Shape) -> Option<(egui::Pos2, f32, f32)> {
+    let egui::Shape::Path(path) = shape else { return None };
+    if !path.closed || path.fill != egui::Color32::TRANSPARENT || path.points.len() != 4 {
+        return None;
+    }
+    let c = egui::pos2((path.points[0].x + path.points[2].x) / 2.0, (path.points[0].y + path.points[2].y) / 2.0);
+    let r = path.points[0].distance(c);
+    if ![2.5, 1.0].iter().any(|expected| (r - expected).abs() < 1e-4) {
+        return None;
+    }
+    let expected = [c - egui::vec2(0.0, r), c + egui::vec2(r, 0.0), c + egui::vec2(0.0, r), c - egui::vec2(r, 0.0)];
+    path.points.iter().zip(expected).all(|(a, b)| a.distance(b) < 1e-4).then_some((c, r, path.stroke.width))
+}
+
+/// The actual native cell's marks at `name`, read from the fixture's paint output: radius, diamond, width.
+fn target_marks_painted(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> Vec<(f32, bool, f32)> {
+    let center = panel.rect(name).center();
+    let (shapes, _) = panel.paint_at(1.0);
+    let ink = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 5.0).abs() < 1e-4 => Some(circle.stroke.color),
+            _ => None,
+        })
+        .expect("the cell's outer target ring");
+    for shape in &shapes {
+        if appearance_diamond(shape).is_some_and(|(at, _, _)| at.distance(center) < 0.01)
+            && let egui::Shape::Path(path) = shape
+        {
+            assert_eq!(path.stroke.color, egui::epaint::ColorMode::Solid(ink), "the native marker keeps the target ring's themed ink");
+            assert_eq!(path.stroke.kind, egui::StrokeKind::Middle, "the diamond's stroke is centered on its outline");
+        }
+    }
+    let mut marks: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Circle(circle)
+                if circle.center.distance(center) < 0.01 && circle.radius < 5.0 && circle.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some((circle.radius, false, circle.stroke.width))
+            }
+            shape => appearance_diamond(shape).filter(|(at, _, _)| at.distance(center) < 0.01).map(|(_, r, width)| (r, true, width)),
+        })
+        .collect();
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    marks
+}
+
+/// Retain #8757's historical regression name: the own-appearance diamond leaves the actual inner
+/// ring visible, and neither, targeted, styled and both paint four different looks.
+#[test]
+fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, _, [a, _]) = two_rects();
+    name_row(&mut app, a, "A");
+    let mut panel = Panel::new(app, show);
+    let neither = target_marks_painted(&mut panel, "Target A");
+    panel.click("Target A");
+    let targeted = target_marks_painted(&mut panel, "Target A");
+    panel.app().session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    panel.frame();
+    let both = target_marks_painted(&mut panel, "Target A");
+    panel.app().session.execute("select.none", &json!({})).unwrap();
+    panel.frame();
+    let styled = target_marks_painted(&mut panel, "Target A");
+    let ring = both.iter().find(|m| (m.0 - 2.8).abs() < 1e-4 && !m.1).expect("the actual inner ring");
+    let mark = both.iter().find(|m| m.1).expect("the actual hollow diamond");
+    let outer_extent = mark.0 + mark.2 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(outer_extent < ring.0 - ring.2 / 2.0 - 0.5, "the diamond {mark:?} covers the ring {ring:?}");
+    assert!((mark.0 - 1.0).abs() < 1e-4);
+    assert_eq!(mark.2, ring.2, "the marker retains the theme's thin stroke");
+    let alone = styled.iter().find(|m| m.1).expect("the standalone diamond");
+    assert!((alone.0 - 2.5).abs() < 1e-4);
+    let looks = [&neither, &targeted, &styled, &both];
+    for (i, x) in looks.iter().enumerate() {
+        for y in &looks[i + 1..] {
+            assert_ne!(x, y, "all four actual cell looks differ");
+        }
+    }
+}
+
+/// Hover and accessibility explain the mark without replacing the contextual row name; the same
+/// native cell still targets its art, while selecting other art leaves its own appearance intact.
+#[test]
+fn appearance_marker_names_its_state_and_keeps_targeting_actions() {
+    use crate::tests::panel_harness::Panel;
+    struct RestoreLanguage(crate::i18n::Lang);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let _language = RestoreLanguage(crate::i18n::current());
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (mut app, _, [a, b]) = two_rects();
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let idle = "Target appearance: not targeted, additional appearance or transparency";
+    let active = "Target appearance: targeted, additional appearance or transparency";
+    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
+    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: not targeted, basic appearance"));
+    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(false)));
+    let before = {
+        let app = panel.app();
+        (app.session.active().unwrap().selection.clone(), undo_len(&app))
+    };
+    panel.hover("Target A");
+    panel.advance(2.0);
+    panel.frame();
+    let (shapes, _) = panel.paint_at(1.0);
+    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == idle)), "the native tooltip explains the mark");
+    {
+        let app = panel.app();
+        assert_eq!((app.session.active().unwrap().selection.clone(), undo_len(&app)), before, "hover changes no selection or history");
+    }
+    panel.click("Target A");
+    assert_eq!(targeted(&panel.app()), (Some(a), vec![a]));
+    assert_eq!(panel.description("Target A").as_deref(), Some(active));
+    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(true)));
+    panel.click("Target B");
+    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
+    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: targeted, basic appearance"));
+    assert_eq!(panel.toggled("Target B"), Some(craft::behavior::Mixed::Same(true)));
+    assert!(target_marks_painted(&mut panel, "Target A").iter().any(|m| m.1), "the appearance stays after targeting other art");
+}
+
+/// The marker's native cell retains appearance move and Alt-copy admission and payloads.
+#[test]
+fn dragging_a_target_circle_moves_or_copies_the_appearance() {
+    use crate::tests::panel_harness::Panel;
+    let (mut app, layer, [a, b]) = two_rects();
+    name_row(&mut app, layer, "Layer");
+    name_row(&mut app, a, "A");
+    name_row(&mut app, b, "B");
+    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let opacity = |app: &VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().opacity;
+    panel.drag("Target A", "Target B", egui::Modifiers::ALT);
+    {
+        let app = panel.app();
+        assert!((opacity(&app, a) - 0.3).abs() < 1e-6 && (opacity(&app, b) - 0.3).abs() < 1e-6);
+    }
+    panel.drag("Target B", "Target Layer", egui::Modifiers::NONE);
+    let app = panel.app();
+    assert!((opacity(&app, layer) - 0.3).abs() < 1e-6 && opacity(&app, b) == 1.0);
+}
+
 /// The rows find which nodes hold selected art once per revision: frames that change nothing walk no node for the
 /// selection squares, and a new selection walks the tree once.
 #[test]
@@ -1351,4 +1586,132 @@ fn idle_frames_walk_no_node_for_the_selection_squares() {
         panel.frame();
     }
     assert!((1..=12).contains(&(visits() - before)), "a new selection walks the tree once: {}", visits() - before);
+}
+
+/// A selection change keeps the panel's display order: no row is asked for the rows inside it. Closing a row, Show
+/// Layers Only and an edit build the order again, and the rows follow.
+#[test]
+fn a_selection_change_keeps_the_display_order() {
+    use crate::tests::panel_harness::Panel;
+    let calls = || super::model::CHILDREN_CALLS.with(std::cell::Cell::get);
+    let (mut app, [_, sub, _, b, a, c]) = nested();
+    for (id, name) in [(sub, "Sub"), (b, "B"), (a, "A"), (c, "C")] {
+        name_row(&mut app, id, name);
+    }
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let before = calls();
+    panel.app().session.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    for _ in 0..3 {
+        panel.frame();
+    }
+    assert_eq!(calls() - before, 0, "a selection change asks no row for its rows");
+    assert!(panel.shows("A") && panel.shows("B"), "the rows stay");
+
+    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
+    let before = calls();
+    panel.frame();
+    panel.frame();
+    assert!(calls() > before, "closing a row builds the order again");
+    assert!(!panel.shows("A") && panel.shows("Sub") && panel.shows("C"), "the closed sublayer's rows are gone");
+
+    panel.app().ui.layers_panel.layers_only = true;
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("C") && panel.shows("Sub"), "Show Layers Only leaves the objects out");
+
+    panel.app().ui.layers_panel.layers_only = false;
+    panel.app().session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("Sub") && !panel.shows("C"), "isolation mode lists only the isolated sublayer");
+    panel.app().session.execute("object.exitIsolation", &json!({})).unwrap();
+    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
+    let made = panel.app().session.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
+    let d = NodeId(made["id"].as_u64().unwrap());
+    name_row(&mut panel.app(), d, "D");
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows("D") && panel.shows("C"), "an edit lists the new object");
+}
+
+/// The order revision stays through a selection change and moves with the document, the open rows, Show Layers Only
+/// and isolation mode.
+#[test]
+fn the_order_revision_follows_what_the_display_order_reads() {
+    let order = |app: &VectorcraftApp| LayerRows::new(app, app.session.active().unwrap()).order_revision();
+    let (mut app, [_, sub, g, b, a, _]) = nested();
+    let first = order(&app);
+    assert!(first.is_some(), "the rows report an order revision");
+    app.session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    assert_eq!(order(&app), first, "a selection change keeps it");
+    app.session.execute("object.isolate", &json!({"id": sub.0})).unwrap();
+    let isolated = order(&app);
+    assert_ne!(isolated, first, "isolation mode moves it");
+    app.session.execute("object.exitIsolation", &json!({})).unwrap();
+    let left = order(&app);
+    assert_ne!(left, isolated, "leaving isolation mode moves it");
+    app.ui.layers_panel.layers_only = true;
+    assert_ne!(order(&app), left, "Show Layers Only moves it");
+    app.ui.layers_panel.layers_only = false;
+    assert_eq!(order(&app), left, "and turning it off gives it back");
+    expand(&mut app, &json!({"ids": [g.0], "open": false})).unwrap();
+    let closed = order(&app);
+    assert_ne!(closed, left, "closing a row moves it");
+    name_row(&mut app, a, "A");
+    assert_ne!(order(&app), closed, "an edit moves it");
+}
+
+/// The Layers panel beside the Swatches panel, for comparing their footer icons.
+fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    show(app, ui);
+    crate::panels::swatches::show(app, ui);
+}
+
+/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
+fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
+    shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
+                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
+                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no icon drawn in {rect:?}"))
+}
+
+/// Create New Layer shows the icon the other panels' new-item buttons show (here New Swatch), and Create New
+/// Sublayer shows a different one, so the generic new-item glyph adds a layer rather than a sublayer. A click on
+/// each makes a layer directly above the current one and a sublayer inside it.
+#[test]
+fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
+    use crate::tests::panel_harness::Panel;
+
+    let (app, layer, _) = two_rects();
+    let mut panel = Panel::new(app, layers_and_swatches);
+    let (shapes, _) = panel.paint_at(2.0);
+    let new_item = icon_texture(&shapes, panel.rect("New Swatch"));
+    let new_layer = icon_texture(&shapes, panel.rect("Create New Layer"));
+    let new_sublayer = icon_texture(&shapes, panel.rect("Create New Sublayer"));
+    assert_eq!(new_layer, new_item, "Create New Layer shows the new-item icon");
+    assert_ne!(new_sublayer, new_item, "Create New Sublayer does not show the new-item icon");
+
+    panel.click("Create New Layer");
+    let added = {
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let ids: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids.len(), 2, "a top-level layer is added");
+        assert_eq!(ids[0], layer, "directly above the current layer");
+        assert!(doc.node(layer).unwrap().children().into_iter().flatten().all(|c| !c.is_layer()), "and not inside it");
+        ids[1]
+    };
+    panel.click("Create New Sublayer");
+    let app = panel.app();
+    let doc = &app.session.active().unwrap().doc;
+    assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
+    assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
 }

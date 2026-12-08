@@ -6,12 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::shapes::{self, CornerKind};
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, LineCap, LiveShape, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, TextKind};
 use vectorcraft_effects::RasterFx;
-use vectorcraft_geom::shapes::{self, CornerKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 use crate::export::sanitize_id;
 use crate::fmt_num;
@@ -539,8 +539,11 @@ impl Rules<'_> {
 
     /// A stroke as a border: weight, style (dashed; dotted for round dots) and colour.
     fn border(&mut self, s: &StrokeLayer, bounds: Rect, art: &mut Art) {
-        // Aligned strokes still draw as borders; arrowheads, profiles, brushes and fitted dashes don't.
-        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, ..s.clone() }) {
+        // Aligned strokes still draw as borders, and evenly spaced round dots as `dotted`;
+        // arrowheads, profiles, brushes and fitted dashes don't.
+        let dots = s.dash.as_ref().is_some_and(|d| d.is_dashed() && s.cap == LineCap::Round && !d.align_corners && even_dots(&d.pattern));
+        let dash = if dots { None } else { s.dash.clone() };
+        if !vectorcraft_effects::stroke::is_plain(&StrokeLayer { align: StrokeAlign::Center, dash, ..s.clone() }) {
             art.unsupported("arrowheads, width profiles, brushes or dashes fitted to corners");
         }
         let style = match &s.dash {
@@ -553,6 +556,11 @@ impl Rules<'_> {
             Paint::Solid { color, .. } => art.props.push(("border", format!("{width} {style} {}", color_css(color, s.opacity)))),
             Paint::Gradient(g) => match self.gradient(g, s.paint_bounds(bounds), s.opacity) {
                 Some(css) => {
+                    // A border image takes the place of the border's style
+                    // (https://www.w3.org/TR/css-backgrounds-3/#border-images).
+                    if style != "solid" {
+                        art.unsupported("dashes or dots on a gradient border");
+                    }
                     art.props.push(("border", format!("{width} {style}")));
                     art.props.push(("border-image", format!("{css} 1")));
                 }
@@ -609,7 +617,7 @@ impl Rules<'_> {
                 let (dir, angle) = if length > 1e-9 {
                     (v / length, v.x.atan2(-v.y).to_degrees().rem_euclid(360.0))
                 } else {
-                    (vectorcraft_geom::Vec2::new(1.0, 0.0), 90.0)
+                    (craft_geom::Vec2::new(1.0, 0.0), 90.0)
                 };
                 let line = (b.width() * dir.x).abs() + (b.height() * dir.y).abs();
                 let from = (geom.start - b.center()).dot(dir);
@@ -780,7 +788,7 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
         {
             // The radii as drawn: no two neighbours' cuts add up to more than their side, so CSS
             // draws them as they are.
-            let base = shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, *w, *h));
+            let base = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, *w, *h));
             let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
             let stored = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
             let radii = shapes::fitted_corner_radii(*w, *h, stored);
@@ -797,10 +805,22 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }
         Some(
-            LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Line { .. } | LiveShape::Path { .. },
+            LiveShape::Rectangle { .. }
+            | LiveShape::Ellipse { .. }
+            | LiveShape::Polygon { .. }
+            | LiveShape::Star { .. }
+            | LiveShape::Line { .. }
+            | LiveShape::Path { .. },
         ) => None,
         None => is_upright_rectangle(path).then_some(Corners::Square),
     }
+}
+
+/// Whether `pattern` (dash, gap, dash, gap…) draws evenly spaced dots: every dash has zero length
+/// and every gap is the same. An odd-length pattern repeats with dashes and gaps swapped, so its
+/// dashes can't all be zero unless the whole pattern is.
+fn even_dots(pattern: &[f64]) -> bool {
+    pattern.len().is_multiple_of(2) && pattern.chunks(2).all(|c| c.first() == Some(&0.0) && c.get(1) == pattern.get(1))
 }
 
 /// One closed subpath of four straight sides along the axes.

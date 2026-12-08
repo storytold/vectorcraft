@@ -31,7 +31,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     fields.set("values", id(use_lab));
     let options = CHOICES.iter().map(|(lab, text, help)| (id(*lab).to_owned(), tl!(text).to_owned().into(), tl!(help).to_owned().into())).collect();
     let rows = vec![Param::new("values", field_label(tl!("Lab Spot Colors:")), ParamKind::radio_with_details(options, Some(id(true).to_owned())))];
-    let dialog = hosted(&ctx, KIND, tl!("Spot Colors"), fields, rows, false);
+    let dialog = hosted(&ctx, KIND, tl!("Spot Colors"), fields, rows, false, None);
     let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let use_lab = answer.fields.text("values") == Some(id(true));
         app.run("swatch.spotOptions", json!({ "useLab": use_lab })).map(|_| ())

@@ -16,15 +16,16 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
+use craft_geom::shapes::EllipseMode;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::shapes::EllipseMode;
 use vectorcraft_tools::addons::box3d::{self, CustomShape};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::chrome::rank;
 use crate::edits::{self, EditPath};
+use crate::icons::ToolIcons;
 use crate::menus::cp;
 use crate::panels::{Live, live_run};
 
@@ -51,9 +52,10 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 
     divider(ui);
     if tool == "box3d" {
+        let tools = ToolIcons::of(&app.session.prefs);
         let shapes: [Choice; 6] =
             [("box3d", "3D Box"), ("rectangle", "Rectangle"), ("ellipse", "Ellipse"), ("polygon", "Polygon"), ("star", "Star"), ("spiral", "Spiral")]
-                .map(|(id, label)| (id, label, icon_for_shape(id)));
+                .map(|(id, label)| (id, label, icon_for_shape(id, tools)));
         if let Some(shape) = choice(ui, "Shape", &active_shape, &shapes) {
             app.run("tool.setOption", json!({ "key": "shape", "value": shape })).ok();
         }
@@ -408,7 +410,8 @@ fn draw_polygon_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, ac
         end_deg = a1;
         mode = mode_str(arc_mode);
     }
-    let kinds: [Choice; 2] = [("polygon", "Polygon", icon_for_shape("polygon")), ("star", "Star", icon_for_shape("star"))];
+    let tools = ToolIcons::of(&app.session.prefs);
+    let kinds: [Choice; 2] = [("polygon", "Polygon", icon_for_shape("polygon", tools)), ("star", "Star", icon_for_shape("star", tools))];
     match choice(ui, "Shape", if is_star { "star" } else { "polygon" }, &kinds) {
         Some("star") => apply_shape(app, &[("polyIsStar", json!(true))], json!({ "isStar": true, "spokeRatio": spoke })),
         Some(_) => apply_shape(app, &[("polyIsStar", json!(false))], json!({ "isStar": false })),
@@ -508,9 +511,10 @@ fn draw_box3d_controls(app: &mut VectorcraftApp, ui: &mut Ui, opts: &Value, sele
     }
 }
 
-/// The toolbar icon of the shape tool `id`, so the Control bar's shape buttons show the same icon.
-fn icon_for_shape(id: &str) -> &'static str {
-    vectorcraft_tools::tool_info(id).map_or("square-dashed", |t| crate::icons::tool_icon(t.icon))
+/// The toolbar icon of the shape tool `id` in the set `tools` (Tool Icons), so the Control bar's shape buttons show the
+/// same icon.
+fn icon_for_shape(id: &str, tools: ToolIcons) -> &'static str {
+    vectorcraft_tools::tool_info(id).map_or("square-dashed", |t| tools.tool_icon(t.icon))
 }
 
 fn mode_str(m: EllipseMode) -> &'static str {
@@ -659,7 +663,7 @@ mod cancel_tests {
         panel.frame();
         panel.click_role("TL", Role::SPIN_BUTTON);
         panel.key(Key::A, Modifiers::COMMAND);
-        panel.type_text("4.125");
+        panel.type_text(&crate::tests::regional_text("4.125"));
         panel.frame();
         let proposed = panel.app().session.tool_options();
         assert_ne!(proposed["cornerRadii"], before["cornerRadii"]);
@@ -709,20 +713,26 @@ mod cancel_tests {
 #[cfg(test)]
 mod tests {
     use craft::behavior::IconId;
-    use craft::ui::primitives::{has_icon, register_app_icons};
+    use craft::ui::primitives::has_icon;
 
-    use super::icon_for_shape;
+    use super::{ToolIcons, icon_for_shape};
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool
-    /// would show the placeholder instead of the toolbar's icon.
+    /// would show the placeholder instead of the toolbar's icon. In each Tool Icons set they show
+    /// the toolbar's icon of that set.
     #[test]
     fn every_shape_button_shows_its_tools_icon() {
-        register_app_icons(&crate::icons::APP_ICONS);
-        for id in ["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"] {
-            let tool = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool"));
-            assert_eq!(icon_for_shape(id), crate::icons::tool_icon(tool.icon), "{id}");
-            assert!(has_icon(&IconId::new(icon_for_shape(id))), "{id}'s icon {} isn't an icon", icon_for_shape(id));
+        crate::icons::register();
+        craft::ui::primitives::register_app_icons(&crate::icons::CLASSIC_ICONS);
+        for set in [ToolIcons::Current, ToolIcons::Classic] {
+            for id in ["box3d", "rectangle", "ellipse", "polygon", "star", "spiral"] {
+                let tool = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool"));
+                let icon = icon_for_shape(id, set);
+                assert_eq!(icon, set.tool_icon(tool.icon), "{id} in {set:?}");
+                assert!(has_icon(&IconId::new(icon)), "{id}'s icon {icon} in {set:?} isn't an icon");
+            }
+            assert_eq!(icon_for_shape("no-such-tool", set), "square-dashed");
         }
-        assert_eq!(icon_for_shape("no-such-tool"), "square-dashed");
+        assert_ne!(icon_for_shape("spiral", ToolIcons::Classic), icon_for_shape("spiral", ToolIcons::Current));
     }
 }

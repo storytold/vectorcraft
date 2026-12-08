@@ -158,7 +158,7 @@ pub(crate) fn step_place(step: usize, in_batch: Option<usize>) -> String {
     }
 }
 
-/// `text` as a status message shows it: control characters become `�`, and text past 80
+/// `text` as a status message shows it: control characters become `\u{FFFD}`, and text past 80
 /// characters ends in `…`.
 pub(crate) fn shown_text(text: &str) -> String {
     const MAX: usize = 80;

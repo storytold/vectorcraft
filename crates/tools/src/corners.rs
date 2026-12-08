@@ -13,11 +13,11 @@
 //! Selection and Direct Selection tools share this, and the canvas draws the widgets from the same
 //! geometry.
 
+use craft_geom::corners::{Corner, cut_corners};
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, Selection};
-use vectorcraft_geom::corners::{Corner, cut_corners};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Vec2};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
@@ -25,8 +25,9 @@ use crate::{Action, Overlay, PointerEvent, ToolContext};
 pub const DIALOG: &str = "corners";
 
 /// Widgets sit at least this far inside their corner along each side of a right angle (screen px;
-/// √2 times it along the bisector, at any angle), further in once the radius is.
-const MIN_INSET_PX: f64 = 10.0;
+/// √2 times it along the bisector, at any angle), further in once the radius is. The canvas draws the
+/// widgets at the framework's `CornerWidgets::INSET`, which the UI's tests hold equal to this value.
+pub const MIN_INSET_PX: f64 = 10.0;
 /// Corners with a side shorter than this on screen (px) hide their widgets.
 const MIN_SIDE_PX: f64 = 3.0 * MIN_INSET_PX;
 
