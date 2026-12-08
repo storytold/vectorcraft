@@ -14015,8 +14015,17 @@ and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutti
 [Jaguar V](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar-v),
 [Jaguar VI](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar6),
 [RX II](https://www.gccworld.com/product/cutting-plotter-supremacy/rx-ii); the RX II 101S takes the page's 1010 mm),
-and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
-what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
+and none of its rows has been checked on the machine itself. The CAMEO 5 line (CAMEO 5, 5 Plus and Pro MK-II) takes
+force 1 to 40 and speed 1 to 30, and the Portrait 3 and 4 speed 1 to 10, as OpenCutter's machine profiles give them
+([`cameo5.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/cameo5.py),
+[`portrait.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/portrait.py)).
+The CAMEO 5 Alpha and Alpha Plus take the same ranges
+([`cameo5_alpha.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/cameo5_alpha.py)),
+with the media sizes and cutting speeds of Silhouette America's
+specifications ([Alpha](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha),
+[Alpha Plus](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha-plus)). The Silhouette Curio 2 is listed by its
+USB ids only: it has no `languages`, and a job for it is refused. The reply also lists the `tools`, with the blade
+`depth` range of each tool whose depth the machine sets, and the `languages` with what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
 `tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
 past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
@@ -14026,7 +14035,10 @@ width), and a `mediaLength` past the longest cut the machine makes along the fee
 only in the Silhouette ones: given in another language, or for a
 machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
 255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm.
+Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
+`deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
+for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
@@ -14074,7 +14086,7 @@ ranges, layout and order rules above are VectorCraft's own.
 ```
 
 File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
-`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
 `positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
 row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
 dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
