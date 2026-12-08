@@ -298,17 +298,19 @@ fn dib_limits() -> image::Limits {
     limits
 }
 
-/// The most bytes of a device-independent bitmap a paste takes from another app (untrusted data),
-/// VectorCraft's own limit: a 32-bit bitmap of 8192 × 8192 pixels with the largest header, colour
-/// masks and colour table. It is more than [`MAX_BYTES`]: a picture copied in a web browser can
-/// come as a bitmap only, 4 bytes a pixel.
+/// The most bytes of uncompressed device-independent bitmaps a paste takes from another app
+/// (untrusted data), VectorCraft's own limit: a 32-bit bitmap of 8192 × 8192 pixels with the
+/// largest header, colour masks and colour table. It is more than [`MAX_BYTES`]: a picture copied
+/// in a web browser can come as a bitmap only, 4 bytes a pixel. Each compressed bitmap has
+/// [`MAX_BYTES`] to itself instead ([`copy_dibs`]).
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_DIB_BYTES: usize = 4 * 8192 * 8192 + 4096;
 
-/// The device-independent bitmaps of formats `ids`, in order. `size` gives each one's size before
-/// `get` copies it, and one is copied only when it fits in what the ones kept before it leave of
-/// [`MAX_DIB_BYTES`] ([`copy_within`]). One that [`dib_decodes`] does not pass is let go at once
-/// and leaves the room to the next one; one that does not fit is skipped and the next one tried.
+/// Copy device-independent bitmaps in `ids` order when `size` fits in the remaining [`MAX_DIB_BYTES`].
+/// Kept uncompressed bitmaps subtract from that shared budget. Each compressed bitmap is limited
+/// to [`MAX_BYTES`] after copying and does not subtract from the budget. Failed header checks and
+/// oversized compressed copies are discarded before trying the next format. Compressed pixels
+/// are decoded by the deferred work.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn copy_dibs(
     ids: impl IntoIterator<Item = u32>,
@@ -319,16 +321,29 @@ fn copy_dibs(
     ids.into_iter()
         .filter_map(|id| {
             let dib = copy_within(size(id), left, || get(id)).filter(|dib| dib_decodes(dib))?;
-            left -= dib.len();
+            if dib_compressed(&dib) {
+                if dib.len() > MAX_BYTES {
+                    return None;
+                }
+            } else {
+                left -= dib.len();
+            }
             Some(dib)
         })
         .collect()
 }
 
-/// Whether the BMP decoder ([`dib_image`]) decodes `dib`. For an uncompressed bitmap this is told
-/// from the header without decoding the pixels: the decoder reads the header under
-/// [`dib_limits`], the decoded pixels fit in its allocation limit, and all rows fit in the block.
-/// A compressed bitmap is decoded.
+/// Whether `dib` has a BITMAPINFOHEADER or later header whose compression is not BI_RGB,
+/// BI_BITFIELDS or BI_ALPHABITFIELDS (for example BI_RLE8 or BI_RLE4).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dib_compressed(dib: &[u8]) -> bool {
+    dib.get(..4) != Some(&12u32.to_le_bytes())
+        && dib.get(16..20).is_some_and(|bytes| !matches!(u32::from_le_bytes(bytes.try_into().unwrap_or_default()), 0 | 3 | 6))
+}
+
+/// Whether `dib` passes the BMP decoder's header checks under [`dib_limits`] and its decoded
+/// pixels fit in the allocation limit. An uncompressed bitmap must also have all rows in the block.
+/// A compressed bitmap is checked from its header only; the deferred work decodes its pixels.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn dib_decodes(dib: &[u8]) -> bool {
     use image::ImageDecoder as _;
@@ -343,11 +358,10 @@ fn dib_decodes(dib: &[u8]) -> bool {
     if limits.reserve(decoder.total_bytes()).is_err() {
         return false;
     }
-    let core = dib.get(..4) == Some(&12u32.to_le_bytes());
-    let compression = if core { 0 } else { u32::from_le_bytes(dib[16..20].try_into().unwrap_or_default()) };
-    if !matches!(compression, 0 | 3 | 6) {
-        return dib_image(dib).is_some();
+    if dib_compressed(dib) {
+        return true;
     }
+    let core = dib.get(..4) == Some(&12u32.to_le_bytes());
     let bits_at = if core { 10 } else { 14 };
     let bits = u16::from_le_bytes(dib[bits_at..bits_at + 2].try_into().unwrap_or_default());
     w.checked_mul(u32::from(bits))
@@ -360,8 +374,8 @@ fn dib_decodes(dib: &[u8]) -> bool {
 }
 
 /// The most bytes a paste takes from another app (untrusted data), VectorCraft's own limit: a copied
-/// file of more is skipped, and on Wayland a read of more fails. A device-independent bitmap on
-/// Windows has [`MAX_DIB_BYTES`] instead.
+/// file of more is skipped, and on Wayland a read of more fails. Uncompressed device-independent
+/// bitmaps on Windows share [`MAX_DIB_BYTES`] instead.
 const MAX_BYTES: usize = 64 << 20;
 
 /// The first of `paths` (files copied in a file manager) that pastes as one of `mimes`, read
@@ -733,9 +747,11 @@ mod win {
     }
 
     /// Copy both bitmap formats while the clipboard is open, then decode them in preference order.
-    /// `size` gives each format's size before `get` copies it, and the two together take at most
-    /// [`MAX_DIB_BYTES`](super::MAX_DIB_BYTES) ([`copy_dibs`]). Each copy is let go once it is
-    /// decoded or found not to decode, before the image is encoded as PNG.
+    /// Each copy must fit in the remaining shared [`MAX_DIB_BYTES`](super::MAX_DIB_BYTES) budget.
+    /// Kept uncompressed bitmaps subtract from it; each compressed bitmap has a separate [`MAX_BYTES`]
+    /// cap checked after copying. Compressed pixels are decoded after the clipboard is closed.
+    /// If decoding fails, the next kept format is tried. Each copy is discarded after it is tried,
+    /// before the image is encoded as PNG.
     pub(super) fn read_dibs(size: impl FnMut(u32) -> Option<usize>, get: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<ClipboardRead> {
         let dibs = copy_dibs(DIBS, size, get);
         (!dibs.is_empty()).then_some(ClipboardRead::Later(Box::new(move || {
@@ -4389,6 +4405,66 @@ mod tests {
         let dibs = copy_dibs([1, 2], |id| Some([large_len, small_len][id as usize - 1]), |id| formats[id as usize - 1].take());
         assert_eq!(dibs.iter().map(Vec::len).collect::<Vec<_>>(), [small_len]);
         assert_eq!(dib_image(&dibs[0]).unwrap().dimensions(), (100, 100));
+    }
+
+    /// A compressed bitmap is kept on its header while the clipboard is open, without decoding
+    /// its pixels; one that then does not decode leaves the next kept format to paste.
+    #[test]
+    fn a_compressed_dib_is_kept_on_its_header_and_decoded_later() {
+        let bad = dib(40, 2, 1, 8, 1, &[0; 1024], &[1, 0]);
+        assert!(dib_image(&bad).is_none());
+        let small = dib(40, 1, 1, 32, 0, &[], &bgra(&[RED]));
+        let expected = dib_image(&small).unwrap();
+        let (bad_len, small_len) = (bad.len(), small.len());
+        let mut formats = [Some(bad), Some(small)];
+        let dibs = copy_dibs([1, 2], |id| Some([bad_len, small_len][id as usize - 1]), |id| formats[id as usize - 1].take());
+        assert_eq!(dibs.iter().map(Vec::len).collect::<Vec<_>>(), [bad_len, small_len]);
+        assert_eq!(dibs.into_iter().find_map(|d| dib_image(&d)), Some(expected));
+
+        let valid = dib(40, 2, 1, 8, 1, &[0; 1024], &[2, 0, 0x00, 0x01]);
+        let valid_len = valid.len();
+        let mut format = Some(valid);
+        let dibs = copy_dibs([1], |_| Some(valid_len), |_| format.take());
+        assert_eq!(dibs.len(), 1);
+        assert_eq!(dib_image(&dibs[0]).unwrap().dimensions(), (2, 1));
+    }
+
+    /// A compressed first format that will not decode does not take the room of an uncompressed
+    /// second one, and a compressed one of more than [`MAX_BYTES`] is let go.
+    #[test]
+    fn compressed_dibs_leave_the_shared_budget_for_an_uncompressed_fallback() {
+        let fallback_len = 4 * 8192 * 8192 + 124;
+        assert!(fallback_len <= MAX_DIB_BYTES);
+        for compressed_len in [8192, MAX_BYTES, MAX_BYTES + 1] {
+            let mut bad = dib(124, 2, 1, 8, 1, &[0; 1024], &[0, 2, 3, 0]);
+            bad.resize(compressed_len, 0);
+            assert!(dib_decodes(&bad));
+            assert!(dib_image(&bad).is_none());
+            assert!(compressed_len + fallback_len > MAX_DIB_BYTES);
+            let mut compressed = Some(bad);
+            let mut asked = vec![];
+            let dibs = copy_dibs(
+                [1, 2],
+                |id| Some(if id == 1 { compressed_len } else { fallback_len }),
+                |id| {
+                    asked.push(id);
+                    if id == 1 {
+                        compressed.take()
+                    } else {
+                        let mut fallback = dib(124, 8192, -8192, 32, 0, &[], &[]);
+                        fallback.resize(fallback_len, 0);
+                        Some(fallback)
+                    }
+                },
+            );
+            assert_eq!(asked, [1, 2]);
+            let kept = dibs.iter().map(Vec::len).collect::<Vec<_>>();
+            if compressed_len <= MAX_BYTES {
+                assert_eq!(kept, [compressed_len, fallback_len]);
+            } else {
+                assert_eq!(kept, [fallback_len]);
+            }
+        }
     }
 
     /// A bitmap whose pixel data exceeds [`MAX_BYTES`] is copied and decoded on every platform.
