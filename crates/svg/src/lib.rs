@@ -108,6 +108,7 @@ mod entities;
 mod export;
 mod glyph;
 mod import;
+pub mod source;
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
 
@@ -259,6 +260,9 @@ pub enum Profile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportOptions {
+    /// Native object ids used to reconcile edits from the live SVG source panel.
+    #[serde(skip)]
+    pub editor_markers: bool,
     /// Artboard index to export (sets the viewBox); `None` = the bounds of all art. Callers pick
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
@@ -312,6 +316,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            editor_markers: false,
             artboard: Some(0),
             artboard_title: false,
             styling: Styling::PresentationAttributes,

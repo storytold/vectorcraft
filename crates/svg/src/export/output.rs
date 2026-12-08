@@ -177,7 +177,7 @@ impl Writer<'_> {
             if n.is_ruler_guide() || art.contains(&n.id) {
                 return;
             }
-            if let Some(name) = &n.name {
+            if let Some(name) = n.extras().attrs.as_deref().and_then(|a| a.svg_id.as_ref()).or(n.name.as_ref()).filter(|n| !n.is_empty()) {
                 named.push((n.id, sanitize_id(name)));
             }
         });
@@ -196,6 +196,9 @@ impl Writer<'_> {
             return String::new();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
+        if self.opts.editor_markers {
+            let _ = write!(out, " data-vc-source-node=\"{}\"", n.id.0);
+        }
         if let Some(id) = self.names.get(&n.id).filter(|_| !self.bound.is_empty()).cloned() {
             self.note_bound(n.id, &id);
         }

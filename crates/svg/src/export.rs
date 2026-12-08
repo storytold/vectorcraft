@@ -102,7 +102,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     let mut w = Writer {
         doc,
         opts,
-        xf: Affine::translate((-rect.x0, -rect.y0)),
+        xf: if opts.editor_markers { Affine::IDENTITY } else { Affine::translate((-rect.x0, -rect.y0)) },
         body: String::new(),
         defs: String::new(),
         classes: Vec::new(),
@@ -210,7 +210,8 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             root = root.attr("width", &ww).attr("height", &hh);
         }
     }
-    root.attr("viewBox", format_args!("0 0 {ww} {hh}")).open();
+    let (x, y) = if opts.editor_markers { (rect.x0, rect.y0) } else { (0.0, 0.0) };
+    root.attr("viewBox", format_args!("{x} {y} {ww} {hh}")).open();
     let mut out = svg.as_str().to_string();
     out.push_str(nl);
     let css = opts.styling == Styling::InternalCss && !w.classes.is_empty();
