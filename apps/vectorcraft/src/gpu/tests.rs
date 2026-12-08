@@ -726,10 +726,11 @@ fn an_ended_start_frees_the_start_file_while_a_copy_of_its_handle_is_open() {
     let dir = start_dir("copy");
     let starting = Startup::default();
     starting.track(&dir, &Preference::Auto, false);
-    let copy = starting.start.lock().unwrap().as_ref().map(|start| start.file.try_clone().unwrap());
-    assert!(copy.is_some(), "the start holds the file");
+    let copy = starting.start.lock().unwrap().as_ref().expect("the start holds the file").file.try_clone().unwrap();
+    assert!(StartFile::open(&dir).unwrap().is_none(), "the start file is locked while startup is in progress");
     starting.ended();
-    assert!(StartFile::open(&dir).unwrap().is_some(), "an ended start frees the start file");
+    let (_file, record) = StartFile::open(&dir).unwrap().expect("an ended start frees the file even with a copied handle");
+    assert_eq!(record.expect("the start record is still readable").starting, None);
     drop(copy);
 }
 
