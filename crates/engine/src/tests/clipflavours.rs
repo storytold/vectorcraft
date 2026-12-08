@@ -1,9 +1,9 @@
 //! Clipboard flavours (M4.57): PNG, PDF and plain text out; bitmaps, plain text and PDF in; the
 //! Clipboard Handling preferences.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::cmd::clipboard::{AI, BITMAP, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
@@ -289,7 +289,7 @@ fn a_pasted_bitmap_is_drawn_without_decoding_it_again() {
     let d = s.doc().unwrap().doc.clone();
     assert!(vectorcraft_render::image_cached(&d.images[&im.key]), "kept before it is drawn");
     let decodes = vectorcraft_render::image_decodes();
-    let r = vectorcraft_render::Renderer::new().render(&d, 400, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let r = vectorcraft_render::Renderer::new().render(&d, 400, 300, craft_geom::Affine::IDENTITY, &Default::default());
     assert_eq!(vectorcraft_render::image_decodes(), decodes, "drawn without a decode");
     let at = im.xf * Point::new(150.0, 100.0);
     let px = r.pixel(at.x as u32, at.y as u32);

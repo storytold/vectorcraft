@@ -1,6 +1,6 @@
+use craft_geom::Shape;
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_geom::Shape;
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
@@ -204,7 +204,7 @@ pub(crate) fn series_group_marks_where(doc: &Document, ids: &[NodeId], stands: i
 
 /// Whether `n` is a graph series group: a child of a graph with one of the graph's series indexes ([`series_members`]).
 /// It is looked up through its parent, with no pass over the document: the panels call this while they draw.
-fn is_series_group(doc: &Document, n: &Node) -> bool {
+pub(crate) fn is_series_group(doc: &Document, n: &Node) -> bool {
     let Some(index) = n.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
     let graph = doc.parent_of(n.id).and_then(|parent| doc.node(parent)).and_then(|parent| parent.extras().graph.as_deref());
     graph.is_some_and(|spec| index < series_count(spec))
@@ -333,7 +333,7 @@ fn kept_on(slot: &vectorcraft_doc::SeriesPaint, fill: bool, on: Option<Rect>) ->
 /// rounding a move or a placement on another box leaves).
 fn same_paint_placed(a: &Paint, b: &Paint) -> bool {
     let (Paint::Gradient(a), Paint::Gradient(b)) = (a, b) else { return a == b };
-    let near = |p: vectorcraft_geom::Point, q: vectorcraft_geom::Point| (p - q).hypot() <= 1e-6;
+    let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= 1e-6;
     let mut a = (**a).clone();
     match (&mut a.geom, &b.geom) {
         (Some(ag), Some(bg)) => {
@@ -576,23 +576,36 @@ struct ObjectOpacity {
     knockout_shape: bool,
 }
 
+/// The series `id` belongs to when it is a graph series group or a path directly in one, as [`series_members`] finds
+/// it. Looked up through its parents, with no pass over the document.
+fn series_group_or_mark(doc: &Document, id: NodeId) -> Option<SeriesRef> {
+    let node = doc.node(id)?;
+    let chain = doc.ancestry(id)?;
+    let parent = doc.node(*chain.iter().rev().nth(1)?)?;
+    let in_graph = |group: &Node, graph: &Node| {
+        let index = group.extras().series_index.and_then(|i| usize::try_from(i).ok())?;
+        graph.extras().graph.as_deref().filter(|spec| index < series_count(spec)).map(|_| SeriesRef { graph: graph.id, group: group.id, index })
+    };
+    if let Some(r) = in_graph(node, parent) {
+        return Some(r);
+    }
+    // Only the paths the graph draws again, not the copy of a graph design.
+    if !matches!(node.kind, NodeKind::Path { .. }) {
+        return None;
+    }
+    in_graph(parent, doc.node(*chain.iter().rev().nth(2)?)?)
+}
+
 /// The graph, series, whether it is the series group itself (`true`) or a path directly in it, and the object
-/// transparency of each of `edited` that is one of those, in order.
+/// transparency of each of `edited` that is one of those, in order. Each object is looked up through its parents
+/// ([`series_group_or_mark`]), so an edit of a few objects does not read the rest of the document.
 fn object_opacity_captures(doc: &Document, edited: &[NodeId]) -> Vec<(NodeId, usize, bool, ObjectOpacity)> {
-    if edited.is_empty() {
-        return Vec::new();
-    }
-    let members = series_members(doc);
-    if members.is_empty() {
-        return Vec::new();
-    }
     edited
         .iter()
         .filter_map(|id| {
-            let r = members.get(id)?;
+            let r = series_group_or_mark(doc, *id)?;
             let group = r.group == *id;
-            // Only the series group and the paths the graph draws again, not the copy of a graph design.
-            let node = doc.node(*id).filter(|n| group || (doc.parent_of(*id) == Some(r.group) && matches!(n.kind, NodeKind::Path { .. })))?;
+            let node = doc.node(*id)?;
             let mut look = ObjectOpacity {
                 opacity: (node.opacity < 1.0).then_some(node.opacity),
                 blend: (node.blend != BlendMode::Normal).then_some(node.blend),
@@ -673,6 +686,25 @@ fn graph_labels(doc: &Document) -> HashMap<NodeId, (NodeId, Role)> {
         }
     });
     out
+}
+
+/// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and
+/// grandparent are read, with no pass over the document; `own` keeps each graph's labels read so far.
+fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<NodeId, Role>>) -> Option<(NodeId, Role)> {
+    if !doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_))) {
+        return None;
+    }
+    let chain = doc.ancestry(id)?;
+    // The nearer graph first: [`graph_labels`] visits it later, so its entry is the one kept.
+    for graph in chain.iter().rev().skip(1).take(2) {
+        let Some(n) = doc.node(*graph) else { continue };
+        let Some(spec) = n.extras().graph.as_deref() else { continue };
+        let labels = own.entry(*graph).or_insert_with(|| own_labels(n, spec).into_iter().collect());
+        if let Some(role) = labels.get(&id) {
+            return Some((*graph, *role));
+        }
+    }
+    None
 }
 
 /// The generated labels of graph `n` (with spec `g`) and what each shows, as [`graph_labels`] finds them.
@@ -872,8 +904,8 @@ fn legend_in(children: &[Arc<Node>]) -> Vec<&Node> {
 /// A pie wedge: its series, its outline and whether the fill it shows is dark.
 struct Wedge {
     series: u32,
-    bounds: vectorcraft_geom::Rect,
-    path: vectorcraft_geom::BezPath,
+    bounds: craft_geom::Rect,
+    path: craft_geom::BezPath,
     dark: bool,
 }
 
@@ -916,7 +948,7 @@ fn series_by_label(g: &GraphSpec) -> HashMap<String, Vec<u32>> {
 /// all the wedges. `None` when a wedge or a label has no counterpart of its own, or a wedge out of its place in paint
 /// order has several (art or labels added, removed, edited or restyled since the pie was drawn).
 fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     // Each series name that shows a label is drawn with a mark and its index after it, which moves no line, so each
     // redrawn label tells its series.
     const MARK: char = '\u{1f}';
@@ -939,9 +971,9 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
     // Places are measured in the bounds of all the wedges, since the pie may have been moved or resized since it was drawn.
     let frame = |ws: &[Wedge]| ws.iter().map(|w| w.bounds).reduce(|a, b| a.union(b));
     let (Some(was), Some(is)) = (frame(&wedges), frame(&now)) else { return None };
-    let at = |f: vectorcraft_geom::Rect, p: vectorcraft_geom::Point| ((p.x - f.x0) / f.width().max(1e-9), (p.y - f.y0) / f.height().max(1e-9));
-    let corners = |f: vectorcraft_geom::Rect, w: &Wedge| {
-        let (a, b) = (at(f, vectorcraft_geom::Point::new(w.bounds.x0, w.bounds.y0)), at(f, vectorcraft_geom::Point::new(w.bounds.x1, w.bounds.y1)));
+    let at = |f: craft_geom::Rect, p: craft_geom::Point| ((p.x - f.x0) / f.width().max(1e-9), (p.y - f.y0) / f.height().max(1e-9));
+    let corners = |f: craft_geom::Rect, w: &Wedge| {
+        let (a, b) = (at(f, craft_geom::Point::new(w.bounds.x0, w.bounds.y0)), at(f, craft_geom::Point::new(w.bounds.x1, w.bounds.y1)));
         [a.0, a.1, b.0, b.1]
     };
     // A wedge and a redrawn one are the same wedge when they show the same series with the same bounds. Wedges are
@@ -986,7 +1018,7 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
         labels
             .iter()
             .map(|t| match &t.kind {
-                NodeKind::Text(text) => Some((text.plain_text(), at(f, text.xf * vectorcraft_geom::Point::ORIGIN))),
+                NodeKind::Text(text) => Some((text.plain_text(), at(f, text.xf * craft_geom::Point::ORIGIN))),
                 _ => None,
             })
             .collect::<Option<Vec<_>>>()
@@ -1045,14 +1077,14 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
         }
         let NodeKind::Text(text) = &r.kind else { return None };
         let middle = name.split(['|', '\n']).count().saturating_sub(1) as f64 * ls * 1.2 / 2.0;
-        let point = text.xf * vectorcraft_geom::Point::new(0.0, middle - ls * 0.35);
+        let point = text.xf * craft_geom::Point::new(0.0, middle - ls * 0.35);
         let named = by_series.get(&s)?;
         if budget < named.len() {
             return None;
         }
         budget -= named.len();
         // The nearest wedge, measured exactly only while its bounds are nearer than the nearest one found so far.
-        let to_box = |b: vectorcraft_geom::Rect| {
+        let to_box = |b: craft_geom::Rect| {
             let (dx, dy) = ((b.x0 - point.x).max(point.x - b.x1).max(0.0), (b.y0 - point.y).max(point.y - b.y1).max(0.0));
             dx * dx + dy * dy
         };
@@ -1081,7 +1113,7 @@ fn redrawn_on_dark(n: &Node, g: &GraphSpec) -> Option<HashMap<NodeId, bool>> {
 /// on, which lies inside its wedge: the wedge holding it of the series the label names (the nearest one when none holds
 /// it), or of any series when the label names none. When the wedges of the series a label names are all dark or all
 /// light, the label's place does not matter.
-fn legend_on_dark(n: &Node, g: &GraphSpec) -> HashMap<NodeId, bool> {
+pub(super) fn legend_on_dark(n: &Node, g: &GraphSpec) -> HashMap<NodeId, bool> {
     wedge_contrast(&legend_labels(n), &pie_wedges(n), g)
 }
 
@@ -1090,7 +1122,7 @@ fn legend_on_dark(n: &Node, g: &GraphSpec) -> HashMap<NodeId, bool> {
 /// lines, at the label's origin across. The lines are those of the series name, split at `|` and line breaks, at the
 /// default leading; with kept paragraph attributes, a redraw puts the middle of the first and last baselines there
 /// instead, when each of those lines that holds characters has one baseline and the first and last hold characters.
-fn label_anchor(text: &vectorcraft_doc::TextObject, name: &str, g: &GraphSpec, ls: f64) -> vectorcraft_geom::Point {
+fn label_anchor(text: &vectorcraft_doc::TextObject, name: &str, g: &GraphSpec, ls: f64) -> craft_geom::Point {
     let lines: Vec<&str> = name.split(['|', '\n']).collect();
     let ys: Vec<f64> = text.baselines().map(|(a, _)| a.y).collect();
     let set = lines.iter().filter(|l| !l.is_empty()).count();
@@ -1099,12 +1131,34 @@ fn label_anchor(text: &vectorcraft_doc::TextObject, name: &str, g: &GraphSpec, l
         (Some(first), Some(last)) if g.label_styles.legend_para.is_some() && ends_set && ys.len() == set => (first + last) / 2.0,
         _ => lines.len().saturating_sub(1) as f64 * ls * 1.2 / 2.0,
     };
-    text.xf * vectorcraft_geom::Point::new(0.0, middle - ls * 0.35)
+    text.xf * craft_geom::Point::new(0.0, middle - ls * 0.35)
+}
+
+/// Most wedges [`wedge_contrast`] measures for one pie's legend labels together.
+const WEDGE_MEASUREMENTS: usize = 1 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// The limit [`wedge_budget`] gives on this thread: [`WEDGE_MEASUREMENTS`] unless a test sets a lower one, so that a
+    /// test of the limit uses a small pie.
+    pub(super) static WEDGE_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(WEDGE_MEASUREMENTS) };
+}
+
+/// Most wedges [`wedge_contrast`] measures: [`WEDGE_MEASUREMENTS`].
+#[cfg(not(test))]
+fn wedge_budget() -> usize {
+    WEDGE_MEASUREMENTS
+}
+
+/// Most wedges [`wedge_contrast`] measures: [`WEDGE_MEASUREMENTS`], or the lower limit a test set in [`WEDGE_BUDGET`].
+#[cfg(test)]
+fn wedge_budget() -> usize {
+    WEDGE_BUDGET.with(std::cell::Cell::get)
 }
 
 /// [`legend_on_dark`] for legend labels `legend` of a pie of spec `g` with wedges `wedges`.
 fn wedge_contrast(legend: &[&Node], wedges: &[Wedge], g: &GraphSpec) -> HashMap<NodeId, bool> {
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     let mut out = HashMap::new();
     if legend.is_empty() {
         return out;
@@ -1132,7 +1186,7 @@ fn wedge_contrast(legend: &[&Node], wedges: &[Wedge], g: &GraphSpec) -> HashMap<
     let ls = label_size(&g.label_styles, Role::Legend);
     // The search for the nearest wedge looks at this many wedges in all; past it, a label takes the contrast most of the
     // wedges of its series show.
-    let mut budget: usize = 1 << 20;
+    let mut budget = wedge_budget();
     for t in legend {
         let NodeKind::Text(text) = &t.kind else { continue };
         let id = t.id;
@@ -1160,7 +1214,7 @@ fn wedge_contrast(legend: &[&Node], wedges: &[Wedge], g: &GraphSpec) -> HashMap<
         }
         budget -= named.len();
         // The nearest wedge, measured exactly only while its bounds are nearer than the nearest one found so far.
-        let to_box = |r: vectorcraft_geom::Rect| {
+        let to_box = |r: craft_geom::Rect| {
             let (dx, dy) = ((r.x0 - at.x).max(at.x - r.x1).max(0.0), (r.y0 - at.y).max(at.y - r.y1).max(0.0));
             dx * dx + dy * dy
         };
@@ -1725,9 +1779,9 @@ fn label_rows_of(doc: &Document, ids: &[NodeId]) -> Vec<(NodeId, Role, Option<ve
     if !ids.iter().any(|id| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)))) {
         return vec![];
     }
-    let labels = graph_labels(doc);
+    let mut own = HashMap::new();
     let mut picked: Vec<(NodeId, Role, Option<vectorcraft_doc::LabelRows>)> = vec![];
-    for (&(g, role), n) in ids.iter().rev().filter_map(|id| Some((labels.get(id)?, doc.node(*id)?))) {
+    for ((g, role), n) in ids.iter().rev().filter_map(|id| Some((graph_label_of(doc, *id, &mut own)?, doc.node(*id)?))) {
         if !picked.iter().any(|(pg, pr, _)| *pg == g && *pr == role) {
             picked.push((g, role, label_rows(n)));
         }

@@ -5,9 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::kurbo::{Line, PathSeg};
+use craft_geom::{PathData, Point, Rect, SubPath, hit};
 use vectorcraft_doc::{Document, NodeId, NodeKind};
-use vectorcraft_geom::kurbo::{Line, PathSeg};
-use vectorcraft_geom::{PathData, Point, Rect, SubPath, hit};
 use vectorcraft_pathops::addons::pathtools as pt;
 
 /// What picks the stretches to remove.

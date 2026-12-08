@@ -1,4 +1,4 @@
-use super::output::{sanitize_id, valid_xml_value, xml_attr_escape, xml_attr_valid};
+use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
@@ -299,8 +299,7 @@ impl Writer<'_> {
                             let clip = self.path_d(&PathData::from_bezpath(&outline), self.xf);
                             p.extend(opacity);
                             p.extend(blend);
-                            let reach =
-                                if outline.elements().is_empty() { b } else { b.union(vectorcraft_geom::kurbo::Shape::bounding_box(&outline)) };
+                            let reach = if outline.elements().is_empty() { b } else { b.union(craft_geom::kurbo::Shape::bounding_box(&outline)) };
                             self.raster_paint(g, b, reach, &[clip], FillRule::NonZero, &p, &side, false);
                         }
                         (WrittenShape::Fill(outlines), Some((g, b))) if s.path_gradient().is_none() => {
@@ -310,7 +309,7 @@ impl Writer<'_> {
                             let reach = outlines
                                 .iter()
                                 .filter(|o| !o.elements().is_empty())
-                                .fold(b, |r, o| r.union(vectorcraft_geom::kurbo::Shape::bounding_box(o)));
+                                .fold(b, |r, o| r.union(craft_geom::kurbo::Shape::bounding_box(o)));
                             self.raster_paint(g, b, reach, &clip, FillRule::NonZero, &p, &side, false);
                         }
                         (WrittenShape::Stroke { width }, _) => {
@@ -888,7 +887,7 @@ impl Writer<'_> {
                 if !valid_xml_value(url) {
                     self.warn("Link URLs containing invalid XML characters had those characters removed");
                 }
-                self.line(&format!("<a xlink:href=\"{}\">", xml_attr_valid(url)));
+                self.line(&format!("<a xlink:href=\"{}\">", xml_attr_escape(url)));
                 self.depth += 1;
                 self.node_body(n);
                 self.depth -= 1;

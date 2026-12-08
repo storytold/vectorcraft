@@ -1,7 +1,7 @@
+use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Shape, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
-use vectorcraft_geom::FillRule;
 
 use super::*;
 
@@ -138,8 +138,9 @@ fn across_runs_from_the_left_edge_to_the_right() {
     let mut lens = st.clone();
     lens.profile = Some(WidthProfile::lens());
     let sl = slices(&line, &lens);
-    // A quarter of the way along, the lens is three quarters as wide: its top edge is 3.75 up.
-    assert!(param(&sl, Point::new(25.0, -3.6)).unwrap() < 0.05);
+    // A quarter of the way along, the lens is 0.625 as wide (its curve, #5714): its top edge is
+    // 3.125 up.
+    assert!(param(&sl, Point::new(25.0, -3.0)).unwrap() < 0.05);
     assert!((param(&sl, Point::new(50.0, -2.5)).unwrap() - 0.25).abs() < 0.02);
 }
 
@@ -300,7 +301,9 @@ fn a_spread_gradient_runs_its_stops_along_the_stroke_that_many_times() {
         let mut st = stroke(10.0, mode);
         let g = Gradient { spread, repeats: 3, ..Gradient::default() };
         st.paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
-        for s in slices(&bp, &st) {
+        let pieces = slices(&bp, &st);
+        assert!(!pieces.is_empty(), "{mode:?} {spread:?}: the stroke is painted in slices");
+        for s in pieces {
             let Paint::Gradient(p) = s.paint(&g.unrolled()) else { panic!("a gradient slice") };
             let geom = p.geom.unwrap();
             for u in [0.1, 0.5, 0.9] {

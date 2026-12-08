@@ -195,7 +195,7 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
             Paint::Solid { swatch: Some(_), tint, .. } if tint < 1.0 && mode.is_none() && !global => Ok(paint),
             // The swatch holds the colour itself, not a link to the swatch it may have come from.
             Paint::Solid { color, .. } => Ok(Paint::solid(match mode {
-                Some(m) => convert_to_mode(color, m, C)?,
+                Some(m) => convert_to_mode(s, color, m, C)?,
                 None => color,
             })),
             Paint::None => Err(bad(C, "a swatch needs a colour, gradient or pattern")),
@@ -246,7 +246,7 @@ fn stored_paint(paint: Paint, p: &Value) -> Paint {
         // A gradient given an `aspect` but no vector is placed on a box so that the swatch keeps
         // the aspect, as `paint.setFill` places it on each object.
         Paint::Gradient(ref g) if g.geom.is_none() && g.freeform.is_none() => {
-            match super::gradient::place_paint(&paint, p, Some(vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0))) {
+            match super::gradient::place_paint(&paint, p, Some(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0))) {
                 Paint::Gradient(g) => Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { swatch: None, ..*g })),
                 other => other,
             }
@@ -647,11 +647,12 @@ fn name_param(p: &Value, key: &str) -> Option<String> {
     str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string)
 }
 
-/// `c` converted to a Swatch Options colour mode through the colour settings (HSB is an RGB view;
-/// Web snaps each channel to a multiple of 0x33).
-fn convert_to_mode(c: Color, mode: &str, cmd: &str) -> Result<Color> {
+/// `c` converted to a Swatch Options colour mode through the color settings of the document in
+/// front ([`super::paint::front_cms`]; HSB is an RGB view; Web snaps each channel to a multiple of
+/// 0x33).
+fn convert_to_mode(s: &Session, c: Color, mode: &str, cmd: &str) -> Result<Color> {
     use vectorcraft_color::cms::Model;
-    let cms = vectorcraft_color::cms::active();
+    let cms = super::paint::front_cms(s);
     let to = |m: Model| cms.convert(&c, m, cms.settings().intent);
     Ok(match mode.to_ascii_lowercase().as_str() {
         "gray" | "grayscale" => to(Model::Gray),
@@ -950,7 +951,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => paint.as_ref().and_then(Paint::color).or(solid),
     };
     if let (Some(c), Some(m)) = (color, str_param(p, "mode")) {
-        color = Some(convert_to_mode(c, m, C)?);
+        color = Some(convert_to_mode(s, c, m, C)?);
     }
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
@@ -977,6 +978,13 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(relinked)
     })?;
     relink.defaults(s)?;
+    if to != name && !s.previewing {
+        let uid = s.doc()?.uid;
+        if s.swatch_renames.len() == crate::MAX_SWATCH_RENAMES {
+            s.swatch_renames.remove(0);
+        }
+        s.swatch_renames.push((uid, name, to.clone()));
+    }
     Ok(json!({"name": to, "relinked": relinked}))
 }
 
@@ -1012,16 +1020,26 @@ fn swatch_list(s: &mut Session, p: &Value) -> Result<Value> {
         Some(g) => vec![d.swatch_groups.iter().find(|x| x.name == g).ok_or_else(|| bad("swatch.list", format!("no colour group `{g}`")))?],
         None => d.swatch_groups.iter().collect(),
     };
-    // The built-in Registration swatch lists after None, as the panel shows it.
-    let none = d.swatches.iter().take_while(|w| w.paint.is_none()).count();
-    let (specials, rest) = d.swatches.split_at(none);
-    let all = specials.iter().chain([vectorcraft_color::swatch::registration()]).chain(rest);
-    let ungrouped = all.filter(|_| only.is_none()).map(|w| swatch_json(w, None));
-    let grouped = groups.iter().flat_map(|g| g.swatches.iter().map(|w| swatch_json(w, Some(&g.name))));
-    let swatches: Vec<Value> = ungrouped.chain(grouped).collect();
+    let swatches: Vec<Value> = listed_swatches(d, only.is_none(), groups.clone()).map(|(w, g)| swatch_json(w, g)).collect();
     let groups: Vec<Value> =
         groups.iter().map(|g| json!({"name": g.name, "swatches": g.swatches.iter().map(|w| &w.name).collect::<Vec<_>>()})).collect();
     Ok(json!({"swatches": swatches, "groups": groups}))
+}
+
+/// The swatches `swatch.list` lists, in its order, each with the name of the colour group it is
+/// in: with `ungrouped`, the swatches outside groups (the built-in Registration swatch after None,
+/// as the panel shows it), then those of `groups`.
+pub(super) fn listed_swatches<'a>(
+    d: &'a Document,
+    ungrouped: bool,
+    groups: Vec<&'a SwatchGroup>,
+) -> impl Iterator<Item = (&'a Swatch, Option<&'a str>)> + 'a {
+    let none = d.swatches.iter().take_while(|w| w.paint.is_none()).count();
+    let (specials, rest) = d.swatches.split_at(none);
+    let all = specials.iter().chain([vectorcraft_color::swatch::registration()]).chain(rest);
+    let ungrouped = all.filter(move |_| ungrouped).map(|w| (w, None));
+    let grouped = groups.into_iter().flat_map(|g| g.swatches.iter().map(move |w| (w, Some(g.name.as_str()))));
+    ungrouped.chain(grouped)
 }
 
 fn swatch_sort(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1252,7 +1270,7 @@ fn swatch_rename_group(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("a swatch or color group named `{name}` already exists")));
     }
     // A drag still in progress is a step of its own, so canceling or undoing it leaves the rename.
-    if !s.previewing && s.batch_stash.is_none() && s.in_interaction() {
+    if !s.previewing && s.batch_stash.is_none() && (s.in_interaction() || s.holds_interaction()) {
         super::settle_interaction(s)?;
     }
     s.edit("Color Group Options", |d, _| {

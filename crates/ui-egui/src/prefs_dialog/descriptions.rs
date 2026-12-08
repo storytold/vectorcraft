@@ -18,6 +18,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showToolTips", "Shows a tip when the pointer rests on a button or field that has one."),
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
+    (
+        "runStartupScripts",
+        "Runs the scripts in the Startup Scripts folder when VectorCraft starts and before each script from File › Scripts; not in Safe Mode.",
+    ),
     ("antiAliasedArtwork", "Smooths the edges of artwork on the canvas."),
     (
         "selectSameTintPercent",
@@ -28,7 +32,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "usePreviewBounds",
         "Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.",
     ),
-    ("displayPrintSize", "At 100% zoom, one inch of the document takes 96 screen points instead of 72."),
+    (
+        "displayPrintSize",
+        "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
+    ),
     ("doubleClickToIsolate", "Double-clicking a group, path or image with the Selection tool opens it in isolation mode."),
     (
         "transformPatternTiles",
@@ -41,6 +48,8 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("scrubNumericFields", "Dragging sideways on a numeric field's label changes the field's value."),
     ("trackpadRotateView", "A two-finger rotate gesture on a trackpad rotates the canvas view."),
     ("interpolateControlPoints", "When you move anchor points, each curve with one moved end keeps its shape relative to its ends."),
+    ("deleteKeepsPathsJoined", "Delete removes the selected anchor points and refits the curve around each one, instead of opening the path there."),
+    ("doubleClickAddsAnchorPoints", "Double-clicking a path segment with the Direct Selection tool adds an anchor point there."),
     ("holdToolKeys", "Holding a tool's shortcut key chooses the tool until you let go, and then the previous tool is chosen again."),
     ("holdShortcuts", "Holding a key runs the tool or command in its Hold column in Keyboard Shortcuts; a quick press runs its usual shortcut."),
     ("keyHoldDelay", "How long, in seconds, a key must be held before its hold shortcut runs instead of its usual shortcut."),
@@ -130,6 +139,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "Whether the Selection tool's box selects objects it touches or only those fully inside; Drag Direction selects those inside on a drag to the right. E reverses it mid-drag.",
     ),
     ("objectSelectionByPathOnly", "A click selects a filled object only on its path, not inside its fill."),
+    (
+        "selectInsideUnfilledShapes",
+        "A click inside a closed shape with no fill selects the shape when nothing else is there, unless Object Selection by Path Only is on or the view is Outline; off, a click that hits nothing else starts a selection box.",
+    ),
     (
         "snapToPointTolerance",
         "How near, in pixels, a point must come to an anchor or ruler guide for Snap to Point to snap it; with Smart Guides on, Smart Guides' Snapping Tolerance applies instead.",
@@ -253,11 +266,13 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "canvasColor",
         "The color of the canvas around the artboards; Match User Interface Brightness takes it from Brightness. Outline view always shows it white.",
     ),
+    ("showArtboardShadows", "Shows the shadows around artboards in normal Preview."),
     (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",
         "From now on, documents you open or create open as tabs; off, each opens in a floating window. Documents already open stay where they are.",
@@ -332,9 +347,16 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "lowResProxyEps",
         "When a document opens, a linked EPS image that shows its saved preview keeps it instead of reading the EPS file again; changed files still follow Update Links.",
     ),
+    ("pdfImportEmbeddedFonts", "Uses a PDF's embedded glyphs for imported text when its font is missing; off, it uses the fallback font."),
+    (
+        "smoothBitmaps",
+        "Smooths images unless Pixel Preview draws its own pixel raster and uses the setting below. \
+         When off, image pixels have hard edges.",
+    ),
     (
         "antiAliasedBitmaps",
-        "In Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges. Outside Pixel Preview, images are always smoothed.",
+        "Smooths images while Pixel Preview draws its own pixel raster; otherwise the setting above applies. \
+         When off, image pixels have hard edges.",
     ),
     (
         "updateLinks",
@@ -365,7 +387,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "copyAsSvg",
         "Copy and Cut also give other apps SVG code of the art; on the desktop, the code is not copied as text when the art embeds more than 1 MiB of images.",
     ),
-    ("copyAsPdf", "On Windows, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
+    ("copyAsPdf", "On Windows and macOS, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet."),
     ("copyAicb", "VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet."),
     (
         "aicbMode",

@@ -79,8 +79,12 @@ pub const MAX_NEAR_KEYS: usize = 1024;
 const NEAR_WORK: u64 = 2_000_000_000;
 /// Point comparisons near matching makes for one shape, at most.
 const NEAR_SHAPE_WORK: u64 = 50_000_000;
-/// Glyphs one shape is near matched against, at most: those closest to it in proportion.
+/// Outlines one shape is near matched against, at most: those closest to it in proportion, each
+/// with every glyph drawn as it is.
 const NEAR_FITS: usize = 256;
+/// Outlines with one [`outline_hash`] that near matching compares a glyph's outline with, at most:
+/// past them, a glyph whose outline hashes alike is an outline of its own.
+const MAX_HASH_CLASHES: usize = 4;
 /// Contours [`clusters`] reads, at most: past it, none.
 const MAX_CLUSTER_CONTOURS: usize = 1024;
 
@@ -173,6 +177,8 @@ struct Entry {
     sig: Signature,
     /// The glyph's outline in font units, for the whole-outline check.
     outline: BezPath,
+    /// [`outline_hash`] of `outline`: glyphs drawn alike hash alike.
+    drawn: u64,
     /// Whether the glyph was indexed for its exact key: only these take part in exact matching,
     /// and the ones indexed only for near matching ([`RetypeIndex::near_matches`]) do not.
     exact: bool,
@@ -217,12 +223,7 @@ impl RetypeIndex {
         near: &[NearKey],
         near_glyphs: usize,
     ) -> Self {
-        let near: Vec<NearKey> = near
-            .iter()
-            .copied()
-            .filter(|k| k.contours <= MAX_NEAR_CONTOURS && k.compact.is_finite() && k.compact > 0.0)
-            .take(MAX_NEAR_KEYS)
-            .collect();
+        let near = Self::near_keys(near);
         let mut kept: Vec<Arc<FontFace>> = vec![];
         for f in faces {
             if kept.len() >= MAX_FACES {
@@ -232,6 +233,35 @@ impl RetypeIndex {
                 kept.push(f);
             }
         }
+        Self::indexed_faces(db, kept, keys, &near, near_glyphs, false)
+    }
+
+    /// Index the outline glyphs of `face`, a face read for one search and not loaded
+    /// ([`FontDb::read_unloaded_file`]), as [`Self::build_near`] indexes a loaded face's: those
+    /// whose [`shape_key`] is in `keys`, and for near matching those that could near match a shape
+    /// with one of the [`near_key`]s in `near`. The face's keys are not kept for a later search, so
+    /// the keys of loaded faces stay kept. Each of its encoded glyphs ([`encoded_glyphs`]) is drawn
+    /// once, for its key and its sampling both.
+    pub fn build_unloaded_near(db: &FontDb, face: Arc<FontFace>, keys: &BTreeSet<u64>, near: &[NearKey]) -> Self {
+        let near = Self::near_keys(near);
+        Self::indexed_faces(db, vec![face], keys, &near, MAX_NEAR_GLYPHS, true)
+    }
+
+    /// [`Self::build_unloaded_near`] for exact matching only.
+    pub fn build_unloaded(db: &FontDb, face: Arc<FontFace>, keys: &BTreeSet<u64>) -> Self {
+        Self::build_unloaded_near(db, face, keys, &[])
+    }
+
+    /// The near keys an index looks glyphs up by: the first [`MAX_NEAR_KEYS`] of `near` that a
+    /// glyph can have.
+    fn near_keys(near: &[NearKey]) -> Vec<NearKey> {
+        near.iter().copied().filter(|k| k.contours <= MAX_NEAR_CONTOURS && k.compact.is_finite() && k.compact > 0.0).take(MAX_NEAR_KEYS).collect()
+    }
+
+    /// The index of the glyphs of `kept` that [`Self::build_near_within`] takes, with `near` read
+    /// by [`Self::near_keys`]. With `unloaded`, the faces' keys are read for this index only and
+    /// not kept ([`face_keys`]), each glyph drawn once.
+    fn indexed_faces(db: &FontDb, kept: Vec<Arc<FontFace>>, keys: &BTreeSet<u64>, near: &[NearKey], near_glyphs: usize, unloaded: bool) -> Self {
         // Each face gets an equal share of the near checks and entries, so a face with many glyphs
         // (a CJK face) does not use them up before the faces after it.
         let share = |cap: usize| cap / kept.len().max(1);
@@ -246,15 +276,22 @@ impl RetypeIndex {
                 close.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 close.truncate(keep);
             };
-            for &(gid, ch, key, count) in face_keys(db, face).iter() {
+            // A loaded face's keys are kept, and a glyph is drawn when it is sampled; an unloaded
+            // face's glyphs are each drawn once, for the key and the sampling both.
+            let kept_keys = if unloaded { None } else { Some(face_keys(db, face)) };
+            let glyphs: Box<dyn Iterator<Item = KeyedGlyph> + '_> = match &kept_keys {
+                Some(k) => Box::new(k.iter().map(|&(gid, ch, key, count)| (gid, ch, key, count, None))),
+                None => Box::new(drawn_keys(db, face).map(|(gid, ch, key, count, outline)| (gid, ch, key, count, Some(outline)))),
+            };
+            for (gid, ch, key, count, drawn) in glyphs {
                 // The budget holds inside a face too: no glyph is sampled past it.
                 if entries.len() >= MAX_GLYPHS {
                     break 'faces;
                 }
                 if keys.contains(&key) {
-                    let outline = db.outline_uncached(face, gid);
+                    let outline = drawn.unwrap_or_else(|| db.outline_uncached(face, gid));
                     if let Some(sig) = signatures(&outline, false).into_iter().next() {
-                        entries.push(Entry { face: fi, gid, ch, sig, outline, exact: true });
+                        entries.push(Entry { face: fi, gid, ch, sig, drawn: outline_hash(&outline), outline, exact: true });
                     }
                     continue;
                 }
@@ -263,7 +300,7 @@ impl RetypeIndex {
                     continue;
                 }
                 face_checks += 1;
-                let outline = db.outline_uncached(face, gid);
+                let outline = drawn.unwrap_or_else(|| db.outline_uncached(face, gid));
                 let Some(g) = near_key(&outline) else { continue };
                 let Some(d) = near.iter().filter(|k| k.close_to(&g)).map(|k| k.apart(&g)).min_by(f64::total_cmp) else { continue };
                 close.push((d, gid, ch, outline));
@@ -277,10 +314,15 @@ impl RetypeIndex {
                     break 'faces;
                 }
                 if let Some(sig) = signatures(&outline, false).into_iter().next() {
-                    entries.push(Entry { face: fi, gid, ch, sig, outline, exact: false });
+                    entries.push(Entry { face: fi, gid, ch, sig, drawn: outline_hash(&outline), outline, exact: false });
                 }
             }
         }
+        Self::indexed(kept, entries)
+    }
+
+    /// The index of `entries`, glyphs of `kept`.
+    fn indexed(kept: Vec<Arc<FontFace>>, entries: Vec<Entry>) -> Self {
         let mut buckets: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, e) in entries.iter().enumerate() {
             buckets.entry(e.sig.contours).or_default().push(i);
@@ -360,13 +402,25 @@ impl RetypeIndex {
 
     /// [`Self::all_matches`], and when the shape fits no glyph as it is, its contours read the
     /// other way round: for a part of a compound path, which Make Compound Path may have turned so
-    /// it cuts a hole in the paths behind it.
+    /// it cuts a hole in the paths behind it. When neither reading fits, the contours are read the
+    /// way their depth gives, outer contours one way and their counters the other, both ways round:
+    /// an even-odd compound paints the same whichever way each contour runs, so an o's counter may
+    /// run the same way as its outer contour.
     pub fn matches_either_way(&self, shape: &BezPath) -> Vec<GlyphMatch> {
         let found = self.matches_read(shape, shape);
         if !found.is_empty() {
             return found;
         }
-        self.matches_read(shape, &shape.reverse_subpaths())
+        let found = self.matches_read(shape, &shape.reverse_subpaths());
+        if !found.is_empty() {
+            return found;
+        }
+        let Some(nested) = nested_reading(shape) else { return vec![] };
+        let found = self.matches_read(shape, &nested);
+        if !found.is_empty() {
+            return found;
+        }
+        self.matches_read(shape, &nested.reverse_subpaths())
     }
 
     /// [`Self::all_matches`] of `shape`, its contours read as in `reading` (the same outline).
@@ -448,12 +502,29 @@ impl RetypeIndex {
     /// shape need not be built as the glyph is. Upright ones first, then the closest; the other
     /// turns a glyph fits in (at most 7) are kept in [`GlyphMatch::alts`]; at most
     /// [`MAX_CANDIDATES`] for each face. Empty for a tolerance of 0 or less, and for shapes of more
-    /// than 8 contours. A shape is compared with at most the 256 glyphs closest to it in proportion
-    /// (the spread-to-length ratio, and the share of the length each contour has), closest first,
-    /// in at most 50 million point comparisons, and the index's calls make at most 2 billion in
-    /// all (ranking a glyph by proportion counts as one per contour and one more); once they are
-    /// spent, the glyphs not yet ranked or compared are left out.
+    /// than 8 contours. A shape is compared with the glyphs of at most the 256 outlines closest to
+    /// it in proportion (the spread-to-length ratio, and the share of the length each contour has),
+    /// closest first; glyphs drawn alike, in several faces or in one, are one outline and are fitted
+    /// once. A shape takes at most 50 million point comparisons, and the index's calls make at most
+    /// 2 billion in all (ranking a glyph by proportion counts as one per contour and one more, and
+    /// comparing its outline with one of at most 4 others with the same hash as one per element of
+    /// its outline); once they are spent, the glyphs not yet ranked or compared are left out.
     pub fn near_matches(&self, shape: &BezPath, tolerance: f64) -> Vec<GlyphMatch> {
+        self.near_matches_among(shape, tolerance, None)
+    }
+
+    /// [`Self::near_matches`] among the glyphs of the indexed face with id `face` alone: the glyphs
+    /// of the 256 of its outlines closest to `shape` in proportion, which the glyphs of the other faces cannot
+    /// crowd out. Empty when the index does not hold that face.
+    pub fn near_matches_in(&self, shape: &BezPath, tolerance: f64, face: u32) -> Vec<GlyphMatch> {
+        match self.faces.iter().position(|f| f.id() == face) {
+            Some(i) => self.near_matches_among(shape, tolerance, Some(i)),
+            None => vec![],
+        }
+    }
+
+    /// [`Self::near_matches`], among the glyphs of face `only` (an index into `faces`) when given.
+    fn near_matches_among(&self, shape: &BezPath, tolerance: f64, only: Option<usize>) -> Vec<GlyphMatch> {
         // NaN too.
         if tolerance.is_nan() || tolerance <= 0.0 {
             return vec![];
@@ -480,21 +551,35 @@ impl RetypeIndex {
                 Err(now) => seen = now,
             }
         };
-        let near = self.ranked_near(&s, &mut work);
-        for (_, e) in near {
-            if work == 0 {
-                break;
-            }
+        let near = self.ranked_near(&s, only, &mut work);
+        // The outline fitted last and its poses: the glyphs drawn alike after it take them, with no
+        // second comparison of their outlines.
+        let mut last: Option<(usize, Option<NearPoses>)> = None;
+        for (_, outline, e) in near {
             let Some(face) = self.faces.get(e.face) else { continue };
-            let fits = near_fit(&e.sig, &s, tolerance, &mut work);
-            let flat = shape_flat.get_or_insert_with(|| Flat::new(shape, tol));
-            let Some(flat) = flat.as_ref() else { break };
-            // Every turn the glyph fits the shape at, nearest upright first: the first is its
-            // pose, the others its alternatives (a glyph that looks alike turned).
-            let mut poses =
-                fits.into_iter().filter(|f| f.1 <= tolerance).filter_map(|(z, r)| Some((near_pose(e, &s, z, flat, tol)?, r))).take(MAX_NEAR_POSES);
-            let Some((pose, residual)) = poses.next() else { continue };
-            let rest: Vec<(Pose, f64)> = poses.collect();
+            let alike = last.as_ref().filter(|(l, _)| *l == outline).map(|(_, p)| p.clone());
+            let posed = match alike {
+                Some(p) => p,
+                None => {
+                    if work == 0 {
+                        break;
+                    }
+                    let fits = near_fit(&e.sig, &s, tolerance, &mut work);
+                    let flat = shape_flat.get_or_insert_with(|| Flat::new(shape, tol));
+                    let Some(flat) = flat.as_ref() else { break };
+                    // Every turn the glyph fits the shape at, nearest upright first: the first is its
+                    // pose, the others its alternatives (a glyph that looks alike turned).
+                    let mut poses = fits
+                        .into_iter()
+                        .filter(|f| f.1 <= tolerance)
+                        .filter_map(|(z, r)| Some((near_pose(e, &s, z, flat, tol)?, r)))
+                        .take(MAX_NEAR_POSES);
+                    let p = poses.next().map(|(pose, residual)| (pose, residual, poses.collect()));
+                    last = Some((outline, p.clone()));
+                    p
+                }
+            };
+            let Some((pose, residual, rest)) = posed else { continue };
             let m = GlyphMatch {
                 face: face.clone(),
                 gid: e.gid,
@@ -520,12 +605,18 @@ impl RetypeIndex {
         out.into_iter().map(|(_, m)| m).collect()
     }
 
-    /// The glyphs of as many contours as near-matching shape `s` that are closest to it in
-    /// proportion, at most [`NEAR_FITS`], closest first: their spread-to-length ratio, and the
-    /// share of the length each contour has, longest first. Ranking a glyph takes one comparison
-    /// per contour, and one more, from `work`; once it is spent, the glyphs not yet ranked are
-    /// left out.
-    fn ranked_near(&self, s: &Signature, work: &mut u64) -> Vec<(f64, &Entry)> {
+    /// The glyphs of as many contours as near-matching shape `s` whose outlines are among the
+    /// [`NEAR_FITS`] outlines closest to it in proportion, closest first: their spread-to-length
+    /// ratio, and the share of the length each contour has, longest first. Glyphs drawn alike (one
+    /// outline in several faces, or in several glyphs of one face) are one outline and come
+    /// together, in index order, so copies of a font do not crowd out the glyphs of the faces they
+    /// copy; outlines as close come in index order. Ranking a glyph takes one comparison per
+    /// contour, and one more, from `work`, and comparing its outline with one that hashes alike (at
+    /// most [`MAX_HASH_CLASHES`] of them) one per element of its outline; once it is spent, the
+    /// glyphs not yet ranked are left out. Each glyph comes with its distance and the number of
+    /// its outline in the list, the same for every glyph drawn alike. With `only`, the glyphs of
+    /// that face (an index into `faces`) alone.
+    fn ranked_near(&self, s: &Signature, only: Option<usize>, work: &mut u64) -> Vec<(f64, usize, &Entry)> {
         let Some(list) = self.buckets.get(&s.contours) else { return vec![] };
         let lo = s.invariant * (1.0 - NEAR_INVARIANT_SLACK);
         let hi = s.invariant * (1.0 + NEAR_INVARIANT_SLACK);
@@ -547,23 +638,63 @@ impl RetypeIndex {
             if d.is_finite() { d } else { f64::INFINITY }
         };
         let cost = s.contours as u64 + 1;
-        let mut near: Vec<(f64, &Entry)> = vec![];
-        for e in list.iter().skip(start).filter_map(|i| self.entries.get(*i)).take_while(|e| e.sig.invariant <= hi) {
+        // Each outline with its distance and its glyphs, in the order they are ranked; the list
+        // is sorted by invariant and then by index, so each outline's first glyph is its lowest.
+        let mut outlines: Vec<(f64, Vec<(usize, &Entry)>)> = vec![];
+        let mut by_drawn: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (i, e) in list.iter().skip(start).filter_map(|i| Some((*i, self.entries.get(*i)?))).take_while(|(_, e)| e.sig.invariant <= hi) {
+            if only.is_some_and(|f| e.face != f) {
+                continue;
+            }
             let Some(left) = work.checked_sub(cost) else { break };
             *work = left;
-            near.push((apart(e), e));
+            let same = by_drawn.entry(e.drawn).or_default();
+            // Each outline that hashes alike is compared with this one in full, one comparison per
+            // element of its outline.
+            let compare = e.outline.elements().len() as u64;
+            let (mut found, mut spent) = (None, false);
+            for k in same.iter().copied() {
+                let Some(left) = work.checked_sub(compare) else {
+                    spent = true;
+                    break;
+                };
+                *work = left;
+                if outlines.get(k).and_then(|o| o.1.first()).is_some_and(|(_, f)| drawn_alike(f, e)) {
+                    found = Some(k);
+                    break;
+                }
+            }
+            if spent {
+                break;
+            }
+            match found.and_then(|k| outlines.get_mut(k)) {
+                Some(o) => o.1.push((i, e)),
+                None => {
+                    // Past MAX_HASH_CLASHES outlines that hash alike, the others are not compared:
+                    // each is an outline of its own.
+                    if same.len() < MAX_HASH_CLASHES {
+                        same.push(outlines.len());
+                    }
+                    outlines.push((apart(e), vec![(i, e)]));
+                }
+            }
         }
-        if near.len() > NEAR_FITS {
-            near.select_nth_unstable_by(NEAR_FITS, |a, b| a.0.total_cmp(&b.0));
-            near.truncate(NEAR_FITS);
+        let first = |o: &(f64, Vec<(usize, &Entry)>)| o.1.first().map_or(usize::MAX, |(i, _)| *i);
+        let order = |a: &(f64, Vec<(usize, &Entry)>), b: &(f64, Vec<(usize, &Entry)>)| a.0.total_cmp(&b.0).then(first(a).cmp(&first(b)));
+        if outlines.len() > NEAR_FITS {
+            outlines.select_nth_unstable_by(NEAR_FITS, order);
+            outlines.truncate(NEAR_FITS);
         }
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        near
+        outlines.sort_by(order);
+        outlines.into_iter().enumerate().flat_map(|(k, (d, glyphs))| glyphs.into_iter().map(move |(_, e)| (d, k, e))).collect()
     }
 }
 
 /// Turns of one glyph [`RetypeIndex::near_matches`] keeps, at most: its pose and its alternatives.
 const MAX_NEAR_POSES: usize = 8;
+
+/// A near-matched glyph's pose and leftover distance, and its other poses, each with its own.
+type NearPoses = (Pose, f64, Vec<(Pose, f64)>);
 
 /// `out` (each match with its face's index) without the matches past the first
 /// [`MAX_CANDIDATES`] of each face, so faces drawn alike (copies of one font under other names)
@@ -575,6 +706,40 @@ fn keep_per_face(out: &mut Vec<(usize, GlyphMatch)>) {
         *n += 1;
         *n <= MAX_CANDIDATES
     });
+}
+
+/// Whether glyphs `a` and `b` are drawn alike: the same outline in font units.
+fn drawn_alike(a: &Entry, b: &Entry) -> bool {
+    #[cfg(test)]
+    OUTLINES_COMPARED.set(OUTLINES_COMPARED.get() + 1);
+    a.drawn == b.drawn && a.outline == b.outline
+}
+
+/// A hash of `outline`'s elements and points: outlines drawn alike hash alike.
+fn outline_hash(outline: &BezPath) -> u64 {
+    // FNV-1a, as `key_and_count`; a rare clash only compares two outlines in full.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |v: u64| {
+        for b in v.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for el in outline.elements() {
+        let (tag, pts) = match *el {
+            PathEl::MoveTo(p) => (0, [p, p, p]),
+            PathEl::LineTo(p) => (1, [p, p, p]),
+            PathEl::QuadTo(a, b) => (2, [a, b, b]),
+            PathEl::CurveTo(a, b, c) => (3, [a, b, c]),
+            PathEl::ClosePath => (4, [Point::ZERO; 3]),
+        };
+        add(tag);
+        for p in pts {
+            add(p.x.to_bits());
+            add(p.y.to_bits());
+        }
+    }
+    h
 }
 
 /// Entry `e`'s pose on near-matching shape `s` at scaled turn `z`, when its whole outline, so
@@ -880,39 +1045,7 @@ pub fn clusters(path: &BezPath) -> Vec<BezPath> {
             },
         }
     }
-    let boxes: Vec<kurbo::Rect> = subs.iter().map(Shape::bounding_box).collect();
-    // Up to MAX_CONTAINMENT_PROBES of each contour's anchor points, evenly spread: a contour lies in
-    // another only when every one of them does.
-    let probes: Vec<Vec<Point>> = subs
-        .iter()
-        .map(|s| {
-            let anchors: Vec<Point> = s.elements().iter().filter_map(|e| e.end_point()).collect();
-            let step = anchors.len().div_ceil(MAX_CONTAINMENT_PROBES).max(1);
-            anchors.into_iter().step_by(step).collect()
-        })
-        .collect();
-    // Each contour's container: the smallest contour around it.
-    let parent: Vec<Option<usize>> = (0..subs.len())
-        .map(|i| {
-            let (Some(bi), Some(pi)) = (boxes.get(i), probes.get(i)) else { return None };
-            if pi.is_empty() {
-                return None;
-            }
-            (0..subs.len())
-                .filter(|&j| j != i)
-                .filter_map(|j| Some((j, boxes.get(j)?, subs.get(j)?)))
-                .filter(|(_, bj, sj)| {
-                    bj.area() > bi.area()
-                        && bj.x0 <= bi.x0
-                        && bj.y0 <= bi.y0
-                        && bj.x1 >= bi.x1
-                        && bj.y1 >= bi.y1
-                        && pi.iter().all(|p| sj.winding(*p) != 0)
-                })
-                .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
-                .map(|(j, _, _)| j)
-        })
-        .collect();
+    let parent = containers(&subs);
     let root = |mut i: usize| {
         // Containers are strictly larger, so the chain ends; the bound keeps it so.
         for _ in 0..subs.len() {
@@ -933,6 +1066,90 @@ pub fn clusters(path: &BezPath) -> Vec<BezPath> {
     }
     groups.sort_by_key(|(r, _)| *r);
     groups.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Each contour's container among `subs` (one contour each): the smallest other contour that holds
+/// it, `None` for an outer contour.
+fn containers(subs: &[BezPath]) -> Vec<Option<usize>> {
+    let boxes: Vec<kurbo::Rect> = subs.iter().map(Shape::bounding_box).collect();
+    // Up to MAX_CONTAINMENT_PROBES of each contour's anchor points, evenly spread: a contour lies in
+    // another only when every one of them does.
+    let probes: Vec<Vec<Point>> = subs
+        .iter()
+        .map(|s| {
+            let anchors: Vec<Point> = s.elements().iter().filter_map(|e| e.end_point()).collect();
+            let step = anchors.len().div_ceil(MAX_CONTAINMENT_PROBES).max(1);
+            anchors.into_iter().step_by(step).collect()
+        })
+        .collect();
+    // Each contour's container: the smallest contour around it.
+    (0..subs.len())
+        .map(|i| {
+            let (Some(bi), Some(pi)) = (boxes.get(i), probes.get(i)) else { return None };
+            if pi.is_empty() {
+                return None;
+            }
+            (0..subs.len())
+                .filter(|&j| j != i)
+                .filter_map(|j| Some((j, boxes.get(j)?, subs.get(j)?)))
+                .filter(|(_, bj, sj)| {
+                    bj.area() > bi.area()
+                        && bj.x0 <= bi.x0
+                        && bj.y0 <= bi.y0
+                        && bj.x1 >= bi.x1
+                        && bj.y1 >= bi.y1
+                        && pi.iter().all(|p| sj.winding(*p) != 0)
+                })
+                .min_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+                .map(|(j, _, _)| j)
+        })
+        .collect()
+}
+
+/// `path` with each contour turned to run the way its depth gives (an outer contour one way, its
+/// counters the other, what lies in those the first way again), the outer contours keeping the way
+/// the first of them runs. `None` when that turns no contour (the path read as it is), for a
+/// contour that encloses no area, and for more than [`MAX_CONTOURS`] contours.
+fn nested_reading(path: &BezPath) -> Option<BezPath> {
+    let mut subs: Vec<BezPath> = vec![];
+    for el in path.elements() {
+        if matches!(el, PathEl::MoveTo(_)) {
+            if subs.len() >= MAX_CONTOURS {
+                return None;
+            }
+            subs.push(BezPath::new());
+        }
+        subs.last_mut()?.push(*el);
+    }
+    let parent = containers(&subs);
+    let depth = |mut i: usize| {
+        let mut d = 0usize;
+        // Containers are strictly larger, so the chain ends; the bound keeps it so.
+        for _ in 0..subs.len() {
+            match parent.get(i).copied().flatten() {
+                Some(p) => {
+                    i = p;
+                    d += 1;
+                }
+                None => break,
+            }
+        }
+        d
+    };
+    let areas: Vec<f64> = subs.iter().map(Shape::area).collect();
+    if areas.iter().any(|a| !a.is_normal()) {
+        return None;
+    }
+    let outer = (0..subs.len()).find(|&i| depth(i) == 0).and_then(|i| areas.get(i)).map(|a| a.signum())?;
+    let turned: Vec<bool> = areas.iter().enumerate().map(|(i, a)| a.signum() != if depth(i) % 2 == 0 { outer } else { -outer }).collect();
+    if turned.iter().all(|t| !*t) {
+        return None;
+    }
+    let mut out = BezPath::new();
+    for (s, t) in subs.iter().zip(&turned) {
+        out.extend(if *t { s.reverse_subpaths() } else { s.clone() }.iter());
+    }
+    Some(out)
 }
 
 /// `a` wrapped into −π..π.
@@ -973,23 +1190,7 @@ fn face_keys(db: &FontDb, face: &FontFace) -> FaceKeys {
             return keys.clone();
         }
     }
-    let mut by_gid: HashMap<u32, char> = HashMap::new();
-    for &(c, gid) in face.mapped_chars().iter().take(MAX_GLYPHS_PER_FACE) {
-        if c.is_whitespace() || c.is_control() || is_shape_symbol(c) {
-            continue;
-        }
-        by_gid.entry(gid).and_modify(|e| *e = (*e).min(c)).or_insert(c);
-    }
-    let mut gids: Vec<(u32, char)> = by_gid.into_iter().collect();
-    gids.sort_unstable();
-    let keys: FaceKeys = Arc::new(
-        gids.into_iter()
-            .filter_map(|(gid, ch)| {
-                let (key, count) = key_and_count(&db.outline_uncached(face, gid))?;
-                Some((gid, ch, key, u16::try_from(count).ok()?))
-            })
-            .collect(),
-    );
+    let keys: FaceKeys = Arc::new(drawn_keys(db, face).map(|(gid, ch, key, count, _)| (gid, ch, key, count)).collect());
     let mut k = kept.lock().unwrap_or_else(|e| e.into_inner());
     if k.generation != generation {
         return keys;
@@ -1005,6 +1206,42 @@ fn face_keys(db: &FontDb, face: &FontFace) -> FaceKeys {
     keys
 }
 
+/// The glyphs of `face` that are matched, under the lowest character that maps to each: its
+/// encoded characters (the first [`MAX_GLYPHS_PER_FACE`]) less spaces, controls and
+/// [`is_shape_symbol`]s.
+fn matched_glyphs(face: &FontFace) -> Vec<(u32, char)> {
+    let mut by_gid: HashMap<u32, char> = HashMap::new();
+    for &(c, gid) in face.mapped_chars().iter().take(MAX_GLYPHS_PER_FACE) {
+        if c.is_whitespace() || c.is_control() || is_shape_symbol(c) {
+            continue;
+        }
+        by_gid.entry(gid).and_modify(|e| *e = (*e).min(c)).or_insert(c);
+    }
+    let mut gids: Vec<(u32, char)> = by_gid.into_iter().collect();
+    gids.sort_unstable();
+    gids
+}
+
+/// How many glyphs of `face` an index draws to read their keys: the glyphs it matches, each once,
+/// at most [`MAX_GLYPHS_PER_FACE`]. Reads the face's cmap only.
+pub fn encoded_glyphs(face: &FontFace) -> usize {
+    matched_glyphs(face).len()
+}
+
+/// A glyph with its key as [`FaceKeys`] holds it (glyph id, character, key and contour count) and
+/// its outline when it was drawn already.
+type KeyedGlyph = (u32, char, u64, u16, Option<BezPath>);
+
+/// The keys of `face`'s matched glyphs ([`matched_glyphs`]) as [`FaceKeys`] holds them, each glyph
+/// drawn once, past the outline cache, and given with its outline.
+fn drawn_keys<'a>(db: &'a FontDb, face: &'a FontFace) -> impl Iterator<Item = (u32, char, u64, u16, BezPath)> + 'a {
+    matched_glyphs(face).into_iter().filter_map(move |(gid, ch)| {
+        let outline = db.outline_uncached(face, gid);
+        let (key, count) = key_and_count(&outline)?;
+        Some((gid, ch, key, u16::try_from(count).ok()?, outline))
+    })
+}
+
 /// Characters whose glyphs are plain shapes (box drawing, blocks, geometric shapes, legacy
 /// computing symbols) or a font's own icons (private use): a drawn rectangle or circle is the same
 /// shape as one of them, so matching them would turn art into text. They are not matched.
@@ -1013,6 +1250,13 @@ fn is_shape_symbol(c: char) -> bool {
         u32::from(c),
         0x2500..=0x25FF | 0x2B00..=0x2BFF | 0x1F780..=0x1F7FF | 0x1FB00..=0x1FBFF | 0xE000..=0xF8FF | 0xF0000..=0x10FFFF
     )
+}
+
+/// Whether `c` is a combining mark (general category Mn, Mc or Me). A mark combines with the
+/// character before it, so no retyped line starts with one.
+pub fn is_combining_mark(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
 }
 
 /// Complex multiply: `z` (a scaled turn) applied to `p`.
@@ -1463,6 +1707,20 @@ fn key_and_count(path: &BezPath) -> Option<(u64, usize)> {
     Some((h, cs.len()))
 }
 
+/// Is `path` a plain shape: one contour of at most [`PLAIN_EDGES`] straight edges, as
+/// [`contours`] reads it (a rectangle, a triangle, a bar)? Many fonts have a glyph of such a shape
+/// (a hyphen, a bar, a mark), so it does not tell which font outlined text is in. `false` for an
+/// empty shape or one past the size caps.
+pub fn is_plain(path: &BezPath) -> bool {
+    match contours(path).as_deref() {
+        Some([c]) => c.len() <= PLAIN_EDGES && c.iter().all(|s| matches!(s, PathSeg::Line(_))),
+        _ => false,
+    }
+}
+
+/// The most straight edges of a plain shape ([`is_plain`]).
+const PLAIN_EDGES: usize = 4;
+
 /// `path` read for matching: one reading per choice of starting corners (the corner of each contour
 /// farthest from the centre of all the shape's corners; every tied corner when `all_ties`, else the
 /// first), at most [`MAX_VARIANTS`] tried. Empty for a shape with nothing to match.
@@ -1494,6 +1752,8 @@ fn signatures(path: &BezPath, all_ties: bool) -> Vec<Signature> {
             break;
         }
         tried += 1;
+        #[cfg(test)]
+        READINGS_TRIED.set(READINGS_TRIED.get() + 1);
         if let Some(sig) = sample(&cs, &starts, &pick, accuracy, SAMPLES) {
             out.push(sig);
         }
@@ -1577,6 +1837,14 @@ fn sample(cs: &[(Vec<PathSeg>, Vec<f64>)], starts: &[Vec<usize>], pick: &[usize]
     Some(Signature { contours: cs.len(), pts, centre, spread, invariant: spread / total, lens: lens_out })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many readings [`signatures`] tried on this thread, kept or not.
+    static READINGS_TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many outline comparisons [`drawn_alike`] made on this thread.
+    static OUTLINES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The first reading of `path` (for tests).
 #[cfg(test)]
 fn signature(path: &BezPath) -> Option<Signature> {
@@ -1655,6 +1923,18 @@ mod tests {
         }
         for c in ['A', 'l', '-', '\u{6F22}', '\u{0915}'] {
             assert!(!is_shape_symbol(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn combining_marks_are_told_from_spacing_characters() {
+        // Nonspacing (Mn), spacing (Mc) and enclosing (Me) marks.
+        for c in ['\u{0312}', '\u{05BD}', '\u{0903}', '\u{20DD}'] {
+            assert!(is_combining_mark(c), "{c:?}");
+        }
+        // Spacing forms of the same accents are characters of their own.
+        for c in ['a', '\u{00A8}', '\u{02DC}', '\u{00AF}', '-'] {
+            assert!(!is_combining_mark(c), "{c:?}");
         }
     }
 
@@ -1772,9 +2052,10 @@ mod tests {
             p.line_to((-r, r));
             p.close_path();
         }
-        let t0 = std::time::Instant::now();
+        let before = READINGS_TRIED.get();
         assert!(signatures(&p, true).is_empty());
-        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "{:?}", t0.elapsed());
+        let tried = READINGS_TRIED.get() - before;
+        assert!(tried <= MAX_VARIANTS, "{tried} readings tried");
     }
 
     /// `p` flattened into lines `tol` from its curves, each contour started at its second point and
@@ -1942,6 +2223,127 @@ mod tests {
         let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
         let found = index.near_matches(&simple, 0.02);
         assert!(found.len() > MAX_CANDIDATES && has_every_period(&found), "near: {} matches", found.len());
+    }
+
+    #[test]
+    fn glyphs_drawn_alike_in_many_faces_are_all_near_matched() {
+        // Source Sans 3 Regular first, then 40 copies of it under other names: each face has nine
+        // glyphs close to a period in proportion, 369 in all, more than the 256 near matching
+        // compares a shape with, but nine outlines.
+        let db = FontDb::with_font_dirs(vec![]);
+        let source = db.face("Source Sans 3", "Regular").unwrap();
+        let mut faces = vec![source.clone()];
+        for i in 0..40 {
+            let family = format!("Alike {i} Sans");
+            db.add_font(crate::test_fonts::named_copy(false, (&family, "Regular", "Version 1.000", &format!("Alike{i}Sans-Regular"))).unwrap());
+            faces.push(db.face(&family, "Regular").unwrap());
+        }
+        let gid = source.mapped_chars().iter().find(|(c, _)| *c == '.').map(|(_, g)| *g).unwrap();
+        // Turned a half turn, as a line of type set upside down.
+        let period =
+            Affine::translate((300.0, 200.0)) * Affine::rotate(std::f64::consts::PI) * Affine::scale(0.04) * db.outline_uncached(&source, gid);
+        let simple = simplified(&period, 0.05);
+        let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
+        let found = index.near_matches(&simple, 0.02);
+        for f in &faces {
+            assert!(found.iter().any(|m| m.ch == '.' && m.face.id() == f.id()), "{}: no period among {} matches", f.family, found.len());
+        }
+        // Each outline is fitted once, however many faces draw it: past ranking the copies' glyphs
+        // (two comparisons each, for one contour, and one per element of the outline for comparing
+        // it with Source Sans 3's), the comparisons spent are those of Source Sans 3 alone.
+        let alone = RetypeIndex::build_near(&db, [source], &BTreeSet::new(), &[near_key(&simple).unwrap()]);
+        let alone_found = alone.near_matches(&simple, 0.02);
+        assert_eq!(found.len(), alone_found.len() * faces.len());
+        let mut all = u64::MAX;
+        let ranked: u64 =
+            alone.ranked_near(&near_signature(&simple).unwrap(), None, &mut all).iter().map(|(_, _, e)| 2 + e.outline.elements().len() as u64).sum();
+        let spent = |ix: &RetypeIndex| NEAR_WORK - ix.near_work.load(Ordering::Acquire);
+        assert_eq!(spent(&index), spent(&alone) + 40 * ranked);
+    }
+
+    #[test]
+    fn glyphs_drawn_alike_are_not_compared_again_after_ranking() {
+        // Source Sans 3 Regular and 30 copies of it: ranking compares each copy's outlines with
+        // the first face's and charges every comparison; fitting reuses the poses by outline and
+        // compares no outline again.
+        let db = FontDb::with_font_dirs(vec![]);
+        let source = db.face("Source Sans 3", "Regular").unwrap();
+        let mut faces = vec![source.clone()];
+        for i in 0..30 {
+            let family = format!("Again {i} Sans");
+            db.add_font(crate::test_fonts::named_copy(false, (&family, "Regular", "Version 1.000", &format!("Again{i}Sans-Regular"))).unwrap());
+            faces.push(db.face(&family, "Regular").unwrap());
+        }
+        let gid = source.mapped_chars().iter().find(|(c, _)| *c == 'o').map(|(_, g)| *g).unwrap();
+        let shape = Affine::translate((100.0, 200.0)) * Affine::scale(0.04) * db.outline_uncached(&source, gid);
+        let simple = simplified(&shape, 0.05);
+        let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
+        OUTLINES_COMPARED.set(0);
+        let mut all = u64::MAX;
+        let ranked = index.ranked_near(&near_signature(&simple).unwrap(), None, &mut all);
+        let in_ranking = OUTLINES_COMPARED.get();
+        assert!(ranked.len() > faces.len(), "{} ranked", ranked.len());
+        OUTLINES_COMPARED.set(0);
+        let found = index.near_matches(&simple, 0.02);
+        assert!(found.iter().any(|m| m.ch == 'o'), "no o among {} matches", found.len());
+        assert_eq!(OUTLINES_COMPARED.get(), in_ranking, "outlines compared outside the charged ranking");
+    }
+
+    #[test]
+    fn outlines_whose_hashes_clash_are_compared_within_the_work_budget() {
+        // 5,000 glyphs of one square each, moved apart, all given the same outline hash: each is
+        // compared with at most MAX_HASH_CLASHES of the others, and each comparison is charged.
+        let square = |i: usize| Affine::translate((i as f64, 0.0)) * kurbo::Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1);
+        let n = 5_000;
+        let entries: Vec<Entry> = (0..n)
+            .map(|i| Entry { face: 0, gid: i as u32, ch: 'a', sig: signature(&square(i)).unwrap(), outline: square(i), drawn: 7, exact: false })
+            .collect();
+        let elements = square(0).elements().len() as u64;
+        let s = signature(&square(0)).unwrap();
+        let cost = s.contours as u64 + 1;
+        let mut buckets = HashMap::new();
+        buckets.insert(s.contours, (0..n).collect::<Vec<usize>>());
+        let index = RetypeIndex { faces: vec![], entries, buckets, by_glyph: HashMap::new(), near_work: AtomicU64::new(NEAR_WORK) };
+        let mut work = u64::MAX;
+        let ranked = index.ranked_near(&s, None, &mut work);
+        assert_eq!(ranked.len(), NEAR_FITS, "each square is an outline of its own");
+        let compared: u64 = (0..n as u64).map(|i| i.min(MAX_HASH_CLASHES as u64)).sum();
+        assert_eq!(u64::MAX - work, n as u64 * cost + compared * elements);
+        // With too little work left for the comparisons, ranking stops where it runs out.
+        let mut work = n as u64 * cost / 4;
+        let short = index.ranked_near(&s, None, &mut work);
+        assert!(short.len() < NEAR_FITS, "{} ranked", short.len());
+        assert!(work < cost + elements, "{work} left");
+        // Near matching the shape spends at most one shape's allowance and returns.
+        index.near_matches(&square(0), 0.02);
+        assert!(NEAR_WORK - index.near_work.load(Ordering::Acquire) <= NEAR_SHAPE_WORK);
+    }
+
+    #[test]
+    fn near_matches_in_one_face_find_its_glyphs_however_many_faces_are_drawn_alike() {
+        // Source Sans 3 Regular last, after 95 copies of it under other names: every face has
+        // several glyphs drawn as the period, far more than the 256 near matching fits in all.
+        let db = FontDb::with_font_dirs(vec![]);
+        for i in 0..MAX_FACES - 1 {
+            let family = format!("Crowd {i} Sans");
+            let postscript = format!("Crowd{i}Sans-Regular");
+            db.add_font(crate::test_fonts::named_copy(false, (&family, "Regular", "Version 1.000", &postscript)).unwrap());
+        }
+        let mut faces: Vec<Arc<FontFace>> = (0..MAX_FACES - 1).map(|i| db.face(&format!("Crowd {i} Sans"), "Regular").unwrap()).collect();
+        let source = db.face("Source Sans 3", "Regular").unwrap();
+        faces.push(source.clone());
+        let gid = source.mapped_chars().iter().find(|(c, _)| *c == '.').map(|(_, g)| *g).unwrap();
+        let period = Affine::translate((100.0, 200.0)) * Affine::scale(0.04) * db.outline_uncached(&source, gid);
+        let simple = simplified(&period, 0.05);
+        let index = RetypeIndex::build_near(&db, faces.clone(), &BTreeSet::new(), &[near_key(&simple).unwrap()]);
+        for face in [&faces[0], &source] {
+            let found = index.near_matches_in(&simple, 0.02, face.id());
+            assert!(found.iter().all(|m| m.face.id() == face.id()), "{}", face.family);
+            assert!(found.iter().any(|m| m.ch == '.') && found.len() <= MAX_CANDIDATES, "{}: {} matches", face.family, found.len());
+        }
+        // A face the index does not hold has no matches.
+        let other = db.face("Inter", "Regular").unwrap();
+        assert!(index.near_matches_in(&simple, 0.02, other.id()).is_empty());
     }
 
     #[test]
@@ -2215,12 +2617,16 @@ mod tests {
         let index = RetypeIndex::build_near(db, [face], &BTreeSet::new(), &[near_key(&shape).unwrap()]);
         let s = near_signature(&shape).unwrap();
         let mut all = u64::MAX;
-        let ranked = index.ranked_near(&s, &mut all).len();
-        assert!(ranked >= 1, "the o is ranked");
-        assert_eq!(u64::MAX - all, ranked as u64 * 3, "each glyph of two contours takes three");
+        let ranked = index.ranked_near(&s, None, &mut all);
+        assert!(!ranked.is_empty(), "the o is ranked");
+        // The Greek omicron is drawn as the o: it is also compared with the o's outline.
+        let compared =
+            |i: usize, e: &Entry| if ranked[..i].iter().any(|(_, _, f)| f.drawn == e.drawn) { e.outline.elements().len() as u64 } else { 0 };
+        let spent: u64 = ranked.iter().enumerate().map(|(i, (_, _, e))| 3 + compared(i, e)).sum();
+        assert_eq!(u64::MAX - all, spent, "each glyph of two contours takes three, and one per element for each comparison");
         // Enough to rank one glyph of two contours and nothing more.
         let mut work = 4;
-        assert_eq!(index.ranked_near(&s, &mut work).len(), 1);
+        assert_eq!(index.ranked_near(&s, None, &mut work).len(), 1);
         assert_eq!(work, 1);
     }
 
@@ -2272,6 +2678,81 @@ mod tests {
     }
 
     #[test]
+    fn the_nested_reading_turns_counters_against_their_outer_contour() {
+        let split = |p: &BezPath| -> Vec<BezPath> {
+            let mut out: Vec<BezPath> = vec![];
+            for el in p.elements() {
+                if matches!(el, PathEl::MoveTo(_)) {
+                    out.push(BezPath::new());
+                }
+                out.last_mut().unwrap().push(*el);
+            }
+            out
+        };
+        let join = |cs: &[BezPath]| {
+            let mut p = BezPath::new();
+            for c in cs {
+                p.extend(c.iter());
+            }
+            p
+        };
+        let cs = split(&letter());
+        let (outer, counter) = (cs[0].clone(), cs[1].clone());
+        let (same, opposite) = if outer.area().signum() == counter.area().signum() {
+            (counter.clone(), counter.reverse_subpaths())
+        } else {
+            (counter.reverse_subpaths(), counter.clone())
+        };
+        // A counter running the same way as its outer contour is turned; the outer one is kept.
+        let read = nested_reading(&join(&[outer.clone(), same.clone()])).unwrap();
+        let rs = split(&read);
+        assert_eq!(rs[0], outer);
+        assert_eq!(rs[1].area().signum(), opposite.area().signum());
+        // So is the outer contour's way when it comes second.
+        let read = nested_reading(&join(&[opposite.clone(), outer.reverse_subpaths()])).unwrap();
+        let rs = split(&read);
+        assert_eq!(rs[1], outer.reverse_subpaths());
+        assert_eq!(rs[0].area().signum(), outer.area().signum());
+        // Already nested so: nothing to turn.
+        assert!(nested_reading(&join(&[outer.clone(), opposite])).is_none());
+        // A contour enclosing no area gives none.
+        let mut flat = BezPath::new();
+        flat.move_to((0.0, 0.0));
+        flat.line_to((10.0, 0.0));
+        flat.close_path();
+        assert!(nested_reading(&join(&[outer, flat])).is_none());
+    }
+
+    #[test]
+    fn a_part_with_some_contours_turned_still_matches_exactly() {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(crate::test_fonts::named_copy(false, ("Turntest", "Regular", "Version 1.000", "Turntest-Regular")).unwrap()), 1);
+        let face = db.face("Turntest", "Regular").unwrap();
+        let o = Affine::translate((40.0, 90.0)) * Affine::scale(0.03) * db.outline_uncached(&face, face.glyph_for('o'));
+        let mut cs: Vec<BezPath> = vec![];
+        for el in o.elements() {
+            if matches!(el, PathEl::MoveTo(_)) {
+                cs.push(BezPath::new());
+            }
+            cs.last_mut().unwrap().push(*el);
+        }
+        assert_eq!(cs.len(), 2, "an o is two contours");
+        let keys = std::iter::once(shape_key(&o).unwrap()).collect();
+        let index = RetypeIndex::build(&db, vec![face], &keys);
+        assert!(!index.all_matches(&o).is_empty());
+        for turned in 0..2 {
+            let mut shape = BezPath::new();
+            for (i, c) in cs.iter().enumerate() {
+                shape.extend(if i == turned { c.reverse_subpaths() } else { c.clone() }.iter());
+            }
+            assert!(index.all_matches(&shape).is_empty(), "contour {turned} turned is no glyph as it is");
+            assert!(index.all_matches(&shape.reverse_subpaths()).is_empty(), "nor read the other way round");
+            let found = index.matches_either_way(&shape);
+            assert!(found.iter().any(|m| m.ch == 'o'), "contour {turned} turned still matches the o");
+        }
+    }
+
+    #[test]
     fn the_same_corners_joined_another_way_are_another_outline() {
         let poly = |pts: &[(f64, f64)]| {
             let mut p = BezPath::new();
@@ -2313,5 +2794,54 @@ mod tests {
             all[..MAX_CANDIDATES].iter().map(|m| m.face.id()).collect::<Vec<_>>(),
             index.matches(&shape).iter().map(|m| m.face.id()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn plain_shapes_are_one_contour_of_up_to_four_straight_edges() {
+        let rect = kurbo::Rect::new(0.0, 0.0, 80.0, 40.0).to_path(0.1);
+        assert!(is_plain(&rect));
+        let mut triangle = BezPath::new();
+        triangle.move_to((0.0, 0.0));
+        triangle.line_to((50.0, 0.0));
+        // A straight edge split in two reads as one.
+        triangle.line_to((50.0, 20.0));
+        triangle.line_to((50.0, 40.0));
+        triangle.close_path();
+        assert!(is_plain(&triangle));
+        let mut pentagon = BezPath::new();
+        pentagon.move_to((0.0, 0.0));
+        for p in [(40.0, 0.0), (50.0, 30.0), (20.0, 50.0), (-10.0, 30.0)] {
+            pentagon.line_to(p);
+        }
+        pentagon.close_path();
+        assert!(!is_plain(&pentagon));
+        assert!(!is_plain(&kurbo::Circle::new((0.0, 0.0), 10.0).to_path(0.1)), "curves");
+        assert!(!is_plain(&letter()), "two contours");
+        assert!(!is_plain(&BezPath::new()));
+    }
+
+    /// A face read from an installed file and not loaded is indexed as a loaded one is, and the
+    /// count of glyphs its index draws comes from its cmap: the glyphs it matches, each once.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unloaded_face_is_indexed_as_a_loaded_one() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let db = FontDb::with_font_dirs(vec![]);
+        let loaded = db.face("Source Sans 3", "Regular").unwrap();
+        let read = db.read_unloaded_file(&dir.join("SourceSans3-Regular.ttf"), u64::MAX).faces;
+        let face = read.into_iter().find(|f| f.family == "Source Sans 3").unwrap();
+        assert_ne!(face.id(), loaded.id());
+        assert_eq!(encoded_glyphs(&face), matched_glyphs(&face).len());
+        // Spaces, controls and shape symbols are not drawn, nor one glyph twice for two characters.
+        assert!(encoded_glyphs(&face) < face.mapped_chars().len().min(MAX_GLYPHS_PER_FACE));
+        let shape = Affine::translate((40.0, 90.0)) * Affine::scale(0.03) * db.outline_uncached(&face, face.glyph_for('g'));
+        let keys: BTreeSet<u64> = std::iter::once(shape_key(&shape).unwrap()).collect();
+        let unloaded = RetypeIndex::build_unloaded(&db, face.clone(), &keys);
+        let built = RetypeIndex::build(&db, [loaded.clone()], &keys);
+        assert_eq!(unloaded.len(), built.len());
+        let (a, b) = (unloaded.matches(&shape), built.matches(&shape));
+        assert_eq!(a.first().map(|m| (m.face.id(), m.ch)), Some((face.id(), 'g')));
+        assert_eq!(b.first().map(|m| m.ch), Some('g'));
+        assert!(a.first().unwrap().origin.distance(b.first().unwrap().origin) < 1e-9);
     }
 }

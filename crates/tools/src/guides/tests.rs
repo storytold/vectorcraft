@@ -11,6 +11,40 @@ fn artboard_bleed_is_a_target() {
     assert_eq!(t.snap_point(Point::new(512.0, 300.0), 4.0).0.x, 510.0);
 }
 
+/// #8531: when a document has more anchors than the targets gather, the object drawn last, in
+/// front, still gives its anchors, edges and centre, for a ruler guide, a moved selection and a
+/// drawn point, while the anchors stay capped.
+#[test]
+fn the_topmost_object_keeps_its_targets_past_the_anchor_budget() {
+    let (d, rect) = doc_with_rect_over_many_anchors();
+    let t = Targets::collect(&d, &[], None);
+    let anchors: Vec<Point> = t.points.iter().filter(|(_, k)| *k == Kind::Anchor).map(|(p, _)| *p).collect();
+    let in_doc: usize = d.layers[0]
+        .children()
+        .into_iter()
+        .flatten()
+        .map(|n| match &n.kind {
+            NodeKind::Path { path, .. } => path.anchors().count(),
+            _ => 0,
+        })
+        .sum();
+    assert!(anchors.len() < in_doc, "the anchors stay capped");
+    assert!(anchors.contains(&Point::new(400.0, 300.0)), "the rectangle's corner");
+    assert_eq!(t.snap_guide(false, 301.0, 4.0).0, 300.0, "the bottom edge");
+    assert_eq!(t.snap_guide(true, 398.0, 4.0).0, 400.0, "the right edge");
+    let (p, ov) = t.snap_point(Point::new(302.0, 201.0), 4.0);
+    assert_eq!(p, Point::new(300.0, 200.0));
+    assert!(matches!(&ov[0], Overlay::Label { text, .. } if text == "center"), "{ov:?}");
+    // A box moved next to it lines up with its top edge.
+    let other = Targets::collect(&d, &[rect], None);
+    let (s, pt) = (Selection::default(), paint());
+    let moving = Targets::for_move(&cx(&d, &s, &pt), &[]);
+    assert_eq!(moving.snap_rect(Rect::new(420.0, 102.0, 450.0, 130.0), 4.0).0.y, -2.0);
+    assert_eq!(other.snap_rect(Rect::new(420.0, 102.0, 450.0, 130.0), 4.0).0.y, 0.0, "without the rectangle, nothing near");
+    let drawn = Targets::for_drawing(&d, &[], None, None);
+    assert_eq!(drawn.snap_point(Point::new(450.0, 298.0), 4.0).0.y, 300.0);
+}
+
 #[test]
 fn snaps_to_anchor_and_alignment() {
     let (d, _) = doc_with_rect();
@@ -98,8 +132,7 @@ fn scale_snap_lands_the_handle_on_anchors() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     // A triangle whose apex (320, 400) lines up with none of the edges or centres on x.
-    let tri =
-        vectorcraft_geom::PathData::single(SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(380.0, 300.0), Point::new(320.0, 400.0)], true));
+    let tri = craft_geom::PathData::single(SubPath::polyline(&[Point::new(300.0, 300.0), Point::new(380.0, 300.0), Point::new(320.0, 400.0)], true));
     d.insert(Some(l), 1, Node::path(id, tri, Appearance::default_art())).unwrap();
     let t = Targets::collect(&d, &[], None);
     let snap = |r: Rect, h: Handle, p: Point, shift: bool| {
@@ -136,7 +169,7 @@ fn spacing_guides_space_a_moved_selection_evenly() {
         Rect::new(400.0, 80.0, 440.0, 110.0),
     ] {
         let id = d.alloc_id();
-        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Default::default())).unwrap();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Default::default())).unwrap();
     }
     let (s, p) = (Selection::default(), paint());
     let lines = |ov: &[Overlay]| ov.iter().filter(|o| matches!(o, Overlay::Line { color, .. } if *color == MAGENTA)).count();
@@ -150,7 +183,7 @@ fn spacing_guides_space_a_moved_selection_evenly() {
     // Halfway between B and a box at 220–260: 50 either side.
     let mut wide = d.clone();
     let id = wide.alloc_id();
-    wide.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(Rect::new(220.0, 300.0, 260.0, 340.0)), Default::default())).unwrap();
+    wide.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(Rect::new(220.0, 300.0, 260.0, 340.0)), Default::default())).unwrap();
     let (dv, ov) = Targets::for_move(&cx(&wide, &s, &p), &s.objects).snap_rect(Rect::new(148.0, 305.0, 188.0, 345.0), 4.0);
     assert_eq!(dv, Vec2::new(2.0, 0.0));
     assert!(lines(&ov) >= 6, "{ov:?}");
@@ -177,11 +210,11 @@ fn spacing_guides_resize_snaps_the_moving_edge_to_equal_gaps() {
     let l = d.layers[0].id;
     for r in [Rect::new(20.0, 300.0, 60.0, 340.0), Rect::new(80.0, 300.0, 120.0, 340.0)] {
         let id = d.alloc_id();
-        d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
     }
     let r = Rect::new(141.0, 305.0, 181.0, 345.0);
     let id = d.alloc_id();
-    d.insert(Some(l), 0, Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
     let s = Selection { objects: vec![id], ..Default::default() };
     let t = Targets::for_scale(&cx(&d, &s, &paint()));
     let (a, ov) = t.snap_scale(
@@ -288,7 +321,7 @@ fn art_in_hidden_groups_and_layers_is_no_target() {
     use vectorcraft_doc::{Appearance, Node};
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
-    let square = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
+    let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 400.0, 400.0)), Appearance::default_art());
     let mut inner = Node::group(d.alloc_id(), vec![Arc::new(square)]);
     inner.visible = false;
     let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
@@ -322,12 +355,8 @@ fn dragged_end_of_a_slanted_line_keeps_to_its_extension() {
     let l = d.layers[0].id;
     let id = d.alloc_id();
     // From (300, 400) up to (380, 340): along (4, -3), about 37° up.
-    d.insert(
-        Some(l),
-        1,
-        Node::path(id, vectorcraft_geom::shapes::line(Point::new(300.0, 400.0), Point::new(380.0, 340.0)), Appearance::default_art()),
-    )
-    .unwrap();
+    d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::line(Point::new(300.0, 400.0), Point::new(380.0, 340.0)), Appearance::default_art()))
+        .unwrap();
     let (mut s, p) = (Selection::default(), paint());
     s.set([id]);
     s.anchors.insert(id, [(0, 1)].into_iter().collect());
@@ -342,7 +371,7 @@ fn dragged_end_of_a_slanted_line_keeps_to_its_extension() {
     // so neither keeps to the extension of its segment.
     let id = d.alloc_id();
     let bent =
-        vectorcraft_geom::PathData::single(SubPath::polyline(&[Point::new(250.0, 450.0), Point::new(300.0, 400.0), Point::new(380.0, 340.0)], false));
+        craft_geom::PathData::single(SubPath::polyline(&[Point::new(250.0, 450.0), Point::new(300.0, 400.0), Point::new(380.0, 340.0)], false));
     d.insert(Some(l), 1, Node::path(id, bent, Appearance::default_art())).unwrap();
     let mut s = Selection::default();
     s.set([id]);
@@ -359,12 +388,8 @@ fn a_nearly_level_segment_still_lines_up_with_its_other_end() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    d.insert(
-        Some(l),
-        1,
-        Node::path(id, vectorcraft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(300.0, 301.0)), Appearance::default_art()),
-    )
-    .unwrap();
+    d.insert(Some(l), 1, Node::path(id, craft_geom::shapes::line(Point::new(100.0, 300.0), Point::new(300.0, 301.0)), Appearance::default_art()))
+        .unwrap();
     let (mut s, p) = (Selection::default(), paint());
     s.set([id]);
     s.anchors.insert(id, [(0, 1)].into_iter().collect());
@@ -432,8 +457,8 @@ fn drawn_points_land_on_anchors_paths_alignments_and_construction_guides() {
 /// where two ruler guides cross, labelled "intersect"; an anchor nearby still wins.
 #[test]
 fn drawn_points_land_on_intersections() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     // A slanted line through the rect's top side (y = 100) at x = 150, and a circle across its
@@ -475,7 +500,7 @@ fn perpendicular_snapping_rejects_a_curved_target() {
         1,
         vectorcraft_doc::Node::path(
             id,
-            vectorcraft_geom::shapes::ellipse(Rect::new(450.0, 450.0, 550.0, 550.0)),
+            craft_geom::shapes::ellipse(Rect::new(450.0, 450.0, 550.0, 550.0)),
             vectorcraft_doc::Appearance::default_art(),
         ),
     )
@@ -490,8 +515,8 @@ fn perpendicular_snapping_rejects_a_curved_target() {
 /// result is the same each time and survives non-finite input.
 #[test]
 fn drawn_lines_land_perpendicular_to_segments_and_tangent_to_curves() {
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
@@ -542,9 +567,9 @@ fn drawn_lines_land_perpendicular_to_segments_and_tangent_to_curves() {
 #[test]
 fn touch_points_exactly_on_a_sample_are_found() {
     use super::snap::touch_params;
+    use craft_geom::kurbo::{CubicBez, Line, ParamCurve};
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::kurbo::{CubicBez, Line, ParamCurve};
-    use vectorcraft_geom::shapes;
     // (50, 40) above the segment (0, 0) to (100, 0): the foot is (50, 0), at t = 0.5 = 12 / 24.
     let flat = PathSeg::Line(Line::new((0.0, 0.0), (100.0, 0.0)));
     assert_eq!(touch_params(&flat, Point::new(50.0, 40.0), true), [0.5]);
@@ -593,7 +618,7 @@ fn touch_points_exactly_on_a_sample_are_found() {
 /// a busy spot does not hide the contact: every segment in reach is tried.
 #[test]
 fn contact_snaps_only_for_segments_and_in_busy_spots() {
-    use vectorcraft_geom::kurbo::Line;
+    use craft_geom::kurbo::Line;
     let (d, _) = doc_with_rect();
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
@@ -636,10 +661,8 @@ fn bisection_finds_what_a_scan_finds() {
     let l = d.layers[0].id;
     for i in 0..60 {
         let (x, y) = ((i * 37 % 450) as f64, (i * 53 % 430) as f64);
-        let tri = vectorcraft_geom::PathData::single(SubPath::polyline(
-            &[Point::new(x, y), Point::new(x + 13.0, y + 3.0), Point::new(x + 5.0, y + 17.0)],
-            true,
-        ));
+        let tri =
+            craft_geom::PathData::single(SubPath::polyline(&[Point::new(x, y), Point::new(x + 13.0, y + 3.0), Point::new(x + 5.0, y + 17.0)], true));
         let n = d.alloc_id();
         d.insert(Some(l), 1, Node::path(n, tri, Appearance::default_art())).unwrap();
     }
@@ -682,8 +705,8 @@ fn drawn_points_snap_to_ruler_guides_with_smart_guides_on() {
     assert_eq!(snap.press(&off, Point::new(260.0, 315.0), &[], None), Point::new(260.0, 315.0));
 }
 
-/// A drawing tool's snapper reuses its targets while hovering over the same document state, and
-/// gathers them again when it changes, and on every press.
+/// A drawing tool's snapper reuses its targets while hovering and pressing over the same document
+/// state, and gathers them again when it changes.
 #[test]
 fn draw_snap_gathers_once_per_document_state() {
     let (d, _) = doc_with_rect();
@@ -694,17 +717,19 @@ fn draw_snap_gathers_once_per_document_state() {
     let c = ToolContext { revision: (1, 1), ..cx(&d, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), Point::new(200.0, 200.0));
     assert_eq!(labels(snap.guides()), ["anchor"]);
-    // The same revision: the targets are the ones gathered (the document isn't read again).
+    // The same revision: the targets are the ones gathered (the document isn't read again), for
+    // a hover and for the press after it.
     let c = ToolContext { revision: (1, 1), ..cx(&empty, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), Point::new(200.0, 200.0));
-    // A new revision, or a press, reads it.
+    assert_eq!(snap.press(&c, at, &[], None), Point::new(200.0, 200.0));
+    // A new revision reads it, for a hover and for a press.
     let c = ToolContext { revision: (1, 2), ..cx(&empty, &s, &p) };
     assert_eq!(snap.hover(&c, at, &[], None), at);
     assert!(snap.guides().is_empty());
-    let c = ToolContext { revision: (1, 2), ..cx(&d, &s, &p) };
+    let c = ToolContext { revision: (1, 3), ..cx(&d, &s, &p) };
     assert_eq!(snap.press(&c, at, &[], None), Point::new(200.0, 200.0));
     // The drag keeps what the press gathered, though the document now shows its preview.
-    let c = ToolContext { revision: (1, 3), ..cx(&empty, &s, &p) };
+    let c = ToolContext { revision: (1, 4), ..cx(&empty, &s, &p) };
     assert_eq!(snap.drag(&c, at, None), Point::new(200.0, 200.0));
     snap.clear();
     assert!(snap.guides().is_empty());
@@ -872,7 +897,7 @@ fn drawn_points_line_up_with_the_x_height_of_a_single_line() {
     let mut t =
         vectorcraft_doc::TextObject::point(Point::ZERO, "HH HH", vectorcraft_doc::CharStyle { size: 60.0, rotation: 90.0, ..Default::default() });
     let frame = kurbo::Shape::to_path(&kurbo::Rect::new(50.0, 100.0, 450.0, 400.0), 0.1);
-    t.kind = vectorcraft_doc::TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&frame) };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::PathData::from_bezpath(&frame) };
     t.xf = Affine::IDENTITY;
     t.para.justify = vectorcraft_doc::Justify::JustifyAll;
     t.para.justification.glyph_scaling = [100.0, 100.0, 200.0];
@@ -896,7 +921,7 @@ fn the_x_height_guide_of_skewed_path_type_runs_through_the_glyphs_x_height() {
     path.move_to((100.0, 400.0));
     path.line_to((300.0, 54.0));
     let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "H", vectorcraft_doc::CharStyle { size: 60.0, ..Default::default() });
-    t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     t.xf = Affine::IDENTITY;
     t.path_effect = vectorcraft_doc::PathEffect::Skew;
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
@@ -1093,9 +1118,9 @@ fn a_drawn_point_lands_on_a_corner_of_a_glyphs_bounds() {
 fn gradient_vector_ends_land_on_a_glyph_anchor() {
     use crate::xform::GradientTool;
     use crate::{Action, PointerEvent, PointerKind, Tool};
+    use craft_geom::shapes;
     use vectorcraft_color::{Gradient, GradientGeom, GradientPaint, Paint};
     use vectorcraft_doc::Appearance;
-    use vectorcraft_geom::shapes;
     let (mut d, t) = glyph_doc("H", 0.0);
     let lay = layout_text(FontDb::global(), &t);
     let g = lay.glyphs.iter().find(|g| !g.outline.elements().is_empty()).expect("a glyph with an outline");

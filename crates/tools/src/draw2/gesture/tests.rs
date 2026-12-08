@@ -64,7 +64,7 @@ fn pencil_ends_still_snap_to_the_grid_and_pixels() {
     let grid = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
     let pixel = ToolContext { snap_to_pixel: true, ..cx(&d, &s, &p) };
     let on = |cx: &ToolContext, q: (f64, f64)| match cx.snap_to_grid {
-        true => vectorcraft_geom::snap::snap_point_to_grid(Point::new(q.0, q.1), cx.grid_step()),
+        true => craft_geom::snap::snap_point_to_grid(Point::new(q.0, q.1), cx.grid_step()),
         false => Point::new(q.0.round(), q.1.round()),
     };
     let hand = [(301.3, 302.6), (351.4, 420.2), (447.7, 452.9)];
@@ -309,6 +309,45 @@ fn fidelity_sent_stays_within_what_path_freehand_takes() {
     }
 }
 
+/// `path.smoothRegion`, `path.joinScrub` and `path.eraseSegments` refuse a radius, Fidelity,
+/// tolerance or width outside their ranges, so at a zoom beyond the view's range the Smooth, Join
+/// and Path Eraser tools, and an Alt smoothing drag, send the nearer end of each.
+#[test]
+fn smooth_join_and_path_eraser_send_values_their_commands_take() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    let (reach_lo, reach_hi) = crate::draw2::REACH_RANGE;
+    let (tol_lo, tol_hi) = (crate::draw2::SMOOTH_MIN_TOLERANCE, crate::draw2::SMOOTH_MAX_TOLERANCE);
+    let alt = Mods { alt: true, ..Default::default() };
+    for (zoom, fidelity, reach, tol) in [(0.001, 100.0, reach_hi, tol_hi), (100_000.0, 0.05, reach_lo, tol_lo)] {
+        cx.zoom = zoom;
+        // The same drag on screen at each zoom.
+        let pts: Vec<_> = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)].iter().map(|&(x, y)| (x / zoom, y / zoom)).collect();
+        let sent = |acts: &[Vec<Action>]| match acts.last().and_then(|a| a.first()) {
+            Some(Action::Exec(c, v)) => (c.clone(), v.clone()),
+            a => panic!("expected a command at {zoom}x, got: {a:?} in {acts:?}"),
+        };
+        let mut smooth = GestureTool::new("smooth");
+        smooth.set_option("fidelity", &json!(fidelity));
+        let mut pencil = GestureTool::new("pencil");
+        pencil.set_option("altSmooth", &json!(true));
+        pencil.set_option("smoothFidelity", &json!(fidelity));
+        for (what, acts) in [("smooth", drag(&mut smooth, &cx, &pts, Mods::default())), ("pencil", drag_held(&mut pencil, &cx, &pts, alt))] {
+            let (c, v) = sent(&acts);
+            assert_eq!(c, "path.smoothRegion", "{what} at {zoom}x");
+            assert_eq!((v["radius"].as_f64(), v["fidelity"].as_f64()), (Some(reach), Some(tol)), "{what} at {zoom}x: {v}");
+        }
+        let (c, v) = sent(&drag(&mut GestureTool::new("join"), &cx, &pts, Mods::default()));
+        assert_eq!((c.as_str(), v["tolerance"].as_f64()), ("path.joinScrub", Some(reach)), "join at {zoom}x: {v}");
+        let (c, v) = sent(&drag(&mut GestureTool::new("pathEraser"), &cx, &pts, Mods::default()));
+        assert_eq!((c.as_str(), v["width"].as_f64()), ("path.eraseSegments", Some(reach)), "path eraser at {zoom}x: {v}");
+    }
+}
+
 /// The Blob Brush's Fidelity stays in points (#5729 is the Pencil's and the Paintbrush's): its
 /// stroke, and another tool chosen while it is drawn, send it as set at any zoom.
 #[test]
@@ -489,7 +528,7 @@ fn blob_brush_drag_shows_scrub_length_measurement_labels() {
 /// the brush that ends square at them.
 #[test]
 fn blob_brush_preview_is_the_outline_of_the_area_with_round_tips() {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     let (d, _) = doc_with_rect();
     let s = Selection::default();
     let p = paint();
@@ -501,6 +540,7 @@ fn blob_brush_preview_is_the_outline_of_the_area_with_round_tips() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 300.0));
     let outlines: Vec<_> =
         t.overlays(&cx).into_iter().filter_map(|o| if let Overlay::Path { path, width, .. } = o { Some((path, width)) } else { None }).collect();
+    assert!(outlines.len() >= 2, "the stroke's outline and the tip's: {outlines:?}");
     assert!(outlines.iter().all(|(_, width)| f64::from(*width) < t.size / 2.0), "no line as wide as the brush: {outlines:?}");
     // The stroke's outline is the widest one (the tip at the pointer is another).
     let Some((path, _)) = outlines.iter().max_by(|a, b| a.0.bounding_box().width().total_cmp(&b.0.bounding_box().width())) else {
@@ -510,8 +550,8 @@ fn blob_brush_preview_is_the_outline_of_the_area_with_round_tips() {
     assert!((b.x0 - 40.0).abs() < 0.5 && (b.x1 - 160.0).abs() < 0.5, "round tips reach half the size past the ends: {b:?}");
     assert!((b.y0 - 290.0).abs() < 0.5 && (b.y1 - 310.0).abs() < 0.5, "{b:?}");
     // Round, not square: the corner of the box a square-ended line would fill is outside the area.
-    assert!(!path.contains(vectorcraft_geom::Point::new(41.0, 291.0)));
-    assert!(path.contains(vectorcraft_geom::Point::new(45.0, 300.0)));
+    assert!(!path.contains(craft_geom::Point::new(41.0, 291.0)));
+    assert!(path.contains(craft_geom::Point::new(45.0, 300.0)));
 }
 
 /// The Blob Brush has Keep selected and Merge only with selection, both off by default, and its
@@ -604,7 +644,7 @@ fn blob_brush_shift_keeps_the_stroke_horizontal_or_vertical() {
     for angle in [-450.0, -180.0, -90.0, 90.0, 180.0, 450.0] {
         cx.constrain_angle = angle;
         cx.zoom = 1.0;
-        let axes = vectorcraft_geom::constrain_axes(angle).unwrap();
+        let axes = craft_geom::constrain_axes(angle).unwrap();
         for (x, y) in [(1.0, 0.5), (0.5, 1.0), (-1.0, -0.5), (-0.5, -1.0)] {
             t.pointer(&cx, &ev(PointerKind::Down, 0.0, 0.0, shift));
             let at = axes * Point::new(x, y);
@@ -651,7 +691,10 @@ fn blob_brush_alt_switches_to_the_smooth_tool() {
     let acts = drag_held(&mut t, &cx, &stroke, alt);
     assert!(acts[..acts.len() - 1].iter().all(|a| a.is_empty()), "{acts:?}");
     let v = smoothed(&acts).unwrap_or_else(|| panic!("{acts:?}"));
-    assert_eq!(v, json!({"points": [[50.0, 150.0], [150.0, 150.0], [250.0, 160.0]], "radius": cx.tol(12.0), "fidelity": cx.tol(SMOOTH_FIDELITY)}));
+    assert_eq!(
+        v,
+        json!({"points": [[50.0, 150.0], [150.0, 150.0], [250.0, 160.0]], "radius": cx.tol(12.0), "fidelity": cx.tol(SMOOTH_FIDELITY), "smoothness": SMOOTH_SMOOTHNESS})
+    );
     // Mid-drag the cursor stays the Smooth tool's when Alt is let go, and the line is thin with
     // no length label.
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 150.0).with_mods(alt));
@@ -817,6 +860,44 @@ fn pencil_shows_the_straight_line_cursor_when_a_press_draws_a_line() {
     assert_eq!(Cursor::PencilStraight.precise(), Cursor::Crosshair, "Use Precise Cursors");
 }
 
+/// While a stroke that redraws a selected path is drawn, its previews show the stroke as drawn,
+/// joined at its start to the path, unfilled, and leave the path and the selection as they are;
+/// the release (or a switch of tool mid-stroke) redraws the path.
+#[test]
+fn pencil_previews_a_redraw_as_the_stroke_drawn_and_redraws_at_the_release() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    ]));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    let mut t = GestureTool::new("pencil");
+    t.set_option("fill", &json!(true));
+    // Out from the path and back onto it: within Edit selected paths within all the way.
+    let acts = drag(&mut t, &cx, &[(350.0, 304.0), (352.0, 308.0), (356.0, 309.0), (360.0, 303.0)], Mods::default());
+    let (release, drawing) = acts.split_last().unwrap();
+    let previews: Vec<&Value> = drawing.iter().flatten().filter_map(|a| if let Action::Preview(_, v) = a { Some(v) } else { None }).collect();
+    assert!(!previews.is_empty(), "{acts:?}");
+    for v in previews {
+        assert!(v.get("redraw").is_none() && v["fill"] == false && v["keepSelected"] == false && v["preview"] == true, "{v}");
+        assert_eq!(v["points"][0], json!([350.0, 300.0]), "joined to the path where it starts: {v}");
+        assert_eq!(v["points"][1], json!([350.0, 304.0]), "{v}");
+    }
+    assert!(matches!(release.as_slice(), [Action::Preview(_, v), Action::Commit] if v["redraw"]["id"] == id.0 && v["fill"] == true), "{release:?}");
+    // A switch of tool mid-stroke keeps the redraw too.
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 350.0, 304.0));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 352.0, 320.0));
+    let acts = t.deactivate(&cx);
+    assert!(matches!(acts.as_slice(), [Action::Preview(_, v), Action::Commit] if v["redraw"]["id"] == id.0), "{acts:?}");
+}
+
 /// Before a press, the Pencil shows its new-path cursor (the star) exactly when the press draws
 /// a new path: over an end of a selected open path, which the stroke continues, and over a
 /// selected path, which it redraws, it does not. With nothing selected, with Edit Selected Paths
@@ -826,9 +907,9 @@ fn pencil_shows_the_star_before_a_press_that_draws_a_new_path() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
@@ -877,9 +958,9 @@ fn pencil_shift_line_continues_a_selected_path_from_its_end() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
@@ -904,9 +985,9 @@ fn pencil_shows_the_continuation_cursor_over_an_end_a_line_continues() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
@@ -962,9 +1043,9 @@ fn a_continued_stroke_shows_where_it_connects_or_closes() {
     let l = d.layers[0].id;
     let add = |d: &mut vectorcraft_doc::Document, pts: &[(f64, f64)]| {
         let id = d.alloc_id();
-        let mut els = vec![vectorcraft_geom::PathEl::MoveTo(Point::new(pts[0].0, pts[0].1))];
-        els.extend(pts[1..].iter().map(|&(x, y)| vectorcraft_geom::PathEl::LineTo(Point::new(x, y))));
-        let pd = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(els));
+        let mut els = vec![craft_geom::PathEl::MoveTo(Point::new(pts[0].0, pts[0].1))];
+        els.extend(pts[1..].iter().map(|&(x, y)| craft_geom::PathEl::LineTo(Point::new(x, y))));
+        let pd = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(els));
         d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, pd, vectorcraft_doc::Appearance::default_art())).unwrap();
         id
     };
@@ -1026,8 +1107,8 @@ fn the_continuation_cursor_follows_the_snapped_release() {
     let l = d.layers[0].id;
     let add = |d: &mut vectorcraft_doc::Document, a: (f64, f64), b: (f64, f64)| {
         let id = d.alloc_id();
-        let els = vec![vectorcraft_geom::PathEl::MoveTo(Point::new(a.0, a.1)), vectorcraft_geom::PathEl::LineTo(Point::new(b.0, b.1))];
-        let pd = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(els));
+        let els = vec![craft_geom::PathEl::MoveTo(Point::new(a.0, a.1)), craft_geom::PathEl::LineTo(Point::new(b.0, b.1))];
+        let pd = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(els));
         d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, pd, vectorcraft_doc::Appearance::default_art())).unwrap();
         id
     };
@@ -1200,7 +1281,7 @@ fn pencil_alt_smooths_within_the_smooth_tools_radius() {
 }
 
 /// The dashed paths among the overlays.
-fn bands(t: &GestureTool, cx: &ToolContext) -> Vec<vectorcraft_geom::BezPath> {
+fn bands(t: &GestureTool, cx: &ToolContext) -> Vec<craft_geom::BezPath> {
     t.overlays(cx)
         .into_iter()
         .filter_map(|o| match o {
@@ -1225,8 +1306,8 @@ fn dist_to_drag(q: Point, pts: &[Point]) -> f64 {
 /// Check the band a smoothing drag through the tool's points shows at radius `r`: one dashed path,
 /// every point of which is `r` from the drag, around an area that holds every point nearer than `r`
 /// and none farther. Returns the path.
-fn check_band(t: &GestureTool, cx: &ToolContext, r: f64) -> vectorcraft_geom::BezPath {
-    use vectorcraft_geom::kurbo::Shape;
+fn check_band(t: &GestureTool, cx: &ToolContext, r: f64) -> craft_geom::BezPath {
+    use craft_geom::kurbo::Shape;
     let pts = &t.points;
     let found = bands(t, cx);
     let [outline] = found.as_slice() else { panic!("one band, got {found:?}") };
@@ -1265,7 +1346,7 @@ fn check_band(t: &GestureTool, cx: &ToolContext, r: f64) -> vectorcraft_geom::Be
 /// selected and a Blob Brush stroke that paints do not.
 #[test]
 fn smoothing_drag_shows_the_band_it_smooths() {
-    use vectorcraft_geom::kurbo::{ParamCurveArclen, Shape};
+    use craft_geom::kurbo::{ParamCurveArclen, Shape};
     let (d, id) = doc_with_rect();
     let mut s = Selection::default();
     s.set([id]);
@@ -1321,7 +1402,7 @@ fn smoothing_drag_shows_the_band_it_smooths() {
 /// covers the whole drag at the new radius, and the next drag does not keep the last one's band.
 #[test]
 fn smoothing_band_follows_a_long_drag() {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     let (d, id) = doc_with_rect();
     let mut s = Selection::default();
     s.set([id]);
@@ -1380,7 +1461,7 @@ fn smoothing_band_follows_a_long_drag() {
 /// along another shows its sides once.
 #[test]
 fn smoothing_band_shows_a_segment_too_long_for_its_squares() {
-    use vectorcraft_geom::kurbo::{ParamCurveArclen, Shape};
+    use craft_geom::kurbo::{ParamCurveArclen, Shape};
     let (d, id) = doc_with_rect();
     let mut s = Selection::default();
     s.set([id]);
@@ -1434,7 +1515,7 @@ fn smoothing_band_shows_a_segment_too_long_for_its_squares() {
         };
         for w in pts.windows(2).filter(|w| w[0].distance(w[1]) > 10_000.0 && w[0].x < 1e6 && w[1].x < 1e6) {
             let d = w[1] - w[0];
-            let n = vectorcraft_geom::kurbo::Vec2::new(-d.y, d.x) * (r / d.hypot());
+            let n = craft_geom::kurbo::Vec2::new(-d.y, d.x) * (r / d.hypot());
             for k in 1..40 {
                 for q in [w[0].lerp(w[1], f64::from(k) / 40.0) + n, w[0].lerp(w[1], f64::from(k) / 40.0) - n] {
                     if dist_to_drag(q, &pts) > 0.98 * r {
@@ -1456,7 +1537,7 @@ fn smoothing_band_shows_a_segment_too_long_for_its_squares() {
         for w in pts.windows(2).filter(|w| w[0].distance(w[1]) < 1_000.0) {
             for q in (0..=20).map(|k| w[0].lerp(w[1], f64::from(k) / 20.0)) {
                 for (dx, dy) in [(0.0, 0.0), (0.9, 0.0), (-0.9, 0.0), (0.0, 0.9), (0.0, -0.9)] {
-                    let probe = q + vectorcraft_geom::kurbo::Vec2::new(dx * r, dy * r);
+                    let probe = q + craft_geom::kurbo::Vec2::new(dx * r, dy * r);
                     assert!(areas.iter().any(|a| a.contains(probe)), "{case}: {probe:?} near the drag is in the band");
                 }
             }
@@ -1523,7 +1604,7 @@ fn smoothing_band_of_many_long_segments_is_made_in_bounded_calls() {
 /// fills do not show.
 #[test]
 fn smoothing_band_shows_an_edge_along_a_square_side() {
-    use vectorcraft_geom::kurbo::{ParamCurveArclen, Shape};
+    use craft_geom::kurbo::{ParamCurveArclen, Shape};
     let (d, id) = doc_with_rect();
     let mut s = Selection::default();
     s.set([id]);
@@ -1602,16 +1683,48 @@ fn smoothing_band_shows_no_seam_where_it_turns_across_a_square_side() {
     }
 }
 
+/// Zoomed out far enough that the Smooth tool's radius in points passes the top of
+/// [`crate::draw2::REACH_RANGE`], the band a smoothing drag shows has the radius its release sends.
+#[test]
+fn smoothing_band_at_the_lowest_zoom_has_the_radius_the_release_sends() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    cx.zoom = 0.005;
+    let r = crate::draw2::REACH_RANGE.1;
+    assert!(cx.tol(SMOOTH_RADIUS) > r, "the radius on screen is past the range at {}x", cx.zoom);
+    let ends = [Point::new(1000.0, 1000.0), Point::new(5000.0, 1000.0)];
+    let mut t = GestureTool::new("smooth");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, ends[0].x, ends[0].y));
+    for i in 1..=20 {
+        let q = ends[0].lerp(ends[1], f64::from(i) / 20.0);
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, q.x, q.y));
+    }
+    let mut frames = 0;
+    while t.overlays_pending() {
+        assert!(frames < 10_000, "the band reaches the whole drag");
+        bands(&t, &cx);
+        frames += 1;
+    }
+    check_band(&t, &cx, r);
+    let acts = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, ends[1].x, ends[1].y));
+    let Some(Action::Exec(c, v)) = acts.first() else { panic!("expected a command, got {acts:?}") };
+    assert_eq!((c.as_str(), v["radius"].as_f64()), ("path.smoothRegion", Some(r)), "{v}");
+}
+
 /// One straight piece of a square's outline along a side, where the band goes on across only part
 /// of it, shows only the part with nothing across.
 #[test]
 fn smoothing_band_square_shows_only_the_open_part_of_a_side() {
-    use vectorcraft_geom::kurbo::{ParamCurveArclen, Shape};
+    use craft_geom::kurbo::{ParamCurveArclen, Shape};
     let mut band = SmoothBand::new(Point::ZERO, 10.0);
     let r = band.tile_rect((0, 0));
     let (x, y) = (r.x0, r.y1);
-    let area = |x0: f64, y0: f64, x1: f64, y1: f64| vectorcraft_geom::shapes::rectangle(Rect::new(x0, y0, x1, y1));
-    let tile = |area| BandTile { area, outline: vectorcraft_geom::BezPath::new(), near_long: vec![], cut: vectorcraft_geom::BezPath::new() };
+    let area = |x0: f64, y0: f64, x1: f64, y1: f64| craft_geom::shapes::rectangle(Rect::new(x0, y0, x1, y1));
+    let tile = |area| BandTile { area, outline: craft_geom::BezPath::new(), near_long: vec![], cut: craft_geom::BezPath::new() };
     // Along the bottom side from 10 to 60, with the band across it from 40 to 60.
     band.tiles.insert((0, 0), tile(area(x + 10.0, y - 20.0, x + 60.0, y)));
     band.tiles.insert((0, 1), tile(area(x + 40.0, y, x + 60.0, y + 20.0)));
@@ -1629,9 +1742,9 @@ fn smoothing_drag_shows_no_band_without_a_path_it_smooths() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
@@ -1671,6 +1784,50 @@ fn alt_smoothing_uses_the_smooth_tools_fidelity() {
         // Drawing keeps the tool's own Fidelity; Smooth's setting stays out of its options.
         assert_eq!(t.options()["fidelity"], json!(10.0), "{id}");
         assert!(t.options().get("smoothFidelity").is_none(), "{id}");
+    }
+}
+
+/// The Smooth tool sends Smooth Tool Options' Smoothness (50% until it is set) with each drag, and
+/// an Alt smoothing drag with the Pencil, Paintbrush or Blob Brush sends the one the engine gives it
+/// (`smoothSmoothness`). A value that is not a number from 0 to 100 is refused and sets nothing.
+#[test]
+fn smooth_drags_send_the_smoothness() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    let pts = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
+    let smoothness = |acts: &[Vec<Action>]| match acts.last().and_then(|a| a.first()) {
+        Some(Action::Exec(c, v)) if c == "path.smoothRegion" => v["smoothness"].as_f64(),
+        a => panic!("expected path.smoothRegion, got: {a:?}"),
+    };
+    let mut t = GestureTool::new("smooth");
+    assert_eq!(t.options()["smoothness"], json!(50.0));
+    assert_eq!(smoothness(&drag(&mut t, &cx, &pts, Mods::default())), Some(50.0));
+    for bad in [json!(-1), json!(100.5), json!("30"), json!(true)] {
+        assert_eq!(t.check_option("smoothness", &bad), Err("`smoothness` must be a number from 0 to 100".into()), "{bad}");
+        t.set_option("smoothness", &bad);
+        assert_eq!(t.options()["smoothness"], json!(50.0), "{bad}");
+    }
+    for ok in [0.0, 75.0, 100.0] {
+        assert_eq!(t.check_option("smoothness", &json!(ok)), Ok(()));
+        t.set_option("smoothness", &json!(ok));
+        assert_eq!(smoothness(&drag(&mut t, &cx, &pts, Mods::default())), Some(ok));
+    }
+    let alt = Mods { alt: true, ..Default::default() };
+    for (id, alt_smooth) in [("pencil", true), ("blobBrush", false), ("paintbrush", false)] {
+        let mut t = GestureTool::new(id);
+        t.set_option("altSmooth", &json!(alt_smooth));
+        assert_eq!(smoothness(&drag_held(&mut t, &cx, &pts, alt)), Some(50.0), "{id}");
+        assert_eq!(t.check_option("smoothSmoothness", &json!(101)), Err("`smoothSmoothness` must be a number from 0 to 100".into()), "{id}");
+        t.set_option("smoothSmoothness", &json!(101));
+        t.set_option("smoothness", &json!(20.0));
+        assert_eq!(smoothness(&drag_held(&mut t, &cx, &pts, alt)), Some(50.0), "{id}: only smoothSmoothness sets it");
+        t.set_option("smoothSmoothness", &json!(20.0));
+        assert_eq!(smoothness(&drag_held(&mut t, &cx, &pts, alt)), Some(20.0), "{id}");
+        assert!(t.options().get("smoothness").is_none() && t.options().get("smoothSmoothness").is_none(), "{id}");
     }
 }
 
@@ -1770,9 +1927,9 @@ fn paintbrush_alt_with_only_two_anchor_line_selected_draws_a_closed_stroke() {
     let (mut d, _) = doc_with_rect();
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut selected = Selection::default();
@@ -1799,9 +1956,9 @@ fn paintbrush_alt_with_a_two_anchor_curve_selected_smooths() {
         let (mut d, _) = doc_with_rect();
         let layer = d.layers[0].id;
         let id = d.alloc_id();
-        let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-            vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-            vectorcraft_geom::PathEl::CurveTo(Point::new(h1.0, h1.1), Point::new(h2.0, h2.1), Point::new(400.0, 300.0)),
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+            craft_geom::PathEl::CurveTo(Point::new(h1.0, h1.1), Point::new(h2.0, h2.1), Point::new(400.0, 300.0)),
         ]));
         d.insert(Some(layer), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
         let mut selected = Selection::default();
@@ -1834,9 +1991,9 @@ fn pencil_alt_line_follows_the_hand_and_continues_a_selected_path() {
     }
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
@@ -1874,9 +2031,9 @@ fn edit_selected_paths_within_0_draws_a_new_path_from_an_end() {
     let (mut d, _) = doc_with_rect();
     let l = d.layers[0].id;
     let id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
     let mut s = Selection::default();
@@ -1909,9 +2066,9 @@ fn pencil_connects_a_stroke_from_one_selected_path_to_an_end_of_another() {
     let l = d.layers[0].id;
     let add = |d: &mut vectorcraft_doc::Document, a: (f64, f64), b: (f64, f64)| {
         let id = d.alloc_id();
-        let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-            vectorcraft_geom::PathEl::MoveTo(Point::new(a.0, a.1)),
-            vectorcraft_geom::PathEl::LineTo(Point::new(b.0, b.1)),
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(a.0, a.1)),
+            craft_geom::PathEl::LineTo(Point::new(b.0, b.1)),
         ]));
         d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
         id
@@ -2472,7 +2629,7 @@ fn the_eraser_sends_its_tip_and_shows_the_area_it_covers() {
     let o = t.overlays(&cx);
     let [Overlay::Path { path, width, .. }] = &o[..] else { panic!("{o:?}") };
     assert_eq!(*width, 1.0);
-    let b = vectorcraft_geom::Shape::bounding_box(path);
+    let b = craft_geom::Shape::bounding_box(path);
     assert!((b.x0 - 47.5).abs() < 0.1 && (b.x1 - 152.5).abs() < 0.1, "{b:?}");
     assert!((b.y0 - 140.0).abs() < 0.1 && (b.y1 - 160.0).abs() < 0.1, "{b:?}");
 }
@@ -2510,7 +2667,7 @@ fn the_blob_brush_sends_its_tip_and_shows_the_area_it_covers() {
     let o = t.overlays(&cx);
     let Some(Overlay::Path { path, width, .. }) = o.iter().find(|o| matches!(o, Overlay::Path { .. })) else { panic!("{o:?}") };
     assert_eq!(*width, 1.0);
-    let b = vectorcraft_geom::Shape::bounding_box(path);
+    let b = craft_geom::Shape::bounding_box(path);
     assert!((b.x0 - 47.5).abs() < 0.1 && (b.x1 - 152.5).abs() < 0.1, "{b:?}");
     assert!((b.y0 - 140.0).abs() < 0.1 && (b.y1 - 160.0).abs() < 0.1, "{b:?}");
     assert!(o.iter().any(|o| matches!(o, Overlay::Measure { .. })), "{o:?}");
@@ -2521,7 +2678,7 @@ fn the_blob_brush_sends_its_tip_and_shows_the_area_it_covers() {
     let o = t.overlays(&cx);
     let [Overlay::SharedPath { dash: Some(_), .. }, Overlay::Path { path, width, dashed: false, .. }] = &o[..] else { panic!("{o:?}") };
     assert_eq!(*width, 1.0);
-    assert!(vectorcraft_geom::Shape::bounding_box(path).height() < 0.1, "{o:?}");
+    assert!(craft_geom::Shape::bounding_box(path).height() < 0.1, "{o:?}");
 }
 
 /// A drag of `n` points (2 to 10 pt apart) that circles round and crosses itself many times,
@@ -2838,13 +2995,13 @@ fn shown_points(o: &[Overlay]) -> Vec<(Point, Point)> {
         };
         let mut pen = Point::ZERO;
         let mut start = Point::ZERO;
-        vectorcraft_geom::kurbo::flatten(path.elements().iter().copied(), 0.01, |el| match el {
-            vectorcraft_geom::PathEl::MoveTo(p) => (pen, start) = (p, p),
-            vectorcraft_geom::PathEl::LineTo(p) => {
+        craft_geom::kurbo::flatten(path.elements().iter().copied(), 0.01, |el| match el {
+            craft_geom::PathEl::MoveTo(p) => (pen, start) = (p, p),
+            craft_geom::PathEl::LineTo(p) => {
                 lines.push((pen, p));
                 pen = p;
             }
-            vectorcraft_geom::PathEl::ClosePath => {
+            craft_geom::PathEl::ClosePath => {
                 lines.push((pen, start));
                 pen = start;
             }
@@ -2923,8 +3080,8 @@ fn a_long_jump_in_a_blob_brush_drag_is_outlined_a_bounded_amount_at_a_time() {
     let b = o
         .iter()
         .filter_map(|o| match o {
-            Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
-            Overlay::SharedPath { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(&**path)),
+            Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+            Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
             _ => None,
         })
         .reduce(|a, b| a.union(b));
@@ -2996,12 +3153,12 @@ fn the_blob_brush_and_the_eraser_show_their_tip_at_the_pointer() {
     let bounds = |t: &GestureTool, cx: &ToolContext| match &t.overlays(cx)[..] {
         [Overlay::Path { path: halo, color: [0xff, 0xff, 0xff], width: 3.0, .. }, Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => {
             assert_eq!(halo, path);
-            Some(vectorcraft_geom::Shape::bounding_box(path))
+            Some(craft_geom::Shape::bounding_box(path))
         }
         [] => None,
         o => panic!("{o:?}"),
     };
-    let near = |b: Option<vectorcraft_geom::Rect>, want: (f64, f64, f64, f64)| {
+    let near = |b: Option<craft_geom::Rect>, want: (f64, f64, f64, f64)| {
         let b = b.unwrap_or_else(|| panic!("no tip"));
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -3062,7 +3219,7 @@ fn bristle_tip_annotator_follows_a_rotation_capable_pen() {
         let overlays = t.overlays(cx);
         let Some(Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }) = overlays.last() else { return None };
         assert!(matches!(overlays.get(overlays.len() - 2), Some(Overlay::Path { color: [0xff, 0xff, 0xff], width: 3.0, .. })));
-        Some(vectorcraft_geom::Shape::bounding_box(path))
+        Some(craft_geom::Shape::bounding_box(path))
     };
     let mut tool = GestureTool::new("paintbrush");
     let at = |rotation| PointerEvent {
@@ -3162,11 +3319,11 @@ fn the_eraser_tip_follows_its_variation_modes() {
     let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
         [.., Overlay::Path { path: halo, width: 3.0, .. }, Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => {
             assert_eq!(halo, path);
-            vectorcraft_geom::Shape::bounding_box(path)
+            craft_geom::Shape::bounding_box(path)
         }
         o => panic!("{o:?}"),
     };
-    let near = |b: vectorcraft_geom::Rect, want: (f64, f64, f64, f64)| {
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
     let mut t = GestureTool::new("eraser");
@@ -3205,7 +3362,10 @@ fn the_eraser_tip_follows_its_variation_modes() {
     assert_eq!(t.check_option("angleMode", &json!("wheel")), Err(format!("`angleMode` {modes}")));
     assert_eq!(t.check_option("angleVariation", &json!(181)), Err("`angleVariation` must be a number from 0 to 180".into()));
     assert_eq!(t.check_option("roundnessVariation", &json!(500)), Err("`roundnessVariation` must be a number from 0 to 100".into()));
-    assert_eq!(GestureTool::new("blobBrush").check_option("sizeMode", &json!("tilt")), Err("`sizeMode` must be one of `fixed`, `pressure`".into()));
+    assert_eq!(
+        GestureTool::new("blobBrush").check_option("sizeMode", &json!("tilt")),
+        Err("`sizeMode` must be one of `fixed`, `pressure`, `stylusWheel`".into())
+    );
     // A mode it does not have leaves the mode as it was; a Variation is kept within its range.
     t.set_option("angleMode", &json!("wheel"));
     t.set_option("roundnessVariation", &json!(500));
@@ -3243,7 +3403,7 @@ fn the_eraser_tip_follows_its_variation_modes() {
     t.pointer(&cx, &PointerEvent { pressure: 0.5, ..PointerEvent::new(PointerKind::Drag, 200.0, 50.0) });
     near(tip(&t), (190.0, 47.5, 210.0, 52.5));
     t.pointer(&cx, &PointerEvent { pressure: 0.5, ..PointerEvent::new(PointerKind::Up, 200.0, 50.0) });
-    // The Blob Brush's Size is Fixed or Pressure, and its Angle and Roundness have no menus.
+    // The Blob Brush's Size is Fixed, Pressure or Stylus Wheel, and its Angle and Roundness have no menus.
     let mut b = GestureTool::new("blobBrush");
     b.set_option("sizeMode", &json!("tilt"));
     b.set_option("angleMode", &json!("rotation"));
@@ -3251,6 +3411,77 @@ fn the_eraser_tip_follows_its_variation_modes() {
     assert!(b.options().get("angleMode").is_none() && b.options().get("roundnessVariation").is_none());
     b.set_option("sizeMode", &json!("pressure"));
     assert_eq!(b.options()["sizeMode"], json!("pressure"));
+}
+
+/// The Blob Brush's Size on Stylus Wheel follows the wheel the pen recorded, in the tip outline
+/// while it paints (its roundness kept as set, 0% included) and in the points the release sends;
+/// a pen that gives no wheel keeps the Size.
+#[test]
+fn the_blob_brush_size_follows_the_stylus_wheel() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
+        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
+        o => panic!("{o:?}"),
+    };
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
+        assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
+    };
+    let mut t = GestureTool::new("blobBrush");
+    assert_eq!(t.check_option("sizeMode", &json!("stylusWheel")), Ok(()));
+    for (k, v) in [("size", json!(20)), ("roundness", json!(50)), ("sizeMode", json!("stylusWheel")), ("sizeVariation", json!(8))] {
+        t.set_option(k, &v);
+    }
+    assert_eq!((t.options()["sizeMode"].clone(), t.options()["sizeVariation"].clone()), (json!("stylusWheel"), json!(8.0)));
+    // Before a press the outline is the set tip, 20 by 10 pt.
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 100.0, 50.0));
+    near(tip(&t), (90.0, 45.0, 110.0, 55.0));
+    // The wheel at the far end of its travel gives 28 by 14 pt, and half way 20 by 10.
+    let wheel = |w: Option<f32>| Some(PenPose { tilt: None, rotation: None, wheel: w });
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(1.0)), ..PointerEvent::new(PointerKind::Down, 100.0, 50.0) });
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(1.0)), ..PointerEvent::new(PointerKind::Drag, 200.0, 50.0) });
+    near(tip(&t), (186.0, 43.0, 214.0, 57.0));
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(0.5)), ..PointerEvent::new(PointerKind::Drag, 300.0, 50.0) });
+    near(tip(&t), (290.0, 45.0, 310.0, 55.0));
+    // The wheel turned with the pen held in place: the tip there and the release follow it.
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(0.0)), ..PointerEvent::new(PointerKind::Drag, 300.0, 50.0) });
+    near(tip(&t), (294.0, 47.0, 306.0, 53.0));
+    let acts = t.pointer(&cx, &PointerEvent { pen: wheel(Some(0.0)), ..PointerEvent::new(PointerKind::Up, 300.0, 50.0) });
+    let Some(Action::Exec(c, v)) = acts.first() else { panic!("{acts:?}") };
+    assert_eq!((c.as_str(), &v["sizeMode"], &v["sizeVariation"]), ("path.blob", &json!("stylusWheel"), &json!(8.0)));
+    assert_eq!(
+        v["points"],
+        json!([[100.0, 50.0, null, null, null, null, 1.0], [200.0, 50.0, null, null, null, null, 1.0], [300.0, 50.0, null, null, null, null, 0.0]])
+    );
+    // A pen without a wheel keeps the set tip.
+    t.pointer(&cx, &PointerEvent { pen: wheel(None), ..PointerEvent::new(PointerKind::Down, 100.0, 50.0) });
+    t.pointer(&cx, &PointerEvent { pen: wheel(None), ..PointerEvent::new(PointerKind::Drag, 200.0, 50.0) });
+    near(tip(&t), (190.0, 45.0, 210.0, 55.0));
+    t.pointer(&cx, &PointerEvent { pen: wheel(None), ..PointerEvent::new(PointerKind::Up, 200.0, 50.0) });
+    // A 0% round tip stays as flat as set while the wheel widens it.
+    t.set_option("roundness", &json!(0));
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(1.0)), ..PointerEvent::new(PointerKind::Down, 100.0, 50.0) });
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(1.0)), ..PointerEvent::new(PointerKind::Drag, 200.0, 50.0) });
+    let flat = tip(&t);
+    assert!((flat.width() - 28.0).abs() < 0.01 && flat.height() < 0.1, "{flat:?}");
+    t.pointer(&cx, &PointerEvent { pen: wheel(Some(1.0)), ..PointerEvent::new(PointerKind::Up, 200.0, 50.0) });
+    // Size set from Fixed to Stylus Wheel or Pressure during a drag: the release reads no wheel or
+    // pressure for the points before it, so the tip keeps the Size, as the release paints.
+    t.set_option("roundness", &json!(50));
+    for (mode, pressure) in [("stylusWheel", 1.0), ("pressure", 0.25)] {
+        t.set_option("sizeMode", &json!("fixed"));
+        let ev = |kind, x| PointerEvent { pen: wheel(Some(1.0)), pressure, ..PointerEvent::new(kind, x, 50.0) };
+        t.pointer(&cx, &ev(PointerKind::Down, 100.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 200.0));
+        t.set_option("sizeMode", &json!(mode));
+        t.pointer(&cx, &ev(PointerKind::Drag, 300.0));
+        near(tip(&t), (290.0, 45.0, 310.0, 55.0));
+        let acts = t.pointer(&cx, &ev(PointerKind::Up, 300.0));
+        let Some(Action::Exec(_, v)) = acts.first() else { panic!("{acts:?}") };
+        assert_eq!(v["points"], json!([[100.0, 50.0], [200.0, 50.0], [300.0, 50.0]]), "{mode}");
+    }
 }
 
 /// An Eraser value on Stylus Wheel follows the wheel the pen recorded, in the tip outline while it
@@ -3263,10 +3494,10 @@ fn the_eraser_tip_follows_the_stylus_wheel() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => vectorcraft_geom::Shape::bounding_box(path),
+        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
         o => panic!("{o:?}"),
     };
-    let near = |b: vectorcraft_geom::Rect, want: (f64, f64, f64, f64)| {
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
     let mut t = GestureTool::new("eraser");
@@ -3299,10 +3530,10 @@ fn the_eraser_tip_turns_in_place_and_passes_a_nib_size() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let tip = |t: &GestureTool| match &t.overlays(&cx)[..] {
-        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => vectorcraft_geom::Shape::bounding_box(path),
+        [.., Overlay::Path { path, color: [0, 0, 0], width: 1.0, .. }] => craft_geom::Shape::bounding_box(path),
         o => panic!("{o:?}"),
     };
-    let near = |b: vectorcraft_geom::Rect, want: (f64, f64, f64, f64)| {
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
     let mut t = GestureTool::new("eraser");
@@ -3369,14 +3600,14 @@ fn the_eraser_drag_area_follows_its_variation_modes() {
         let o = t.overlays(&cx);
         o.iter()
             .filter_map(|o| match o {
-                Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
-                Overlay::SharedPath { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(&**path)),
+                Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+                Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
                 _ => None,
             })
             .reduce(|a, b| a.union(b))
             .unwrap_or_else(|| panic!("{o:?}"))
     };
-    let near = |b: vectorcraft_geom::Rect, want: (f64, f64, f64, f64)| {
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
     let set = |t: &mut GestureTool, options: &[(&str, Value)]| {
@@ -3465,14 +3696,14 @@ fn the_eraser_drag_area_matches_the_release_when_pressure_or_a_mode_starts_durin
         let o = t.overlays(&cx);
         o.iter()
             .filter_map(|o| match o {
-                Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
-                Overlay::SharedPath { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(&**path)),
+                Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+                Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
                 _ => None,
             })
             .reduce(|a, b| a.union(b))
             .unwrap_or_else(|| panic!("{o:?}"))
     };
-    let near = |b: vectorcraft_geom::Rect, want: (f64, f64, f64, f64)| {
+    let near = |b: craft_geom::Rect, want: (f64, f64, f64, f64)| {
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
     let upright = Some(PenPose { tilt: Some([0.0, 0.0]), rotation: None, wheel: None });
@@ -3522,7 +3753,8 @@ fn the_eraser_drag_area_matches_the_release_when_pressure_or_a_mode_starts_durin
     press(&mut t, upright, 0.5, PointerKind::Drag, 150.0);
     near(bounds(&t), (40.0, 147.5, 160.0, 152.5));
     let released = t.stroke_json();
-    assert!(released.as_array().is_some_and(|a| a.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 3))), "{released}");
+    // One entry per press so far (the press and two drags), each of three numbers.
+    assert!(released.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|p| p.as_array().is_some_and(|p| p.len() == 3))), "{released}");
     press(&mut t, upright, 0.5, PointerKind::Up, 150.0);
 }
 
@@ -3540,8 +3772,8 @@ fn the_eraser_drag_area_gives_the_first_lean_to_the_points_before_it() {
         let o = t.overlays(&cx);
         o.iter()
             .filter_map(|o| match o {
-                Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
-                Overlay::SharedPath { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(&**path)),
+                Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+                Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
                 _ => None,
             })
             .reduce(|a, b| a.union(b))
@@ -3579,7 +3811,7 @@ fn the_eraser_drag_area_gives_the_first_lean_to_the_points_before_it() {
         }
         shown.last().copied().unwrap_or_else(|| panic!("no outline"))
     };
-    let same = |b: (vectorcraft_geom::Rect, vectorcraft_geom::Rect)| {
+    let same = |b: (craft_geom::Rect, craft_geom::Rect)| {
         assert!([b.0.x0 - b.1.x0, b.0.y0 - b.1.y0, b.0.x1 - b.1.x1, b.0.y1 - b.1.y1].iter().all(|e| e.abs() < 0.01), "{b:?}");
     };
     let leaning = drag([[0.0, 45.0]; 5], None);
@@ -3610,8 +3842,8 @@ fn the_eraser_drag_area_takes_the_tip_halfway_along_each_step() {
     let b = o
         .iter()
         .filter_map(|o| match o {
-            Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
-            Overlay::SharedPath { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(&**path)),
+            Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+            Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
             _ => None,
         })
         .reduce(|a, b| a.union(b))
@@ -3658,8 +3890,8 @@ fn the_eraser_drag_area_takes_the_new_tip_halfway_along_a_step_whose_end_tip_sta
         let o = t.overlays(&cx);
         o.iter()
             .filter_map(|o| match o {
-                Overlay::Path { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(path)),
-                Overlay::SharedPath { path, .. } => Some(vectorcraft_geom::Shape::bounding_box(&**path)),
+                Overlay::Path { path, .. } => Some(craft_geom::Shape::bounding_box(path)),
+                Overlay::SharedPath { path, .. } => Some(craft_geom::Shape::bounding_box(&**path)),
                 _ => None,
             })
             .reduce(|a, b| a.union(b))
@@ -3667,7 +3899,7 @@ fn the_eraser_drag_area_takes_the_new_tip_halfway_along_a_step_whose_end_tip_sta
     };
     // The tip lying level, 4 times as long as it is wide: a step from x 50 to x 150 with a tip
     // `size` long reaches `size` / 2 before and after it and `size` / 8 above and below.
-    let near = |b: vectorcraft_geom::Rect, size: f64| {
+    let near = |b: craft_geom::Rect, size: f64| {
         let want = (50.0 - size / 2.0, 150.0 - size / 8.0, 150.0 + size / 2.0, 150.0 + size / 8.0);
         assert!([b.x0 - want.0, b.y0 - want.1, b.x1 - want.2, b.y1 - want.3].iter().all(|e| e.abs() < 0.01), "{b:?} vs {want:?}");
     };
@@ -3756,12 +3988,12 @@ fn smooth_shows_not_allowed_without_a_selected_path_to_smooth() {
     let (mut d, rect) = doc_with_rect();
     let layer = d.layers[0].id;
     let line_id = d.alloc_id();
-    let line = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-        vectorcraft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
-        vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
     ]));
     d.insert(Some(layer), 1, vectorcraft_doc::Node::path(line_id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
-    let square = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(300.0, 350.0, 350.0, 400.0));
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(300.0, 350.0, 350.0, 400.0));
     let inner = vectorcraft_doc::Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::default_art());
     let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![Arc::new(inner)]);
     let group_id = group.id;
@@ -3797,6 +4029,8 @@ fn smooth_shows_not_allowed_without_a_selected_path_to_smooth() {
     // A drag with Not Allowed showing sends nothing.
     let mut t = GestureTool::new("smooth");
     let acts = drag(&mut t, &cx(&d, &none, &p), &[(50.0, 150.0), (150.0, 150.0), (250.0, 150.0)], Mods::default());
+    // The press, two moves and the release.
+    assert_eq!(acts.len(), 4, "{acts:?}");
     assert!(acts.iter().all(|a| a.is_empty()), "{acts:?}");
 }
 
@@ -3898,4 +4132,27 @@ fn pencil_alt_toggles_to_smooth_when_enabled_and_closes_when_disabled() {
     let last = acts.last().unwrap();
     assert!(matches!(&last[0], Action::Preview(_, v) if v["closed"] == true && v["style"] == "pencil"));
     assert_eq!(last[1], Action::Commit);
+}
+
+#[test]
+fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    for id in ["pencil", "paintbrush", "blobBrush", "eraser"] {
+        assert!(!GestureTool::new(id).reads_wheel(&cx), "{id} at its defaults");
+    }
+    for value in ["angle", "roundness", "size"] {
+        let mut t = GestureTool::new("eraser");
+        t.set_option(&format!("{value}Mode"), &json!("stylusWheel"));
+        assert!(!t.reads_wheel(&cx), "{value} on Stylus Wheel with no Variation");
+        t.set_option(&format!("{value}Variation"), &json!(4));
+        assert!(t.reads_wheel(&cx), "{value} on Stylus Wheel");
+        t.set_option(&format!("{value}Mode"), &json!("pressure"));
+        assert!(!t.reads_wheel(&cx), "{value} on Pressure");
+    }
+    let mut t = GestureTool::new("blobBrush");
+    t.set_option("sizeMode", &json!("stylusWheel"));
+    t.set_option("sizeVariation", &json!(4));
+    assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
 }

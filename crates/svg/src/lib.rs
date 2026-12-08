@@ -100,6 +100,7 @@
 //! letter and word spacing become character attributes (line breaks, kerning, baseline shift,
 //! rotation and style names).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 use craft_svg::tree::usvg;
 mod css;
@@ -185,6 +186,53 @@ impl Encoding {
     }
 }
 
+/// The unit of the `width` and `height` an export writes (SVG Options → Units, off Responsive).
+/// The `viewBox` stays in user units (points) whatever is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SizeUnit {
+    /// Legacy bare numbers, unchanged: one per document point. CSS pixels are 96 per inch;
+    /// choose an explicit physical unit to preserve the document's physical size.
+    #[default]
+    #[serde(rename = "px")]
+    Px,
+    #[serde(rename = "pt")]
+    Pt,
+    #[serde(rename = "mm")]
+    Mm,
+    #[serde(rename = "cm")]
+    Cm,
+    #[serde(rename = "in")]
+    In,
+}
+
+impl SizeUnit {
+    /// This unit's size in points, and the suffix a length in it carries (`px` is written bare).
+    fn per_point(self) -> (f64, &'static str) {
+        match self {
+            Self::Px => (1.0, ""),
+            Self::Pt => (1.0, "pt"),
+            Self::Mm => (25.4 / 72.0, "mm"),
+            Self::Cm => (2.54 / 72.0, "cm"),
+            Self::In => (1.0 / 72.0, "in"),
+        }
+    }
+
+    /// `points` as a length in this unit. Physical sizes use at least six decimal places and
+    /// six significant digits, independent of coordinate precision, so rounding does not change
+    /// the viewBox's rendered scale. `px` keeps [`fmt_num`]'s selected `decimals`.
+    pub fn length(self, points: f64, decimals: u8) -> String {
+        let (scale, suffix) = self.per_point();
+        let v = points * scale;
+        let places =
+            if !suffix.is_empty() && v.is_finite() && v != 0.0 { decimals.max(6).max((5.0 - v.abs().log10().floor()) as u8) } else { decimals };
+        format!("{}{suffix}", fmt_num(v, places))
+    }
+}
+
+fn explicit_size_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SizeUnit>, D::Error> {
+    SizeUnit::deserialize(d).map(Some)
+}
+
 /// The SVG profile written (SVG Options → SVG Profile).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
@@ -231,6 +279,10 @@ pub struct ExportOptions {
     pub minify: bool,
     /// Omit `width`/`height` so the SVG scales to its container.
     pub responsive: bool,
+    /// Override the document's unit for `width` and `height` (ignored when `responsive`).
+    /// Absent follows the document; explicit `px` writes bare numbers. Null is invalid.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "explicit_size_unit")]
+    pub units: Option<SizeUnit>,
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
     pub outline_text: bool,
     /// Embed the native document (passed to [`export_full`]) in `<metadata>` so VectorCraft
@@ -268,6 +320,7 @@ impl Default for ExportOptions {
             images: ImageMode::Embed,
             minify: false,
             responsive: false,
+            units: None,
             outline_text: false,
             preserve_editing: false,
             metadata: false,
@@ -363,6 +416,10 @@ pub enum SvgError {
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} objects")]
     TooLarge(usize),
+    /// The SVG expands to more objects (the first number) than this machine's memory, or the
+    /// process's memory limit (the second number, in MB), has room to read (#10165).
+    #[error("the SVG expands to more than {0} objects, more than the {1} MB of memory available has room for")]
+    TooLargeForMemory(usize, u64),
     /// The SVG expands to more nested SVG images than the reader takes (a guard against
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} nested SVG images")]
@@ -536,7 +593,7 @@ pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Resu
 pub use glyph::glyph_art;
 pub use import::{
     MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES,
+    MAX_NODES, max_elements,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -715,6 +772,22 @@ mod tests {
         assert_eq!(fmt_num(-0.0001, 3), "0");
         assert_eq!(fmt_num(10.5, 1), "10.5");
         assert_eq!(fmt_num(100.0, 0), "100");
+    }
+
+    #[test]
+    fn tiny_physical_sizes_keep_their_scale() {
+        for unit in [SizeUnit::Pt, SizeUnit::Mm, SizeUnit::Cm, SizeUnit::In] {
+            let (scale, suffix) = unit.per_point();
+            for points in [200.0, 10.0, 3.0, 0.001, 1e-14, 1e-30] {
+                let written = unit.length(points, 1);
+                let value: f64 = written.strip_suffix(suffix).unwrap().parse().unwrap();
+                assert!((value / scale / points - 1.0).abs() < 1e-5, "{points}pt: {written}");
+            }
+        }
+        assert_eq!(SizeUnit::In.length(0.0, 1), "0in");
+        // `px` is written exactly as `fmt_num` does.
+        assert_eq!(SizeUnit::Px.length(3.0, 1), "3");
+        assert_eq!(SizeUnit::Px.length(0.01, 1), "0");
     }
 
     #[test]

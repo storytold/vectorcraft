@@ -15,8 +15,8 @@
 //! that of the vertical or concentric ones.
 //! Escape cancels the drag and puts back the options its keys and modifiers changed.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use crate::guides::{DrawSnap, Leave};
 use crate::shape::{box_params, turned_box};
@@ -163,7 +163,7 @@ impl FamilyTool {
     /// the grids' corner keeps to a diagonal with Shift (an arc's or a grid's square is taken along
     /// the Constrain Angle's axes instead when it turns them, [`Self::command_at`]).
     fn leave(&self, cx: &ToolContext, start: Point, m: Mods) -> Option<Leave> {
-        let turned = vectorcraft_geom::constrain_axes(cx.constrain_angle).is_some();
+        let turned = craft_geom::constrain_axes(cx.constrain_angle).is_some();
         (self.id != "spiral").then(|| Leave::diagonal(start, m.shift && !turned))
     }
 
@@ -281,7 +281,7 @@ impl FamilyTool {
                 let (r, axes) = turned_box(start, p, m, base);
                 let r = r.abs();
                 let (w, h) = (r.width().max(1e-9), r.height().max(1e-9));
-                let rp = vectorcraft_geom::reference_point(vectorcraft_geom::Rect::new(0.0, 0.0, w, h), self.reference.min(8));
+                let rp = craft_geom::reference_point(craft_geom::Rect::new(0.0, 0.0, w, h), self.reference.min(8));
                 let local = Point::new(r.x0 + rp.x, r.y0 + rp.y);
                 let anchor = axes.map_or(local, |a| a * local);
                 let mut params = json!({
@@ -295,7 +295,7 @@ impl FamilyTool {
                     "closed": self.closed,
                     "fillArc": self.fill_arc,
                 });
-                if let Some(rotation) = axes.and_then(|_| vectorcraft_geom::constrain_rotation(base)) {
+                if let Some(rotation) = axes.and_then(|_| craft_geom::constrain_rotation(base)) {
                     params["rotation"] = json!(rotation);
                 }
                 ("shape.arc".into(), params)
@@ -408,7 +408,7 @@ impl Tool for FamilyTool {
             }
             ("rectangularGrid" | "polarGrid", ToolKey::Letter(_)) => match self.grid_skew_key(key) {
                 Some((i, sign)) => {
-                    let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+                    let max = craft_geom::shapes::GRID_SKEW_MAX;
                     self.skew[i] = (self.skew[i] + sign * GRID_SKEW_STEP).clamp(-max, max);
                     true
                 }
@@ -493,19 +493,16 @@ impl Tool for FamilyTool {
             "lengthX" => self.length_x = arc_length(v, self.length_x),
             "lengthY" => self.length_y = arc_length(v, self.length_y),
             "reference" => self.reference = v.as_u64().unwrap_or(self.reference as u64).min(8) as usize,
-            "baseAlong" => {
-                if let Some(s) = v.as_str() {
-                    self.base_along = if s.eq_ignore_ascii_case("y") { "y" } else { "x" };
-                }
-            }
+            "baseAlong" => self.base_along = base_axis(v).unwrap_or(self.base_along),
             "slope" => self.slope = v.as_f64().filter(|n| n.is_finite()).map_or(self.slope, |n| n.clamp(-100.0, 100.0)),
             "fillArc" => self.fill_arc = v.as_bool().unwrap_or(self.fill_arc),
             // Report and persist the decay that shapes::spiral can actually draw.
             "decay" => self.decay = v.as_f64().unwrap_or(self.decay).clamp(5.0, 99.99),
-            "segments" => self.segments = v.as_u64().unwrap_or(10).clamp(2, 1000) as u32,
+            // A count that is not a whole number (a string, a fraction, a negative) keeps the current count.
+            "segments" => self.segments = v.as_u64().map_or(self.segments, |n| n.clamp(2, 1000) as u32),
             "clockwise" => self.clockwise = v.as_bool().unwrap_or(self.clockwise),
-            "rows" | "concentric" => self.rows = v.as_u64().unwrap_or(5).min(999) as u32,
-            "columns" | "radial" => self.columns = v.as_u64().unwrap_or(5).min(999) as u32,
+            "rows" | "concentric" => self.rows = v.as_u64().map_or(self.rows, |n| n.min(999) as u32),
+            "columns" | "radial" => self.columns = v.as_u64().map_or(self.columns, |n| n.min(999) as u32),
             "rowSkew" | "concentricSkew" => self.skew[0] = grid_skew(v, self.skew[0]),
             "columnSkew" | "radialSkew" => self.skew[1] = grid_skew(v, self.skew[1]),
             "frame" => self.frame = v.as_bool().unwrap_or(self.frame),
@@ -519,14 +516,15 @@ impl Tool for FamilyTool {
         // the match above ignores leaves the drag's starting value as it was.
         if let Some(b) = self.before_drag.as_mut() {
             let finite = v.as_f64().is_some_and(f64::is_finite);
+            let whole = v.as_u64().is_some();
             match key {
                 "slope" if finite => b.slope = self.slope,
                 "closed" if v.is_boolean() => b.closed = self.closed,
-                "baseAlong" if v.is_string() => b.base_along = self.base_along,
+                "baseAlong" if base_axis(v).is_some() => b.base_along = self.base_along,
                 "decay" if v.as_f64().is_some() => b.decay = self.decay,
-                "segments" => b.segments = self.segments,
-                "rows" | "concentric" => b.rows = self.rows,
-                "columns" | "radial" => b.columns = self.columns,
+                "segments" if whole => b.segments = self.segments,
+                "rows" | "concentric" if whole => b.rows = self.rows,
+                "columns" | "radial" if whole => b.columns = self.columns,
                 "rowSkew" | "concentricSkew" if finite => b.skew[0] = self.skew[0],
                 "columnSkew" | "radialSkew" if finite => b.skew[1] = self.skew[1],
                 _ => {}
@@ -539,7 +537,7 @@ impl Tool for FamilyTool {
         if self.options().get(key).is_none() {
             return Err(c::unknown(key));
         }
-        let skew = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+        let skew = craft_geom::shapes::GRID_SKEW_MAX;
         match key {
             "lengthX" | "lengthY" => c::number(key, v, 1e-9, 1e6),
             "width" | "height" => c::positive(key, v, 1e6),
@@ -552,6 +550,15 @@ impl Tool for FamilyTool {
             "rowSkew" | "concentricSkew" | "columnSkew" | "radialSkew" => c::number(key, v, -skew, skew),
             _ => c::boolean(key, v),
         }
+    }
+}
+
+/// An arc's base axis from option value `v`: `"x"` or `"y"` in either case, else `None`.
+fn base_axis(v: &Value) -> Option<&'static str> {
+    match v.as_str()? {
+        s if s.eq_ignore_ascii_case("x") => Some("x"),
+        s if s.eq_ignore_ascii_case("y") => Some("y"),
+        _ => None,
     }
 }
 
@@ -569,7 +576,7 @@ fn grid_length(v: &Value, current: f64) -> f64 {
 
 /// A grid divider skew from option value `v`: a finite number within the range, else `current`.
 fn grid_skew(v: &Value, current: f64) -> f64 {
-    let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+    let max = craft_geom::shapes::GRID_SKEW_MAX;
     v.as_f64().filter(|s| s.is_finite()).map_or(current, |s| s.clamp(-max, max))
 }
 
@@ -591,7 +598,7 @@ mod tests {
             assert_eq!(params["decay"], json!(expected));
             // Inspect the actual adjacent radii, not a second copy of the tool's clamp. Decay is per full
             // wind and a segment is a quarter turn, so four segments give the decay.
-            let path = vectorcraft_geom::shapes::spiral(Point::ZERO, 100.0, params["decay"].as_f64().unwrap(), 2, true);
+            let path = craft_geom::shapes::spiral(Point::ZERO, 100.0, params["decay"].as_f64().unwrap(), 2, true);
             let anchors = &path.subpaths[0].anchors;
             let outer = anchors[2].p.distance(Point::ZERO);
             let next = anchors[1].p.distance(Point::ZERO);
@@ -633,8 +640,8 @@ mod tests {
             for clockwise in [false, true] {
                 for segments in [2, 10, 1000] {
                     for radius in [1.0, 100.0, 1e6] {
-                        let previous = vectorcraft_geom::shapes::spiral(Point::ZERO, radius, requested, segments, clockwise);
-                        let normalized = vectorcraft_geom::shapes::spiral(Point::ZERO, radius, t.decay, segments, clockwise);
+                        let previous = craft_geom::shapes::spiral(Point::ZERO, radius, requested, segments, clockwise);
+                        let normalized = craft_geom::shapes::spiral(Point::ZERO, radius, t.decay, segments, clockwise);
                         let old = &previous.subpaths[0].anchors;
                         let new = &normalized.subpaths[0].anchors;
                         assert_eq!(old.len(), new.len());
@@ -1001,6 +1008,83 @@ mod tests {
         t.key(&cx, ToolKey::Escape, Mods::default());
         let o = t.options();
         assert_eq!((o["slope"].clone(), o["closed"].clone(), o["baseAlong"].clone()), (json!(-20.0), json!(false), json!("x")));
+    }
+
+    /// Values that are not whole numbers, as a damaged preferences file can hold them.
+    fn not_whole_numbers() -> [Value; 9] {
+        [json!("12"), json!("NaN"), json!(null), json!(true), json!(-3), json!(2.5), json!(1e300), json!({}), json!([7])]
+    }
+
+    /// A spiral's segments and a grid's dividers keep their current count for a value that is not a
+    /// whole number; a whole number still sets the count within its range.
+    #[test]
+    fn family_tools_keep_their_counts_for_a_value_that_is_not_a_whole_number() {
+        for (id, key, set, high) in [
+            ("spiral", "segments", 23, 1000),
+            ("rectangularGrid", "rows", 7, 999),
+            ("rectangularGrid", "columns", 8, 999),
+            ("polarGrid", "concentric", 7, 999),
+            ("polarGrid", "radial", 8, 999),
+        ] {
+            let mut t = FamilyTool::new(id);
+            t.set_option(key, &json!(set));
+            let before = t.options();
+            for v in not_whole_numbers() {
+                t.set_option(key, &v);
+                assert_eq!(t.options(), before, "{id} {key} {v}");
+            }
+            t.set_option(key, &json!(u64::MAX));
+            assert_eq!(t.options()[key], json!(high), "{id} {key}");
+        }
+        let mut t = FamilyTool::new("spiral");
+        t.set_option("segments", &json!(1));
+        assert_eq!(t.options()["segments"], json!(2));
+    }
+
+    /// The Arc tool keeps its base axis for a value other than x or y.
+    #[test]
+    fn arc_keeps_its_base_axis_for_a_value_other_than_x_or_y() {
+        let mut t = FamilyTool::new("arc");
+        t.set_option("baseAlong", &json!("Y"));
+        for v in [json!("z"), json!(""), json!("xy"), json!(null), json!(1)] {
+            t.set_option("baseAlong", &v);
+            assert_eq!(t.options()["baseAlong"], json!("y"), "{v}");
+        }
+        t.set_option("baseAlong", &json!("X"));
+        assert_eq!(t.options()["baseAlong"], json!("x"));
+    }
+
+    /// A count or base axis the option ignores while a shape is dragged out leaves the drag's
+    /// starting value for Escape.
+    #[test]
+    fn escape_puts_back_the_drag_start_counts_after_an_ignored_value() {
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.smart_guides = false;
+        for (id, keys) in [
+            ("spiral", vec!["segments"]),
+            ("rectangularGrid", vec!["rows", "columns"]),
+            ("polarGrid", vec!["concentric", "radial"]),
+            ("arc", vec!["baseAlong"]),
+        ] {
+            let mut t = FamilyTool::new(id);
+            let start = t.options();
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 10.0, 10.0));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 60.0, 40.0));
+            for k in [ToolKey::Up, ToolKey::Right, ToolKey::Letter('f')] {
+                t.key(&cx, k, Mods::default());
+            }
+            assert_ne!(t.options(), start, "{id}");
+            for k in &keys {
+                for v in not_whole_numbers().into_iter().chain([json!("z")]) {
+                    t.set_option(k, &v);
+                }
+            }
+            t.key(&cx, ToolKey::Escape, Mods::default());
+            assert_eq!(t.options(), start, "{id}");
+        }
     }
 
     /// Alt adjusts the segment count in whole winds while keeping it within 2 to 1000.

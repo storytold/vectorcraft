@@ -30,17 +30,27 @@ fn no_panic(r: Result<Value, vectorcraft_engine::EngineError>) -> Result<Value, 
 
 /// Run one call; returns a failure description or None.
 fn probe(fx: Fixture, id: &str, params: &Value) -> Option<String> {
+    probe_and_compare(fx, id, params, false).0
+}
+
+/// Run one call as [`probe`] does, returning its failure description, and with `compare`, also
+/// `id params [fixture]` when the call changed the session's [`tool_edit_state`], panic or not.
+fn probe_and_compare(fx: Fixture, id: &str, params: &Value, compare: bool) -> (Option<String>, Option<String>) {
     let mut s = fx.session();
+    let before = compare.then(|| tool_edit_state(&s));
     let r = catch_quiet(|| no_panic(s.execute(id, params)));
-    match r {
+    let changed = before.filter(|b| tool_edit_state(&s) != *b).map(|_| format!("{id} {params} [{fx:?}]"));
+    let failure = match r {
         Err(msg) => Some(format!("PANIC {id} {params} [{fx:?}]: {msg}")),
         Ok(_) => {
             if s.in_interaction() {
-                return Some(format!("{id} {params} [{fx:?}]: left an interaction open"));
+                Some(format!("{id} {params} [{fx:?}]: left an interaction open"))
+            } else {
+                check_session(&s).err().map(|e| format!("{id} {params} [{fx:?}]: {e}"))
             }
-            check_session(&s).err().map(|e| format!("{id} {params} [{fx:?}]: {e}"))
         }
-    }
+    };
+    (failure, changed)
 }
 
 #[test]
@@ -93,7 +103,7 @@ fn every_command_without_a_document() {
 }
 
 /// Regression: huge column counts used to panic with `capacity overflow`; in every layout and
-/// order (#681), with huge and negative spacing too.
+/// order (#681), with huge and negative spacing too, and with `indices` and `at`.
 #[test]
 fn artboard_rearrange_huge_columns() {
     for fx in Fixture::ALL {
@@ -105,6 +115,11 @@ fn artboard_rearrange_huge_columns() {
                     assert_eq!(probe(fx, "artboard.rearrange", &p), None);
                 }
             }
+        }
+        // Listed artboards, out of range, and the grid's top-left at the far ends of the plane.
+        for (indices, at) in [(json!([0]), json!([1e308, -1e308])), (json!([0, u64::MAX]), json!([0, 0])), (json!([]), json!([-1e308, 1e308]))] {
+            let p = json!({ "indices": indices, "at": at, "columns": u64::MAX, "spacing": 1e308 });
+            assert_eq!(probe(fx, "artboard.rearrange", &p), None);
         }
     }
 }
@@ -218,31 +233,43 @@ fn junk_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
     cases
 }
 
+/// Every command with every junk case in every fixture: no panic, no interaction left open and no
+/// broken invariant ([`probe`]). In `Single` and `Multi`, every command that runs at once while the
+/// active tool computes an edit on another thread (it does not `waits_for_tool_edit`) also leaves
+/// the documents' revisions and selections, the active document and the current paint as they were
+/// ([`tool_edit_state`]), as `commands_that_do_not_wait_for_a_tool_edit_change_no_document` checks
+/// for the cases that turn each option on and off.
 #[test]
 fn every_command_with_junk_params() {
     let dir = vectorcraft_testkit::TempDir::new("sweep");
     let path = safe_path(&dir);
     let mut failures = vec![];
+    let mut changed = vec![];
     let mut calls = 0usize;
     for fx in Fixture::ALL {
         for c in command_specs() {
+            let compare = matches!(fx, Fixture::Single | Fixture::Multi) && !vectorcraft_engine::waits_for_tool_edit(c.id);
             let cases = junk_cases(c, &path);
             for p in &cases {
                 calls += 1;
-                if let Some(f) = probe(fx, c.id, p) {
-                    failures.push(f);
-                }
+                let (failure, change) = probe_and_compare(fx, c.id, p, compare);
+                failures.extend(failure);
+                changed.extend(change);
             }
         }
     }
     assert!(calls > 5_000, "only {calls} calls");
     failures.sort();
     failures.dedup();
+    changed.sort();
+    changed.dedup_by(|a, b| a.split(' ').next() == b.split(' ').next());
     assert!(
-        failures.is_empty(),
-        "{} failures (of {calls} calls):\n{}",
+        failures.is_empty() && changed.is_empty(),
+        "{} failures (of {calls} calls):\n{}\n{} commands change a document without waiting for a tool edit:\n{}",
         failures.len(),
-        failures.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
+        failures.iter().take(60).cloned().collect::<Vec<_>>().join("\n"),
+        changed.len(),
+        changed.join("\n")
     );
 }
 
@@ -257,10 +284,11 @@ fn tool_edit_state(s: &Session) -> ToolEditState {
     (docs, s.active_index(), s.paint.clone())
 }
 
-/// The params the tool-edit sweep sends `c`: junk params, then each documented key turned on and
-/// off, with a string under a file or folder key replaced by a location inside `path`'s folder.
-fn tool_edit_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
-    let mut cases = junk_cases(c, path);
+/// The params the tool-edit sweep sends `c` beyond its junk cases, which the junk sweep checks:
+/// each documented key turned on and off, with a string under a file or folder key replaced by a
+/// location inside `path`'s folder.
+fn option_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
+    let mut cases = vec![];
     for k in command_param_keys(c) {
         for v in [json!(true), json!(false), json!(1), json!("on")] {
             cases.push(json!({ k.as_str(): safe_value_for_command(c, &k, &v, path) }));
@@ -328,7 +356,7 @@ fn sweep_cases_name_files_only_inside_the_temp_folder() {
             }
         }
         let mut cases = junk_params_for_command(c, &path);
-        cases.extend(tool_edit_cases(c, &path));
+        cases.extend(option_cases(c, &path));
         cases.extend(serializable_cases(c, &path));
         for p in &cases {
             let Some(o) = p.as_object() else { continue };
@@ -350,6 +378,7 @@ const LOCATION_KEYS: &[(&str, Location)] = &[
     ("file", Location::File),
     ("files", Location::File),
     ("diffPath", Location::File),
+    ("xrefPaths", Location::File),
     ("folder", Location::Folder),
     ("dir", Location::Folder),
     ("directory", Location::Folder),
@@ -372,6 +401,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "emptyTextPaths",
     "sortPaths",
     "alterPaths",
+    "compoundPaths",
     "includeLinkedFiles",
     "linksFolder",
 ];
@@ -480,8 +510,9 @@ fn sweep_cases_send_the_file_keys_of_the_command_catalog() {
 /// Every command that runs at once while the active tool computes an edit on another thread (a
 /// Shape Builder merge), rather than applying the edit first (`waits_for_tool_edit`), leaves the
 /// documents' revisions and selections, the active document and the current paint as they were,
-/// with `{}`, junk params and params that turn its options on and off: the edit, computed for the
-/// document as it was, still applies after it.
+/// with params that turn its options on and off ([`option_cases`]; `every_command_with_junk_params`
+/// checks the same with the junk cases): the edit, computed for the document as it was, still
+/// applies after it.
 #[test]
 fn commands_that_do_not_wait_for_a_tool_edit_change_no_document() {
     let dir = vectorcraft_testkit::TempDir::new("sweep");
@@ -489,7 +520,7 @@ fn commands_that_do_not_wait_for_a_tool_edit_change_no_document() {
     let mut failures = vec![];
     for fx in [Fixture::Single, Fixture::Multi] {
         for c in command_specs().iter().filter(|c| !vectorcraft_engine::waits_for_tool_edit(c.id)) {
-            let cases = tool_edit_cases(c, &path);
+            let cases = option_cases(c, &path);
             for p in &cases {
                 let mut s = fx.session();
                 let before = tool_edit_state(&s);
@@ -533,6 +564,8 @@ fn structured_junk() {
         ("addon.select.byLinkStatus", json!({"status": "embedded", "ids": {"a": 1}, "add": [1], "zoom": "yes"})),
         ("addon.select.byLinkStatus", json!({"status": ["modified", "embedded"], "ids": [], "add": true, "zoom": true})),
         ("addon.select.byLinkStatus", json!({"status": [[["linked"]]], "ids": null})),
+        ("addon.select.editPointsOnly", json!({"segmentEnds": "yes"})),
+        ("addon.select.editPointsOnly", json!({"segmentEnds": [true], "ids": [2, u64::MAX]})),
         ("links.relink", json!({"scope": "each", "paths": [{"ids": [2, u64::MAX, -1, "x"], "path": ""}, null, 7, {"path": [1]}]})),
         ("links.relink", json!({"scope": ["all"], "path": "/no/such/file.png", "ids": {"a": 1}})),
         ("links.relink", json!({"scope": "missingInFolder", "path": "", "folder": [], "paths": "x"})),
@@ -635,6 +668,7 @@ fn structured_junk() {
         ("paint.setFill", json!({"color": [1e308, -1e308, 2]})),
         ("paint.setFill", json!({"color": {"c": 200, "m": -1, "y": 0, "k": 1e9}})),
         ("paint.setGradientGeom", json!({"start": [0, 0], "end": [0, 0]})),
+        ("gradient.selectMidpoint", json!({"index": u64::MAX})),
         ("stroke.set", json!({"weight": -5, "dash": [0, 0, 0], "miterLimit": -1})),
         ("stroke.set", json!({"weight": 1e308, "dash": [-1, -2], "dashOffset": 1e308})),
         ("stroke.set", json!({"dash": [1e-12]})),
@@ -648,6 +682,7 @@ fn structured_junk() {
         ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 0, 0], "depth": -1e9, "plane": "left", "copy": true})),
         ("perspective.transform", json!({"matrix": [1, 0, 0, 1, 1e300, 0], "plane": "left"})),
         ("perspective.nudge", json!({"dx": 1e308, "dy": -1e308, "big": true, "copy": true})),
+        ("perspective.nudge", json!({"dx": 1e308, "dy": -1e308, "fine": true})),
         ("perspective.plane.move", json!({"plane": "ground", "offset": 1e308, "objects": "copy"})),
         ("perspective.plane.move", json!({"plane": "left", "by": -1e7, "objects": "move"})),
         ("perspective.plane.move", json!({"plane": "none", "offset": 0})),
@@ -800,6 +835,9 @@ fn structured_junk() {
         ("addon.color.nearestSwatch", json!({"library": "spectrum-gradients", "fill": "x", "ids": [u64::MAX]})),
         ("addon.color.applyNearestSwatch", json!({"library": "web-safe-216", "fill": true, "stroke": true})),
         ("addon.color.applyNearestSwatch", json!({"library": "nope", "ids": "x", "stroke": 3})),
+        ("addon.color.randomFill", json!({"seed": u64::MAX})),
+        ("addon.color.randomFill", json!({"scheme": "gray", "min": f64::MAX, "max": -1e308, "seed": -1, "ids": [u64::MAX]})),
+        ("addon.color.randomFill", json!({"scheme": "tint", "swatch": "[Registration]", "min": 100, "max": 0, "seed": 1e308, "ids": []})),
         ("effect.apply", json!({"effect": "no.such.effect"})),
         ("effect.remove", json!({"index": 99})),
         ("effect.remove", json!({"indices": [0, 99, u64::MAX]})),
@@ -852,6 +890,11 @@ fn structured_junk() {
         ("node.move", json!({"id": 1, "parent": null, "index": 1000})),
         ("layer.setProps", json!({"id": 1, "color": 1000})),
         ("layer.newSublayer", json!({"parent": 2})),
+        ("color.parse", json!({"text": "rgb(1e308 -1e308 1e-400 / 1e308)"})),
+        ("color.parse", json!({"text": "hsl(1e308turn 1e308% -1e308%)"})),
+        ("color.parse", json!({"text": "oklch(1e308 1e308 -1e308rad / -1)"})),
+        ("color.parse", json!({"text": "#\u{1F600}\u{0}\u{FFFF}"})),
+        ("color.parse", json!({"text": "rgb(((((((((((("})),
         ("text.create", json!({"x": 0, "y": 0, "text": "\u{0}\u{FFFF}\u{1F600}", "size": -1})),
         ("text.create", json!({"x": 0, "y": 0, "text": "a", "size": 1e308, "area": {"width": -1, "height": 0}})),
         ("text.setStyle", json!({"size": 0, "leading": -1, "tracking": 1e308})),
@@ -985,12 +1028,20 @@ fn structured_junk() {
         ("addon.arrange.grid", json!({"columns": u64::MAX, "gapX": 1e6, "gapY": -1e6, "centerOnArtboard": true})),
         ("addon.arrange.grid", json!({"layout": "row", "gapX": f64::MAX, "columns": -1})),
         ("addon.arrange.grid", json!({"layout": "column", "gapX": -1e6})),
+        ("addon.arrange.offset", json!({"direction": "column", "gap": -1e6, "order": "position", "reverse": true})),
+        ("addon.arrange.offset", json!({"direction": "diagonal", "gap": f64::MAX, "order": 3, "reverse": "x"})),
         ("addon.arrange.swap", json!({"size": true, "scaleStrokes": true})),
         ("addon.arrange.replace", json!({"fit": "proportional", "keep": true})),
         ("addon.arrange.replace", json!({"fit": "bounds", "scaleStrokes": true})),
         ("addon.arrange.size", json!({"width": 1e6, "height": 0.001, "reference": 8, "scaleStrokes": true})),
         ("addon.arrange.size", json!({"width": 0.001, "proportional": true, "reference": u64::MAX})),
+        ("addon.arrange.match", json!({"size": "both", "rotate": true, "stacking": true, "reference": 8, "scaleStrokes": true})),
+        ("addon.arrange.match", json!({"source": "bottom", "size": "width", "patterns": true})),
+        ("addon.arrange.match", json!({"source": "key", "rotate": true})),
+        ("addon.arrange.match", json!({"source": "nope", "size": 3, "rotate": "x", "reference": u64::MAX})),
         ("addon.arrange.groupOverlapping", json!({"ids": "x", "junk": f64::MAX})),
+        ("addon.arrange.groupRows", json!({"direction": "column"})),
+        ("addon.arrange.groupRows", json!({"direction": "diagonal", "junk": f64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": 0, "max": 100, "seed": u64::MAX})),
         ("addon.arrange.randomizeOpacity", json!({"min": f64::MAX, "max": -1e308, "seed": -1, "ids": [u64::MAX]})),
         ("addon.arrange.randomizeOpacity", json!({"min": 100, "max": 0, "seed": 1e308, "ids": []})),
@@ -999,6 +1050,10 @@ fn structured_junk() {
         ("addon.arrange.sort", json!({"by": "opacity", "apply": "y", "order": "descending", "ids": [u64::MAX]})),
         ("addon.arrange.sort", json!({"by": "x", "apply": "opacity", "distribute": true, "seed": 1e308, "ids": []})),
         ("addon.arrange.sort", json!({"by": "nope", "apply": null, "order": 3, "distribute": "x"})),
+        ("addon.arrange.markBounds", json!({"style": "rectangle", "bounds": "visual", "weight": 1000, "color": "cmyk 0 100 100 0"})),
+        ("addon.arrange.markBounds", json!({"length": 1e6, "weight": 0.01, "color": [0, 0, 1]})),
+        ("addon.arrange.markBounds", json!({"length": f64::MAX, "weight": -1, "color": "#ff000080", "style": 3})),
+        ("addon.arrange.markBounds", json!({"length": 1e-308, "bounds": "nope", "color": {"swatch": 1}})),
         ("addon.pathtools.divideDashes", json!({"dash": 1e-308, "gap": -1e308, "fit": "x"})),
         ("addon.pathtools.divideDashes", json!({"dash": 0.01, "gap": 1e6, "fit": true, "removeGaps": false})),
         ("addon.pathtools.divideDashes", json!({"dash": f64::MAX, "gap": [0], "removeGaps": null})),
@@ -1020,6 +1075,9 @@ fn structured_junk() {
         ("addon.document.symbolsFromLayers", json!({"layers": "x", "replace": 3})),
         ("addon.document.symbolsFromLayers", json!({"layers": [1e308, -1, null, u64::MAX], "replace": true})),
         ("addon.document.symbolsFromLayers", json!({"layers": [], "replace": true})),
+        ("addon.document.floodFillArtboards", json!({"artboards": [1e308, -1, null, u64::MAX], "color": [1e308]})),
+        ("addon.document.floodFillArtboards", json!({"all": true, "artboards": "x", "layer": {"name": 3}})),
+        ("addon.document.floodFillArtboards", json!({"color": {"c": f64::MAX, "m": -1e308, "y": 0, "k": 0}, "layer": "\u{0}"})),
         // Packaging Tools add-on.
         ("addon.packaging.setRole", json!({"role": "cut", "ids": [u64::MAX], "overprint": "no"})),
         ("addon.packaging.setRole", json!({"role": ["crease"], "ids": "all"})),
@@ -1574,8 +1632,8 @@ fn text_commands_with_junk_params_on_inline_graphics() {
 /// transform) with junk rows and columns: never a panic or a broken tree.
 #[test]
 fn gradient_mesh_from_images_with_junk_params() {
+    use craft_geom::Affine;
     use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
-    use vectorcraft_geom::Affine;
     let img = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8 * 50, y as u8 * 90, 7, if x == 2 { 0 } else { 255 }]));
     let mut png = vec![];
     {
