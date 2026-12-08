@@ -403,6 +403,7 @@ fn pdd_files_open_and_place() {
     assert!(open_filters().any(|f| f == photoshop) && place_filters().any(|f| f == photoshop));
     assert!(!export_extensions().contains(&"pdd"), "exports still name their files .psd");
     assert!(format_for_name("x.pdd").is_none() && writable_format(None, Some("x.pdd")).is_err(), "an export to .pdd is refused as before");
+    assert_eq!(writable_format(Some("psd"), Some("x.pdd")).map(|f| f.id), Ok("psd"), "an explicit format writes PSD to any name");
 }
 
 /// An image resource block: `8BIM`, `id`, `name` as a Pascal string padded to an even size, then
