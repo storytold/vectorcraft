@@ -28,9 +28,9 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use craft::ui::value_drag::SliderScale;
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::addons::tangent_circle as tangent_circle_tool;
 use vectorcraft_tools::addons::{anchor_eraser, extend_path, measure_inspect, parametric_shape, slide_anchor, trim};
 
@@ -153,7 +153,7 @@ pub fn menu() -> Vec<Node> {
 }
 
 /// The first direct-selected anchor (path, subpath, anchor) and how many are selected.
-fn first_anchor(app: &VectorcraftApp) -> Option<(vectorcraft_geom::Anchor, usize)> {
+fn first_anchor(app: &VectorcraftApp) -> Option<(craft_geom::Anchor, usize)> {
     let st = app.session.active()?;
     let count = st.selection.anchors.values().map(|a| a.len()).sum();
     let (id, set) = st.selection.anchors.iter().find(|(_, a)| !a.is_empty())?;

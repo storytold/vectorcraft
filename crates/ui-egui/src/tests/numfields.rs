@@ -105,7 +105,7 @@ fn a_press_on_the_canvas_commits_to_the_object_being_edited() {
     let label = fixture.by_label("Width").expect("the Transform panel shows the W field");
     fixture.click(&label).idle(2).key(Key::A, Modifiers::COMMAND).type_text("42").idle(1);
     // A point of the big rectangle away from the small one, where the canvas shows it.
-    let canvas = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(vectorcraft_geom::Point::new(250.0, 200.0));
+    let canvas = app.borrow().canvas_view().expect("the canvas is laid out").to_screen(craft_geom::Point::new(250.0, 200.0));
     fixture.click_at(canvas).idle(3);
 
     let app = app.borrow();

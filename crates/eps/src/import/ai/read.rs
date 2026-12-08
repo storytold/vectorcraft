@@ -123,6 +123,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{AnchorKind, FillRule, PathData};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
 use vectorcraft_color::gradient::Gradient;
 use vectorcraft_color::swatch::Swatch;
@@ -132,7 +133,6 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, Artboard, ColorMode, CustomArrowhead, Dash, Document, FillLayer, ImageBlob, ImageObject, Knockout, LayerColor,
     LineCap, LineJoin, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PatternDef, StrokeLayer, Unit,
 };
-use vectorcraft_geom::{AnchorKind, FillRule, PathData};
 
 use super::super::ate::CANVAS_CENTRE;
 use super::super::graphics::HAIRLINE;

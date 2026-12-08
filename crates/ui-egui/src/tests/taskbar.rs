@@ -9,12 +9,12 @@ use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 use craft::ui::testing::{Fixture, Target};
+use craft_geom::Point;
 use egui::{Key, Modifiers, Pos2, Rect, Ui, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use crate::canvas::task_bar::{Offer, chip_paints, images_with_other_art, offered};
 use crate::dialogs::simplify_slider::StripKind;
@@ -364,7 +364,7 @@ fn set_selection(app: &mut VectorcraftApp, ids: &[u64], anchors: &[u64]) {
 }
 
 /// The path's anchors (its first subpath).
-fn anchors(app: &VectorcraftApp, id: u64) -> Vec<vectorcraft_geom::Anchor> {
+fn anchors(app: &VectorcraftApp, id: u64) -> Vec<craft_geom::Anchor> {
     match kind(app, id) {
         NodeKind::Path { path, .. } => path.subpaths[0].anchors.to_vec(),
         k => panic!("not a path: {k:?}"),
@@ -875,7 +875,7 @@ fn rearrange_app(selected: serde_json::Value) -> VectorcraftApp {
     app
 }
 
-fn artboard_rects(app: &VectorcraftApp) -> Vec<vectorcraft_geom::Rect> {
+fn artboard_rects(app: &VectorcraftApp) -> Vec<craft_geom::Rect> {
     app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect()
 }
 
@@ -1356,7 +1356,7 @@ fn the_shape_properties_popup_keeps_its_corner_dropdown() {
         rig.click_text("Chamfer", false);
     });
     let vectorcraft_doc::LiveShape::Polygon { kinds, .. } = live(&app, polygon) else { panic!("not a polygon") };
-    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == vectorcraft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
+    assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == craft_geom::shapes::CornerKind::Chamfer), "{kinds:?}");
 }
 
 /// A rectangle's Corner menu in the popup sets the kind of all four corners in one undo step while
@@ -1364,7 +1364,7 @@ fn the_shape_properties_popup_keeps_its_corner_dropdown() {
 /// menu sets that corner alone.
 #[test]
 fn the_shape_properties_popup_changes_a_rectangle_corner_type() {
-    use vectorcraft_geom::shapes::CornerKind::{Chamfer, Round};
+    use craft_geom::shapes::CornerKind::{Chamfer, Round};
     let mut app = app();
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
@@ -1420,7 +1420,7 @@ fn on_transform<R>(app: &mut VectorcraftApp, width: f32, f: impl FnOnce(&mut Rig
 /// them, also when the rectangle the panel shows already has it, and leaves a selected polygon as it is.
 #[test]
 fn the_linked_corner_menu_sets_every_selected_rectangle() {
-    use vectorcraft_geom::shapes::CornerKind::{Chamfer, Round};
+    use craft_geom::shapes::CornerKind::{Chamfer, Round};
     let mut app = app();
     app.run("prefs.set", json!({"key": "singleCornerRadius", "value": true})).unwrap();
     let a = id(app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 60, "radius": 8})).unwrap());
@@ -2244,4 +2244,32 @@ fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
     let surface = outlines.iter().find(|o| o.1 != accent).unwrap_or_else(|| panic!("the surface paints its own border: {outlines:?}"));
     assert_eq!(edged.0, surface.0, "the accent outline lies on the surface's own border");
+}
+
+/// The Contextual Task Bar's Shape Properties popover anchors to its Shape Properties button rather than opening
+/// on the left side of the window.
+#[test]
+fn the_task_bar_shape_properties_popover_anchors_to_its_button() {
+    let mut app = app();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    let rect = id(app.run("shape.rectangle", json!({"x": 240, "y": 120, "width": 120, "height": 80, "radius": 10})).unwrap());
+    select(&mut app, &[rect]);
+    on_canvas(&mut app, |rig| {
+        let button = rig.target("Shape Properties").expect("Shape Properties button");
+        assert!(button.rect.left() > 100.0, "taskbar button {:?} sits past the left edge", button.rect);
+        rig.click("Shape Properties");
+        let headings = rig.painted("Rectangle Properties:");
+        assert_eq!(headings.len(), 1, "Rectangle Properties heading appears once: {headings:?}");
+        let heading = headings[0];
+        assert!(
+            heading.bottom() <= button.rect.top() + 2.0 || heading.top() >= button.rect.bottom() - 2.0,
+            "popover {heading:?} opens above or below {:?}",
+            button.rect
+        );
+        assert!(
+            (heading.center().x - button.rect.center().x).abs() < 200.0 && heading.left() > 40.0,
+            "popover {heading:?} anchors horizontally near {:?}, not on the left side",
+            button.rect
+        );
+    });
 }

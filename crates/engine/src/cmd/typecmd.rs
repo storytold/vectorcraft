@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, RubyAlign, RubyPosition, RubySpan, TextObject,
 };
-use vectorcraft_geom::{Affine, PathData, Vec2};
 
 use super::edit::selected_roots;
 use super::pathops::{length_given, number_given, shape_node};
@@ -393,8 +393,8 @@ pub(crate) fn refresh_bounds_for_first_frame(t: &mut TextObject) {
 
 /// The text-space bounds of area type's frame, when Auto Size can fit it: a rectangle (one
 /// subpath, as large as its bounds) of horizontal type in one row, with some height.
-fn auto_height_frame(t: &TextObject) -> Option<vectorcraft_geom::Rect> {
-    use vectorcraft_geom::Shape;
+fn auto_height_frame(t: &TextObject) -> Option<craft_geom::Rect> {
+    use craft_geom::Shape;
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return None };
     if t.area.fit != vectorcraft_doc::AreaFit::AutoHeight || t.vertical || t.area.rows > 1 || frame.subpaths.len() != 1 {
         return None;
@@ -418,7 +418,7 @@ thread_local! {
 /// the inset), so the frame's height follows the text. Text in several columns gets the least
 /// height (to 0.01 pt) at which it fits. True when the frame changed.
 fn auto_height(t: &mut TextObject) -> bool {
-    use vectorcraft_geom::Shape;
+    use craft_geom::Shape;
     let Some(b) = auto_height_frame(t) else { return false };
     let db = vectorcraft_text::FontDb::global();
     // Lay out in a frame as tall as the canvas allows: everything the width lets through flows.
@@ -429,7 +429,7 @@ fn auto_height(t: &mut TextObject) -> bool {
     let mut probe = t.clone();
     let with_size = |probe: &mut TextObject, w: f64, h: f64| {
         if let vectorcraft_doc::TextKind::Area { frame } = &mut probe.kind {
-            *frame = PathData::from_bezpath(&vectorcraft_geom::Rect::new(b.x0, b.y0, b.x0 + w, b.y0 + h).to_path(0.1));
+            *frame = PathData::from_bezpath(&craft_geom::Rect::new(b.x0, b.y0, b.x0 + w, b.y0 + h).to_path(0.1));
         }
     };
     // Columns: all the text in one column as wide as each of them is surely tall enough.
@@ -1198,7 +1198,7 @@ pub(crate) fn area_text(n: Option<&Node>) -> Option<&TextObject> {
 
 /// The width and height of area type's frame in points, along the type's own axes, and the frame's
 /// bounds in text space.
-fn area_size(t: &TextObject) -> Option<(f64, f64, vectorcraft_geom::Rect)> {
+fn area_size(t: &TextObject) -> Option<(f64, f64, craft_geom::Rect)> {
     let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { return None };
     let b = frame.bounds()?;
     let [a, bb, c, d, _, _] = t.xf.as_coeffs();
@@ -1464,23 +1464,6 @@ fn reshape_area(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
-pub(super) fn convert_path_anchor(
-    s: &mut Session,
-    id: NodeId,
-    si: usize,
-    ai: usize,
-    convert: impl FnOnce(&mut vectorcraft_geom::SubPath) -> Result<()>,
-) -> Result<Value> {
-    edit_type_path(s, "path.convertAnchor", "Convert Anchor Point", id, |t| {
-        let mut path = t.type_path().ok_or_else(|| bad("path.convertAnchor", "not type on a path"))?;
-        let subpath = path.subpaths.get_mut(si).ok_or_else(|| bad("path.convertAnchor", "no such subpath"))?;
-        let before = subpath.anchors.get(ai).copied();
-        convert(subpath)?;
-        let anchor = *subpath.anchors.get(ai).ok_or_else(|| bad("path.convertAnchor", "no such anchor"))?;
-        Ok(before == Some(anchor) || t.replace_path_anchor((si, ai), anchor))
-    })
-}
-
 fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.reshapePath";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -1491,7 +1474,26 @@ fn reshape_path(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "missing anchors [[subpath, anchor]…]"));
     }
     let d = Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
-    edit_type_path(s, C, "Reshape Type Path", id, |t| Ok(t.move_path_anchors(&refs, d)))
+    let node = s.doc()?.doc.node(id);
+    let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
+    if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
+        return Err(bad(C, "not type on a path outside perspective"));
+    }
+    // Anchors moved by no distance are no undo step.
+    edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
+        let before = t.kind.clone();
+        let within = |t: &TextObject| {
+            t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
+        };
+        if !(t.move_path_anchors(&refs, d) && within(t)) {
+            t.kind = before;
+            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
+        }
+        refresh_bounds(t);
+        Ok(((), false))
+    })?;
+    ok()
 }
 
 fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1500,31 +1502,27 @@ fn set_path_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let si = super::draw2::usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
     let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
-    let pos = vectorcraft_geom::Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
+    let pos = craft_geom::Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
     let independent = switch_or(p, "independent", false, C)?;
     let symmetric = switch_or(p, "symmetric", false, C)?;
     if symmetric && independent {
         return Err(bad(C, "`independent` and `symmetric` cannot both be true"));
     }
-    edit_type_path(s, C, "Reshape Type Path", id, |t| Ok(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric)))
-}
-
-fn edit_type_path(s: &mut Session, cmd: &str, label: &str, id: NodeId, edit: impl FnOnce(&mut TextObject) -> Result<bool>) -> Result<Value> {
     let node = s.doc()?.doc.node(id);
     let on_path = matches!(node.map(|n| &n.kind), Some(NodeKind::Text(t)) if matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. }));
     if !on_path || node.is_some_and(|n| n.extras().perspective.is_some()) {
-        return Err(bad(cmd, "not type on a path outside perspective"));
+        return Err(bad(C, "not type on a path outside perspective"));
     }
-    // Edits that leave the baseline as it was do not create an undo step.
-    edit_if_nodes_changed(s, label, &[id], |doc| {
+    // A handle moved to where it is is no undo step.
+    edit_if_nodes_changed(s, "Reshape Type Path", &[id], |doc| {
         let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
         let before = t.kind.clone();
         let within = |t: &TextObject| {
             t.type_path().and_then(|p| p.bounds()).is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= crate::MAX_COORD))
         };
-        if !(edit(t)? && within(t)) {
+        if !(t.set_path_handle_with_symmetry((si, ai), out, pos, independent, symmetric) && within(t)) {
             t.kind = before;
-            return Err(bad(cmd, "no such path anchor, or the path would reach past the canvas"));
+            return Err(bad(C, "no such path anchor, or the path would reach past the canvas"));
         }
         refresh_bounds(t);
         Ok(((), false))

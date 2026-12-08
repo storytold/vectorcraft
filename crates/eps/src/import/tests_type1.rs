@@ -159,7 +159,7 @@ fn type_in_fonts_that_arent_available_is_named_in_a_warning() {
 
 /// The glyphs of type laid out in the document's fonts: each one's outline (text space) and origin,
 /// and whether a font the file carries draws it.
-fn laid_out(t: &TextObject) -> Vec<(vectorcraft_geom::Rect, f64, bool)> {
+fn laid_out(t: &TextObject) -> Vec<(craft_geom::Rect, f64, bool)> {
     use kurbo::Shape;
     let db = vectorcraft_text::FontDb::global();
     vectorcraft_text::layout(db, t).glyphs.iter().map(|g| (g.outline.bounding_box(), g.origin.x, db.is_file_font(g.font_id))).collect()

@@ -5,11 +5,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use vectorcraft_doc::{Artboard, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
@@ -135,6 +135,27 @@ pub(super) fn add_note(notes: &mut Vec<Note>, note: Note) {
     }
 }
 
+/// Whether `\` separates folders in a path: on Windows and on the web, where paths may come from
+/// Windows. On other platforms `\` is a character of a file name.
+const BACKSLASH_SEPARATES: bool = cfg!(any(windows, target_arch = "wasm32"));
+
+/// The length of `path`'s folder part, its last separator included.
+fn dir_len(path: &str, backslash: bool) -> usize {
+    let at = if backslash { path.rfind(['/', '\\']) } else { path.rfind('/') };
+    at.map_or(0, |i| i + 1)
+}
+
+#[cfg(test)]
+mod dir_tests {
+    #[test]
+    fn a_backslash_is_part_of_a_file_name_where_it_does_not_separate_folders() {
+        assert_eq!(super::dir_len("out/a\\b.svg", false), 4, "the file a\\b.svg is in out/");
+        assert_eq!(super::dir_len("a\\b.svg", false), 0);
+        assert_eq!(super::dir_len("out\\a\\b.svg", true), 6);
+        assert_eq!(super::dir_len("b.svg", true), 0);
+    }
+}
+
 impl Encoded {
     pub(super) fn one(bytes: Vec<u8>) -> Self {
         Self { files: vec![(None, bytes)], ..Self::default() }
@@ -180,7 +201,7 @@ impl Encoded {
     /// under their own names, then the image maps as `{image stem}.html` or `.map`.
     pub fn named<'a>(&'a self, doc: &Document, path: &str) -> Vec<(String, Cow<'a, [u8]>)> {
         // Siblings keep the path's own separators (this runs on every platform and on the web).
-        let dir = &path[..path.rfind(['/', '\\']).map_or(0, |i| i + 1)];
+        let dir = &path[..dir_len(path, BACKSLASH_SEPARATES)];
         let sibling = |name: &str| format!("{dir}{name}");
         let mut out: Vec<(String, Cow<[u8]>)> = match self.files.as_slice() {
             [(_, bytes)] => vec![(path.to_string(), Cow::Borrowed(bytes.as_slice()))],
@@ -1073,7 +1094,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
     }
     // Formats that draw type: missing fonts come out in the fallback font (PDF and SVG say so
     // themselves: SVG only when it outlines or embeds fonts).
-    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "hpgl" | "cmx"))
+    if (f.raster || matches!(f.id, "eps" | "emf" | "wmf" | "pict" | "hpgl" | "cmx"))
         && let Some(w) = crate::cmd::fonts::substitution_warning(doc)
     {
         enc.warnings.push(w);
@@ -1114,7 +1135,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
-    let use_artboards = if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "emf" | "wmf" | "hpgl" | "cmx") { use_artboards(C, p)? } else { None };
+    let use_artboards =
+        if f.raster || matches!(f.id, "pdf" | "ai" | "dxf" | "dwg" | "emf" | "wmf" | "pict" | "hpgl" | "cmx") { use_artboards(C, p)? } else { None };
     // `rect`: that area of the page, as if it were the only artboard (the document is not changed).
     if let Some(rect) = page_rect(f, p)? {
         let mut q = super::export::without_artboards(p);
@@ -1154,11 +1176,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
         }
         "txt" => super::text::encode(doc, p)?,
         "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz").map_err(|e| bad(C, e)),
-        "dxf" => return super::dxf::encode(doc, p, use_artboards),
+        "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),
         // EPS reads its own `useArtboards` (the art's bounds unless asked).
         "eps" => return super::eps::encode(doc, p),
         "emf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Emf),
         "wmf" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Wmf),
+        "pict" => return super::metafile::encode(doc, p, use_artboards, vectorcraft_metafile::Kind::Pict),
         "hpgl" => return super::hpgl::encode(doc, p, use_artboards),
         "cmx" => return super::cmx::encode(doc, f, p, use_artboards),
         "ai" => return super::save::encode_ai(C, f, doc, p),

@@ -1660,6 +1660,102 @@ fn retraced_plugin_is_the_same_object_as_its_collection_handle() {
 }
 
 #[test]
+fn retrace_keeps_the_tracing_note_and_tags() {
+    let base = folder("retrace-attributes");
+    let (mut s, _) = session(&base, false);
+    let out = log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(); p.note = 'keep me'; var tags = p.tags, t = tags.add(); t.name = 'job'; t.value = '42';\
+         p.tracing.tracingOptions.threshold = 90; vc.log(p.note); vc.log(p.tags.length); vc.log(p.tags[0].name + '=' + p.tags[0].value);\
+         vc.log(tags.length); vc.log(t.value); vc.log(t === p.tags[0]); vc.log(tags === p.tags);",
+    );
+    assert_eq!(out, [json!("keep me"), json!(1), json!("job=42"), json!(1), json!("42"), json!(true), json!(true)]);
+    // Image Trace › Make on the tracing keeps them too.
+    let id = traces(&s)[0];
+    let r = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"threshold": 100}})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let d = &s.active().unwrap().doc;
+    let attrs = d.node(id).and_then(|n| n.extras().attrs.as_deref().cloned()).unwrap_or_default();
+    assert_eq!(attrs.note, "keep me");
+    let tags: Vec<(&str, &str)> = attrs.tags.iter().map(|t| (t.name.as_str(), t.value.as_str())).collect();
+    assert_eq!(tags, [("job", "42")]);
+    let r = s.execute("imageTrace.makeAndExpand", &json!({"id": id.0})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let d = &s.active().unwrap().doc;
+    let group = d.node(id).unwrap();
+    assert!(matches!(group.kind, NodeKind::Group { .. }));
+    let attrs = group.extras().attrs.as_deref().cloned().unwrap_or_default();
+    assert_eq!(attrs.note, "keep me");
+    let tags: Vec<(&str, &str)> = attrs.tags.iter().map(|t| (t.name.as_str(), t.value.as_str())).collect();
+    assert_eq!(tags, [("job", "42")]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Tracing again moves the tracing's attributes to the new tracing: it copies them once, when it
+/// reads the tracing out of the document, and not again for the new object.
+#[test]
+fn retrace_copies_the_tracing_attributes_once() {
+    let base = folder("retrace-attribute-copies");
+    let (mut s, _) = session(&base, false);
+    log(
+        &mut s,
+        &base,
+        "var p = app.activeDocument.rasterItems[0].trace(); p.note = 'keep me'; var t = p.tags.add(); t.name = 'job'; t.value = '42';",
+    );
+    let id = traces(&s)[0];
+    let before = vectorcraft_doc::attribute_copies();
+    let r = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"threshold": 100}})).unwrap();
+    assert_eq!(vectorcraft_doc::attribute_copies() - before, 1, "copies of the attributes");
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let note = s.active().unwrap().doc.node(id).and_then(|n| n.extras().attrs.as_deref().map(|a| a.note.clone()));
+    assert_eq!(note.as_deref(), Some("keep me"));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `pathItems.removeAll()` and `textFrames.removeAll()` refuse to leave an image at the bottom of an
+/// ordinary group named as a tracing, before the document changes.
+#[test]
+fn path_and_type_remove_all_cannot_leave_an_image_first_in_a_group_named_as_a_tracing() {
+    let setup = |bottom: &str| {
+        format!(
+            "var d = app.activeDocument; d.selection = [{bottom}]; vc.run('object.group');\
+             var g = d.pageItems[0]; g.name = 'Image Trace'; d.rasterItems[0].move(g, ElementPlacement.PLACEATBEGINNING);"
+        )
+    };
+    for (name, bottom, list) in [
+        ("remove-all-trace-name-paths", "d.pathItems.rectangle(10, 10, 20, 20)", "pathItems"),
+        // `edit.clear` also deletes the compound path its members leave empty.
+        (
+            "remove-all-trace-name-compound",
+            "(function () { d.selection = [d.pathItems.rectangle(10, 10, 20, 20), d.pathItems.rectangle(40, 40, 5, 5)];\
+             vc.run('object.compoundPath.make'); return d.pageItems[0]; })()",
+            "pathItems",
+        ),
+        ("remove-all-trace-name-type", "d.textFrames.pointText([10, 10])", "textFrames"),
+    ] {
+        let base = folder(name);
+        let (mut s, _) = session(&base, false);
+        log(&mut s, &base, &setup(bottom));
+        let before = vectorcraft_format::save(&s.active().unwrap().doc, false);
+        let steps = undo_steps(&s);
+        let out = log(
+            &mut s,
+            &base,
+            &format!(
+                "var d = app.activeDocument, m = ''; try {{ d.{list}.removeAll(); }} catch (e) {{ m = e.message; }}\
+                 vc.log(m); vc.log(d.pageItems[0].typename);"
+            ),
+        );
+        assert_eq!(out, [json!("Only Image Trace can make a tracing"), json!("GroupItem")], "{list}");
+        assert!(traces(&s).is_empty(), "{list}");
+        assert_eq!(vectorcraft_format::save(&s.active().unwrap().doc, false), before, "{list}");
+        assert_eq!(undo_steps(&s), steps, "{list}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[test]
 fn loading_the_same_preset_in_bracket_form_does_not_trace_again() {
     let base = folder("retrace-bracket-preset");
     // Silhouettes then [Default] leaves the tracing with the stored name `[Default]`.

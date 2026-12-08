@@ -399,7 +399,7 @@ fn ruler_origin_round_trips_without_moving_art() {
     let art = format!("{:?}", s.active().unwrap().doc.layers);
     let out = log(&mut s, "var d = app.activeDocument; vc.log(d.rulerOrigin); d.rulerOrigin = [50, 60]; vc.log(d.rulerOrigin);");
     assert_eq!(out, vec![json!([0, 300]), json!([50, 60])]);
-    assert_eq!(s.active().unwrap().doc.ruler_origin_for(0), vectorcraft_geom::Point::new(50.0, 240.0));
+    assert_eq!(s.active().unwrap().doc.ruler_origin_for(0), craft_geom::Point::new(50.0, 240.0));
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), art);
     assert!(s.active().unwrap().doc.node(a).is_some());
     let steps = undo_steps(&s);
@@ -410,14 +410,7 @@ fn ruler_origin_round_trips_without_moving_art() {
 
 /// A window on the document of [`doc`] that shows 300 × 200 pt around (200, 150) at 200%.
 fn window() -> WindowView {
-    WindowView {
-        center: vectorcraft_geom::Point::new(200.0, 150.0),
-        zoom: 2.0,
-        zoom_baseline: 1.0,
-        rotation: 0.0,
-        size: [600.0, 400.0],
-        screen_mode: 0,
-    }
+    WindowView { center: craft_geom::Point::new(200.0, 150.0), zoom: 2.0, zoom_baseline: 1.0, rotation: 0.0, size: [600.0, 400.0], screen_mode: 0 }
 }
 
 /// Shows the active document in the window `v`.
@@ -509,22 +502,22 @@ fn setting_the_zoom_changes_the_view_without_an_undo_step() {
 #[test]
 fn view_centers_stay_inside_the_canvas_after_coordinate_conversion() {
     let (mut s, ..) = doc();
-    let origin = vectorcraft_geom::Point::new(3.0e6, 3.0e6);
+    let origin = craft_geom::Point::new(3.0e6, 3.0e6);
     s.edit("Move Artboard", |d, _| {
-        d.artboards[0].rect = vectorcraft_geom::Rect::from_origin_size(origin, (400.0, 300.0));
+        d.artboards[0].rect = craft_geom::Rect::from_origin_size(origin, (400.0, 300.0));
         Ok(())
     })
     .unwrap();
     show(&mut s, window());
     let steps = undo_steps(&s);
     for coordinates in ["ARTBOARDCOORDINATESYSTEM", "DOCUMENTCOORDINATESYSTEM"] {
-        let script_point = |p: vectorcraft_geom::Point| {
+        let script_point = |p: craft_geom::Point| {
             let y = if coordinates == "ARTBOARDCOORDINATESYSTEM" { p.y - origin.y } else { origin.y + 300.0 - p.y };
             [p.x - origin.x, y]
         };
         for bound in [-MAX_COORD, MAX_COORD] {
             for horizontal in [false, true] {
-                let point = |n| if horizontal { vectorcraft_geom::Point::new(n, 0.0) } else { vectorcraft_geom::Point::new(0.0, n) };
+                let point = |n| if horizontal { craft_geom::Point::new(n, 0.0) } else { craft_geom::Point::new(0.0, n) };
                 let before = shown(&s);
                 let [x, y] = script_point(point(bound + bound.signum()));
                 let source = format!(
@@ -2804,6 +2797,11 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
     s.execute("select.none", &json!({})).unwrap();
     let before = format!("{:?}", s.active().unwrap().doc.layers);
     let steps = undo_steps(&s);
+    // The lengths are read inside the run, after the refusal is caught, so a delete that ran before
+    // the refusal shows here even though a failed run would put the tree back.
+    let lengths = "vc.log([d.pageItems.length, d.layers[0].pageItems.length, d.groupItems.length, d.groupItems.length && d.groupItems[0].pageItems.length, \
+                   d.compoundPathItems.length]);";
+    let counts = log(&mut s, &format!("var d = app.activeDocument; {lengths}"));
     for scope in [
         "app.activeDocument.layers[0].pageItems",
         "app.activeDocument.layers[0].groupItems",
@@ -2815,9 +2813,13 @@ fn scoped_remove_all_refuses_art_on_a_locked_artboard() {
         "app.activeDocument.groupItems.getByName('locked').pathItems",
         "app.activeDocument.compoundPathItems[0].pathItems",
     ] {
-        // The error is caught, so the run keeps whatever `removeAll()` did before it threw.
-        let out = log(&mut s, &format!("var m = ''; try {{ {scope}.removeAll(); }} catch (e) {{ m = e.message; }} vc.log(m);"));
-        assert!(out[0].as_str().is_some_and(|m| m.contains("cannot delete objects on a locked artboard")), "{scope}: {out:?}");
+        let out = log(
+            &mut s,
+            &format!("var d = app.activeDocument; try {{ {scope}.removeAll(); vc.log('ok'); }} catch (e) {{ vc.log(e.message); }} {lengths}"),
+        );
+        let err = out[0].as_str().unwrap_or_default();
+        assert!(err.contains("cannot delete objects on a locked artboard"), "{scope}: {err}");
+        assert_eq!(out[1..], counts[..], "{scope}: nothing is deleted before the refusal");
         assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "{scope}");
         assert_eq!(undo_steps(&s), steps, "{scope}");
         let doc = &s.active().unwrap().doc;
@@ -5188,6 +5190,38 @@ fn a_new_documents_chosen_artboard_is_reported_after_an_insert_before_it() {
     assert_eq!(r["log"], json!([1]));
     let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
     assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// Without a chosen artboard, an artboard inserted before the default active one moves it to the
+/// next index, in an open document and in one the run makes, and the report gives that index.
+#[test]
+fn inserting_before_the_default_active_artboard_keeps_it() {
+    let (mut s, _, _) = doc();
+    let first = s.active().unwrap().doc.artboards[0].id;
+    let r = run(&mut s, "var A = app.activeDocument.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());").unwrap();
+    assert_eq!(r["log"], json!([1]));
+    assert_eq!(r["activeArtboards"], json!([{"document": 0, "artboard": 1}]));
+    assert_eq!(s.active().unwrap().active_artboard, Some(first));
+    let r = run(&mut s, "var d = app.documents.add(); var A = d.artboards; A.insert([800, 300, 900, 100], 0); vc.log(A.getActiveArtboardIndex());")
+        .unwrap();
+    assert_eq!(r["log"], json!([1]));
+    let list = r["activeArtboards"].as_array().cloned().unwrap_or_default();
+    assert!(list.iter().any(|e| e["artboard"] == json!(1)), "{r}");
+}
+
+/// After the chosen artboard is removed, the artboard active in its place stays active when one is
+/// inserted before it.
+#[test]
+fn inserting_before_the_fallback_after_the_chosen_artboard_is_removed_keeps_it() {
+    let (mut s, _, _) = doc();
+    let r = run(
+        &mut s,
+        "var A = app.activeDocument.artboards; A.add([800, 300, 900, 100]); A.setActiveArtboardIndex(1); A.remove(1);\
+         var was = A[A.getActiveArtboardIndex()].name; A.insert([1000, 300, 1100, 100], 0);\
+         vc.log(A[A.getActiveArtboardIndex()].name == was);",
+    )
+    .unwrap();
+    assert_eq!(r["log"], json!([true]), "{r}");
 }
 
 /// `artboards.insert` gives nothing back; `artboards.add` gives the new artboard.

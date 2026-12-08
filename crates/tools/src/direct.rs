@@ -61,10 +61,10 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use craft_geom::{Anchor, PathData, PathSeg, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
-use vectorcraft_geom::{Anchor, PathData, PathSeg, Point, Rect, Vec2};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -543,7 +543,7 @@ fn hit_spine_handle(cx: &ToolContext, sel: (NodeId, usize), p: Point, tol: f64) 
 }
 
 /// Anchor `sel.1` of blend `sel.0`'s spine.
-fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<vectorcraft_geom::Anchor> {
+fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<craft_geom::Anchor> {
     spine_path(cx, id)?.subpaths.first()?.anchors.get(ai).copied()
 }
 
@@ -551,7 +551,7 @@ fn spine_anchor(cx: &ToolContext, (id, ai): (NodeId, usize)) -> Option<vectorcra
 /// `symmetric`: the opposite handle mirrors the dragged one ([`DirectSelectionTool::mirrors`]).
 fn drag_spine_handle(cx: &ToolContext, ev: &PointerEvent, (id, anchor, out): (NodeId, usize, bool), p: Point, symmetric: bool) -> Vec<Action> {
     let q = if symmetric && ev.mods.shift {
-        spine_anchor(cx, (id, anchor)).map_or(p, |a| a.p + vectorcraft_geom::constrain_angle_from(p - a.p, 45.0, cx.constrain_angle))
+        spine_anchor(cx, (id, anchor)).map_or(p, |a| a.p + craft_geom::constrain_angle_from(p - a.p, 45.0, cx.constrain_angle))
     } else {
         p
     };
@@ -714,7 +714,7 @@ pub fn over_selected_part(cx: &ToolContext, p: Point) -> bool {
 /// their control bounds, topmost first across the whole document: the order [`hit_anchor`] tries
 /// them in. The list is made once per document state and selection; a hover measures only the
 /// paths whose bounds it is near.
-fn selected_part_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, vectorcraft_geom::Rect)]> {
+fn selected_part_boxes(cx: &ToolContext) -> std::sync::Arc<[(NodeId, craft_geom::Rect)]> {
     crate::select::selected_part_boxes(cx, || {
         let editable = cx.doc.editable();
         let mut v = vec![];
@@ -766,21 +766,6 @@ fn nearest_anchor(pd: &PathData, p: Point, tol: f64, picked: Option<&BTreeSet<An
         .map(|(si, ai, a)| (si, ai, a.p))
         .filter(|(.., a)| a.distance(p) <= tol)
         .min_by(|x, y| x.2.distance(p).total_cmp(&y.2.distance(p)).then_with(|| unpicked(x.0, x.1).cmp(&unpicked(y.0, y.1))))
-}
-
-/// Only a selected type path offers its baseline anchors to the drawing tools.
-pub(crate) fn selected_type_path_anchor(cx: &ToolContext, p: Point) -> Option<(NodeId, usize, usize, Point)> {
-    cx.selection
-        .objects
-        .iter()
-        .filter(|&&id| cx.doc.is_editable(id))
-        .filter_map(|&id| {
-            let node = cx.doc.node(id).filter(|n| is_path_type(n))?;
-            let path = editable_path(node)?;
-            let (si, ai, at) = nearest_anchor(&path, p, cx.point_tol(), cx.selection.partial(id))?;
-            Some((id, si, ai, at))
-        })
-        .max_by_key(|(id, ..)| cx.doc.index_path(*id))
 }
 
 /// An edge of an area type frame under `p`, topmost first: (text, the edge's two anchors).
@@ -840,26 +825,33 @@ fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
         if !cx.doc.node(id).is_some_and(is_path_type) {
             continue;
         }
-        draw_type_path_handles(&mut out, cx, id, a.p, [a.h_in, a.h_out]);
+        draw_type_path_handles(&mut out, cx.doc.layer_color(id), a.p, [a.h_in, a.h_out]);
     }
     out
 }
 
-/// Show the handle at the anchor actually being edited, even with multiple anchors selected.
-pub(crate) fn active_type_path_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, si: usize, ai: usize) {
-    let Some(path) = cx.doc.node(id).filter(|n| is_path_type(n)).and_then(handle_path) else { return };
-    let Some(subpath) = path.subpaths.get(si) else { return };
-    let Some(anchor) = subpath.anchors.get(ai) else { return };
-    let handles = [(false, anchor.h_in), (true, anchor.h_out)].into_iter().filter_map(|(out, at)| subpath.has_segment(ai, out).then_some(at));
-    draw_type_path_handles(out, cx, id, anchor.p, handles);
-}
-
-fn draw_type_path_handles(out: &mut Vec<Overlay>, cx: &ToolContext, id: NodeId, at: Point, handles: impl IntoIterator<Item = Point>) {
-    let color = cx.doc.layer_color(id);
-    for handle in handles.into_iter().filter(|p| p.distance(at) > 1e-6) {
+pub(crate) fn draw_type_path_handles(out: &mut Vec<Overlay>, color: [u8; 3], at: Point, handles: impl IntoIterator<Item = Point>) {
+    for handle in handles.into_iter().filter(|h| h.distance(at) > 1e-6) {
         out.push(Overlay::Line { a: at, b: handle, color, dashed: false });
         out.push(Overlay::Handle { p: handle, color });
     }
+}
+
+/// The anchors and direction handles of selected, editable type on a path's path, for the tools
+/// that edit them besides Direct Selection (the Anchor Point, Add and Delete Anchor Point tools and
+/// the Pen, #10862): the canvas draws only a path's own.
+pub(crate) fn type_path_overlays(cx: &ToolContext) -> Vec<Overlay> {
+    let editable = cx.doc.editable();
+    let mut out = vec![];
+    for &id in &cx.selection.objects {
+        let Some(path) = cx.doc.node(id).filter(|n| is_path_type(n) && editable(id)).and_then(editable_path) else { continue };
+        let color = cx.doc.layer_color(id);
+        out.extend(path.anchors().map(|(_, _, a)| Overlay::Anchor { p: a.p, color, filled: false, size: 5.0 }));
+    }
+    if !out.is_empty() {
+        out.extend(type_path_handles(cx));
+    }
+    out
 }
 
 /// The end of a shown direction handle ([`handle_anchors`]) nearest to `p` within `tol`, and
@@ -897,10 +889,10 @@ fn anchors_json(v: &[AnchorRef]) -> Value {
 fn crossed_segments(path: &PathData, r: Rect) -> Vec<AnchorRef> {
     let (x0, x1, y0, y1) = (r.min_x(), r.max_x(), r.min_y(), r.max_y());
     let edges = [
-        vectorcraft_geom::Line::new((r.x0, r.y0), (r.x1, r.y0)),
-        vectorcraft_geom::Line::new((r.x1, r.y0), (r.x1, r.y1)),
-        vectorcraft_geom::Line::new((r.x1, r.y1), (r.x0, r.y1)),
-        vectorcraft_geom::Line::new((r.x0, r.y1), (r.x0, r.y0)),
+        craft_geom::Line::new((r.x0, r.y0), (r.x1, r.y0)),
+        craft_geom::Line::new((r.x1, r.y0), (r.x1, r.y1)),
+        craft_geom::Line::new((r.x1, r.y1), (r.x0, r.y1)),
+        craft_geom::Line::new((r.x0, r.y1), (r.x0, r.y0)),
     ];
     let degenerate = |x: Rect| x.width() == 0.0 || x.height() == 0.0;
     let mut out = vec![];
@@ -921,11 +913,11 @@ fn crossed_segments(path: &PathData, r: Rect) -> Vec<AnchorRef> {
                 continue;
             }
             let piece = if line {
-                PathSeg::Line(vectorcraft_geom::Line::new(a.p, b.p))
+                PathSeg::Line(craft_geom::Line::new(a.p, b.p))
             } else {
-                PathSeg::Cubic(vectorcraft_geom::CubicBez::new(a.p, a.h_out, b.h_in, b.p))
+                PathSeg::Cubic(craft_geom::CubicBez::new(a.p, a.h_out, b.h_in, b.p))
             };
-            let bounds = vectorcraft_geom::path::segment_bounds(piece);
+            let bounds = craft_geom::path::segment_bounds(piece);
             if bounds.intersect(r).area() <= 0.0 && !degenerate(bounds) && !degenerate(r) {
                 continue;
             }
@@ -2204,7 +2196,7 @@ impl DirectSelectionTool {
         }
         self.snapped = snapped(d, unsnapped, ev.mods.shift, &self.guides);
         self.moved = Some(d);
-        let mut params = json!({"matrix": matrix_json(vectorcraft_geom::Affine::translate(d)), "copy": ev.mods.alt});
+        let mut params = json!({"matrix": matrix_json(craft_geom::Affine::translate(d)), "copy": ev.mods.alt});
         // An Alt-drag copy follows Draw Behind.
         if ev.mods.alt {
             params["drawBehind"] = json!(true);

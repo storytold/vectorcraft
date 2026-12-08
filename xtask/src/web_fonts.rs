@@ -218,7 +218,7 @@ mod tests {
         assert!(at.join("LICENSE.txt").exists() && !at.join("LICENSE.html").exists());
     }
 
-    /// The real hook on the real list: every `startup` and `demand` face (Gujarati included) lands
+    /// The real hook on the real list: every `startup` and `demand` face (Gujarati and Lao included) lands
     /// in the packaged site under `fonts/ui/`, byte for byte the file the craft-fonts manifest
     /// hashes. Needs a craft-fonts checkout in `CRAFT_FONTS_DIR`; skips without one unless
     /// `CRAFT_FONTS_REQUIRED=1`.
@@ -248,9 +248,11 @@ mod tests {
             assert_eq!(sha256::hex(&bytes), row[6], "{SERVED_URL}{file} differs from the manifest");
             checked.push(e.family.to_owned());
         }
-        // An older craft-fonts without the Gujarati face stays valid; one that has it must publish it.
-        if manifest.lines().any(|l| l.starts_with("Noto Sans Gujarati | Regular |")) {
-            assert!(checked.iter().any(|f| f == "Noto Sans Gujarati"), "the Gujarati face was not published: {checked:?}");
+        // An older craft-fonts without the Gujarati or Lao face stays valid; one that has it must publish it.
+        for family in ["Noto Sans Gujarati", "Noto Sans Lao"] {
+            if manifest.lines().any(|l| l.starts_with(&format!("{family} | Regular |"))) {
+                assert!(checked.iter().any(|f| f == family), "{family} was not published: {checked:?}");
+            }
         }
     }
 

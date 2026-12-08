@@ -15,11 +15,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use craft_geom::hit::fill_contains;
+use craft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
-use vectorcraft_geom::hit::fill_contains;
-use vectorcraft_geom::{Affine, BezPath, CubicBez, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_pathops::{self as po, BoolOp};
 
 use crate::catalog::{EffectInfo, Lengths};
@@ -103,11 +103,22 @@ impl DotShape {
     }
 
     /// The shape for tone `t` (0..1) in a cell of side `s` centred on the origin, the screen
-    /// running along x.
+    /// running along x, where the tone is the same all around the cell.
+    #[cfg(test)]
     fn path(self, t: f64, s: f64) -> PathData {
+        self.path_at(t, [t; 4], s)
+    }
+
+    /// The shape for tone `t` (0..1) in a cell of side `s` centred on the origin, the screen
+    /// running along x, with `corners` the tones at the cell's corners (+x+y, −x+y, −x−y, +x−y).
+    /// The Euclidean and Elliptical light holes past half tone sit on the cell corners, shared by
+    /// the four cells around each, so each cell cuts its part of a hole by the corner's tone and the
+    /// parts meet along the cell sides. The other shapes use `t` only.
+    fn path_at(self, t: f64, corners: [f64; 4], s: f64) -> PathData {
         let square = |side: f64| shapes::rectangle(Rect::from_center_size(Point::ZERO, (side, side)));
-        // A full-tone dot is the cell itself; Line keeps its overlap along the row.
-        if t >= 1.0 && self != DotShape::Line {
+        // A full-tone dot is the cell itself (with full-tone corners where holes sit on them);
+        // Line keeps its overlap along the row.
+        if t >= 1.0 && self != DotShape::Line && (!self.holes_on_corners() || corners.iter().all(|c| *c >= 1.0)) {
             return square(s);
         }
         match self {
@@ -117,9 +128,14 @@ impl DotShape {
             DotShape::Diamond => cell_dot(t, s / 2.0, CellKind::Diamond),
             // Cells along a row join into a line as thick as the tone.
             DotShape::Line => shapes::rectangle(Rect::from_center_size(Point::ZERO, (s * 1.001, s * t))),
-            DotShape::Euclidean => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Euclidean)),
-            DotShape::Elliptical => PathData::from_bezpath(&spot(t, s / 2.0, SpotKind::Elliptical)),
+            DotShape::Euclidean => PathData::from_bezpath(&spot(t, corners, s / 2.0, SpotKind::Euclidean)),
+            DotShape::Elliptical => PathData::from_bezpath(&spot(t, corners, s / 2.0, SpotKind::Elliptical)),
         }
+    }
+
+    /// Whether the shape's light holes sit on the cell corners ([`Self::path_at`]).
+    fn holes_on_corners(self) -> bool {
+        matches!(self, DotShape::Euclidean | DotShape::Elliptical)
     }
 }
 
@@ -190,7 +206,7 @@ fn dot_sizes(kind: SpotKind) -> Vec<f64> {
 
 /// The area between the origin and `curves`, which run from the x axis to the y axis.
 fn curves_area(curves: &[CubicBez]) -> f64 {
-    use vectorcraft_geom::kurbo::ParamCurveArea;
+    use craft_geom::kurbo::ParamCurveArea;
     curves.iter().map(|c| c.signed_area()).sum()
 }
 
@@ -207,8 +223,8 @@ fn ellipse_arc(out: &mut Vec<CubicBez>, a: f64, b: f64, t0: f64, t1: f64) {
     for i in 0..n as usize {
         let (u0, u1) = (t0 + d * i as f64, t0 + d * (i as f64 + 1.0));
         let (p0, p3) = (at(u0), at(u1));
-        let c1 = p0 + k * vectorcraft_geom::Vec2::new(-a * u0.sin(), b * u0.cos());
-        let c2 = p3 - k * vectorcraft_geom::Vec2::new(-a * u1.sin(), b * u1.cos());
+        let c1 = p0 + k * craft_geom::Vec2::new(-a * u0.sin(), b * u0.cos());
+        let c2 = p3 - k * craft_geom::Vec2::new(-a * u1.sin(), b * u1.cos());
         out.push(CubicBez::new(p0, c1, c2, p3));
     }
 }
@@ -311,33 +327,48 @@ fn spot_quadrant(u: f64, h: f64, kind: SpotKind) -> Vec<CubicBez> {
 /// diamond; Elliptical: an ellipse clipped to the cell's sides and its middle-tone cut); past half,
 /// the cell with the dot of the opposite tone cut out at each corner, so the dark joins up and the
 /// light becomes holes.
-fn spot(t: f64, h: f64, kind: SpotKind) -> BezPath {
-    if t <= 0.5 {
-        return four_quadrants(&spot_quadrant(t, h, kind));
+///
+/// The holes belong to the cell corners: the hole at each corner is cut by that corner's tone in
+/// `corners` (+x+y, −x+y, −x−y, +x−y), and a corner lighter than half tone leaves its whole quarter
+/// of the hole's diamond light. A cell up to half tone still darkens the parts of its corners that
+/// are past half, so the four cells around a corner draw one hole between them.
+fn spot(t: f64, corners: [f64; 4], h: f64, kind: SpotKind) -> BezPath {
+    let dot = four_quadrants(&spot_quadrant(t, h, kind));
+    if t <= 0.5 && corners.iter().all(|c| *c <= 0.5) {
+        return dot;
     }
     let mut bp = BezPath::new();
     let mut end: Option<Point> = None;
     // Corners that meet at a point on the cell's side are joined without an anchor of their own.
-    let mut add = |curves: Vec<CubicBez>| {
-        for (k, c) in curves.iter().enumerate() {
-            if k == 0 {
-                match end {
-                    None => bp.move_to(c.p0),
-                    Some(e) if e.distance(c.p0) < 1e-9 => {}
-                    Some(_) => bp.line_to(c.p0),
-                }
-            }
+    // A corner without a hole (full tone there) is its point.
+    let mut add = |curves: Vec<CubicBez>, corner: Point| {
+        let first = curves.first().map_or(corner, |c| c.p0);
+        match end {
+            None => bp.move_to(first),
+            Some(e) if e.distance(first) < 1e-9 => {}
+            Some(_) => bp.line_to(first),
+        }
+        end = Some(first);
+        for c in &curves {
             bp.curve_to(c.p1, c.p2, c.p3);
             end = Some(c.p3);
         }
     };
     // Round the corners counterclockwise, each one's hole the dot of the opposite tone.
-    let q1 = spot_quadrant(1.0 - t.min(1.0), h, kind);
-    add(reversed(&mapped(&q1, |p| Point::new(h - p.x, h - p.y))));
-    add(mapped(&q1, |p| Point::new(p.x - h, h - p.y)));
-    add(reversed(&mapped(&q1, |p| Point::new(p.x - h, p.y - h))));
-    add(mapped(&q1, |p| Point::new(h - p.x, p.y - h)));
+    let hole = |v: f64| if v < 1.0 { spot_quadrant(1.0 - v, h, kind) } else { vec![] };
+    let [c1, c2, c3, c4] = corners;
+    add(reversed(&mapped(&hole(c1), |p| Point::new(h - p.x, h - p.y))), Point::new(h, h));
+    add(mapped(&hole(c2), |p| Point::new(p.x - h, h - p.y)), Point::new(-h, h));
+    add(reversed(&mapped(&hole(c3), |p| Point::new(p.x - h, p.y - h))), Point::new(-h, -h));
+    add(mapped(&hole(c4), |p| Point::new(h - p.x, p.y - h)), Point::new(h, -h));
     bp.close_path();
+    if t > 0.5 {
+        return bp;
+    }
+    // Up to half tone the middle of the cell is the dot alone: the half-tone diamond (what the
+    // corners above leave when they are light) is cut back out, and the dot drawn in it.
+    bp.extend(four_quadrants(&spot_quadrant(0.5, h, kind)).reverse_subpaths());
+    bp.extend(dot);
     bp
 }
 
@@ -667,19 +698,49 @@ fn screen_dots(samples: &Samples, bounds: Rect, cell: f64, sc: &Screen, shape: D
     let (i0, i1) = ((lo.x / cell).floor() as i64 - 1, (hi.x / cell).ceil() as i64 + 1);
     let (j0, j1) = ((lo.y / cell).floor() as i64 - 1, (hi.y / cell).ceil() as i64 + 1);
     let near = bounds.inflate(cell, cell);
+    let center = |i: i64, j: i64| rot * Point::new((i as f64 + 0.5) * cell, (j as f64 + 0.5) * cell);
+    let tone_at = |i: i64, j: i64| samples.cell_tone(center(i, j), cell, rot, sc.channel).clamp(0.0, 1.0);
+    // Shapes with holes on the cell corners take each corner's tone as the mean of the four cells
+    // around it, so the cells sharing a corner cut the same hole: the tones of the grid and a ring
+    // of cells around it, row by row.
+    let ring = if shape.holes_on_corners() {
+        let cols = (i1 - i0 + 3) as usize;
+        let tones: Vec<f64> = (j0 - 1..=j1 + 1).flat_map(|j| (i0 - 1..=i1 + 1).map(move |i| (i, j))).map(|(i, j)| tone_at(i, j)).collect();
+        Some((cols, tones))
+    } else {
+        None
+    };
+    let ring_tone =
+        |(cols, tones): &(usize, Vec<f64>), i: i64, j: i64| tones.get((j - j0 + 1) as usize * cols + (i - i0 + 1) as usize).copied().unwrap_or(0.0);
     let mut dots = vec![];
     for j in j0..=j1 {
         for i in i0..=i1 {
-            let c = rot * Point::new((i as f64 + 0.5) * cell, (j as f64 + 0.5) * cell);
+            let c = center(i, j);
             if !near.contains(c) {
                 continue;
             }
-            let t = samples.cell_tone(c, cell, rot, sc.channel).clamp(0.0, 1.0);
-            if t < MIN_TONE {
+            let (t, corners) = match &ring {
+                Some(r) => {
+                    let t = ring_tone(r, i, j);
+                    // The corner shared with the cells `di`, `dj` away (each 0 or 1 step on).
+                    let corner = |di: i64, dj: i64| {
+                        let (ci, cj) = (i + di, j + dj);
+                        (ring_tone(r, ci - 1, cj - 1) + ring_tone(r, ci, cj - 1) + ring_tone(r, ci - 1, cj) + ring_tone(r, ci, cj)) / 4.0
+                    };
+                    (t, [corner(1, 1), corner(0, 1), corner(0, 0), corner(1, 0)])
+                }
+                None => {
+                    let t = tone_at(i, j);
+                    (t, [t; 4])
+                }
+            };
+            // A light cell gets no dot, but still draws its part of a dark corner around a hole.
+            if t < MIN_TONE && corners.iter().all(|v| *v <= 0.5) {
                 continue;
             }
+            let t = if t < MIN_TONE { 0.0 } else { t };
             let place = Affine::translate(c.to_vec2()) * rot;
-            dots.push((shape.path(t, cell).transformed(place), c));
+            dots.push((shape.path_at(t, corners, cell).transformed(place), c));
         }
     }
     dots
@@ -780,9 +841,9 @@ pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Shape;
+    use craft_geom::kurbo::PathEl;
     use vectorcraft_doc::Effect;
-    use vectorcraft_geom::Shape;
-    use vectorcraft_geom::kurbo::PathEl;
 
     /// A black square's samples: `side` points of black from (10, 10), white around it.
     fn black_square(side: f64, h: &Halftone) -> (Samples, Rect) {
@@ -1008,6 +1069,76 @@ mod tests {
         // Past half the light becomes round holes at the corners.
         assert!(covers(s, 0.55, (0.0, 0.499)) && covers(s, 0.55, (0.499, 0.0)) && !covers(s, 0.55, (0.49, 0.49)));
         assert!(covers(s, 0.99, (0.3, 0.3)));
+    }
+
+    /// Samples of a ramp across x, from tone `from` at the left of `w` points to `to` at the right,
+    /// over a `w` × 24 point region, and bounds inside it.
+    fn ramp(w: f64, from: f64, to: f64) -> (Samples, Rect) {
+        let scale = 8.0;
+        let (pw, ph) = ((w * scale) as usize, (24.0 * scale) as usize);
+        let mut px = vec![255u8; pw * ph * 4];
+        for (k, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let tone = from + (to - from) * ((k % pw) as f64 + 0.5) / pw as f64;
+            p[..3].fill(((1.0 - tone) * 255.0).round() as u8);
+        }
+        let region = Rect::new(0.0, 0.0, w, 24.0);
+        (Samples::new(px, (pw, ph), region, scale, true, false).unwrap(), region.inset(-4.0))
+    }
+
+    /// How far from `v` along the cell side running down from it the dark starts, just left (`dx`
+    /// negative) or right of the side; `None` when it stays light over the part of the side that
+    /// belongs to the corner (three eighths of the side, short of where an Elliptical dot bridges
+    /// to the next cell).
+    fn dark_from(path: &BezPath, v: Point, dx: f64, cell: f64) -> Option<f64> {
+        (1..300).map(|k| k as f64 / 800.0 * cell).find(|s| fill_contains(path, FillRule::NonZero, Point::new(v.x + dx, v.y + s)))
+    }
+
+    #[test]
+    fn corner_holes_are_whole_across_a_tone_ramp() {
+        for shape in [DotShape::Euclidean, DotShape::Elliptical] {
+            let h = Halftone::of(&effect(json!({"frequency": 18, "angle": 0, "shape": format!("{shape:?}")}))).unwrap();
+            let cell = h.cell();
+            // Cells on the ramp differ in tone by about 0.1, from light dots to nearly solid.
+            let (s, b) = ramp(48.0, 0.2, 1.0);
+            let (layers, _) = h.layers(&s, b, None);
+            let path = layers[0].0.to_bezpath();
+            let mut holes = 0;
+            for i in 2..12 {
+                let v = Point::new(f64::from(i) * cell, 3.0 * cell);
+                // Each hole is cut by its corner's tone on both sides of the side between two
+                // cells of different tones: no step where the parts meet.
+                let (left, right) = (dark_from(&path, v, -1e-3, cell), dark_from(&path, v, 1e-3, cell));
+                if let (Some(l), Some(r)) = (left, right) {
+                    holes += 1;
+                    assert!((l - r).abs() <= cell / 400.0, "{shape:?} at x = {}: {l} left, {r} right", v.x);
+                } else {
+                    assert_eq!(left, right, "{shape:?} at x = {}: dark on one side only", v.x);
+                }
+            }
+            assert!(holes >= 3, "{shape:?}: {holes} holes");
+        }
+    }
+
+    #[test]
+    fn a_cell_below_half_darkens_its_part_of_a_dark_corner() {
+        // A light cell (below half, even below the lightest dot) whose corner is past half draws the
+        // dark around that corner's hole, and its dot apart from it.
+        for t in [0.0, 0.3] {
+            let dot = DotShape::Euclidean.path_at(t, [0.9, t, t, t], 2.0);
+            assert!(covers_path(&dot, (0.9, 0.5)) && covers_path(&dot, (0.5, 0.9)), "{t}: {:?}", dot);
+            // The corner's hole stays light, and so does the rest of the half-tone diamond.
+            assert!(!covers_path(&dot, (0.97, 0.97)) && !covers_path(&dot, (0.48, 0.48)), "{t}");
+            assert_eq!(covers_path(&dot, (0.1, 0.1)), t > 0.0, "{t}");
+            // The other corners are light.
+            assert!(!covers_path(&dot, (-0.9, 0.5)) && !covers_path(&dot, (0.5, -0.9)), "{t}");
+        }
+        // A dark cell whose corner is light leaves that whole quarter of the corner's diamond light.
+        let dot = DotShape::Euclidean.path_at(0.7, [0.4, 0.7, 0.7, 0.7], 2.0);
+        assert!(!covers_path(&dot, (0.9, 0.5)) && !covers_path(&dot, (0.55, 0.55)) && covers_path(&dot, (-0.95, 0.3)));
+    }
+
+    fn covers_path(path: &PathData, p: (f64, f64)) -> bool {
+        fill_contains(&path.to_bezpath(), FillRule::NonZero, Point::new(p.0, p.1))
     }
 
     #[test]

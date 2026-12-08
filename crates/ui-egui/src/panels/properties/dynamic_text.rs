@@ -32,9 +32,10 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 }
 
 /// What the Word Gap and Line Gap fields edit, as their edit target: the document, how many times File › Revert
-/// replaced its content, and the area type frames `type.dynamicText` changes, sorted by id. A field drops an
-/// unfinished value when this changes, even where the newly selected frames have the same gap.
-type EditTarget = (u64, u64, Vec<NodeId>);
+/// and Undo or Redo and other rollbacks replaced its content (after which a node id can name another object), and the
+/// area type frames `type.dynamicText` changes, sorted by id. A field drops an unfinished value when this changes,
+/// even where the newly selected frames have the same gap.
+type EditTarget = (u64, u64, u64, u64, Vec<NodeId>);
 
 /// Dynamic Text of the selected area type (and area type in selected groups), and the [`EditTarget`] of those
 /// frames; `None` when the selection holds no area type, or holds other type too (the command refuses it).
@@ -65,7 +66,7 @@ fn shown_with_target(app: &VectorcraftApp) -> Option<(Shown, EditTarget)> {
         line_gap: frames.iter().all(|f| f.2 == line).then_some(line),
         enabled: frames.iter().all(|f| !f.3),
     };
-    Some((shown, (st.uid, st.reverts, ids)))
+    Some((shown, (st.uid, st.reverts, st.history_restores, st.rollbacks, ids)))
 }
 
 fn run(app: &mut VectorcraftApp, p: Value) {

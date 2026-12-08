@@ -1,6 +1,6 @@
+use craft_geom::{Affine, BezPath, Point, Shape};
 use serde_json::json;
 use vectorcraft_doc::{Document, FillLayer, NodeId, StrokeLayer};
-use vectorcraft_geom::{Affine, BezPath, Point, Shape};
 
 use super::*;
 
@@ -461,7 +461,7 @@ fn a_masked_members_fill_and_stroke_faces_go_in_one_order() {
     };
     let cover = Node::path(
         NodeId(900),
-        vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
+        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
     );
     let mut masked = member.clone();
@@ -594,11 +594,11 @@ fn a_colored_inflate_with_a_graphic_lies_over_an_underlay_of_its_faces() {
     let mut d = Document::new(1000.0, 1000.0);
     let mark = Node::path(
         NodeId(0),
-        vectorcraft_geom::shapes::rectangle(Rect::new(500.0, 500.0, 510.0, 510.0)),
+        craft_geom::shapes::rectangle(Rect::new(500.0, 500.0, 510.0, 510.0)),
         Appearance::basic(Paint::solid(BLUE), Paint::None, 0.0),
     );
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
     let mut n = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
     let p = json!({"rotationX": -20, "rotationY": -30, "rotationZ": 0, "lights": [{"color": "#ff8080"}], "graphics": [{"symbol": "Mark", "scale": 300.0}]});
     n.appearance.effects.push(fx(INFLATE, p));
@@ -668,7 +668,7 @@ fn colored_solid_fills_and_strokes_share_face_depth_order() {
                 if id == INFLATE && *style == "plain" {
                     let cover = Node::path(
                         NodeId(900),
-                        vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
+                        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
                         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
                     );
                     let mut masked = n.clone();
@@ -1505,7 +1505,7 @@ fn a_stroke_past_the_limits_is_left_out() {
             Point::new(20_000.0 + r * c, 20_000.0 + r * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     for id in [EXTRUDE, INFLATE] {
         let mut n = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::solid(RED), Paint::solid(BLUE), 2.0));
         n.appearance.effects.push(fx(id, json!({})));
@@ -1639,7 +1639,7 @@ fn polygon_node(id: u64, corners: usize) -> Node {
             Point::new(20_000.0 + 10_000.0 * c, 20_000.0 + 10_000.0 * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     Node::path(NodeId(id), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0))
 }
 
@@ -1919,7 +1919,7 @@ fn even_odd_shapes(items: Vec<AppearanceItem>) -> [Node; 2] {
 /// Check that `art` draws `item` as one flat child: an even-odd path with a hole in the middle,
 /// below the 3D art after it.
 fn assert_flat_item_keeps_the_hole(art: &Node, item: &AppearanceItem, what: &str) {
-    use vectorcraft_geom::hit::fill_contains;
+    use craft_geom::hit::fill_contains;
     let children = art.children().unwrap();
     let flat: Vec<usize> =
         (0..children.len()).filter(|&i| children[i].appearance.items == [item.clone()] && children[i].path_data().is_some()).collect();

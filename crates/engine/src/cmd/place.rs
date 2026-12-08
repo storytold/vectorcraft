@@ -10,7 +10,7 @@
 //!   [`fileio::psd_slices`]).
 //! - An SVG becomes one group of its art; so does a DXF drawing, read with the DXF options
 //!   (`dxf`, [`fileio::dxfimport`]), and an HP-GL plot file (`vectorcraft_cad::hpgl`).
-//! - An EMF, WMF or PICT picture becomes one group, clipped to its frame (`crop: "crop"`) or
+//! - An EMF, WMF, PICT or CGM picture becomes one group, clipped to its frame (`crop: "crop"`) or
 //!   bounded by its art (`crop: "bounding"`).
 //! - An EPS file (or a PostScript .ai) becomes one group, clipped to its bounding box or bounded by
 //!   its art: the document an EPS file of ours carries, else what its PostScript draws, else its
@@ -54,10 +54,10 @@ pub(crate) use doc::PRLS_READ;
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
-use vectorcraft_geom::{Affine, Homography, Point, Rect, shapes};
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
 enum Art {
     /// An image, with the clipping path its file names, in its pixel space (a PSD or PSB file's,
     /// [`fileio::psdread::clipping_path`]).
-    Image(RasterImage, Option<vectorcraft_geom::PathData>),
+    Image(RasterImage, Option<craft_geom::PathData>),
     /// A text file's, an RTF file's or a Word document's text, placed as area type filling the
     /// natural box.
     Text(text::Story),
@@ -193,6 +193,76 @@ fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given:
     Ok((l, slices))
 }
 
+/// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
+/// text file is decoded with the `text` options of `p` (errors of command `cmd`). `None` when the
+/// file is none of these.
+fn text_story(name: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<(text::Story, &'static Format, Vec<String>)>> {
+    // An Affinity file is recognised by its signature, whatever its name says.
+    if fileio::TEXT_EXTS.contains(&fileio::extension(name).as_str()) && !vectorcraft_affinity::is_affinity(bytes) {
+        let text = text::import(bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
+        return Ok(Some((text::Story::plain(text), &text::FORMAT, vec![])));
+    }
+    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
+    if rtf::is_rtf(bytes) {
+        return Ok(Some((rtf::import(bytes, cmd)?, &rtf::FORMAT, vec![])));
+    }
+    // A Word document is recognized by its name or by its package's `word/document.xml`.
+    if docx::is_docx(name, bytes) {
+        return Ok(Some((docx::import(bytes, cmd)?, &docx::FORMAT, vec![])));
+    }
+    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
+    // stream.
+    if doc::is_doc(name, bytes) {
+        let (story, warnings) = doc::import(bytes, cmd)?;
+        return Ok(Some((story, &doc::FORMAT, warnings)));
+    }
+    Ok(None)
+}
+
+/// Whether File › Open reads the file `name` holding `bytes` as a text, RTF or Word document: its
+/// extension is one of [`fileio::TEXT_DOCUMENT_EXTS`], and it does not start with a PDF header
+/// (`%PDF-`, a digit, `.`, and a digit) or an Affinity signature (such a file opens as that format,
+/// whatever its name says).
+pub fn opens_as_text(name: &str, bytes: &[u8]) -> bool {
+    let pdf = bytes.starts_with(b"%PDF-")
+        && bytes.get(5).is_some_and(u8::is_ascii_digit)
+        && bytes.get(6) == Some(&b'.')
+        && bytes.get(7).is_some_and(u8::is_ascii_digit);
+    fileio::TEXT_DOCUMENT_EXTS.contains(&fileio::extension(name).as_str()) && !pdf && !vectorcraft_affinity::is_affinity(bytes)
+}
+
+/// The size of the document File › Open makes of a text, RTF or Word file: a letter page.
+const TEXT_DOCUMENT: (f64, f64) = (612.0, 792.0);
+
+/// File › Open of the text, RTF or Word file `name` holding `bytes` (`document.open`, whose params
+/// `p` give a text file's `text` options): a new letter-size document whose first layer holds the
+/// file's text as area type, in a frame 36 pt inside the artboard, as File › Place sets it, with
+/// the file's format and warnings. `None` when the file's extension is not one of
+/// [`fileio::TEXT_DOCUMENT_EXTS`], when it starts with a PDF or Affinity signature
+/// ([`opens_as_text`]), or when its content is none of these files.
+pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Option<(Document, &'static Format, Vec<String>)>> {
+    const C: &str = "document.open";
+    if !opens_as_text(name, bytes) {
+        return Ok(None);
+    }
+    let Some((story, format, warnings)) = text_story(name, bytes, p, C)? else { return Ok(None) };
+    // The RTF reader places what it reads of a file cut short; File › Open refuses it as damaged.
+    if format.id == rtf::FORMAT.id && !rtf::is_complete(bytes) {
+        return Err(bad(C, format!("`{}` is damaged: it ends inside an RTF group", fileio::file_name(name))));
+    }
+    if story.plain_text().trim().is_empty() {
+        return Err(bad(C, format!("`{}` has no text to open", fileio::file_name(name))));
+    }
+    let mut d = Document::new(TEXT_DOCUMENT.0, TEXT_DOCUMENT.1);
+    let frame = text_frame(d.artboards.first().map(|a| a.rect));
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(story, frame, &d.setup))));
+    let node = transformed(node, Affine::translate(frame.origin().to_vec2()));
+    let layer = d.layers.first().map(|l| l.id);
+    d.insert(layer, usize::MAX, node)?;
+    d.title = fileio::file_name(name);
+    Ok(Some((d, format, warnings)))
+}
+
 /// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
@@ -205,39 +275,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
     if let Some(plugin) = fileio::importer::named_for_place(src.name, p, cmd)? {
         return plugin_art(name, src.name, &src.bytes, &plugin, p, cmd);
     }
-    // An Affinity file is recognised by its signature, whatever its name says.
-    if fileio::TEXT_EXTS.contains(&fileio::extension(src.name).as_str()) && !vectorcraft_affinity::is_affinity(&src.bytes) {
-        let text = text::import(&src.bytes, text::TextOptions::parse(p, cmd)?, cmd)?;
-        if text.trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        let art = Art::Text(text::Story::plain(text));
-        return Ok(Loaded { name, format: &text::FORMAT, art, natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // An RTF file is recognized by its content, whatever its name says (a .txt file is plain text).
-    if rtf::is_rtf(&src.bytes) {
-        let story = rtf::import(&src.bytes, cmd)?;
+    if let Some((story, format, warnings)) = text_story(src.name, &src.bytes, p, cmd)? {
         if story.plain_text().trim().is_empty() {
             return Err(bad(cmd, format!("`{name}` has no text to place")));
         }
-        return Ok(Loaded { name, format: &rtf::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // A Word document is recognized by its name or by its package's `word/document.xml`.
-    if docx::is_docx(src.name, &src.bytes) {
-        let story = docx::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &docx::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings: vec![], link: None, board: None });
-    }
-    // A Word 97-2003 document is recognized by its name or by its compound file's WordDocument
-    // stream.
-    if doc::is_doc(src.name, &src.bytes) {
-        let (story, warnings) = doc::import(&src.bytes, cmd)?;
-        if story.plain_text().trim().is_empty() {
-            return Err(bad(cmd, format!("`{name}` has no text to place")));
-        }
-        return Ok(Loaded { name, format: &doc::FORMAT, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
+        return Ok(Loaded { name, format, art: Art::Text(story), natural: TEXT_FRAME, warnings, link: None, board: None });
     }
     let format = fileio::detect(src.name, &src.bytes);
     if format.is_none_or(|f| !fileio::reads(f))
@@ -364,7 +406,8 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings) = {
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
-        let o = fileio::LoadOptions { dxf: opts.dxf, ..Default::default() };
+        // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
+        let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), ..Default::default() };
         let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
         // An Affinity file whose native document couldn't be read is only its preview: it
         // must never silently stand in for the art.
@@ -377,7 +420,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
             ));
         }
         // Linked images show their files, found from its folder.
-        super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
+        if matches!(format.id, "dxf" | "dwg") {
+            l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
+            super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
+        }
         (l.doc, l.warnings)
     };
     doc.drop_edit_modes();
@@ -399,7 +446,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         (on_artboard(&symbols, &layers, board), crop.then_some(board))
     };
     let natural = clip.or_else(|| shown_bounds(&symbols, &nodes));
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    // What the read left out (a referenced drawing not found) can be why nothing is left.
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
+        let none = format!("`{name}` has no art to place");
+        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+    })?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -427,7 +478,7 @@ fn psd_groups(mut doc: Document) -> Option<(Art, Rect)> {
     let nodes = psd_objects(&std::mem::take(&mut doc.layers));
     // Hidden layers count too: showing one later must not draw past the canvas.
     let symbols = doc.symbol_boxes();
-    let reached = nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, reach(&symbols, n)))?;
+    let reached = nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, reach(&symbols, n)))?;
     let past = reached.union(canvas) != canvas;
     Some((Art::Vector { src: Box::new(doc), nodes, clip: past.then_some(canvas) }, canvas))
 }
@@ -444,7 +495,7 @@ fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) ->
 /// The bounds of `n` and every object inside it, hidden ones included.
 fn reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     match n.children() {
-        Some(kids) => kids.iter().fold(None, |acc, k| vectorcraft_geom::union_opt(acc, reach(symbols, k))),
+        Some(kids) => kids.iter().fold(None, |acc, k| craft_geom::union_opt(acc, reach(symbols, k))),
         None => n.geometric_bounds_with(symbols),
     }
 }
@@ -528,7 +579,7 @@ pub(crate) fn pdf_art(
 /// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`.
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds

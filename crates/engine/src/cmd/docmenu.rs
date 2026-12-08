@@ -5,9 +5,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Vec2;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, Selection, TextKind};
-use vectorcraft_geom::Vec2;
 
 use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
@@ -754,7 +754,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         for &(_, parent, a, b) in &lines {
             let id = d.alloc_id();
             let look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
-            d.insert(parent, usize::MAX, Node::path(id, vectorcraft_geom::shapes::line(a, b), look))?;
+            d.insert(parent, usize::MAX, Node::path(id, craft_geom::shapes::line(a, b), look))?;
             made.push(id);
         }
         d.retain_guides(sel, |g| !lines.iter().any(|l| Some(l.0) == g.id));
@@ -994,7 +994,7 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
             s,
             if copy { "Copy Guide" } else { "Move Guide" },
             ids,
-            vectorcraft_geom::Affine::translate((dx, dy)),
+            craft_geom::Affine::translate((dx, dy)),
             p,
             true,
         );

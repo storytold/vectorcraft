@@ -406,6 +406,31 @@ fn tool_keys_choose_their_tools() {
     }
 }
 
+/// E with the Extend Path tool and no drag cycles the tool's shape; with another tool E still chooses Free Transform.
+#[test]
+fn e_with_the_extend_path_tool_cycles_its_shape_without_a_drag() {
+    let press_e = |tool: &str| {
+        let mut app = new_app();
+        let ctx = ready(&mut app);
+        app.select_tool(tool);
+        focus_canvas(&mut app, &ctx);
+        assert!(!app.session.tool_busy());
+        key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+        app
+    };
+    let app = press_e("selection");
+    assert_eq!(app.session.tool_id(), "freeTransform", "E's shortcut with a tool that does not use E");
+
+    let extend = vectorcraft_tools::addons::extend_path::ID;
+    let mut app = press_e(extend);
+    assert_eq!(app.session.tool_id(), extend, "E is the tool's key");
+    assert_eq!(app.session.tool_options()["mode"], "bezier", "E cycles straight to bezier");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    key_frame(&mut app, &ctx, typed(Key::E, Modifiers::NONE, "e"));
+    assert_eq!(app.session.tool_options()["mode"], "arc", "a second E cycles on");
+}
+
 /// A tool bound to a key that types nothing, a panel and a command, and a held Cmd+= zooms on.
 #[test]
 fn shortcuts_run_tools_panels_and_commands() {
@@ -1525,8 +1550,8 @@ fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {
 /// Up steps the corner kind only while a corner widget is pressed; otherwise the window nudges.
 #[test]
 fn a_plain_up_nudges_unless_a_corner_widget_is_pressed() {
+    use craft_geom::shapes::CornerKind;
     use vectorcraft_doc::{LiveShape, NodeKind};
-    use vectorcraft_geom::shapes::CornerKind;
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut app = new_app();
     let id =
@@ -1581,7 +1606,7 @@ fn shift_arrows_step_a_pressed_blend_widget_by_ten() {
     let view = app.view_info();
     let ctx = ready(&mut app);
     let st = app.session.active().unwrap();
-    let at = BlendWidget::of(&st.doc, &st.selection, view.zoom, vectorcraft_geom::Vec2::new(0.0, -1.0))[0].at;
+    let at = BlendWidget::of(&st.doc, &st.selection, view.zoom, craft_geom::Vec2::new(0.0, -1.0))[0].at;
     app.session.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), view).unwrap();
     key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::SHIFT));
     assert_eq!(shift(&app), 10.0, "Shift+Up steps by ten");

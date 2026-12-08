@@ -11,9 +11,9 @@ mod tests;
 
 use std::ops::RangeInclusive;
 
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::create::insert_look;
@@ -194,7 +194,7 @@ fn rect_xf(r: Rect, rot: f64) -> Affine {
     if rot == 0.0 || !rot.is_finite() {
         Affine::translate(r.origin().to_vec2())
     } else {
-        Affine::translate(r.center().to_vec2()) * vectorcraft_geom::rotate_deg(rot) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0))
+        Affine::translate(r.center().to_vec2()) * craft_geom::rotate_deg(rot) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0))
     }
 }
 
@@ -253,7 +253,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let rounded = ranged(p, "rounded", 0.0, &ROUNDING, c)?;
     let randomized = ranged(p, "randomized", 0.0, &ROUNDING, c)?;
     let (pie, arc_mode) = parse_arc_params(p, c)?;
-    let xf = Affine::translate(center.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(center.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
     let cs = CustomShape::Polygon {
         radius: r,
@@ -283,7 +283,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let rounded = ranged(p, "rounded", 0.0, &ROUNDING, c)?;
     let randomized = ranged(p, "randomized", 0.0, &ROUNDING, c)?;
     let (pie, arc_mode) = parse_arc_params(p, c)?;
-    let xf = Affine::translate(center.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(center.to_vec2()) * craft_geom::rotate_deg(rot);
     let ratio = if r1 > 1e-9 { (r2 / r1).clamp(*SPOKE_RATIO.start(), *SPOKE_RATIO.end()) } else { 0.5 };
     let cs = CustomShape::Polygon {
         radius: r1,

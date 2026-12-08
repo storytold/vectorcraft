@@ -1300,7 +1300,7 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
         symbol_part: st.and_then(picked_part),
         fill_active: app.session.fill_active,
         appearance_item: app.session.appearance_item(),
-        stop: app.session.selected_stop(),
+        stop: app.session.shown_stop(),
         freeform_point: app.session.selected_freeform_point(),
         black_on_screen: app.session.prefs.black_on_screen.clone(),
         under: under(),
@@ -1901,7 +1901,7 @@ fn opacity_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, tgt: 
     // The row reads dim and takes no edit with nothing it can set.
     Stack::new().enabled(live).show(ui, |ui, _| {
         let rule = super::whole_steps(0.0..=100.0);
-        let row = ChannelRow::new(tl!("Opacity").to_string(), Bind::given(super::shown_percent(o)), rule)
+        let row = ChannelRow::new(tl!("Opacity").to_string(), Bind::given(f64::from(o) * 100.0), rule)
             .unit(ChannelUnit::Percent)
             .track(track.clone())
             .checker(true);
