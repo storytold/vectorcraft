@@ -1016,10 +1016,23 @@ impl Window {
 
     /// Presses and releases `key`.
     fn key(&mut self, app: &mut VectorcraftApp, key: egui::Key) {
+        self.key_with(app, key, egui::Modifiers::NONE);
+    }
+
+    /// Presses and releases `key` with `modifiers` held.
+    fn key_with(&mut self, app: &mut VectorcraftApp, key: egui::Key, modifiers: egui::Modifiers) {
         for pressed in [true, false] {
-            self.run(app, vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }]);
+            self.run(app, vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }]);
         }
         self.run(app, vec![]);
+    }
+
+    /// The name the accessibility tree gives the control with the keyboard focus, after the frame that lays the dialogs
+    /// out; `None` when the focused node has no name.
+    fn focused(&mut self, app: &mut VectorcraftApp) -> Option<String> {
+        self.run(app, vec![]);
+        let update = self.run(app, vec![]).platform_output.accesskit_update?;
+        update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_string))
     }
 
     /// Types `text` where the focus is.
@@ -1612,11 +1625,12 @@ fn an_artboard_name_stays_with_its_document() {
 }
 
 /// A rename begun on the Artboards tab stays on that tab: after the Assets tab opens (a field set from the control
-/// channel or MCP), Enter renames no asset, even one whose id is the artboard's.
+/// channel or MCP), Enter renames no asset, even one whose id is the artboard's, and with an asset checked it neither
+/// downloads it nor closes the dialog. The same holds after Shift+Enter commits the name.
 #[test]
 fn an_artboard_rename_does_not_carry_over_to_the_assets_tab() {
-    for view in ["grid", "list"] {
-        let (mut app, _) = app(12, true);
+    for (view, shift) in [("grid", false), ("list", false), ("grid", true), ("list", true)] {
+        let (mut app, log) = app(12, true);
         let id = app.run("assets.add", json!({"name": "Badge"})).unwrap()["assets"][0].as_u64().unwrap();
         let doc = &app.session.active().unwrap().doc;
         let at = doc.artboards.iter().position(|a| u64::from(a.id) == id).expect("an artboard whose id is the asset's");
@@ -1626,12 +1640,37 @@ fn an_artboard_rename_does_not_carry_over_to_the_assets_tab() {
         open(&mut app);
         set(&mut app, "view", json!(view));
         type_artboard_name(&mut w, &mut app, &format!("{}  {board}", at + 1), "Carried");
+        if shift {
+            w.key_with(&mut app, egui::Key::Enter, egui::Modifiers::SHIFT);
+        }
         set(&mut app, "tab", json!("assets"));
+        set(&mut app, "assets", json!([id]));
         w.names(&mut app);
         w.key(&mut app, egui::Key::Enter);
         let doc = &app.session.active().unwrap().doc;
         assert_eq!(doc.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Badge"], "{view}: the artboard's name renames no asset");
-        assert_eq!(doc.artboards[at].name, board, "{view}");
+        assert_eq!(doc.artboards[at].name, if shift { "Carried" } else { board.as_str() }, "{view}, Shift+Enter {shift}");
+        assert!(log.borrow().is_empty(), "{view}, Shift+Enter {shift}: Enter after the tab switch downloads nothing");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}, Shift+Enter {shift}: the dialog stays open");
+    }
+}
+
+/// A tab set from the fields after a rename was canceled leaves the keyboard focus where it is (here the Prefix field).
+#[test]
+fn a_tab_switch_after_a_canceled_rename_keeps_the_focus() {
+    for view in ["grid", "list"] {
+        let (mut app, _) = app(2, true);
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, "1  Artboard 1", "Dropped");
+        w.key(&mut app, egui::Key::Escape);
+        w.press(&mut app, "Prefix:", Role::TextInput);
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Prefix:"), "{view}");
+        set(&mut app, "tab", json!("assets"));
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Prefix:"), "{view}: the tab switch leaves the focus in the Prefix field");
+        assert_eq!(app.session.active().unwrap().doc.artboards[0].name, "Artboard 1", "{view}");
     }
 }
 

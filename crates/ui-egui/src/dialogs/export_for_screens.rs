@@ -45,7 +45,7 @@ use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize, ToggleCell, ToggleS
 use craft::ui::patterns::form_dialogs::{FormDialog, PathRow};
 use craft::ui::primitives::{ContentPainterCx, fit_rect};
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::focus::Initial;
+use craft::ui::runtime::focus::{FocusRequest, Initial};
 use craft::ui::style::SurfaceKind;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -220,6 +220,8 @@ pub fn open(app: &mut VectorcraftApp) {
         pdf_presets: pdf::presets(&app.session),
         pending: None,
         renaming_in: None,
+        tab_shown: None,
+        items_had_keys: false,
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
@@ -563,6 +565,10 @@ pub(crate) struct ExportForScreensDialog {
     pending: Option<PresetPick>,
     /// The document an artboard or asset rename began in, while it runs.
     renaming_in: Option<(u64, u64)>,
+    /// The tab the last pass showed (its index in [`TABS`]); `None` before the first pass.
+    tab_shown: Option<usize>,
+    /// On the tab the last pass showed, an item's rename editor was open or the keyboard focus was on the grid or list.
+    items_had_keys: bool,
     /// A committed artboard or asset name: ((document uid, reverts), what it names, name), for the pump to run.
     rename: Option<((u64, u64), Renamed, String)>,
     /// The lead and anchor of the Artboards and the Assets view, by tab.
@@ -579,12 +585,16 @@ impl ExportForScreensDialog {
     /// The left pane: the tabs, the artboards or assets, the view switch, Clear Selection and the prefix.
     fn items_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let tab = TABS.iter().position(|k| *k == text(fields, "tab")).unwrap_or(0);
+        // A tab set from the fields (`ui.dialog.set`) while a name is being edited, or while an item has the keyboard
+        // focus, takes away the editor or the item: the tab strip takes the keyboard focus, so the next Enter goes to
+        // the strip and not to Export or Download.
+        let interrupted = self.items_had_keys && self.tab_shown.is_some_and(|shown| shown != tab);
         let titles = Items(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
-        let strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true).show_items(
-            ui,
-            &titles,
-            &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)),
-        );
+        let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
+        if interrupted {
+            strip = strip.request_focus(FocusRequest::Take);
+        }
+        let strip = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.name(*k)).id_salt(("efs-tab", *k)));
         let picked = strip.response.events.into_iter().find_map(|e| match e {
             CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
             _ => None,
@@ -592,6 +602,8 @@ impl ExportForScreensDialog {
         if let Some(k) = picked.and_then(|k| TABS.get(k)) {
             fields.insert("tab".into(), json!(k));
         }
+        self.tab_shown = TABS.iter().position(|k| *k == text(fields, "tab")).or(Some(0));
+        self.items_had_keys = false;
         if text(fields, "tab") == "assets" {
             self.asset_items(ui, fields);
         } else {
@@ -650,6 +662,7 @@ impl ExportForScreensDialog {
             paint: &paint,
         };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0]);
+        self.items_had_keys = picks.renaming || picks.focused;
         for key in picks.toggled {
             if let Some(b) = items.index_of(&key).and_then(|at| on.get_mut(at)) {
                 *b ^= true;
@@ -689,6 +702,7 @@ impl ExportForScreensDialog {
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
         let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1]);
+        self.items_had_keys = picks.renaming || picks.focused;
         if picks.rename_began {
             self.renaming_in = Some((key.0, reverts));
         }
@@ -746,6 +760,10 @@ struct Picks {
     toggled: Vec<u64>,
     /// A rename began.
     rename_began: bool,
+    /// A shown item's rename editor was open as the pass began.
+    renaming: bool,
+    /// The keyboard focus is on the grid or the list, an item or its rename editor.
+    focused: bool,
     /// A committed rename: the item and the name typed.
     renamed: Option<(u64, String)>,
 }
@@ -776,7 +794,7 @@ impl Shelf<'_> {
         let at = |key: &u64| items.index_of(key).unwrap_or(usize::MAX);
         let state = |at: usize| if checked(at) { ToggleState::On } else { ToggleState::Off };
         let mut selection = Selection::new((0..items.len()).filter(|at| checked(*at)).map(|at| items.key(at)).collect(), lead.lead, lead.anchor);
-        if list {
+        let view_rect = if list {
             let columns =
                 vec![ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
             let view = List::<u64>::new(tl!("Export for Screens"))
@@ -793,6 +811,7 @@ impl Shelf<'_> {
                 .max_rows(LIST_ROWS)
                 .selection(Bind::bound(&mut selection));
             let out = view.show_items(ui, items, &mut |key, icx| {
+                picks.renaming |= icx.row.renaming;
                 let at = at(key);
                 let name = caption(at);
                 ListRow::new(name.clone())
@@ -810,6 +829,7 @@ impl Shelf<'_> {
                     other => picks.rename(&other),
                 }
             }
+            out.response.rect
         } else {
             let mut grid = TileGrid::<u64>::new(tl!("Export for Screens"))
                 .id_salt(("efs-items", tab, "grid"))
@@ -824,7 +844,8 @@ impl Shelf<'_> {
             if let Some(key) = reveal {
                 grid = grid.reveal(key);
             }
-            let out = grid.show_items(ui, items, &mut |key, _| {
+            let out = grid.show_items(ui, items, &mut |key, icx| {
+                picks.renaming |= icx.row.renaming;
                 let at = at(key);
                 Tile::new(caption(at)).check(state(at)).thumb(ThumbAspect::SQUARE, move |cx, rect| paint(at, cx, rect))
             });
@@ -834,7 +855,10 @@ impl Shelf<'_> {
                     other => picks.rename(&other),
                 }
             }
-        }
+            out.response.response.rect
+        };
+        let ctx = ui.ctx();
+        picks.focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| view_rect.contains(r.rect.center()));
         // A click picks the item it lands on as the lead; the checks alone say which items are selected.
         (lead.lead, lead.anchor) = (selection.lead, selection.anchor);
         // Space on a selected item flips that item first and then the other selected items to the same value. The
