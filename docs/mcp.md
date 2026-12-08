@@ -13890,9 +13890,12 @@ escape sequences and PJL lines around the instructions are skipped.
 These rules are VectorCraft's own: before the first `SP` the pen is pen 1, and the hard-clip limits are 11 × 8.5 in
 from the origin, so P2 lies there when the file sets no scaling points. A page advance with no art since the last one
 starts no page. A row ends where the next artboard would pass 4,000,000 pt and the next row starts 20 pt below it.
-The first page that would still pass 4,000,000 pt is left out, with the pages after it and a warning; when every
-page fits, the art of pages past the 1,000th goes on the last artboard, with a warning. `file.place` reads the same
-pages.
+The first page that would still pass 4,000,000 pt is left out, with the pages after it and a warning. If the plot has more
+than 1,000 pages, the importer merges the later pages onto the last artboard with the 1,000th page if they fit together
+and warns that it merged them. If the combined art does not fit on the canvas, the last artboard holds the 1,000th page
+alone if it fits. The importer leaves out every later page, even those that would fit, and warns that it left out pages
+that do not fit on the canvas. `file.place` splits the plot into the same pages and keeps them by the rules
+given above.
 `SP0` draws nothing. Labels, the symbols of symbol mode (`SM`) and raster images are not drawn, the input window
 (`IW`) does not clip the art, and hatched and patterned fills are filled solid; `warnings` lists each of these. A file named as a plot file that doesn't start with plotter
 instructions is refused with "not an HP-GL file".

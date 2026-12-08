@@ -193,13 +193,14 @@ fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given:
     Ok((l, slices))
 }
 
-/// The transform an HP-GL plot placed with `p` is expected to take once its center is moved to the
-/// origin, which decides the pages kept ([`vectorcraft_cad::hpgl::import_to_place`]): none with
-/// `rect`, which scales it to fit and keeps every page; else a move to `at`, or to the center of
-/// `board` (the first artboard when there is no `at`), as `apply` centers art. `apply` reads the
-/// plot again when the transform it places it with differs (Replace, an artboard moved meanwhile).
-fn hpgl_placed(p: &Value, board: Option<Rect>) -> Result<Option<Affine>> {
-    if rect_param(p)?.is_some() {
+/// The initial transform for [`vectorcraft_cad::hpgl::import_to_place`] moves the plot from the
+/// origin to `at` or to the center of `board` (the first artboard). The first read keeps every
+/// page with `rect`, which scales the plot to fit, or with Replace. `apply` reads the plot again
+/// with the transform of the object it replaces, or when the artboard moves before ordinary
+/// placement.
+fn hpgl_placed(p: &Value, board: Option<Rect>, cmd: &str) -> Result<Option<Affine>> {
+    let replace = switch_or(p, "replace", false, cmd)?;
+    if rect_param(p)?.is_some() || replace {
         return Ok(None);
     }
     let c = at_param(p)?.or_else(|| board.map(|b| b.center())).unwrap_or_default();
@@ -457,10 +458,11 @@ fn load_into(
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
-        // every page; else the pages whose art stays on the canvas where `apply` places it.
+        // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
+        // places it.
         let placed = match placed {
             Some(m) => Some(m),
-            None => hpgl_placed(p, board)?,
+            None => hpgl_placed(p, board, cmd)?,
         };
         let i = vectorcraft_cad::hpgl::import_to_place(&src.bytes, placed).map_err(|e| bad(cmd, e))?;
         (i.document, i.warnings)
@@ -1101,7 +1103,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             Some(o) => replace_xf(&st.doc, o, loaded.natural, true, false) * centred,
             None => Affine::translate(at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default().to_vec2()),
         };
-        if hpgl_placed(p, read_for)?.is_none_or(|m| m.as_coeffs() != placed.as_coeffs()) {
+        if hpgl_placed(p, read_for, PLACE)?.is_none_or(|m| m.as_coeffs() != placed.as_coeffs()) {
             loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![], Some(placed))?;
         }
     }

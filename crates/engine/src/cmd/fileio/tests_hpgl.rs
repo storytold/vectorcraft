@@ -158,6 +158,17 @@ fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboa
     edge["at"] = json!([vectorcraft_doc::MAX_COORD - width / 2.0 - 0.25, 0]);
     let r = s.execute("file.place", &edge).unwrap();
     assert_eq!(placed(&s, &r).len(), 1, "{r}");
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+    let old = s.execute("shape.rectangle", &json!({"x": -5, "y": -5, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [old]})).unwrap();
+    let replace = json!({"name": "page.plt", "dataBase64": b64(b"IN;SP1;PA0,0;PD10000000,10000000;PU;"), "replace": true});
+    let r = s.execute("file.place", &replace).unwrap();
+    let bounds = placed(&s, &r);
+    assert_eq!(bounds.len(), 1, "{r}");
+    assert!(on_canvas(&bounds[0]), "a page lies past the canvas");
 }
 
 #[test]
