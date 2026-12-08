@@ -1398,6 +1398,34 @@ fn a_roland_gx_takes_only_its_own_camm_framing_and_leaves_the_tool_to_its_panel(
 }
 
 #[test]
+fn a_camm_cut_at_the_top_edge_whose_height_rounds_up_still_exports() {
+    let gx24 = Language::Camm(Camm::Gx24);
+    // A 10.02 mm line along the feed at the media's top edge: its height rounds up to 401 units
+    // (10.025 mm), which is also where the top edge is written from the cut's bottom.
+    let line = poly(1, &[(0.0, 0.0), (0.0, 10.02 / MM_PER_PT)], false);
+    let at_top = plan(&[&line], &Options { language: gx24, ..Options::default() }).unwrap();
+    assert!(at_top.bounds_mm[1].abs() < 1e-9);
+    let written = String::from_utf8(encode(&at_top).unwrap().0).unwrap();
+    assert!(written.contains("PU0,401;\r\nPD0,0;"), "{written}");
+    // Every height at the top edge exports, whichever way it rounds.
+    for steps in 1..200 {
+        let tall = poly(1, &[(0.0, 0.0), (0.0, f64::from(steps) * 0.0123 / MM_PER_PT)], false);
+        let plan = plan(&[&tall], &Options { language: gx24, ..Options::default() }).unwrap();
+        assert!(program(&plan).is_ok(), "{steps} steps");
+    }
+    // A top above the edge is refused once it writes a unit past the edge: 0.012 mm above it
+    // rounds to the edge, 0.013 mm above it to one unit past.
+    let raised = |up: f64| Plan { toolpaths: vec![vec![(0.0, -up), (0.0, 10.0)]], bounds_mm: [0.0, -up, 0.0, 10.0], ..at_top.clone() };
+    let written = String::from_utf8(encode(&raised(0.012)).unwrap().0).unwrap();
+    assert!(written.contains("PU0,400;\r\nPD0,0;"), "{written}");
+    assert!(matches!(program(&raised(0.013)), Err(Error::PastLimits(_))));
+    // The rounded height is also checked against the media's length.
+    let on = |length: f64| Plan { media_length_mm: Some(length), ..at_top.clone() };
+    assert!(matches!(program(&on(10.02)), Err(Error::PastLimits(_))));
+    assert!(program(&on(10.025)).is_ok());
+}
+
+#[test]
 fn camm_refuses_registration_marks() {
     let sq = square(1, 100.0, 100.0, 10.0);
     let mut plan = plan(&[&sq], &Options { language: Language::Camm(Camm::Gx24), ..Options::default() }).unwrap();
