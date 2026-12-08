@@ -151,7 +151,10 @@ mod tests {
         set(&app, "source", json!("$ x^2 $"));
         assert!(matches!(press_ok(&mut app), Some(HeldOk::Accepted)));
         close(&app);
-        let info = app.session.execute("type.typst.info", &json!({ "id": ids[0].0 })).unwrap();
+        // The edit replaces the object (it gets a new id) and keeps it the only one, selected.
+        let edited = vectorcraft_engine::cmd::typst::selected(&app.session).unwrap();
+        assert_eq!(edited.len(), 1, "edited in place, not added");
+        let info = app.session.execute("type.typst.info", &json!({ "id": edited[0].0 })).unwrap();
         assert_eq!(info["source"], "$ x^2 $");
         // An error keeps the dialog open.
         super::open(&mut app).unwrap();
