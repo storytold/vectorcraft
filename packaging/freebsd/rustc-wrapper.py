@@ -20,8 +20,9 @@ other job slots are held by compiles waiting for the lock. The wrapper reads onl
 variable, not `-j` or `build.jobs`; without the variable, a large compile keeps Cargo's jobserver.
 A negative value counts back from the number of CPUs, as in Cargo.
 
-The lock file is `.rustc-wrapper.lock` in CARGO_TARGET_DIR, or in the temporary directory when
-that is unset. Do not rewrite the wrapper as a /bin/sh script: dash drops environment variables
+The wrapper uses `.rustc-wrapper.lock` in CARGO_TARGET_DIR when it is an absolute path.
+It uses `/tmp/.rustc-wrapper.lock` when CARGO_TARGET_DIR is unset, empty, or relative.
+Do not rewrite the wrapper as a /bin/sh script: dash drops environment variables
 whose names are not shell names, such as CARGO_BIN_EXE_vectorcraft-cli, and the integration tests
 that read them then fail to compile.
 """
@@ -29,7 +30,6 @@ import fcntl
 import os
 from pathlib import Path
 import sys
-import tempfile
 
 LARGE_CRATES = frozenset({"vectorcraft_engine", "vectorcraft_ui_egui"})
 LOCK_NAME = ".rustc-wrapper.lock"
@@ -44,8 +44,10 @@ def crate_name(args):
 
 
 def lock_path(environ):
-    directory = environ.get("CARGO_TARGET_DIR") or tempfile.gettempdir()
-    return Path(directory) / LOCK_NAME
+    directory = Path(environ.get("CARGO_TARGET_DIR", ""))
+    if not directory.is_absolute():
+        directory = Path("/tmp")
+    return directory / LOCK_NAME
 
 
 def take_lock(path, exclusive):

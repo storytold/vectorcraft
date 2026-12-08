@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks for packaging/freebsd/rustc-wrapper.py with a stand-in compiler; no Rust build."""
 import fcntl
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 WRAPPER = Path(__file__).resolve().parent / "rustc-wrapper.py"
 LOCK_NAME = ".rustc-wrapper.lock"
@@ -92,6 +94,23 @@ class RustcWrapperTests(unittest.TestCase):
     def test_a_large_crate_compiles_alone(self):
         self.start("--crate-name", "vectorcraft_engine", "--test")
         self.assertFalse(self.can_lock(fcntl.LOCK_SH))
+
+    def test_a_relative_target_dir_uses_the_same_lock_from_different_working_directories(self):
+        spec = importlib.util.spec_from_file_location("rustc_wrapper", WRAPPER)
+        wrapper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wrapper)
+
+        self.addCleanup(os.chdir, os.getcwd())
+        env = {"CARGO_TARGET_DIR": "relative-target", "TMPDIR": "../tmp"}
+        for name in ("first", "second"):
+            with self.subTest(directory=name):
+                root = Path(self.dir.name) / name
+                package = root / "package"
+                package.mkdir(parents=True)
+                (root / "tmp").mkdir()
+                os.chdir(package)
+                with patch.dict(os.environ, env), patch.object(tempfile, "tempdir", None):
+                    self.assertEqual(wrapper.lock_path(env), Path("/tmp/.rustc-wrapper.lock"))
 
     def test_other_crates_compile_together_but_not_beside_a_large_one(self):
         self.start("--crate-name", "vectorcraft_geom", "--crate-type", "lib")
