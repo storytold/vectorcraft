@@ -194,9 +194,8 @@ impl StackDialog for ArtboardOptionsDialog {
         let refusal = self.held.refusal().map(|(reason, at)| (reason.as_str().to_string(), at.clone()));
         let setup = &self.setup;
         let latest = Cell::new(None);
-        let mut form = FormDialog::new(tl!("Artboard Options"), Bind::bound(&mut self.value))
-            .accept_stays_open(true)
-            .ok_enabled(!self.held.is_waiting());
+        let mut form =
+            FormDialog::new(tl!("Artboard Options"), Bind::bound(&mut self.value)).accept_stays_open(true).ok_enabled(!self.held.is_waiting());
         // The Color Picker opened over this one samples the window around the canvas, so a scrim of this one under
         // it would darken every colour it picks.
         if stack.has_child(id) {
