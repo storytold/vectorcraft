@@ -122,8 +122,24 @@ impl Making {
     /// OK then blend the objects selected now.
     fn drop_moved_preview(&mut self, app: &mut VectorcraftApp) {
         let Some(shown) = self.shown.take() else { return };
-        let Some(current) = app.session.active().map(|st| st.selection.clone()) else { return };
+        let Some(st) = app.session.active() else { return };
+        let mut current = st.selection.clone();
         if current != shown {
+            // The previewed blend goes with the preview: a selection holding it holds its original inputs instead.
+            if current.objects.iter().any(|id| shown.objects.contains(id))
+                && let Some(interaction) = &st.interaction
+            {
+                let mut objects: Vec<NodeId> = vec![];
+                for id in &current.objects {
+                    let keys: Vec<NodeId> = if shown.objects.contains(id) { interaction.selection.objects.clone() } else { vec![*id] };
+                    for key in keys {
+                        if !objects.contains(&key) {
+                            objects.push(key);
+                        }
+                    }
+                }
+                current.set(objects);
+            }
             std::mem::take(&mut self.preview).cancel(app);
             let _ = app.session.select(|_, selection| *selection = current);
         } else {
@@ -254,21 +270,15 @@ fn ok_make(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String>
     }
     open.drop_moved_preview(app);
     let Making { opening, document, preview, .. } = open;
-    if let Err(e) = preview.commit(app, MAKE_CMD, make_params(&result.fields)) {
+    let p = make_params(&result.fields);
+    if let Err(e) = preview.commit(app, MAKE_CMD, p.clone()) {
         // The attempt ended the preview; the next frame starts a new one over the same values.
         app.object_dialogs.blend_make = Some(Making { opening, document, preview: LivePreview::default(), shown: None });
         return Err(e);
     }
-    let made = app.session.selected_blend_ids();
-    let spec = made.first().and_then(|id| match &app.session.doc().ok()?.doc.node(*id)?.kind {
-        vectorcraft_doc::NodeKind::Blend { spec, .. } => Some((spec.spacing, spec.orientation)),
-        _ => None,
-    });
-    if let Some((spacing, orientation)) = spec {
-        let d = app.session.prefs.blend_options.unwrap_or_default();
-        app.session.prefs.blend_options = Some(vectorcraft_doc::live::BlendDefaults { spacing, orientation, ..d });
-    }
-    Ok(())
+    let mut defaults = p;
+    defaults["defaults"] = json!(true);
+    app.run(CMD, defaults).map(|_| ())
 }
 
 /// Open Blend Options on the selected blend's options (else those new blends start with).
@@ -640,6 +650,58 @@ mod tests {
         assert!(blends(&app).is_empty());
         assert!(app.session.active().unwrap().selection.objects.is_empty(), "Cancel keeps the later selection");
         assert!(!app.session.in_interaction());
+    }
+
+    #[test]
+    fn selecting_the_previewed_blend_with_another_object_blends_its_keys_and_that_object() {
+        let mut app = app_with_two_objects();
+        let pair: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let third = app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": pair })).unwrap();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        frame(&mut app);
+        let previewed = app.session.selected_blend_ids();
+        assert_eq!(previewed.len(), 1, "the blend of two previews and is selected");
+
+        app.run("select.set", json!({"ids": [previewed[0].0, third]})).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        let made = app.session.selected_blend_ids();
+        let keys = match &app.session.doc().unwrap().doc.node(made[0]).unwrap().kind {
+            NodeKind::Blend { children, .. } => children.len(),
+            _ => panic!("not a blend"),
+        };
+        assert_eq!((blends(&app).len(), keys), (1, 3), "one blend of the two keys and the third object");
+    }
+
+    #[test]
+    fn selecting_the_previewed_blend_with_another_object_restores_an_existing_blend_input() {
+        let mut app = app_with_two_objects();
+        let mut expected: Vec<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let original = app.run("object.blend.make", json!({"steps": 3})).unwrap()["id"].as_u64().unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let third = app.run("shape.rectangle", json!({"x": 100, "y": 150, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        expected.extend([second, third]);
+        app.run("select.set", json!({"ids": [original, second]})).unwrap();
+        crate::menus::invoke(&mut app, MAKE_CMD, json!({}));
+        assert!(is_open(&app));
+        frame(&mut app);
+        let previewed = app.session.selected_blend_ids();
+        assert_eq!(previewed.len(), 1, "the blend of the original blend and the second object previews and is selected");
+
+        app.run("select.set", json!({"ids": [previewed[0].0, third]})).unwrap();
+        frame(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(blends(&app).len(), 1, "no empty blend is left behind");
+        let made = app.session.selected_blend_ids();
+        assert_eq!(made.len(), 1);
+        let keys: Vec<u64> = match &app.session.doc().unwrap().doc.node(made[0]).unwrap().kind {
+            NodeKind::Blend { children, .. } => children.iter().map(|child| child.id.0).collect(),
+            _ => panic!("not a blend"),
+        };
+        assert_eq!(keys, expected, "one blend holds the original two keys, the second object and the third object");
     }
 
     #[test]
