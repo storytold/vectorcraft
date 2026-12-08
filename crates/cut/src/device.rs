@@ -1,6 +1,6 @@
-//! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of the
-//! Graphtec and Silhouette vendor id, a serial port, a raw network socket (port 9100 by default),
-//! or a file such as a printer device.
+//! The ports a cut job is sent through (the `device` feature, desktop only): a USB cutter of a
+//! vendor id the machine table lists ([`is_usb_cutter`]), a serial port, a raw network socket (port
+//! 9100 by default), or a file such as a printer device.
 //!
 //! A stopgap, as [`crate::send`] is: the craft-libs pin bump that brings the shared machine layer
 //! (<https://github.com/storytold/stencilcraft/issues/216>) replaces this module.
@@ -273,11 +273,17 @@ fn bracketed(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() }
 }
 
-/// The USB cutters connected, of [`USB_VENDOR`].
+/// Whether a USB device of `vendor` is listed as a cutter: [`USB_VENDOR`], or the vendor id of a
+/// machine in [`crate::MACHINES`] (the CAMEO 5 Alpha line has its own).
+pub fn is_usb_cutter(vendor: u16) -> bool {
+    vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb.is_some_and(|(v, _)| v == vendor))
+}
+
+/// The USB cutters connected, of a vendor id [`is_usb_cutter`] takes.
 pub fn usb_cutters() -> io::Result<Vec<Found>> {
     let devices = nusb::list_devices().wait().map_err(io::Error::from)?;
     Ok(devices
-        .filter(|d| d.vendor_id() == USB_VENDOR)
+        .filter(|d| is_usb_cutter(d.vendor_id()))
         .map(|d| {
             let location = location(&d);
             let product = d.product_string().map_or_else(|| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), str::to_string);
@@ -306,7 +312,7 @@ impl UsbPort {
         let info = nusb::list_devices()
             .wait()
             .map_err(io::Error::from)?
-            .filter(|d| d.vendor_id() == USB_VENDOR)
+            .filter(|d| is_usb_cutter(d.vendor_id()))
             .find(|d| at.is_none_or(|l| location(d) == l))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no cutter is connected by USB"))?;
         let device = info.open().wait().map_err(io::Error::from)?;

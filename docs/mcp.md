@@ -5947,6 +5947,19 @@ and is saved with the preferences. Any other value is an error and changes nothi
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
 ```
 
+## Interface direction
+
+Preferences › User Interface › Direction (`prefs.set {key: "uiDirection", value}`) chooses which way the interface is
+laid out. `language`, the default, follows the interface language: Arabic and Persian are laid out right to left,
+other languages left to right. `ltr` and `rtl` choose one direction for every language. In a right-to-left interface
+the framework mirrors its rows, docks, menus, tabs, lists and directional icons, and egui's own widgets run right to
+left. The change shows at once, in Preferences before OK too, and is saved with the preferences.
+Preferences saved without the key use `language`. Any other value is an error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiDirection","value":"rtl"}}}
+```
+
 ## Docking toolbars made with New Toolbar
 
 A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
@@ -6244,7 +6257,7 @@ already walks Image Trace. Short agent entry points:
   Symbol Type, `static` by default for the command and `dynamic` by default in the Symbol Options dialog;
   `alignToPixelGrid` is Symbol Options › Align to Pixel Grid, off by default: when it is on, the horizontal and
   vertical straight segments of the paths in the symbol's art snap to whole points (half points for an odd centered
-  stroke) as the art is drawn at the symbol's natural size, its stroke weights become whole points, and each instance
+  stroke) as the art is drawn at the symbol's natural size, its stroke weights of 1 pt or more become whole points, and each instance
   placed at that size, reflected across one axis or not, moves to whole points and goes back to them after every move;
   VectorCraft leaves a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's
   art, where it is, snaps the art again after it is edited, and does not count
@@ -6844,13 +6857,14 @@ already walks Image Trace. Short agent entry points:
   than 8 MiB (`the action set would be larger than 8 MiB`), and then no recording starts. The panel's Create
   New Action button and menu's New Action… open the `actionNew` dialog, whose Record runs this; its Choose Align To at
   playback checkbox sets `automaticAlignTo`.
-- Actions: `ui.action.record {set?, action?, after?}` starts recording a new action in the chosen set, or the current
-  set when `set` is left out, and returns `{set, name}`. With no sets, it creates Set 1. The action gets the next
-  available `Action N` name in that set. With `action`, it records into the action at `action` in set `set` instead
+- Actions: `ui.action.record {set?, action?, after?}` adds a new action with no steps after the existing actions of the
+  chosen set, or the current set when `set` is left out, starts recording into it, and returns `{set, name}`. With no
+  sets, it creates Set 1. The action gets the next available `Action N` name in that set, and `ui.action.stop` puts
+  the recorded steps in it; when none were recorded, the action stays with no steps. With `action`, it records into the action at `action` in set `set` instead
   and returns `{set, action, name}`: `ui.action.stop` puts the recorded steps after step `after` of that action, or
   after its last step when `after` is left out, and the steps after them keep whether they are excluded. The Actions
-  panel's Begin Recording button runs this command with the selected action and its selected step, and with neither
-  when no action is selected. `action` without `set`, `after` without `action`, an index past the last set, action or
+  panel's Begin Recording button runs this command with the selected action and its selected step. When no action is
+  selected, the button opens the `actionNew` dialog instead, as the Create New Action button does. `action` without `set`, `after` without `action`, an index past the last set, action or
   step, an invalid set or an existing recording is an error and leaves the sets and recording unchanged, and so is a
   set where the new action
   would give it more than 1,000 actions or an action set file larger than 8 MiB. While a recording (this one or
@@ -7023,9 +7037,9 @@ already walks Image Trace. Short agent entry points:
   keeps its value. Any other `speed` or `seconds` is an error, and then nothing changes. The setting is kept with the UI
   preferences. The panel menu's Playback Options… opens the `actionPlayback` dialog (`speed`, `seconds`), whose OK runs
   this. Batch… (`action.batch`) plays every step at once whatever the setting.
-- Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` made
-  for it or the action `ui.action.record` named, at the place it named, else in a new action after the last action of
-  its set, and returns `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
+- Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
+  `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
+  `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
   stay, and the rest do not play. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
@@ -9175,7 +9189,8 @@ A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
 or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
-an appearance Expand Appearance expands (`object.expand.info`'s `appearance`); `object.expand` itself still bakes
+an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
+`object`, `fill` and `stroke` all false; `object.expand` itself still bakes
 effects and outlines strokes in one step.
 
 ```json
@@ -9419,9 +9434,11 @@ the defaults before that; Cancel and an OK that fails leave the kept choices as 
 launches. Choosing Object → Expand… in the in-window menu bar with Alt (Option on macOS) held sends `immediate: true`, which expands the selection
 at once with those choices, or the defaults before any OK, in one undo step, as OK in the dialog would
 ([the help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html)
-describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When none of the kept
-choices has something to expand in the selection, `immediate: true` opens the dialog on them instead and changes
-nothing. A selection with appearance attributes refuses both, as the dimmed menu item does. An `immediate` of null is
+describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When the selection has
+something for one of Object, Fill and Stroke but none of the kept choices turns that option on, `immediate: true` opens
+the dialog on them instead and changes nothing. Both refuse, as the dimmed menu item does, a selection with appearance
+attributes, a selection with nothing for any of Object, Fill and Stroke (`Expand: nothing to expand`), and an object
+selected in a dynamic symbol instance's art (`object.expand`'s refusal of it). An `immediate` of null is
 treated as omitted, and any other value that is not true or false is an error.
 
 ```json
@@ -10656,15 +10673,18 @@ the help page,
 It returns `{ids}`, the objects whose property changed. While the property is on:
 
 - The object's horizontal and vertical straight segments sit on whole points, or on half points when a stroke centered
-  on the path has an odd weight, so that the stroke's edges fall on the pixel grid. A stroke that is hidden or has no
-  paint does not count. Its stroke weights are whole points, at least 1.
+  on the path has an odd weight, so that the edges of a stroke of whole points fall on the pixel grid. A stroke that is
+  hidden or has no paint does not count. Its stroke weights of 1 pt or more are whole points; a weight below 1 pt is
+  kept as it was set (VectorCraft's own rule), and its painted edges fall between grid lines. Its segments snap to
+  half points when another visible, painted, centered stroke on the object has an odd weight, and to whole points
+  otherwise.
 - Every move, scale, rotation, reflection, shear, Transform Each, Align or Distribute move (of objects or of
   direct-selected anchors), Transform panel change, move of direct-selected anchors or of one anchor
   (`path.moveAnchor`), new anchors from `path.setAnchors`, live shape change (`object.setLiveShape`), move of a
   compound path's path on its own, and artboard move or resize that carries the art (`artboard.move` with
   `moveArt`, `artboard.setProps` with art, Rearrange Artboards) snaps those segments again, as do the art copies of `artboard.move` with `copy` and Duplicate
   Artboards, the copies that `edit.duplicate` and the paste commands move, and `object.slice.move` of an object slice,
-  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds the new weight. An
+  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds a new weight of 1 pt or more. An
   appearance edit that adds, removes, hides, repaints or reweighs a stroke snaps them again too:
   `appearance.setItem`, `appearance.addStroke`, `appearance.removeItem`, `appearance.clear`,
   `appearance.reduceToBasic`, `appearance.showAllHidden`, `appearance.transfer` (both objects), `appearance.copyFrom`
@@ -13051,7 +13071,10 @@ preferences: `text/plain` (the text of a type-only copy, else the SVG markup wit
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
 (`copyAsSvg`), `application/pdf` (`copyAsPdf`) and `image/png` (always; PDF and PNG need objects with an
 area). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
-`clipboard.exportSvg` would refuse the SVG. Each one has a query command:
+`clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
+the objects were copied from, as Save As SVG writes them: a copy from a millimeter document gives its size in `mm`,
+and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one has a query
+command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,
 transparent around them). As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
@@ -14051,8 +14074,17 @@ and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutti
 [Jaguar V](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar-v),
 [Jaguar VI](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar6),
 [RX II](https://www.gccworld.com/product/cutting-plotter-supremacy/rx-ii); the RX II 101S takes the page's 1010 mm),
-and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
-what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
+and none of its rows has been checked on the machine itself. The CAMEO 5 line (CAMEO 5, 5 Plus and Pro MK-II) takes
+force 1 to 40 and speed 1 to 30, and the Portrait 3 and 4 speed 1 to 10, as OpenCutter's machine profiles give them
+([`cameo5.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/cameo5.py),
+[`portrait.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/portrait.py)).
+The CAMEO 5 Alpha and Alpha Plus take the same ranges
+([`cameo5_alpha.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/cameo5_alpha.py)),
+with the media sizes and cutting speeds of Silhouette America's
+specifications ([Alpha](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha),
+[Alpha Plus](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha-plus)). The Silhouette Curio 2 is listed by its
+USB ids only: it has no `languages`, and a job for it is refused. The reply also lists the `tools`, with the blade
+`depth` range of each tool whose depth the machine sets, and the `languages` with what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
 `tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
 past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
@@ -14062,7 +14094,10 @@ width), and a `mediaLength` past the longest cut the machine makes along the fee
 only in the Silhouette ones: given in another language, or for a
 machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
 255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm.
+Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
+`deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
+for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
@@ -14110,7 +14145,7 @@ ranges, layout and order rules above are VectorCraft's own.
 ```
 
 File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
-`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
 `positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
 row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
 dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
@@ -18115,8 +18150,10 @@ and when a key has no bounds it is the color count alone. When the colors match,
 key holds a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. `starts` gives, per object, the anchor of its first subpath the blend starts
-from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). Steps
+keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
+tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
+in a group, in order; an index past the last anchor is an error. The subpath holding the anchor starts there, and
+an open path's last anchor runs it the other way. Steps
 between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
@@ -18171,7 +18208,7 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 {"name":"run_command","arguments":{"command":"object.blend.spine.moveAnchor","params":{"id":40,"anchor":1,"x":150,"y":20}}}
 ```
 
-`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?}`
+`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, defaults?}`
 sets the options of every selected blend, or of the blend `id` alone. Each blend takes only the options given and
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `spacing` without `value`, `steps` or `distance` keeps the count of a blend already in that
@@ -18179,7 +18216,9 @@ mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
-spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
+spacing and orientation new blends start with; `defaults: true` sets them while blends are selected too, and leaves
+those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). Object › Blend
+› Make's OK runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
@@ -18212,7 +18251,8 @@ a recording counts as half pressure, half tilt, 0° and the wheel half way, as b
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
 starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
 kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths, and type, symbol instances and
+one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
+path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
@@ -18723,7 +18763,8 @@ Tools:
   (`tool.setOption`, or the panel with no shape selected) are the next shape's numbers, as the commands take them.
   Canceling a Parametric Shape panel edit or Shape menu choice restores its opening value: a selected shape's edit is
   one undo step that the cancel takes back, and with no shape selected the tool keeps its opening option. With no
-  shape selected, a highlighted Shape menu entry applies only once it is chosen.
+  shape selected, a highlighted Shape menu entry applies only once it is chosen. A double-click on the tool
+  (`tool.options {tool: "parametricShape"}`) shows the Parametric Shape panel.
 - **Corner Tool** (`cornerTool`, or the UI command `addon.pathtools.cornerTool`, which also shows the Anchor Inspector
   panel with its Corners section): edits the app's Live Corners on any path, selected or not. Over an anchor where two
   sides meet at an angle the anchor shows; a click runs `addon.pathtools.cornerSet` with the tool's `radius` (pt, 10)
@@ -18733,7 +18774,8 @@ Tools:
   cuts corners on every anchor in the marquee, replacing those there; a plain marquee selects the corners inside (Shift
   toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
   Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
-  accepting keeps the new setting without editing the document or adding Undo.
+  accepting keeps the new setting without editing the document or adding Undo. A double-click on the tool
+  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends
@@ -18748,7 +18790,8 @@ Tools:
   different in length, or at over 120° at an end, are left alone. Options (`tool.setOption`, or the panel, kept with the
   preferences): `diameter` (0.25 to 200 pt, 20), `tolerance` (how near two anchors count as coincident, 0 to 3 pt,
   0.002) and `together` (Keep Shared Points Together). Canceling a Diameter or Coincidence edit restores its
-  opening tool value; accepting keeps the setting without editing the document or adding Undo.
+  opening tool value; accepting keeps the setting without editing the document or adding Undo. A double-click on the
+  tool (`tool.options {tool: "sharedEdge"}`) shows the Anchor Inspector panel.
 - **Tangent Circle Tool** (`tangentCircle`): draws a circle on two path segments of any unlocked paths, selected or
   not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment;
   over a second segment the circle that would be drawn shows (in `color`) with its center cross, its radii to the two
@@ -18802,9 +18845,10 @@ Tools:
   keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,
   on any path that can be edited, selected or not. A click runs `addon.pathtools.trim` with `at`, for the path within 4
-  screen pixels of the pointer. A drag draws a rectangle and runs it with `rect` on release; once the pointer has
-  gone 3 screen pixels from the press, the gesture stays a drag even when it ends near the press. An Alt-drag draws a
-  freehand line and runs it with `points` on release; a line of more than 65,536 points is dropped. Nothing changes
+  screen pixels of the pointer. A drag draws a freehand line, as the Knife does, and runs it with `points` on release;
+  a line of more than 65,536 points is dropped. An Alt-drag draws a rectangle and runs it with `rect` on release.
+  Alt at the press decides which. Once the pointer has gone 3 screen pixels from the press, the gesture stays a drag
+  even when it ends near the press. Nothing changes
   while dragging, and Escape during a drag removes nothing. Hovering draws in red the stretch a click there would
   remove. It draws nothing when a click would remove nothing, or when finding the path's crossings takes more than a
   twentieth of the work a click may do. A drag draws in red every stretch its release would remove while it reaches at
@@ -19161,7 +19205,8 @@ Smart Pen is a built-in add-on: one tool that draws paths and edits their points
 switching tools. Its commands are `addon.pen.*`; in the desktop app it lives in Object › Plug-ins › Smart Pen, in its
 panel (`window.panel {panel: "smartPen"}`) and in the Smart Pen Tool (`smartPen`), which both shipped toolbars show in
 the Pen tool's group, after the Quick Pen (`ui.tool.list` lists it there); it has no shortcut. Each gesture and each command is
-one undo step; an edit that changes nothing makes no step. The standard Pen tool is unchanged.
+one undo step; an edit that changes nothing makes no step. The standard Pen tool is unchanged. A double-click on the
+tool (`tool.options {tool: "smartPen"}`) shows the Smart Pen panel.
 
 The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the segment a click adds:
 

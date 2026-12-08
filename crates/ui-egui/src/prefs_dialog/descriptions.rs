@@ -289,6 +289,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("uiScaling", "Makes the interface larger or smaller; art on the canvas keeps its size at the same zoom."),
     ("scaleCursorWithUi", "The tool pointers VectorCraft draws grow and shrink with UI Scaling; off, they keep their size."),
     ("interfaceLanguage", "The language of the interface; Auto uses the system's language. The dialog switches language as soon as you choose one."),
+    (
+        "uiDirection",
+        "Which way the interface is laid out: Language follows the interface language, right to left for Arabic, Hebrew and Persian; Left to Right and Right to Left keep one direction for every language.",
+    ),
     // Performance
     ("gpuPerformance", "Animated Zoom works only while this is on; off, Animated Zoom is dimmed and zooming does not animate."),
     (

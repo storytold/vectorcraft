@@ -34,7 +34,7 @@ use crate::DocState;
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
-        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty). Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
+        cmd!(query "clipboard.exportSvg", "Clipboard as SVG", [], None, "{} → {svg} the copied objects as standalone SVG (null when the clipboard is empty), its width and height in the units of the document they came from, as Save As SVG writes them. Under automation read roots it is refused while the SVG would name a linked image's file outside them (an image whose pixels the clipboard doesn't hold; a relative path is followed from the document the objects came from while it is open)", always, export_svg),
         cmd!(
             query "clipboard.importSvg",
             "Load SVG into Clipboard",
@@ -126,6 +126,9 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
+    /// The units of the document the objects came from. The clipboard's SVG writes its size in
+    /// them, as Save As SVG writes that document's.
+    pub units: vectorcraft_doc::Unit,
 }
 
 /// The layer an object was copied from, as Paste Remembers Layers finds it again: the top-level
@@ -488,6 +491,7 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
+            units: self.units,
         }
     }
 
@@ -496,7 +500,10 @@ impl Clipboard {
         if !self.has_art() {
             return None;
         }
-        let d = self.to_document();
+        let mut d = self.to_document();
+        // Sized in the source document's units, so SVG readers that treat unitless lengths as
+        // CSS pixels (96 per inch) read a millimeter document's art at its size.
+        d.units = self.units;
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
         let flat = super::rasterfx::flatten_pixel_effects(&d);
         Some(vectorcraft_svg::export(

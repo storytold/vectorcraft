@@ -656,7 +656,10 @@ holds it; `__canSteps` says whether `steps` is, which also needs
 `gradient: "objects"`. `ui.dialog.confirm` runs `object.expand` with them as
 one undo step. While the selection has an appearance Expand Appearance expands (effects, several fills or strokes, a
 brush: `object.expand.info`'s `appearance`), the menu item is dimmed with a tooltip to use Object → Expand Appearance
-first, and `ui.expandDialog` refuses with that message (#3089).
+first, and `ui.expandDialog` refuses with that message (#3089). While none of `object`, `fill` and `stroke` has
+anything to expand (`object.expand.info` reports all three false, as for a path with a solid fill and no stroke), the
+menu item is dimmed and `ui.expandDialog` refuses with `Expand: nothing to expand`, the error `object.expand` gives
+(#11253).
 These `__can*` fields update when the dialog next draws, so read them with `ui.inspect` after the next frame,
 not from the reply to `ui.dialog.set`.
 
@@ -1206,7 +1209,11 @@ Blend Options (Object › Blend › Blend Options…, `ui.blendOptions`, the Ble
 toolbar button) opens the `blendOptions` dialog on the selected blend's options: `spacing` (`smooth` | `steps` |
 `distance`), `steps`, `distance` (pt), `orientation` (`page` | `path`) and `preview`; it previews live and
 `ui.dialog.confirm` keeps the change as one undo step. With no blend selected (`__target: "defaults"`) OK sets what
-new blends start with. The Blend tool (`ui.tool.select {tool: "blend"}`): `ui.pointer` down on an object, then on
+new blends start with. Object › Blend › Make and its shortcut open the same dialog (`__target: "make"`) when two or
+more objects are selected, on the options new blends start with (or those of a blend among the objects): with
+`preview` on, the blend of the selected objects shows live; OK makes it as one undo step and keeps its spacing and
+orientation for new blends, and Cancel makes nothing and records no undo step. `object.blend.make` run as a command
+(scripts, MCP `command_run`, the Blend panel's Make and the Blend tool's clicks) makes the blend without the dialog. The Blend tool (`ui.tool.select {tool: "blend"}`): `ui.pointer` down on an object, then on
 another, blends them; down on an anchor point blends from that point; each further object clicked joins the blend.
 A selected blend shows its spine. With Direct Selection (`directSelection`) a `ui.pointer` drag from a spine point
 moves it (`object.blend.spine.moveAnchor`, one undo step) and, once a point is clicked, from one of its handles

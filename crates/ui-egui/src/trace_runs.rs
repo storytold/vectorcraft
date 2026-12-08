@@ -157,6 +157,18 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
+/// Waits for each trace running to end and leaves what it handed back for [`poll`] to apply.
+#[cfg(test)]
+pub(crate) fn wait_until_done(app: &mut VectorcraftApp) {
+    for r in &mut app.trace_runs.running {
+        let (tx, done) = channel();
+        if let Ok(handed) = r.done.recv() {
+            let _ = tx.send(handed);
+        }
+        r.done = done;
+    }
+}
+
 /// Waits for each trace running to end, in the order they were started, and applies it as
 /// [`poll`] does once it is done.
 #[cfg(test)]
