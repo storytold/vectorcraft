@@ -624,10 +624,12 @@ pub(crate) fn draw_radios(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Do the panel, the stop popover and swatch drops edit the points of `g`, the gradient behind
-/// the active proxy? Only for a freeform gradient on art: the one the active tool paints with
-/// lies on no object, so its stops stand for its colors, as in the Color panel.
+/// the active proxy? Only for a freeform gradient on art: the one the active tool paints with, and
+/// the default for new art shown with nothing selected, lie on no object, so their stops stand for
+/// their colors, as in the Color panel.
 pub(crate) fn edits_points(app: &VectorcraftApp, g: &GradientPaint) -> bool {
-    g.gradient.kind == GradientKind::Freeform && !app.session.tool_paints(!app.session.fill_active)
+    let on_art = app.session.active().is_some_and(|st| !st.selection.subjects().is_empty());
+    g.gradient.kind == GradientKind::Freeform && on_art && !app.session.tool_paints(!app.session.fill_active)
 }
 
 /// The gradient behind the active proxy.

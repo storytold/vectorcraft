@@ -1415,14 +1415,21 @@ fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
 }
 
 /// A row's name link was clicked: the row is selected and the panel that edits it opens as its
-/// popover (an effect edits itself); new art's Fill:/Stroke: first makes that paint of the next
-/// object the one the Color panel edits.
+/// popover (an effect edits itself; a fill with a gradient opens the Gradient panel on its stops); new art's
+/// Fill:/Stroke: first makes that paint of the next object the one the Color panel edits.
 fn follow_link(app: &mut VectorcraftApp, node: Option<&Node>, key: RowKey) {
     match key {
         RowKey::Item(i) => {
             select_row(app, Sel::Item(i));
-            let stroke = node.and_then(|n| n.appearance.items.get(i)).is_some_and(|it| !it.is_fill());
-            open_row_popup(app, if stroke { "stroke" } else { "color" }, key);
+            let item = node.and_then(|n| n.appearance.items.get(i));
+            let stroke = item.is_some_and(|it| !it.is_fill());
+            let gradient = item.is_some_and(|it| matches!(it.paint(), Paint::Gradient(_)));
+            let panel = match (stroke, gradient) {
+                (true, _) => "stroke",
+                (false, true) => "gradient",
+                (false, false) => "color",
+            };
+            open_row_popup(app, panel, key);
         }
         RowKey::ItemOpacity(_) | RowKey::Opacity => {
             select_row(app, key.sel());
