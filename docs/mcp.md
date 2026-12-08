@@ -18773,7 +18773,9 @@ Tools:
   line has at most 4,096 points; past those limits it draws none. Once finding the crossings takes more than a
   twentieth of the work a release may do, or checking the line against the paths' segments takes more than 1,000,000
   box tests, the drag draws none until the next press. A click or a release still removes what it reaches. The tool
-  has no options. Its cursor is the Knife's (`Knife`): a knife whose blade's point is the hotspot.
+  has one option, `join` (on by default), which it sends with each run as `join`; the Control bar shows it as Join, and
+  a double-click on the tool opens it in Trim at Crossings Tool Options. It is kept with the preferences. Its cursor is
+  the Knife's (`Knife`): a knife whose blade's point is the hotspot.
 
 Commands:
 
@@ -18923,7 +18925,7 @@ Commands:
   one that `addon.pathtools.slideAnchor`, `extend` or `setAnchor` moves go with it, in the same undo step; an Extend Path
   that adds an anchor leaves the old end, and what shares it, where they are. Nothing else in the app changes. It is the
   `together` option of tool `sharedEdge`, off by default. → `{enabled}`.
-- `addon.pathtools.trim {at, tolerance?}`, `{rect}` or `{points}` removes stretches of paths. A stretch runs between two
+- `addon.pathtools.trim {at, tolerance?, join?}`, `{rect, join?}` or `{points, join?}` removes stretches of paths. A stretch runs between two
   neighboring places where the path is crossed, by another path or by itself, or from such a place to an open end.
   `at` ([x, y]) removes the stretch at that point of the nearest path within `tolerance` (0 to 100 pt, default 3; of
   paths equally near, the one on top), and a point where two stretches meet is on the one that starts there. `rect`
@@ -18936,7 +18938,11 @@ Commands:
   Crossings are found on the paths' own outlines, without strokes, brushes or effects. A closed path that loses a
   stretch becomes open. An open path that loses a middle stretch becomes two paths with its appearance, in its place in
   the stacking order. A path that nothing crosses is removed whole, a compound path that loses its last member is
-  removed, and a live shape becomes a plain path. No anchor is added where a stretch that stays meets another. The
+  removed, and a live shape becomes a plain path. No anchor is added where a stretch that stays meets another. `join`
+  (true or false, default true) says what happens to the stretches a path keeps: with true, stretches left side by
+  side stay one piece; with false, each stretch left between two crossings becomes a piece of its own, a path of its
+  own with the path's appearance above it in the stacking order, or, for a path of several subpaths, a subpath of its
+  own. Any other `join` value is an error. The
   pieces of a selected path are selected, and anchors and segments direct-selected on a trimmed path are deselected;
   the rest of the selection stays as it was. One undo step, none when nothing is removed. Only a path that `at`,
   `rect` or `points` reaches is searched for crossings. The command is refused when such a path has more than 10,000
