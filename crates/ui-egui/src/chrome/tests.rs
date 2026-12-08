@@ -3735,3 +3735,42 @@ fn control_bar_swatch_popovers_fit_their_swatches() {
         assert!((heights[0] - heights[1]).abs() < 1.0, "{chip}: a taller window leaves the popover's height alone: {heights:?}");
     }
 }
+
+/// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
+/// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1700 points it
+/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
+/// every node the bar keeps lies inside it.
+#[test]
+fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    bar.room(egui::vec2(1600.0, 300.0)).settle();
+    for field in [x, y, w, h] {
+        assert!(bar.find(field).is_some(), "1600: {field} shows: {:?}", bar.names());
+    }
+    bar.room(egui::vec2(1700.0, 300.0)).settle();
+    for name in [x, y, w, h, "Profile", "Recolor Artwork", "Global Edit Options"] {
+        assert!(bar.find(name).is_some(), "1700: {name} shows: {:?}", bar.names());
+    }
+    let profile = bar.find("Profile").unwrap();
+    let named = bar.texts().into_iter().filter(|t| t.text.starts_with("Uni") && profile.rect.intersects(t.bounds)).count();
+    assert_eq!(named, 0, "the closed picker paints no name");
+    bar.frame(vec![egui::Event::PointerMoved(profile.rect.center())]);
+    bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+    let tip = "Variable Width Profile: Uniform";
+    assert!(bar.texts().iter().any(|t| t.text == tip), "the tooltip reads {tip}: {:?}", bar.texts());
+    bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+    bar.room(egui::vec2(1000.0, 300.0)).settle();
+    assert!([x, y, w, h].iter().all(|field| bar.find(field).is_none()), "1000: the fields leave: {:?}", bar.names());
+    for key in bar.tree().keys() {
+        if let Some(t) = bar.fixture.target(key) {
+            let name = bar.tree().name_of(key);
+            assert!(t.rect.left() >= 0.0 && t.rect.right() <= 1000.0, "1000: {name:?} at {:?} lies inside the bar", t.rect);
+        }
+    }
+}
