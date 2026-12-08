@@ -885,7 +885,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
-| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
+| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
 | `save_file` | `{path?, compress?, version?, preview?, precision?, options?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 5) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), `preview: true` embeds a PNG of the first artboard, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out, live effects are kept, and exporting `vectorcraft` never changes the document's path. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
 | `add_text` | `{text, x?, y?, width?, height?, fit?, fitMinPercent?, path?, mode?, pathEffect?, size?, font?, color?, justify?, vertical?}` | Point type at (x, y) (`justify`: `left`, `center` or `right` starts, centres or ends each line on x); area type with `width`/`height` (`fit`: `none`, `autoHeight`, `shrinkText`, as `text.areaOptions`); or `path` + `mode` (`area`/`onPath`) to flow text in or along a path, with `pathEffect` for type on a path (`rainbow`, `skew`, `3dRibbon`, `stairStep`, `gravity`; SVG export writes type on a path with any effect other than `rainbow` as outlines, with a warning). An invalid effect is rejected before editing. `justify` (also `auto`, `justifyAll`) aligns the paragraphs of every kind, as `text.setStyle` does later. `vertical: true` uses the existing vertical writing mode for every kind (default `false`, horizontal). Returns `{id}`, with `overflow: true` when the text doesn't fit its frame or path. |
@@ -5904,6 +5904,19 @@ and is saved with the preferences. Any other value is an error and changes nothi
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
 ```
 
+## Interface direction
+
+Preferences › User Interface › Direction (`prefs.set {key: "uiDirection", value}`) chooses which way the interface is
+laid out. `language`, the default, follows the interface language: Arabic and Persian are laid out right to left,
+other languages left to right. `ltr` and `rtl` choose one direction for every language. In a right-to-left interface
+the framework mirrors its rows, docks, menus, tabs, lists and directional icons, and egui's own widgets run right to
+left. The change shows at once, in Preferences before OK too, and is saved with the preferences.
+Preferences saved without the key use `language`. Any other value is an error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiDirection","value":"rtl"}}}
+```
+
 ## Docking toolbars made with New Toolbar
 
 A toolbar made with New Toolbar floats when it is made. `window.toolbar.dock {name, side?, order?}` (remote mode,
@@ -9133,7 +9146,8 @@ A path's strokes stay strokes, as the
 [Expand objects](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html) help
 page's two steps imply (Expand Appearance first, then Expand, whose Stroke option outlines strokes): `object.expand`
 or `object.path.outlineStroke` outline them (#3089). Object → Expand… in the menus is dimmed while the selection has
-an appearance Expand Appearance expands (`object.expand.info`'s `appearance`); `object.expand` itself still bakes
+an appearance Expand Appearance expands (`object.expand.info`'s `appearance`), and while `object.expand.info` reports
+`object`, `fill` and `stroke` all false; `object.expand` itself still bakes
 effects and outlines strokes in one step.
 
 ```json
@@ -9377,9 +9391,11 @@ the defaults before that; Cancel and an OK that fails leave the kept choices as 
 launches. Choosing Object → Expand… in the in-window menu bar with Alt (Option on macOS) held sends `immediate: true`, which expands the selection
 at once with those choices, or the defaults before any OK, in one undo step, as OK in the dialog would
 ([the help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html)
-describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When none of the kept
-choices has something to expand in the selection, `immediate: true` opens the dialog on them instead and changes
-nothing. A selection with appearance attributes refuses both, as the dimmed menu item does. An `immediate` of null is
+describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When the selection has
+something for one of Object, Fill and Stroke but none of the kept choices turns that option on, `immediate: true` opens
+the dialog on them instead and changes nothing. Both refuse, as the dimmed menu item does, a selection with appearance
+attributes, a selection with nothing for any of Object, Fill and Stroke (`Expand: nothing to expand`), and an object
+selected in a dynamic symbol instance's art (`object.expand`'s refusal of it). An `immediate` of null is
 treated as omitted, and any other value that is not true or false is an error.
 
 ```json
@@ -13006,20 +13022,27 @@ They are kept across restarts, in the desktop app and in `vectorcraft-cli` alike
 
 ## Clipboard formats
 
-Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type.
+Besides SVG, Copy offers other apps PNG and PDF of the copied objects, and their text when they are all type. In the
+Windows app it also offers an enhanced metafile (EMF), the format Windows office and drawing apps paste as vector art.
 `clipboard.flavours` lists what Copy offers for the current clipboard, best first, by the Clipboard Handling
 preferences: `text/plain` (the text of a type-only copy, else the SVG markup with `copyAsSvg` when the images it
 embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213), `image/svg+xml`
-(`copyAsSvg`), `application/pdf` (`copyAsPdf`) and `image/png` (always; PDF and PNG need objects with an
-area). For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
-`clipboard.exportSvg` would refuse the SVG. Each one has a query command:
+(`copyAsSvg`), `application/pdf` (`copyAsPdf`), `image/emf` (where the system clipboard carries enhanced
+metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
+read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
+`clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
+the objects were copied from, as Save As SVG writes them: a copy from a millimeter document gives its size in `mm`,
+and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one but the EMF has
+a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,
 transparent around them). As in `document.export`, the PDF's and the PNG's replies list their notes in `warnings`
 (type written in the fallback font…; the PNG's also say when an image couldn't be decoded). After Copy or Cut the app
-shows the first note of the PDF and PNG it offers in the status bar and how many there are, and hovering the message lists
-them all, unless another message has replaced the Copy or Cut's while the formats were made. A Copy or Cut without
-notes clears the notes message that an earlier Copy or Cut left. The `clipboard.export*` replies still list every note.
+shows the first note of the PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
+lists them all, unless another message has replaced the Copy or Cut's while the formats were made. In the Windows app
+these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
+notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportPdf` and `clipboard.exportPng`
+replies still list every note of their own format.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
 password?, editingData?}` (the page's objects; with `editingData: true` the data is a `.ai` or `.ait` file, and every
@@ -13047,7 +13070,7 @@ text field or the Type tool has the keyboard, the app waits for them. On Windows
 the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
 clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
-throughout, at most 32768 px a side); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
+throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
 compositor's data-control protocol where it has one, otherwise as the owner of the X11 `CLIPBOARD` selection (a copy
 with only one of them carries that one; when either of these offers can't be made, the copy uses the text if it has
@@ -14002,11 +14025,11 @@ before they are made. Every value is checked: one of the wrong type or out of ra
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
 (the default first), `mediaWidth` and `mediaLength` where they are published (`mediaWidth` is the widest cut across
-the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads; a job
-for one may give the loaded media's width, up to the widest it loads (484 mm for a CE7000-40 that cuts 375 mm), and
-its cut is still refused past the cutting width), the program's step for each language
+the media: for a Graphtec or Roland GX machine this is its cutting width, which is narrower than the widest media it
+loads, listed as `mediaLoad`; a job for one may give the loaded media's width, up to `mediaLoad` (484 mm for a
+CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
-the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
+the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
@@ -14014,8 +14037,23 @@ and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutti
 [Jaguar V](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar-v),
 [Jaguar VI](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar6),
 [RX II](https://www.gccworld.com/product/cutting-plotter-supremacy/rx-ii); the RX II 101S takes the page's 1010 mm),
-and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
-what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
+and none of its rows has been checked on the machine itself. The CAMEO 5 line (CAMEO 5, 5 Plus and Pro MK-II) takes
+force 1 to 40 and speed 1 to 30, and the Portrait 3 and 4 speed 1 to 10, as OpenCutter's machine profiles give them
+([`cameo5.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/cameo5.py),
+[`portrait.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/portrait.py)).
+The CAMEO 5 Alpha and Alpha Plus take the same ranges
+([`cameo5_alpha.py`](https://github.com/MortyNiners/opencutter/blob/e83dc98a17960ce92e0a72e6151af19f634acf43/src/opencutter/machines/cameo5_alpha.py)),
+with the media sizes and cutting speeds of Silhouette America's
+specifications ([Alpha](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha),
+[Alpha Plus](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha-plus)). The Silhouette Curio 2 is listed by its
+USB ids only: it has no `languages`, and a job for it is refused. The Roland GX-24, GX-300, GX-400, GX-500 and GX-640
+(`roland-gx-24` to `roland-gx-640`) cut 584, 737, 1,000, 1,195 and 1,575 mm across and up to 24,998 mm along the feed,
+and load media up to 700, 915, 1,178, 1,372 and 1,842 mm wide, as the
+[GX-24 Reference Guide](https://files.rolanddga.com/Files/GX-24_Guides/Reference_Guide/referenceguide_027.htm), the
+[GX-640/500/400/300 User's Manual](https://downloadcenter.rolanddg.com/contents/manuals/GX-640_USE_EN_R2.pdf) and the
+[CAMM-1 series brochure](https://jorlink.com/pdf/GX-24.pdf) give them; their speed, force and blade offset are set on
+the machine's panel, and they take no registration marks. The reply also lists the `tools`, with the blade
+`depth` range of each tool whose depth the machine sets, and the `languages` with what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
 `tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
 past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
@@ -14025,21 +14063,25 @@ width), and a `mediaLength` past the longest cut the machine makes along the fee
 only in the Silhouette ones: given in another language, or for a
 machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
 255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm.
+Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
+`deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
+for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
 
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
 same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` and `"dmpl"` the bottom-left
-corner their `y` is measured up from, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
+corner their `y` is measured up from, for `"cammGx24"` and `"cammGxPro"` the media's left edge level with the lowest
+point the cut reaches, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
 language with registration marks the first mark, which the machine measures from once it has found the marks. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
-`cut.export` writes, and with `"dmpl"` the closing move back to the origin; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+`cut.export` writes, and with `"dmpl"` the closing move back to the origin; with `"hpgl"` or a CAMM-GL III language the head lifts where the last path ends. It also returns `pathCount` (the paths
 cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
 (default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
 `mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
 
 `cut.dryRun` takes the same keys and returns the program `cut.export` would write as `transcript`, one command per
-line (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
+line without its line ending (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
 and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
 travel the same way as `cut.preview`.
 
@@ -14058,7 +14100,12 @@ describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` 
 dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
-it). An HP-GL job with a coordinate outside -32,768 to 32,767
+it), or CAMM-GL III for the Roland GX cutters, `"cammGx24"` for the GX-24 and `"cammGxPro"` for the GX-300 to GX-640
+(`IN;` and `PA;`, then `PUx,y;` to each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each
+command on its own CR LF line, 40 units to the millimeter, `x` from the media's left edge and `y` up from the lowest
+point the cut reaches, so that the cut starts at the origin set on the machine and `position`'s `y` does not move it;
+the `"cammGxPro"` program starts with 64 semicolons; no speed, force or blade offset is written). The CAMM-GL III
+framing is VectorCraft's own, and it has not been tried on a machine. An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
 with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. A
 `path` naming the file the document was opened from, when opening it left things out, is refused unless
@@ -14073,7 +14120,7 @@ ranges, layout and order rules above are VectorCraft's own.
 ```
 
 File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
-`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
 `positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
 row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
 dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
@@ -14092,9 +14139,13 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
+`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or a vendor id a machine in `cut.machines`
+lists (Roland DG's 0B75, the CAMEO 5 Alpha line's 3844) connected when the dialog opened, each named by the
+product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
-(`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
+(`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows and
+macOS only; on other systems, such as FreeBSD, the dialog does not offer it, `serial` is the default, and a `usb` send
+fails with an error. The job goes out in the background while the dialog shows its
 progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
 reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
 marks waits for the machine to find them before the cut is sent. A status query is sent only once the one before it
@@ -14102,17 +14153,19 @@ has been answered up to the reply's end mark (ETX); a reply cut off by a read th
 that reaches 256 bytes without its ETX fails the send. Input that arrives unasked is dropped before each status
 query: over `usb` or `network`, more than 64 KiB of it still arriving fails the send, and over `serial` the port's
 input buffer is cleared. A `file` cannot answer: a job sent there gets no status check, and a job with registration
-marks is refused. Opening (finding the file's folder included) or writing a `file`, or a `serial` port's sending of
-what it holds queued, that takes more than 30 seconds fails the send, but the system may still finish that open or
+marks is refused. Opening (finding the file's folder included) or writing a `file` that takes more than 30 seconds,
+or a `serial` port's sending of what it holds queued that takes more than 30 seconds past the time those bytes take
+at the port's speed, fails the send, but the system may still finish that open or
 write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
 A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
 connection open to is refused until that connection closes.
-Send becomes Cancel Send while a job goes out. The send checks for a cancel before each 1,000-byte piece, each
+Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each 1,000-byte piece, each
 status query and each read of a reply, and stops at the first check after the cancel. A piece being written when the
 cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
 cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
 stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
-job goes out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog asks the send to stop.
+job goes out, Export Cut File (OK) is refused and the dialog stays open, and opening Cut again leaves the dialog and
+its send as they are. Closing the dialog asks the send to stop.
 The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
 send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
@@ -18078,13 +18131,18 @@ and when a key has no bounds it is the color count alone. When the colors match,
 key holds a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. `starts` gives, per object, the anchor of its first subpath the blend starts
-from (as the Blend tool's clicks on anchor points do; an open path's last anchor runs it the other way). Steps
+keys without bounds make 1 step. `starts` gives, per object, the anchor the blend starts from (as the Blend
+tool's clicks on anchor points do), counted through the object's subpaths, a compound path's members and the paths
+in a group, in order; an index past the last anchor is an error. The subpath holding the anchor starts there, and
+an open path's last anchor runs it the other way. Steps
 between two live rectangles with the same corner kinds and the same rotation and reflection, and with no scale
 or shear left in their transforms, are live rectangles whose width, height and drawn corner radii lie between
 the keys', so their rounded corners stay circular arcs. The drawn radius is a key's radius fitted to its sides (a
 20 by 10 key that stores a radius of 50 blends with a radius of 5). On a straight spine the steps' positions also
-lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching. A start anchor given in
+lie between the keys'; on an edited or replaced spine each step sits on the spine. Other path and live-shape pairs use anchor matching, with up to 20,000 added anchors per
+side spread evenly along the segments; a side that is still shorter gets the rest as anchors of no length at its last
+point. An open path paired with a closed one is matched as a closed path that runs along it and back, so every step is
+closed; a key that is a single point is not folded and takes the other key's open or closed state. A start anchor given in
 `starts` for either key also sends live rectangles through anchor matching; an all-null `starts` does not. With the
 Blend tool, `press_key` Escape drops the object clicked first and stops the next click adding to the blend
 just made; the document and the selection stay as they are. A blend
@@ -18134,7 +18192,7 @@ so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`p
 {"name":"run_command","arguments":{"command":"object.blend.spine.moveAnchor","params":{"id":40,"anchor":1,"x":150,"y":20}}}
 ```
 
-`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?}`
+`object.blend.options {id?, spacing?, value?, steps?, distance?, orientation?, smooth?, easingType?, ramp?, colorShift?, defaults?}`
 sets the options of every selected blend, or of the blend `id` alone. Each blend takes only the options given and
 keeps its own value for the others, so a call with `colorShift` alone leaves each blend's spacing, orientation, type
 and ramp as they were. `spacing` without `value`, `steps` or `distance` keeps the count of a blend already in that
@@ -18142,7 +18200,9 @@ mode, and a blend in another mode takes 5 steps or 10 pt. A hidden or locked `id
 value out of range, a `spacing` that is not a string, an `orientation` other than `page` or `path`, and `value`
 without `spacing` are errors that change
 nothing, and a call that changes no blend records no undo step. With no blend selected and no `id`, the call sets the
-spacing and orientation new blends start with. The Blend panel's Ramp and Shift sliders run it on the selected blends:
+spacing and orientation new blends start with; `defaults: true` sets them while blends are selected too, and leaves
+those blends unchanged (`defaults` that is not a boolean, or `defaults: true` with an `id`, is an error). Object › Blend
+› Make's OK runs it that way after it makes the blend. The Blend panel's Ramp and Shift sliders run it on the selected blends:
 a drag previews and its release records one undo step. Blend Options sends only the spacing or orientation set in the dialog.
 While Blend Options previews a selected blend, the canvas of the current window is not dimmed under the dialog, and the
 wheel over it still scrolls the view. Other dialogs that preview on the canvas (envelope, path, Flare Tool,
@@ -18175,7 +18235,8 @@ a recording counts as half pressure, half tilt, 0° and the wheel half way, as b
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
 starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
 kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths, and type, symbol instances and
+one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
+path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
@@ -18686,7 +18747,8 @@ Tools:
   (`tool.setOption`, or the panel with no shape selected) are the next shape's numbers, as the commands take them.
   Canceling a Parametric Shape panel edit or Shape menu choice restores its opening value: a selected shape's edit is
   one undo step that the cancel takes back, and with no shape selected the tool keeps its opening option. With no
-  shape selected, a highlighted Shape menu entry applies only once it is chosen.
+  shape selected, a highlighted Shape menu entry applies only once it is chosen. A double-click on the tool
+  (`tool.options {tool: "parametricShape"}`) shows the Parametric Shape panel.
 - **Corner Tool** (`cornerTool`, or the UI command `addon.pathtools.cornerTool`, which also shows the Anchor Inspector
   panel with its Corners section): edits the app's Live Corners on any path, selected or not. Over an anchor where two
   sides meet at an angle the anchor shows; a click runs `addon.pathtools.cornerSet` with the tool's `radius` (pt, 10)
@@ -18696,7 +18758,8 @@ Tools:
   cuts corners on every anchor in the marquee, replacing those there; a plain marquee selects the corners inside (Shift
   toggles), and a click away deselects. The panel section sets `radius` and `kind`, counts the selected corners and has
   Apply to Selected Anchors. Canceling a Radius edit or Corner menu choice restores its opening tool value;
-  accepting keeps the new setting without editing the document or adding Undo.
+  accepting keeps the new setting without editing the document or adding Undo. A double-click on the tool
+  (`tool.options {tool: "cornerTool"}`) shows the Anchor Inspector panel.
 - **Slide Anchor Along Path** (`slideAnchor`): a drag on an anchor runs `addon.pathtools.slideAnchor`, previewed while
   dragging: the anchor runs along the curve it sits on, as far as just short of its neighbours, and the two segments
   beside it are refitted. Shift snaps to where the path's tangent is at a multiple of 45° from the Constrain Angle. Ends
@@ -18711,7 +18774,8 @@ Tools:
   different in length, or at over 120° at an end, are left alone. Options (`tool.setOption`, or the panel, kept with the
   preferences): `diameter` (0.25 to 200 pt, 20), `tolerance` (how near two anchors count as coincident, 0 to 3 pt,
   0.002) and `together` (Keep Shared Points Together). Canceling a Diameter or Coincidence edit restores its
-  opening tool value; accepting keeps the setting without editing the document or adding Undo.
+  opening tool value; accepting keeps the setting without editing the document or adding Undo. A double-click on the
+  tool (`tool.options {tool: "sharedEdge"}`) shows the Anchor Inspector panel.
 - **Tangent Circle Tool** (`tangentCircle`): draws a circle on two path segments of any unlocked paths, selected or
   not. A click picks the segment nearest the pointer within reach (see `snapTolerance` below) as the first segment;
   over a second segment the circle that would be drawn shows (in `color`) with its center cross, its radii to the two
@@ -18765,9 +18829,10 @@ Tools:
   keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,
   on any path that can be edited, selected or not. A click runs `addon.pathtools.trim` with `at`, for the path within 4
-  screen pixels of the pointer. A drag draws a rectangle and runs it with `rect` on release; once the pointer has
-  gone 3 screen pixels from the press, the gesture stays a drag even when it ends near the press. An Alt-drag draws a
-  freehand line and runs it with `points` on release; a line of more than 65,536 points is dropped. Nothing changes
+  screen pixels of the pointer. A drag draws a freehand line, as the Knife does, and runs it with `points` on release;
+  a line of more than 65,536 points is dropped. An Alt-drag draws a rectangle and runs it with `rect` on release.
+  Alt at the press decides which. Once the pointer has gone 3 screen pixels from the press, the gesture stays a drag
+  even when it ends near the press. Nothing changes
   while dragging, and Escape during a drag removes nothing. Hovering draws in red the stretch a click there would
   remove. It draws nothing when a click would remove nothing, or when finding the path's crossings takes more than a
   twentieth of the work a click may do. A drag draws in red every stretch its release would remove while it reaches at
@@ -19124,7 +19189,8 @@ Smart Pen is a built-in add-on: one tool that draws paths and edits their points
 switching tools. Its commands are `addon.pen.*`; in the desktop app it lives in Object › Plug-ins › Smart Pen, in its
 panel (`window.panel {panel: "smartPen"}`) and in the Smart Pen Tool (`smartPen`), which both shipped toolbars show in
 the Pen tool's group, after the Quick Pen (`ui.tool.list` lists it there); it has no shortcut. Each gesture and each command is
-one undo step; an edit that changes nothing makes no step. The standard Pen tool is unchanged.
+one undo step; an edit that changes nothing makes no step. The standard Pen tool is unchanged. A double-click on the
+tool (`tool.options {tool: "smartPen"}`) shows the Smart Pen panel.
 
 The tool (`smartPen`), option `next`: `"straight"` (default) or `"curved"`, the segment a click adds:
 

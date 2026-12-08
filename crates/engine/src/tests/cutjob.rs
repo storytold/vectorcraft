@@ -242,6 +242,32 @@ fn silhouette_previews_and_times_its_closing_move_in_every_command() {
 }
 
 #[test]
+fn a_roland_gx_job_is_written_in_camm_gl_iii_with_crlf_lines() {
+    let mut s = session();
+    // 25.4 mm right, then 25.4 mm down.
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let p = json!({"ids": [l], "machine": "roland-gx-24"});
+    let dry = s.execute("cut.dryRun", &p).unwrap();
+    assert_eq!(dry["language"], "cammGx24");
+    // The transcript shows each command without its CR LF; the program carries both bytes.
+    assert_eq!(dry["transcript"], json!(["IN;", "PA;", "PU0,1016;", "PD1016,1016;", "PD1016,0;", "PU;", "!PG;"]));
+    let exported = s.execute("cut.export", &p).unwrap();
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes, b"IN;\r\nPA;\r\nPU0,1016;\r\nPD1016,1016;\r\nPD1016,0;\r\nPU;\r\n!PG;\r\n".to_vec());
+    assert_eq!(dry["bytes"], json!(bytes.len()));
+    let machines = s.execute("cut.machines", &json!({})).unwrap();
+    let gx = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "roland-gx-24").unwrap().clone();
+    assert_eq!(gx["usb"], json!([0x0b75, 0x017d]));
+    assert_eq!(gx["languages"], json!(["cammGx24"]));
+    // It cuts 584 mm across and loads media up to 700 mm wide; a job may give that width.
+    assert_eq!((gx["mediaWidth"].as_f64(), gx["mediaLoad"].as_f64()), (Some(584.0), Some(700.0)));
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 700})).is_ok());
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 701})).is_err());
+    let generic = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "generic-hpgl").unwrap();
+    assert!(generic.get("mediaLoad").is_none(), "{generic}");
+}
+
+#[test]
 fn export_appends_encoding_warnings_after_plan_warnings() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
@@ -970,4 +996,35 @@ fn dry_run_gives_the_program_cut_export_writes_as_text_and_writes_nothing() {
     assert!(transcript.contains(&"FX10,1".to_string()), "{transcript:?}");
     assert_eq!(dry["language"], "silhouetteCameo4");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn tool_depth_is_sent_within_the_range_cut_machines_lists_for_the_tool() {
+    let mut s = session();
+    let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
+    let listed = s.execute("cut.machines", &json!({})).unwrap();
+    let tool = |id: &str| listed["tools"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
+    let auto = tool("autoblade")["depth"].clone();
+    // The ratchet, deep-cut and Kraft blades are adjusted by hand.
+    for manual in ["ratchet", "deepCut", "kraft"] {
+        assert!(tool(manual).get("depth").is_none(), "{manual}");
+    }
+    let language = |id: &str| listed["languages"].as_array().unwrap().iter().find(|l| l["id"] == id).unwrap()["setsDepth"].clone();
+    assert_eq!((language("silhouetteCameo4"), language("silhouetteLegacy")), (json!(true), json!(false)));
+    let most = auto[1].as_u64().unwrap();
+    let dry = s.execute("cut.dryRun", &json!({"ids": [l], "machine": "silhouette-cameo-4", "tool": "autoblade", "toolDepth": most})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|c| c == &json!(format!("TF{most},1"))), "{dry}");
+    // Past the tool's range, for a tool the machine does not set, and on a machine that sets no depth.
+    for bad in [
+        json!({"machine": "silhouette-cameo-4", "tool": "autoblade", "toolDepth": most + 1}),
+        json!({"machine": "silhouette-cameo-4", "tool": "autoblade", "toolDepth": 1000}),
+        json!({"machine": "silhouette-cameo-4", "tool": "ratchet", "toolDepth": 1}),
+        json!({"machine": "silhouette-cameo-4", "tool": "deepCut", "toolDepth": 1}),
+        json!({"machine": "silhouette-cameo-2", "tool": "ratchet", "toolDepth": 1}),
+        json!({"machine": "silhouette-curio-2"}),
+    ] {
+        let mut p = bad.clone();
+        p["ids"] = json!([l]);
+        assert!(s.execute("cut.preview", &p).is_err(), "{p}");
+    }
 }

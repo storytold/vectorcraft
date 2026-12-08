@@ -691,7 +691,7 @@ fn the_silhouette_dialect_sets_the_tool_and_announces_the_media() {
     // 25.4 mm right, for a CAMEO 4 with a speed, a force and a blade offset.
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     let cameo = machine("silhouette-cameo-4").unwrap();
-    let tooling = Tooling { tool: Tool::AutoBlade, speed: Some(5), force: Some(12), blade_offset_mm: Some(0.5) };
+    let tooling = Tooling { tool: Tool::AutoBlade, speed: Some(5), force: Some(12), blade_offset_mm: Some(0.5), depth: None };
     let options = Options { language: cameo.default_language(), tooling, machine: Some(cameo), ..Options::default() };
     let plan = plan(&[&line], &options).unwrap();
     // The machine's media size stands in for the limits left out.
@@ -780,6 +780,77 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     assert!(matches!(plan(&[&sq], &wide), Err(Error::PastLimits(_))));
     let narrow = Options { limits: Limits { media_width_mm: Some(200.0), ..Limits::default() }, ..wide };
     assert_eq!(plan(&[&sq], &narrow).unwrap().media_width_mm, Some(200.0));
+}
+
+#[test]
+fn the_cameo_5_line_takes_its_own_force_and_speed_ranges() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let lines = |id: &str, tooling: Tooling| -> Result<Vec<String>, Error> {
+        let m = machine(id).unwrap();
+        let p = plan(&[&sq], &Options { language: m.default_language(), tooling, machine: Some(m), ..Options::default() })?;
+        Ok(program(&p)?.0.transcript())
+    };
+    let auto = Tooling { tool: Tool::AutoBlade, ..Tooling::default() };
+    // A CAMEO 5 takes force 40, which a CAMEO 4 refuses, and the program sends it.
+    let cameo5 = lines("silhouette-cameo-5", Tooling { force: Some(40), speed: Some(30), ..auto }).unwrap();
+    assert!(cameo5.iter().any(|l| l == "FX40,1") && cameo5.iter().any(|l| l == "!30,1"), "{cameo5:?}");
+    assert!(matches!(lines("silhouette-cameo-5", Tooling { force: Some(41), ..auto }), Err(Error::Invalid(_))));
+    assert!(matches!(lines("silhouette-cameo-4", Tooling { force: Some(40), ..auto }), Err(Error::Invalid(_))));
+    // The Alpha machines read the same dialect and take the same ranges.
+    let alpha = lines("silhouette-cameo-5-alpha-plus", Tooling { force: Some(40), speed: Some(30), ..auto }).unwrap();
+    assert!(alpha.iter().any(|l| l == "FX40,1"), "{alpha:?}");
+    // A Portrait 4 is slower: speed 10 is its fastest.
+    assert!(lines("silhouette-portrait-4", Tooling { speed: Some(10), ..auto }).is_ok());
+    assert!(matches!(lines("silhouette-portrait-4", Tooling { speed: Some(11), ..auto }), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn a_machine_with_no_language_is_refused_by_name() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let curio = machine("silhouette-curio-2").unwrap();
+    assert!(curio.languages.is_empty());
+    for language in Language::ALL {
+        let options =
+            Options { language, tooling: Tooling { tool: curio.default_tool(), ..Tooling::default() }, machine: Some(curio), ..Options::default() };
+        match plan(&[&sq], &options) {
+            Err(Error::Invalid(m)) => assert!(m.starts_with("no program is written for the Silhouette Curio 2 yet"), "{m}"),
+            other => panic!("{language:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_blade_depth_goes_out_for_a_blade_the_machine_adjusts() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let cameo = machine("silhouette-cameo-4").unwrap();
+    let with = |language: Language, tool: Tool, depth: Option<u8>| {
+        let tooling = Tooling { tool, depth, ..Tooling::default() };
+        plan(&[&sq], &Options { language, tooling, machine: Some(cameo), ..Options::default() })
+    };
+    let language = cameo.default_language();
+    let lines = program(&with(language, Tool::AutoBlade, Some(7)).unwrap()).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l == "TF7,1"), "{lines:?}");
+    // Left out, the machine keeps its own depth.
+    let lines = program(&with(language, Tool::AutoBlade, None).unwrap()).unwrap().0.transcript();
+    assert!(!lines.iter().any(|l| l.starts_with("TF")), "{lines:?}");
+    let refused = |r: Result<Plan, Error>| match r {
+        Err(Error::Invalid(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused(with(language, Tool::AutoBlade, Some(11))), "the depth of the autoblade must be from 1 to 10");
+    assert_eq!(refused(with(language, Tool::AutoBlade, Some(0))), "the depth of the autoblade must be from 1 to 10");
+    // A blade set by hand, or a pen, has no depth the machine sets: only the AutoBlade has one.
+    assert!(refused(with(language, Tool::Ratchet, Some(5))).contains("does not set the depth"));
+    assert!(refused(with(language, Tool::DeepCut, Some(5))).contains("does not set the depth"));
+    assert_eq!(Tool::ALL.into_iter().filter(|t| t.depth().is_some()).collect::<Vec<_>>(), [Tool::AutoBlade]);
+    assert!(refused(with(language, Tool::Pen, Some(5))).contains("does not set the depth"));
+    // Older Silhouette machines and other languages send no depth.
+    let legacy = Options {
+        language: Language::Silhouette(Generation::Legacy),
+        tooling: Tooling { tool: Tool::AutoBlade, depth: Some(5), ..Tooling::default() },
+        ..Options::default()
+    };
+    assert!(refused(plan(&[&sq], &legacy)).contains("sets no blade depth"));
 }
 
 #[test]
@@ -1264,4 +1335,72 @@ fn media_length_rounding_sweep(language: Language, steps: std::ops::Range<i32>) 
         }
     }
     (accepted, refused)
+}
+
+#[test]
+fn camm_writes_one_point_per_crlf_line_measured_up_from_the_cut() {
+    // 25.4 mm right, then 25.4 mm down.
+    let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
+    let placed = |x: f64, y: f64, language: Language| {
+        let options = Options { layout: Layout { position_mm: (x, y), ..Layout::default() }, language, ..Options::default() };
+        super::plan(&[&corner], &options).unwrap()
+    };
+    let gx24 = Language::Camm(Camm::Gx24);
+    let body = "PA;\r\nPU0,1016;\r\nPD1016,1016;\r\nPD1016,0;\r\nPU;\r\n!PG;\r\n";
+    assert_eq!(String::from_utf8(encode(&placed(0.0, 0.0, gx24)).unwrap().0).unwrap(), format!("IN;\r\n{body}"));
+    // The GX-300 to GX-640 program starts with 64 semicolons.
+    let pro = String::from_utf8(encode(&placed(0.0, 0.0, Language::Camm(Camm::GxPro))).unwrap().0).unwrap();
+    assert_eq!(pro, format!("{}IN;\r\n{body}", ";".repeat(64)));
+    // x keeps the distance from the media's left edge; y is measured up from the cut's own bottom
+    // edge, so moving the cut down the media writes the same program.
+    assert_eq!(encode(&placed(0.0, 50.0, gx24)).unwrap(), encode(&placed(0.0, 0.0, gx24)).unwrap());
+    assert!(String::from_utf8(encode(&placed(10.0, 0.0, gx24)).unwrap().0).unwrap().contains("PU400,1016;\r\nPD1416,1016;"));
+    // The program starts at the origin level with the cut's lowest point and ends where the cut does.
+    let plan = placed(10.0, 50.0, gx24);
+    assert_eq!(plan.opening_move(gx24), Some([(0.0, 75.4), (10.0, 50.0)]));
+    assert_eq!(plan.closing_move(gx24), None);
+    // The dry-run transcript is one command per line.
+    assert_eq!(program(&plan).unwrap().0.commands.len(), 7);
+}
+
+#[test]
+fn a_roland_gx_takes_only_its_own_camm_framing_and_leaves_the_tool_to_its_panel() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let with = |id: &str, language: Language, tooling: Tooling| {
+        plan(&[&sq], &Options { language, tooling, machine: Some(super::machine(id).unwrap()), ..Options::default() })
+    };
+    let blade = Tooling::default();
+    let (gx24, pro) = (Language::Camm(Camm::Gx24), Language::Camm(Camm::GxPro));
+    let gx = super::machine("roland-gx-24").unwrap();
+    assert_eq!(gx.default_language(), gx24);
+    assert_eq!(super::machine("roland-gx-640").unwrap().default_language(), pro);
+    assert!(with("roland-gx-24", gx24, blade).is_ok());
+    assert!(with("roland-gx-640", pro, blade).is_ok());
+    let refused = |r: Result<Plan, Error>| matches!(r, Err(Error::Invalid(_)));
+    assert!(refused(with("roland-gx-24", pro, blade)));
+    assert!(refused(with("roland-gx-640", gx24, blade)));
+    assert!(refused(with("roland-gx-24", Language::Hpgl, blade)));
+    // CAMM-GL III as written here sets no speed, force or blade offset.
+    assert!(refused(with("roland-gx-24", gx24, Tooling { speed: Some(5), ..blade })));
+    assert!(refused(with("roland-gx-24", gx24, Tooling { force: Some(5), ..blade })));
+    assert!(refused(with("roland-gx-24", gx24, Tooling { blade_offset_mm: Some(0.5), ..blade })));
+    assert!(refused(with("roland-gx-24", gx24, Tooling { tool: Tool::Pen, ..blade })));
+    // The GX-24 loads media 700 mm wide and cuts 584 mm of it.
+    let across = |mm: f64| poly(2, &[(0.0, 0.0), (mm / MM_PER_PT, 0.0)], false);
+    let on = |line: &Node, width: f64| {
+        let options =
+            Options { language: gx24, machine: Some(gx), limits: Limits { media_width_mm: Some(width), ..Limits::default() }, ..Options::default() };
+        plan(&[line], &options)
+    };
+    assert!(on(&across(580.0), 700.0).is_ok());
+    assert!(matches!(on(&across(590.0), 700.0), Err(Error::PastLimits(_))));
+    assert!(matches!(on(&across(100.0), 710.0), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn camm_refuses_registration_marks() {
+    let sq = square(1, 100.0, 100.0, 10.0);
+    let mut plan = plan(&[&sq], &Options { language: Language::Camm(Camm::Gx24), ..Options::default() }).unwrap();
+    plan.marks = Some(Marks::on_page(MarkSystem::Silhouette, 210.0, 297.0, 10.0).unwrap());
+    assert!(matches!(program(&plan), Err(Error::Invalid(_))));
 }

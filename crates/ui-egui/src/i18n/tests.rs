@@ -1236,7 +1236,8 @@ fn has_message_row(catalog: &I18n, lang: Lang, m: &str) -> bool {
 /// Prints, per language, the strings its catalog has no row for: menu strings (titles, submenus,
 /// items, headers, command labels and menu paths), `tl!` literals, undo step names and their
 /// templates, the menu labels with the Show/Hide pairs and the context menu, render-site labels,
-/// status and error messages, PostScript error meanings and default swatch names. The interface
+/// status and error messages, PostScript error meanings, default swatch names and the words of the
+/// Missing Profile and Embedded Profile Mismatch questions. The interface
 /// shows a missing string in English, so a gap never fails this test; its assertions catch a scan
 /// that stopped finding strings. `cargo xtask ci` and `cargo xtask i18n-report` run it with
 /// `--nocapture`.
@@ -1300,6 +1301,7 @@ fn untranslated_report() {
             RENDER_SITE_ROWS.iter().filter(|(ctx, src)| catalog.get(lang, ctx, src).is_none()).map(|(ctx, src)| format!("{ctx}: {src}"));
         add(code, "render-site labels", render_site.collect());
         add(code, "swatch names", swatch_names.iter().filter(|n| catalog.get(lang, "swatch", n).is_none()).cloned().collect::<BTreeSet<_>>());
+        add(code, "profile question words", framework_word_gaps(&catalog, lang));
     }
 
     // The menu labels as the menus show them, with what menu strings don't hold: the labels
@@ -1380,6 +1382,30 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
     messages.extend(SCHEMA_PHRASES.iter().map(|p| p.to_string()));
     messages
+}
+
+/// The English text of the words of the Missing Profile and Embedded Profile Mismatch questions that
+/// the catalog of `lang` does not translate. The dialog takes its words from the app's catalogs by
+/// their id or their English text, and so does this lookup.
+fn framework_word_gaps(catalog: &std::sync::Arc<I18n>, lang: Lang) -> std::collections::BTreeSet<String> {
+    use craft::i18n::WordSet as _;
+    let words = craft::i18n::Words::from_i18n(std::sync::Arc::clone(catalog), lang);
+    let untranslated = |w: &&craft::i18n::Word| matches!(words.get(**w), std::borrow::Cow::Borrowed(_));
+    craft::color_ui::ui::ProfileWords::WORDS.iter().filter(untranslated).map(|w| w.english.to_string()).collect()
+}
+
+/// The untranslated report lists the profile questions' words, and leaves out a word whose row the
+/// catalog has.
+#[test]
+fn untranslated_report_checks_the_profile_question_words() {
+    let catalog = shared();
+    let english = framework_word_gaps(&catalog, Lang::EN);
+    for word in ["Leave as is (don't color manage)", "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile."] {
+        assert!(english.contains(word), "the report skips {word:?}");
+    }
+    let cs = lang("cs");
+    assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
+    assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
 }
 
 /// The untranslated report checks the messages of the effects and of the crates whose errors the
