@@ -2634,7 +2634,7 @@ fn a_file_dropped_while_a_panel_shows_in_its_flyout_is_placed() {
     let undo = app.session.doc().unwrap().history.undo.len();
     let p = json!({"path": saved("flyout", "photo.png", &picture(Png, 30, 20)), "at": [200, 150]});
     start(&mut app, &p, true).unwrap();
-    read_finished(&app);
+    wait(&mut app);
     frame(&mut app);
     assert!(app.placing.pending.is_empty(), "the file was placed");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "one undo step");

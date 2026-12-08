@@ -37,3 +37,14 @@ fn a_lane_runs_tasks_pushed_after_one_panicked() {
     lane.push(&craft::host::InlineJobs, "test-lane", counted(&runs));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the next task runs");
 }
+
+#[test]
+fn a_lane_whose_job_is_dropped_runs_tasks_pushed_after_one_panicked() {
+    let (lane, runs) = (Lane::default(), Arc::new(AtomicUsize::new(0)));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lane.push(&Dropping, "test-lane", Box::new(|| panic!("the task failed")));
+    }));
+    assert!(panicked.is_err(), "the task panicked");
+    lane.push(&Dropping, "test-lane", counted(&runs));
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the next task runs");
+}

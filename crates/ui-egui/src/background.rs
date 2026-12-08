@@ -84,19 +84,25 @@ struct Drainer {
 
 impl Drainer {
     fn run(mut self) {
-        let Some(state) = self.state.take() else { return };
-        let mut idle = Idle { state: &state, armed: true };
-        drain(&state);
-        idle.armed = false;
+        if let Some(state) = self.state.take() {
+            drain_guarded(&state);
+        }
     }
 }
 
 impl Drop for Drainer {
     fn drop(&mut self) {
         if let Some(state) = self.state.take() {
-            drain(&state);
+            drain_guarded(&state);
         }
     }
+}
+
+/// [`drain`], marking the lane idle when a task panics.
+fn drain_guarded(state: &Mutex<LaneState>) {
+    let mut idle = Idle { state, armed: true };
+    drain(state);
+    idle.armed = false;
 }
 
 /// Marks the lane idle when a task panics out of [`drain`].
