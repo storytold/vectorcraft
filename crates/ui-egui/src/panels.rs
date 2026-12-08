@@ -1111,27 +1111,40 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
     }
 }
 
-/// The open Fill/Stroke chip popover: the chip it hangs from and whether it shows the Color
-/// panel's mixer instead of the swatches.
+/// The open Fill/Stroke chip popover: the chip it hangs from and the panel it shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaintPopover {
     /// The response id of the chip that opened it.
     chip: egui::Id,
-    /// The mixer shows, not the swatches.
-    mixer: bool,
+    /// The panel it shows.
+    view: ChipView,
+}
+
+/// The panel a Fill/Stroke chip popover shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChipView {
+    /// The Swatches panel.
+    Swatches,
+    /// The Color panel's mixer.
+    Mixer,
+    /// The Gradient panel: the stops of the proxy's gradient, each one's color editable.
+    Gradient,
 }
 
 /// The Fill (or `stroke`) chip of the Control bar and the Properties panel: a small square of the proxy's paint, "?"
 /// when the selected objects' paints differ, the stroke as a ring, as production drew both. A click brings that proxy
-/// forward and opens a popover with the Swatches panel; Shift-click (or the popover's toggle)
-/// shows the Color panel's mixer instead.
+/// forward and opens a popover with the Swatches panel, or with the Gradient panel when the proxy is a gradient;
+/// Shift-click (or the popover's toggle) shows the Color panel's mixer instead.
 pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     let (fill, stroke_paint) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
-    let (paint, mixed, label, tip) = if stroke {
-        (stroke_paint, mixed.1, tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer"))
-    } else {
-        (fill, mixed.0, tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer"))
+    let (paint, mixed) = if stroke { (stroke_paint, mixed.1) } else { (fill, mixed.0) };
+    let gradient = !mixed && matches!(paint, Paint::Gradient(_));
+    let (label, tip) = match (stroke, gradient) {
+        (true, false) => (tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer")),
+        (true, true) => (tl!("Stroke"), tl!("Stroke: click to edit the gradient, Shift-click for the color mixer")),
+        (false, false) => (tl!("Fill"), tl!("Fill: click for swatches, Shift-click for the color mixer")),
+        (false, true) => (tl!("Fill"), tl!("Fill: click to edit the gradient, Shift-click for the color mixer")),
     };
     let shown = if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(&paint, &|_| None)) };
     let fallback = srgba(&paint.color().unwrap_or(Color::BLACK));
@@ -1145,7 +1158,12 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     let chip = out.edit.response.id;
     if let Some(mods) = out.clicked {
         app.run("paint.toggleActive", json!({ "fill": !stroke })).ok();
-        app.ui.paint_popover = Some(PaintPopover { chip, mixer: mods.shift });
+        let view = match (mods.shift, gradient) {
+            (true, _) => ChipView::Mixer,
+            (false, true) => ChipView::Gradient,
+            (false, false) => ChipView::Swatches,
+        };
+        app.ui.paint_popover = Some(PaintPopover { chip, view });
     }
     let mut open = app.ui.paint_popover.is_some_and(|p| p.chip == chip);
     if !open {
@@ -1153,25 +1171,33 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
     }
     // The popover keeps its own open state: the Swatches body opens menus of its own (Swatch
     // Libraries, Show Swatch Kinds), which close with it (#536).
-    // The Swatches body is one collection that scrolls inside the popover's room; the mixer scrolls with the popover.
+    // The Swatches body is one collection that scrolls inside the popover's room; the mixer and the Gradient panel
+    // scroll with the popover.
     let popover = Popover::new(label, Bind::bound(&mut open)).opened_by(&out.edit.response);
-    let popover = if app.ui.paint_popover.is_some_and(|p| p.mixer) { popover } else { popover.collection_body() };
+    let popover = if app.ui.paint_popover.is_some_and(|p| p.view == ChipView::Swatches) { popover.collection_body() } else { popover };
     let _ = popover.show(ui, |ui, _| paint_popover(app, ui));
     if !open {
         app.ui.paint_popover = None;
     }
 }
 
-/// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer toggle above that panel's body.
+/// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249).
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer edits the gradient stop selected in the
+/// Gradient view, and a double-click on a stop there opens its color.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let mixer = app.ui.paint_popover.is_some_and(|p| p.mixer);
+    let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
+    let mixer = view == ChipView::Mixer;
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
-        for (icon, tip, m) in [("swatch-book", tl!("Swatches"), false), ("palette", tl!("Color Mixer (Shift-click the chip)"), true)] {
-            if IconButton::new(IconId::new(icon)).label(tip).tooltip(tip).selected(mixer == m).show(ui).clicked() {
-                picked = Some(m);
+        let views = [
+            ("swatch-book", tl!("Swatches"), ChipView::Swatches),
+            ("palette", tl!("Color Mixer (Shift-click the chip)"), ChipView::Mixer),
+            ("dc-gradient", tl!("Gradient"), ChipView::Gradient),
+        ];
+        for (icon, tip, v) in views {
+            if IconButton::new(IconId::new(icon)).label(tip).tooltip(tip).selected(view == v).show(ui).clicked() {
+                picked = Some(v);
             }
         }
         if mixer {
@@ -1181,14 +1207,14 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
             });
         }
     });
-    if let (Some(m), Some(open)) = (picked, &mut app.ui.paint_popover) {
-        open.mixer = m;
+    if let (Some(v), Some(open)) = (picked, &mut app.ui.paint_popover) {
+        open.view = v;
     }
     Divider::horizontal().show(ui);
-    if mixer {
-        color::show(app, ui);
-    } else {
-        swatches::popover(app, ui);
+    match view {
+        ChipView::Mixer => color::show(app, ui),
+        ChipView::Gradient => gradient::show(app, ui),
+        ChipView::Swatches => swatches::popover(app, ui),
     }
 }
 
