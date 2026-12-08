@@ -25,6 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect};
 use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
@@ -32,7 +33,6 @@ use vectorcraft_doc::{
     Burasagari, CharStyle, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Node, NodeId, NodeKind,
     ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
 };
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 mod names;
 
@@ -343,6 +343,22 @@ fn turn_of(m: &[f64; 6]) -> Option<(f64, Affine)> {
     let det = a * d - b * c;
     let scale = det.abs().sqrt();
     (scale.is_finite() && scale > 1e-6 && det > 0.0).then(|| (scale, Affine::new([a / scale, b / scale, c / scale, d / scale, 0.0, 0.0])))
+}
+
+/// The scale and turn of the frame `kind` that its text object takes ([`Story::node`]; `threaded`:
+/// a frame past the first of threaded type), or `None` when no text object is made from it: a
+/// point frame of threaded type, or a frame matrix [`turn_of`] refuses. The glyphs on a path follow
+/// its tangent and grow by one scale, so a path frame whose matrix also stretches or slants them
+/// makes none either (the page draws that type).
+fn frame_turn(kind: &FrameKind, threaded: bool) -> Option<(f64, Affine)> {
+    match kind {
+        FrameKind::Point(m) => turn_of(m).filter(|_| !threaded),
+        FrameKind::Area(_, _, m) => turn_of(m),
+        FrameKind::OnPath { matrix, .. } => turn_of(matrix).filter(|(_, turn)| {
+            let [a, b, c, d, ..] = turn.as_coeffs();
+            (a - d).abs() < 1e-6 && (b + c).abs() < 1e-6
+        }),
+    }
 }
 
 /// The Type on a Path Options a frame of type on a path keeps at key 11. Each stays at its default
@@ -719,14 +735,16 @@ impl Texts {
     }
 
     /// The unique named paragraph styles, with inherited attributes flattened at the same scale
-    /// used for the text's effective paragraph styles. A duplicate name is not safely applicable.
-    pub(super) fn paragraph_style_defs(&self, scale: f64) -> Vec<TextStyleDef> {
+    /// used for the text's effective paragraph styles: `scale` (the document's art scale) times the
+    /// own scale `own_scales` gives the style's name ([`linked_own_scales`]), 1 for a name it
+    /// leaves out. A duplicate name is not safely applicable.
+    pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>) -> Vec<TextStyleDef> {
         self.para_sheets
             .iter()
             .zip(&self.para_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let style = para_style(&self.para(Some(sheet)), scale);
+                let style = para_style(&self.para(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0));
                 Some(TextStyleDef { name: name.clone(), attrs: style.style_attrs() })
             })
             .collect()
@@ -1408,30 +1426,28 @@ impl Story {
         self.text.chars().all(|c| c.is_whitespace() || c == '\x03')
     }
 
+    /// The scale the text object made from frame `frame` takes from that frame's own matrix, before
+    /// the document's art scale ([`Self::node`] multiplies sizes and spacings by both), or `None`
+    /// when no text object is made from that frame.
+    pub(super) fn own_scale(&self, frame: usize) -> Option<f64> {
+        frame_turn(self.frames.get(frame)?, frame > 0).map(|(scale, _)| scale)
+    }
+
     /// [`Self::node`]; with `blank_frame`, a blank story in an area frame or on a path is made too.
     fn made_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, blank_frame: bool) -> Option<Node> {
         let kind = self.frames.get(frame)?;
         let threaded = frame > 0;
+        let (scale, turn) = frame_turn(kind, threaded)?;
         let (scale, xf, kind) = match kind {
-            FrameKind::Point(m) => {
-                let (scale, turn) = turn_of(m).filter(|_| !threaded)?;
+            FrameKind::Point(_) => {
                 let (x, y) = self.place(template);
                 let at = to_doc * Point::new(x, y);
                 (scale, Affine::translate(at.to_vec2()) * turn, TextKind::Point)
             }
             // Turned area type keeps its turn: its lines run along the turned frame, which is kept
             // in the text's own space (the frame on the canvas turned back).
-            FrameKind::Area(s, _, m) => {
-                let (scale, turn) = turn_of(m)?;
-                (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) })
-            }
-            // The glyphs follow the path's tangent and grow by one scale: a frame matrix that also
-            // stretches or slants them isn't made from the text document (the page draws that type).
-            FrameKind::OnPath { segments, start, end, options, matrix } => {
-                let (scale, _) = turn_of(matrix).filter(|(_, turn)| {
-                    let [a, b, c, d, ..] = turn.as_coeffs();
-                    (a - d).abs() < 1e-6 && (b + c).abs() < 1e-6
-                })?;
+            FrameKind::Area(s, _, _) => (scale, turn, TextKind::Area { frame: path_of(s, template, to_doc).transformed(turn.inverse()) }),
+            FrameKind::OnPath { segments, start, end, options, .. } => {
                 let n = segments.len() as f64;
                 // A closed path keeps its end bracket wherever it is (the same place as the start: a
                 // full turn, see `TextKind::path_span`); an open one's end at its end is none, unless
@@ -1782,6 +1798,36 @@ pub(super) fn art_scale(to_doc: Affine) -> f64 {
     (a * a + b * b).sqrt().max(1e-9)
 }
 
+/// The own scale ([`Story::own_scale`]) each named paragraph style is flattened at, for the text
+/// objects the document keeps, each given with the own scale it was made at. A text object's
+/// paragraphs take its own scale, so a style whose linked type all shares one scale is defined at
+/// that scale, and its paragraphs match it. Where the linked type has several scales, the one the
+/// most text objects have wins; a tie goes to the scale nearest 1. A style no text object links is
+/// left out (it is defined at scale 1).
+pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a TextObject)>) -> HashMap<String, f64> {
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
+    let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
+    for (scale, t) in objects {
+        let mut names: Vec<&'a str> = t.para_styles().filter_map(|p| p.style_name.as_deref()).collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            let seen = tally.entry(name).or_default();
+            match seen.iter_mut().find(|(s, _)| same(*s, scale)) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((scale, 1)),
+            }
+        }
+    }
+    tally
+        .into_iter()
+        .filter_map(|(name, seen)| {
+            let (scale, _) = seen.into_iter().max_by(|(a, m), (b, n)| m.cmp(n).then(b.ln().abs().total_cmp(&a.ln().abs())))?;
+            Some((name.to_string(), scale))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2067,7 +2113,7 @@ mod tests {
         assert_eq!(style(b"/5 << >> /6 0").style_name, None);
         assert_eq!(style(b"/5 << /2 19 >>").style_name, None);
 
-        let defs = texts.paragraph_style_defs(1.0);
+        let defs = texts.paragraph_style_defs(1.0, &HashMap::new());
         let heading = defs.iter().find(|def| def.name == "Heading").unwrap();
         assert_eq!(heading.attrs.get("left_indent"), Some(&serde_json::json!(8.0)));
         assert_eq!(heading.attrs.get("first_line_indent"), Some(&serde_json::json!(2.0)));
@@ -2077,7 +2123,7 @@ mod tests {
 
         let mut texts = texts;
         texts.bound_named_paragraph_tabs(1);
-        let names: Vec<_> = texts.paragraph_style_defs(1.0).into_iter().map(|def| def.name).collect();
+        let names: Vec<_> = texts.paragraph_style_defs(1.0, &HashMap::new()).into_iter().map(|def| def.name).collect();
         assert_eq!(names, [NORMAL_PARA_STYLE, "Heading"]);
         let parent = texts.para(Some(&read(b"/5 << >> /6 2").unwrap()));
         assert!(parent.style_name.is_none());
@@ -3139,7 +3185,7 @@ mod tests {
         let s = story("Heading\r", &[0.0], &Para::default());
         let area = |height: f64| {
             let mut t = TextObject::point(Point::ZERO, "Heading", CharStyle { size: 13.0, ..CharStyle::default() });
-            t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
             t
         };
         let height =
@@ -3166,7 +3212,7 @@ mod tests {
         let db = vectorcraft_text::FontDb::global();
         let area = |height: f64| {
             let mut t = TextObject::point(Point::ZERO, "one\ntwo\nthree", CharStyle { size: 13.0, ..CharStyle::default() });
-            t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(10.0, 20.0, 210.0, 20.0 + height)) };
             t
         };
         let tall = vectorcraft_text::layout(db, &area(400.0));

@@ -3,10 +3,10 @@
 //! Selection picks one path, compound path or type object of an instance's art, and Fill, Stroke,
 //! opacity and blend change it for that instance.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::tooling::{UiRequest, ViewInfo};
@@ -163,7 +163,7 @@ fn objects_that_draw_no_fill_or_stroke_of_their_own_refuse_one() {
     let mut doc = vectorcraft_doc::Document::new(40.0, 40.0);
     let layer = doc.layers[0].id;
     let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
-    let rect = vectorcraft_doc::Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    let rect = vectorcraft_doc::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
     doc.insert(Some(layer), 0, rect).unwrap();
     crate::tests_links::write(&source, &vectorcraft_format::save_file(&doc));
     type Make = Box<dyn Fn(&mut Session)>;
@@ -599,12 +599,12 @@ fn row_effect(s: &mut Session, inst: NodeId, fill: bool, effect: &str, params: V
 /// The object of `inst`'s art that Direct Selection picks at (`x`, `y`) with `opt`.
 fn part_at(s: &Session, inst: NodeId, (x, y): (f64, f64), opt: vectorcraft_doc::hit::HitOptions) -> Option<Vec<u32>> {
     let doc = &s.doc().unwrap().doc;
-    vectorcraft_doc::hit::symbol_part_at(doc, doc.node(inst).unwrap(), vectorcraft_geom::Point::new(x, y), opt)
+    vectorcraft_doc::hit::symbol_part_at(doc, doc.node(inst).unwrap(), craft_geom::Point::new(x, y), opt)
 }
 
 /// The box of the outline of the object at `path` in `inst`'s art, as Direct Selection draws it.
 fn part_outline_box(s: &Session, inst: NodeId, path: &[u32]) -> Rect {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     let doc = &s.doc().unwrap().doc;
     let outline = vectorcraft_doc::hit::symbol_part_outline_in_view(doc, doc.node(inst).unwrap(), path, Default::default()).unwrap();
     outline.bounding_box()
@@ -1021,7 +1021,7 @@ fn image_symbol(s: &mut Session) -> (NodeId, Value) {
                 key: "gray".into(),
                 width: 40,
                 height: 40,
-                xf: vectorcraft_geom::Affine::translate((10.0, 10.0)),
+                xf: craft_geom::Affine::translate((10.0, 10.0)),
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -1204,6 +1204,66 @@ fn transparency_info_reports_the_picked_object_that_transparency_set_edits() {
     // With the instance's id, the instance itself, as transparency.set with that id edits it.
     let info = s.execute("transparency.info", &json!({"id": inst.0})).unwrap();
     assert_eq!(shown(&info), (json!([inst.0]), Some(75.0), json!("Screen"), json!(true), json!("on")));
+}
+
+/// With an object of the art picked, the Attributes panel and `attributes.info` show the instance's note, URL and
+/// image map, and `attributes.set` without ids changes them on the instance in one undo step. Overprint, Show Center,
+/// the fill rule and the path direction belong to the picked object, so they show no value and are refused.
+#[test]
+fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let given = json!({"ids": [inst.0], "note": "instance note", "url": "https://example.com/i", "imageMap": "rectangle", "showCenter": true});
+    s.execute("attributes.set", &given).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
+    let panel = s.attributes_info();
+    assert_eq!(
+        (panel.ids.clone(), panel.note.as_deref(), panel.url.as_deref(), panel.image_map, panel.symbol_part),
+        (vec![inst], Some("instance note"), Some("https://example.com/i"), Some(vectorcraft_doc::ImageMap::Rectangle), true),
+        "the panel reads the instance's note, URL and image map"
+    );
+    assert_eq!(
+        (panel.overprint_fill, panel.overprint_stroke, panel.show_center, panel.fill_rule, panel.reversed),
+        (None, None, None, None, None),
+        "the picked object's own attributes show no value"
+    );
+    let query = s.execute("attributes.info", &json!({})).unwrap();
+    let read = |v: &Value| {
+        let keys = ["ids", "note", "url", "imageMap", "symbolPart", "overprintFill", "overprintStroke", "showCenter", "fillRule", "reversed"];
+        keys.map(|k| v[k].clone())
+    };
+    let mut expected = vec![json!([inst.0]), json!("instance note"), json!("https://example.com/i"), json!("rectangle"), json!(true)];
+    expected.extend(std::iter::repeat_n(Value::Null, 5));
+    assert_eq!(read(&query).to_vec(), expected, "attributes.info reads as the panel does");
+
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = s.execute("attributes.set", &json!({"note": "typed", "url": "https://example.com/t", "imageMap": "polygon"})).unwrap();
+    assert_eq!(r["changed"], json!(1));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let info = s.attributes_info();
+    assert_eq!((info.note.as_deref(), info.url.as_deref()), (Some("typed"), Some("https://example.com/t")));
+    assert_eq!(s.recent_urls.first().map(String::as_str), Some("https://example.com/t"), "the URL joins the recent URLs");
+    assert!(s.doc().unwrap().selection.symbol_part.is_some(), "the object stays picked");
+    let whole = s.execute("attributes.info", &json!({"ids": [inst.0]})).unwrap();
+    assert_eq!((&whole["note"], &whole["imageMap"], &whole["symbolPart"]), (&json!("typed"), &json!("polygon"), &json!(false)));
+    s.execute("attributes.set", &json!({"note": "typed"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "a note that changes nothing adds no step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.attributes_info().note.as_deref(), Some("instance note"), "one undo brings the note back");
+
+    for refused in [json!({"showCenter": false}), json!({"overprintFill": true}), json!({"note": "x", "overprintStroke": true})] {
+        let e = s.execute("attributes.set", &refused).unwrap_err().to_string();
+        assert!(e.contains(REFUSED), "{refused}: {e}");
+    }
+    for bad in [json!({"note": "x", "target": "inside"}), json!({"note": "x", "item": "first"})] {
+        assert!(s.execute("attributes.set", &bad).is_err(), "{bad} is refused as with the instance selected whole");
+        assert!(s.execute("attributes.info", &bad).is_err(), "{bad} is refused as with the instance selected whole");
+    }
+    assert_eq!(s.attributes_info().note.as_deref(), Some("instance note"), "a refused set changes no note");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo, "a refused set adds no step");
+    // With the instance's id, the instance itself.
+    let named = s.execute("attributes.info", &json!({"id": inst.0})).unwrap();
+    assert_eq!((&named["showCenter"], &named["symbolPart"]), (&json!(true), &json!(false)));
 }
 
 #[test]
@@ -1449,7 +1509,7 @@ fn direct_selection_picks_and_outlines_the_object_where_a_9_slice_instance_draws
     let part_box = |s: &Session, path: &[u32]| {
         let d = &s.doc().unwrap().doc;
         let o = vectorcraft_doc::hit::symbol_part_outline(d, d.node(inst).unwrap(), path).unwrap();
-        vectorcraft_geom::kurbo::Shape::bounding_box(&o)
+        craft_geom::kurbo::Shape::bounding_box(&o)
     };
     let close = |a: Rect, b: Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(x, y)| (x - y).abs() < 1e-6);
     // The center cell (75..125 of the art) is drawn at 75..325, so the center square at 175..225;
@@ -1477,7 +1537,7 @@ fn the_outline_of_an_object_drawn_in_each_9_slice_cell_matches_what_is_drawn() {
     s.execute("object.setBounds", &json!({"x": 50, "y": 50, "width": 300, "height": 100, "reference": 0})).unwrap();
     let d = &s.doc().unwrap().doc;
     let o = vectorcraft_doc::hit::symbol_part_outline(d, d.node(inst).unwrap(), &[1]).unwrap();
-    let b = vectorcraft_geom::kurbo::Shape::bounding_box(&o);
+    let b = craft_geom::kurbo::Shape::bounding_box(&o);
     // The left copy is drawn at 60..75, the center one (placed whole it reaches 0..400) at 75..325
     // and the right one at 325..340.
     let want = Rect::new(60.0, 95.0, 340.0, 105.0);

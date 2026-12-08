@@ -1,9 +1,9 @@
 //! Type on a path (#429): Type on a Path Options keep its brackets, flip it, align it to the path
 //! and space it; the selection tools drag its brackets to move it along the path and across it.
 
+use craft_geom::{Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, PathAlign, TextKind, TextObject};
-use vectorcraft_geom::{Point, Rect, Shape};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -470,7 +470,7 @@ fn direct_selection_drags_an_anchor_of_the_path_and_the_type_reflows() {
     let path = |s: &Session| text(s, id).type_path().unwrap();
     let (first, middle) = (path(&s).subpaths[0].anchors[0].p, path(&s).subpaths[0].anchors[1].p);
     let (glyphs, n) = (origins(&s, id), undo_len(&s));
-    drag(&mut s, "directSelection", middle, middle + vectorcraft_geom::Vec2::new(40.0, 0.0), Mods::default());
+    drag(&mut s, "directSelection", middle, middle + craft_geom::Vec2::new(40.0, 0.0), Mods::default());
     let after = path(&s);
     let moved = after.subpaths[0].anchors[1].p;
     assert!(near(moved.x, middle.x + 40.0) && near(moved.y, middle.y), "{middle:?} → {moved:?}");
@@ -539,7 +539,7 @@ fn turned_path_type(s: &mut Session) -> NodeId {
     id
 }
 
-fn type_path(s: &Session, id: NodeId) -> vectorcraft_geom::PathData {
+fn type_path(s: &Session, id: NodeId) -> craft_geom::PathData {
     text(s, id).type_path().unwrap()
 }
 
@@ -555,11 +555,11 @@ fn anchor_point_tool_pulls_handles_out_of_type_on_a_path() {
     let id = turned_path_type(&mut s);
     let middle = type_path(&s, id).subpaths[0].anchors[1].p;
     let (glyphs, n) = (origins(&s, id), undo_len(&s));
-    let to = middle + vectorcraft_geom::Vec2::new(40.0, 0.0);
+    let to = middle + craft_geom::Vec2::new(40.0, 0.0);
     drag(&mut s, "anchorPoint", middle, to, Mods::default());
     let a = type_path(&s, id).subpaths[0].anchors[1];
     assert!(close(a.p, middle) && close(a.h_out, to) && close(a.h_in, middle - (to - middle)), "{a:?}");
-    assert_eq!(a.kind, vectorcraft_geom::AnchorKind::Smooth);
+    assert_eq!(a.kind, craft_geom::AnchorKind::Smooth);
     assert_ne!(origins(&s, id), glyphs, "the type reflows along the curved path");
     assert_eq!(undo_len(&s), n + 1);
     s.execute("edit.undo", &json!({})).unwrap();
@@ -574,13 +574,13 @@ fn anchor_point_tool_reshapes_type_on_a_path() {
     let mut s = session();
     let id = turned_path_type(&mut s);
     let [first, middle, last] = [0, 1, 2].map(|i| type_path(&s, id).subpaths[0].anchors[i].p);
-    let up = vectorcraft_geom::Vec2::new(40.0, 0.0);
+    let up = craft_geom::Vec2::new(40.0, 0.0);
     drag(&mut s, "anchorPoint", middle, middle + up, Mods::default());
     // A handle end, dragged, moves alone and makes the anchor a corner.
-    let handle = middle + vectorcraft_geom::Vec2::new(40.0, 30.0);
+    let handle = middle + craft_geom::Vec2::new(40.0, 30.0);
     drag(&mut s, "anchorPoint", middle + up, handle, Mods::default());
     let a = type_path(&s, id).subpaths[0].anchors[1];
-    assert!(close(a.h_out, handle) && close(a.h_in, middle - up) && a.kind == vectorcraft_geom::AnchorKind::Corner, "{a:?}");
+    assert!(close(a.h_out, handle) && close(a.h_in, middle - up) && a.kind == craft_geom::AnchorKind::Corner, "{a:?}");
     // A click on the anchor takes its handles back.
     click(&mut s, "anchorPoint", middle);
     let a = type_path(&s, id).subpaths[0].anchors[1];
@@ -591,7 +591,7 @@ fn anchor_point_tool_reshapes_type_on_a_path() {
     assert!(close(type_path(&s, id).subpaths[0].anchors[1].p, middle + up));
     // A drag on the first segment bends it; its anchors stay.
     let on_segment = first.midpoint(middle + up);
-    drag(&mut s, "anchorPoint", on_segment, on_segment + vectorcraft_geom::Vec2::new(0.0, 30.0), Mods::default());
+    drag(&mut s, "anchorPoint", on_segment, on_segment + craft_geom::Vec2::new(0.0, 30.0), Mods::default());
     let sp = &type_path(&s, id).subpaths[0];
     assert!(close(sp.anchors[0].p, first) && close(sp.anchors[2].p, last));
     assert!(sp.anchors[0].has_out() && sp.anchors[1].has_in(), "the segment curves: {sp:?}");
@@ -611,10 +611,10 @@ fn add_delete_and_pen_alt_edit_type_on_a_path() {
     assert_eq!(sp.anchors.len(), 4);
     assert!(close(sp.anchors[1].p, quarter), "{sp:?}");
     let alt = Mods { alt: true, ..Mods::default() };
-    let to = quarter + vectorcraft_geom::Vec2::new(0.0, 25.0);
+    let to = quarter + craft_geom::Vec2::new(0.0, 25.0);
     drag(&mut s, "pen", quarter, to, alt);
     let a = type_path(&s, id).subpaths[0].anchors[1];
-    assert!(close(a.p, quarter) && close(a.h_out, to) && a.kind == vectorcraft_geom::AnchorKind::Smooth, "{a:?}");
+    assert!(close(a.p, quarter) && close(a.h_out, to) && a.kind == craft_geom::AnchorKind::Smooth, "{a:?}");
     // The Pen's Auto Add/Delete adds an anchor on a segment and deletes it again.
     let last = type_path(&s, id).subpaths[0].anchors[3].p;
     let three_quarters = middle.midpoint(last);
@@ -651,6 +651,6 @@ fn an_anchor_added_to_type_on_a_path_leaves_it_selected_whole() {
         assert!(sel.contains(id) && sel.partial(id).is_none() && !sel.anchors.contains_key(&id), "selectAnchor {select_anchor}");
         let before = type_path(&s, id).subpaths[0].anchors[0].p;
         s.execute("path.moveAnchors", &json!({"dx": 10, "dy": 0})).unwrap();
-        assert!(close(type_path(&s, id).subpaths[0].anchors[0].p, before + vectorcraft_geom::Vec2::new(10.0, 0.0)));
+        assert!(close(type_path(&s, id).subpaths[0].anchors[0].p, before + craft_geom::Vec2::new(10.0, 0.0)));
     }
 }

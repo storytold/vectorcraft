@@ -441,17 +441,21 @@ fn apply(app: &mut VectorcraftApp, name: &str, alt: bool) {
     app.run(proxy_cmd(app, alt), params).ok();
 }
 
-/// The panel's body: the proxy, Recent Colors, the browser and the footer.
-fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// The swatches a row of the grid holds in a Fill/Stroke chip popover, which takes its width from its content.
+const POPOVER_COLUMNS: u16 = 8;
+
+/// The panel's body: the proxy, Recent Colors, the browser and the footer. `columns` is the grid's width in swatches
+/// where the body takes its width from its content (a popover); 0 where it is given its width (the panel).
+fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if app.session.active().is_none() {
         super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
     }
     super::proxy(app, ui);
     // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
-    // base color. The panel menu's Show Recent Colors hides the row.
+    // base color. The panel menu's Show Recent Colors hides the row, which wraps at the grid's width in a popover.
     if app.ui.swatches_show_recent_colors
-        && let Some(c) = super::recent_colors(app, ui)
+        && let Some(c) = super::recent_colors(app, ui, (columns > 0).then_some(usize::from(columns)))
     {
         super::color_guide::choose_base(app, c);
         apply_click(app, ui, json!({"color": color_json(&c)}));
@@ -523,6 +527,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .select(SelectMode::Multi)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
+                .columns(columns)
                 .footer(None);
             ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
         })
@@ -978,7 +983,7 @@ fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterO
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    body(app, ui);
+    body(app, ui, 0);
 }
 
 /// The color group selected alone in the panel (what Color Group Options opens on), if any.
@@ -1051,9 +1056,10 @@ const KEEPS_GROUPS: &[&str] = &[
 ];
 
 /// The panel in a Fill/Stroke chip popover (the Control bar's and Properties'): the same body, under the popover's own
-/// scope so it can be open beside the panel.
+/// scope so it can be open beside the panel. The grid is [`POPOVER_COLUMNS`] swatches wide, so the popover is as tall
+/// as its swatches at that width and scrolls only when they need more room than the window has.
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
-    body(app, ui);
+    body(app, ui, POPOVER_COLUMNS);
 }
 
 #[cfg(test)]

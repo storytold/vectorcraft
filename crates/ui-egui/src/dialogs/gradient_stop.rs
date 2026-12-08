@@ -34,13 +34,13 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::NumberField;
+use craft_geom::{Point, Rect};
 use egui::{Pos2, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::move_stop;
 use vectorcraft_color::{Color, FreeformPoint, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::NodeId;
 use vectorcraft_engine::GradientEditPaints;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
@@ -1372,6 +1372,40 @@ mod tests {
         // A colour that is not `#rrggbb` is refused when it is set.
         open_at(&mut app, 2, Anchor::Screen(egui::pos2(200.0, 200.0)));
         assert!(set(&app, "color", json!("red")).is_err());
+    }
+
+    /// The gradient stop popover's fields in docs/control-protocol.md.
+    const CONTROL_GRADIENT_STOP: [&str; 2] = [
+        "which `ui.inspect` lists with key null and the fields `tab` (`color` or `swatches`), `color`, `opacity` and `location` for a stop (`spread` for the selected point of a freeform gradient on an object)",
+        "set `color` (hex), `opacity` or `location` (percentages) and `ui.dialog.confirm` to apply them to the selected stop. For the selected point of a freeform gradient on an object, set `spread` (a percentage) instead of `location`",
+    ];
+
+    /// The popover answered with the requests docs/control-protocol.md gives, sent through the control channel: it is
+    /// listed with the documented fields, refuses `index`, `x` and `y`, and confirm moves the selected stop.
+    #[test]
+    fn the_documented_gradient_stop_fields_are_the_ones_the_popover_lists() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_GRADIENT_STOP);
+        let mut app = app();
+        open_popover(&mut app);
+        let listed = crate::control::inspect(&app, &ctx(&app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the popover is listed");
+        assert_eq!(listed["key"], Value::Null, "{listed}");
+        let mut fields: Vec<&str> = listed["fields"].as_object().expect("the popover lists its fields").keys().map(String::as_str).collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["color", "location", "opacity", "tab"], "{listed}");
+        for field in ["index", "x", "y"] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": 0}));
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        }
+        for (method, params) in [
+            ("ui.dialog.set", json!({"field": "tab", "value": "swatches"})),
+            ("ui.dialog.set", json!({"field": "location", "value": 25})),
+            ("ui.dialog.confirm", json!({})),
+        ] {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        assert_eq!((stops(&app)[1].offset * 100.0).round(), 25.0, "the selected stop moves to 25%");
+        assert!(!is_open(&app));
     }
 
     /// Leaving Opacity or Location on text that is not a number cancels the typing, and OK then leaves the stop as it

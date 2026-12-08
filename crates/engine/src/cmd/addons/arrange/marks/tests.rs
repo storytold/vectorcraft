@@ -1,10 +1,10 @@
 //! Mark Bounds of Each: the marks each object gets, where they go in the stacking order, how
 //! groups, clip groups, strokes and guides are measured, one undo step, and bad params refused.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Node, NodeId};
-use vectorcraft_geom::Rect;
 
 use super::COMMAND;
 use crate::Session;

@@ -1,8 +1,8 @@
 //! Hosting the active tool: pointer/key events → actions → commands.
 
+use craft_geom::Point;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, Selection};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::distort::perspective::widget::WidgetPlace;
 use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
@@ -254,7 +254,7 @@ impl Session {
     /// Does tool `id` pick gradient mesh points (its `meshPoints` option): the Mesh tool, Direct
     /// Selection, the Lasso, the Polygonal Lasso and the Eyedropper? Group Selection, which
     /// selects whole objects, does not.
-    fn picks_mesh_points(id: &str) -> bool {
+    pub fn picks_mesh_points(id: &str) -> bool {
         matches!(id, "mesh" | "directSelection" | "lasso" | "polygonalLasso" | "eyedropper")
     }
 
@@ -1554,7 +1554,7 @@ impl Session {
 
     /// The point a path the active tool is drawing goes on from, and the direction the path
     /// arrives there in (see `Tool::drawing_end`).
-    pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<vectorcraft_geom::Vec2>)> {
+    pub fn tool_drawing_end(&mut self, view: ViewInfo) -> Option<(Point, Option<craft_geom::Vec2>)> {
         self.with_tool_cx(view, |t, cx| t.drawing_end(cx))
     }
 
@@ -1764,14 +1764,17 @@ impl Session {
         }
     }
 
-    /// The stop an armed Eyedropper pick samples into ([`ToolContext::gradient_stop`]): the
-    /// selected one, and for a pick armed for a stop of the gradient a tool paints with
-    /// ([`Session::stop_pick`]) only a stop still selected on that gradient.
+    /// The stop the Gradient tool marks and acts on, and an armed Eyedropper pick samples into
+    /// ([`ToolContext::gradient_stop`]): the one shown as selected ([`Session::shown_stop`]), and
+    /// for a pick armed for a stop of the gradient a tool paints with ([`Session::stop_pick`]) only
+    /// a stop still selected on that gradient while the active proxy still shows that gradient.
     fn pick_stop(&self) -> (Option<usize>, bool) {
         let armed = self.stop_pick.filter(|owner| self.tool.returns_to().is_some_and(|id| owner.painter() == Some(id)));
         match armed {
-            Some(owner) => (self.selected_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner)), true),
-            None => (self.selected_stop(), false),
+            Some(owner) => {
+                (self.shown_stop().filter(|_| self.gradient_stop.is_some_and(|(_, o)| o == owner) && self.gradient_owner() == owner), true)
+            }
+            None => (self.shown_stop(), false),
         }
     }
 
@@ -2212,6 +2215,6 @@ fn outlines_for_selection(doc: &vectorcraft_doc::Document, selection: &Selection
     let objects = if named.is_empty() { &selection.objects } else { &named };
     let nodes = objects.iter().filter_map(|&id| doc.node(id));
     let outlines = vectorcraft_render::drawn_outlines(doc, nodes, FEEDBACK_MAX_POINTS)
-        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| vectorcraft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
+        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
     outlines.into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
 }

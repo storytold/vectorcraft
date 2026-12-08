@@ -65,10 +65,23 @@ pub(crate) struct Model {
     frames: Option<(FrameKey, Arc<Option<vectorcraft_effects::GraphicFrame>>)>,
     /// The mapped graphic the Materials page edits.
     graphic: usize,
+    /// Whether a graphic handle on the canvas is being dragged: the handles end that drag when
+    /// they go away, and leave a drag of one of the panel's controls running.
+    grabbing: bool,
     /// The settings as they were when the gesture began.
     before: Value,
     /// [`crate::state::UiState::status_sets`] when the gesture began: a live warning shown after it is the gesture's own.
     began_sets: u64,
+}
+
+/// Whether a drag of one of the panel's controls is previewing a change: the canvas then draws
+/// rendered 3D effects at Low quality ([`vectorcraft_render::RenderOptions::three_d_draft`]). The
+/// drag's release, a cancel and a return to the starting value end it. A drag of a graphic's
+/// handle on the canvas draws at the quality each effect holds.
+pub(crate) fn drafting(app: &VectorcraftApp) -> bool {
+    !app.three_d.pending.is_empty()
+        && !app.three_d.grabbing
+        && app.session.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| !Arc::ptr_eq(&st.doc, &it.doc)))
 }
 
 /// The selection's 3D effect: the appearance item whose effects hold it (`None`: the object's
@@ -148,6 +161,15 @@ fn finish(app: &mut VectorcraftApp) {
     if previewed {
         app.session.commit_interaction().ok();
         app.sync_views();
+    }
+}
+
+/// Commits the gesture in progress when its control went away while it ran
+/// (`FrameOutput::removed_gestures`), as a `Cancel` with [`CancelReason::Removed`] does: the panel
+/// closed or showed another page during a drag.
+pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.three_d.gesture.is_some_and(|id| removed.contains(&id)) {
+        finish(app);
     }
 }
 

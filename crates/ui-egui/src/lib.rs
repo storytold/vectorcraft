@@ -209,7 +209,7 @@ pub struct VectorcraftApp {
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
-    pub hover_doc: Option<vectorcraft_geom::Point>,
+    pub hover_doc: Option<craft_geom::Point>,
     /// Text to copy to the system clipboard next (`flush_clipboard_out`) and what came with a
     /// paste (a Paste event's text, a picture or file the host read: [`Self::paste_from_host`]).
     clipboard_out: Option<String>,
@@ -251,8 +251,8 @@ pub struct VectorcraftApp {
     pub(crate) original_editor: original_editor::Draft,
     /// The screen colour picker: the pick in progress and where its colour goes.
     pub(crate) screen_pick: craft::color_ui::ui::ScreenPick,
-    /// The font database's watch for fonts installed or removed while the app runs.
-    pub(crate) font_watch: Option<vectorcraft_text::FontWatch>,
+    /// The font catalog's watch for fonts installed or removed while the app runs.
+    pub(crate) font_watch: Option<craft::font_catalog::Watch>,
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -311,6 +311,8 @@ pub struct VectorcraftApp {
     pub(crate) three_d: panels::three_d::Model,
     /// The open export option dialogs and what runs after each.
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
+    /// The open Cut dialog's last preview, while the dialog is open.
+    pub(crate) cut_dialog: Option<dialogs::cut::Open>,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.

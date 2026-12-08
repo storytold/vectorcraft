@@ -2,7 +2,7 @@
 //! Everything drawn on or over the document is a seam of its own module; this file builds the
 //! canvas, runs the seams in order and copies the view back to the document's `View`.
 
-use craft::behavior::{CanvasView, PressPhase};
+use craft::behavior::{CanvasView, PressPhase, ZoomScheme};
 use craft::keymap::Mods;
 use craft::ui::canvas::{
     Canvas, CanvasScrollbars, CanvasSpace, ContextSource, RotateView, ShownBars, ToolHostResponse, ToolPass, ViewCommands, ViewRequest, ViewTarget,
@@ -13,9 +13,9 @@ use craft::ui::primitives::PaintSlot;
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::style::StyleCx;
+use craft_geom::{Rect, Size};
 use egui::Ui;
 use serde_json::json;
-use vectorcraft_geom::{Rect, Size};
 
 use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
@@ -57,8 +57,8 @@ pub(crate) use raster::{assert_handed_over, clear_handed_over};
 pub(crate) use rulers::{general_lengths, stroke_lengths};
 pub use selection::HoverObjectKey;
 pub(crate) use task_bar::{TASK_BAR_ACTIONS, TASK_BAR_CHIPS, has_colors, is_task_bar_action, read_hidden_task_bar_actions};
+pub(crate) use tool_adapter::{RotateViewCanvasTool, busy_tool, in_gesture, pose_on_page, tool_enter};
 pub use tool_adapter::{apply_requests, dispatch, mods};
-pub(crate) use tool_adapter::{busy_tool, in_gesture, pose_on_page, tool_enter};
 
 /// Which body a document's canvas runs: the current window's interactive one, or a display-only
 /// pane of a tiled or floating window.
@@ -158,7 +158,6 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     let area = ui.available_rect_before_wrap();
     let presenting = app.ui.screen_mode == 3;
     let scaling = app.ui_scaling();
-    let target = view_target(app, win);
     // A measuring run applies no view request: the view, its request and its fit wait for the pass
     // that shows the canvas.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
@@ -173,6 +172,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     }
     let ppp = ui.ctx().pixels_per_point();
     let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), ppp / ui.ctx().zoom_factor());
+    let target = view_target(app, win, &scheme);
     let Some(view) = doc_windows::view_mut(app, win) else { return false };
     let refit = refits(view);
     let (request, moved) = if measuring {
@@ -348,7 +348,7 @@ pub(crate) struct PanRest {
     pixels_per_point: f32,
     owed: (f64, f64),
     /// The app's center, zoom and rotation after keeping the settled view.
-    kept: Option<(vectorcraft_geom::Point, f64, f64)>,
+    kept: Option<(craft_geom::Point, f64, f64)>,
 }
 
 impl PanRest {
@@ -369,7 +369,7 @@ pub(crate) fn pan_step(from: CanvasView, view: CanvasView, owed: (f64, f64), pix
     if moved != view || !(ppp.is_finite() && ppp > 0.0 && view.zoom.is_finite() && view.zoom > 0.0) {
         return None;
     }
-    let (a, b) = (from.affine() * vectorcraft_geom::Point::ZERO, view.affine() * vectorcraft_geom::Point::ZERO);
+    let (a, b) = (from.affine() * craft_geom::Point::ZERO, view.affine() * craft_geom::Point::ZERO);
     let total = ((b.x - a.x) * ppp + owed.0, (b.y - a.y) * ppp + owed.1);
     let nearest = |t: f64| t.signum() * (t.abs() - 0.5).ceil().max(0.0);
     let whole = (nearest(total.0), nearest(total.1));
@@ -596,12 +596,13 @@ fn scroll_bars(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Op
 
 /// The size of the art and the artboards together, and the artboard Fit Artboard shows (the view's,
 /// the first when it has gone). The size is measured once per document revision ([`VectorcraftApp::content_bounds_of`]).
-pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win) -> ViewTarget {
+/// Fit All in Window zooms up to the greatest zoom of `scheme`, as Fit Artboard does.
+pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomScheme) -> ViewTarget {
     let all = app.content_bounds_of(win.0);
     let (Some(st), Some(view)) = (app.session.documents().get(win.0), doc_windows::view(app, win)) else {
         return ViewTarget::new(Size::new(1.0, 1.0));
     };
-    let target = ViewTarget::new(document_size(all));
+    let target = ViewTarget::new(document_size(all)).fit_ceiling(scheme.max_device());
     match st.doc.artboards.get(view.artboard).or(st.doc.artboards.first()) {
         Some(a) => target.artboard(a.rect),
         None => target,

@@ -536,6 +536,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.colorRgbPercent", "Window › Color"),
     ("ui.conceptVector.", "Window › Concept to Vector"),
     ("ui.corners", "Window › Transform"),
+    ("ui.cutDryRun", "File › Cut"),
     ("ui.dialogReset", "Dialogs"),
     ("ui.dxfOptionsDialog", "File"),
     ("ui.epsOptionsDialog", "File"),

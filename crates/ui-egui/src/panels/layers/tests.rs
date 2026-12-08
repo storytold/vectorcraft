@@ -662,6 +662,58 @@ fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
 }
 
+/// A row dragged over a locked layer's row shows no drop mark, and the release moves nothing, as
+/// `layer.move` refuses it; over an unlocked layer's row it shows the box and goes in.
+#[test]
+fn a_row_dragged_onto_a_locked_layer_shows_no_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag::{self, DropMark};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let source = app.session.active().unwrap().doc.layers[0].id;
+    name_row(&mut app, source, "Source");
+    let a = id(run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})));
+    let b = id(run(&mut app, "shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = id(run(&mut app, "object.group", json!({})));
+    name_row(&mut app, group, "Moved");
+    run(&mut app, "select.none", json!({}));
+    let new_layer = |app: &mut VectorcraftApp, name: &str| {
+        run(app, "layer.new", json!({}));
+        let layer = app.session.active().unwrap().current_layer().unwrap();
+        name_row(app, layer, name);
+        run(app, "shape.rectangle", json!({"x": 120, "y": 120, "width": 30, "height": 30}));
+        run(app, "select.none", json!({}));
+        layer
+    };
+    let open = new_layer(&mut app, "Open");
+    let locked = new_layer(&mut app, "Locked");
+    run(&mut app, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    expand(&mut app, &json!({})).unwrap();
+    let parent = |panel: &Panel| panel.app().session.active().unwrap().doc.parent_of(group);
+
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let row = |panel: &mut Panel, name: &str| panel.rect_role(name, Role::TREE_ITEM).center();
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Locked"));
+    panel.drag_hold_between(from, to);
+    assert!(drag::active::<craft::layers::ui::panel::LayersDrag<RowId>>(panel.ctx()).is_some(), "the group row is held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the locked layer's row shows no mark");
+    panel.release();
+    assert_eq!(parent(&panel), Some(source), "the group stays in its layer");
+    assert_eq!(undo_len(&panel.app()), history, "the refused drop records no step");
+
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Open"));
+    panel.drag_hold_between(from, to);
+    assert!(matches!(drag::mark(panel.ctx()), Some(DropMark::Into(_))), "the unlocked layer's row takes the group with a box");
+    panel.release();
+    assert_eq!(parent(&panel), Some(open));
+}
+
 #[test]
 fn a_selection_square_drop_after_next_document_leaves_the_new_artwork_in_place() {
     use crate::tests::panel_harness::Panel;
@@ -974,6 +1026,45 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     let st = app.session.active().unwrap();
     let tree = DocLayers::new(&app, st);
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
+}
+
+/// A collapsed row's held-art mark stays legible next to a full selection and inside the hit cell.
+#[test]
+fn a_collapsed_layers_held_art_mark_is_legible_and_distinct() {
+    use crate::tests::panel_harness::Panel;
+    use egui::{Color32, Rect, Shape};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 320, "height": 240})).unwrap();
+    app.run("layer.new", json!({"name": "Empty", "color": "#20f1da"})).unwrap();
+    app.run("layer.new", json!({"name": "Full", "color": "#e33acf"})).unwrap();
+    let full = app.run("shape.rectangle", json!({"x": 35, "y": 80, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("layer.new", json!({"name": "Partial", "color": "#e3c33a"})).unwrap();
+    let held = app.run("shape.rectangle", json!({"x": 35, "y": 120, "width": 35, "height": 25})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 35, "height": 25})).unwrap();
+    app.run("select.set", json!({"ids": [full, held]})).unwrap();
+    app.run("ui.layersExpand", json!({"open": false})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    for pixels_per_point in [1.0, 1.5] {
+        let (shapes, _) = panel.paint_at(pixels_per_point);
+        let cell = |row: &str| panel.rect(&format!("Select art of {row}"));
+        let mark = |cell: Rect, fill| {
+            shapes.iter().find_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == fill && cell.contains(rect.rect.center()) => Some(rect.rect),
+                _ => None,
+            })
+        };
+        let held_cell = cell("Partial");
+        let full_cell = cell("Full");
+        let held = mark(held_cell, Color32::from_rgb(227, 195, 58)).expect("collapsed partial layer's mark");
+        let full = mark(full_cell, Color32::from_rgb(227, 58, 207)).expect("full selection mark");
+        assert!(held.width() >= 0.75 * full.width(), "the held mark remains easy to see at {pixels_per_point} px/pt");
+        assert!(held.width() < full.width(), "full and partial selection remain visibly different");
+        assert!(held_cell.contains_rect(held) && full_cell.contains_rect(full));
+        assert!(held_cell.width() > full.width() && held_cell.size() == full_cell.size());
+        assert!(mark(cell("Empty"), Color32::from_rgb(32, 241, 218)).is_none());
+    }
 }
 
 /// A layer with no selectable art shows no square, whatever else is selected.
