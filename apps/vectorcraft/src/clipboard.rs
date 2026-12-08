@@ -184,7 +184,7 @@ fn png_flavour(img: &image::RgbaImage) -> Option<Flavour> {
 /// masks of a BITMAPINFOHEADER, the colour table, then the pixels) as a BMP file, whose header
 /// says where the pixels start. `None` when the header is cut short or out of range.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn dib_file(dib: &[u8]) -> Option<Vec<u8>> {
+fn dib_file(dib: &[u8]) -> Option<BmpFile<'_>> {
     const BI_BITFIELDS: u32 = 3;
     const BI_ALPHABITFIELDS: u32 = 6;
     let u16_at = |i: usize| Some(u16::from_le_bytes(dib.get(i..i + 2)?.try_into().ok()?));
@@ -214,13 +214,65 @@ fn dib_file(dib: &[u8]) -> Option<Vec<u8>> {
     if offset > size {
         return None;
     }
-    let mut bmp = Vec::with_capacity(dib.len() + 14);
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&size.to_le_bytes());
-    bmp.extend_from_slice(&[0; 4]);
-    bmp.extend_from_slice(&offset.to_le_bytes());
-    bmp.extend_from_slice(dib);
-    Some(bmp)
+    let mut header = [0; 14];
+    header[0..2].copy_from_slice(b"BM");
+    header[2..6].copy_from_slice(&size.to_le_bytes());
+    header[10..14].copy_from_slice(&offset.to_le_bytes());
+    Some(BmpFile { header, dib, pos: 0 })
+}
+
+/// A BMP file read as its 14-byte file header and then the device-independent bitmap, which is
+/// read where it is and not copied.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct BmpFile<'a> {
+    header: [u8; 14],
+    dib: &'a [u8],
+    pos: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl BmpFile<'_> {
+    /// The bytes from the read position to the end of the header, or of the bitmap past it.
+    fn rest(&self) -> &[u8] {
+        let pos = usize::try_from(self.pos).unwrap_or(usize::MAX);
+        match pos.checked_sub(self.header.len()) {
+            None => self.header.get(pos..).unwrap_or_default(),
+            Some(at) => self.dib.get(at..).unwrap_or_default(),
+        }
+    }
+}
+
+impl Read for BmpFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = self.rest();
+        let n = rest.len().min(buf.len());
+        buf[..n].copy_from_slice(&rest[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for BmpFile<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(self.rest())
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n as u64);
+    }
+}
+
+impl std::io::Seek for BmpFile<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let len = (self.header.len() + self.dib.len()) as u64;
+        let pos = match to {
+            std::io::SeekFrom::Start(n) => Some(n),
+            std::io::SeekFrom::End(d) => len.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start of the bitmap"))?;
+        Ok(self.pos)
+    }
 }
 
 /// A device-independent bitmap as an image, at most [`MAX_SIDE`] pixels a side. It is opaque when
@@ -228,7 +280,7 @@ fn dib_file(dib: &[u8]) -> Option<Vec<u8>> {
 /// at zero, even under an alpha mask.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn dib_image(dib: &[u8]) -> Option<image::RgbaImage> {
-    let mut reader = image::ImageReader::with_format(Cursor::new(dib_file(dib)?), image::ImageFormat::Bmp);
+    let mut reader = image::ImageReader::with_format(dib_file(dib)?, image::ImageFormat::Bmp);
     let mut limits = image::Limits::default();
     (limits.max_image_width, limits.max_image_height) = (Some(MAX_SIDE), Some(MAX_SIDE));
     reader.limits(limits);
@@ -239,8 +291,64 @@ fn dib_image(dib: &[u8]) -> Option<image::RgbaImage> {
     Some(img)
 }
 
+/// The most bytes of a device-independent bitmap a paste takes from another app (untrusted data),
+/// VectorCraft's own limit: a 32-bit bitmap of 8192 × 8192 pixels with the largest header, colour
+/// masks and colour table. It is more than [`MAX_BYTES`]: a picture copied in a web browser can
+/// come as a bitmap only, 4 bytes a pixel.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_DIB_BYTES: usize = 4 * 8192 * 8192 + 4096;
+
+/// The device-independent bitmaps of formats `ids`, in order. `size` gives each one's size before
+/// `get` copies it, and one is copied only when it fits in what the ones kept before it leave of
+/// [`MAX_DIB_BYTES`] ([`copy_within`]). One whose header does not read as a bitmap of at most
+/// [`MAX_SIDE`] pixels a side, or whose uncompressed rows are truncated ([`dib_header_reads`]),
+/// is let go at once and leaves the room to the next one; one that does not fit is skipped and
+/// the next one tried.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_dibs(
+    ids: impl IntoIterator<Item = u32>,
+    mut size: impl FnMut(u32) -> Option<usize>,
+    mut get: impl FnMut(u32) -> Option<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let mut left = MAX_DIB_BYTES;
+    ids.into_iter()
+        .filter_map(|id| {
+            let dib = copy_within(size(id), left, || get(id)).filter(|dib| dib_header_reads(dib))?;
+            left -= dib.len();
+            Some(dib)
+        })
+        .collect()
+}
+
+/// Whether the BMP decoder reads `dib`'s header as a bitmap of at most [`MAX_SIDE`] pixels a side:
+/// its compression is one the decoder takes, and all uncompressed rows fit in the block.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dib_header_reads(dib: &[u8]) -> bool {
+    let Some(file) = dib_file(dib) else { return false };
+    let offset = u32::from_le_bytes(file.header[10..14].try_into().unwrap_or_default());
+    let Ok((w, h)) = image::ImageReader::with_format(file, image::ImageFormat::Bmp).into_dimensions() else { return false };
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return false;
+    }
+    let core = dib.get(..4) == Some(&12u32.to_le_bytes());
+    let compression = if core { 0 } else { u32::from_le_bytes(dib[16..20].try_into().unwrap_or_default()) };
+    if !matches!(compression, 0 | 3 | 6) {
+        return true;
+    }
+    let bits_at = if core { 10 } else { 14 };
+    let bits = u16::from_le_bytes(dib[bits_at..bits_at + 2].try_into().unwrap_or_default());
+    w.checked_mul(u32::from(bits))
+        .and_then(|bits| bits.checked_add(31))
+        .and_then(|bits| (bits / 32).checked_mul(4))
+        .and_then(|stride| stride.checked_mul(h))
+        .and_then(|rows| offset.checked_sub(14)?.checked_add(rows))
+        .and_then(|end| usize::try_from(end).ok())
+        .is_some_and(|end| end <= dib.len())
+}
+
 /// The most bytes a paste takes from another app (untrusted data), VectorCraft's own limit: a copied
-/// file of more is skipped, and on Wayland a read of more fails.
+/// file of more is skipped, and on Wayland a read of more fails. A device-independent bitmap on
+/// Windows has [`MAX_DIB_BYTES`] instead.
 const MAX_BYTES: usize = 64 << 20;
 
 /// The first of `paths` (files copied in a file manager) that pastes as one of `mimes`, read
@@ -456,8 +564,8 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
-        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
-        read_later_flavor, utf8_most, windows_formats,
+        SVG, TEXT, copied_file, copy_dibs, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor,
+        read_image_flavor, read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -611,17 +719,16 @@ mod win {
         enhmetafile_bits(|buffer| unsafe { GetEnhMetaFileBits(emf, buffer) }, MAX_BYTES)
     }
 
-    /// A device-independent bitmap as a PNG flavour.
-    fn dib_png(dib: &[u8]) -> Option<Flavour> {
-        png_flavour(&dib_image(dib)?)
-    }
-
     /// Copy both bitmap formats while the clipboard is open, then decode them in preference order.
-    /// `size` gives each format's size before `get` copies it, and a format of more than
-    /// [`MAX_BYTES`] is not copied ([`copy_within`]) and the next one is tried.
-    pub(super) fn read_dibs(mut size: impl FnMut(u32) -> Option<usize>, mut get: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<ClipboardRead> {
-        let dibs: Vec<_> = DIBS.into_iter().filter_map(|id| copy_within(size(id), MAX_BYTES, || get(id))).collect();
-        (!dibs.is_empty()).then_some(ClipboardRead::Later(Box::new(move || dibs.iter().find_map(|dib| dib_png(dib)))))
+    /// `size` gives each format's size before `get` copies it, and the two together take at most
+    /// [`MAX_DIB_BYTES`](super::MAX_DIB_BYTES) ([`copy_dibs`]). Each copy is let go once it is
+    /// decoded or found not to decode, before the image is encoded as PNG.
+    pub(super) fn read_dibs(size: impl FnMut(u32) -> Option<usize>, get: impl FnMut(u32) -> Option<Vec<u8>>) -> Option<ClipboardRead> {
+        let dibs = copy_dibs(DIBS, size, get);
+        (!dibs.is_empty()).then_some(ClipboardRead::Later(Box::new(move || {
+            let img = dibs.into_iter().find_map(|dib| dib_image(&dib))?;
+            png_flavour(&img)
+        })))
     }
 
     /// One flavour, while the clipboard is open. A device-independent bitmap is copied here, and
@@ -4213,6 +4320,91 @@ mod tests {
         assert_eq!(MAX_BYTES, 64 << 20);
     }
 
+    /// Device-independent bitmaps of more than [`MAX_BYTES`] are copied, up to [`MAX_DIB_BYTES`]
+    /// for the two formats together; a format that does not fit in what is left is not asked for.
+    #[test]
+    fn a_dib_larger_than_other_formats_is_copied_up_to_its_own_limit() {
+        // Each format has its size, header size, width and height; `bad` names an unreadable header.
+        let copy_with = |formats: [(usize, u32, i32, i32); 2], bad: u32| {
+            let mut asked = vec![];
+            let dibs = copy_dibs(
+                [1, 2],
+                |id| Some(formats[id as usize - 1].0),
+                |id| {
+                    asked.push(id);
+                    let (size, header, w, h) = formats[id as usize - 1];
+                    let mut d = if id == bad { vec![] } else { dib(header, w, h, 32, 0, &[], &[]) };
+                    d.resize(size, 0);
+                    Some(d)
+                },
+            );
+            (dibs.iter().map(Vec::len).collect::<Vec<_>>(), asked)
+        };
+        let copy = |formats: [(usize, u32, i32, i32); 2]| copy_with(formats, 0);
+        // A 4097 × 4097 picture as a 32-bit DIB with a 40-byte header: just over MAX_BYTES.
+        let just_over = 4 * 4097 * 4097 + 40;
+        assert!(just_over > MAX_BYTES);
+        let large = (just_over, 40, 4097, -4097);
+        assert_eq!(copy([large, large]), (vec![just_over; 2], vec![1, 2]));
+        // 8192 × 8192 with a BITMAPV5HEADER: the first format leaves no room for the second.
+        let v5 = 4 * 8192 * 8192 + 124;
+        let full = (v5, 124, 8192, -8192);
+        assert_eq!(copy([full, full]), (vec![v5], vec![1]));
+        let padded = (MAX_DIB_BYTES - 64, 124, 8192, -8192);
+        assert_eq!(copy([padded, (64, 40, 1, 1)]), (vec![MAX_DIB_BYTES - 64, 64], vec![1, 2]));
+        assert_eq!(copy([padded, (65, 40, 1, 1)]), (vec![MAX_DIB_BYTES - 64], vec![1]));
+        // A first format over the limit is skipped and the second copied.
+        assert_eq!(copy([(MAX_DIB_BYTES + 1, 124, 8192, -8192), (64, 40, 1, 1)]), (vec![64], vec![2]));
+        // A first format whose header does not read leaves the whole limit to the second.
+        assert_eq!(copy_with([full, full], 1), (vec![v5], vec![1, 2]));
+        // A readable header with truncated rows also leaves the whole limit to the second.
+        assert_eq!(copy([(v5 - 4, 124, 8192, -8192), full]), (vec![v5], vec![1, 2]));
+    }
+
+    /// A bitmap whose pixel data exceeds [`MAX_BYTES`] is copied and decoded on every platform.
+    #[test]
+    fn a_dib_with_pixels_larger_than_other_formats_is_copied_and_decoded() {
+        let mut d = dib(40, 4097, -4097, 32, 0, &[], &[]);
+        d.resize(40 + 4 * 4097 * 4097, 0);
+        assert!(d.len() - 40 > MAX_BYTES);
+        let size = d.len();
+        let mut data = Some(d);
+        let dibs = copy_dibs([1], |_| Some(size), |_| data.take());
+        assert_eq!(dibs.len(), 1);
+        let img = dib_image(&dibs[0]).unwrap();
+        assert_eq!(img.dimensions(), (4097, 4097));
+    }
+
+    /// A device-independent bitmap is read as a BMP file in place: the 14-byte file header, then
+    /// the bitmap, with seeks from the start, the end and the read position.
+    #[test]
+    fn a_dib_reads_as_a_bmp_file_without_a_copy() {
+        use std::io::{BufRead, Seek, SeekFrom};
+
+        let d = dib(40, 1, 1, 32, 0, &[], &bgra(&[RED]));
+        let mut file = dib_file(&d).unwrap();
+        let mut all = vec![];
+        file.read_to_end(&mut all).unwrap();
+        assert_eq!(&all[..2], b"BM");
+        assert_eq!(u32::from_le_bytes(all[2..6].try_into().unwrap()) as usize, all.len());
+        assert_eq!(u32::from_le_bytes(all[10..14].try_into().unwrap()), 14 + 40);
+        assert_eq!(&all[14..], &d[..]);
+        assert_eq!(file.fill_buf().unwrap(), b"");
+        assert_eq!(file.seek(SeekFrom::Start(12)).unwrap(), 12);
+        assert_eq!(file.fill_buf().unwrap(), &all[12..14]);
+        file.consume(2);
+        assert_eq!(file.fill_buf().unwrap(), &d[..]);
+        assert_eq!(file.seek(SeekFrom::End(-4)).unwrap(), all.len() as u64 - 4);
+        let mut last = [0; 8];
+        assert_eq!(file.read(&mut last).unwrap(), 4);
+        assert_eq!(&last[..4], &all[all.len() - 4..]);
+        assert_eq!(file.seek(SeekFrom::Current(-6)).unwrap(), all.len() as u64 - 6);
+        assert!(file.seek(SeekFrom::Current(-(all.len() as i64))).is_err());
+        // Past the end it reads nothing.
+        file.seek(SeekFrom::Start(all.len() as u64 + 10)).unwrap();
+        assert_eq!(file.read(&mut last).unwrap(), 0);
+    }
+
     /// The UTF-8 that UTF-16 text comes to is bounded from the UTF-16 block's size alone, before
     /// the text is converted: a block that could pass the limit as UTF-8 is not read.
     #[test]
@@ -4344,7 +4536,7 @@ mod tests {
         // A bitmap larger than the limit is not copied, and the other one still pastes.
         captured.clear();
         let read = win::read_dibs(
-            |id| if id == CF_DIBV5 { Some(MAX_BYTES + 1) } else { get(id).map(|d| d.len()) },
+            |id| if id == CF_DIBV5 { Some(MAX_DIB_BYTES + 1) } else { get(id).map(|d| d.len()) },
             |id| {
                 captured.push(id);
                 get(id)
@@ -4353,11 +4545,11 @@ mod tests {
         .unwrap();
         assert_eq!(captured, [CF_DIB]);
         assert_eq!(read.flavour().map(|f| f.mime), Some(PNG));
-        // Each format has the limit to itself: a first one at the limit that doesn't decode
-        // leaves the second to paste.
+        // The limit counts the bytes copied: a short first one that claims the whole limit and
+        // doesn't decode leaves room for the second, which pastes.
         captured.clear();
         let read = win::read_dibs(
-            |id| if id == CF_DIBV5 { Some(MAX_BYTES) } else { get(id).map(|d| d.len()) },
+            |id| if id == CF_DIBV5 { Some(MAX_DIB_BYTES) } else { get(id).map(|d| d.len()) },
             |id| {
                 captured.push(id);
                 get(id)
@@ -4407,6 +4599,13 @@ mod tests {
     #[test]
     fn untrusted_dibs_are_refused_not_trusted() {
         let one = bgra(&[RED]);
+        // Row padding, masks and color tables count toward the bytes required before copying.
+        let masks: Vec<u8> = [0x00FF_0000u32, 0xFF00, 0xFF].iter().flat_map(|v| v.to_le_bytes()).collect();
+        for mut d in [dib(40, 1, 1, 24, 0, &[], &[0; 4]), dib(40, 1, -1, 32, 3, &masks, &one), dib(40, 1, 1, 8, 0, &[0; 1024], &[0; 4])] {
+            assert!(dib_header_reads(&d));
+            d.pop();
+            assert!(!dib_header_reads(&d));
+        }
         // Too large a side (the pixels aren't even there), cut short, a header or a colour count
         // out of range, no pixels.
         assert!(dib_image(&dib(40, MAX_SIDE as i32 + 1, 1, 32, 0, &[], &one)).is_none());

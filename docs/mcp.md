@@ -13048,7 +13048,7 @@ nothing that could be read, at the failed write. Once a paste has read the chang
 does not restore the copy. While a
 text field or the Type tool has the keyboard, the app waits for them. Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
-throughout, at most 32768 px a side); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
+throughout, at most 32768 px a side and 256 MiB and 4 KiB of data for the two formats together); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
 compositor's data-control protocol where it has one, otherwise as the owner of the X11 `CLIPBOARD` selection (a copy
 with only one of them carries that one; when either of these offers can't be made, the copy uses the text if it has
