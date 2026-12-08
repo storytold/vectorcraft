@@ -69,9 +69,11 @@ impl UsbPort {
         let (out, inward) = bulk_pair(endpoints)?;
         let handle = device.open().map_err(usb_error)?;
         // The system may have bound a printer driver to the interface.
-        match handle.set_auto_detach_kernel_driver(true) {
-            Ok(()) | Err(rusb::Error::NotSupported) => {}
-            Err(e) => return Err(usb_error(e)),
+        if detach_first(handle.kernel_driver_active(0))? {
+            match handle.set_auto_detach_kernel_driver(true) {
+                Ok(()) | Err(rusb::Error::NotSupported) => {}
+                Err(e) => return Err(usb_error(e)),
+            }
         }
         handle.claim_interface(0).map_err(usb_error)?;
         Ok(Self { handle: Some(handle), out, inward, pending: Vec::new() })
@@ -125,6 +127,18 @@ impl Port for UsbPort {
     }
 }
 
+/// Whether the claim of interface 0 detaches its kernel driver first, from libusb's answer to
+/// whether a driver is bound to it. On FreeBSD a detach needs driver privileges even when no driver
+/// is bound, so a user with read and write access to the device but without those privileges
+/// could not claim an interface that has no driver.
+fn detach_first(active: rusb::Result<bool>) -> io::Result<bool> {
+    match active {
+        Ok(active) => Ok(active),
+        Err(rusb::Error::NotSupported) => Ok(false),
+        Err(e) => Err(usb_error(e)),
+    }
+}
+
 /// The I/O error for a libusb error.
 fn usb_error(e: rusb::Error) -> io::Error {
     let kind = match e {
@@ -138,4 +152,17 @@ fn usb_error(e: rusb::Error) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, format!("USB: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_kernel_driver_is_detached_only_when_one_is_bound() {
+        assert!(detach_first(Ok(true)).unwrap());
+        assert!(!detach_first(Ok(false)).unwrap());
+        assert!(!detach_first(Err(rusb::Error::NotSupported)).unwrap());
+        assert_eq!(detach_first(Err(rusb::Error::NoDevice)).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 }
