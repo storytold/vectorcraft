@@ -640,8 +640,15 @@ impl ExportForScreensDialog {
             }
         };
         let checked = |at: usize| on.get(at).copied().unwrap_or(false);
-        let shelf =
-            Shelf { items: &items, enabled: text(fields, "select") != "full", reveal: None, caption: &caption, checked: &checked, paint: &paint };
+        let shelf = Shelf {
+            tab: "artboards",
+            items: &items,
+            enabled: text(fields, "select") != "full",
+            reveal: None,
+            caption: &caption,
+            checked: &checked,
+            paint: &paint,
+        };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0]);
         for key in picks.toggled {
             if let Some(b) = items.index_of(&key).and_then(|at| on.get_mut(at)) {
@@ -680,7 +687,7 @@ impl ExportForScreensDialog {
         };
         let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| on.contains(id));
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
-        let shelf = Shelf { items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
+        let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
         let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1]);
         if picks.rename_began {
             self.renaming_in = Some((key.0, reverts));
@@ -747,6 +754,9 @@ struct Picks {
 /// (`paint`), caption and check box, by display position.
 #[derive(Clone, Copy)]
 struct Shelf<'a> {
+    /// The tab the items are on (its `tab` value): the grid and the list of each tab keep their own rename editor and
+    /// scroll position.
+    tab: &'static str,
     items: &'a Items<u64>,
     enabled: bool,
     /// The item to scroll to.
@@ -761,7 +771,7 @@ impl Shelf<'_> {
     /// selected → what the user did to them. `lead` holds the selection's lead and anchor from pass to pass; its
     /// items are the checked ones.
     fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>) -> Picks {
-        let Shelf { items, enabled, reveal, caption, checked, paint } = self;
+        let Shelf { tab, items, enabled, reveal, caption, checked, paint } = self;
         let mut picks = Picks::default();
         let at = |key: &u64| items.index_of(key).unwrap_or(usize::MAX);
         let state = |at: usize| if checked(at) { ToggleState::On } else { ToggleState::Off };
@@ -770,6 +780,7 @@ impl Shelf<'_> {
             let columns =
                 vec![ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
             let view = List::<u64>::new(tl!("Export for Screens"))
+                .id_salt(("efs-items", tab, "list"))
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
                 .header(false)
@@ -801,6 +812,7 @@ impl Shelf<'_> {
             }
         } else {
             let mut grid = TileGrid::<u64>::new(tl!("Export for Screens"))
+                .id_salt(("efs-items", tab, "grid"))
                 .surface(SurfaceKind::Sunken)
                 .pad(Pad::Control)
                 .checks(true)

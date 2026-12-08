@@ -1611,6 +1611,30 @@ fn an_artboard_name_stays_with_its_document() {
     assert!(log.borrow().is_empty(), "renaming must not export");
 }
 
+/// A rename begun on the Artboards tab stays on that tab: after the Assets tab opens (a field set from the control
+/// channel or MCP), Enter renames no asset, even one whose id is the artboard's.
+#[test]
+fn an_artboard_rename_does_not_carry_over_to_the_assets_tab() {
+    for view in ["grid", "list"] {
+        let (mut app, _) = app(12, true);
+        let id = app.run("assets.add", json!({"name": "Badge"})).unwrap()["assets"][0].as_u64().unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        let at = doc.artboards.iter().position(|a| u64::from(a.id) == id).expect("an artboard whose id is the asset's");
+        let board = doc.artboards[at].name.clone();
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, &format!("{}  {board}", at + 1), "Carried");
+        set(&mut app, "tab", json!("assets"));
+        w.names(&mut app);
+        w.key(&mut app, egui::Key::Enter);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Badge"], "{view}: the artboard's name renames no asset");
+        assert_eq!(doc.artboards[at].name, board, "{view}");
+    }
+}
+
 /// In a window of the default size and in one of the app's least size, every control of the dialog stays between its
 /// sides, the format rows stay in the right column, and in the default window the Formats heading's buttons end at
 /// the column's right edge.
