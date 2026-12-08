@@ -300,7 +300,7 @@ pub struct Renderer {
     outline_type_ids: Vec<NodeId>,
     /// Drawing, in Outline view, the glyphs of live type as paths (glyph outlines that effects or
     /// live objects made of it, color glyph layers): their paths draw filled, as live type does
-    /// ([`Self::outline_shape`]).
+    /// ([`Self::outline_shape`]), except clipping paths.
     outline_type: bool,
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).

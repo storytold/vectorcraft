@@ -610,7 +610,12 @@ impl Renderer {
                 for c in children {
                     let outer = self.in_warp_piece;
                     self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
+                    // A clipping path only bounds what the type draws (a color glyph's clip box),
+                    // so it stays hollow inside live type.
+                    let type_outer = self.outline_type;
+                    self.outline_type &= !matches!(c.kind, NodeKind::Path { clipping: true, .. });
                     self.draw_outline_member(ctx, f, c);
+                    self.outline_type = type_outer;
                     self.in_warp_piece = outer;
                 }
             }

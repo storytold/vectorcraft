@@ -293,3 +293,37 @@ fn outline_view_fills_live_color_glyphs_without_filling_inlines() {
     assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "live color glyph layers are filled");
     assert!(square_inside.iter().all(|&(x, y)| white(img.pixel(x, y))), "inline graphics remain hollow");
 }
+
+/// A COLRv1 glyph's clip box stays hollow while the layers it clips are filled.
+#[test]
+fn outline_view_leaves_color_glyph_clip_boxes_hollow() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    let _fonts = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(true).expect("the synthetic COLR font builds"));
+    let style = CharStyle { font_family: colr_family(true).into(), size: 100.0, ..Default::default() };
+    let t = TextObject::point(Point::new(20.0, 130.0), &COLOUR_CHAR.to_string(), style);
+    let geom = crate::text_geom::text_geom(&t);
+    fn paths(n: &Node, clips: &mut BezPath, layers: &mut BezPath) {
+        if let NodeKind::Path { path, clipping, .. } = &n.kind {
+            if *clipping { &mut *clips } else { &mut *layers }.extend(path.to_bezpath());
+        }
+        for c in n.children().into_iter().flatten() {
+            paths(c, clips, layers);
+        }
+    }
+    let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
+    for (_, art) in &geom.colours {
+        paths(art, &mut clips, &mut layers);
+    }
+    clips.apply_affine(t.xf);
+    layers.apply_affine(t.xf);
+    let interior = deep_inside(&layers);
+    assert!(interior.len() > 50, "the color layers have testable interiors");
+    let layer_box = layers.bounding_box().inflate(4.0, 4.0);
+    let box_only: Vec<_> =
+        deep_inside(&clips).into_iter().filter(|&(x, y)| !layer_box.contains(kurbo::Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5))).collect();
+    assert!(box_only.len() > 50, "the clip box reaches past the layers");
+    let img = outline_view(|d| Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+    assert!(interior.iter().all(|&(x, y)| dark(img.pixel(x, y))), "live color glyph layers are filled");
+    assert!(box_only.iter().all(|&(x, y)| white(img.pixel(x, y))), "the clip box stays hollow");
+}
