@@ -1071,15 +1071,65 @@ fn ui_badges() -> SymbolLibrary {
 }
 
 /// Hazard Signs: original game/UI marks (no 9-slice).
+/// Trefoil radiation mark (three blades around a centre disc).
+fn radiation_mark() -> PathData {
+    let mut parts = Vec::new();
+    for k in 0..3 {
+        let a0 = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
+        let a1 = a0 - 0.55;
+        let a2 = a0 + 0.55;
+        let r_in = 4.5;
+        let r_out = 16.0;
+        let pts = [
+            Point::new(r_in * a1.cos(), r_in * a1.sin()),
+            Point::new(r_out * a0.cos(), r_out * a0.sin()),
+            Point::new(r_in * a2.cos(), r_in * a2.sin()),
+        ];
+        parts.push(SubPath::polyline(&pts, true));
+    }
+    let disc: Vec<Point> = (0..10)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / 10.0;
+            Point::new(3.2 * a.cos(), 3.2 * a.sin())
+        })
+        .collect();
+    parts.push(SubPath::polyline(&disc, true));
+    PathData::new(parts)
+}
+
+/// Biohazard mark: three lobes around a small centre.
+fn biohazard_mark() -> PathData {
+    let mut parts = Vec::new();
+    for k in 0..3 {
+        let a = -std::f64::consts::FRAC_PI_2 + (k as f64) * std::f64::consts::TAU / 3.0;
+        let cx = 7.5 * a.cos();
+        let cy = 7.5 * a.sin();
+        let pts: Vec<Point> = (0..12)
+            .map(|i| {
+                let t = (i as f64) * std::f64::consts::TAU / 12.0;
+                Point::new(cx + 7.0 * t.cos(), cy + 7.0 * t.sin())
+            })
+            .collect();
+        parts.push(SubPath::polyline(&pts, true));
+    }
+    let centre: Vec<Point> = (0..10)
+        .map(|i| {
+            let a = (i as f64) * std::f64::consts::TAU / 10.0;
+            Point::new(2.8 * a.cos(), 2.8 * a.sin())
+        })
+        .collect();
+    parts.push(SubPath::polyline(&centre, true));
+    PathData::new(parts)
+}
+
 fn hazard_signs() -> SymbolLibrary {
-    let c = Point::ZERO;
     solid_icons(
         "Hazard Signs",
         [
             ("Warning", poly(&[(0.0, -18.0), (16.0, 14.0), (-16.0, 14.0)]), "#f1c40f"),
             ("Danger", poly(&[(-16.0, -16.0), (16.0, -16.0), (16.0, 16.0), (-16.0, 16.0)]), "#e74c3c"),
-            ("Radiation", shapes::star(c, 16.0, 6.0, 3, 0.0), "#e67e22"),
-            ("Biohazard", shapes::polygon(c, 15.0, 6, 0.0), "#27ae60"),
+            ("Radiation", radiation_mark(), "#e67e22"),
+            ("Biohazard", biohazard_mark(), "#27ae60"),
             ("Slippery", poly(&[(-16.0, 10.0), (-4.0, -14.0), (4.0, -6.0), (16.0, 10.0), (6.0, 10.0), (0.0, -2.0), (-6.0, 10.0)]), "#3498db"),
             ("Electric", poly(&[(4.0, -18.0), (-8.0, 0.0), (0.0, 0.0), (-4.0, 18.0), (8.0, -2.0), (0.0, -2.0)]), "#f1c40f"),
         ],
@@ -1115,7 +1165,7 @@ fn tool_icons() -> SymbolLibrary {
             ("Pickaxe", poly(&[(-16.0, -12.0), (-4.0, -16.0), (2.0, -8.0), (14.0, 12.0), (8.0, 16.0), (-2.0, 0.0), (-12.0, -4.0)]), "#a0522d"),
             ("Axe", poly(&[(-4.0, -18.0), (4.0, -18.0), (4.0, 4.0), (14.0, 0.0), (14.0, 12.0), (4.0, 8.0), (4.0, 18.0), (-4.0, 18.0)]), "#e67e22"),
             ("Fishing Rod", poly(&[(-16.0, 14.0), (-10.0, -16.0), (-4.0, -16.0), (2.0, 8.0), (12.0, 4.0), (14.0, 10.0), (2.0, 14.0)]), "#3498db"),
-            ("Torch", poly(&[(-4.0, 4.0), (-4.0, 18.0), (4.0, 18.0), (4.0, 4.0), (0.0, -16.0), (10.0, -4.0), (0.0, 0.0), (-10.0, -4.0)]), "#e74c3c"),
+            ("Torch", poly(&[(-3.0, 18.0), (3.0, 18.0), (3.0, 4.0), (8.0, 2.0), (0.0, -16.0), (-8.0, 2.0), (-3.0, 4.0)]), "#e74c3c"),
         ],
     )
 }
