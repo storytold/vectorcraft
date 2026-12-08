@@ -135,6 +135,34 @@ pub(super) fn newer_number(text: &str) -> bool {
     text.contains('_') || (b.len() > 1 && b.last() == Some(&b'n')) || matches!((b.first(), b.get(1)), (Some(b'0'), Some(b'b' | b'B' | b'o' | b'O')))
 }
 
+/// A string literal's whole value ([`unquote`] without a length limit), or `None` when an escape
+/// does not decode to exactly one character: a `\x` without two hex digits, a `\u` without four
+/// (`\u{63}` included), or a code unit that is not a character on its own.
+pub(super) fn exact_unquote(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            let digits = match b.get(i + 1) {
+                Some(b'x') => 2,
+                Some(b'u') => 4,
+                _ => 0,
+            };
+            if digits > 0 {
+                let hex = b.get(i + 2..i + 2 + digits).filter(|d| d.iter().all(u8::is_ascii_hexdigit))?;
+                // A surrogate code unit (`\uD800` to `\uDFFF`) is not a character on its own.
+                if digits == 4 && matches!(hex[0], b'd' | b'D') && matches!(hex[1], b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F') {
+                    return None;
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Some(unquote(text, text.chars().count()))
+}
+
 /// A string literal's value, its quotes removed and its escapes undone (`\n`, `\xHH`, `\uHHHH`,
 /// octal escapes, a backslash before a line break), up to `max` characters.
 pub(super) fn unquote(text: &str, max: usize) -> String {

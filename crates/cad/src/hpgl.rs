@@ -31,9 +31,9 @@ pub use write::{HpglOptions, HpglOutput, Origin, Version, export, export_regions
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, FillLayer, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Affine, PathData, Rect};
 
 use crate::Imported;
 use lex::Lexer;
@@ -50,14 +50,13 @@ const IGNORED: &[[u8; 2]] = &[
     *b"DS", *b"DV", *b"EC", *b"ES", *b"FI", *b"FN", *b"FS", *b"GM", *b"IM", *b"IV", *b"KY", *b"LM", *b"LO", *b"MC", *b"MG", *b"MT", *b"NR", *b"OA",
     *b"OC", *b"OD", *b"OE", *b"OF", *b"OG", *b"OH", *b"OI", *b"OL", *b"OP", *b"OS", *b"OT", *b"OW", *b"PB", *b"PP", *b"PS", *b"PT", *b"QL", *b"RF",
     *b"RP", *b"SA", *b"SB", *b"SD", *b"SG", *b"SI", *b"SL", *b"SR", *b"SS", *b"ST", *b"SV", *b"TD", *b"TL", *b"TR", *b"UC", *b"VA", *b"VN", *b"VS",
-    *b"XT", *b"YT",
 ];
 
 /// Instructions the reader plays.
 const PLAYED: &[[u8; 2]] = &[
     *b"AA", *b"AR", *b"AT", *b"BL", *b"BP", *b"BR", *b"BZ", *b"CI", *b"CO", *b"CR", *b"DF", *b"DT", *b"EA", *b"EP", *b"ER", *b"EW", *b"FP", *b"FR",
     *b"FT", *b"IN", *b"IP", *b"IR", *b"IW", *b"LA", *b"LB", *b"LT", *b"NP", *b"PA", *b"PC", *b"PD", *b"PE", *b"PG", *b"PM", *b"PR", *b"PU", *b"PW",
-    *b"RA", *b"RO", *b"RR", *b"RT", *b"SC", *b"SM", *b"SP", *b"UL", *b"WD", *b"WG", *b"WU",
+    *b"RA", *b"RO", *b"RR", *b"RT", *b"SC", *b"SM", *b"SP", *b"UL", *b"WD", *b"WG", *b"WU", *b"XT", *b"YT",
 ];
 
 /// Instructions a plot file starts with.
@@ -74,6 +73,12 @@ const FIRST: &[[u8; 2]] = &[
 /// semicolon.
 pub fn is_hpgl(bytes: &[u8]) -> bool {
     holds_instructions(bytes, true)
+}
+
+/// Does `bytes` start like a file named as an HP-GL plot file ([`import`] reads it)? As
+/// [`is_hpgl`] checks, but any instruction may come first.
+pub fn is_named_hpgl(bytes: &[u8]) -> bool {
+    holds_instructions(bytes, false)
 }
 
 /// Does `bytes` hold HP-GL instructions as [`is_hpgl`] checks? When `strict` is false, any of them
@@ -170,7 +175,7 @@ fn build(plot: Plot) -> Imported {
         *c = nodes.into_iter().map(Arc::new).collect();
     }
     doc.layers = vec![Arc::new(layer)];
-    Imported { document: doc, warnings: plot.warnings }
+    Imported { document: doc, warnings: plot.warnings, missing_xrefs: vec![], read_xrefs: vec![] }
 }
 
 /// A shape as a path, its plotter units through `to_points`.

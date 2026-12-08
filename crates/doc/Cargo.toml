@@ -15,9 +15,11 @@ spine-count = []
 symbol-read-count = []
 # `vectorcraft_doc::locked_artboard_measures` for other crates' tests (dev-dependencies only).
 locked-artboard-count = []
+# `vectorcraft_doc::swatches::swatch_scans` for other crates' tests (dev-dependencies only).
+swatch-scans = []
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-color = { workspace = true }
 kurbo = { workspace = true }
 image = { workspace = true }
@@ -32,6 +34,8 @@ serde_json = { workspace = true }
 sha2 = { version = "0.10", default-features = false }
 thiserror = { workspace = true }
 chrono = { workspace = true }
+# Field text in Devanagari, Gujarati and other Unicode digits (`units`).
+craft-i18n = { workspace = true }
 
 [dev-dependencies]
 flate2 = { workspace = true }
@@ -39,3 +43,6 @@ flate2 = { workspace = true }
 zune-jpeg = { workspace = true }
 jpeg-encoder = { workspace = true }
 proptest = { workspace = true }
+# The counter vectorcraft-ui-egui's tests turn on, also when this crate is tested without
+# vectorcraft-ui-egui (`cargo xtask ci shard`).
+vectorcraft-doc = { path = ".", features = ["swatch-scans"] }

@@ -302,8 +302,7 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
 fn a_click_on_a_dynamic_instance_with_a_picked_object_names_no_object() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, Symbol};
-    let square =
-        Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let square = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
     let art = Node::group(NodeId(0), vec![Arc::new(square)]);
     let (mut d, _) = doc_with_rect();
     d.symbols.push(Symbol { dynamic: true, name: "One".into(), art: Arc::new(art) });
@@ -452,7 +451,7 @@ fn a_diamond_shows_its_square_and_aspect_handle() {
         for want in [geom.end, geom.start - w, geom.start - u, geom.start + w] {
             assert!(corners.iter().any(|c| c.distance(want) < 1e-9), "{aspect}: {want:?} in {corners:?}");
         }
-        assert!(!squares[0].elements().iter().any(|e| matches!(e, vectorcraft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
+        assert!(!squares[0].elements().iter().any(|e| matches!(e, craft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
         assert!(o.contains(&Overlay::Handle { p: Point::new(100.0, 100.0), color: BAR }), "{aspect}: {o:?}");
         let a = Annotator::of(&cx).unwrap();
         assert_eq!(a.hit(&cx, Point::new(100.0, 100.0)), Some(Part::Aspect));

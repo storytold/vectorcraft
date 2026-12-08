@@ -597,8 +597,8 @@ pub(super) fn flatten_subpath(sp: &SubPath, tol: f64) -> Vec<Point> {
     let mut bp = BezPath::new();
     sp.to_bezpath_into(&mut bp);
     let mut pts: Vec<Point> = Vec::new();
-    vectorcraft_geom::kurbo::flatten(bp.iter(), tol, |el| match el {
-        vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) if pts.last().is_none_or(|q| q.distance(p) > 1e-9) => pts.push(p),
+    craft_geom::kurbo::flatten(bp.iter(), tol, |el| match el {
+        craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) if pts.last().is_none_or(|q| q.distance(p) > 1e-9) => pts.push(p),
         _ => {}
     });
     pts
@@ -646,13 +646,9 @@ mod handle_tests {
         let center = Point::new(1e16, 0.0);
         let path = PathData::new(vec![SubPath::new(
             vec![
-                Anchor::corner(center + vectorcraft_geom::kurbo::Vec2::new(-18.0, 0.0)),
-                Anchor::with_handles(
-                    center,
-                    center + vectorcraft_geom::kurbo::Vec2::new(-6.0, 0.0),
-                    center + vectorcraft_geom::kurbo::Vec2::new(6.0, 0.0),
-                ),
-                Anchor::corner(center + vectorcraft_geom::kurbo::Vec2::new(18.0, 0.0)),
+                Anchor::corner(center + craft_geom::kurbo::Vec2::new(-18.0, 0.0)),
+                Anchor::with_handles(center, center + craft_geom::kurbo::Vec2::new(-6.0, 0.0), center + craft_geom::kurbo::Vec2::new(6.0, 0.0)),
+                Anchor::corner(center + craft_geom::kurbo::Vec2::new(18.0, 0.0)),
             ],
             false,
         )]);

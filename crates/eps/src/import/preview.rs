@@ -2,8 +2,8 @@
 //! PostScript can't be: a TIFF image or a Windows metafile behind the binary header, or an EPSI
 //! bitmap in comments, stretched over the page.
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 /// A preview's document and how the user is told about it.
 pub(super) struct Preview {
@@ -46,7 +46,7 @@ fn image_doc(img: image::RgbaImage, frame: Rect) -> Option<Document> {
     }
     let raw = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
         .ok()?;
-    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+    let png = super::png(&raw)?;
     let mut doc = Document::new(frame.width(), frame.height());
     let blob = ImageBlob::new("image/png", png);
     let key = blob.content_key();

@@ -1,6 +1,6 @@
 use super::*;
+use craft_geom::{Rect, shapes};
 use proptest::prelude::*;
-use vectorcraft_geom::{Rect, shapes};
 
 /// Sparse crossings add, compare and read like the dense counts they stand for.
 #[test]
@@ -623,11 +623,37 @@ fn bar_grid(n: usize) -> Vec<Shape> {
 fn a_map_past_its_edge_cap_is_not_built() {
     // 20 lines each way: each line is cut into 21 pieces, 840 in all.
     let s = line_grid(20);
-    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 1000).is_some());
-    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 500).is_none());
+    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 1000).is_ok_and(|m| m.is_some()));
+    assert!(map::map_within(&s, false, DEFAULT_PRECISION, 500).is_err());
     let bars = bar_grid(20);
     assert!(crate::pathfinder::regions_capped(&bars, DEFAULT_PRECISION, 100_000).is_some_and(|r| r.len() > 400));
     assert!(crate::pathfinder::regions_capped(&bars, DEFAULT_PRECISION, 1000).is_none());
+}
+
+#[test]
+fn divide_and_live_paint_report_the_edge_cap() {
+    // A filled square under 300 lines each way: the lines cross past the cap.
+    let mut s = vec![rect(100.0, 100.0, 900.0, 900.0, 7)];
+    s.extend(line_grid(300).into_iter().map(|l| Shape::new(l.path, l.rule, l.key + 1)));
+    assert_eq!(crate::try_pathfinder_with(crate::PathfinderOp::Divide, &s, DEFAULT_PRECISION), Err(TooManyPieces));
+    // Without the report, Divide gives back the square alone, uncut.
+    assert_eq!(crate::pathfinder_with(crate::PathfinderOp::Divide, &s, DEFAULT_PRECISION).len(), 1);
+    assert_eq!(try_live_paint(&s), Err(TooManyPieces));
+    assert_eq!(try_live_paint_with_gaps(&s, 10.0), Err(TooManyPieces));
+    // Overlapping lines exceed the sweep's work budget before any pieces are cut.
+    let mut overlapping = vec![rect(100.0, 100.0, 900.0, 900.0, 7)];
+    overlapping.extend((0..1500).map(|i| line((0.0, 0.0), (1000.0, 1000.0), i + 8)));
+    assert_eq!(crate::try_pathfinder_with(crate::PathfinderOp::Divide, &overlapping, DEFAULT_PRECISION), Err(TooManyPieces));
+    assert_eq!(crate::pathfinder_with(crate::PathfinderOp::Divide, &overlapping, DEFAULT_PRECISION).len(), 1);
+    assert_eq!(try_live_paint(&overlapping), Err(TooManyPieces));
+    assert_eq!(try_live_paint_with_gaps(&overlapping, 10.0), Err(TooManyPieces));
+    let (faces, edges) = live_paint(&overlapping);
+    assert!(faces.is_empty() && edges.is_empty());
+    // Under the cap, both build as before.
+    let mut small = vec![rect(100.0, 100.0, 900.0, 900.0, 7)];
+    small.extend(line_grid(20).into_iter().map(|l| Shape::new(l.path, l.rule, l.key + 1)));
+    assert!(crate::try_pathfinder_with(crate::PathfinderOp::Divide, &small, DEFAULT_PRECISION).is_ok_and(|f| f.len() > 1));
+    assert!(try_live_paint(&small).is_ok_and(|(faces, _)| faces.len() > 1));
 }
 
 #[test]
@@ -678,7 +704,7 @@ fn shape_builder_stays_quick_up_to_its_cap() {
     assert!(work <= most, "{work} reads");
     // Past the cap, only the filled areas count.
     s.push(line((0.0, 0.0), (1.0, 1.0), 2));
-    s[0].path.subpaths[0].anchors.extend((0..16).map(|k| vectorcraft_geom::Anchor::corner(Point::new(100.0, f64::from(k)))));
+    s[0].path.subpaths[0].anchors.extend((0..16).map(|k| craft_geom::Anchor::corner(Point::new(100.0, f64::from(k)))));
     assert!(shape_builder(&s, false).lines.is_empty());
 }
 
@@ -1103,7 +1129,7 @@ proptest! {
             let covering: Vec<usize> = shapes
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.path.is_closed() && vectorcraft_geom::hit::fill_contains(&s.path.to_bezpath(), s.rule, p))
+                .filter(|(_, s)| s.path.is_closed() && craft_geom::hit::fill_contains(&s.path.to_bezpath(), s.rule, p))
                 .map(|(i, _)| i)
                 .collect();
             prop_assert_eq!(&f.sources, &covering, "at {:?}", p);

@@ -60,12 +60,11 @@ fn steps_inserted_into_a_recording_keep_an_action_set_that_load_actions_reads() 
     assert_eq!(files::read_set(&saved, "Test").unwrap().1.last().unwrap().steps.len(), files::MAX_ACTION_STEPS, "and loads again");
 
     let (mut app, _) = app_with_three_moves();
-    app.run(START_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     let pad = |n: usize| ActionStep::new("object.move", json!({"dx": 1, "dy": 0, "pad": "x".repeat(n)}));
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(0)]);
     let room = files::MAX_SET_FILE - set_file(&app, 0).len();
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(room - 8)]);
-    app.ui.recording_into = Some(set_actions(&app, 0)[0].name.clone());
     let size = "the action set would be larger than 8 MiB";
     assert_eq!(app.run(INSERT_MENU_ITEM, json!({"command": "object.group"})).unwrap_err(), size);
     assert_eq!(app.run(INSERT_STOP, json!({})).unwrap_err(), size);
@@ -80,10 +79,8 @@ fn steps_inserted_into_a_recording_keep_an_action_set_that_load_actions_reads() 
 fn steps_inserted_into_the_action_being_recorded_into_count_the_recorded_steps() {
     let (mut app, _) = app_with_three_moves();
     edit_set(&mut app, 0, |actions| actions.push(Action::new("Other", vec![])));
-    let into = set_actions(&app, 0)[0].name.clone();
     let stored = set_actions(&app, 0)[0].steps.len();
-    app.run(START_RECORDING, json!({})).unwrap();
-    app.ui.recording_into = Some(into);
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     for _ in stored..files::MAX_ACTION_STEPS {
         app.session.journal.push(("object.group".to_string(), json!({})));
     }
@@ -98,10 +95,8 @@ fn steps_inserted_into_the_action_being_recorded_into_count_the_recorded_steps()
 
     let (mut app, _) = app_with_three_moves();
     let pad = |n: usize| ("object.move".to_string(), json!({"dx": 1, "dy": 0, "pad": "x".repeat(n)}));
-    let into = set_actions(&app, 0)[0].name.clone();
     let room = files::MAX_SET_FILE - set_file(&app, 0).len();
-    app.run(START_RECORDING, json!({})).unwrap();
-    app.ui.recording_into = Some(into);
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     app.session.journal.push(pad(room - 8));
     let size = "the action set would be larger than 8 MiB";
     assert_eq!(app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.group"})).unwrap_err(), size);
@@ -111,9 +106,8 @@ fn steps_inserted_into_the_action_being_recorded_into_count_the_recorded_steps()
     for into_first in [true, false] {
         let (mut app, _) = app_with_three_moves();
         edit_set(&mut app, 0, |actions| actions.push(Action::new("Other", vec![])));
-        let first = set_actions(&app, 0)[0].name.clone();
-        app.run(START_RECORDING, json!({})).unwrap();
-        app.ui.recording_into = into_first.then_some(first);
+        let params = if into_first { json!({"set": 0, "action": 0}) } else { json!({}) };
+        app.run(START_RECORDING, params).unwrap();
         app.session.journal.push(pad(room - 8));
         let r = app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 1, "command": "object.group"}));
         assert_eq!(r.unwrap_err(), size, "recording into the first action: {into_first}");
@@ -184,9 +178,7 @@ fn recorded_commands_keep_an_action_set_file_within_8_mib() {
     let room = files::MAX_SET_FILE - set_file(&app, 0).len();
     let added = files::step_bytes("object.move", &moved);
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(room - added)]);
-    let into = set_actions(&app, 0)[0].name.clone();
-    app.run(START_RECORDING, json!({})).unwrap();
-    app.ui.recording_into = Some(into);
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     app.run("object.move", moved.clone()).unwrap();
     assert_eq!(x(&app), 1.0, "the step that fills the file runs");
     let (journal, undo) = (app.session.journal.len(), undo_steps(&app));
@@ -219,9 +211,7 @@ fn a_recorded_command_whose_noted_values_do_not_fit_is_left_out() {
     let room = files::MAX_SET_FILE - set_file(&app, 0).len();
     // Room for the step as given, not for the step as recorded.
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(room - files::step_bytes("object.scale", &scaled))]);
-    let into = set_actions(&app, 0)[0].name.clone();
-    app.run(START_RECORDING, json!({})).unwrap();
-    app.ui.recording_into = Some(into);
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     let size = "the action set would be larger than 8 MiB";
     app.run("object.scale", scaled).unwrap();
     assert_eq!(app.ui.status, size);
@@ -295,6 +285,35 @@ fn script_run_checks_recording_step_limit_on_completion() {
     }
 }
 
+/// A script that copies type in a family that is not installed, whose Copy's formats therefore
+/// have notes, and whose commands take a recording past 10,000 steps: the status bar keeps naming
+/// the limit once the formats are written. Without the recording the notes show.
+#[test]
+fn a_scripts_copy_notes_do_not_replace_the_recording_limit() {
+    let steps = "the action already has 10,000 steps";
+    let copy = "var t = vc.run('text.create', {x: 5, y: 20, text: 'Ab', font: 'Nonexistent Sans Probe'});\
+                vc.run('select.set', {ids: [t.id]}); app.copy();";
+    for frames in [false, true] {
+        for recording in [true, false] {
+            let services = crate::tests::sysclip::fake_clipboard_services();
+            let app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+            let (mut app, _) = three_moves_in(app);
+            if recording {
+                recording_with(&mut app, files::MAX_ACTION_STEPS - 1);
+            }
+            app.ui.status.clear();
+            run_script(&mut app, copy, frames);
+            let _ = app.written_clipboard_text();
+            let what = format!("frames {frames}, recording {recording}");
+            if recording {
+                assert_eq!(app.ui.status, steps, "{what}: the limit stays in the status bar");
+            } else {
+                assert!(app.ui.status.starts_with("Copied with "), "{what}: {}", app.ui.status);
+            }
+        }
+    }
+}
+
 /// A script whose commands give the recording's set a file larger than 8 MiB keeps its edit,
 /// the status bar names the limit as the run ends, and Stop Playing/Recording keeps the steps
 /// that fit in a set that Load Actions… reads. One that fills the file exactly names no limit.
@@ -315,9 +334,7 @@ fn script_run_checks_recording_byte_limit_on_completion() {
             let room = files::MAX_SET_FILE - set_file(&app, 0).len();
             // Room for both moves, or for one move and all but a byte of the other.
             edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(room - both + 1 - spare)]);
-            let into = set_actions(&app, 0)[0].name.clone();
-            app.run(START_RECORDING, json!({})).unwrap();
-            app.ui.recording_into = Some(into);
+            app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
             app.ui.status.clear();
             run_script(&mut app, TWO_MOVES, frames);
             assert_eq!(x(&app), 2.0, "frames {frames}: the script's edit stays");
@@ -387,12 +404,11 @@ fn tool_commit_checks_recording_byte_limit() {
     for tool in ["selection", "rectangle"] {
         let (mut app, _) = app_with_three_moves();
         app.select_tool(tool);
-        app.run(START_RECORDING, json!({})).unwrap();
+        app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
         let pad = |n: usize| ActionStep::new("object.move", json!({"dx": 1, "dy": 0, "pad": "x".repeat(n)}));
         edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(0)]);
         let room = files::MAX_SET_FILE - set_file(&app, 0).len();
         edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(room)]);
-        app.ui.recording_into = Some(set_actions(&app, 0)[0].name.clone());
         app.ui.status.clear();
         let art = app.session.active().unwrap().doc.art_bounds();
         tool_drag(&mut app, (20.0, 20.0), (60.0, 50.0));
@@ -454,12 +470,11 @@ fn tool_exec_checks_recording_step_limit() {
 fn tool_exec_checks_recording_byte_limit() {
     let size = "the action set would be larger than 8 MiB";
     let (mut app, _) = app_with_three_moves();
-    app.run(START_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     let pad = |n: usize| ActionStep::new("object.move", json!({"dx": 1, "dy": 0, "pad": "x".repeat(n)}));
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(0)]);
     let room = files::MAX_SET_FILE - set_file(&app, 0).len();
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(room)]);
-    app.ui.recording_into = Some(set_actions(&app, 0)[0].name.clone());
     app.ui.status.clear();
     lasso_nothing(&mut app);
     assert_eq!(app.ui.status, size, "the status bar names the limit now");
@@ -529,9 +544,7 @@ fn a_journal_rewrite_or_a_direct_commit_is_checked_on_the_next_frame() {
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![step(pad(0))]);
     let room = files::MAX_SET_FILE - set_file(&app, 0).len();
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![step(pad(room - files::step_bytes(&small.0, &small.1)))]);
-    let into = set_actions(&app, 0)[0].name.clone();
-    app.run(START_RECORDING, json!({})).unwrap();
-    app.ui.recording_into = Some(into);
+    app.run(START_RECORDING, json!({"set": 0, "action": 0})).unwrap();
     let ctx = crate::testing::ui_context();
     let frame = |app: &mut VectorcraftApp| {
         craft::ui::shell::embed::before_input(&ctx, |out| app.frame_input(out));
@@ -560,8 +573,7 @@ fn a_journal_rewrite_or_a_direct_commit_is_checked_on_the_next_frame() {
 fn a_deleted_recording_action_does_not_limit_recorded_commands() {
     let (mut app, x) = app_with_three_moves();
     edit_set(&mut app, 0, |actions| actions.push(Action::new("Gone", vec![])));
-    app.run(START_RECORDING, json!({})).unwrap();
-    app.ui.recording_into = Some("Gone".into());
+    app.run(START_RECORDING, json!({"set": 0, "action": 1})).unwrap();
     edit_set(&mut app, 0, |actions| actions.retain(|a| a.name != "Gone"));
     let pad = |n: usize| ActionStep::new("object.move", json!({"dx": 1, "dy": 0, "pad": "x".repeat(n)}));
     edit_set(&mut app, 0, |actions| actions[0].steps = vec![pad(0)]);
@@ -701,9 +713,8 @@ fn a_recorded_batch_that_edits_another_document_is_left_out_when_it_grows() {
 
     let (mut app, x, moved) = two_documents();
     pad_set_to(&mut app, 0, given);
-    let into = set_actions(&app, 0).pop().unwrap().name;
-    app.run(START_RECORDING, json!({"set": 0})).unwrap();
-    app.ui.recording_into = Some(into);
+    let into = set_actions(&app, 0).len() - 1;
+    app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
     app.run("command.batch", batch).unwrap();
     let size = "the action set would be larger than 8 MiB";
     assert_eq!(app.ui.status, size);
@@ -725,9 +736,8 @@ fn a_set_renamed_while_it_records_is_measured_again() {
     let moved = recorded_move(&mut app);
     let added = files::step_bytes("object.move", &moved);
     pad_set_to(&mut app, 0, 2 * added + 3);
-    let into = set_actions(&app, 0).pop().unwrap().name;
-    app.run(START_RECORDING, json!({"set": 0})).unwrap();
-    app.ui.recording_into = Some(into);
+    let into = set_actions(&app, 0).len() - 1;
+    app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
     app.run("object.move", moved.clone()).unwrap();
     crate::dialogs::action_set_options::open(&mut app, 0);
     let longer = format!("{} 1234", set_names(&app)[0]);
@@ -751,9 +761,8 @@ fn steps_recorded_after_an_exclusion_past_the_last_step_are_included() {
     edit_set(&mut app, 0, |actions| {
         actions.last_mut().unwrap().disabled.insert(1);
     });
-    let into = set_actions(&app, 0).pop().unwrap().name;
-    app.run(START_RECORDING, json!({"set": 0})).unwrap();
-    app.ui.recording_into = Some(into);
+    let into = set_actions(&app, 0).len() - 1;
+    app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
     app.run("object.move", moved).unwrap();
     app.run(STOP_RECORDING, json!({})).unwrap();
     let pad = set_actions(&app, 0).pop().unwrap();
