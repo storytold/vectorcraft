@@ -9,7 +9,8 @@
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
 //!   (caps, joins, brushes, fonts, symbols, text content) switches halfway.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
-//!   out of the other group's centre. Compound paths stay compound paths.
+//!   out of the other group's centre. Compound paths stay compound paths; a step of one subpath
+//!   is a plain path.
 //! - **Text, symbols and images** interpolate their transforms (rotation, scale, shear and
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
@@ -1285,9 +1286,10 @@ impl Lerp {
             Shape::Path { pair, rules, members } => {
                 let path = pair.at(t);
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
+                // A step of one subpath is a plain path, even between compound paths of one member.
                 match members {
-                    Some((ma, mb)) => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len()),
-                    None => {
+                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len()),
+                    _ => {
                         let mut n = Node::path(NodeId(0), path, Appearance::default());
                         if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                             *r = rule;

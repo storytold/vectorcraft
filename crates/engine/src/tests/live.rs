@@ -388,6 +388,58 @@ fn blend_expand_makes_group_with_unique_ids() {
     assert!(s.execute("object.blend.release", &json!({})).is_err(), "no longer a blend");
 }
 
+/// Expand Blend of keys `a` and `b` with 3 steps, as one undo step: the kind labels of the
+/// expanded group's objects, and each object's compound path member count (0 for others).
+fn expanded_kinds(s: &mut Session, a: NodeId, b: NodeId) -> Vec<(&'static str, usize)> {
+    sel(s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    let n = undo_len(s);
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(undo_len(s), n + 1, "Expand Blend is one undo step");
+    let members = |c: &Node| if let NodeKind::Compound { children, .. } = &c.kind { children.len() } else { 0 };
+    node(s, g).children().unwrap().iter().map(|c| (c.kind_label(), members(c))).collect()
+}
+
+/// `id`, alone, made a compound path; its new id.
+fn one_member_compound(s: &mut Session, id: NodeId) -> NodeId {
+    sel(s, &[id]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+}
+
+#[test]
+fn blend_expand_makes_plain_path_steps_between_compound_paths_of_one_path() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let a = one_member_compound(&mut s, a);
+    let b = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap());
+    let b = one_member_compound(&mut s, b);
+    let kinds = expanded_kinds(&mut s, a, b);
+    // The keys stay as they were drawn; the steps between them are plain paths.
+    assert_eq!(kinds, [("Compound Path", 1), ("Path", 0), ("Path", 0), ("Path", 0), ("Compound Path", 1)]);
+}
+
+#[test]
+fn blend_expand_keeps_compound_steps_between_compound_paths_of_several_paths() {
+    let mut s = session();
+    let ring = |s: &mut Session, x: f64| {
+        let (outer, inner) = (rect(s, x, 0.0, 20.0, 20.0), rect(s, x + 5.0, 5.0, 10.0, 10.0));
+        sel(s, &[outer, inner]);
+        id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+    };
+    let (a, b) = (ring(&mut s, 0.0), ring(&mut s, 100.0));
+    assert_eq!(expanded_kinds(&mut s, a, b), [("Compound Path", 2); 5]);
+}
+
+#[test]
+fn blend_expand_of_plain_paths_gives_no_compound_paths() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap());
+    let kinds = expanded_kinds(&mut s, a, b);
+    assert_eq!(kinds.len(), 5);
+    assert!(kinds.iter().all(|(_, members)| *members == 0), "{kinds:?}");
+}
+
 #[test]
 fn blend_make_undo_is_one_step() {
     let mut s = session();
