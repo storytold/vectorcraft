@@ -841,6 +841,20 @@ fn pattern_tiles_written_again_drop_the_warnings_of_the_discarded_pass() {
     assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels") || w.contains("average of their stops")), "{warnings:?}");
 }
 
+/// An image in a pattern's tiles that can't be decoded still has its warning after the tiles are
+/// written a second time, when the image comes from the cache of the first pass.
+#[test]
+fn pattern_tiles_written_again_keep_the_warning_of_an_undecoded_image() {
+    let mut d = doc_with(100.0, 100.0, Vec::new());
+    let broken = image_node(&mut d, b"not an image".to_vec(), 8, 8, Affine::translate((1.0, 1.0)));
+    let mut def = PatternDef::new("broken", vec![Arc::new(broken)]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    d.patterns.push(def);
+    add(&mut d, path(shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), pattern("broken"), Paint::None, 0.0));
+    let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+    assert!(warnings.iter().any(|w| w.contains("couldn't be decoded")), "{warnings:?}");
+}
+
 /// Hex tilings overlap their tiles' boxes, and a stroke may reach past a clip: both keep each
 /// tile apart.
 #[test]

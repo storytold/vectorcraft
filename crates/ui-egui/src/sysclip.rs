@@ -359,8 +359,8 @@ impl VectorcraftApp {
                 Err(e) => app.ui.status = format!("Couldn't copy to the system clipboard: {e}"),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok((Written::Fenced, _)) => {}
-                // The PNG's and PDF's notes (an image that couldn't be decoded, type in the
-                // fallback font), unless another message has replaced the Copy or Cut's since.
+                // The PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
+                // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
                 Ok((Written::Written, warnings)) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
                         show_copy_notes(app, cut, warnings);

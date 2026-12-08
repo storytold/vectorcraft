@@ -576,8 +576,13 @@ impl<'a> Scene<'a> {
     /// has none or can't be decoded.
     fn decoded(&mut self, im: &ImageObject) -> Option<Arc<Image>> {
         let key = im.key.as_str();
-        if let Some(i) = self.images.get(key) {
-            return i.clone();
+        if let Some(i) = self.images.get(key).cloned() {
+            // Warnings can be cut back after an image was decoded (a pattern's tiles written
+            // again), so a cached failure reports itself again.
+            if i.is_none() {
+                self.warn(UNDECODED);
+            }
+            return i;
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty());
         let img = blob
