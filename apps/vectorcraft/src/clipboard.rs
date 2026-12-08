@@ -2,24 +2,31 @@
 //! (`Services::clipboard`).
 //!
 //! - Windows: text, SVG, PDF, PNG and an opaque bitmap (for apps that don't read PNG) in one go;
-//!   Paste reads each of them and EPS, a bitmap as PNG, else as the device-independent bitmap that
-//!   screenshots and most apps copy (`CF_DIBV5`, `CF_DIB`; the system makes them of a `CF_BITMAP`).
+//!   Paste reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
+//!   vector art (`CF_ENHMETAFILE`; the system makes one of a `CF_METAFILEPICT`), a bitmap as PNG,
+//!   else as the device-independent bitmap that screenshots and most apps copy (`CF_DIBV5`,
+//!   `CF_DIB`; the system makes them of a `CF_BITMAP`).
 //! - macOS: text, SVG, PDF and PNG in one go: arboard writes the text, else the PNG as TIFF, and
 //!   the other formats are added to the same pasteboard item ([`pasteboard_additions`]); Paste
 //!   reads text and bitmaps, the pasteboard's SVG, PDF and EPS as vector art (#1499) and its PNG
 //!   or TIFF as they are, as screenshots copy them.
-//! - Linux: one format at a time, the text (a type-only copy's text or the SVG markup), else the
-//!   PNG as a bitmap; Paste reads text and bitmaps (arboard reads no other formats). On Wayland, arboard's data-control
+//! - Linux: text, SVG (`image/svg+xml`), PDF (`application/pdf`) and PNG (`image/png`) in one go,
+//!   through the compositor's data-control protocol where arboard uses it ([`data_control`]), else
+//!   as the owner of the X11 CLIPBOARD selection ([`x11`]); a Copy of one format goes through arboard,
+//!   which writes the text, else the PNG as a bitmap. Paste reads copied files, text and bitmaps
+//!   through arboard, and the clipboard's SVG and PDF, which arboard does not read, through the same
+//!   protocol. On Wayland, arboard's data-control
 //!   backend reads the compositor's clipboard (X11 through XWayland only sees what X11 apps
 //!   copied), falling back to X11 where the compositor lacks the protocol, and where there is no
 //!   X11 either (a Flatpak on GNOME) to the compositor's core protocol on the window's connection:
-//!   Copy offers SVG (`image/svg+xml`), PNG (`image/png`) and text together, and Paste reads copied
-//!   files (`text/uri-list`), SVG, text and PNG. A clipboard that can't be opened is tried again
+//!   Copy offers SVG, PDF, PNG and text together, and Paste reads copied files
+//!   (`text/uri-list`), SVG, PDF, text and PNG. A clipboard that can't be opened is tried again
 //!   after a wait that grows to a minute, not each time Paste asks. On Linux and the BSDs a read waits 2 s at most for the app
 //!   that copied to send its data (a bitmap 10 s), and until that app answers, later reads fail at
 //!   once; a paste then waits for that read's answer off the UI thread.
 //! - Everywhere: files copied in a file manager paste as the first one that is art (SVG, PDF, EPS,
-//!   a metafile or a bitmap), before the clipboard's other formats (the files' paths as text). A
+//!   a metafile, a DXF or DWG drawing, an HP-GL plot file or a bitmap), before the clipboard's
+//!   other formats (the files' paths as text). A
 //!   file of more than 64 MiB is skipped before it is read.
 
 use std::io::{Cursor, Read};
@@ -28,8 +35,8 @@ use std::path::PathBuf;
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
 use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, EPS, FILE_HEAD, Flavour, PDF, PNG, SVG, TEXT, file_flavour};
 
-/// This platform's system clipboard. On Linux, `window`'s Wayland connection carries text, SVG and
-/// PNG where arboard can't open (GNOME has no data-control protocol, a Flatpak there no X11).
+/// This platform's system clipboard. On Linux, `window`'s Wayland connection carries text, SVG, PDF
+/// and PNG where arboard can't open (GNOME has no data-control protocol, a Flatpak there no X11).
 pub fn system_clipboard(window: Option<std::sync::Arc<winit::window::Window>>) -> Box<dyn ClipboardBackend> {
     #[cfg(windows)]
     let cb = {
@@ -303,6 +310,23 @@ fn copy_within(size: Option<usize>, limit: usize, copy: impl FnOnce() -> Option<
     copy().filter(|data| data.len() <= limit)
 }
 
+/// The records of an enhanced metafile, which the Windows clipboard holds as a handle
+/// (`CF_ENHMETAFILE`) whose records `GetEnhMetaFileBits` copies: `bits` called without a buffer
+/// gives their size, and with a buffer copies them and gives how many bytes it copied (0 when it
+/// failed). Nothing is copied when the size is 0 or more than `limit` bytes ([`copy_within`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn enhmetafile_bits(mut bits: impl FnMut(Option<&mut [u8]>) -> u32, limit: usize) -> Option<Vec<u8>> {
+    let size = usize::try_from(bits(None)).ok();
+    copy_within(size, limit, || {
+        let mut data = vec![0; size?];
+        let copied = usize::try_from(bits(Some(&mut data))).ok()?;
+        (copied > 0 && copied <= data.len()).then(|| {
+            data.truncate(copied);
+            data
+        })
+    })
+}
+
 /// The most bytes of UTF-8 that `utf16` bytes of UTF-16 text come to: a code unit (2 bytes) is at
 /// most 3 bytes of UTF-8, and a surrogate pair (4 bytes) is 4.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -428,10 +452,12 @@ mod win {
 
     use std::path::PathBuf;
 
+    use windows::Win32::Graphics::Gdi::{GetEnhMetaFileBits, HENHMETAFILE};
+
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG, SVG,
-        TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, png_flavour, read_flavor, read_image_flavor, read_later_flavor,
-        utf8_most, windows_formats,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
+        SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
+        read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -533,6 +559,7 @@ mod win {
                 || mimes.iter().any(|m| match *m {
                     TEXT => raw::is_format_avail(formats::CF_UNICODETEXT),
                     BITMAP => DIBS.into_iter().chain(formats_of(PNG)).any(raw::is_format_avail),
+                    EMF => raw::is_format_avail(formats::CF_ENHMETAFILE),
                     m => formats_of(m).any(raw::is_format_avail),
                 })
         }
@@ -571,6 +598,19 @@ mod win {
         formats_of(mime).filter(|id| raw::is_format_avail(*id)).find_map(|id| copy_registered(id, MAX_BYTES).filter(|data| !data.is_empty()))
     }
 
+    /// The enhanced metafile the clipboard holds, while it is open, as the bytes of an EMF file; at
+    /// most [`MAX_BYTES`] of them ([`enhmetafile_bits`]).
+    #[allow(unsafe_code)]
+    fn read_enhmetafile() -> Option<Vec<u8>> {
+        if !raw::is_format_avail(formats::CF_ENHMETAFILE) {
+            return None;
+        }
+        let emf = HENHMETAFILE(raw::get_clipboard_data(formats::CF_ENHMETAFILE).ok()?.as_ptr());
+        // SAFETY: `emf` is the clipboard's metafile handle, which stays valid while the clipboard is
+        // open; the call writes at most the length of the buffer it is given.
+        enhmetafile_bits(|buffer| unsafe { GetEnhMetaFileBits(emf, buffer) }, MAX_BYTES)
+    }
+
     /// A device-independent bitmap as a PNG flavour.
     fn dib_png(dib: &[u8]) -> Option<Flavour> {
         png_flavour(&dib_image(dib)?)
@@ -607,6 +647,7 @@ mod win {
                 })?;
                 (TEXT, text)
             }
+            EMF => (EMF, read_enhmetafile()?),
             m => (m, read_registered(m)?),
         };
         // Memory blocks can be longer than the data: SVG text ends at its first NUL.
@@ -979,10 +1020,13 @@ mod portable {
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Flavor, Flavour, LaterFlavor, PNG, TEXT, copied_file, decode_png,
         engine_mimes, png_flavour, read_flavor, read_image_flavor, read_later_flavor, takes_files,
     };
+    #[cfg(any(test, target_os = "linux"))]
+    use super::{PDF, SVG};
 
     /// What our last write put on the clipboard, for a read answered late ([`Unanswered::paste`]): a
     /// paste does not take what this app copied. Whether the clipboard still holds a copy is
-    /// [`Clipboard::owns`](ClipboardBackend::owns).
+    /// [`Clipboard::owns`](ClipboardBackend::owns). A bitmap is known by its size alone, so another
+    /// app's bitmap of the same size counts as the Copy made here.
     #[derive(Clone)]
     enum Ours {
         Text(String),
@@ -1167,7 +1211,10 @@ mod portable {
         /// paste's bitmap read waits. Once it comes,
         /// the same read is made again, since the clipboard may have changed hands meanwhile.
         /// `None`, so the paste takes the internal clipboard, when that answer doesn't come or the
-        /// new one is what `ours` put on the clipboard. Otherwise the clipboard is read as
+        /// clipboard, read as `ours` was written (its text or its bitmap), holds what `ours` put
+        /// there; when that takes a read of its own, copied files are read before it, and before a
+        /// bitmap read the text as well. Otherwise
+        /// the clipboard is read as
         /// [`Clipboard::read_now_or_later`] and the paste read it, the new answer standing in for
         /// the read it answers: copied files, else
         /// text, else the bitmap, and the bitmap when it is asked for and the text is blank or only
@@ -1183,21 +1230,49 @@ mod portable {
                     .unwrap_or_else(|why| Answer::failed(request, why))
             };
             // The late answer may come from an app that lost the clipboard while it was awaited.
-            let answer = fresh(self.request);
-            let held = match (&answer, ours) {
-                (Answer::Text(Ok(now)), Some(Ours::Text(t))) => now == t,
-                (Answer::Image(Ok(now)), Some(Ours::Image(w, h))) => (now.width, now.height) == (*w, *h),
+            let mut answer = Some(fresh(self.request));
+            // The Copy made here is read as it was written, whatever the late read was: a Copy's
+            // text read that answers late leaves a bitmap Copy with no text to compare.
+            let written = match ours {
+                Some(Ours::Text(_)) => Some(Request::Text),
+                Some(Ours::Image(..)) => Some(Request::Image),
+                None => None,
+            };
+            let mut check = None;
+            let mut text_first = None;
+            let mut files_read = false;
+            if let Some(written) = written.filter(|w| answer.as_ref().is_some_and(|a| a.request() != *w)) {
+                // Copied files are read first: a Copy made here writes none, and a read of the
+                // Copy's format that gets no answer leaves the worker busy for the files' read.
+                let files = answer.take_if(|a| a.request() == Request::Files).unwrap_or_else(|| fresh(Request::Files));
+                if let Some(f) = copied_file(files.files(), mimes) {
+                    return Some(f);
+                }
+                files_read = true;
+                // The text is read before a bitmap check for the same reason: a bitmap read that
+                // gets no answer leaves the worker busy for the text's read.
+                if written == Request::Image && mimes.contains(&TEXT) && !answer.as_ref().is_some_and(|a| a.request() == Request::Text) {
+                    text_first = Some(fresh(Request::Text));
+                }
+                check = Some(fresh(written));
+            }
+            let held = match (check.as_ref().or(answer.as_ref()), ours) {
+                (Some(Answer::Text(Ok(now))), Some(Ours::Text(t))) => now == t,
+                (Some(Answer::Image(Ok(now))), Some(Ours::Image(w, h))) => (now.width, now.height) == (*w, *h),
                 _ => false,
             };
             if held {
                 return None;
             }
-            let mut answer = Some(answer);
-            let mut read = |request: Request| match answer.take_if(|a| a.request() == request) {
+            let mut read = |request: Request| match answer
+                .take_if(|a| a.request() == request)
+                .or_else(|| check.take_if(|a| a.request() == request))
+                .or_else(|| text_first.take_if(|a| a.request() == request))
+            {
                 Some(answer) => answer,
                 None => fresh(request),
             };
-            if let Some(f) = copied_file(read(Request::Files).files(), mimes) {
+            if !files_read && let Some(f) = copied_file(read(Request::Files).files(), mimes) {
                 return Some(f);
             }
             let text = if mimes.contains(&TEXT) { read(Request::Text).text().ok().filter(|t| !t.is_empty()) } else { None };
@@ -1568,11 +1643,157 @@ mod portable {
         /// The app window, for the Wayland core protocol (on its connection).
         window: Option<Arc<winit::window::Window>>,
         ours: Option<Ours>,
+        /// The last Copy, when it was offered with all its formats at once ([`Self::write_together`]).
+        #[cfg(target_os = "linux")]
+        together: Option<Together>,
+    }
+
+    /// A Copy offered with all its formats at once, where arboard would write one of them.
+    #[cfg(target_os = "linux")]
+    enum Together {
+        /// The CLIPBOARD selection, held on a thread of its own.
+        X11(super::x11::Owner),
+        /// One offer through the compositor's data-control protocol.
+        DataControl(super::data_control::Copied),
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Together {
+        /// Whether the clipboard still holds this Copy; `None` when that can't be told.
+        fn holds(&self) -> Option<bool> {
+            match self {
+                Self::X11(owner) => Some(owner.holds()),
+                Self::DataControl(copied) => copied.holds(),
+            }
+        }
+    }
+
+    /// Whether a Copy of `flavours` is offered with all its formats at once: it has data in more than
+    /// one of the text, SVG, PDF and PNG. A Copy of one of them goes through arboard.
+    #[cfg(any(test, target_os = "linux"))]
+    fn offers_together(flavours: &[Flavour]) -> bool {
+        flavours.iter().filter(|f| !f.data.is_empty() && matches!(f.mime, TEXT | SVG | PDF | PNG)).count() > 1
+    }
+
+    /// How a read answered late recognizes a Copy offered together ([`Unanswered::paste`]): by its
+    /// text, else by its PNG's size, as when arboard writes one of them.
+    #[cfg(any(test, target_os = "linux"))]
+    fn ours_of(flavours: &[Flavour]) -> Option<Ours> {
+        if let Some(text) = flavours.iter().find(|f| f.mime == TEXT) {
+            return Some(Ours::Text(String::from_utf8_lossy(&text.data).into_owned()));
+        }
+        let png = flavours.iter().find(|f| f.mime == PNG)?;
+        let (width, height) = image::ImageReader::with_format(std::io::Cursor::new(&png.data), image::ImageFormat::Png).into_dimensions().ok()?;
+        Some(Ours::Image(width as usize, height as usize))
+    }
+
+    /// The types the clipboard offers, read through the data-control protocol or X11 as arboard
+    /// reads it, and what reads their data.
+    #[cfg(target_os = "linux")]
+    struct Offered {
+        types: Vec<String>,
+        /// The X11 connection the types were read on; `None` on the data-control protocol.
+        x11: Option<super::x11::Reader>,
+    }
+
+    /// How long the Paste menu check waits for an X11 owner's list of types, VectorCraft's own value.
+    #[cfg(target_os = "linux")]
+    const TYPES_PROBE_WAIT: Duration = Duration::from_millis(250);
+
+    #[cfg(target_os = "linux")]
+    impl Offered {
+        /// The types offered, an X11 owner's list waited for `wait` at most. `None` when they can't be
+        /// read.
+        fn read(wait: Duration) -> Option<Self> {
+            if on_data_control() {
+                return Some(Self { types: super::data_control::offered()?, x11: None });
+            }
+            let x11 = super::x11::Reader::connect()?;
+            let types = x11.targets(wait)?;
+            Some(Self { types, x11: Some(x11) })
+        }
+
+        /// Whether one of `mimes` that arboard does not read (SVG, PDF), or with `bitmap` the PNG, is
+        /// offered.
+        fn has(&self, mimes: &[&'static str], bitmap: bool) -> bool {
+            mimes.iter().any(|&m| (matches!(m, SVG | PDF) || (bitmap && m == BITMAP)) && super::wayland::wire_type(m, &self.types).is_some())
+        }
+
+        /// The data of type `wire`, at most [`MAX_BYTES`](super::MAX_BYTES), all of it by `end`.
+        fn data(&self, wire: &str, end: Instant) -> Option<Vec<u8>> {
+            match &self.x11 {
+                Some(x11) => x11.read(wire, super::MAX_BYTES, end.saturating_duration_since(Instant::now())),
+                None => super::data_control::read(wire, end),
+            }
+        }
+    }
+
+    /// What a paste of one of `mimes` reads when it asks for SVG or PDF and the clipboard offers one
+    /// of them, which arboard does not read: work that reads the first of `mimes` offered as the
+    /// core protocol's paste does ([`pick_pasted`](super::wayland::pick_pasted)), its reads ending
+    /// [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) after it starts at most; an X11 owner's text offered
+    /// only as `STRING` is read at the text's place ([`pick_pasted_x11`](super::wayland::pick_pasted_x11)).
+    /// `None` otherwise, and arboard reads the clipboard.
+    #[cfg(target_os = "linux")]
+    fn read_together(mimes: &[&'static str]) -> Option<ClipboardRead> {
+        if !mimes.iter().any(|m| matches!(*m, SVG | PDF)) {
+            return None;
+        }
+        let offered = Offered::read(super::loads::LOAD_WAIT).filter(|o| o.has(mimes, false))?;
+        let mimes = mimes.to_vec();
+        Some(ClipboardRead::Later(Box::new(move || {
+            let end = Instant::now() + super::loads::IMAGE_WAIT;
+            let read = |wire: &str| offered.data(wire, end);
+            match offered.x11 {
+                Some(_) => super::wayland::pick_pasted_x11(&offered.types, &mimes, read),
+                None => super::wayland::pick_pasted(&offered.types, &mimes, read),
+            }
+        })))
     }
 
     impl Clipboard {
         pub fn new(window: Option<Arc<winit::window::Window>>) -> Self {
-            Self { cb: Reopen::new(&UNAVAILABLE_LOGGED), window, ours: None }
+            Self {
+                cb: Reopen::new(&UNAVAILABLE_LOGGED),
+                window,
+                ours: None,
+                #[cfg(target_os = "linux")]
+                together: None,
+            }
+        }
+
+        /// Offers a Copy of `flavors` with all its formats at once, through the compositor's
+        /// data-control protocol where arboard uses it, else as the X11 CLIPBOARD selection's owner,
+        /// when it has more than one of them ([`offers_together`]). The index of the first flavour
+        /// offered, or `None` when arboard is to write it.
+        #[cfg(target_os = "linux")]
+        fn write_together(&mut self, flavors: &[Flavor]) -> Option<usize> {
+            let flavours: Vec<Flavour> =
+                flavors.iter().filter_map(|f| Some(Flavour { mime: super::engine_mime(&f.mime)?, data: f.data.clone() })).collect();
+            if !offers_together(&flavours) {
+                return None;
+            }
+            let types = super::wayland::copy_types(&flavours);
+            let made = if on_data_control() {
+                super::data_control::copy(types).map(Together::DataControl)
+            } else {
+                super::x11::Owner::take(types).map(Together::X11)
+            };
+            let together = match made {
+                Ok(together) => together,
+                Err(why) => {
+                    log::debug!("Copy's formats couldn't be offered together ({why}); the clipboard gets one of them");
+                    return None;
+                }
+            };
+            // What a read got late was on the clipboard before this write.
+            if let Ok(cb) = self.cb(Asker::User) {
+                cb.forget_unanswered();
+            }
+            self.ours = ours_of(&flavours);
+            // The Copy before it no longer holds the clipboard, and stops at once.
+            self.together = Some(together);
+            Some(flavors.iter().position(|f| !f.data.is_empty() && matches!(&*f.mime, TEXT | SVG | PDF | PNG)).unwrap_or(0))
         }
 
         fn cb(&mut self, asker: Asker) -> Result<&mut Backend, String> {
@@ -1592,13 +1813,19 @@ mod portable {
 
         /// Text and copied files are read here, and work that reads arboard's image comes back. On
         /// the Wayland core protocol the copied files, else the first of `mimes` the clipboard
-        /// offers, is read: text here, file lists, SVG and PNG by the work that comes back, which
-        /// waits [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) at most.
+        /// offers, is read: text here, file lists, SVG, PDF and PNG by the work that comes back,
+        /// which waits [`IMAGE_WAIT`](super::loads::IMAGE_WAIT) at most. On Linux otherwise, a
+        /// clipboard that offers SVG or PDF when `mimes` asks for it is read by work that comes back
+        /// ([`read_together`]).
         fn read_now_or_later(&mut self, mimes: &[&'static str]) -> Option<ClipboardRead> {
             let cb = self.cb(Asker::User).ok()?;
             #[cfg(target_os = "linux")]
             if let Backend::Wayland(cb) = cb {
                 return cb.read(mimes);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(read) = read_together(mimes) {
+                return Some(read);
             }
             if let Some(f) = copied_file(cb.file_list(), mimes) {
                 return Some(ClipboardRead::Now(f));
@@ -1641,24 +1868,32 @@ mod portable {
     }
 
     impl ClipboardBackend for Clipboard {
-        /// arboard takes the text, else the PNG as a bitmap; the Wayland core protocol offers the
-        /// SVG, PNG and text together ([`DataClipboard::copy`](super::wayland::DataClipboard::copy)).
-        /// The index answered is the flavour that went out: the text, else the PNG, and on the
-        /// core protocol the first flavour it offers. On macOS the other flavours are then added
+        /// arboard takes the text, else the PNG as a bitmap. On Linux a Copy with more than one of the
+        /// text, SVG, PDF and PNG offers them together ([`Clipboard::write_together`]), as the
+        /// Wayland core protocol does ([`DataClipboard::copy`](super::wayland::DataClipboard::copy)).
+        /// The index answered is the flavour that went out: the text, else the PNG, and when the
+        /// formats go together the first flavour offered. On macOS the other flavours are then added
         /// to the pasteboard item arboard wrote ([`pasteboard_additions`](super::pasteboard_additions)).
         fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
             let cb = self.cb(Asker::User).map_err(ClipboardError::Other)?;
             #[cfg(target_os = "linux")]
             if let Backend::Wayland(wl) = cb {
-                use super::{SVG, engine_mime};
+                use super::engine_mime;
                 let offered: Vec<Flavour> =
                     flavors.iter().filter_map(|f| Some(Flavour { mime: engine_mime(&f.mime)?, data: f.data.clone() })).collect();
                 wl.copy(&offered).map_err(ClipboardError::Other)?;
                 // What a read got late was on the clipboard before this write.
                 wl.forget_unanswered();
                 self.ours = None;
-                return Ok(flavors.iter().position(|f| !f.data.is_empty() && matches!(&*f.mime, SVG | PNG | TEXT)).unwrap_or(0));
+                return Ok(flavors.iter().position(|f| !f.data.is_empty() && matches!(&*f.mime, SVG | PDF | PNG | TEXT)).unwrap_or(0));
             }
+            #[cfg(target_os = "linux")]
+            let cb = {
+                if let Some(written) = self.write_together(flavors) {
+                    return Ok(written);
+                }
+                self.cb(Asker::User).map_err(ClipboardError::Other)?
+            };
             let text = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).map(|(i, f)| (i, String::from_utf8_lossy(&f.data).into_owned()));
             let image = match &text {
                 Some(_) => None,
@@ -1685,6 +1920,11 @@ mod portable {
             #[cfg(target_os = "macos")]
             super::mac::add(&super::pasteboard_additions(flavors));
             self.ours = ours;
+            // arboard holds the clipboard now, so a Copy offered together stops at once.
+            #[cfg(target_os = "linux")]
+            {
+                self.together = None;
+            }
             Ok(wrote)
         }
 
@@ -1708,11 +1948,22 @@ mod portable {
         }
 
         /// Text or files copied in a file manager (their list read, no file opened:
-        /// [`arboard_has`]), on macOS vector art or a bitmap (by the pasteboard's types), and on the
-        /// Wayland core protocol copied files, SVG, text or PNG (by the types offered, nothing read).
-        /// arboard has no cheap way to ask for a bitmap (reading one costs as much as pasting it):
-        /// the paste keys take it, the menu item waits for text or copied files.
+        /// [`arboard_has`]), on macOS vector art or a bitmap (by the pasteboard's types), on the
+        /// Wayland core protocol copied files, SVG, PDF, text or PNG, and on Linux otherwise SVG, PDF
+        /// or PNG (by the types offered, nothing read; an X11 owner's list waited for
+        /// [`TYPES_PROBE_WAIT`] at most). On the BSDs arboard has no cheap way to ask for a bitmap
+        /// (reading one costs as much as pasting it): the paste keys take it, the menu item waits
+        /// for text or copied files.
         fn has(&mut self, mimes: &[&str]) -> bool {
+            /// On X11, whether the owner offers SVG, PDF or PNG, by its list of types.
+            #[cfg(target_os = "linux")]
+            fn offered(mimes: &[&'static str]) -> bool {
+                mimes.iter().any(|m| matches!(*m, SVG | PDF | BITMAP)) && Offered::read(TYPES_PROBE_WAIT).is_some_and(|o| o.has(mimes, true))
+            }
+            #[cfg(not(target_os = "linux"))]
+            fn offered(_: &[&'static str]) -> bool {
+                false
+            }
             let mimes = engine_mimes(mimes);
             #[cfg(target_os = "macos")]
             if super::mac::has(&mimes) {
@@ -1723,18 +1974,23 @@ mod portable {
             if let Backend::Wayland(wl) = cb {
                 return wl.has(&mimes);
             }
-            arboard_has(&mimes, cb, Backend::get_text, Backend::file_list)
+            arboard_has(&mimes, cb, Backend::get_text, Backend::file_list) || offered(&mimes)
         }
 
         /// Whether arboard's clipboard still holds the Copy made here, by its text or its bitmap's
         /// size read with [`Backend::image_now`]'s wait, so the check on the UI thread waits no
-        /// longer than a text read. `None` (the platform clipboard compares what it reads) before a
-        /// handle is open and on the Wayland core protocol.
+        /// longer than a text read. A Copy offered together is known by its X11 selection or its
+        /// offer's marker ([`Together::holds`]), nothing read. `None` (the platform clipboard
+        /// compares what it reads) before a handle is open and on the Wayland core protocol.
         fn owns(&mut self) -> Option<bool> {
             let cb = self.cb.opened()?;
             #[cfg(target_os = "linux")]
             if matches!(cb, Backend::Wayland(_)) {
                 return None;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(together) = &self.together {
+                return together.holds();
             }
             Some(match self.ours.as_ref()? {
                 Ours::Text(t) => cb.get_text().is_ok_and(|now| now == *t),
@@ -1752,6 +2008,77 @@ mod portable {
 
         /// No limit: a wait ends when its answer comes.
         const UNTIL_ANSWERED: Duration = Duration::MAX;
+
+        fn flavour(mime: &'static str, data: &[u8]) -> Flavour {
+            Flavour { mime, data: data.to_vec() }
+        }
+
+        #[test]
+        fn a_copy_of_more_than_one_format_goes_together() {
+            // A copy with more than 1 MiB of placed images has no text: its SVG, PDF and PNG go together.
+            assert!(offers_together(&[flavour(SVG, b"<svg/>"), flavour(PDF, b"%PDF"), flavour(PNG, b"png")]));
+            assert!(offers_together(&[flavour(TEXT, b"<svg/>"), flavour(PNG, b"png")]));
+            // One format, or one with data beside empty ones, goes through arboard.
+            assert!(!offers_together(&[flavour(PNG, b"png")]));
+            assert!(!offers_together(&[flavour(TEXT, b"type"), flavour(SVG, b""), flavour(PNG, b"")]));
+            assert!(!offers_together(&[]));
+        }
+
+        #[test]
+        fn a_copy_offered_together_is_known_by_its_text_else_its_pictures_size() {
+            let mut png = vec![];
+            image::RgbaImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap_or_else(|e| panic!("{e}"));
+            let text_first = ours_of(&[flavour(TEXT, b"<svg/>"), flavour(PNG, &png)]);
+            assert!(matches!(text_first, Some(Ours::Text(t)) if t == "<svg/>"));
+            assert!(matches!(ours_of(&[flavour(SVG, b"<svg/>"), flavour(PNG, &png)]), Some(Ours::Image(3, 2))));
+            // A PNG that can't be read and no text: nothing to know it by.
+            assert!(ours_of(&[flavour(SVG, b"<svg/>"), flavour(PNG, b"not a png")]).is_none());
+        }
+
+        /// The X server lock of [`super::super::x11::display`], or `None` in a Wayland session, where
+        /// arboard and the copy use the compositor's clipboard.
+        #[cfg(target_os = "linux")]
+        fn x11_session() -> Option<std::sync::MutexGuard<'static, ()>> {
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                eprintln!("skipped: a Wayland session");
+                return None;
+            }
+            super::super::x11::display()
+        }
+
+        /// A Copy of art on X11 offers its SVG, PDF and PNG together, and a paste reads another app's
+        /// PDF. It needs an X server in `DISPLAY` and no Wayland session, and returns early without
+        /// one (the build host and CI have none; run it under `Xvfb`).
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn on_x11_a_copy_offers_every_format_and_a_paste_reads_another_apps_pdf() {
+            use super::super::x11::{Owner, Reader};
+            // Skipped without an X server or in a Wayland session (the build host and CI have no X server).
+            let Some(_selection) = x11_session() else { return };
+            const WAIT: Duration = Duration::from_secs(5);
+            let mut png = vec![];
+            image::RgbaImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap_or_else(|e| panic!("{e}"));
+            let mut cb = Clipboard::new(None);
+            let flavors = [Flavor::new(SVG, b"<svg/>".to_vec()), Flavor::new(PDF, b"%PDF ours".to_vec()), Flavor::new(PNG, png)];
+            assert_eq!(cb.write(&flavors).ok(), Some(0));
+            assert_eq!(cb.owns(), Some(true));
+            let reader = Reader::connect().unwrap_or_else(|| panic!("no reader"));
+            let targets = reader.targets(WAIT).unwrap_or_default();
+            for t in [SVG, "application/pdf", PNG] {
+                assert!(targets.iter().any(|o| o == t), "{t} not in {targets:?}");
+            }
+            assert_eq!(reader.read("application/pdf", 1 << 20, WAIT).as_deref(), Some(&b"%PDF ours"[..]));
+            // Another app copies a PDF and text.
+            let other = Owner::take(vec![("application/pdf", Arc::from(&b"%PDF theirs"[..])), ("UTF8_STRING", Arc::from(&b"theirs"[..]))])
+                .unwrap_or_else(|e| panic!("the other copy did not start: {e}"));
+            let Some(Together::X11(ours)) = &cb.together else { panic!("the copy was not offered together") };
+            assert!(ours.wait_lost(WAIT), "the copy still holds the clipboard");
+            assert_eq!(cb.owns(), Some(false));
+            assert!(cb.has(&[PDF]));
+            let pasted = cb.read(&[SVG, PDF, TEXT], 1 << 20).ok().flatten().map(|f| (f.mime.to_string(), f.data.to_vec()));
+            assert_eq!(pasted, Some((PDF.to_string(), b"%PDF theirs".to_vec())));
+            drop(other);
+        }
 
         /// A clock that starts now and moves only when told.
         struct Clock(Cell<Instant>);
@@ -2045,6 +2372,82 @@ mod portable {
 
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         #[test]
+        fn a_paste_after_an_unanswered_text_read_finds_a_bitmap_copied_here() {
+            // A Copy reads the clipboard's text first; when that read gets no answer in its wait, the
+            // Copy's art goes out as a `width`×1 bitmap with no text (a placed photo too large for
+            // the SVG markup to go out as text). The paste then waits for the text read's answer.
+            let paste_after_copy = |width: usize, fill: u8| {
+                let (mut cb, release) = slow_owner(move |request| match request {
+                    Request::Image => Answer::Image(Ok(arboard::ImageData { width, height: 1, bytes: Cow::Owned(vec![fill; width * 4]) })),
+                    _ => Answer::failed(request, "none".into()),
+                });
+                assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+                let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
+                let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+                drop(release);
+                paste.join().ok().flatten()
+            };
+            // The bitmap copied here: the paste takes the internal clipboard, not a picture of it.
+            assert!(paste_after_copy(2, 0).is_none());
+            // A bitmap is known by its size: another app's bitmap of the same size counts as the Copy.
+            assert!(paste_after_copy(2, 0xff).is_none());
+            // Another app's bitmap of another size is pasted.
+            let pasted = paste_after_copy(3, 0).expect("the other app's bitmap is pasted");
+            assert_eq!((pasted.mime, decode_png(&pasted.data).map(|i| i.dimensions())), (PNG, Some((3, 1))));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_text_read_takes_copied_files_before_reading_the_bitmap() {
+            let d = tempfile::Builder::new().prefix("vectorcraft-late-files-").tempdir().unwrap();
+            let art = d.path().join("art.png");
+            let mut png = vec![];
+            image::RgbaImage::new(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            std::fs::write(&art, &png).unwrap();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            // The owner offers files and no text; a bitmap read would get no answer in its wait.
+            let (mut cb, release) = slow_owner(move |request| {
+                seen.lock().unwrap().push(request);
+                match request {
+                    Request::Files => Answer::Files(vec![art.clone()]),
+                    _ => Answer::failed(request, "none".into()),
+                }
+            });
+            assert!(cb.read_waiting(Request::Text, Duration::ZERO).text().is_err());
+            let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the text read is kept for the paste");
+            let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+            drop(release);
+            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((PNG, png)));
+            // The files were read before any bitmap read that could leave the worker busy.
+            assert_eq!(*asked.lock().unwrap(), [Request::Text, Request::Text, Request::Files]);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
+        fn a_paste_after_an_unanswered_files_read_reads_the_text_before_the_bitmap() {
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = asked.clone();
+            // The owner offers text and no files; a bitmap read would get no answer in its wait.
+            let (mut cb, release) = slow_owner(move |request| {
+                seen.lock().unwrap().push(request);
+                match request {
+                    Request::Files => Answer::Files(vec![]),
+                    Request::Text => Answer::Text(Ok("copied elsewhere".into())),
+                    Request::Image => Answer::failed(request, "none".into()),
+                }
+            });
+            assert!(cb.read_waiting(Request::Files, Duration::ZERO).files().is_empty());
+            let unanswered = cb.unanswered(&vectorcraft_engine::cmd::clipboard::PASTE_ORDER).expect("the files read is kept for the paste");
+            let paste = std::thread::spawn(move || unanswered.paste(Some(&Ours::Image(2, 1)), &vectorcraft_engine::cmd::clipboard::PASTE_ORDER));
+            drop(release);
+            assert_eq!(paste.join().ok().flatten().map(|f| (f.mime, f.data)), Some((TEXT, b"copied elsewhere".to_vec())));
+            // The text was read before the bitmap read that could leave the worker busy.
+            assert_eq!(*asked.lock().unwrap(), [Request::Files, Request::Files, Request::Text, Request::Image]);
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
+        #[test]
         fn a_late_answer_to_an_ownership_check_is_pasted_only_while_it_is_awaited() {
             // Text was copied here; the clipboard's owner answers the check with `text` late, and
             // has a 3×1 bitmap.
@@ -2213,16 +2616,21 @@ mod portable {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod data_control;
+#[cfg(target_os = "linux")]
+mod x11;
+
 /// The compositor's clipboard through the core data-device protocol (`wl_data_device`), on the
 /// window's own Wayland connection: what Copy and Paste use where the compositor lacks the
 /// data-control protocol arboard needs (GNOME) and there is no X11 to fall back on (the Flatpak on
-/// a Wayland session). A Copy offers its SVG as `image/svg+xml`, its PNG as `image/png` and its
-/// text under each of [`TEXT_TYPES`]; Paste reads the files a file manager copied
-/// ([`FILE_LISTS`]), then the clipboard's SVG, text and PNG, and the paste check looks at the types
-/// offered without reading any data. The protocol gives the clipboard to the window with the
+/// a Wayland session). A Copy offers its SVG as `image/svg+xml`, its PDF as `application/pdf`, its
+/// PNG as `image/png` and its text under each of [`TEXT_TYPES`]; Paste reads the files a file manager
+/// copied ([`FILE_LISTS`]), then the clipboard's SVG, PDF, text and PNG, and the paste check looks at
+/// the types offered without reading any data. The protocol gives the clipboard to the window with the
 /// keyboard focus only. A worker thread handles the protocol's events and starts a thread for each
 /// paste of a Copy's data by another app ([`MAX_SENDS`] at once). Reads run on another worker and
-/// take [`MAX_BYTES`] at most; text waits [`LOAD_WAIT`] at most, file lists, SVG and PNG as long as
+/// take [`MAX_BYTES`] at most; text waits [`LOAD_WAIT`] at most, file lists, SVG, PDF and PNG as long as
 /// a paste's bitmap from arboard. A read that gets no answer in its wait is kept for
 /// a paste to wait for off the UI thread, as arboard's are. A read or send whose pipe moves no data
 /// for [`IDLE_WAIT`] fails and closes the pipe, which frees its worker or thread.
@@ -2251,7 +2659,7 @@ mod wayland {
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
     use super::loads::{Asker, GONE, LOAD_WAIT, Loads, Waits, left, wait_for_answer};
-    use super::{BITMAP, Flavour, MAX_BYTES, PNG, PathBuf, SVG, TEXT, copied_file, gnome_copied_paths, takes_files, uri_list_paths};
+    use super::{BITMAP, Flavour, MAX_BYTES, PDF, PNG, PathBuf, SVG, TEXT, copied_file, gnome_copied_paths, takes_files, uri_list_paths};
 
     /// The types text is offered under and read from, best first: `text/plain;charset=utf-8` (GTK
     /// and Qt apps), `UTF8_STRING` (X11 apps through XWayland) and `text/plain`.
@@ -2279,14 +2687,15 @@ mod wayland {
         m.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The types a Copy of `flavours` offers, each with its data: SVG as `image/svg+xml`, PNG as
-    /// `image/png` and text under each of [`TEXT_TYPES`]. Flavours with no data and other flavours
-    /// (PDF) are not offered.
-    fn copy_types(flavours: &[Flavour]) -> Vec<(&'static str, Arc<[u8]>)> {
+    /// The types a Copy of `flavours` offers, each with its data: SVG as `image/svg+xml`, PDF as
+    /// `application/pdf`, PNG as `image/png` and text under each of [`TEXT_TYPES`]. Flavours with no
+    /// data and other flavours are not offered.
+    pub(super) fn copy_types(flavours: &[Flavour]) -> Vec<(&'static str, Arc<[u8]>)> {
         let mut out: Vec<(&'static str, Arc<[u8]>)> = vec![];
         for f in flavours.iter().filter(|f| !f.data.is_empty()) {
             let types: &[&'static str] = match f.mime {
                 SVG => &[SVG],
+                PDF => &[PDF],
                 PNG => &[PNG],
                 TEXT => &TEXT_TYPES,
                 _ => &[],
@@ -2302,10 +2711,12 @@ mod wayland {
     }
 
     /// The type among `offered` that a read of `mime` asks for, in any letter case: SVG as
-    /// `image/svg+xml`, text as the first of [`TEXT_TYPES`] offered, a bitmap as `image/png`.
-    fn wire_type<'a>(mime: &str, offered: &'a [String]) -> Option<&'a str> {
+    /// `image/svg+xml`, PDF as `application/pdf`, text as the first of [`TEXT_TYPES`] offered, a
+    /// bitmap as `image/png`.
+    pub(super) fn wire_type<'a>(mime: &str, offered: &'a [String]) -> Option<&'a str> {
         let wanted: &[&str] = match mime {
             SVG => &[SVG],
+            PDF => &[PDF],
             TEXT => &TEXT_TYPES,
             BITMAP | PNG => &[PNG],
             _ => &[],
@@ -2330,8 +2741,18 @@ mod wayland {
     /// offer's type for each one tried: the first of `mimes` offered with data, except that text
     /// that is blank or only names a picture gives way to the PNG when `mimes` has a bitmap
     /// (`adopt_system_clipboard_or_defer` in `vectorcraft-ui-egui`).
-    fn pick(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
-        let mut take = |mime: &'static str| flavour(mime, read(wire_type(mime, offered)?)?);
+    fn pick(offered: &[String], mimes: &[&'static str], read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+        pick_with(offered, mimes, read, false)
+    }
+
+    /// [`pick`] that, with `string`, reads text an X11 owner offers only as `STRING` at the
+    /// text's place in `mimes` ([`string_text`]).
+    fn pick_with(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>, string: bool) -> Option<Flavour> {
+        let mut take = |mime: &'static str| match wire_type(mime, offered) {
+            Some(wire) => flavour(mime, read(wire)?),
+            None if string && mime == TEXT => string_text(offered, &mut read),
+            None => None,
+        };
         let first = mimes.iter().find_map(|&m| take(m))?;
         if first.mime == TEXT && mimes.contains(&BITMAP) {
             let text = String::from_utf8_lossy(&first.data);
@@ -2362,8 +2783,22 @@ mod wayland {
 
     /// What a paste of one of `mimes` takes: the first copied file that is art ([`copied`]), else
     /// what [`pick`] takes.
-    fn pick_pasted(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+    pub(super) fn pick_pasted(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
         copied(offered, mimes, &mut read).or_else(|| pick(offered, mimes, read))
+    }
+
+    /// [`pick_pasted`] for an X11 owner: text it offers only as `STRING` is read at the text's
+    /// place in `mimes` ([`string_text`]).
+    pub(super) fn pick_pasted_x11(offered: &[String], mimes: &[&'static str], mut read: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+        copied(offered, mimes, &mut read).or_else(|| pick_with(offered, mimes, read, true))
+    }
+
+    /// The text of an X11 owner's `STRING` offer: its bytes read as ISO Latin-1, as arboard reads
+    /// them, with line ends as `\n`. None when `offered` has no `STRING` or its data is empty.
+    fn string_text(offered: &[String], read: &mut impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Flavour> {
+        let wire = offered.iter().find(|o| o.as_str() == "STRING")?;
+        let text: String = read(wire)?.into_iter().map(char::from).collect();
+        flavour(TEXT, text.into_bytes())
     }
 
     /// The time `idle` from now; None when that is past the clock's range (no limit).
@@ -2396,11 +2831,21 @@ mod wayland {
     /// `from` read to its end, `cap` bytes at most: more is an error, as is a failed read and a
     /// pipe that is left open with no byte coming for `idle`. A read that fails gives none of the
     /// bytes it took, and closes `from`.
-    fn read_capped(mut from: impl Read + AsFd, cap: usize, idle: Duration) -> Got {
+    pub(super) fn read_capped(from: impl Read + AsFd, cap: usize, idle: Duration) -> Got {
+        read_capped_until(from, cap, idle, None)
+    }
+
+    /// [`read_capped`] that also fails when the data has not all come by `end`; `None` sets no
+    /// such limit.
+    pub(super) fn read_capped_until(mut from: impl Read + AsFd, cap: usize, idle: Duration, end: Option<Instant>) -> Got {
         let failed = |e: std::io::Error| format!("couldn't read the clipboard's data: {e}");
         nonblocking(from.as_fd()).map_err(failed)?;
         let (mut data, mut chunk) = (vec![], vec![0u8; CHUNK]);
-        let mut until = idle_until(idle);
+        let next_until = || match (idle_until(idle), end) {
+            (Some(idle), Some(end)) => Some(idle.min(end)),
+            (idle, end) => idle.or(end),
+        };
+        let mut until = next_until();
         loop {
             match from.read(&mut chunk) {
                 Ok(0) => return Ok(data),
@@ -2410,7 +2855,7 @@ mod wayland {
                         return Err(format!("the clipboard's data is larger than {} MiB", cap >> 20));
                     }
                     data.extend_from_slice(got);
-                    until = idle_until(idle);
+                    until = next_until();
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -2606,7 +3051,7 @@ mod wayland {
         /// `mimes` the clipboard offers. A file list is asked for here and read, with the files,
         /// by the work that comes back, which pastes the first file that is art ([`copied`]) and
         /// else reads `mimes` as [`pick`] does. Text is read here, `waits.load` ([`LOAD_WAIT`]) at
-        /// most, and pasted unless it is empty; SVG and PNG are asked for here and waited for,
+        /// most, and pasted unless it is empty; SVG, PDF and PNG are asked for here and waited for,
         /// `waits.image` at most, by the work that comes back. When that read fails or is empty,
         /// the work reads the rest of `mimes` as [`pick`] does. Each read the work makes after the
         /// first waits until `waits.image` after the first was sent, `waits.load` at least.
@@ -3014,8 +3459,8 @@ mod wayland {
         }
 
         #[test]
-        fn a_copy_offers_its_svg_png_and_text_each_with_its_own_data() {
-            let flavours = [flavour_of(TEXT, b"<svg/>"), flavour_of(SVG, b"<svg/>"), flavour_of(super::super::PDF, b"%PDF"), flavour_of(PNG, b"png")];
+        fn a_copy_offers_its_svg_pdf_png_and_text_each_with_its_own_data() {
+            let flavours = [flavour_of(TEXT, b"<svg/>"), flavour_of(SVG, b"<svg/>"), flavour_of(PDF, b"%PDF"), flavour_of(PNG, b"png")];
             let types: Vec<(&str, Vec<u8>)> = copy_types(&flavours).into_iter().map(|(t, d)| (t, d.to_vec())).collect();
             assert_eq!(
                 types,
@@ -3024,6 +3469,7 @@ mod wayland {
                     ("UTF8_STRING", b"<svg/>".to_vec()),
                     ("text/plain", b"<svg/>".to_vec()),
                     (SVG, b"<svg/>".to_vec()),
+                    ("application/pdf", b"%PDF".to_vec()),
                     (PNG, b"png".to_vec()),
                 ]
             );
@@ -3041,8 +3487,9 @@ mod wayland {
             assert_eq!(wire_type(TEXT, &offered(&["text/plain", "text/plain;charset=UTF-8"])), Some("text/plain;charset=UTF-8"));
             assert_eq!(wire_type(BITMAP, &all), Some("Image/PNG"));
             assert_eq!(wire_type(SVG, &all), Some("image/svg+xml"));
-            // PDF, EPS and metafiles are not read here, nor types no reader knows.
-            assert_eq!(wire_type(super::super::PDF, &all), None);
+            assert_eq!(wire_type(PDF, &all), Some("application/pdf"));
+            // EPS and metafiles are not read here, nor types no reader knows.
+            assert_eq!(wire_type(super::super::EPS, &all), None);
             assert_eq!(wire_type(TEXT, &offered(&["text/html", "image/jpeg"])), None);
             assert_eq!(wire_type(SVG, &[]), None);
         }
@@ -3059,6 +3506,24 @@ mod wayland {
         }
 
         #[test]
+        fn string_only_text_reads_as_latin1() {
+            // The PDF gives no data; STRING text comes before the PNG, and UTF8_STRING before STRING.
+            let x11 = |data: &[(&str, &[u8])], mimes: &[&'static str]| {
+                let types: Vec<String> = data.iter().map(|(t, _)| t.to_string()).collect();
+                pick_pasted_x11(&types, mimes, |wire| data.iter().find(|(t, _)| *t == wire).map(|(_, d)| d.to_vec())).map(|f| (f.mime, f.data))
+            };
+            let pdf: (&str, &[u8]) = (PDF, b"");
+            let png: (&str, &[u8]) = (PNG, b"\x89PNG");
+            let string: (&str, &[u8]) = ("STRING", b"caf\xe9\r\nx");
+            let mimes = [PDF, TEXT, BITMAP];
+            assert_eq!(x11(&[pdf, string, png], &mimes), Some((TEXT, "caf\u{e9}\nx".as_bytes().to_vec())));
+            assert_eq!(x11(&[pdf, string, ("UTF8_STRING", b"utf8"), png], &mimes), Some((TEXT, b"utf8".to_vec())));
+            assert_eq!(x11(&[pdf, ("STRING", b" "), png], &mimes), Some((PNG, b"\x89PNG".to_vec())));
+            assert_eq!(x11(&[pdf, string, png], &[PDF, BITMAP]), Some((PNG, b"\x89PNG".to_vec())));
+            assert_eq!(pasted(&[pdf, string, png], &mimes).0.map(|f| f.mime), Some(PNG));
+        }
+
+        #[test]
         fn a_paste_takes_svg_then_text_then_png() {
             use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
             let svg: (&str, &[u8]) = (SVG, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
@@ -3067,6 +3532,11 @@ mod wayland {
             let (f, read) = pasted(&[text, png, svg], &PASTE_ORDER);
             assert_eq!(f.map(|f| (f.mime, f.data)), Some((SVG, svg.1.to_vec())));
             assert_eq!(read, [SVG]);
+            // Without SVG, the PDF before the text.
+            let pdf: (&str, &[u8]) = ("application/pdf", b"%PDF-1.7");
+            let (f, read) = pasted(&[text, png, pdf], &PASTE_ORDER);
+            assert_eq!(f.map(|f| (f.mime, f.data)), Some((PDF, pdf.1.to_vec())));
+            assert_eq!(read, ["application/pdf"]);
             // Text before a bitmap, its line ends made `\n`.
             let (f, _) = pasted(&[png, text], &PASTE_ORDER);
             assert_eq!(f.map(|f| (f.mime, f.data)), Some((TEXT, b"a\nb".to_vec())));
@@ -3154,6 +3624,17 @@ mod wayland {
             let (_, to) = std::io::pipe().unwrap();
             let unreadable = std::fs::File::from(std::os::fd::OwnedFd::from(to));
             assert!(read_capped(unreadable, 8, LONG).is_err_and(|e| e.starts_with("couldn't read the clipboard's data")));
+        }
+
+        #[test]
+        fn a_read_with_an_end_fails_once_the_end_has_passed_whatever_its_idle_wait() {
+            let stopped = Err("the app that copied stopped sending the clipboard's data".to_string());
+            // Bytes keep the idle wait from running out, but the end has passed.
+            let (from, _held) = pipe_with(b"part", false);
+            assert_eq!(read_capped_until(from, MAX_BYTES, LONG, Some(Instant::now())), stopped);
+            // A pipe that closes before the end gives all of its data.
+            let (from, _) = pipe_with(b"whole", true);
+            assert_eq!(read_capped_until(from, MAX_BYTES, LONG, Some(Instant::now())), Ok(b"whole".to_vec()));
         }
 
         #[test]
@@ -3543,6 +4024,48 @@ mod tests {
         std::fs::write(&eps, "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n0 0 10 10 rectfill\n").unwrap();
         assert_eq!(copied_file(vec![eps.clone()], &PASTE_ORDER).map(|f| f.mime), Some(EPS));
         assert!(copied_file(vec![eps], &[BITMAP, TEXT]).is_none());
+    }
+
+    /// A DXF drawing or an HP-GL plot file copied in a file manager pastes as vector art.
+    #[test]
+    fn a_copied_cad_file_pastes() {
+        use vectorcraft_engine::cmd::clipboard::{DXF, HPGL};
+        let d = dir("cad");
+        let (dxf, plot) = (d.path().join("plan.dxf"), d.path().join("part.plt"));
+        std::fs::write(&dxf, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n").unwrap();
+        std::fs::write(&plot, "IN;SP1;PA0,0;PD1016,0;PU;").unwrap();
+        assert_eq!(copied_file(vec![dxf.clone()], &PASTE_ORDER).map(|f| f.mime), Some(DXF));
+        assert_eq!(copied_file(vec![plot.clone()], &PASTE_ORDER).map(|f| f.mime), Some(HPGL));
+        assert!(copied_file(vec![dxf, plot], &[BITMAP, TEXT]).is_none());
+    }
+
+    /// The enhanced metafile the Windows clipboard holds is copied whole, into a buffer of the size
+    /// it gives; one of no records or of more than the limit is not copied, and a failed copy gives
+    /// nothing.
+    #[test]
+    fn an_enhanced_metafile_is_copied_within_the_limit() {
+        let records: Vec<u8> = (0..40).collect();
+        let read = |records: &[u8], fails: bool, limit: usize| {
+            let mut copies = 0;
+            let got = enhmetafile_bits(
+                |buffer| match buffer {
+                    None => records.len() as u32,
+                    Some(_) if fails => 0,
+                    Some(buffer) => {
+                        copies += 1;
+                        assert_eq!(buffer.len(), records.len());
+                        buffer.copy_from_slice(records);
+                        records.len() as u32
+                    }
+                },
+                limit,
+            );
+            (got, copies)
+        };
+        assert_eq!(read(&records, false, 40), (Some(records.clone()), 1));
+        assert_eq!(read(&records, false, 39), (None, 0));
+        assert_eq!(read(&[], false, 40), (None, 0));
+        assert_eq!(read(&records, true, 40), (None, 0));
     }
 
     #[test]

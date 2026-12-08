@@ -12,9 +12,9 @@
 //! or locked layer, can't be picked. The rulers' origin, dragged out of their corner
 //! ([`OriginDrag`]), snaps as a drawn point does.
 
+use craft_geom::{Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::{Guide, NodeId};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::guides::{PointSnap, Targets};
 use crate::{Action, Cursor, Overlay, PixelOp, PointerEvent, PointerKind, ToolContext};
@@ -149,7 +149,7 @@ impl GuideSnap {
             return v.round();
         }
         if cx.snap_to_grid {
-            return vectorcraft_geom::snap::snap_to_grid(v, cx.grid_step(), 0.0);
+            return craft_geom::snap::snap_to_grid(v, cx.grid_step(), 0.0);
         }
         let Some((t, tol)) = &self.targets else { return v };
         let (at, snapped) = t.snap_guide(vertical, v, cx.tol(*tol));

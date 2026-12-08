@@ -15,8 +15,8 @@
 //! that of the vertical or concentric ones.
 //! Escape cancels the drag and puts back the options its keys and modifiers changed.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::Point;
 
 use crate::guides::{DrawSnap, Leave};
 use crate::shape::{box_params, turned_box};
@@ -163,7 +163,7 @@ impl FamilyTool {
     /// the grids' corner keeps to a diagonal with Shift (an arc's or a grid's square is taken along
     /// the Constrain Angle's axes instead when it turns them, [`Self::command_at`]).
     fn leave(&self, cx: &ToolContext, start: Point, m: Mods) -> Option<Leave> {
-        let turned = vectorcraft_geom::constrain_axes(cx.constrain_angle).is_some();
+        let turned = craft_geom::constrain_axes(cx.constrain_angle).is_some();
         (self.id != "spiral").then(|| Leave::diagonal(start, m.shift && !turned))
     }
 
@@ -281,7 +281,7 @@ impl FamilyTool {
                 let (r, axes) = turned_box(start, p, m, base);
                 let r = r.abs();
                 let (w, h) = (r.width().max(1e-9), r.height().max(1e-9));
-                let rp = vectorcraft_geom::reference_point(vectorcraft_geom::Rect::new(0.0, 0.0, w, h), self.reference.min(8));
+                let rp = craft_geom::reference_point(craft_geom::Rect::new(0.0, 0.0, w, h), self.reference.min(8));
                 let local = Point::new(r.x0 + rp.x, r.y0 + rp.y);
                 let anchor = axes.map_or(local, |a| a * local);
                 let mut params = json!({
@@ -295,7 +295,7 @@ impl FamilyTool {
                     "closed": self.closed,
                     "fillArc": self.fill_arc,
                 });
-                if let Some(rotation) = axes.and_then(|_| vectorcraft_geom::constrain_rotation(base)) {
+                if let Some(rotation) = axes.and_then(|_| craft_geom::constrain_rotation(base)) {
                     params["rotation"] = json!(rotation);
                 }
                 ("shape.arc".into(), params)
@@ -408,7 +408,7 @@ impl Tool for FamilyTool {
             }
             ("rectangularGrid" | "polarGrid", ToolKey::Letter(_)) => match self.grid_skew_key(key) {
                 Some((i, sign)) => {
-                    let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+                    let max = craft_geom::shapes::GRID_SKEW_MAX;
                     self.skew[i] = (self.skew[i] + sign * GRID_SKEW_STEP).clamp(-max, max);
                     true
                 }
@@ -537,7 +537,7 @@ impl Tool for FamilyTool {
         if self.options().get(key).is_none() {
             return Err(c::unknown(key));
         }
-        let skew = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+        let skew = craft_geom::shapes::GRID_SKEW_MAX;
         match key {
             "lengthX" | "lengthY" => c::number(key, v, 1e-9, 1e6),
             "width" | "height" => c::positive(key, v, 1e6),
@@ -576,7 +576,7 @@ fn grid_length(v: &Value, current: f64) -> f64 {
 
 /// A grid divider skew from option value `v`: a finite number within the range, else `current`.
 fn grid_skew(v: &Value, current: f64) -> f64 {
-    let max = vectorcraft_geom::shapes::GRID_SKEW_MAX;
+    let max = craft_geom::shapes::GRID_SKEW_MAX;
     v.as_f64().filter(|s| s.is_finite()).map_or(current, |s| s.clamp(-max, max))
 }
 
@@ -598,7 +598,7 @@ mod tests {
             assert_eq!(params["decay"], json!(expected));
             // Inspect the actual adjacent radii, not a second copy of the tool's clamp. Decay is per full
             // wind and a segment is a quarter turn, so four segments give the decay.
-            let path = vectorcraft_geom::shapes::spiral(Point::ZERO, 100.0, params["decay"].as_f64().unwrap(), 2, true);
+            let path = craft_geom::shapes::spiral(Point::ZERO, 100.0, params["decay"].as_f64().unwrap(), 2, true);
             let anchors = &path.subpaths[0].anchors;
             let outer = anchors[2].p.distance(Point::ZERO);
             let next = anchors[1].p.distance(Point::ZERO);
@@ -640,8 +640,8 @@ mod tests {
             for clockwise in [false, true] {
                 for segments in [2, 10, 1000] {
                     for radius in [1.0, 100.0, 1e6] {
-                        let previous = vectorcraft_geom::shapes::spiral(Point::ZERO, radius, requested, segments, clockwise);
-                        let normalized = vectorcraft_geom::shapes::spiral(Point::ZERO, radius, t.decay, segments, clockwise);
+                        let previous = craft_geom::shapes::spiral(Point::ZERO, radius, requested, segments, clockwise);
+                        let normalized = craft_geom::shapes::spiral(Point::ZERO, radius, t.decay, segments, clockwise);
                         let old = &previous.subpaths[0].anchors;
                         let new = &normalized.subpaths[0].anchors;
                         assert_eq!(old.len(), new.len());
