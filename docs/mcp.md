@@ -13068,7 +13068,9 @@ into a text field or type takes the copy's text, or nothing when the formats hav
 copy only when it changes the clipboard's text, so Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
-text field or the Type tool has the keyboard, the app waits for them. Windows carries every format both ways and pastes a bitmap from PNG, else
+text field or the Type tool has the keyboard, the app waits for them. On Windows, a Paste on the canvas that reads
+the system clipboard while another app holds it open pastes nothing, and the status bar says "Couldn't paste from the
+clipboard: the clipboard is busy". Windows carries every format both ways and pastes a bitmap from PNG, else
 from the device-independent bitmap screenshots copy (`CF_DIBV5`, then `CF_DIB`; alpha kept, opaque when it is zero
 throughout, at most 32768 px a side and 256 MiB and 4 KiB of uncompressed data for the two formats together, and 64 MiB for each compressed one); macOS copies every format too (the text, else the PNG as TIFF, with the SVG,
 PDF and PNG on the same pasteboard item, #6310); Linux copies the text, SVG, PDF and PNG in one offer, through the
