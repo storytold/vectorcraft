@@ -78,7 +78,15 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // Cmd+Shift+= is Superscript with type selected and Zoom In otherwise: both defaults stay in the catalog, so the
     // key fires the disabled Superscript command outside type.
-    if command.id == "type.superscript" && !crate::menus::enabled(app, "type.superscript") && fired.mods.cmd && fired.mods.shift && !fired.mods.alt {
+    if command.id == "type.superscript"
+        && !crate::menus::enabled(app, "type.superscript")
+        && fired.mods.cmd
+        && fired.mods.shift
+        && !fired.mods.alt
+        && fired.place.is_some_and(|place| {
+            ctx.input(|input| matches!(input.events.get(place), Some(egui::Event::Key { key: egui::Key::Equals | egui::Key::Plus, .. })))
+        })
+    {
         app.run("view.zoomIn", json!({})).ok();
         return;
     }

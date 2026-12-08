@@ -650,6 +650,18 @@ fn zoom_to_selection_centres_the_selection_from_the_keyboard() {
     assert_eq!(app.view().unwrap().center, selected, "Ctrl+= brings the selection to the middle");
 }
 
+/// A Superscript rebound away from Cmd+Shift+= does not zoom when it is unavailable.
+#[test]
+fn a_custom_superscript_chord_does_not_zoom() {
+    let mut app = app_with_a_selected_rectangle();
+    bind(&mut app, "type.superscript", "Cmd+Shift+9");
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let before = zoom(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::Num9, cmd() | Modifiers::SHIFT));
+    assert_eq!(zoom(&mut app), before, "Cmd+Shift+9 reports Superscript unavailable instead of zooming");
+}
+
 /// Keyboard Shortcuts shows Superscript's fixed Cmd+Shift+= default even with a shape selected.
 #[test]
 fn keyboard_shortcuts_shows_superscript_with_a_shape_selected() {
