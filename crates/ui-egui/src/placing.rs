@@ -419,7 +419,7 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let clipboard = app.session.clipboard.clone();
     let (id, params) = (id.to_string(), p.clone());
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
-        let pasted = make.and_then(|m| m()).map(|f| {
+        let pasted = make.map(|m| m()).transpose()?.flatten().map(|f| {
             if crate::sysclip::imports_as_image(f.mime) {
                 let (mime, read) = crate::sysclip::read_bitmap(f);
                 Pasted::Image(mime, read)
