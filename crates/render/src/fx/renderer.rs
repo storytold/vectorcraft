@@ -755,7 +755,9 @@ impl Renderer {
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
         let symbol = match &a.kind {
-            NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol).map(|s| crate::brush_fx::instance_art(&s.art, a)),
+            NodeKind::SymbolInstance { symbol, .. } => {
+                symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
+            }
             _ => None,
         };
         let container = is_container(a);
@@ -1143,20 +1145,45 @@ pub(super) fn carried(n: &Node, carry: &effects::Carry) -> Option<Arc<Node>> {
 /// with live type are then marked as converted type ([`vectorcraft_doc::NodeExtras::converted_type`])
 /// in a copy of `n` that is returned: they draw hollow, while the glyph outlines that effects make
 /// of the live type draw filled. Every object keeps its id, so the random moves and other results
-/// that effects seed with an object's id stay as they are in Preview. Live type whose id a group
-/// of converted type in a symbol's art also has is left out of `out`, and its glyph outlines draw
+/// that effects seed with an object's id stay as they are in Preview. When `n` is a symbol
+/// instance, its symbol's art is marked in the copy that its effects are made from
+/// ([`converted_type_marked`]), and `None` is returned. Live type whose id a group of converted
+/// type in the art of another symbol also has is left out of `out`, and its glyph outlines draw
 /// hollow.
 pub(crate) fn outline_type_art(symbols: &SymbolBoxes<'_>, n: &Arc<Node>, out: &mut Vec<vectorcraft_doc::NodeId>) -> Option<Arc<Node>> {
     let mut ids = TypeIds::default();
-    type_ids(symbols, n, false, &mut ids);
+    let shown = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.symbol(symbol),
+        _ => None,
+    };
+    match shown {
+        Some(s) => {
+            ids.seen.insert(s.name.as_str());
+            type_ids(symbols, &s.art, false, &mut ids);
+        }
+        None => type_ids(symbols, n, false, &mut ids),
+    }
     out.extend(ids.live.iter().copied().filter(|id| !ids.outlined_in_symbols.contains(id)));
-    if !ids.live.iter().any(|id| ids.outlined.contains(id)) {
+    if shown.is_some() || !ids.live.iter().any(|id| ids.outlined.contains(id)) {
         return None;
     }
     let live: std::collections::HashSet<_> = ids.live.iter().copied().collect();
     let mut art = (**n).clone();
     mark_converted_type(&mut art, &live);
     Some(Arc::new(art))
+}
+
+/// `art`, a symbol instance's copy of its symbol's art, with the groups of converted type in it
+/// that share an id with live type in it marked as converted type ([`outline_type_art`]). The
+/// marks are read only in Outline view.
+pub(crate) fn converted_type_marked(symbols: &SymbolBoxes<'_>, mut art: Node) -> Node {
+    let mut ids = TypeIds::default();
+    type_ids(symbols, &art, false, &mut ids);
+    if ids.live.iter().any(|id| ids.outlined.contains(id)) {
+        let live: std::collections::HashSet<_> = ids.live.iter().copied().collect();
+        mark_converted_type(&mut art, &live);
+    }
+    art
 }
 
 /// Mark the groups of converted type in `n` and its members whose id is in `live` as converted
