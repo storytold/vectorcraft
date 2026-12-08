@@ -35,6 +35,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.color.filter",
     "addon.color.nearestSwatch",
     "addon.color.randomFill",
+    "addon.color.screenMarks",
     "addon.color.select",
     "addon.color.strokeToFill",
     "addon.color.swatchLegend",
@@ -167,6 +168,10 @@ pub(super) const ALLOWED: &[&str] = &[
     "color.parse",
     "color.plates",
     "color.used",
+    "cut.dryRun",
+    "cut.machines",
+    "cut.marks",
+    "cut.preview",
     "dataset.capture",
     "dataset.delete",
     "dataset.list",
@@ -205,6 +210,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "effect.remove",
     "effect.setParams",
     "flattener.preview",
+    "gradient.selectMidpoint",
     "gradient.selectStop",
     "graph.column",
     "graph.create",
@@ -762,13 +768,20 @@ pub(super) const ALLOWED: &[&str] = &[
 /// Commands a plug-in may not call although no rule refuses them, in order: they change the
 /// preferences, a tool's options, a drag's state or the font names the whole app knows, list the
 /// fonts installed on the system as `text.fontList` does, run plug-ins again, read a file and
-/// report where it is on disk, or edit text once per match with no limit on the matches in one call.
+/// report where it is on disk, edit text once per match with no limit on the matches in one call,
+/// or hand an image to a Concept to Vector provider and its results.
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
     "addon.pen.nextSegment",
+    "addon.type.fontSheet",
     "addon.type.numbers",
     "color.contrast",
+    "conceptVector.cancel",
+    "conceptVector.generate",
+    "conceptVector.insert",
+    "conceptVector.providers",
+    "conceptVector.results",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
     "object.blend.createSpine",

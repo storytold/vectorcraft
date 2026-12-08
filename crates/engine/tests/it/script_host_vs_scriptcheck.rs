@@ -58,10 +58,11 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// the open documents; `Document.close` closes a document, and saves it to its own file only when it
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
-/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. Reading a
-/// preference changes nothing, and the matrix functions return new records. `app.copy` and `app.cut`
-/// fill VectorCraft's clipboard, which the desktop app offers to other apps after the run as Edit ›
-/// Copy does.
+/// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
+/// grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
+/// `showPresets` of `Application`, throw "not available yet". Reading a preference changes nothing,
+/// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
+/// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
     ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
@@ -103,22 +104,22 @@ const INSIDE: &[(&str, &str)] = &[
          CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
          GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
-         PathPointSelection PathPoints PlacedItem PlacedItems PluginItem PointType PolarityValues Preferences RasterItem RasterItems \
-         RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups \
-         Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint Symbols Tag Tags TracingObject TracingOptions Transformation \
-         View Views ZOrderMethod",
+         PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
+         PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
+         StrokeCap StrokeJoin Swatch SwatchGroup SwatchGroups Swatches Symbol SymbolItem SymbolItems SymbolRegistrationPoint \
+         Symbols Tag Tags TracingObject TracingOptions Transformation View Views ZOrderMethod",
     ),
     ("Application.", "prototype"),
     (
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
-         concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut documents doScript \
-         executeMenuCommand getIdentityMatrix getIsFileOpen getRotationMatrix getScaleMatrix getTranslationMatrix \
-         invertMatrix isEqualMatrix isSingularMatrix loadAction loadAction= open paste PPDFileList preferences printPresetsList \
-         printerList redo redraw selection selection= selectTool showColorPicker textFonts toString typename undo unloadAction \
-         unloadAction= \
-         userInteractionLevel \
-         userInteractionLevel=",
+         concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut deleteWorkspace \
+         deleteWorkspace= documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
+         getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix isSingularMatrix loadAction \
+         loadAction= loadColorSettings loadColorSettings= open paste PPDFileList preferences printPresetsList printerList \
+         redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection selection= selectTool \
+         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString \
+         typename undo unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
     ),
     ("Preferences.", "prototype"),
     ("Preferences.prototype.", "constructor getBooleanPreference getIntegerPreference getRealPreference getStringPreference typename"),
@@ -140,10 +141,13 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeCap defaultStrokeCap= defaultStrokeColor defaultStrokeColor= defaultStrokeDashOffset \
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
-         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace fullName gradients \
-         gradients= graphicStyles groupItems height layers name pageItems paragraphStyles parent path pathItems patterns \
-         patterns= placedItems rasterItems rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selection selection= \
-         spots stories swatchGroups swatches symbolItems symbols tags textFrames toString typename views width",
+         defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
+         exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPerspectiveActivePlane gradients gradients= \
+         graphicStyles groupItems height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= \
+         layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
+         rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
+         setActivePlane showPerspectiveGrid spots stories swatchGroups swatches symbolItems symbols tags textFrames \
+         toString typename views width",
     ),
     ("Views.", "prototype"),
     ("Views.prototype.", "constructor index length parent toString typename"),
@@ -300,6 +304,8 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     ("ElementPlacement.", "INSIDE PLACEAFTER PLACEATBEGINNING PLACEATEND PLACEBEFORE"),
     ("PathPointSelection.", "ANCHORPOINT LEFTDIRECTION LEFTRIGHTPOINT NOSELECTION RIGHTDIRECTION"),
+    ("PerspectiveGridPlaneType.", "GRIDFLOORPLANETYPE GRIDLEFTPLANETYPE GRIDRIGHTPLANETYPE INVALIDGRIDPLANETYPE"),
+    ("PerspectiveGridType.", "InvalidPerspectiveGridType OnePointPerspectiveGridType ThreePointPerspectiveGridType TwoPointPerspectiveGridType"),
     ("PointType.", "CORNER SMOOTH"),
     ("PolarityValues.", "NEGATIVE POSITIVE"),
     ("RulerUnits.", "Centimeters Inches Millimeters Picas Pixels Points Qs Unknown"),
@@ -401,7 +407,7 @@ const INSIDE: &[(&str, &str)] = &[
     // The print option classes and the enumerations of printing.
     (
         "",
-        "FontSubstitutionPolicy PageMarksTypes PostScriptImageCompressionType PrintArtworkDesignation PrintColorIntent \
+        "FontSubstitutionPolicy PostScriptImageCompressionType PrintArtworkDesignation PrintColorIntent \
          PrintColorManagementOptions PrintColorProfile PrintColorSeparationMode PrintColorSeparationOptions \
          PrintCoordinateOptions PrintFlattenerOptions PrintFontDownloadMode PrintFontOptions PrintJobOptions PrintOptions \
          PrintOrientation PrintPageMarksOptions PrintPaperOptions PrintPosition PrintPostScriptOptions PrintTiling \
@@ -464,7 +470,6 @@ const INSIDE: &[(&str, &str)] = &[
          postScriptLevel= shadingResolution shadingResolution= typename",
     ),
     ("FontSubstitutionPolicy.", "SUBSTITUTEDEVICE SUBSTITUTEOBLIQUE SUBSTITUTETINT"),
-    ("PageMarksTypes.", "Japanese Roman"),
     ("PostScriptImageCompressionType.", "IMAGECOMPRESSIONNONE JPEG RLE"),
     ("PrintArtworkDesignation.", "ALLLAYERS VISIBLELAYERS VISIBLEPRINTABLELAYERS"),
     ("PrintColorIntent.", "ABSOLUTECOLORIMETRIC PERCEPTUALINTENT RELATIVECOLORIMETRIC SATURATIONINTENT"),

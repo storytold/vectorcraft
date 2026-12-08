@@ -37,8 +37,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point};
 use serde_json::json;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, file_ref, file_ref_path, host_ref, host_ref_parts};
 
 use super::{

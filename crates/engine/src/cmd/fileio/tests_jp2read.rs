@@ -72,7 +72,7 @@ fn checker_opens_and_places_with_exact_pixels() {
         let encoded = vectorcraft_format::base64_encode(bytes);
         let opened = s.execute("document.open", &json!({"name": name, "dataBase64": encoded})).unwrap();
         assert_eq!(opened["format"], "jpeg2000");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(2.0, 2.0));
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(2.0, 2.0));
         let blob = s.doc().unwrap().doc.images.values().next().unwrap();
         assert_eq!(
             craft_image_codecs::decode(&blob.bytes)

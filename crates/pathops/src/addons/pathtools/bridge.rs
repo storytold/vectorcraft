@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
+use craft_geom::{Anchor, AnchorKind, FillRule, PathData, SubPath, shapes};
 use kurbo::{CubicBez, ParamCurve, Point, Shape, Vec2};
-use vectorcraft_geom::{Anchor, AnchorKind, FillRule, PathData, SubPath, shapes};
 
 use crate::boolean::{DEFAULT_PRECISION, try_unite_all_with};
 
@@ -424,7 +424,7 @@ fn arc(out: &mut Vec<CubicBez>, center: Point, r: f64, from: Point, to: Point, t
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     use super::*;
 

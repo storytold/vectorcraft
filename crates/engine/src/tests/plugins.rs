@@ -2,9 +2,9 @@
 //! transactional), live-effect plug-ins in appearance stacks, and the `plugin.*` management
 //! commands.
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{PathData, Point, SubPath};
 use vectorcraft_plugins::wat as tpl;
 
 use crate::*;
@@ -187,9 +187,9 @@ fn filters_make_guides_and_locked_objects_left_unselected() {
 /// a guide or not a path, as is turning it into a plain path.
 #[test]
 fn a_filter_keeps_or_replaces_a_compound_path_s_members_whole() {
+    use craft_geom::FillRule;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeKind};
-    use vectorcraft_geom::FillRule;
     let mut s = session();
     let compound_of = |s: &mut Session, members: Vec<Node>| {
         let mut id = NodeId(0);
@@ -510,7 +510,7 @@ fn expanding_a_fill_gives_its_plug_in_effect_the_fill_it_sits_on() {
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "plugin.test.engine.onfill", "item": fill}));
     // Drawn, the gradient fills the triangle: a point of it outside the rectangle is painted.
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let drawn = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 40, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let drawn = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 40, craft_geom::Affine::IDENTITY, &opts);
     assert_ne!(drawn.pixel(15, 1), [255, 255, 255, 255], "drawn as a triangle");
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "object.expand", json!({"steps": 2}));
@@ -562,7 +562,7 @@ fn solid(hex: &str) -> Value {
 /// The 200 × 200 top left of the document, drawn on white.
 fn drawn(s: &Session) -> vectorcraft_render::Rendered {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -652,7 +652,7 @@ fn a_painted_piece_s_look_is_exported_and_expanded() {
     assert!(pdf.windows(9).any(|w| w == b"/Multiply"), "the PDF sets the blending mode");
     let back = vectorcraft_pdf::import(&pdf).unwrap();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let read = vectorcraft_render::Renderer::new().render(&back, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let read = vectorcraft_render::Renderer::new().render(&back, 200, 200, craft_geom::Affine::IDENTITY, &opts);
     let (got_inside, got_grown) = (read.pixel(50, 50), read.pixel(37, 50));
     assert!(
         near(got_inside, [128, 255, 128]) && near(got_grown, [128, 255, 128]),
@@ -938,7 +938,7 @@ fn a_retained_renderer_shows_a_piece_once_its_swatch_exists() {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut r = vectorcraft_render::Renderer::new();
     let at_piece = |r: &mut vectorcraft_render::Renderer, s: &Session| {
-        r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(50, 50)
+        r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(50, 50)
     };
     assert_eq!(at_piece(&mut r, &s), WHITE, "the piece is refused");
     run(&mut s, "select.none", json!({}));
@@ -1034,7 +1034,7 @@ fn expanding_a_pattern_fill_keeps_each_piece_s_own_paint() {
 }
 
 /// A path's bounds and the paints of its fills and strokes, each stroke with its weight.
-type PaintedPath = (Option<vectorcraft_geom::Rect>, Vec<(Paint, Option<f64>)>);
+type PaintedPath = (Option<craft_geom::Rect>, Vec<(Paint, Option<f64>)>);
 
 /// The paths of `id`'s reshaped art that paint, in paint order, each with the fills and strokes of
 /// it that paint.
@@ -1247,7 +1247,7 @@ fn tall_curves(curves: u32) -> PathData {
     let anchors = (0..=curves)
         .map(|i| {
             let x = 40.0 + f64::from(i);
-            vectorcraft_geom::Anchor::with_handles(Point::new(x, 0.0), Point::new(x, -h), Point::new(x, h))
+            craft_geom::Anchor::with_handles(Point::new(x, 0.0), Point::new(x, -h), Point::new(x, h))
         })
         .collect();
     PathData::single(SubPath::new(anchors, false))
@@ -1487,7 +1487,7 @@ fn kept_art_follows_the_swatches_painted_pieces_name() {
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut draw = |s: &Session| {
-        let img = r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+        let img = r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
         (img.pixel(50, 50), img.pixel(15, 15))
     };
     assert_eq!(draw(&s), (GREEN, WHITE), "the piece, green");
@@ -1513,7 +1513,7 @@ fn a_piece_linked_to_a_global_swatch_takes_its_edited_color() {
         run(&mut s, "swatch.new", json!({"name": "Leaf", "color": "#00ff00", "global": true}));
         let mut r = vectorcraft_render::Renderer::new();
         let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-        let mut at_piece = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
+        let mut at_piece = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
         assert!(near(at_piece(&s), GREEN), "the piece, in the swatch's color (blur {blur})");
         run(&mut s, "swatch.edit", json!({"name": "Leaf", "color": "#0000ff"}));
         let px = at_piece(&s);
@@ -1535,7 +1535,7 @@ fn kept_art_follows_the_swatches_once_a_replaced_plugin_paints() {
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut draw = |s: &Session| {
-        let img = r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+        let img = r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
         (img.pixel(50, 50), img.pixel(15, 15))
     };
     assert_eq!(draw(&s), (RED, WHITE), "the square in the object's paint");
@@ -1564,7 +1564,7 @@ fn a_kept_raster_follows_the_swatches_painted_pieces_name() {
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 1}}));
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
     let img = draw(&s);
     assert!(near(img.pixel(50, 50), GREEN) && near(img.pixel(15, 15), WHITE), "the piece, green and blurred");
     run(&mut s, "swatch.delete", json!({"name": "Leaf"}));
@@ -1584,19 +1584,19 @@ fn a_kept_raster_follows_the_tiles_of_patterns_painted_pieces_name() {
     let green = rect(&mut s, 300.0, "#00ff00");
     let blue = rect(&mut s, 320.0, "#0000ff");
     let tile = |r: f64, art: vectorcraft_doc::Node| vectorcraft_doc::pattern::PatternDef {
-        tile: vectorcraft_geom::Rect::new(r, 10.0, r + 10.0, 20.0),
+        tile: craft_geom::Rect::new(r, 10.0, r + 10.0, 20.0),
         ..vectorcraft_doc::pattern::PatternDef::new("Tiles", vec![std::sync::Arc::new(art)])
     };
     let (first, second) = (tile(300.0, node(&s, green)), tile(320.0, node(&s, blue)));
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns.push(first);
-    let paint = serde_json::to_value(Paint::Pattern { pattern: "Tiles".into(), xf: vectorcraft_geom::Affine::IDENTITY }).unwrap();
+    let paint = serde_json::to_value(Paint::Pattern { pattern: "Tiles".into(), xf: craft_geom::Affine::IDENTITY }).unwrap();
     let out = json!({"objects": [{"path": square_at(40.0), "fills": [paint]}]}).to_string();
     install_wat(&mut s, &tpl::returning(&painting("test.engine.tilepaint", true), &out));
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "plugin.test.engine.tilepaint"}));
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 1}}));
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
+    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
     assert!(near(draw(&s), GREEN), "the piece in the green tile");
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns[0] = second;
     let px = draw(&s);
@@ -3504,7 +3504,7 @@ fn a_module_without_permissions_ends_the_grant_kept_in_the_store() {
     assert!(vectorcraft_plugins::registry::get(other).is_some());
 
     // So does an entry this version can't read, and a grant held only by the process.
-    let future = json!({"id": id, "hash": "00", "permissions": ["doc.read", "ui.panel"]});
+    let future = json!({"id": id, "hash": "00", "permissions": ["doc.read", "ui.tool"]});
     std::fs::write(&grants, crate::store::signed_grants_file(&folder.0, &json!([future, other_entry]).to_string())).unwrap();
     vectorcraft_plugins::registry::remove(id);
     vectorcraft_plugins::registry::grant(GrantToken::after_engine_approval(Grant {
@@ -5141,9 +5141,9 @@ fn read_only_kind_field_and_omission_refuse_without_undo() {
 /// lists the kinds in `inputs` alone, leave the document and the history as they were.
 #[test]
 fn a_filter_that_writes_type_images_and_instances_is_one_undo_step() {
+    use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol};
-    use vectorcraft_geom::Affine;
     let mut s = session();
     let r = rect(&mut s, 10.0, "#ff0000");
     let t = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Hi"}))["id"].as_u64().unwrap());
@@ -5482,9 +5482,9 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
 /// report that the plug-in ran out of memory instead.
 #[test]
 fn a_run_past_the_memory_budget_fails_before_the_plugin_starts() {
+    use craft_geom::FillRule;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeKind};
-    use vectorcraft_geom::FillRule;
     use vectorcraft_plugins::{Limits, Plugin, registry};
     let id = "test.engine.inputs.budget";
     let params: Vec<String> = (0..9).map(|i| format!(r#""p{i}":{{"type":"string","maxLength":4096}}"#)).collect();
@@ -5743,7 +5743,7 @@ fn grants_this_version_cant_read_are_kept() {
     let kept_wasm = asking(kept, r#"["doc.read"]"#, &empty);
     let added_wasm = asking(added, r#"["doc.read"]"#, &empty);
     let later_wasm = asking(later, r#"["doc.read"]"#, &empty);
-    let future = json!({"id": later, "hash": "00", "permissions": ["doc.read", "ui.panel"]});
+    let future = json!({"id": later, "hash": "00", "permissions": ["doc.read", "ui.tool"]});
     let invalid = json!({"id": "bad id/", "hash": "00", "permissions": ["doc.read"]});
     let grant = json!({"id": kept, "hash": vectorcraft_plugins::permissions::sha256_hex(&kept_wasm), "permissions": ["doc.read"]});
     let grants = folder.0.join("grants.json");
@@ -5782,7 +5782,7 @@ fn grants_this_version_cant_read_are_kept() {
     // The file stays within the 1 MiB it is read up to: compact when pretty-printing would pass it,
     // and left as it is when even compact would.
     let cap = 1 << 20;
-    let many: Vec<Value> = (0..14_000).map(|i| json!({"id": format!("x.{i}"), "hash": "00", "permissions": ["ui.panel"]})).collect();
+    let many: Vec<Value> = (0..14_000).map(|i| json!({"id": format!("x.{i}"), "hash": "00", "permissions": ["ui.tool"]})).collect();
     let compact = crate::store::signed_grants_file(&folder.0, &serde_json::to_string(&many).unwrap());
     assert!(compact.len() < cap && serde_json::to_vec_pretty(&many).unwrap().len() > cap);
     std::fs::write(&grants, &compact).unwrap();
@@ -5795,7 +5795,7 @@ fn grants_this_version_cant_read_are_kept() {
     run(&mut s, "plugin.remove", json!({"id": added}));
     let full = crate::store::signed_grants_file(
         &folder.0,
-        &json!([{"id": "x.full", "hash": "0".repeat(cap - 250), "permissions": ["ui.panel"]}]).to_string(),
+        &json!([{"id": "x.full", "hash": "0".repeat(cap - 250), "permissions": ["ui.tool"]}]).to_string(),
     );
     assert!(full.len() < cap);
     std::fs::write(&grants, &full).unwrap();
@@ -8131,6 +8131,19 @@ fn install_select_all_then_remove(s: &mut Session, id: &str) {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
 }
 
+/// Installs a filter `id` that calls `shape.rectangle` and then returns no objects.
+fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let manifest =
+        format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["shape.rectangle"]}}"#);
+    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "shape.rectangle")
+  (data (i32.const 0x2100) "{\22x\22:0,\22y\22:0,\22width\22:5,\22height\22:5}")"#;
+    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 15) (i32.const 0x2100) (i32.const 34)))";
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
+    run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+}
+
 /// Runs the job of a run that [`FilterRun::begin_calls`] started as the web build's plug-in worker
 /// does, making each command call in `s` → its output.
 fn run_job_away(s: &mut Session, job: &cmd::plugin::FilterJob) -> Vec<u8> {
@@ -8177,6 +8190,34 @@ fn a_calling_run_made_away_from_the_session_is_one_undo_step() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
+/// While a run made away from the session holds the documents, a panel's answer with commands is
+/// refused before it touches the run's undo step, which stays one step.
+#[test]
+fn a_panel_event_waits_for_a_calling_run_made_away_from_the_session() {
+    use cmd::plugin::FilterRun;
+    let (id, panel) = ("test.engine.callsawaypanel", "test.engine.callsawaypanel.panel");
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    let manifest = tpl::panel(panel, r#"["shape.rectangle"]"#, "[]");
+    let answer = r#"{"panel":{},"commands":[{"command":"shape.rectangle","params":{"x":0,"y":0,"width":5,"height":5}}]}"#;
+    let wasm = wat::parse_str(tpl::returning(&manifest, answer)).unwrap();
+    let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let (a, b) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let before = s.doc().unwrap().history.undo.len();
+    let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
+    let click = json!({"id": panel, "event": {"type": "click", "target": "add"}});
+    assert!(matches!(s.execute("plugin.panelEvent", &click), Err(EngineError::PluginBusy)));
+    let output = run_job_away(&mut s, &job);
+    s.hand_in_plugin_calls(output);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    assert!(s.doc().unwrap().doc.node(a).is_none() && s.doc().unwrap().doc.node(b).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), before + 1, "the run is still one undo step");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+    run(&mut s, "plugin.remove", json!({"id": panel}));
+}
+
 /// A run made away from the session that ends without an output changes nothing: what its calls
 /// did is undone and the documents are free again. `plugin.run` without its output is refused
 /// while it holds them.
@@ -8198,6 +8239,40 @@ fn a_calling_run_made_away_from_the_session_that_ends_changes_nothing() {
     assert_eq!(s.doc().unwrap().selection.objects, vec![a]);
     assert!(s.plugin_call("select.all", &json!({})).is_err(), "no run waits for a call");
     run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A run made away from the session that ends after its calls changed the document advances `rollbacks`.
+/// A run whose calls only changed the selection or that ends before any call keeps the rollback count.
+#[test]
+fn an_ended_calling_run_advances_rollbacks_only_when_its_calls_changed_the_document() {
+    use cmd::plugin::FilterRun;
+    let id = "test.engine.callsawayrollback";
+    let draw_id = "test.engine.callsawayrollbackdraw";
+    let mut s = session();
+    install_select_all_then_remove(&mut s, id);
+    install_draw_rectangle_then_remove(&mut s, draw_id);
+    let (a, _) = (rect(&mut s, 10.0, "#ff0000"), rect(&mut s, 40.0, "#00ff00"));
+    for (plugin_id, called, changed_document) in [(draw_id, true, true), (id, true, false), (id, false, false)] {
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        let rollbacks = s.doc().unwrap().rollbacks;
+        let job = FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": plugin_id})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        if called {
+            run_job_away(&mut s, &job);
+            assert_eq!(!std::sync::Arc::ptr_eq(&doc, &s.doc().unwrap().doc), changed_document, "the calls change only the intended state");
+            assert_ne!(s.doc().unwrap().selection.objects, vec![a], "the calls change the selection");
+        }
+        s.end_plugin_calls();
+        if changed_document {
+            assert!(s.doc().unwrap().rollbacks > rollbacks, "an ended run whose calls changed the document advances the rollback count");
+        } else if called {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "an ended run whose calls only changed the selection keeps the rollback count");
+        } else {
+            assert_eq!(s.doc().unwrap().rollbacks, rollbacks, "an ended run with no calls keeps the rollback count");
+        }
+    }
+    run(&mut s, "plugin.remove", json!({"id": draw_id}));
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
@@ -8393,4 +8468,31 @@ fn mutating_queries_are_refused_while_a_run_holds_the_documents() {
     run(&mut s, "prefs.set", json!({"key": "marqueeSelection", "value": "enclosed"}));
     assert_eq!(s.prefs.marquee_selection, "enclosed");
     run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+/// A panel's answer whose commands fail puts back what they changed in the session outside the
+/// documents (here the options new envelopes get), as a filter's run does; one that succeeds keeps it.
+#[test]
+fn a_failing_panel_answer_puts_back_the_session_state_its_commands_changed() {
+    let id = "test.engine.panel.session";
+    let mut s = session();
+    let answer = |commands: Value| {
+        let manifest = tpl::panel(id, r#"["object.envelope.options","shape.rectangle"]"#, "[]");
+        let wasm = wat::parse_str(tpl::returning(&manifest, &json!({"panel": {}, "commands": commands}).to_string())).unwrap();
+        let grant: Value = serde_json::from_str(tpl::PANEL_PERMISSIONS).unwrap();
+        json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})
+    };
+    let options = json!({"command": "object.envelope.options", "params": {"fidelity": 80}});
+    let bad = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": "wide", "height": 20}});
+    let click = json!({"id": id, "event": {"type": "click", "target": "go"}});
+    let fidelity = |s: &Session| s.envelope_defaults.map(|(_, f)| f);
+    let before = fidelity(&s);
+    assert_ne!(before, Some(80.0));
+    run(&mut s, "plugin.install", answer(json!([options, bad])));
+    assert!(s.execute("plugin.panelEvent", &click).is_err());
+    assert_eq!(fidelity(&s), before, "the failed answer's options were kept");
+    run(&mut s, "plugin.install", answer(json!([options])));
+    run(&mut s, "plugin.panelEvent", click);
+    assert_eq!(fidelity(&s), Some(80.0));
+    vectorcraft_plugins::registry::remove(id);
 }

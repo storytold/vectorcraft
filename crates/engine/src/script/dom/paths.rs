@@ -60,12 +60,12 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{GraphicStyle, LineCap, LineJoin};
-use vectorcraft_geom::path::{Anchor, AnchorKind, FillRule, PathData, SubPath};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_js::{Data, HostClass, HostError, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 use vectorcraft_tools::params::gradient_params;
 
@@ -707,13 +707,20 @@ fn items_index(h: &super::Host, a: &[Data]) -> Answer {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`items_remove_all`] walked on this thread, for the tests.
+    pub(crate) static REMOVE_ALL_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `pathItems.removeAll()`: deletes every path the collection lists in one command. A hidden or
 /// locked path, one in a hidden or locked layer or group, or one on a locked artboard stops it
 /// before anything is deleted, as `PageItems.removeAll()` does. A compound path's
 /// `pathItems.removeAll()` leaves the compound path, empty, as `remove()` of its last path does.
 /// It also throws and deletes nothing when it would delete the clipping path of a group or layer
-/// that keeps other objects, or leave a compound path or group that clips one with no visible path
-/// or visible type that lays out glyphs to clip by.
+/// that keeps other objects, or leave a compound path or group that clips one with no visible path,
+/// image, placed document or visible type that lays out glyphs to clip by, or leave an image first
+/// in an ordinary group named as a tracing.
 fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
     let (doc, c) = items_scope(h, a)?;
     let (ids, refused, on_locked, masks, tracing) = with_doc(h, doc, |_, st| {
@@ -727,9 +734,42 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let refused: Vec<u64> = ids.iter().filter(|i| !editable(d, **i)).map(|i| i.0).take(20).collect();
         let locks = d.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        let mut next: Vec<_> = d.layers.iter().collect();
+        // The document's list is checked against every object. A layer's or group's list is checked
+        // against the container's subtree, or, when the container lies in the clipping path of a
+        // clipping group above it, against the subtree of the highest such clipping path and the
+        // group it clips; no other outline holds its paths. An empty list is not walked.
+        let mut next: Vec<&Arc<crate::doc::Node>> = Vec::new();
         let mut nodes = Vec::new();
+        if !ids.is_empty() {
+            match c.and_then(|c| d.index_path(c)) {
+                None => next.extend(d.layers.iter()),
+                Some(at) => {
+                    // A damaged file can give two objects one id; a path that the id finds outside
+                    // the container would be deleted in place of the container's own.
+                    if let Some(id) = ids.iter().find(|i| d.index_path(**i).is_none_or(|p| p.len() != at.len() + 1 || !p.starts_with(&at))) {
+                        return Err(HostError::Error(format!("cannot delete PathItem {}: its id also names another object", id.0)));
+                    }
+                    let mut line: Vec<&Arc<crate::doc::Node>> = Vec::with_capacity(at.len());
+                    let mut kids = d.layers.as_slice();
+                    for &i in &at {
+                        let Some(n) = kids.get(i) else { break };
+                        line.push(n);
+                        kids = n.children().map_or(&[][..], Vec::as_slice);
+                    }
+                    // A clipping path is its group's first child, found by place, not by id.
+                    let clip = (1..line.len()).find(|&k| line[k - 1].clips() && at[k] == 0);
+                    if let Some(k) = clip {
+                        #[cfg(test)]
+                        REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
+                        nodes.push(line[k - 1]);
+                    }
+                    next.extend(line.get(clip.unwrap_or(line.len().saturating_sub(1))).copied());
+                }
+            }
+        }
         while let Some(n) = next.pop() {
+            #[cfg(test)]
+            REMOVE_ALL_VISITS.with(|v| v.set(v.get() + 1));
             nodes.push(n);
             next.extend(n.children().into_iter().flatten());
         }
@@ -759,21 +799,21 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {
             let kids = n.children().map_or(&[][..], Vec::as_slice);
-            // Without `keepEmpty`, clear removes compound paths emptied of direct members, but keeps
-            // empty groups. A compound path's own `pathItems.removeAll()` keeps it, empty.
-            if c.is_none()
-                && matches!(n.kind, NodeKind::Compound { .. })
-                && !kids.is_empty()
-                && kids.iter().all(|k| matches!(k.kind, NodeKind::Path { .. }) && going.contains(&k.id))
-            {
+            // Without `keepEmpty`, clear removes compound paths whose members all go, emptied inner
+            // compound paths included (`emptied_compounds`), but keeps empty groups. A compound
+            // path's own `pathItems.removeAll()` keeps it, empty.
+            if c.is_none() && matches!(n.kind, NodeKind::Compound { .. }) && !kids.is_empty() && kids.iter().all(|k| going.contains(&k.id)) {
                 going.insert(n.id);
             }
-            // A clip outline takes in visible paths and the glyphs of visible type, as
-            // `push_clip_shapes` does; type that lays out no glyphs (blank, or overset) gives no
-            // outline. A list marker is a glyph too, so whitespace-only type is laid out as well.
+            // A clip outline takes in visible paths, the frames of visible images and placed
+            // documents that enclose an area, and the glyphs of visible type, as `push_clip_shapes` does; type that lays
+            // out no glyphs (blank, or overset) gives no outline. A list marker is a glyph too, so
+            // whitespace-only type is laid out as well.
             let shape = n.visible
                 && match &n.kind {
                     NodeKind::Path { .. } => true,
+                    // A frame collapsed to a line or a point encloses nothing to clip by.
+                    NodeKind::Image(_) | NodeKind::PlacedDocument(_) => n.clip_shapes(None).iter().any(|(frame, _)| encloses(frame)),
                     NodeKind::Text(t) => {
                         in_mask.contains(&n.id) && !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).to_bezpath().elements().is_empty()
                     }
@@ -785,10 +825,18 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
             if n.visible && ((shape && !going.contains(&n.id)) || inner) {
                 geometry.insert(n.id);
             }
+            // The live geometry effects of what stays in the clipping path reshape the region it
+            // clips by, as the renderer draws it; deleting paths that lets an effect shrink the
+            // region to nothing leaves no outline. A region that was empty before is left as it is.
+            // The region is the area the outline fills under its fill rule, so outlines that run
+            // opposite ways over the same area under nonzero fill nothing.
+            let reshaped_empty = |m: &vectorcraft_doc::Node| {
+                vectorcraft_render::effects::reshaped_clip_outline(m).is_some_and(|o| !o.is_some_and(|(bp, rule)| fills(&bp, rule)))
+            };
             if n.clips()
                 && let Some(mask) = kids.first()
                 && affected.contains(&mask.id)
-                && !geometry.contains(&mask.id)
+                && (!geometry.contains(&mask.id) || (reshaped_empty(&without(mask, &going, &affected)) && !reshaped_empty(mask)))
                 && kids.iter().skip(1).any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
                 && masks.len() < 20
             {
@@ -817,6 +865,82 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
         on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &params))?;
     }
     Ok(Data::Undefined)
+}
+
+/// Whether a subpath of `outline` encloses an area. Each subpath's area is measured from its first
+/// point, so its position does not change the result, and an area within roundoff of its own
+/// bounding box's is counted as none. A subpath that crosses itself, such as a figure eight whose
+/// loops turn opposite ways and cancel in its signed area, is measured by the area it fills under
+/// nonzero, which every loop counts toward.
+fn encloses(outline: &kurbo::BezPath) -> bool {
+    let mut subpaths: Vec<kurbo::BezPath> = Vec::new();
+    for el in outline.elements() {
+        if matches!(el, kurbo::PathEl::MoveTo(_)) || subpaths.is_empty() {
+            subpaths.push(kurbo::BezPath::new());
+        }
+        if let Some(last) = subpaths.last_mut() {
+            last.push(*el);
+        }
+    }
+    subpaths.into_iter().any(|mut sub| {
+        let Some(start) = sub.elements().iter().find_map(|e| e.end_point()) else { return false };
+        sub.apply_affine(kurbo::Affine::translate(-start.to_vec2()));
+        let floor = 64.0 * f64::EPSILON * kurbo::Shape::bounding_box(&sub).area();
+        let counts = |area: f64| area > 0.0 && area > floor;
+        counts(kurbo::Shape::area(&sub).abs())
+            || (!collinear(&sub)
+                && vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(&sub), craft_geom::FillRule::NonZero).is_ok_and(counts))
+    })
+}
+
+/// Whether every point and control point of `sub` lies within roundoff of one straight line, as
+/// in a frame collapsed to a line, which encloses no area however the path operations snap it.
+fn collinear(sub: &kurbo::BezPath) -> bool {
+    let points: Vec<kurbo::Point> = sub
+        .elements()
+        .iter()
+        .flat_map(|e| match *e {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => vec![p],
+            kurbo::PathEl::QuadTo(a, p) => vec![a, p],
+            kurbo::PathEl::CurveTo(a, b, p) => vec![a, b, p],
+            kurbo::PathEl::ClosePath => vec![],
+        })
+        .collect();
+    let Some(&first) = points.first() else { return true };
+    let Some(&far) = points.iter().max_by(|a, b| a.distance(first).total_cmp(&b.distance(first))) else { return true };
+    let axis = far - first;
+    let length = axis.hypot();
+    length == 0.0 || points.iter().all(|p| axis.cross(*p - first).abs() <= 64.0 * f64::EPSILON * length * length)
+}
+
+/// Whether `outline` fills an area under `rule`: a subpath encloses an area ([`encloses`]) and the
+/// outline with its overlaps resolved, thin strips included, has an area. An outline the path
+/// operations refuse is judged by [`encloses`] alone.
+fn fills(outline: &kurbo::BezPath, rule: craft_geom::FillRule) -> bool {
+    if !encloses(outline) {
+        return false;
+    }
+    match vectorcraft_pathops::try_area(&craft_geom::PathData::from_bezpath(outline), rule) {
+        Ok(area) => area > 0.0,
+        Err(_) => true,
+    }
+}
+
+/// `n` without the members in `going`, at every depth. Only the members in `affected` (those that
+/// hold a member in `going`) are copied; the others are shared.
+fn without(
+    n: &vectorcraft_doc::Node,
+    going: &std::collections::HashSet<NodeId>,
+    affected: &std::collections::HashSet<NodeId>,
+) -> vectorcraft_doc::Node {
+    let mut m = n.clone();
+    if let Some(kids) = m.children_mut() {
+        kids.retain(|k| !going.contains(&k.id));
+        for k in kids.iter_mut().filter(|k| affected.contains(&k.id)) {
+            *k = Arc::new(without(k, going, affected));
+        }
+    }
+    m
 }
 
 /// The id in the JSON result of a command that made an object, read exactly, as the text creators
@@ -2435,6 +2559,32 @@ mod tests {
         assert_eq!(st.doc.node(id).and_then(|n| n.path_data()).map(|pd| pd.subpaths[0].anchors.len()), Some(4));
         let anchors: Vec<(usize, usize)> = st.selection.anchors.get(&id).map(|a| a.iter().copied().collect()).unwrap_or_default();
         assert_eq!(anchors, vec![(0, 1), (0, 3)], "the undo puts back the selection the write changed");
+    }
+
+    #[test]
+    fn a_figure_eight_clip_outline_fills_its_loops() {
+        let mut eight = kurbo::BezPath::new();
+        eight.move_to((0.0, 0.0));
+        eight.line_to((10.0, 10.0));
+        eight.line_to((10.0, 0.0));
+        eight.line_to((0.0, 10.0));
+        eight.close_path();
+        assert!(kurbo::Shape::area(&eight).abs() < 1e-9, "the loops cancel in the signed area");
+        assert!(encloses(&eight), "each loop of the figure eight encloses an area");
+        assert!(fills(&eight, craft_geom::FillRule::NonZero));
+        assert!(fills(&eight, craft_geom::FillRule::EvenOdd));
+        let mut line = kurbo::BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((10.0, 10.0));
+        line.close_path();
+        assert!(!encloses(&line), "a closed line still encloses nothing");
+        let mut flat = kurbo::BezPath::new();
+        flat.move_to((0.0, 0.0));
+        flat.line_to((1000.0, 0.001));
+        flat.line_to((2000.0, 0.002));
+        flat.line_to((1000.0, 0.001));
+        flat.close_path();
+        assert!(!encloses(&flat), "a frame collapsed onto a shallow diagonal encloses nothing");
     }
 
     #[test]

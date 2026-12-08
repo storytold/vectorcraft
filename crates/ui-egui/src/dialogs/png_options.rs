@@ -93,8 +93,10 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value,
     let initial = fields_of(&raster_rows(id, false, size, &DialogFields::new()), &map);
     let dialog = HostedParamDialog::new(&ctx, key.clone(), initial, move |fields| {
         normalize_colors(fields);
-        if id == "bmp" {
-            tiff_bmp_tga::normalize_bmp(fields);
+        match id {
+            "bmp" => tiff_bmp_tga::normalize_bmp(fields),
+            "tga" => tiff_bmp_tga::normalize_tga(fields),
+            _ => {}
         }
         ParamDialog::new(key.clone(), heading(label), raster_rows(id, false, size, fields)).values(Bind::bound(fields)).ok_label(tl!("Export").into())
     });
@@ -251,7 +253,7 @@ fn resolution_row() -> Param {
 /// The pixel size the region of `w` × `h` points gives at the current resolution.
 fn size_row(w: f64, h: f64) -> Param {
     Param::custom("__sizeText", tl!("Size:"), move |ui, fields, _| {
-        let (pw, ph) = vectorcraft_render::region_pixels(vectorcraft_geom::Rect::new(0.0, 0.0, w, h), fields.number("ppi").unwrap_or(72.0) / 72.0);
+        let (pw, ph) = vectorcraft_render::region_pixels(craft_geom::Rect::new(0.0, 0.0, w, h), fields.number("ppi").unwrap_or(72.0) / 72.0);
         Text::new(format!("{pw} × {ph} px")).show(ui)
     })
 }

@@ -619,10 +619,24 @@ fn a_drop_in_a_pass_with_one_step_of_injected_input_is_confined_when_delivered()
     drop_in_an_injected_pass_is_confined("ui.text", json!({"text": "a"}));
 }
 
+/// The OS held the file under the pointer and drops it in a pass with no pointer position: the drag
+/// session holds the drop until a later pass resolves its target, and the drop is still refused when
+/// it is delivered there.
+#[test]
+fn a_drop_that_waits_for_its_target_is_confined_when_delivered() {
+    drop_is_confined("ui.text", json!({"text": "a"}), true);
+}
+
 /// Injects `method` with `params`, has the person drop a file outside the automation roots in the
 /// same pass, and checks that the drop opens nothing, then that a later drop of the person's opens
 /// the file.
 fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
+    drop_is_confined(method, params, false);
+}
+
+/// [`drop_in_an_injected_pass_is_confined`]; `pointer`: the pass that hovers the file carries a
+/// pointer position and the drop's pass none, so the drag session delivers the drop a pass later.
+fn drop_is_confined(method: &str, params: Value, pointer: bool) {
     #[derive(Debug)]
     struct Dropped(PathBuf);
     impl egui::DroppedFile for Dropped {
@@ -633,7 +647,8 @@ fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
             std::fs::read(&self.0).map_err(|e| e.to_string())
         }
     }
-    let (mut app, tx, base) = confined(&format!("synthetic-{method}"));
+    // Each scenario has its own directory, so tests running in parallel do not remove each other's files.
+    let (mut app, tx, base) = confined(&format!("synthetic-{method}-{}", if pointer { "pointer" } else { "nopointer" }));
     let ctx = crate::testing::ui_context();
     let outside = base.join("outside/b.svg");
     // The OS holds the file over the window in the pass before it drops it (`hovered`), as a desktop drag does.
@@ -641,6 +656,12 @@ fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
         let mut raw = egui::RawInput::default();
         if hovered {
             raw.hovered_files.push(egui::HoveredFile { path: Some(outside.clone()), mime: String::new() });
+            if pointer {
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(300.0, 300.0)));
+            }
+        }
+        if dropped && pointer {
+            raw.events.push(egui::Event::PointerGone);
         }
         if dropped {
             raw.dropped_files.push(std::sync::Arc::new(Dropped(outside.clone())));
@@ -653,13 +674,13 @@ fn drop_in_an_injected_pass_is_confined(method: &str, params: Value) {
     tx.send(req).unwrap();
     app.run_control(&ctx);
     pass(&mut app, false, true);
-    // The drag session delivers a drop of files in the pass after the one the OS dropped them in.
-    assert_eq!(pass(&mut app, false, false), 0, "{method}: the drop of the pass carrying the input is confined");
-    for _ in 0..4 {
-        pass(&mut app, false, false);
+    // The drag session delivers a drop of files in a pass after the one the OS dropped them in.
+    for _ in 0..5 {
+        assert_eq!(pass(&mut app, false, false), 0, "{method}: the drop of the pass carrying the input is confined");
     }
     pass(&mut app, true, false);
     pass(&mut app, false, true);
+    pass(&mut app, false, false);
     assert_eq!(pass(&mut app, false, false), 1, "{method}: the person's pass is not");
     let _ = std::fs::remove_dir_all(base);
 }
@@ -1805,6 +1826,39 @@ fn dialog_set_cannot_redirect_plugin_command() {
     let r = request(&mut app, &tx, "ui.dialog.set", json!({"field": "amount", "value": 2}));
     assert_eq!(r["ok"], true, "{r}");
     app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// The refusal docs/control-protocol.md and docs/mcp.md (`answer_dialog`) give for a field a dialog does not list.
+const CONTROL_UNKNOWN_FIELD: &str = "\"unknown field `<field>`\"";
+
+/// The `__command` and `__params` of a question and of the parameter dialog, sent as docs/control-protocol.md and
+/// docs/mcp.md's `answer_dialog` describe, are refused as fields the dialog does not list, alone and with
+/// `action: "confirm"`, and OK does not run.
+#[test]
+fn the_documented_refusal_of_a_command_field_is_unknown_field() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_UNKNOWN_FIELD]);
+    crate::testing::assert_documented("docs/mcp.md", include_str!("../../../../docs/mcp.md"), &[CONTROL_UNKNOWN_FIELD]);
+    let (mut app, tx) = controlled();
+    let rect = json!({"x": 10, "y": 10, "width": 20, "height": 20});
+    crate::dialogs::confirm::ask(&mut app, "Add a rectangle?", "", "shape.rectangle", rect);
+    for field in ["__command", "__params"] {
+        for set in [json!({"field": field, "value": "file.close"}), json!({"fields": [{"field": field, "value": "file.close"}], "action": "confirm"})]
+        {
+            let r = request(&mut app, &tx, "ui.dialog.set", set.clone());
+            assert_eq!(r["error"], format!("unknown field `{field}`"), "confirm: {set}: {r}");
+        }
+    }
+    assert_eq!(objects(&app), 0, "OK did not run");
+    let r = request(&mut app, &tx, "ui.dialog.cancel", json!({}));
+    assert_eq!(r["ok"], true, "{r}");
+    let fixed = json!({"__params": {"x": 10, "y": 10}, "width": 20, "height": 20}).as_object().cloned().unwrap();
+    crate::dialogs::command::open(&mut app, "shape.rectangle", "Rectangle", fixed).unwrap();
+    for field in ["__command", "__params"] {
+        let set = json!({"fields": [{"field": "width", "value": 30}, {"field": field, "value": "file.close"}], "action": "confirm"});
+        let r = request(&mut app, &tx, "ui.dialog.set", set.clone());
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "parameter dialog: {set}: {r}");
+    }
+    assert_eq!(objects(&app), 0, "OK did not run");
 }
 
 /// The `__` fields Transform Each keeps for itself are not controls: `ui.dialog.set` refuses them as

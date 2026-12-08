@@ -1234,6 +1234,7 @@ impl Clipboard {
             brushes,
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
+            units: src.units,
             nodes,
             ..Default::default()
         }
@@ -1899,7 +1900,7 @@ pub(crate) fn import_looks(
     used.follow(&defs, vec![Source::Appearance(look), Source::Attrs(attrs)]);
     // The look goes on an empty path, so that its SVG filters are renamed where `d` gives their
     // names other filters, as a pasted object's are.
-    let carrier = Node::path(vectorcraft_doc::NodeId(0), vectorcraft_geom::PathData::default(), look.clone());
+    let carrier = Node::path(vectorcraft_doc::NodeId(0), craft_geom::PathData::default(), look.clone());
     let clip = Clipboard::with_used(src, &used, &library, vec![carrier]);
     let out = clip.import_used(d, &used, &SwatchChoices::default(), false)?;
     // Graphs in the symbols added draw with the designs `d` kept, as pasted ones do.

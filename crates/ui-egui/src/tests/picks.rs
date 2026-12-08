@@ -597,6 +597,37 @@ fn keyboard_shortcuts_export_text_writes_the_format_picked_in_its_save_dialog() 
     }
 }
 
+/// In the document portal, which takes only the name its save panel answered, Export Text writes
+/// nothing under a name it had to change (`list` with the sheet picked): the panel opens again in the
+/// answer's folder, suggesting `list.pdf` and offering only the sheet, and its answer is written.
+#[test]
+fn keyboard_shortcuts_export_text_asks_again_for_a_name_the_document_portal_did_not_grant() {
+    let portal = "/run/user/1000/doc/a1b2c3d4";
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let files: Rc<RefCell<Vec<String>>> = Default::default();
+    let f = files.clone();
+    app.services.write = Some(Box::new(move |path: &str, _: &[u8]| {
+        f.borrow_mut().push(path.to_string());
+        Ok(())
+    }));
+    app_frame(&app.ui_ctx.clone().unwrap(), &mut app, false);
+    let _ = app.run("shortcuts.exportText", json!({}));
+    picker.answer_saved(&format!("{portal}/list"), Some(1));
+    settle(&mut app);
+    assert!(files.borrow().is_empty(), "nothing is written under a name the portal did not grant: {:?}", files.borrow());
+    let requests = picker.requests();
+    let [_, again] = requests.as_slice() else { panic!("the save panel opens again: {requests:?}") };
+    assert_eq!(again.file_name.as_deref(), Some("list.pdf"));
+    assert_eq!(again.directory.as_deref(), Some(std::path::Path::new(portal)));
+    assert_eq!(again.filters.iter().map(|f| f.extensions.join(",")).collect::<Vec<_>>(), ["pdf"]);
+    assert!(app.ui.status.contains("list.pdf"), "{}", app.ui.status);
+    picker.answer_saved(&format!("{portal}/list.pdf"), Some(0));
+    settle(&mut app);
+    assert_eq!(files.borrow().as_slice(), [format!("{portal}/list.pdf")]);
+    assert_eq!(picker.requests().len(), 2, "a granted name is written without asking again");
+}
+
 /// Keyboard Shortcuts' Import opens a shortcut set another app saved as text (`.kys`) in a review
 /// over the dialog when its file dialog answers; Cancel shows Keyboard Shortcuts again.
 #[test]

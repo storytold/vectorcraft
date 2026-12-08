@@ -1230,7 +1230,10 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
         }
         other => return other,
     };
-    hide_in_reply(app, &mut reply, &req.params, before);
+    // `agent.folders` names the request's own roots, which it may use whole.
+    if method != "agent.folders" {
+        hide_in_reply(app, &mut reply, &req.params, before);
+    }
     Reply::Done(reply)
 }
 
@@ -1479,6 +1482,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         }
         "engine.commands" => ok(all_commands(app)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
+        // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => {
+            if !p.is_null() && !p.as_object().is_some_and(|fields| fields.is_empty()) {
+                return err("`agent.folders` takes no parameters");
+            }
+            ok(crate::agents::folders(vectorcraft_engine::file_access::current().as_deref()))
+        }
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's
@@ -1521,12 +1532,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
             // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
-            if crate::prefs_dialog::is_open(app) && (p["dialog"] == "preferences" || (top && dialogs.with(|host| host.stack().is_empty()))) {
+            if crate::prefs_dialog::is_open(app)
+                && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
+            {
                 return wrap(preferences_method(app, method, p));
             }
             // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
             // request that names them, or the top dialog while no hosted dialog is open.
-            let hosted_open = dialogs.with(|host| !host.stack().is_empty());
+            let hosted_open = dialogs.with(|host| !craft::automation::dialogs::open_ids(host).is_empty());
             if let Some(r) = crate::dialogs::simplify_slider::dialog_method(app, method, p, hosted_open) {
                 return wrap(r);
             }
@@ -1534,6 +1547,17 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut params = if p.is_object() { p.clone() } else { json!({}) };
             if params.get("dialog").is_none_or(Value::is_null) {
                 params["dialog"] = json!("top");
+            }
+            // A confirm or cancel, and a set with an `action` that answers, are refused while a dialog over the one named
+            // closes with the app's accepted answer: a cancel would close that dialog with Cancel instead. The refusal
+            // comes before the ScriptUI dialog and Find and Replace, which answer without the framework's method.
+            let answers = method != "ui.dialog.set" || matches!(params.get("action").and_then(Value::as_str), Some("confirm" | "cancel"));
+            if answers
+                && dialogs.with(|host| {
+                    craft::automation::dialogs::dialog_id(host, &params).is_ok_and(|id| craft::automation::dialogs::closing_over(host, id))
+                })
+            {
+                return err("a dialog over it closes with the app's accepted answer at the next pass");
             }
             // Save PDF's Custom… options are the app's, not the dialog's settings.
             if method == "ui.dialog.set"
@@ -1568,11 +1592,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     return Some(wrap(Err(reason)));
                 }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
+                // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
                     && params["dialog"] == "top"
-                    && let Some(top) = host.open_dialogs().last()
+                    && let Some(top) = craft::automation::dialogs::open_ids(host).last()
                 {
-                    params["dialog"] = json!(top.id.value().to_string());
+                    params["dialog"] = json!(top.value().to_string());
                 }
                 if method == "ui.dialog.set"
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
@@ -1843,13 +1868,7 @@ pub(crate) struct RotateViewPress {
 
 /// Rotate View belongs to the canvas, not the engine's placeholder tool. Keep its press view
 /// across requests so document-coordinate drags do not move again as the view turns underneath.
-fn rotate_view_pointer(
-    app: &mut VectorcraftApp,
-    kind: PointerKind,
-    position: vectorcraft_geom::Point,
-    screen: bool,
-    shift: bool,
-) -> Result<(), String> {
+fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: craft_geom::Point, screen: bool, shift: bool) -> Result<(), String> {
     let window = app.session.active().zip(crate::doc_windows::current(app)).map(|(d, w)| (d.uid, w.1)).ok_or("no document")?;
     let document_resets = app.session.tool_resets();
     let stored = if kind == PointerKind::Down { None } else { app.control_rotate_press };
@@ -1969,7 +1988,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     for ((e, backquote), (kind, x, y, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
         if rotating {
-            if let Err(e) = rotate_view_pointer(app, kind, vectorcraft_geom::Point::new(x, y), screen, mods.shift) {
+            if let Err(e) = rotate_view_pointer(app, kind, craft_geom::Point::new(x, y), screen, mods.shift) {
                 return err(e);
             }
             continue;
@@ -1980,7 +1999,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                 None => return err("no canvas yet"),
             }
         } else {
-            vectorcraft_geom::Point::new(x, y)
+            craft_geom::Point::new(x, y)
         };
         // A tilt given in screen axes leans the same way on the page as on the screen.
         let pen = PointerEvent::json_pen(e).map(|q| match &canvas {
@@ -2012,7 +2031,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
 /// artboards share one coordinate space: its document has one page, 0.
 fn document_map(app: &VectorcraftApp) -> impl Fn(usize, egui::Pos2) -> Option<egui::Pos2> + use<> {
     let canvas = app.canvas_view();
-    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(vectorcraft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
+    move |page, at| canvas.filter(|_| page == 0).map(|view| view.to_screen(craft_geom::Point::new(f64::from(at.x), f64::from(at.y))))
 }
 
 /// The params of an input method in the window host's spelling: `cmd`, which agents still send, is

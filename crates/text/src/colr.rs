@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use skrifa::color::{Brush, ColorGlyph, ColorGlyphCollection, ColorPainter, ColorPalettes, ColorStop, CompositeMode, Extend, Transform};
 use skrifa::instance::{LocationRef, Size};
@@ -14,7 +15,6 @@ use skrifa::raw::types::BoundingBox;
 use skrifa::{GlyphId, MetadataProvider};
 use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, FillLayer, ImageBlob, Node, NodeId, NodeKind};
-use vectorcraft_geom::PathData;
 use vello_cpu::peniko;
 
 use crate::GlyphImage;

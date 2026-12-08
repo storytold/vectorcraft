@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Knockout, Node, OpacityMask};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_pdf::{PdfOptions, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 

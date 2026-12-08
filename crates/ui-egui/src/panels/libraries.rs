@@ -639,6 +639,7 @@ impl<'a> View<'a> {
                         params: json!({ "color": color }),
                         rows: None,
                         library: Some((library.clone(), item)),
+                        source: None,
                     }
                 }
                 ItemKind::Graphic => PanelDrag::LibraryGraphic { library: library.clone(), item },
