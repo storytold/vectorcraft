@@ -352,8 +352,7 @@ fn target_with(app: &VectorcraftApp, mixed: bool) -> Target {
         }
         Paint::Gradient(g) => {
             let i = app.session.shown_stop().unwrap_or(0).min(g.gradient.stops.len().saturating_sub(1));
-            let (color, tint) = g.gradient.stops.get(i).map_or((Color::BLACK, None), |s| (s.color, Tint::of(app, s.swatch.as_deref(), s.tint)));
-            Target::Stop { paint: p.clone(), index: i, color, tint }
+            Target::stop(app, p.clone(), i)
         }
         Paint::Solid { color, swatch, tint } => Target::Paint(Some(*color), Tint::of(app, swatch.as_deref(), *tint)),
         _ => Target::Paint(None, None),
@@ -461,11 +460,22 @@ fn recolor(app: &mut VectorcraftApp, tgt: &Target, invert: bool, behind: bool) {
     }
 }
 
-/// Run the panel's edits, Tint row, None, recolour clicks and proxy events on the document. The
-/// gradient stop popover, which embeds the panel, hands its output here too.
-pub(crate) fn apply_output(app: &mut VectorcraftApp, out: &ColorPanelOutput) {
-    let tgt = target_now(app);
-    apply_with(app, &tgt, PanelTarget::Foreground, out);
+/// Run the output of the Color panel that the gradient stop popover embeds on `tgt`, the stop or point the popover
+/// edits ([`Target::stop`]). With several objects selected whose gradients differ, the active proxy shows "?", and
+/// [`target_now`] then names no stop: the edit would paint every object with a solid color.
+pub(crate) fn apply_output(app: &mut VectorcraftApp, tgt: &Target, out: &ColorPanelOutput) {
+    apply_with(app, tgt, PanelTarget::Foreground, out);
+}
+
+impl Target {
+    /// Stop `index` of gradient `paint`, with the global swatch it is a tint of.
+    pub(crate) fn stop(app: &VectorcraftApp, paint: Paint, index: usize) -> Self {
+        let (color, tint) = match &paint {
+            Paint::Gradient(g) => g.gradient.stops.get(index).map_or((Color::BLACK, None), |s| (s.color, Tint::of(app, s.swatch.as_deref(), s.tint))),
+            _ => (Color::BLACK, None),
+        };
+        Target::Stop { paint, index, color, tint }
+    }
 }
 
 /// [`target`] with the "?" state of [`mixed_now`], for callers without the panel's pass.

@@ -260,6 +260,14 @@ impl Target {
             Target::Point(_, p, _) => p.spread,
         }
     }
+
+    /// The stop or point as what the embedded Color panel edits and shows.
+    fn panel_target(&self, app: &VectorcraftApp) -> crate::panels::color::Target {
+        match self {
+            Target::Stop(paint, i) => crate::panels::color::Target::stop(app, Paint::Gradient(paint.clone()), *i),
+            Target::Point(_, p, i) => crate::panels::color::Target::Point { index: *i, color: p.color },
+        }
+    }
 }
 
 fn selected(app: &VectorcraftApp) -> Option<Target> {
@@ -651,7 +659,7 @@ fn place(app: &VectorcraftApp, ctx: &egui::Context, anchor: Anchor) -> egui::Rec
 /// `target`'s values, the document's swatches with the one `picked` for it selected, and what the Color panel shows,
 /// for the popover's body.
 fn feed(app: &VectorcraftApp, target: &Target, picked: Option<&PickedSwatch>) -> Feed {
-    let shown = crate::panels::color::shown(app, &crate::panels::color::target_now(app));
+    let shown = crate::panels::color::shown(app, &target.panel_target(app));
     let (swatches, selected_swatch) = swatch_colors(app, target, picked);
     Feed {
         point: matches!(target, Target::Point(..)),
@@ -828,13 +836,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         });
     }
+    // The panel edits the popover's stop or point as it is after the edits before it, never the active proxy's paint.
     for output in &filed.panels {
-        // PLAN: assumed `panels::color::apply_output(app, &ColorPanelOutput)` (color-w9's decision).
-        crate::panels::color::apply_output(app, output);
+        let Some(target) = selected(app) else { break };
+        crate::panels::color::apply_output(app, &target.panel_target(app), output);
     }
-    if let Some(mode) = filed.mode {
-        let target = crate::panels::color::target_now(app);
-        crate::panels::color::set_mode(app, &target, mode);
+    if let Some(mode) = filed.mode
+        && let Some(target) = selected(app)
+    {
+        crate::panels::color::set_mode(app, &target.panel_target(app), mode);
     }
     if filed.eyedropper {
         dialogs.with(|host| host.cancel_by_id(ctx, id));
@@ -915,6 +925,7 @@ mod tests {
     use craft::behavior::{EditEvent, GestureId, Mixed};
     use std::cell::RefCell;
     use std::rc::Rc;
+    use vectorcraft_color::GradientKind;
 
     use craft::color_ui::ui::PanelTarget;
     use craft::ui::runtime::access::Role;
@@ -1877,7 +1888,8 @@ mod tests {
             let mut filed = Filed::default();
             body(ui, &feed, &mut tab, &mut panel, &mut filed);
             for output in &filed.panels {
-                crate::panels::color::apply_output(&mut app, output);
+                let Some(target) = selected(&app).map(|t| t.panel_target(&app)) else { break };
+                crate::panels::color::apply_output(&mut app, &target, output);
             }
         });
         fx.room(vec2(320.0, 640.0)).settle();
@@ -1957,5 +1969,105 @@ mod tests {
         let Color::Cmyk { k, .. } = color else { panic!("the stop keeps its CMYK model: {color:?}") };
         assert!(k < 0.5, "the drag lightened the black stop: {color:?}");
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+    }
+
+    /// The fill of each object in the selection.
+    fn fills(app: &VectorcraftApp) -> Vec<Paint> {
+        let st = app.session.active().unwrap();
+        st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().appearance.paint_at(None, true).unwrap().clone()).collect()
+    }
+
+    /// Drags the popover's Black slider most of the way down, lightening the color it edits.
+    fn drag_black(panel: &mut crate::tests::panel_harness::Panel) {
+        let black = panel.rect_role("Black", craft::ui::contract::Role::SLIDER);
+        let along = |f: f32| egui::pos2(black.left() + f * black.width(), black.center().y);
+        panel.drag_between(along(0.95), along(0.05), Modifiers::NONE);
+        panel.frame();
+    }
+
+    /// With two objects whose freeform gradients differ selected (the proxy shows "?"), a color dragged in the popover
+    /// of the selected point recolors that point on each object: both keep their freeform gradients, in one undo step.
+    #[test]
+    fn a_point_color_on_two_different_freeform_gradients_keeps_both_gradients() {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let first = app.session.active().unwrap().selection.objects[0];
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [150, 150], "color": "#0000ff"})).unwrap();
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+        app.run("paint.freeform.addPoint", json!({"at": [250, 180], "color": "#ff0000"})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        let before = fills(&app);
+        assert_ne!(before[0], before[1], "the two gradients differ");
+        let point = |paint: &Paint| match paint {
+            Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => shown_points(g).points[0],
+            other => panic!("a freeform gradient, not {other:?}"),
+        };
+        let mut panel = gradient_panel(app);
+        panel.click("Edit the point");
+        panel.frame();
+        assert!(is_open(&panel.app()), "the point's popover opened");
+        let undo = panel.app().session.active().unwrap().history.undo.len();
+        drag_black(&mut panel);
+        let after = fills(&panel.app());
+        for (was, now) in before.iter().zip(&after) {
+            let (was, now) = (point(was), point(now));
+            assert_ne!(now.color, was.color, "the point took the dragged color");
+            assert_eq!(now.at, was.at, "the point stays where it was");
+        }
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo + 1, "the drag is one undo step");
+    }
+
+    /// With two objects whose linear gradients differ selected, a color dragged in the popover of the selected stop
+    /// recolors the stop and leaves both objects with linear gradients, not a solid fill.
+    #[test]
+    fn a_stop_color_on_two_different_gradients_keeps_them_gradients() {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#000000"}, {"offset": 1, "color": "#0000ff"}]);
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let before = fills(&app);
+        assert_ne!(before[0], before[1], "the two gradients differ");
+        let mut panel = gradient_panel(app);
+        panel.double_click("Color stop 2 of 3");
+        panel.frame();
+        assert!(is_open(&panel.app()), "the stop's popover opened");
+        drag_black(&mut panel);
+        for paint in fills(&panel.app()) {
+            let Paint::Gradient(g) = paint else { panic!("the object keeps a gradient fill: {paint:?}") };
+            assert_eq!(g.gradient.kind, GradientKind::Linear);
+            assert_ne!(g.gradient.stops[1].color.to_hex(), "#000000", "the stop took the dragged color");
+        }
+    }
+
+    /// With two objects whose linear gradients differ selected, a color mode picked in the popover converts the
+    /// selected stop to that mode and leaves both objects with linear gradients.
+    #[test]
+    fn a_color_mode_on_two_different_gradients_converts_the_stop() {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 60, "height": 100})).unwrap()["id"].clone();
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#000000"}]);
+        app.run("paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}})).unwrap();
+        app.run("select.set", json!({"ids": [first.0, second]})).unwrap();
+        let before = fills(&app);
+        assert_ne!(before[0], before[1], "the two gradients differ");
+        open_popover(&mut app);
+        let ctx = ctx(&app);
+        app.dialogs().unwrap().with(|host| {
+            host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.mode = Some(ColorPanelMode::GrayscaleSlider);
+        });
+        host::pump(&mut app, &ctx);
+        for paint in fills(&app) {
+            let Paint::Gradient(g) = paint else { panic!("the object keeps a gradient fill: {paint:?}") };
+            assert_eq!(g.gradient.kind, GradientKind::Linear);
+            assert!(matches!(g.gradient.stops[1].color, Color::Gray { .. }), "the stop is now gray: {:?}", g.gradient.stops[1].color);
+        }
     }
 }
