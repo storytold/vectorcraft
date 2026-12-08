@@ -13,7 +13,7 @@ use crate::placed_document::enter_layer;
 /// looks at every member of a smaller one.
 pub(crate) const MANY: usize = 64;
 
-/// The box of a member that no frame draws.
+/// The box of a member that [`Renderer::skipped`] always leaves out.
 const NOWHERE: Rect = Rect { x0: f64::INFINITY, y0: f64::INFINITY, x1: f64::NEG_INFINITY, y1: f64::NEG_INFINITY };
 
 /// The box of a member that every frame looks at.
@@ -114,6 +114,8 @@ impl Renderer {
         let mut all: Option<Rect> = None;
         let mut boxes = Vec::with_capacity(members.map_or(0, |_| children.len()));
         for c in children {
+            #[cfg(test)]
+            crate::node_checks::LOOKED_AT.set(crate::node_checks::LOOKED_AT.get() + 1);
             let mut b = None;
             if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                 let _mode = enter_layer(c);
@@ -135,7 +137,8 @@ impl Renderer {
     }
 
     /// Whether frame `f` looks at the member of a large group or layer with box `b`. A member out of
-    /// view counts as culled, as [`Self::skipped`] counts it.
+    /// view counts as culled, even one left out by its id ([`crate::node_checks::left_out`]), which
+    /// [`Self::skipped`] does not count.
     pub(super) fn looks_at(&mut self, f: &Frame, b: &Rect) -> bool {
         let in_view = f.in_view(*b);
         self.stats.culled += usize::from(!in_view && *b != NOWHERE);
