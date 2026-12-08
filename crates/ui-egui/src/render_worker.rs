@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use craft::platform::clock::monotonic_ms;
+use craft_geom::Affine;
 use vectorcraft_doc::Document;
 use vectorcraft_engine::file_access::ScopeHandle;
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Rendered, Renderer};
 
 use crate::CacheKey;
@@ -44,7 +44,8 @@ pub struct Done {
     /// The document rendered, and the options it was rendered with.
     pub doc: Arc<Document>,
     pub opts: RenderOptions,
-    pub img: Rendered,
+    /// The frame's pixels, a pixel a word ([`Renderer::render_words`]).
+    pub img: Rendered<Vec<u32>>,
     pub ms: f64,
     /// [`vectorcraft_render::FrameStats::moved`] of the frame.
     pub moved: usize,

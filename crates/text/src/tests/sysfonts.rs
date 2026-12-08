@@ -524,30 +524,25 @@ fn a_background_scan_serves_the_first_lookup() {
 /// for the scan of the installed fonts: a large library would hold the first frame past the
 /// first-frame watchdog, and the app would never show its window (#5483). Once the scan ends, the
 /// list has the installed fonts.
-#[cfg(unix)]
 #[test]
 fn the_menu_family_list_now_does_not_wait_for_the_scan() {
     let dir = font_dir("held-scan");
-    // A named pipe with a font's name: the scan opens it and waits there until something writes.
-    let pipe = dir.join("Held.ttf");
-    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+    // The scan calls this lister before it reads the folder, and the lister waits there until the
+    // test drops `release`, once the calls below have returned. A list that waited for the scan
+    // would then hold the installed fonts. The lister gives up after 10 s, so such a list fails
+    // the test instead of hanging it. Later scans find `release` dropped and don't wait.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hold: craft::font_catalog::Lister = Arc::new(move || {
+        let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+        Vec::new()
+    });
+    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs_and_lister(vec![dir], hold)));
     let generation = db.generation();
     db.scan_in_background();
-    // The scan can't end until the pipe is opened for writing, so a list that waited for it would
-    // hold the installed fonts. This thread lets the scan go on once the calls return, or after 10 s
-    // if they are still waiting, so that such a test fails instead of hanging.
-    let (returned, waiting) = std::sync::mpsc::channel::<()>();
-    let release = pipe.clone();
-    let guard = std::thread::spawn(move || {
-        let _ = waiting.recv_timeout(std::time::Duration::from_secs(10));
-        // The pipe is opened and closed with nothing written.
-        drop(std::fs::OpenOptions::new().write(true).open(&release).unwrap());
-    });
     let ready = db.installed_fonts_ready();
     let listed = db.menu_family_list_now();
-    drop(returned);
-    guard.join().unwrap();
+    drop(release);
     assert!(!ready && !has(&listed, FAMILY), "before the scan ends, only the fonts already loaded");
     // Waits for the scan.
     assert!(has(&db.menu_family_list(), FAMILY));
@@ -765,7 +760,9 @@ fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged() {
     use std::sync::Mutex;
     static FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let list = |files: Vec<String>| *FILES.lock().unwrap_or_else(|e| e.into_inner()) = files;
-    set_platform_font_files(|| FILES.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    assert!(crate::fontdb::uses_font_service(), "without a complete lister the scan asks the font service");
+    set_platform_font_files_complete(|| FILES.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    assert!(!crate::fontdb::uses_font_service(), "with a complete lister the scan does not also ask the font service");
     let file = service_font();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&file);
@@ -805,6 +802,7 @@ fn a_resource_fork_gives_up_its_font_files() {
 /// Office's fonts: a file with nothing in it but a resource fork holding the fonts, named
 /// without an extension. Only macOS keeps a resource fork in a file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn the_scan_reads_suitcase_fonts() {
     let dir = font_dir("suitcase");
@@ -1011,6 +1009,7 @@ fn a_search_reads_at_most_its_share_of_a_font_file() {
 /// A search reads a suitcase font only when its whole resource fork fits in the 8 MB a search reads
 /// of one file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_search_reads_a_suitcase_font_only_within_its_share() {
     use crate::fontdb::file_face_names_within;
@@ -1036,6 +1035,7 @@ fn a_search_reads_a_suitcase_font_only_within_its_share() {
 /// A suitcase font read for one search (Retype) is read no further than one byte past the limit,
 /// and the bytes read are counted.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_suitcase_font_read_for_a_search_counts_the_bytes_of_its_fork() {
     let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-unloaded-suitcase", std::process::id()));
@@ -1144,6 +1144,7 @@ fn thai_falls_back_to_a_font_made_for_thai() {
     let l = layout(db, &TextObject::point(kurbo::Point::ZERO, "Thai ภาษาไทย", st));
     let family = |g: &PositionedGlyph| db.face_by_id(g.font_id).map(|f| f.family.clone()).unwrap_or_default();
     let (latin, thai_glyphs) = l.glyphs.split_at(5);
+    assert_eq!(thai_glyphs.len(), "ภาษาไทย".chars().count(), "a glyph for each Thai letter");
     assert!(latin.iter().all(|g| family(g) == FALLBACK_FAMILY), "{:?}", latin.iter().map(family).collect::<Vec<_>>());
     let first = crate::fontdb::THAI_FAMILIES.iter().find(|f| thai_glyphs.iter().all(|g| family(g).eq_ignore_ascii_case(f)));
     assert!(first.is_some(), "Thai drawn in {:?}; {thai} is installed", thai_glyphs.iter().map(family).collect::<Vec<_>>());

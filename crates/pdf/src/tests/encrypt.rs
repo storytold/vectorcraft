@@ -1,9 +1,9 @@
 //! PDF security: password-protected files open only with a password, carry the permissions asked
 //! for, and refuse what a PDF standard forbids.
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::encrypt::protect;
 use crate::lab_spot::find;
@@ -193,8 +193,26 @@ fn the_same_file_and_passwords_get_fresh_keys_each_time() {
 
 #[test]
 fn the_file_key_is_seeded_from_the_os_random_source() {
-    // `RandomState` is no CSPRNG and its keys are fixed on the web: the seed must come from the OS.
-    let src = include_str!("../encrypt.rs");
-    assert!(!src.contains("RandomState"), "encrypt.rs seeds its keys from RandomState");
-    assert!(src.contains("getrandom::fill"), "encrypt.rs doesn't seed its keys from the OS random source");
+    // The OS bytes, the time and the file are the whole seed: equal inputs give equal streams, so
+    // no other source (such as `RandomState`, whose keys are fixed on the web) is mixed in, and
+    // other OS bytes alone give another stream. The exports set what the OS and the clock return.
+    use crate::encrypt::TEST_SEED_SOURCES;
+    let mut opts = PdfOptions::default();
+    opts.settings.compatibility = Compatibility::Pdf20;
+    let plain = export(&doc(), &opts).unwrap();
+    opts.settings.security = security("pw", "own");
+    let protect_with = |os: Result<[u8; 32], getrandom::Error>| {
+        TEST_SEED_SOURCES.with(|c| c.set(Some((os, 1_700_000_000))));
+        let out = protect(plain.clone(), &opts.settings);
+        TEST_SEED_SOURCES.with(|c| c.set(None));
+        out
+    };
+    let dict = |os: [u8; 32]| match protect_with(Ok(os)) {
+        Ok(bytes) => encrypt_dict(&bytes),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!(dict([7; 32]), dict([7; 32]));
+    assert_ne!(dict([7; 32]), dict([8; 32]));
+    // A failed OS read is an error, not a weaker seed.
+    assert!(protect_with(Err(getrandom::Error::UNSUPPORTED)).is_err());
 }

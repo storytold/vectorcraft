@@ -264,6 +264,21 @@ fn file_open_lists_only_the_extensions_it_opens_with_an_importer() {
     s.execute("plugin.remove", &json!({"id": "test.claimedonly"})).unwrap();
 }
 
+/// A text file opens as a document of its text even when an importer lists `.txt`: the importer
+/// reads it only when `importer` names it, and File › Open's filter for it leaves `.txt` out.
+#[test]
+fn text_files_open_as_text_unless_an_importer_is_named() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::importer("test.textclaim", r#"["txt","tcx"]"#, "{}"), RECT));
+    assert_eq!(open(&mut s, "notes.txt", b"words", json!({})).unwrap()["format"], "txt");
+    assert_eq!(open(&mut s, "notes.txt", b"words", json!({"importer": "plugin.test.textclaim"})).unwrap()["format"], "plugin.test.textclaim");
+    let filters: Vec<_> = fileio::open_filters().collect();
+    assert!(filters.contains(&("Test test.textclaim", &["tcx"][..])), "{filters:?}");
+    assert_eq!(filters[0].1.iter().filter(|e| **e == "txt").count(), 1, "All readable files lists .txt once");
+    assert!(!fileio::open_extensions().contains(&"txt"));
+    s.execute("plugin.remove", &json!({"id": "test.textclaim"})).unwrap();
+}
+
 /// Several importers list one extension: the one whose id sorts first opens the file, and
 /// `importer` picks another (by its format id or its id).
 #[test]
