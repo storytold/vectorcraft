@@ -124,6 +124,12 @@ pub(crate) struct Saves {
     /// Each save in place clears it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) hold_answers: bool,
+    /// Tests: the next save in place compares its file on a thread (the file's stamp changed at the
+    /// same length since the version the app recorded, whose digest is taken). When `hold_answers`
+    /// keeps a step that thread gave before the save looked, the thread's wake is awaited too.
+    /// Each save in place clears it.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) held_from_thread: bool,
     /// Tests: how many answers the app has taken from comparisons' threads. Each thread wakes the
     /// window once after it sends its answer, so [`wait_for_answers`] waits for that many wakes.
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -152,6 +158,8 @@ impl Saves {
             held: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             hold_answers: false,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            held_from_thread: false,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             answers: 0,
             watch: FileWatch::new(Wake::new(move || watched.wake())),
@@ -728,8 +736,17 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     #[cfg(test)]
     if compares && std::mem::take(&mut app.saves.hold_answers) && !matches!(step, SaveStep::Picking) {
         app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
-        // The step may be synchronous (an unchanged stamp, a different length, or StampOnly).
-        // The flow does not say whether a thread ran: a fast thread's wake is not awaited here.
+        // The step may be synchronous (an unchanged stamp, a different length, or StampOnly), or
+        // come from a comparison thread that answered before the flow looked. The flow does not
+        // say which, so the test says when the comparison runs on a thread: that thread wakes the
+        // window after its answer, and the wake is awaited.
+        if std::mem::take(&mut app.saves.held_from_thread) {
+            app.saves.answers += 1;
+        }
+    }
+    #[cfg(test)]
+    if compares {
+        app.saves.held_from_thread = false;
     }
     let then = app.saves.done.remove(&uid).and_then(|d| d.then);
     let done = SaveDone {
