@@ -13,9 +13,9 @@ use craft::ui::canvas_controls::path_runs;
 use craft::ui::contract::{Access, Bind, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _};
 use craft::ui::primitives::{DataWidth, PaintShape, StrokeColor, StrokeWidth};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
 use vectorcraft_doc::{Document, LiveCorners, LiveShape, NodeId, NodeKind, OrientedBox};
-use vectorcraft_geom::shapes::CornerKind as DocCornerKind;
 use vectorcraft_tools::{blendwidget, objects_on_path, pie, sidewidget, typewidget};
 
 use super::BodyKind;
@@ -43,7 +43,7 @@ fn data_color(rgb: [u8; 3]) -> DataColor {
 }
 
 /// A document point in the framework's geometry.
-fn doc_point(p: vectorcraft_geom::Point) -> Point {
+fn doc_point(p: craft_geom::Point) -> Point {
     Point::new(p.x, p.y)
 }
 
@@ -172,9 +172,9 @@ pub(super) fn corner_hover(
     app: &VectorcraftApp,
     tool: &str,
     zoom: f64,
-    at: Option<vectorcraft_geom::Point>,
+    at: Option<craft_geom::Point>,
     button_down: bool,
-) -> Option<(DataColor, vectorcraft_geom::BezPath)> {
+) -> Option<(DataColor, craft_geom::BezPath)> {
     if button_down || app.session.tool_busy() {
         return None;
     }
@@ -299,11 +299,11 @@ struct Mark {
 }
 
 impl Mark {
-    fn new(form: Form, filling: Filling, at: vectorcraft_geom::Point, radius: f32, color: DataColor) -> Self {
+    fn new(form: Form, filling: Filling, at: craft_geom::Point, radius: f32, color: DataColor) -> Self {
         Mark { form, filling, at: doc_point(at), join: None, color, radius }
     }
 
-    fn joined(mut self, to: vectorcraft_geom::Point) -> Self {
+    fn joined(mut self, to: craft_geom::Point) -> Self {
         self.join = Some(doc_point(to));
         self
     }
@@ -357,7 +357,7 @@ impl ShapeWidgets {
         }
         if matches!(tool, "selection" | "blend") {
             // The screen's up in the document, with the view turned by `rotation`.
-            let up = vectorcraft_geom::Vec2::new(-rotation.sin(), -rotation.cos());
+            let up = craft_geom::Vec2::new(-rotation.sin(), -rotation.cos());
             for w in blendwidget::BlendWidget::of(&st.doc, &st.selection, zoom, up) {
                 let filling = if w.control == blendwidget::BlendControl::Easing { Filling::Layer } else { Filling::Hollow };
                 marks.push(Mark::new(Form::Disc, filling, w.at, blendwidget::RADIUS_PX, layer(w.id)).joined(w.on));
@@ -458,12 +458,12 @@ impl Component for ShapeWidgets {
 pub struct CornerHover {
     #[common]
     common: Common,
-    cut: vectorcraft_geom::BezPath,
+    cut: craft_geom::BezPath,
     color: DataColor,
 }
 
 impl CornerHover {
-    fn new(cut: vectorcraft_geom::BezPath, color: DataColor) -> Self {
+    fn new(cut: craft_geom::BezPath, color: DataColor) -> Self {
         CornerHover { common: Common::new(), cut, color }.label("Corner highlight")
     }
 }

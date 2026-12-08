@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use craft_geom::kurbo::Shape;
+use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{PathTouchOptions, leaves_at, touched_by_path};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
-use vectorcraft_geom::kurbo::Shape;
-use vectorcraft_geom::{BezPath, Point};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -31,6 +31,7 @@ pub const IGNORE_FILL_AREAS: &str = "ignoreFillAreas";
 #[derive(Default)]
 pub struct SelectByPathTool {
     points: Vec<Point>,
+    last_pos: Option<Point>,
     active: bool,
     dragged: bool,
     ignore_fill_areas: bool,
@@ -44,13 +45,14 @@ pub struct SelectByPathTool {
 
 impl SelectByPathTool {
     fn touch_options(cx: &ToolContext, ignore_fills: bool) -> PathTouchOptions {
-        PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ignore_fills }
+        PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ignore_fills, type_path_only: cx.type_path_only }
     }
 
     fn clear_drag(&mut self) {
         self.active = false;
         self.dragged = false;
         self.active_ignore_fills = false;
+        self.last_pos = None;
         self.points.clear();
         self.live_ids.clear();
         self.live_alt_only = false;
@@ -92,6 +94,7 @@ impl Tool for SelectByPathTool {
             PointerKind::Down => {
                 self.clear_drag();
                 self.points.push(ev.pos);
+                self.last_pos = Some(ev.pos);
                 self.active = true;
                 self.active_ignore_fills = self.ignore_fill_areas || cx.path_only;
                 self.live_alt_only = ev.mods.alt && !ev.mods.shift;
@@ -103,13 +106,13 @@ impl Tool for SelectByPathTool {
                 if !self.dragged && self.points.first().is_some_and(|&start| start.distance(ev.pos) >= cx.tol(2.0)) {
                     self.dragged = true;
                 }
-                let prev = self.points.last().copied();
-                let mut pushed = false;
-                if self.points.len() < MAX_POINTS
-                    && (prev.is_none_or(|last| last.distance(ev.pos) >= cx.tol(1.0)) || (!was_dragged && self.dragged && prev != Some(ev.pos)))
-                {
-                    self.points.push(ev.pos);
-                    pushed = true;
+                let prev = self.last_pos;
+                let stepped = prev.is_none_or(|last| last.distance(ev.pos) >= cx.tol(1.0)) || (!was_dragged && self.dragged && prev != Some(ev.pos));
+                if stepped {
+                    if self.points.len() < MAX_POINTS {
+                        self.points.push(ev.pos);
+                    }
+                    self.last_pos = Some(ev.pos);
                 }
                 if !self.dragged {
                     self.live_alt_only = alt_only;
@@ -119,15 +122,27 @@ impl Tool for SelectByPathTool {
                     alt_only && self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)).ne(self.live_alt_ids.iter().copied());
                 let mut changed = alt_only != self.live_alt_only || alt_stale || !was_dragged;
                 self.live_alt_only = alt_only;
+                let opt = Self::touch_options(cx, self.active_ignore_fills);
                 if !was_dragged {
-                    for id in touched_by_path(cx.doc, &self.points, Self::touch_options(cx, self.active_ignore_fills)) {
+                    for id in touched_by_path(cx.doc, &self.points, opt) {
                         if !self.live_ids.contains(&id) {
                             self.live_ids.push(id);
                             changed = true;
                         }
                     }
-                } else if pushed && let Some(prev) = prev {
-                    for id in touched_by_path(cx.doc, &[prev, ev.pos], Self::touch_options(cx, self.active_ignore_fills)) {
+                    if self.points.len() == MAX_POINTS
+                        && stepped
+                        && let Some(prev) = prev
+                    {
+                        for id in touched_by_path(cx.doc, &[prev, ev.pos], opt) {
+                            if !self.live_ids.contains(&id) {
+                                self.live_ids.push(id);
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if stepped && let Some(prev) = prev {
+                    for id in touched_by_path(cx.doc, &[prev, ev.pos], opt) {
                         if !self.live_ids.contains(&id) {
                             self.live_ids.push(id);
                             changed = true;
@@ -142,7 +157,9 @@ impl Tool for SelectByPathTool {
             PointerKind::Up if self.active => {
                 let dragged = self.dragged;
                 let ignore_fills = self.active_ignore_fills;
+                let last_pos = self.last_pos;
                 let points = std::mem::take(&mut self.points);
+                let mut live_ids = std::mem::take(&mut self.live_ids);
                 self.clear_drag();
                 let Some(&start) = points.first() else {
                     return Vec::new();
@@ -157,11 +174,25 @@ impl Tool for SelectByPathTool {
                     let hit = leaves_at(cx.doc, ev.pos, opt).into_iter().next().map(|h| h.leaf);
                     return selection_action(cx, hit.into_iter().collect(), ev.mods);
                 }
-                let mut path = points;
-                if path.len() < MAX_POINTS && path.last().is_none_or(|&last| last != ev.pos) {
-                    path.push(ev.pos);
-                }
-                let ids = touched_by_path(cx.doc, &path, Self::touch_options(cx, ignore_fills));
+                let opt = Self::touch_options(cx, ignore_fills);
+                let ids = if dragged {
+                    if let Some(prev) = last_pos
+                        && prev != ev.pos
+                    {
+                        for id in touched_by_path(cx.doc, &[prev, ev.pos], opt) {
+                            if !live_ids.contains(&id) {
+                                live_ids.push(id);
+                            }
+                        }
+                    }
+                    live_ids
+                } else {
+                    let mut path = points;
+                    if path.len() < MAX_POINTS && path.last().is_none_or(|&last| last != ev.pos) {
+                        path.push(ev.pos);
+                    }
+                    touched_by_path(cx.doc, &path, opt)
+                };
                 selection_action(cx, ids, ev.mods)
             }
             _ => Vec::new(),
@@ -199,7 +230,7 @@ impl Tool for SelectByPathTool {
             out.push(Overlay::Outlines { paths: self.live_outlines.clone(), color: TRAIL_COLOR, revision: self.live_revision });
         }
         if self.points.len() >= 2 {
-            out.push(Overlay::DashedPath { path: open_path(&self.points), color: TRAIL_COLOR, width: 2.25, dash: 12.0, gap: 6.0 });
+            out.push(Overlay::Path { path: open_path(&self.points), color: TRAIL_COLOR, width: 2.25, dashed: true });
         }
         out
     }
@@ -311,8 +342,8 @@ mod tests {
     use super::*;
     use crate::PaintDefaults;
     use crate::testutil::{cx, doc_with_rect};
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::{Appearance, Node, Selection};
-    use vectorcraft_geom::{Rect, shapes};
 
     fn ev(kind: PointerKind, x: f64, y: f64, mods: Mods) -> PointerEvent {
         PointerEvent { kind, pos: Point::new(x, y), mods, backquote: false, pressure: 1.0, pen: None }
@@ -338,8 +369,8 @@ mod tests {
             tool.overlays(&c).as_slice(),
             [
                 Overlay::Outlines { paths, .. },
-                Overlay::DashedPath { width, dash, gap, .. },
-            ] if paths.len() == 1 && (*width - 2.25).abs() < f32::EPSILON && *dash > 8.0 && *gap > 4.0
+                Overlay::Path { width, dashed: true, .. },
+            ] if paths.len() == 1 && (*width - 2.25).abs() < f32::EPSILON
         ));
         let actions = tool.pointer(&c, &ev(PointerKind::Up, 300.0, 150.0, Mods::default()));
         assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0, b.0] }))]);
@@ -426,7 +457,10 @@ mod tests {
         // Drag staying inside the filled interior does not preview or select `a`.
         tool.pointer(&c, &ev(PointerKind::Down, 120.0, 120.0, Mods::default()));
         tool.pointer(&c, &ev(PointerKind::Drag, 180.0, 180.0, Mods::default()));
-        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::DashedPath { .. }]), "live preview must omit outlines for ignored fill interiors");
+        assert!(
+            matches!(tool.overlays(&c).as_slice(), [Overlay::Path { dashed: true, .. }]),
+            "live preview must omit outlines for ignored fill interiors"
+        );
         let actions = tool.pointer(&c, &ev(PointerKind::Up, 180.0, 180.0, Mods::default()));
         assert_eq!(actions, vec![Action::Exec("select.none".into(), json!({}))]);
 
@@ -441,15 +475,59 @@ mod tests {
         let hit = tool.pointer(&c, &ev(PointerKind::Up, 120.0, 150.0, Mods::default()));
         assert_eq!(hit, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0] }))]);
 
-        // Changing ignoreFillAreas mid-drag keeps the press-time fill policy consistent through release.
+        // Changing ignoreFillAreas mid-drag keeps the press-time fill policy consistent through further drag updates and release.
         tool.set_option(IGNORE_FILL_AREAS, &json!(false));
         tool.pointer(&c, &ev(PointerKind::Down, 120.0, 120.0, Mods::default()));
-        tool.pointer(&c, &ev(PointerKind::Drag, 180.0, 180.0, Mods::default()));
-        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::DashedPath { .. }] if paths.len() == 1));
+        tool.pointer(&c, &ev(PointerKind::Drag, 160.0, 160.0, Mods::default()));
+        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::Path { dashed: true, .. }] if paths.len() == 1));
         tool.set_option(IGNORE_FILL_AREAS, &json!(true));
-        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::DashedPath { .. }] if paths.len() == 1));
+        tool.pointer(&c, &ev(PointerKind::Drag, 180.0, 180.0, Mods::default()));
+        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::Path { dashed: true, .. }] if paths.len() == 1));
         let release = tool.pointer(&c, &ev(PointerKind::Up, 180.0, 180.0, Mods::default()));
         assert_eq!(release, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0] }))]);
+
+        // A drag started with ignoreFillAreas=false still hits a second filled object reached after toggling the option mid-drag.
+        let (mut d2, a2) = doc_with_rect();
+        let layer = d2.layers[0].id;
+        let b2 = d2.alloc_id();
+        d2.insert(Some(layer), 99, Node::path(b2, shapes::rectangle(Rect::new(220.0, 100.0, 320.0, 200.0)), Appearance::default_art())).unwrap();
+        let c2 = cx(&d2, &s, &p);
+        tool.set_option(IGNORE_FILL_AREAS, &json!(false));
+        tool.pointer(&c2, &ev(PointerKind::Down, 240.0, 150.0, Mods::default()));
+        tool.set_option(IGNORE_FILL_AREAS, &json!(true));
+        tool.pointer(&c2, &ev(PointerKind::Drag, 280.0, 150.0, Mods::default()));
+        assert!(matches!(tool.overlays(&c2).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::Path { dashed: true, .. }] if paths.len() == 1));
+        let release2 = tool.pointer(&c2, &ev(PointerKind::Up, 280.0, 150.0, Mods::default()));
+        assert_eq!(release2, vec![Action::Exec("select.set".into(), json!({ "ids": [b2.0] }))]);
+        assert_ne!(a2, b2);
+    }
+
+    #[test]
+    fn drag_keeps_selecting_past_max_points() {
+        let (mut d, a) = doc_with_rect(); // Rect at 100..200 x 100..200
+        let layer = d.layers[0].id;
+        let b = d.alloc_id();
+        d.insert(Some(layer), 99, Node::path(b, shapes::rectangle(Rect::new(260.0, 100.0, 360.0, 200.0)), Appearance::default_art())).unwrap();
+
+        let p = PaintDefaults::default();
+        let s = Selection::default();
+        let c = cx(&d, &s, &p);
+        let mut tool = SelectByPathTool::default();
+
+        tool.pointer(&c, &ev(PointerKind::Down, 50.0, 150.0, Mods::default()));
+        tool.pointer(&c, &ev(PointerKind::Drag, 150.0, 150.0, Mods::default()));
+        // Fill the recorded trail up to MAX_POINTS while staying in empty space at (220, 150).
+        while tool.points.len() < MAX_POINTS {
+            tool.points.push(Point::new(220.0, 150.0));
+        }
+        tool.last_pos = Some(Point::new(220.0, 150.0));
+
+        // Dragging further across `b` still highlights and selects `b` without growing `points` past MAX_POINTS.
+        tool.pointer(&c, &ev(PointerKind::Drag, 280.0, 150.0, Mods::default()));
+        assert_eq!(tool.points.len(), MAX_POINTS);
+        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::Path { dashed: true, .. }] if paths.len() == 2));
+        let actions = tool.pointer(&c, &ev(PointerKind::Up, 320.0, 150.0, Mods::default()));
+        assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({ "ids": [a.0, b.0] }))]);
     }
 
     #[test]
@@ -476,7 +554,7 @@ mod tests {
         tool.pointer(&c, &ev(PointerKind::Drag, 201.0, 150.0, Mods::default()));
         assert!(tool.overlays(&c).is_empty());
         tool.pointer(&c, &ev(PointerKind::Drag, 202.0, 150.0, Mods::default()));
-        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::DashedPath { .. }] if paths.len() == 2));
+        assert!(matches!(tool.overlays(&c).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::Path { dashed: true, .. }] if paths.len() == 2));
         tool.key(&c, ToolKey::Escape, Mods::default());
 
         // Alt drag across selected `bottom`, then external selection clear removes the stale Alt preview immediately.
@@ -485,16 +563,18 @@ mod tests {
         let c_sel = cx(&d, &s, &p);
         tool.pointer(&c_sel, &ev(PointerKind::Down, 50.0, 150.0, alt));
         tool.pointer(&c_sel, &ev(PointerKind::Drag, 150.0, 150.0, alt));
-        assert!(matches!(tool.overlays(&c_sel).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::DashedPath { .. }] if paths.len() == 1));
+        assert!(
+            matches!(tool.overlays(&c_sel).as_slice(), [Overlay::Outlines { paths, .. }, Overlay::Path { dashed: true, .. }] if paths.len() == 1)
+        );
         s.clear();
         let c_empty = cx(&d, &s, &p);
         assert!(
-            matches!(tool.overlays(&c_empty).as_slice(), [Overlay::DashedPath { .. }]),
+            matches!(tool.overlays(&c_empty).as_slice(), [Overlay::Path { dashed: true, .. }]),
             "Alt preview must drop outlines immediately when selection is cleared externally"
         );
         // A subsequent drag sample with no new hit keeps outlines cleared too.
         tool.pointer(&c_empty, &ev(PointerKind::Drag, 160.0, 150.0, alt));
-        assert!(matches!(tool.overlays(&c_empty).as_slice(), [Overlay::DashedPath { .. }]));
+        assert!(matches!(tool.overlays(&c_empty).as_slice(), [Overlay::Path { dashed: true, .. }]));
         assert!(tool.pointer(&c_empty, &ev(PointerKind::Up, 160.0, 150.0, alt)).is_empty());
     }
 }

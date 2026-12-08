@@ -70,7 +70,7 @@ pub(super) enum KeptImage {
 pub(crate) struct ShadowEntry {
     pub(super) node: Drawn,
     pub(super) linear: [u64; 4],
-    pub(super) anchor: vectorcraft_geom::Point,
+    pub(super) anchor: craft_geom::Point,
     /// Pixel offset of the raster's top-left from the anchor's view position.
     pub(super) rel: (f64, f64),
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,

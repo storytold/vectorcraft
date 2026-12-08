@@ -7,9 +7,9 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use vectorcraft_geom::hit::{fill_contains, stroke_contains};
-use vectorcraft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
-use vectorcraft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
+use craft_geom::hit::{fill_contains, stroke_contains};
+use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
+use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
@@ -623,7 +623,7 @@ fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
-            children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, effects_reach(symbols, c)))
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, effects_reach(symbols, c)))
         }
         _ => None,
     }
@@ -1315,7 +1315,7 @@ thread_local! {
 /// When the boxes kept are full, a new box replaces as many others as it needs room for, so the
 /// pointer moving over more clip groups than fit still finds most of their boxes.
 pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     CLIP_REGION.get()?;
     if !has_effects(clip) {
         return None;
@@ -1356,10 +1356,10 @@ fn clip_areas(clip: &Node) -> Vec<(BezPath, FillRule)> {
 
 /// The regions `clip` clips to by its plain shapes ([`Node::clip_shapes`]), without its live
 /// effects. Text counts by its frame: glyph outlines need the font engine, above this crate.
-pub fn clip_regions(clip: &Node) -> Vec<(vectorcraft_geom::BezPath, vectorcraft_geom::FillRule)> {
+pub fn clip_regions(clip: &Node) -> Vec<(craft_geom::BezPath, craft_geom::FillRule)> {
     let frame = |n: &Node| {
         let b = n.geometric_bounds()?;
-        Some(Node::path(n.id, vectorcraft_geom::shapes::rectangle(b), Default::default()))
+        Some(Node::path(n.id, craft_geom::shapes::rectangle(b), Default::default()))
     };
     clip.clip_shapes(Some(&frame))
 }
@@ -1400,12 +1400,12 @@ fn may_reach(parent: &Node, i: usize, c: &Node, opt: HitOptions, editable_only: 
 /// is at least as large, so the same objects are hit. It also holds the art that the geometry
 /// effects in `c` draw ([`drawn_reach`]), wherever they move it.
 ///
-/// [`PathData::control_bounds`]: vectorcraft_geom::PathData::control_bounds
+/// [`PathData::control_bounds`]: craft_geom::PathData::control_bounds
 fn cull_reach(c: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     let control = match &c.kind {
         NodeKind::Path { path, .. } => path.control_bounds(),
         NodeKind::Compound { children, .. } if children.iter().all(|m| m.path_data().is_some()) => {
-            children.iter().filter_map(|m| m.path_data().and_then(vectorcraft_geom::PathData::control_bounds)).reduce(|a, b| a.union(b))
+            children.iter().filter_map(|m| m.path_data().and_then(craft_geom::PathData::control_bounds)).reduce(|a, b| a.union(b))
         }
         _ => return drawn_reach(symbols, c, c.reach_bounds_with(symbols)),
     };
@@ -1417,9 +1417,9 @@ fn cull_reach(c: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
 /// path: those whose control points' box, grown by `tol`, holds `p` (edges included). A member
 /// outside that box is farther than `tol` from `p` and winds zero times round it, so this path's
 /// outline and fill answer a click as the whole compound path's do, without assembling it.
-fn compound_members_near(children: &[std::sync::Arc<Node>], p: Point, tol: f64) -> vectorcraft_geom::BezPath {
+fn compound_members_near(children: &[std::sync::Arc<Node>], p: Point, tol: f64) -> craft_geom::BezPath {
     let near = |b: Rect| b.x0 - tol <= p.x && p.x <= b.x1 + tol && b.y0 - tol <= p.y && p.y <= b.y1 + tol;
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     for pd in children.iter().filter_map(|m| m.path_data()) {
         if pd.control_bounds().is_some_and(near) {
             bp.extend(pd.to_bezpath());
@@ -1680,7 +1680,7 @@ fn hit_order<'a>(parent: &Node, children: &'a [std::sync::Arc<Node>], p: Point) 
 /// A click on the strokes of a path or compound path `n` along `bp`: what any visible stroke
 /// paints there (arrowheads, alignment, width profile, projecting caps, miter spikes), else its
 /// outline within the tolerance. Outline mode hits the outline only.
-fn hit_stroke(n: &Node, bp: &vectorcraft_geom::BezPath, rule: vectorcraft_geom::FillRule, p: Point, opt: HitOptions) -> Option<HitKind> {
+fn hit_stroke(n: &Node, bp: &craft_geom::BezPath, rule: craft_geom::FillRule, p: Point, opt: HitOptions) -> Option<HitKind> {
     if !opt.outline && n.appearance.stroke_hit(bp, rule, p, opt.tol) {
         return Some(HitKind::Stroke);
     }
@@ -1720,9 +1720,9 @@ fn near_path_body(path: &PathData, p: Point, radius: f64, decoration_reach: f64)
             {
                 continue;
             }
-            let seg = if sp.segment_is_line(i) { PathSeg::Line(vectorcraft_geom::kurbo::Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) };
+            let seg = if sp.segment_is_line(i) { PathSeg::Line(craft_geom::kurbo::Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) };
             if seg.nearest(p, 1e-9).distance_sq <= radius_sq {
-                if vectorcraft_geom::bez::has_length(&seg) {
+                if craft_geom::bez::has_length(&seg) {
                     return Some((true, near_decoration));
                 }
                 // A zero-length segment can still hit as an outline, though a painted stroke
@@ -1818,7 +1818,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
             // `stroke_contains`'s box check: the box of the members near `p` is smaller than the
             // whole path's, and its far edges would turn away points exactly `tol` away.)
             let near = compound_members_near(children, p, opt.tol);
-            if vectorcraft_geom::hit::distance_to_outline(&near, p) <= opt.tol {
+            if craft_geom::hit::distance_to_outline(&near, p) <= opt.tol {
                 return Some(HitKind::Outline);
             }
             if n.appearance.has_visible_fill() {
@@ -1891,7 +1891,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
             if opt.outline {
                 return stroke_contains(&m.lines().to_bezpath(), 0.0, opt.tol, p).then_some(HitKind::Outline);
             }
-            (!opt.path_only && fill_contains(&bp, vectorcraft_geom::FillRule::NonZero, p)).then_some(HitKind::Fill)
+            (!opt.path_only && fill_contains(&bp, craft_geom::FillRule::NonZero, p)).then_some(HitKind::Fill)
         }
         _ => None,
     }
@@ -1991,11 +1991,11 @@ fn own_effects_art(n: &Node, symbols: &SymbolBoxes, outline: bool) -> Option<Nod
 /// type on a path's path, drawn through `n`'s perspective projection if it has one.
 fn on_type_path(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
     use crate::TextKind;
-    use vectorcraft_geom::kurbo::ParamCurveNearest;
+    use craft_geom::kurbo::ParamCurveNearest;
     let h = n.projection();
     let project = |q: Point| h.as_ref().and_then(|h| h.apply(q)).unwrap_or(q);
     // A homography keeps straight lines straight: a baseline's ends are enough.
-    let near = |(a, b): (Point, Point)| vectorcraft_geom::Line::new(project(t.xf * a), project(t.xf * b)).nearest(p, 1e-9).distance_sq <= tol * tol;
+    let near = |(a, b): (Point, Point)| craft_geom::Line::new(project(t.xf * a), project(t.xf * b)).nearest(p, 1e-9).distance_sq <= tol * tol;
     if t.baselines().any(near) {
         return true;
     }
@@ -2013,7 +2013,7 @@ fn on_type_path(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
 /// rest of the frame is empty and takes no clicks (#7274). `None` when that is not known: other
 /// type, type in perspective, or area type not laid out yet, which are hit within their bounds.
 fn in_area_type_art(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> Option<bool> {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     let crate::TextKind::Area { frame } = &t.kind else { return None };
     if n.projection().is_some() {
         return None;
@@ -2075,7 +2075,7 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
 struct InstanceArt<'a> {
     art: Node,
     map: Option<crate::NineSliceMap>,
-    xf: vectorcraft_geom::Affine,
+    xf: craft_geom::Affine,
     /// Quick boxes, which measure the instances in the art as it is placed through the guides.
     boxes: SymbolBoxes<'a>,
 }
@@ -2134,7 +2134,7 @@ impl<'a> InstanceArt<'a> {
     /// map of an object around `n` that is moved as one piece, or else the map of the 9-slice cell
     /// `n` lies in ([`crate::NineSliceMap::one_cell`]). `None` when `n` is placed through the guides
     /// object by object.
-    fn whole(&self, n: &Node, whole: Option<vectorcraft_geom::Affine>) -> Option<vectorcraft_geom::Affine> {
+    fn whole(&self, n: &Node, whole: Option<craft_geom::Affine>) -> Option<craft_geom::Affine> {
         whole.or_else(|| self.map.as_ref()?.one_cell_with(n, &self.boxes))
     }
 
@@ -2151,7 +2151,7 @@ impl<'a> InstanceArt<'a> {
     /// `whole` when an object around it is moved as one piece ([`Self::whole`]). `None` when
     /// placing it through the guides could make more than [`crate::MAX_SYMBOL_NODES`] objects, as
     /// [`Document::place_symbol_art`] refuses it.
-    fn place(&self, n: &Node, whole: Option<vectorcraft_geom::Affine>) -> Option<Node> {
+    fn place(&self, n: &Node, whole: Option<craft_geom::Affine>) -> Option<Node> {
         match (&self.map, whole) {
             (_, Some(a)) => Some(moved(n, a)),
             (Some(m), None) => (m.most_placed_with(n, &self.boxes) <= crate::MAX_SYMBOL_NODES).then(|| m.place_with(n, &self.boxes)),
@@ -2162,7 +2162,7 @@ impl<'a> InstanceArt<'a> {
     /// Object `n` of the art placed on the canvas without clip groups
     /// ([`crate::NineSliceMap::place_unclipped`]), as [`Self::place`] places it and within the
     /// same limit ([`Document::place_symbol_art_unclipped`]).
-    fn place_unclipped(&self, n: &Node, whole: Option<vectorcraft_geom::Affine>) -> Option<Node> {
+    fn place_unclipped(&self, n: &Node, whole: Option<craft_geom::Affine>) -> Option<Node> {
         match (&self.map, whole) {
             (_, Some(a)) => Some(moved(n, a)),
             (Some(m), None) => {
@@ -2175,7 +2175,7 @@ impl<'a> InstanceArt<'a> {
 }
 
 /// `n` transformed by `xf`, its strokes at their own weight.
-fn moved(n: &Node, xf: vectorcraft_geom::Affine) -> Node {
+fn moved(n: &Node, xf: craft_geom::Affine) -> Node {
     let mut out = n.clone();
     out.transform(xf, false);
     out
@@ -2242,7 +2242,7 @@ impl FindPart<'_> {
     /// its art (its own, or those the outer instance passes on) only where its art is drawn with
     /// them ([`drawn_instance_hit`]); not anywhere in their bounds. With Type Object Selection by
     /// Path Only ([`HitOptions::type_path_only`]), type is still picked by its type path.
-    fn hit(&self, n: &Node, whole: Option<vectorcraft_geom::Affine>, opt: HitOptions) -> Option<HitKind> {
+    fn hit(&self, n: &Node, whole: Option<craft_geom::Affine>, opt: HitOptions) -> Option<HitKind> {
         let placed = self.art.place(n, whole)?;
         let _charged = ArtWalk::charge();
         // Type Object Selection by Path Only picks type by its type path, whatever its effects draw.
@@ -2266,7 +2266,7 @@ impl FindPart<'_> {
 
     /// What a click at `p` hits on object `n` of the art, with `path` the child indices that lead
     /// to what it hits. `outline`: the view is in Outline, or a layer around `n` has Preview off.
-    fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<vectorcraft_geom::Affine>, outline: bool) -> Option<HitKind> {
+    fn find(&self, n: &Node, path: &mut Vec<u32>, whole: Option<craft_geom::Affine>, outline: bool) -> Option<HitKind> {
         if !n.visible || !self.whole_instance && (n.locked || n.is_template()) || self.skips_guide(n) || ArtWalk::used_up() {
             return None;
         }
@@ -2544,7 +2544,7 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
 /// such effects and with `outline`, where the canvas draws no effects. `None` when none of that art
 /// is drawn: the effects leave no region, or the box is outside `limit`.
 fn limit_within(clip: &Node, limit: Option<Rect>, outline: bool) -> Option<Option<Rect>> {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     let region = if outline { None } else { clip_region(clip) };
     let bounds = match region.as_deref() {
         Some(Some((bp, _))) if !bp.elements().is_empty() => Some(bp.bounding_box()),
@@ -2566,7 +2566,7 @@ fn limit_within(clip: &Node, limit: Option<Rect>, outline: bool) -> Option<Optio
 /// visited takes one object of the [`ArtWalk`] limit, and nothing more is outlined once the limit
 /// is used up. A hidden object and what it holds are not outlined, as [`FindPart`] passes over them.
 fn outline_within(n: &Node, symbols: &SymbolBoxes, limit: Option<Rect>, outline: bool, out: &mut BezPath) {
-    use vectorcraft_geom::kurbo::Shape;
+    use craft_geom::kurbo::Shape;
     if !n.visible || !ArtWalk::take(1) {
         return;
     }
@@ -2636,9 +2636,9 @@ fn meet(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
 
 /// The parts of path `p`, flattened to lines, that lie inside `r`, appended to `out`.
 fn push_cut(out: &mut BezPath, p: &BezPath, r: Rect) {
-    use vectorcraft_geom::kurbo::PathEl;
+    use craft_geom::kurbo::PathEl;
     let (mut at, mut start, mut last) = (Point::ZERO, Point::ZERO, None::<Point>);
-    vectorcraft_geom::kurbo::flatten(p.iter(), 0.1, |el| {
+    craft_geom::kurbo::flatten(p.iter(), 0.1, |el| {
         let to = match el {
             PathEl::MoveTo(q) => {
                 (at, start, last) = (q, q, None);
@@ -2703,6 +2703,39 @@ pub fn compound_part_at(n: &Node, p: Point, tol: f64) -> Option<NodeId> {
 /// the selection tools' clicks. Except in outline, a path or compound path with geometry effects, and
 /// the members of a group or layer with geometry effects of its own, are touched where the art those
 /// effects draw lies ([`set_drawn_art`]), as clicks hit them.
+pub fn marquee(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool) -> Vec<NodeId> {
+    marquee_with(
+        doc,
+        Probe::Rect(r),
+        scope,
+        leaves,
+        Rules { whole_compounds: false, skip_guides: false, ignore_fills: false, type_path_only: false },
+        false,
+    )
+}
+
+/// [`marquee`] in the view the canvas shows: with `outline` (Outline view), and below a layer
+/// whose Preview is off, a clipping path counts by its plain shapes, without its live effects, as
+/// the clicks of [`HitOptions::outline`] do. With `skip_guides` (Lock Guides is on or the guides
+/// are hidden, as [`HitOptions::skip_guides`]), the paths made into guides are not touched, at the
+/// top or inside a group, so a group is not taken for a guide in it (#8538).
+pub fn marquee_in_view(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool, outline: bool, skip_guides: bool) -> Vec<NodeId> {
+    marquee_with(
+        doc,
+        Probe::Rect(r),
+        scope,
+        leaves,
+        Rules { whole_compounds: false, skip_guides, ignore_fills: false, type_path_only: false },
+        outline,
+    )
+}
+
+/// Candidates for whole-object enclosure by a loop bounded by `r`. Eligibility and group
+/// traversal follow [`marquee_in_view`]; compounds contribute the complete path they paint.
+pub fn enclosure_candidates(doc: &Document, r: Rect, scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
+    marquee_with(doc, Probe::Rect(r), scope, true, Rules { whole_compounds: true, skip_guides, ignore_fills: false, type_path_only: false }, outline)
+}
+
 /// Options for [`touched_by_path`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PathTouchOptions {
@@ -2714,32 +2747,15 @@ pub struct PathTouchOptions {
     pub skip_guides: bool,
     /// Ignore filled interiors when selecting (outline and painted strokes remain selectable).
     pub ignore_fills: bool,
-}
-
-pub fn marquee(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, leaves, Rules { whole_compounds: false, skip_guides: false, ignore_fills: false }, false)
-}
-
-/// [`marquee`] in the view the canvas shows: with `outline` (Outline view), and below a layer
-/// whose Preview is off, a clipping path counts by its plain shapes, without its live effects, as
-/// the clicks of [`HitOptions::outline`] do. With `skip_guides` (Lock Guides is on or the guides
-/// are hidden, as [`HitOptions::skip_guides`]), the paths made into guides are not touched, at the
-/// top or inside a group, so a group is not taken for a guide in it (#8538).
-pub fn marquee_in_view(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, leaves, Rules { whole_compounds: false, skip_guides, ignore_fills: false }, outline)
-}
-
-/// Candidates for whole-object enclosure by a loop bounded by `r`. Eligibility and group
-/// traversal follow [`marquee_in_view`]; compounds contribute the complete path they paint.
-pub fn enclosure_candidates(doc: &Document, r: Rect, scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, true, Rules { whole_compounds: true, skip_guides, ignore_fills: false }, outline)
+    /// Type Object Selection by Path Only (same as [`HitOptions::type_path_only`]).
+    pub type_path_only: bool,
 }
 
 /// Individual leaf objects touched along the polyline `points` under [`PathTouchOptions`].
 /// Paths and compounds count where the polyline crosses their outline or painted stroke, and
 /// their painted fill unless `opt.outline` or `opt.ignore_fills` is set; text, images, meshes,
 /// and symbol instances follow painted/bounds hit rules under `opt.scope` (isolation), layers,
-/// clipping masks, `opt.skip_guides`, and `opt.ignore_fills`.
+/// clipping masks, `opt.skip_guides`, `opt.ignore_fills`, and `opt.type_path_only`.
 pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) -> Vec<NodeId> {
     let Some(probe) = Probe::from_path(points) else { return Vec::new() };
     marquee_with(
@@ -2747,15 +2763,9 @@ pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) 
         probe,
         opt.scope,
         true,
-        Rules { whole_compounds: true, skip_guides: opt.skip_guides, ignore_fills: opt.ignore_fills },
+        Rules { whole_compounds: true, skip_guides: opt.skip_guides, ignore_fills: opt.ignore_fills, type_path_only: opt.type_path_only },
         opt.outline,
     )
-}
-
-/// Individual leaf objects touched along the polyline `points` in the current canvas view.
-/// Convenience wrapper around [`touched_by_path`] with `ignore_fills: false`.
-pub fn touched_by_path_in_view(doc: &Document, points: &[Point], scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    touched_by_path(doc, points, PathTouchOptions { scope, outline, skip_guides, ignore_fills: false })
 }
 
 /// What a marquee or drag path probes: an axis-aligned rectangle ([`Probe::Rect`]), or a list of
@@ -2802,7 +2812,7 @@ impl Probe {
 
     fn touches_outline_path(&self, path: &PathData) -> bool {
         match self {
-            Self::Rect(r) => vectorcraft_geom::hit::intersects_rect(path, *r),
+            Self::Rect(r) => craft_geom::hit::intersects_rect(path, *r),
             Self::Path { segs, bounds } => path_touches_bezpath(&path.to_bezpath(), None, StrokeTest::None, segs, *bounds),
         }
     }
@@ -2915,18 +2925,22 @@ fn path_bounds_with_dots(bp: &BezPath) -> Option<Rect> {
 fn path_touches_bezpath(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest<'_>, probe_segs: &[(Point, Point)], probe_bounds: Rect) -> bool {
     let reach = stroke.reach();
     let Some(base_box) = path_bounds_with_dots(bp) else { return false };
-    if reach.is_finite() && !segs_meet_box(probe_segs, probe_bounds, base_box.inflate(reach, reach)) {
+    let hit_box = if reach.is_finite() { base_box.inflate(reach + 1e-6, reach + 1e-6) } else { base_box };
+    if reach.is_finite() && !segs_meet_box(probe_segs, probe_bounds, hit_box) {
         return false;
     }
     let outline_bp = if fill.is_some() { close_open_subpaths(bp) } else { Cow::Borrowed(bp) };
     let segs: Vec<PathSeg> = outline_bp.segments().collect();
     let has_stroke = reach > 0.0;
     for &(sa, sb) in probe_segs {
+        if reach.is_finite() && cut_segment(sa, sb, hit_box).is_none() {
+            continue;
+        }
         if segs.iter().any(|&seg| seg_touches_line(seg, sa, sb)) {
             return true;
         }
         if let Some(rule) = fill
-            && (fill_contains(bp, rule, sa) || (sb != sa && fill_contains(bp, rule, sb)))
+            && (fill_contains(&outline_bp, rule, sa) || (sb != sa && fill_contains(&outline_bp, rule, sb)))
         {
             return true;
         }
@@ -2935,6 +2949,58 @@ fn path_touches_bezpath(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest
         }
     }
     false
+}
+
+/// Does a path probe touch text object `t` (in `n`), following [`hit_leaf`] (`type_path_only`
+/// picks baselines/frame/type-path; otherwise area type skips the empty part of its frame)?
+fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, segs: &[(Point, Point)], bounds: Rect, rules: Rules) -> bool {
+    if !n.geometric_bounds_with(s).is_some_and(|b| segs_meet_box(segs, bounds, b)) {
+        return false;
+    }
+    if rules.type_path_only {
+        let h = n.projection();
+        let project = |q: Point| h.as_ref().and_then(|h| h.apply(q)).unwrap_or(q);
+        for (a, b) in t.baselines() {
+            let seg = PathSeg::Line(Line::new(project(t.xf * a), project(t.xf * b)));
+            if segs.iter().any(|&(sa, sb)| seg_touches_line(seg, sa, sb)) {
+                return true;
+            }
+        }
+        let (crate::TextKind::Area { frame: path } | crate::TextKind::OnPath { path, .. }) = &t.kind else {
+            return false;
+        };
+        let mut path = path.transformed(t.xf);
+        if h.is_some() {
+            let piece = path.bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));
+            path = crate::live::map_nonlinear(&path, piece, project);
+        }
+        return path_touches_bezpath(&path.to_bezpath(), None, StrokeTest::None, segs, bounds);
+    }
+    if let crate::TextKind::Area { frame } = &t.kind
+        && n.projection().is_none()
+    {
+        let frame_bp = frame.transformed(t.xf).to_bezpath();
+        if path_touches_bezpath(&frame_bp, None, StrokeTest::None, segs, bounds) {
+            return true;
+        }
+        let Some(lines) = t.cached_bounds else {
+            return true;
+        };
+        if lines.width() <= 0.0 && lines.height() <= 0.0 {
+            return false;
+        }
+        let mut lines_bp = lines.to_path(0.1);
+        lines_bp.apply_affine(t.xf);
+        let reach = t.char_stroke_outset();
+        if reach > 0.0 {
+            let mut st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0 * reach);
+            st.join = crate::LineJoin::Round;
+            st.cap = crate::LineCap::Round;
+            return path_touches_bezpath(&lines_bp, Some(FillRule::NonZero), StrokeTest::Layer(&st, FillRule::NonZero), segs, bounds);
+        }
+        return path_touches_bezpath(&lines_bp, Some(FillRule::NonZero), StrokeTest::None, segs, bounds);
+    }
+    true
 }
 
 /// Clips `probe_segs` to the union of `regions` (each closed as `fill_contains` fills it),
@@ -3098,7 +3164,7 @@ fn exact_winding_sub(sub: PathSeg, p: Point) -> i32 {
 fn exact_fill_contains(segs: &[PathSeg], rule: FillRule, p: Point) -> bool {
     let w: i32 = segs
         .iter()
-        .flat_map(|&s| vectorcraft_geom::kurbo::ParamCurveExtrema::extrema_ranges(&s).into_iter().map(move |r| exact_winding_sub(s.subsegment(r), p)))
+        .flat_map(|&s| craft_geom::kurbo::ParamCurveExtrema::extrema_ranges(&s).into_iter().map(move |r| exact_winding_sub(s.subsegment(r), p)))
         .sum();
     match rule {
         FillRule::NonZero => w != 0,
@@ -3247,7 +3313,7 @@ fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bo
             .collect()
     };
     for ang in bisectors {
-        let dir = vectorcraft_geom::Vec2::new(ang.cos(), ang.sin());
+        let dir = craft_geom::Vec2::new(ang.cos(), ang.sin());
         let ray_end = p + dir * r_safe;
         let ray = Line::new(p, ray_end);
         let mut min_t: Option<f64> = None;
@@ -3298,6 +3364,7 @@ struct Rules {
     whole_compounds: bool,
     skip_guides: bool,
     ignore_fills: bool,
+    type_path_only: bool,
 }
 
 impl Rules {
@@ -3474,8 +3541,11 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         }
         match &n.kind {
             NodeKind::Path { path, rule, .. } => match probe {
-                Probe::Rect(r) => vectorcraft_geom::hit::intersects_rect(path, *r),
+                Probe::Rect(r) => craft_geom::hit::intersects_rect(path, *r),
                 Probe::Path { segs, bounds } => {
+                    if !n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b.inflate(1e-6, 1e-6))) {
+                        return false;
+                    }
                     let bp = path.to_bezpath();
                     let fill = (!outline && !rules.ignore_fills && n.appearance.has_visible_fill()).then_some(*rule);
                     let stroke = if outline { StrokeTest::None } else { StrokeTest::Appearance(&n.appearance, *rule) };
@@ -3499,16 +3569,14 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             }
             NodeKind::Compound { children, rule } if rules.whole_compounds => match probe {
                 // Guide contours left out ([`Rules::skips`]) don't make the compound a candidate.
-                Probe::Rect(r) => children
-                    .iter()
-                    .filter(|c| !rules.skips(c))
-                    .filter_map(|c| c.path_data())
-                    .any(|path| vectorcraft_geom::hit::intersects_rect(path, *r)),
+                Probe::Rect(r) => {
+                    children.iter().filter(|c| !rules.skips(c)).filter_map(|c| c.path_data()).any(|path| craft_geom::hit::intersects_rect(path, *r))
+                }
                 Probe::Path { segs, bounds } => {
-                    let mut bp = BezPath::new();
-                    for path in children.iter().filter(|c| !rules.skips(c)).filter_map(|c| c.path_data()) {
-                        bp.extend(path.to_bezpath().elements().iter().copied());
+                    if !n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b.inflate(1e-6, 1e-6))) {
+                        return false;
                     }
+                    let bp = crate::node::presized_bezpath(children.iter().filter(|c| !rules.skips(c)).filter_map(|c| c.path_data()));
                     if bp.elements().is_empty() {
                         return false;
                     }
@@ -3545,12 +3613,22 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 };
                 frame_hit || !outline && painted_touches(n, s, probe, rules.ignore_fills)
             }
+            NodeKind::Text(t) => match probe {
+                Probe::Rect(_) => box_touches(n, s, probe),
+                Probe::Path { segs, bounds } => path_touches_text(n, t, s, segs, *bounds, rules),
+            },
             NodeKind::Mesh(m) => match probe {
-                Probe::Path { segs, bounds } if rules.ignore_fills || outline => {
-                    let bp = if outline { m.lines().to_bezpath() } else { m.outline().to_bezpath() };
-                    path_touches_bezpath(&bp, None, StrokeTest::None, segs, *bounds)
+                Probe::Path { segs, bounds } => {
+                    let bp = m.outline().to_bezpath();
+                    if outline {
+                        path_touches_bezpath(&bp, None, StrokeTest::None, segs, *bounds)
+                            || path_touches_bezpath(&m.lines().to_bezpath(), None, StrokeTest::None, segs, *bounds)
+                    } else {
+                        let fill = (!rules.ignore_fills).then_some(FillRule::NonZero);
+                        path_touches_bezpath(&bp, fill, StrokeTest::None, segs, *bounds)
+                    }
                 }
-                _ => box_touches(n, s, probe),
+                Probe::Rect(_) => box_touches(n, s, probe),
             },
             _ => box_touches(n, s, probe),
         }
@@ -3561,7 +3639,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
     fn painted_touches(n: &Node, s: &SymbolBoxes, probe: &Probe, ignore_fills: bool) -> bool {
         n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b))
             && image_paint(Some(s.document()), n).iter().any(|(bp, rule, item)| match probe {
-                Probe::Rect(r) => vectorcraft_geom::hit::intersects_rect(&PathData::from_bezpath(bp), *r),
+                Probe::Rect(r) => craft_geom::hit::intersects_rect(&PathData::from_bezpath(bp), *r),
                 Probe::Path { segs, bounds } => match item {
                     AppearanceItem::Fill(_) => !ignore_fills && path_touches_bezpath(bp, Some(*rule), StrokeTest::None, segs, *bounds),
                     AppearanceItem::Stroke(st) => st.width > 0.0 && path_touches_bezpath(bp, None, StrokeTest::Layer(st, *rule), segs, *bounds),
@@ -3714,10 +3792,10 @@ fn probe_in_clip(clip: &Node, probe: &Probe, outline: bool) -> Option<Probe> {
     match probe {
         Probe::Rect(r) => {
             // The edge of a region is its outline with each open subpath closed, as `fill_contains` fills it.
-            let meets = |(bp, rule): &(vectorcraft_geom::BezPath, vectorcraft_geom::FillRule)| {
-                let mut edge = vectorcraft_geom::PathData::from_bezpath(bp);
+            let meets = |(bp, rule): &(craft_geom::BezPath, craft_geom::FillRule)| {
+                let mut edge = craft_geom::PathData::from_bezpath(bp);
                 edge.subpaths.iter_mut().for_each(|sp| sp.closed = true);
-                fill_contains(bp, *rule, r.center()) || vectorcraft_geom::hit::intersects_rect(&edge, *r)
+                fill_contains(bp, *rule, r.center()) || craft_geom::hit::intersects_rect(&edge, *r)
             };
             if !regions.iter().any(meets) {
                 return None;

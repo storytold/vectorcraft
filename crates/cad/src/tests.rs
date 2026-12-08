@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Dash, Document, ImageBlob, ImageObject, Node, NodeKind, TextObject, Unit};
-use vectorcraft_geom::{Affine, ParamCurve, PathData, Point, Rect, Shape, shapes};
 
 use crate::*;
 
@@ -259,7 +259,7 @@ fn circles_and_circular_arcs_are_native_dxf_entities() {
         let c = Point::new(120.0, 50.0);
         let r = 30.0;
         let k = r * shapes::KAPPA;
-        let mut arc = vectorcraft_geom::BezPath::new();
+        let mut arc = craft_geom::BezPath::new();
         arc.move_to(Point::new(c.x + r, c.y));
         arc.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
         vec![
@@ -279,7 +279,7 @@ fn circles_and_circular_arcs_are_native_dxf_entities() {
 
 /// A cubic arc about `c` of radius `r` from `deg0` to `deg1` (degrees, y down), from the current
 /// point, which is the arc's start.
-fn arc_cubic(b: &mut vectorcraft_geom::BezPath, c: Point, r: f64, deg0: f64, deg1: f64) {
+fn arc_cubic(b: &mut craft_geom::BezPath, c: Point, r: f64, deg0: f64, deg1: f64) {
     let (a0, a1) = (deg0.to_radians(), deg1.to_radians());
     let k = 4.0 / 3.0 * ((a1 - a0) / 4.0).tan() * r;
     let (p0, p3) = (Point::new(c.x + r * a0.cos(), c.y + r * a0.sin()), Point::new(c.x + r * a1.cos(), c.y + r * a1.sin()));
@@ -289,7 +289,7 @@ fn arc_cubic(b: &mut vectorcraft_geom::BezPath, c: Point, r: f64, deg0: f64, deg
 /// A slot (two lines, two half circles) about y = 50, a D shape (a half circle closed by its
 /// diameter) and a rounded rectangle with 10 pt corners.
 fn lines_and_arcs() -> [PathData; 3] {
-    let mut slot = vectorcraft_geom::BezPath::new();
+    let mut slot = craft_geom::BezPath::new();
     slot.move_to((60.0, 30.0));
     slot.line_to((140.0, 30.0));
     arc_cubic(&mut slot, Point::new(140.0, 50.0), 20.0, -90.0, 0.0);
@@ -298,7 +298,7 @@ fn lines_and_arcs() -> [PathData; 3] {
     arc_cubic(&mut slot, Point::new(60.0, 50.0), 20.0, 90.0, 180.0);
     arc_cubic(&mut slot, Point::new(60.0, 50.0), 20.0, 180.0, 270.0);
     slot.close_path();
-    let mut d = vectorcraft_geom::BezPath::new();
+    let mut d = craft_geom::BezPath::new();
     d.move_to((150.0, 20.0));
     arc_cubic(&mut d, Point::new(150.0, 50.0), 30.0, -90.0, 0.0);
     arc_cubic(&mut d, Point::new(150.0, 50.0), 30.0, 0.0, 90.0);
@@ -334,7 +334,7 @@ fn paths_of_lines_and_circular_arcs_are_polylines_with_bulges() {
     let [slot, d_shape, rounded] = lines_and_arcs();
     let d = doc_with(|d| {
         let black = || Paint::solid(Color::BLACK);
-        let mut open = vectorcraft_geom::BezPath::new();
+        let mut open = craft_geom::BezPath::new();
         open.move_to((10.0, 90.0));
         open.line_to((30.0, 90.0));
         arc_cubic(&mut open, Point::new(30.0, 80.0), 10.0, 90.0, 0.0);
@@ -417,7 +417,7 @@ fn polylines_with_bulges_read_back_as_the_same_outline() {
 #[test]
 fn a_path_with_a_curve_that_is_not_a_circular_arc_stays_a_spline() {
     // The slot with one end drawn by a longer-handled curve.
-    let mut slot = vectorcraft_geom::BezPath::new();
+    let mut slot = craft_geom::BezPath::new();
     slot.move_to((60.0, 30.0));
     slot.line_to((140.0, 30.0));
     slot.curve_to((165.0, 30.0), (165.0, 70.0), (140.0, 70.0));
@@ -439,7 +439,7 @@ fn drawing_extents_reach_the_extreme_points_of_arcs() {
     // An arc about (100, 50) of radius 40 from -60° to 30° passes x = 140 at 0°, between the points
     // along it that recognition samples.
     let arc = |closed: bool| {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         let start = Point::new(100.0 + 40.0 * 60f64.to_radians().cos(), 50.0 - 40.0 * 60f64.to_radians().sin());
         b.move_to(start);
         arc_cubic(&mut b, Point::new(100.0, 50.0), 40.0, -60.0, 30.0);
@@ -461,7 +461,7 @@ fn drawing_extents_reach_the_extreme_points_of_arcs() {
 fn a_shallow_curve_that_is_not_circular_is_not_an_arc() {
     // 100 pt across and 1.5 pt deep: the circle through its ends and middle has a radius of about
     // 834 pt, and the curve is 0.12 pt off it a quarter of the way along.
-    let mut b = vectorcraft_geom::BezPath::new();
+    let mut b = craft_geom::BezPath::new();
     b.move_to((0.0, 50.0));
     b.curve_to((20.0, 48.0), (80.0, 48.0), (100.0, 50.0));
     let d = doc_with(|d| vec![path(d, PathData::from_bezpath(&b), Paint::None, Paint::solid(Color::BLACK), 1.0)]);
@@ -566,7 +566,7 @@ fn exported_ellipses_read_back_as_the_same_ellipse() {
 fn closed_four_cubic_shapes_that_are_not_writable_ellipses_stay_splines() {
     // A rounded square: four cubics through the ellipse's anchors with longer handles.
     let (c, r, k) = (Point::new(50.0, 50.0), 30.0, 30.0 * 0.8);
-    let mut squircle = vectorcraft_geom::BezPath::new();
+    let mut squircle = craft_geom::BezPath::new();
     squircle.move_to(Point::new(c.x + r, c.y));
     squircle.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
     squircle.curve_to(Point::new(c.x - k, c.y - r), Point::new(c.x - r, c.y - k), Point::new(c.x - r, c.y));
@@ -595,7 +595,7 @@ fn closed_four_cubic_shapes_that_are_not_writable_ellipses_stay_splines() {
 #[test]
 fn a_lone_straight_segment_is_a_line() {
     let segment = |closed: bool, extra: Option<Point>| {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(Point::new(20.0, 30.0));
         b.line_to(Point::new(120.0, 70.0));
         if let Some(p) = extra {
@@ -647,7 +647,7 @@ fn closed_circular_arc_with_a_closing_chord_is_not_a_circle() {
         let c = Point::new(50.0, 50.0);
         let r = 30.0;
         let k = r * shapes::KAPPA;
-        let mut arc = vectorcraft_geom::BezPath::new();
+        let mut arc = craft_geom::BezPath::new();
         arc.move_to(Point::new(c.x + r, c.y));
         arc.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
         arc.curve_to(Point::new(c.x - k, c.y - r), Point::new(c.x - r, c.y - k), Point::new(c.x - r, c.y));
@@ -675,7 +675,7 @@ fn a_closed_sliver_along_a_circle_is_not_a_circle() {
             let rad = deg.to_radians();
             Point::new(cx + r * rad.cos(), cy + r * rad.sin())
         };
-        let along = |sliver: &mut vectorcraft_geom::BezPath, deg0: f64, deg1: f64| {
+        let along = |sliver: &mut craft_geom::BezPath, deg0: f64, deg1: f64| {
             let p0 = at(deg0);
             let p3 = at(deg1);
             let step = (deg1 - deg0).to_radians();
@@ -686,7 +686,7 @@ fn a_closed_sliver_along_a_circle_is_not_a_circle() {
             let p2 = Point::new(p3.x + r * r1.sin() * k, p3.y - r * r1.cos() * k);
             sliver.curve_to(p1, p2, p3);
         };
-        let mut sliver = vectorcraft_geom::BezPath::new();
+        let mut sliver = craft_geom::BezPath::new();
         sliver.move_to(at(-110.0));
         along(&mut sliver, -110.0, -90.0);
         along(&mut sliver, -90.0, -70.0);
@@ -707,7 +707,7 @@ fn a_closed_sliver_along_a_circle_is_not_a_circle() {
 #[test]
 fn cubic_with_hidden_angular_reversal_is_not_promoted_to_arc() {
     let d = doc_with(|d| {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(Point::new(-8.404028665134, 62.061475842818));
         b.curve_to(Point::new(-13.285253116737, 62.103123153545), Point::new(52.811163576591, 52.471253544459), Point::new(60.0, 50.0));
         vec![path(d, PathData::from_bezpath(&b), Paint::None, Paint::solid(Color::BLACK), 1.0)]
@@ -942,7 +942,7 @@ fn fills_without_hatches_keep_their_outlines() {
 
 #[test]
 fn an_open_path_s_fill_outline_keeps_its_closing_edge() {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((10.0, 10.0));
     bp.line_to((90.0, 10.0));
     bp.line_to((50.0, 80.0));
@@ -1099,7 +1099,7 @@ fn alter_paths_writes_strokes_as_filled_outlines() {
     let mut d = shapes_doc();
     let c = Point::new(150.0, 95.0);
     let k = 20.0 * shapes::KAPPA;
-    let mut arc = vectorcraft_geom::BezPath::new();
+    let mut arc = craft_geom::BezPath::new();
     arc.move_to(Point::new(c.x + 20.0, c.y));
     arc.curve_to(Point::new(c.x + 20.0, c.y - k), Point::new(c.x + k, c.y - 20.0), Point::new(c.x, c.y - 20.0));
     let arc = path(&mut d, PathData::from_bezpath(&arc), Paint::None, Paint::solid(Color::BLACK), 1.0);

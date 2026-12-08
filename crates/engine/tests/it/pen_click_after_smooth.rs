@@ -1,9 +1,9 @@
 //! A click after a smooth anchor: the new corner has no handles, so the segment curves from the previous anchor's side only.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 #[test]

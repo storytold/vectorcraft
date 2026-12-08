@@ -56,7 +56,6 @@ fn is_control(o: &Overlay) -> bool {
             true
         }
         Overlay::Path { .. }
-        | Overlay::DashedPath { .. }
         | Overlay::Line { .. }
         | Overlay::Anchor { .. }
         | Overlay::CurvePoint { .. }
@@ -119,7 +118,7 @@ fn badge_rule(enclosed: bool) -> (String, String) {
 }
 
 /// Where the rule badge of a marquee whose pointer is at `pointer` is placed: beside it, kept inside the canvas.
-fn badge_at(view: &CanvasView, pointer: vectorcraft_geom::Point) -> Pos2 {
+fn badge_at(view: &CanvasView, pointer: craft_geom::Point) -> Pos2 {
     let wanted = view.to_screen(pointer) + BADGE_OFFSET;
     let rect = view.rect;
     Pos2::new(wanted.x.clamp(rect.min.x, rect.max.x), wanted.y.clamp(rect.min.y, rect.max.y))
@@ -215,13 +214,7 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
         match o {
             Overlay::Path { path, color, width, dashed } => {
                 for (points, closed) in path_runs(view, path) {
-                    stroke_run(draw, points, closed, dashed.then(|| draw.dashes()), DataWidth::points(*width), data(*color));
-                }
-            }
-            Overlay::DashedPath { path, color, width, dash, gap } => {
-                let pattern = Dashes::new(*dash, *gap);
-                for (points, closed) in path_runs(view, path) {
-                    stroke_run(draw, points, closed, Some(pattern), DataWidth::points(*width), data(*color));
+                    stroke_run(draw, points, closed, *dashed, DataWidth::points(*width), data(*color));
                 }
             }
             Overlay::Line { a, b, color, dashed: true } => {
@@ -232,10 +225,10 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                 }
             }
             Overlay::Line { a, b, color, dashed: false } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, None, StrokeWidth::Thin, data(*color));
+                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
             }
             Overlay::GridLine { a, b, color } => {
-                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, None, StrokeWidth::Thin, data_rgba(*color));
+                stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
             }
             Overlay::Anchor { p, color, filled, size } => {
                 let size = options.anchor_size.unwrap_or(*size);
@@ -284,20 +277,20 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
     }
 }
 
-/// Strokes `points`, closed back to the first when `closed`, solid or with `dashes`.
+/// Strokes `points`, closed back to the first when `closed`, solid or in the theme's dashes.
 fn stroke_run(
     draw: &Draw<'_>,
     mut points: Vec<Pos2>,
     closed: bool,
-    dashes: Option<Dashes>,
+    dashed: bool,
     width: impl Into<craft::ui::primitives::DataStrokeWidth>,
     color: DataColor,
 ) {
     if closed {
         points.extend(points.first().copied());
     }
-    if let Some(pattern) = dashes {
-        draw.dashed(&points, pattern, width, color);
+    if dashed {
+        draw.dashed(&points, draw.dashes(), width, color);
     } else {
         draw.stroke(&PaintShape::Path(points), width, color);
     }
@@ -306,13 +299,13 @@ fn stroke_run(
 /// The part inside `clip` of the screen line that `view` draws from document point `a` to `b`, with how far along the
 /// whole line that part starts, in points. The line is clipped in `f64`, so a line millions of points long keeps its
 /// part on the canvas. None when no part of it is inside `clip`, or when an end does not map to a finite point.
-fn visible_run(view: &CanvasView, a: vectorcraft_geom::Point, b: vectorcraft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
+fn visible_run(view: &CanvasView, a: craft_geom::Point, b: craft_geom::Point, clip: ScreenRect) -> Option<([Pos2; 2], f64)> {
     let affine = view.affine();
     let (a, b) = (affine * a, affine * b);
     if !(a.is_finite() && b.is_finite()) {
         return None;
     }
-    let screen = |p: vectorcraft_geom::Point| Pos2::new(p.x as f32, p.y as f32);
+    let screen = |p: craft_geom::Point| Pos2::new(p.x as f32, p.y as f32);
     // Halved, so ends near the largest `f64` do not overflow.
     let half = b.to_vec2() * 0.5 - a.to_vec2() * 0.5;
     let length = half.hypot();
@@ -325,9 +318,9 @@ fn visible_run(view: &CanvasView, a: vectorcraft_geom::Point, b: vectorcraft_geo
     // precision when the line's ends are far off.
     // That point is found from the line's distance to the middle, taken from the cross product of its ends, so a line
     // whose ends are far off and not on one diagonal keeps its place on the canvas.
-    let c = vectorcraft_geom::Point::new(f64::from(clip.center().x), f64::from(clip.center().y));
+    let c = craft_geom::Point::new(f64::from(clip.center().x), f64::from(clip.center().y));
     let offset = (half.cross(c.to_vec2()) + 2.0 * exact_cross(a.to_vec2() * 0.5, b.to_vec2() * 0.5)) / length;
-    let origin = if offset.is_finite() { c - vectorcraft_geom::Vec2::new(-u.y, u.x) * offset } else { a + u * (c - a).dot(u) };
+    let origin = if offset.is_finite() { c - craft_geom::Vec2::new(-u.y, u.x) * offset } else { a + u * (c - a).dot(u) };
     let (mut s0, mut s1) = ((a - origin).dot(u), (b - origin).dot(u));
     let start = s0;
     let axes = [(origin.x, u.x, f64::from(clip.left()), f64::from(clip.right())), (origin.y, u.y, f64::from(clip.top()), f64::from(clip.bottom()))];
@@ -350,7 +343,7 @@ fn visible_run(view: &CanvasView, a: vectorcraft_geom::Point, b: vectorcraft_geo
 
 /// `p.x * q.y - p.y * q.x`, with the rounding error of the second product added back (Kahan's method), so two far-off
 /// points whose products nearly cancel keep the small difference between them.
-fn exact_cross(p: vectorcraft_geom::Vec2, q: vectorcraft_geom::Vec2) -> f64 {
+fn exact_cross(p: craft_geom::Vec2, q: craft_geom::Vec2) -> f64 {
     let w = p.y * q.x;
     let error = (-p.y).mul_add(q.x, w);
     p.x.mul_add(q.y, -w) + error

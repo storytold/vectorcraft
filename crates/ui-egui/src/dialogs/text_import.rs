@@ -460,7 +460,7 @@ mod tests {
         }
         app.session.set_active(0);
         let st = app.session.doc().unwrap();
-        let target = DropTarget::Place(DropAt { doc: st.uid, reverts: st.reverts, at: vectorcraft_geom::Point::new(100.0, 100.0), embed: true });
+        let target = DropTarget::Place(DropAt { doc: st.uid, reverts: st.reverts, at: craft_geom::Point::new(100.0, 100.0), embed: true });
         crate::place::drop_files(&mut app, vec![(target, ("notes.txt".into(), None, b"one".to_vec()))]);
         assert!(host::is_open(&app, KIND));
         app.session.set_active(1);

@@ -662,6 +662,58 @@ fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
 }
 
+/// A row dragged over a locked layer's row shows no drop mark, and the release moves nothing, as
+/// `layer.move` refuses it; over an unlocked layer's row it shows the box and goes in.
+#[test]
+fn a_row_dragged_onto_a_locked_layer_shows_no_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::drag::{self, DropMark};
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
+    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
+    let source = app.session.active().unwrap().doc.layers[0].id;
+    name_row(&mut app, source, "Source");
+    let a = id(run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30})));
+    let b = id(run(&mut app, "shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})));
+    run(&mut app, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = id(run(&mut app, "object.group", json!({})));
+    name_row(&mut app, group, "Moved");
+    run(&mut app, "select.none", json!({}));
+    let new_layer = |app: &mut VectorcraftApp, name: &str| {
+        run(app, "layer.new", json!({}));
+        let layer = app.session.active().unwrap().current_layer().unwrap();
+        name_row(app, layer, name);
+        run(app, "shape.rectangle", json!({"x": 120, "y": 120, "width": 30, "height": 30}));
+        run(app, "select.none", json!({}));
+        layer
+    };
+    let open = new_layer(&mut app, "Open");
+    let locked = new_layer(&mut app, "Locked");
+    run(&mut app, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    expand(&mut app, &json!({})).unwrap();
+    let parent = |panel: &Panel| panel.app().session.active().unwrap().doc.parent_of(group);
+
+    let mut panel = Panel::new(app, show);
+    let history = undo_len(&panel.app());
+    let row = |panel: &mut Panel, name: &str| panel.rect_role(name, Role::TREE_ITEM).center();
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Locked"));
+    panel.drag_hold_between(from, to);
+    assert!(drag::active::<craft::layers::ui::panel::LayersDrag<RowId>>(panel.ctx()).is_some(), "the group row is held");
+    assert!(drag::mark(panel.ctx()).is_none(), "the locked layer's row shows no mark");
+    panel.release();
+    assert_eq!(parent(&panel), Some(source), "the group stays in its layer");
+    assert_eq!(undo_len(&panel.app()), history, "the refused drop records no step");
+
+    let (from, to) = (row(&mut panel, "Moved"), row(&mut panel, "Open"));
+    panel.drag_hold_between(from, to);
+    assert!(matches!(drag::mark(panel.ctx()), Some(DropMark::Into(_))), "the unlocked layer's row takes the group with a box");
+    panel.release();
+    assert_eq!(parent(&panel), Some(open));
+}
+
 #[test]
 fn a_selection_square_drop_after_next_document_leaves_the_new_artwork_in_place() {
     use crate::tests::panel_harness::Panel;

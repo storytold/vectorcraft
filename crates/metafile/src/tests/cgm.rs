@@ -3,8 +3,8 @@
 //! partitions; and files that aren't binary CGM, hold no picture, are cut short or hold more than
 //! one picture.
 
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::{import_cgm, is_cgm};
 

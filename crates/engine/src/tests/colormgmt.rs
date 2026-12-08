@@ -3,11 +3,11 @@
 
 use std::sync::Mutex;
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Lab, delta_e2000};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ColorMode, Document};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::proof::{ProofSetup, ProofTarget};
 use vectorcraft_render::{RenderOptions, Renderer};
 
@@ -539,8 +539,8 @@ fn mixed_freeform_points_store_through_the_documents_own_profiles() {
     if !super::in_own_process("tests::colormgmt::mixed_freeform_points_store_through_the_documents_own_profiles") {
         return;
     }
+    use craft_geom::{Point, Rect};
     use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
-    use vectorcraft_geom::{Point, Rect};
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();

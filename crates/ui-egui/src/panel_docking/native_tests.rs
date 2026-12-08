@@ -517,7 +517,7 @@ fn art_dragged_from_the_canvas_onto_a_native_panel_window_drops_there() {
     let art = |h: &Harness| format!("{:?}", h.app.session.active().unwrap().doc.node(id).map(|n| &n.kind));
     let before = art(&h);
     let view = h.app.canvas_view().expect("the canvas was drawn");
-    let from = view.to_screen(vectorcraft_geom::Point::new(35.0, 30.0));
+    let from = view.to_screen(craft_geom::Point::new(35.0, 30.0));
     // The first style's tile, found by its name: the panel takes art dropped onto a style or between styles.
     let first = h.app.session.active().unwrap().doc.graphic_styles[0].name.clone();
     let to = {
@@ -728,7 +728,7 @@ fn a_window_menu_panel_stays_shown_while_art_is_selected_and_moved() {
         let before = corner(&h);
         let undo = h.app.session.active().unwrap().history.undo.len();
         let view = h.app.canvas_view().expect("the canvas was drawn");
-        let from = view.to_screen(vectorcraft_geom::Point::new(310.0, 205.0));
+        let from = view.to_screen(craft_geom::Point::new(310.0, 205.0));
         let to = from + vec2(-40.0, 30.0);
         let window = h.host.borrow().windows[&viewport].rect.translate(-ORIGIN.to_vec2());
         assert!(view.rect.contains(from) && view.rect.contains(to), "{panel}: the move stays on the canvas");
@@ -780,6 +780,43 @@ fn a_minimized_palette_window_does_not_cover_the_canvas() {
     h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = false;
     h.frames(2);
     assert!(os_window_at(&h.app, &h.ctx, middle), "the restored window covers the canvas again");
+}
+
+/// A click on a Fill row's swatch, or on the Opacity: link, in a floating Appearance panel's OS window opens its
+/// popover in a popup window, and the popover stays open once that window takes the focus (#11217).
+#[test]
+fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_focus() {
+    for opener in ["Fill swatch", "Opacity:"] {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        h.app.run("select.all", json!({})).unwrap();
+        let viewport = h.float("appearance");
+        h.frames(2);
+        let at = {
+            let host = h.host.borrow();
+            let window = &host.windows[&viewport];
+            window.nodes.iter().chain(&window.texts).find(|(name, _)| name == opener).map(|(_, rect)| rect.center())
+        };
+        let at = at.unwrap_or_else(|| panic!("the window shows {opener}"));
+        let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+        frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(&mut h, viewport, vec![button(at, false)]);
+        h.frames(1);
+        let open = |h: &Harness| {
+            let panel = &h.app.ui.appearance_panel;
+            if opener == "Opacity:" { panel.popup_row.is_some() } else { panel.swatches_for.is_some() }
+        };
+        assert!(open(&h), "{opener} opens its popover");
+        let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+        let popup = popup.unwrap_or_else(|| panic!("{opener}'s popover shows in a popup window"));
+        // The OS gives a popup window that opens the focus.
+        h.host.borrow_mut().focus = popup;
+        for frame in 0..6 {
+            h.frames(1);
+            assert!(open(&h), "{opener}'s popover is still open {frame} frames after its window took the focus");
+        }
+    }
 }
 
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.

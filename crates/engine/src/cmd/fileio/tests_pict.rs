@@ -116,7 +116,7 @@ fn document_export_writes_a_picture_that_opens_again() {
     });
     assert_eq!(paths.len(), 1);
     let b = paths[0].geometric_bounds().unwrap();
-    let want = vectorcraft_geom::Rect::new(10.0, 20.0, 40.0, 60.0);
+    let want = craft_geom::Rect::new(10.0, 20.0, 40.0, 60.0);
     assert!([b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().all(|d| d.abs() < 0.07), "{b:?}");
     assert_eq!(paths[0].appearance.fill().and_then(|f| f.paint.color()).map(|c| c.to_rgba8(1.0)), Some([255, 0, 0, 255]));
     // Use Artboards: one picture each.

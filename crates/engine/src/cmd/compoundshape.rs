@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
-use vectorcraft_geom::{FillRule, PathData, SubPath};
 use vectorcraft_pathops as po;
 use vectorcraft_render::effects;
 
