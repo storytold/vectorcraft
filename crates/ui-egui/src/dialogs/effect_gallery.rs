@@ -29,11 +29,11 @@ use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft_geom::{Affine, Point};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
-use vectorcraft_geom::{Affine, Point};
 
 use super::effect;
 use super::effect_params::{EffectCx, effect_params};
@@ -603,7 +603,7 @@ fn preview_space(w: usize, h: usize, px: f64) -> PixelSpace {
         to_doc: Affine::scale(px),
         px,
         center: Point::new(wf / 2.0, hf / 2.0),
-        size: vectorcraft_geom::Vec2::new(wf, hf),
+        size: craft_geom::Vec2::new(wf, hf),
         channels: vectorcraft_effects::pixel::Channels::Rgb,
         line: 1.0,
         extent: 0.5 * wf.hypot(hf),

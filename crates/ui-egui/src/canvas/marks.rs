@@ -20,10 +20,10 @@ use craft::ui::fonts::FontRef;
 use craft::ui::primitives::{DocRun, DocText, Draw, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
-use vectorcraft_geom::{BezPath, Point, Rect};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_tools::Overlay;
 
@@ -469,7 +469,7 @@ impl HiddenMarks {
         // The ascent of the line holding `byte`, which sizes the mark.
         let ascent = |byte: usize| lay.lines.iter().find(|l| (l.start..l.end).contains(&byte)).or(lay.lines.first()).map_or(0.0, |l| l.ascent);
         let place = |mark: HiddenMark, at: Point, anchor: MarkAnchor, byte: usize| PlacedMark::new(mark, tx.xf * at, anchor, ascent(byte));
-        let along = |angle: f64| vectorcraft_geom::Vec2::new(angle.cos(), angle.sin());
+        let along = |angle: f64| craft_geom::Vec2::new(angle.cos(), angle.sin());
         let mut out = vec![];
         // A list marker's glyphs and a hyphen the layout adds at a break (length 0) stand for no
         // character. Glyphs before the start of an open path draw nothing. A character drawn with
@@ -882,10 +882,10 @@ const COMB_SCALE: f64 = 2000.0;
 /// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
 /// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
 /// and a line through the teeth's tips, in the path's layer color. At most
-/// [`vectorcraft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use vectorcraft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
+    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];

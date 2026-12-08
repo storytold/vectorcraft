@@ -9,7 +9,8 @@
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
 //!   (caps, joins, brushes, fonts, symbols, text content) switches halfway.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
-//!   out of the other group's centre. Compound paths stay compound paths.
+//!   out of the other group's centre. Compound paths stay compound paths; a step of one subpath
+//!   is a plain path.
 //! - **Text, symbols and images** interpolate their transforms (rotation, scale, shear and
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
@@ -19,10 +20,10 @@
 use std::f64::consts::PI;
 use std::sync::Arc;
 
+use craft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
+use craft_geom::shapes::CornerKind;
+use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
-use vectorcraft_geom::kurbo::{ParamCurve, ParamCurveArclen, ParamCurveDeriv};
-use vectorcraft_geom::shapes::CornerKind;
-use vectorcraft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 
 use crate::appearance::{AngleProfile, Appearance, AppearanceItem, Dash, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile};
 use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
@@ -405,7 +406,7 @@ fn lerp_angle(x: Option<&AngleProfile>, y: Option<&AngleProfile>, t: f64) -> Opt
     let pairs = paired_samples(x.map(|p| p.points.as_slice()), y.map(|p| p.points.as_slice()), |f| read(x, f), |f| read(y, f), clean);
     // Whole turns that bring the two angles within half a turn of each other at the first position.
     let d0 = pairs.first().map_or(0.0, |&(_, a, b)| b - a);
-    let turns = vectorcraft_geom::normalize_deg(d0) - d0;
+    let turns = craft_geom::normalize_deg(d0) - d0;
     let value = |a: f64, b: f64| a + (b - a + turns) * t;
     // Both curves are straight between two positions; samples are added where the steps turn
     // through 90° or more between them, since `AngleProfile::from_samples` joins neighbours the
@@ -542,6 +543,29 @@ fn grow(sp: &mut SubPath, n: usize) {
             })
             .unwrap_or(0);
         sp.insert_anchor(seg, 0.5);
+    }
+}
+
+/// Where `sp` sits when everything it draws is one point (a one-click path), or `None` when it
+/// draws more. A one-anchor path has no segments, open or closed, so none of its handles count; an
+/// open path's first incoming and last outgoing handles draw nothing and are not counted either. A
+/// path with no anchors is a point at the origin.
+fn point_of(sp: &SubPath) -> Option<Point> {
+    let Some(f) = sp.anchors.first() else {
+        return Some(Point::ZERO);
+    };
+    if sp.segment_count() == 0 {
+        return Some(f.p);
+    }
+    let last = sp.anchors.len() - 1;
+    let drawn = |i: usize, a: &Anchor| a.p == f.p && (a.h_in == f.p || (!sp.closed && i == 0)) && (a.h_out == f.p || (!sp.closed && i == last));
+    sp.anchors.iter().enumerate().all(|(i, a)| drawn(i, a)).then_some(f.p)
+}
+
+/// Put every anchor of `sp`, handles included, at `p`.
+fn collapse_to(sp: &mut SubPath, p: Point) {
+    for a in &mut sp.anchors {
+        (a.p, a.h_in, a.h_out) = (p, p, p);
     }
 }
 
@@ -919,9 +943,11 @@ pub struct PathPair {
 }
 
 impl PathPair {
-    /// `starts`: the anchor of each path's first subpath its blend starts from (the Blend tool's
-    /// clicks); with neither, closed subpaths start where they twist least.
+    /// `starts`: the anchor of each path its blend starts from (the Blend tool's clicks), counted
+    /// through its subpaths in order; the subpath holding it starts there. Subpaths with neither
+    /// start, when closed, start where they twist least.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
+        let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
         let cb = b.bounds().map(|r| r.center()).unwrap_or_default();
@@ -935,17 +961,19 @@ impl PathPair {
                 (None, Some(y)) => (degenerate(y, ca), y.clone()),
                 (None, None) => continue,
             };
+            // Classified before `grow`, whose splits of a zero-length segment can land a rounding
+            // error away from the point.
+            let points = (point_of(&sa), point_of(&sb));
             let (mut oa, mut ob) = (Orient::of(&sa), Orient::of(&sb));
-            let explicit = i == 0 && (starts.0.is_some() || starts.1.is_some());
-            if explicit {
-                if let Some(s) = starts.0 {
-                    oa.start_at(&sa, s);
-                    start_at(&mut sa, s);
-                }
-                if let Some(s) = starts.1 {
-                    ob.start_at(&sb, s);
-                    start_at(&mut sb, s);
-                }
+            let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
+            let explicit = ka.is_some() || kb.is_some();
+            if let Some(s) = ka {
+                oa.start_at(&sa, s);
+                start_at(&mut sa, s);
+            }
+            if let Some(s) = kb {
+                ob.start_at(&sb, s);
+                start_at(&mut sb, s);
             }
             let closed = sa.closed && sb.closed && sa.anchors.len() > 2 && sb.anchors.len() > 2;
             if closed && (sa.area() * sb.area()) < 0.0 {
@@ -955,6 +983,26 @@ impl PathPair {
             let m = sa.anchors.len().max(sb.anchors.len());
             grow(&mut sa, m);
             grow(&mut sb, m);
+            // A key that is a single point has no segments to keep open or closed, so it takes the
+            // other key's: every step of a closed path blended to a point keeps its closing segment.
+            // Its anchors and handles all go to the point, so a handle that drew nothing on the
+            // point does not bend the closing segment. When both keys are points, each
+            // goes to its own point, so no step grows a curve out of a handle that drew nothing.
+            match points {
+                (Some(p), Some(q)) => {
+                    collapse_to(&mut sa, p);
+                    collapse_to(&mut sb, q);
+                }
+                (Some(p), None) => {
+                    collapse_to(&mut sa, p);
+                    sa.closed = sb.closed;
+                }
+                (None, Some(p)) => {
+                    collapse_to(&mut sb, p);
+                    sb.closed = sa.closed;
+                }
+                (None, None) => {}
+            }
             if closed && !explicit {
                 let r = best_rotation(&sa, &sb);
                 if r != 0 {
@@ -1019,6 +1067,60 @@ pub(crate) fn node_path(n: &Node) -> Option<(PathData, FillRule, Option<Vec<usiz
     }
 }
 
+/// The subpath of `p` holding its anchor `s` (counted through the subpaths in order), and the
+/// anchor's index in it.
+fn locate(p: &PathData, mut s: usize) -> Option<(usize, usize)> {
+    for (k, sp) in p.subpaths.iter().enumerate() {
+        if s < sp.anchors.len() {
+            return Some((k, s));
+        }
+        s -= sp.anchors.len();
+    }
+    None
+}
+
+/// The paths a key object's start anchor ([`BlendSpec::starts`]) is counted through, in order: a
+/// path, a compound path's members, and the paths and compound paths in a group or clipping group
+/// (its children in stacking order, depth first). Each comes with whether it shows (it and every
+/// group around it are visible). Other objects, blends among them, hold none.
+pub fn start_paths(n: &Node) -> Vec<(&PathData, bool)> {
+    fn walk<'a>(n: &'a Node, shown: bool, out: &mut Vec<(&'a PathData, bool)>) {
+        let shown = shown && n.visible;
+        match &n.kind {
+            NodeKind::Path { path, .. } => out.push((path, shown)),
+            NodeKind::Compound { children, .. } => out.extend(children.iter().filter_map(|c| c.path_data().map(|p| (p, shown && c.visible)))),
+            NodeKind::Group { children, .. } => children.iter().for_each(|c| walk(c, shown, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    walk(n, true, &mut out);
+    out
+}
+
+/// How many anchors key object `n` has for a start to name (see [`start_paths`]).
+pub fn start_anchor_count(n: &Node) -> usize {
+    start_paths(n).iter().flat_map(|(p, _)| &p.subpaths).map(|s| s.anchors.len()).sum()
+}
+
+/// Where key object `n`'s start anchor `s` is (see [`start_paths`]).
+pub fn start_point(n: &Node, s: usize) -> Option<Point> {
+    start_paths(n).iter().flat_map(|(p, _)| &p.subpaths).flat_map(|sp| &sp.anchors).nth(s).map(|a| a.p)
+}
+
+/// The child of `children` that start `s` of their group falls in, and the start counted in it.
+fn child_start(children: &[Arc<Node>], s: Option<usize>) -> Option<(usize, usize)> {
+    let mut s = s?;
+    for (i, c) in children.iter().enumerate() {
+        let k = start_anchor_count(c);
+        if s < k {
+            return Some((i, s));
+        }
+        s -= k;
+    }
+    None
+}
+
 // =====================================================================================
 // Object interpolation
 // =====================================================================================
@@ -1063,11 +1165,11 @@ struct LiveRectParts {
 /// The parts of `s` when it is a live rectangle, with its radii as the lengths it draws.
 fn live_rect(s: &LiveShape) -> Option<LiveRectParts> {
     let LiveShape::Rectangle { w, h, radii, kinds, radii_relative, xf } = s else { return None };
-    let base = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
+    let base = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
     let resolved = crate::corners::resolve_stored_radii(&base, radii, *radii_relative);
-    let corners = vectorcraft_geom::corners::path_corners(&base);
+    let corners = craft_geom::corners::path_corners(&base);
     let mut drawn = [0.0; 4];
-    for (c, r) in corners.iter().zip(vectorcraft_geom::corners::fitted_radii(&corners, &resolved)) {
+    for (c, r) in corners.iter().zip(craft_geom::corners::fitted_radii(&corners, &resolved)) {
         if let Some(d) = drawn.get_mut(c.index) {
             *d = r;
         }
@@ -1109,11 +1211,14 @@ impl Lerp {
             {
                 let (oa, ob) = (center_of(a), center_of(b));
                 let n = ca.len().max(cb.len());
+                // A start goes to the child holding it, counted in that child.
+                let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
+                let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
                 let children = (0..n)
                     .filter_map(|i| match (ca.get(i), cb.get(i)) {
-                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (None, None))),
-                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (None, None))),
-                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (None, None))),
+                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (at(sa, i), at(sb, i)))),
+                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (at(sa, i), at(sa, i)))),
+                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (at(sb, i), at(sb, i)))),
                         (None, None) => None,
                     })
                     .collect();
@@ -1181,9 +1286,10 @@ impl Lerp {
             Shape::Path { pair, rules, members } => {
                 let path = pair.at(t);
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
+                // A step of one subpath is a plain path, even between compound paths of one member.
                 match members {
-                    Some((ma, mb)) => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len()),
-                    None => {
+                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len()),
+                    _ => {
                         let mut n = Node::path(NodeId(0), path, Appearance::default());
                         if let NodeKind::Path { rule: r, .. } = &mut n.kind {
                             *r = rule;
@@ -1550,8 +1656,8 @@ impl Spine {
             } else {
                 bp.curve_to(c.p1, c.p2, c.p3);
             }
-            vectorcraft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
-                if let vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) = el
+            craft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
+                if let craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) = el
                     && p.x.is_finite()
                     && p.y.is_finite()
                     && pts.last().is_none_or(|q| q.distance(p) > 1e-9)
@@ -1915,8 +2021,8 @@ impl SpreadLengths {
         } else {
             bp.curve_to(c.p1, c.p2, c.p3);
         }
-        vectorcraft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
-            if let vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) = el
+        craft_geom::kurbo::flatten(bp.iter(), 0.1, |el| {
+            if let craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) = el
                 && p.x.is_finite()
                 && p.y.is_finite()
             {
@@ -2371,7 +2477,7 @@ pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
 mod tests {
     use super::*;
     use crate::appearance::Arrowhead;
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     #[test]
     fn clicked_start_points_pair_up() {
@@ -2388,6 +2494,45 @@ mod tests {
         let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0)], false));
         let m = PathPair::new(&line(0.0), &line(100.0), (None, Some(1))).at(0.5);
         assert_eq!(m.subpaths[0].anchors[0].p, Point::new(55.0, 0.0));
+    }
+
+    /// A start past the first subpath's anchors starts a later subpath, of a path, of a compound
+    /// path's later member or of a path in a group: anchor 4 is the second square's first.
+    #[test]
+    fn clicked_start_points_on_later_subpaths_pair_up() {
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let turned = |x: f64| {
+            let mut s = square(x);
+            s.subpaths[0].anchors.rotate_left(2);
+            s
+        };
+        let two = |x: f64, second: PathData| PathData::new(square(x).subpaths.into_iter().chain(second.subpaths).collect());
+        let (a, b) = (two(0.0, square(20.0)), two(100.0, turned(120.0)));
+        let height = |p: &PathData| PathData::single(p.subpaths[1].clone()).bounds().unwrap().height();
+        // Both second squares started at their anchor 0: opposite corners pair, the step is a point.
+        assert!(height(&PathPair::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
+        // b's second square started at its first corner again: like corners pair.
+        assert!((height(&PathPair::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        // The first squares keep their own pairing either way.
+        assert!(
+            (PathData::single(PathPair::new(&a, &b, (Some(4), Some(4))).at(0.5).subpaths[0].clone()).bounds().unwrap().height() - 10.0).abs() < 1e-6
+        );
+        // The same through a compound path's second member and a group's second path.
+        let leaf = |p: PathData| Arc::new(Node::path(NodeId(0), p, Appearance::default_art()));
+        let compound = |x: f64, second: PathData| {
+            Node::new(NodeId(0), NodeKind::Compound { children: vec![leaf(square(x)), leaf(second)], rule: FillRule::NonZero })
+        };
+        let group = |x: f64, second: PathData| Node::new(NodeId(0), NodeKind::Group { children: vec![leaf(square(x)), leaf(second)], clip: false });
+        let second_height = |n: &Node| match &n.kind {
+            NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } => children[1].geometric_bounds().unwrap().height(),
+            _ => panic!("not a compound path or group: {n:?}"),
+        };
+        for (a, b) in [(compound(0.0, square(20.0)), compound(100.0, turned(120.0))), (group(0.0, square(20.0)), group(100.0, turned(120.0)))] {
+            assert_eq!(start_anchor_count(&a), 8);
+            assert_eq!(start_point(&b, 6), Some(Point::new(120.0, 0.0)));
+            assert!(second_height(&Lerp::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
+            assert!((second_height(&Lerp::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        }
     }
 
     /// A live rectangle `w` by `h` at `(x, 0)` with every corner radius `r`.
@@ -2409,10 +2554,10 @@ mod tests {
         let b = step.path_data().and_then(|p| p.bounds()).unwrap_or_default();
         let centers = [(b.x0 + r, b.y0 + r), (b.x1 - r, b.y0 + r), (b.x1 - r, b.y1 - r), (b.x0 + r, b.y1 - r)].map(|(x, y)| Point::new(x, y));
         let path = step.path_data().map(|p| p.to_bezpath()).unwrap_or_default();
-        let curves = path.segments().filter(|s| matches!(s, vectorcraft_geom::kurbo::PathSeg::Cubic(_))).count();
+        let curves = path.segments().filter(|s| matches!(s, craft_geom::kurbo::PathSeg::Cubic(_))).count();
         assert_eq!(curves, if r > 1e-9 { 4 } else { 0 }, "one arc per corner: {path:?}");
         for seg in path.segments() {
-            if let vectorcraft_geom::kurbo::PathSeg::Cubic(c) = seg {
+            if let craft_geom::kurbo::PathSeg::Cubic(c) = seg {
                 for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     let p = c.eval(u);
                     let d = centers.iter().map(|q| (p - *q).hypot()).fold(f64::INFINITY, f64::min);
@@ -2543,7 +2688,7 @@ mod tests {
     }
 
     fn key(x: f64) -> Arc<Node> {
-        Arc::new(Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()))
+        Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default()))
     }
 
     #[test]
@@ -2920,6 +3065,78 @@ mod tests {
         assert!(pair.at(0.5).bounds().unwrap().height() < 1e-6, "the clicked anchors pair up");
     }
 
+    /// A closed path blended to a single point keeps its closing segment in every step, whichever
+    /// key the point is and however many anchors it has.
+    #[test]
+    fn closed_path_blended_to_a_point_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let point = |count: usize| PathData::single(SubPath::new(vec![Anchor::corner(Point::new(100.0, 20.0)); count], false));
+        let step = |a: &PathData, b: &PathData, t: f64| {
+            let p = lerp_path(a, b, t);
+            assert_eq!(p.subpaths.len(), 1, "one subpath at {t}");
+            (p.subpaths[0].closed, p.subpaths[0].segment_count())
+        };
+        // The point as the second key: the steps nearer it were open, one segment short.
+        assert_eq!(step(&circle, &point(1), 0.75), (true, n), "a one-anchor point as key b");
+        // The point as the first key: the steps nearer it.
+        assert_eq!(step(&point(1), &circle, 0.25), (true, n), "a one-anchor point as key a");
+        // A zero-length two-anchor path counts as a point too.
+        assert_eq!(step(&circle, &point(2), 0.75), (true, n), "a zero-length two-anchor key");
+        // An open line blended to a point stays open.
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(40.0, 0.0)], false));
+        assert_eq!(step(&line, &point(1), 0.75), (false, 1), "an open line keeps its open steps");
+    }
+
+    /// A point whose open path holds handles that draw nothing still counts as a point, and those
+    /// handles do not bend the closing segment.
+    #[test]
+    fn closed_path_blended_to_a_point_with_unused_handles_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let at = Point::new(100.0, 20.0);
+        let stray = Anchor { p: at, h_in: Point::new(130.0, 60.0), h_out: Point::new(70.0, -20.0), kind: Anchor::corner(at).kind };
+        let handles = PathData::single(SubPath::new(vec![stray], false));
+        let end = lerp_path(&circle, &handles, 1.0);
+        assert_eq!(end.subpaths.len(), 1);
+        assert_eq!((end.subpaths[0].closed, end.subpaths[0].segment_count()), (true, n), "the unused handles leave it a point");
+        assert!(end.bounds().is_none_or(|r| r.width() < 1e-9 && r.height() < 1e-9), "the last step draws only the point");
+    }
+
+    /// A point whose anchors land a rounding error apart once split still counts as a point.
+    #[test]
+    fn closed_path_blended_to_a_point_split_with_a_rounding_error_stays_closed() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let small = Point::new(0.3, 0.3);
+        let pair = PathData::single(SubPath::new(vec![Anchor::corner(small); 2], false));
+        let step = lerp_path(&circle, &pair, 0.75);
+        assert_eq!(step.subpaths.len(), 1);
+        assert_eq!((step.subpaths[0].closed, step.subpaths[0].segment_count()), (true, n), "a point split with a rounding error");
+    }
+
+    /// A closed one-anchor path has no segments, so its handles draw nothing and it counts as a
+    /// point: blended to a closed path it draws only the point, and blended to another point no
+    /// step grows a curve out of its handles.
+    #[test]
+    fn closed_one_anchor_path_with_handles_blends_as_a_point() {
+        let at = Point::ZERO;
+        let stray = Anchor { p: at, h_in: Point::new(0.0, 100.0), h_out: Point::new(-50.0, 30.0), kind: Anchor::corner(at).kind };
+        let singleton = PathData::single(SubPath::new(vec![stray], true));
+        let is_point = |p: &PathData| p.bounds().is_none_or(|r| r.width() < 1e-9 && r.height() < 1e-9);
+        let circle = shapes::ellipse(Rect::new(200.0, 0.0, 240.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let end = lerp_path(&circle, &singleton, 1.0);
+        assert_eq!(end.subpaths.len(), 1);
+        assert_eq!((end.subpaths[0].closed, end.subpaths[0].segment_count()), (true, n), "the closed singleton counts as a point");
+        assert!(is_point(&end), "the last step draws only the point: {:?}", end.bounds());
+        let other = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(100.0, 0.0)); 2], false));
+        for t in [0.25, 0.75] {
+            let step = lerp_path(&singleton, &other, t);
+            assert!(is_point(&step), "the step at {t} draws only a point: {:?}", step.bounds());
+        }
+    }
+
     /// A blend between two gradients that repeat steps the count; one between a gradient that
     /// pads and one that repeats switches halfway, as the method does.
     #[test]
@@ -3268,7 +3485,7 @@ mod tests {
             assert!((got - want).abs() < 2e-3, "at {u}: {got} for {want}: {:?}", s.profile);
         }
         let rot = |t: f64, f: f64| stroke(&blend.at(t)).rotation.as_ref().map_or(0.0, |p| p.unwrapped_at(f));
-        assert!((vectorcraft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
+        assert!((craft_geom::normalize_deg(rot(1.0, 0.25)) + 90.0).abs() < 1e-6, "{:?}", s.rotation);
         assert!((rot(0.5, 0.499) - rot(0.5, 0.501)).abs() < 1.0, "no jump where the key started: {:?}", stroke(&blend.at(0.5)).rotation);
     }
 

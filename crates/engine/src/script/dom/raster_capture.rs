@@ -35,8 +35,8 @@
 
 use std::rc::Rc;
 
+use craft_geom::Rect;
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::Rect;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{

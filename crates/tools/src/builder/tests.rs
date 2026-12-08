@@ -1,7 +1,7 @@
 use super::*;
 use crate::testutil::*;
+use craft_geom::shapes;
 use vectorcraft_doc::{Appearance, Selection};
-use vectorcraft_geom::shapes;
 
 fn two_rects() -> (Document, NodeId, NodeId) {
     two_rects_at(0.0)
@@ -140,7 +140,7 @@ fn shape_builder_builds_its_map_once_for_hover_alt_hover_and_a_merge() {
     // The same objects, one of them moved.
     let mut moved = d.clone();
     let second = s.objects[1];
-    moved.node_mut(second).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+    moved.node_mut(second).unwrap().transform(craft_geom::Affine::translate((10.0, 0.0)), false);
     let cx3 = ToolContext { revision: (1, 3), ..cx(&moved, &s, &p) };
     t.pointer(&cx3, &ev(PointerKind::Move, 75.0, 75.0));
     assert_eq!(t.cache.builds, 2, "a hover on a new revision of other art");
@@ -1511,7 +1511,7 @@ fn visible_edges_along_finds_crossed_and_near_edges() {
     for (path, visible) in [
         (shapes::line(Point::new(0.0, 0.0), Point::new(0.0, 100.0)), true),
         (shapes::line(Point::new(50.0, 0.0), Point::new(50.0, 100.0)), false),
-        (vectorcraft_geom::PathData::from_bezpath(&arc), true),
+        (craft_geom::PathData::from_bezpath(&arc), true),
         (shapes::line(Point::new(0.0, 200.0), Point::new(100.0, 200.0)), true),
     ] {
         let id = d.alloc_id();
@@ -1547,7 +1547,7 @@ fn visible_edges_along_skips_an_edge_the_drag_meets_only_past_its_end() {
     curve.move_to((0.0, 0.0));
     curve.curve_to((100000.0, 0.0), (200000.0, 100.0), (300000.0, 100.0));
     let id = d.alloc_id();
-    let mut edge = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&curve), Appearance::default());
+    let mut edge = Node::path(id, craft_geom::PathData::from_bezpath(&curve), Appearance::default());
     edge.name = Some(EDGE_NAME.into());
     let gid = d.alloc_id();
     let mut g = Node::group(gid, vec![empty_sources(&mut d), Arc::new(edge)]);
@@ -1809,8 +1809,8 @@ fn bucket_multi_click_on_an_edge_matches_the_paint_it_draws() {
 /// group makes there: an open path in front, whose outline bounds no face, does not give it.
 #[test]
 fn bucket_triple_click_on_a_made_group_skips_open_paths() {
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_geom::{PathData, SubPath};
     let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
     let mut d = Document::new(500.0, 500.0);
     let l = d.layers[0].id;
@@ -2356,7 +2356,7 @@ fn bucket_alt_shift_samples_gradient_image_and_stroke_color() {
         key: "px".into(),
         width: 3,
         height: 1,
-        xf: vectorcraft_geom::Affine::scale(10.0),
+        xf: craft_geom::Affine::scale(10.0),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -2437,7 +2437,7 @@ fn bucket_keeps_its_map_while_the_document_is_unchanged() {
     t.pointer(&cx2, &ev(PointerKind::Move, 25.0, 50.0));
     assert_eq!(t.cache.builds, 1, "a hover on a new revision of the same art");
     let mut moved = d.clone();
-    moved.node_mut(b).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 0.0)), false);
+    moved.node_mut(b).unwrap().transform(craft_geom::Affine::translate((10.0, 0.0)), false);
     let cx3 = ToolContext { revision: (1, 3), ..cx(&moved, &s, &p) };
     t.pointer(&cx3, &ev(PointerKind::Move, 25.0, 50.0));
     assert_eq!(t.cache.builds, 2, "a hover on a new revision of other art");
@@ -2798,7 +2798,7 @@ fn live_paint_flood_crosses_unstroked_curves_in_built_groups() {
         shapes::line(pt(113.0, 0.0), pt(113.0, 80.0)),
         shapes::line(pt(113.0, 200.0), pt(113.0, 120.0)),
     ];
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Smooth };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Smooth };
     let (start, end) = (pt(102.7, 20.0), pt(109.0, 100.0 + (2500.0f64 - 81.0).sqrt() - 2.0));
     let curve = PathData::single(SubPath::new(
         vec![a(start, start, start + kurbo::Vec2::new(40.0, 40.0)), a(end, end + kurbo::Vec2::new(-30.0, -40.0), end)],
@@ -2818,7 +2818,7 @@ fn live_paint_flood_crosses_unstroked_curves_in_built_groups() {
 
 /// A closed outline: `curve`, then straight lines through `rest` and back to the curve's start.
 fn curve_then_lines(curve: kurbo::CubicBez, rest: &[Point]) -> PathData {
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
     let mut anchors = vec![a(curve.p0, curve.p0, curve.p1), a(curve.p3, curve.p2, curve.p3)];
     anchors.extend(rest.iter().map(|&p| a(p, p, p)));
     PathData::single(SubPath::new(anchors, true))
@@ -2867,7 +2867,7 @@ fn live_paint_flood_crosses_curved_edges_that_outlines_lie_slightly_off() {
     use kurbo::ParamCurve;
     let c = kurbo::CubicBez::new(Point::new(0.0, 0.0), Point::new(30.0, 40.0), Point::new(70.0, 40.0), Point::new(100.0, 0.0));
     let edge = |s: kurbo::CubicBez| {
-        let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+        let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
         PathData::single(SubPath::new(vec![a(s.p0, s.p0, s.p1), a(s.p3, s.p2, s.p3)], false))
     };
     // T-junction: a stroked line ends on the curve at t = 0.4 and parts the faces below it (L and R);
@@ -2982,7 +2982,7 @@ fn live_paint_flood_crosses_an_unstroked_edge_beside_a_stroked_one() {
 #[test]
 fn live_paint_flood_crosses_an_edge_with_a_cusp_at_its_middle() {
     let c = kurbo::CubicBez::new(Point::new(0.0, 0.0), Point::new(100.0, 60.0), Point::new(0.0, 60.0), Point::new(100.0, 0.0));
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
     let edge = PathData::single(SubPath::new(vec![a(c.p0, c.p0, c.p1), a(c.p3, c.p2, c.p3)], false));
     let (g, ids) = live_of(
         vec![
@@ -3816,7 +3816,7 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     twice.subpaths.extend(back);
     assert!(clip(shapes::rectangle(unit), &twice, FillRule::EvenOdd).is_none());
     // A top side drawn as a cubic whose tangent vanishes at its middle shows as well.
-    let a = |p: Point, h_in: Point, h_out: Point| vectorcraft_geom::Anchor { p, h_in, h_out, kind: vectorcraft_geom::AnchorKind::Corner };
+    let a = |p: Point, h_in: Point, h_out: Point| craft_geom::Anchor { p, h_in, h_out, kind: craft_geom::AnchorKind::Corner };
     let (o, x, xy, y) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0));
     let cusp = SubPath::new(vec![a(o, o, x), a(x, o, x), a(xy, xy, xy), a(y, y, y)], true);
     let kept = clip(PathData::single(cusp), &shapes::rectangle(unit), FillRule::NonZero).expect("the sides on the mask's edge");

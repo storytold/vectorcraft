@@ -26,10 +26,10 @@ use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
 use craft::ui::text::NumberField;
+use craft_geom::Point;
 use egui::{Pos2, Ui, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, TOOL_GROUPS, ToolInfo, ToolKey, tool_info};
 
 use crate::VectorcraftApp;
@@ -552,7 +552,10 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
 /// on Path tools' are their Tool Options, as are the Line Segment, Arc, Rectangular Grid and Polar Grid tools'
 /// ([`crate::dialogs::shapes::open_options`]), the Circle tool's ([`crate::dialogs::circle_options::open`]) and the
 /// Curvature Circle tool's ([`crate::dialogs::curvature_circle_options::open`]). The Type on a Path and Vertical Type on a Path
-/// tools' are Type on a Path Options for the selected type on a path.
+/// tools' are Type on a Path Options for the selected type on a path. Of the add-ons' tools, the
+/// Anchor Eraser Brush, Extend Path and Tangent Circle tools' are their options dialogs; the Corner
+/// and Shared Edge Merge tools' are the Anchor Inspector, the Parametric Shape tool's the
+/// Parametric Shape panel and the Smart Pen tool's the Smart Pen panel.
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
     match tool {
         "dimension" => crate::dialogs::dimension::open(app),
@@ -627,6 +630,14 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         // The add-ons' tools.
         _ if crate::addons::pathtools::has_options(tool) => crate::addons::pathtools::open_options(app, tool),
+        // The add-on tools whose options are in a panel: the Corner and Shared Edge Merge tools' in
+        // the Anchor Inspector, the Parametric Shape tool's in the Parametric Shape panel and the
+        // Smart Pen tool's in the Smart Pen panel, the panels their menu items show.
+        vectorcraft_tools::addons::corner_tool::ID | vectorcraft_tools::addons::shared_edge::ID => {
+            crate::panel_docking::reveal_panel(app, crate::addons::pathtools::ID)
+        }
+        vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
+        vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
         _ => Err(format!("the {tool} tool has no options")),
     }
@@ -697,7 +708,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     use vectorcraft_tools::cropimage::{self as crop, PPI_CHOICES};
     let opts = app.session.tool_options();
     let set = opts["rect"].as_array().and_then(|v| match v.iter().filter_map(Value::as_f64).collect::<Vec<_>>()[..] {
-        [x, y, w, h] => Some(vectorcraft_geom::Rect::new(x, y, x + w, y + h)),
+        [x, y, w, h] => Some(craft_geom::Rect::new(x, y, x + w, y + h)),
         _ => None,
     });
     let Some((r, image, own, max)) = app.session.active().and_then(|st| {
@@ -728,7 +739,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     Divider::vertical().show(ui);
     let rulers = crate::canvas::rulers::general_rulers(app);
-    let pivot = vectorcraft_geom::reference_point(r, reference);
+    let pivot = craft_geom::reference_point(r, reference);
     let state = BoxState::new([Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], pivot);
     let mut groups = TransformGroups::NONE;
     (groups.reference, groups.position, groups.size) = (true, true, true);
@@ -742,7 +753,7 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(on) = out.linked {
         edits.push(("linked", json!(on)));
     }
-    let as_option = |b: vectorcraft_geom::Rect| json!([b.x0, b.y0, b.width(), b.height()]);
+    let as_option = |b: craft_geom::Rect| json!([b.x0, b.y0, b.width(), b.height()]);
     for (event, source) in out.events.iter().zip(&out.sources) {
         // A cancelled gesture puts back the box it began from.
         if let EditEvent::Cancel { before: Some(Mixed::Same(row)), .. } = event {
@@ -782,8 +793,8 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The axis-aligned bounds of a box's corners.
-fn quad_bounds(quad: &[Point; 4]) -> vectorcraft_geom::Rect {
-    quad[1..].iter().fold(vectorcraft_geom::Rect::from_points(quad[0], quad[0]), |b, p| b.union_pt(*p))
+fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
+    quad[1..].iter().fold(craft_geom::Rect::from_points(quad[0], quad[0]), |b, p| b.union_pt(*p))
 }
 
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
