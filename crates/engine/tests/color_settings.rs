@@ -2043,3 +2043,23 @@ fn saved_settings_naming_a_removed_installed_profile_leave_the_defaults_with_a_m
     assert_eq!(toasts.len(), 1, "{toasts:?}");
     assert!(toasts[0].message.contains(INSTALLED_CMYK), "{}", toasts[0].message);
 }
+
+#[test]
+fn saved_settings_name_an_unreadable_profile_that_is_still_listed() {
+    let _r = restored_settings();
+    let folder = installed_folder("installed-stale-settings");
+    let file = folder.root.join("Color Settings.json");
+    let chosen = cms::ColorSettings { cmyk: INSTALLED_CMYK.into(), ..cms::ColorSettings::default() };
+    std::fs::write(&file, serde_json::to_vec(&chosen).unwrap()).unwrap();
+    cms::set_active(&cms::ColorSettings::default()).unwrap();
+    let mut s = Session::new();
+
+    assert!(cms::profile(INSTALLED_CMYK).is_some_and(|p| p.kind == cms::ProfileKind::Cmyk));
+    std::fs::remove_file(folder.dir.join("press.icc")).unwrap();
+    s.attach_color_settings(file);
+
+    assert_eq!(cms::active_settings(), cms::ColorSettings::default());
+    let toasts = s.take_toasts();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].message.contains(INSTALLED_CMYK), "{}", toasts[0].message);
+}

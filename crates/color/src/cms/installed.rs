@@ -10,7 +10,8 @@
 //! profile reads it when the setting is first used, and that profile is kept as read and stays listed
 //! until [`use_folders`] (the next start). A file changed or removed after that is used as it then is.
 //!
-//! A folder or file that can't be read is left out of the listing and named in [`warnings`]. The
+//! A folder or file that can't be read is named in [`warnings`]. It is left out of the listing
+//! unless it is a file whose profile a setting has already used. The
 //! next reading tries unreadable files again. If a listed profile fails to load for a setting, a
 //! later use of its name reads the folders again once the listing is 5 seconds old. This continues
 //! until the profile loads or [`use_folders`] resets the listing, even if a reading leaves the
@@ -60,6 +61,8 @@ type Seen = (u64, Option<SystemTime>, Option<Installed>);
 #[derive(Default)]
 struct State {
     folders: Vec<PathBuf>,
+    /// How many times the folder configuration has been reset.
+    folder_generation: u64,
     /// When the folders were last read: `None` before the first time.
     read_at: Option<Instant>,
     #[cfg(test)]
@@ -137,7 +140,7 @@ pub fn os_folders() -> Vec<PathBuf> {
 pub fn use_folders(folders: Vec<PathBuf>) {
     let mut st = state();
     let had = !st.listed.is_empty();
-    *st = State { folders, ..State::default() };
+    *st = State { folders, folder_generation: st.folder_generation.wrapping_add(1), ..State::default() };
     drop(st);
     let forgot = {
         let mut l = loaded();
@@ -181,8 +184,9 @@ pub fn listing_and_warnings(now: bool) -> (Arc<Vec<Installed>>, Vec<String>) {
     (st.listed.clone(), st.warnings.clone())
 }
 
-/// The folders and files the last reading of the folders could not read, each with the error: they
-/// are left out of the listing. A folder that does not exist is not one of them.
+/// The folders and files the last reading of the folders could not read, each with the error.
+/// They are left out of the listing unless a setting has already used the
+/// file's profile. A folder that does not exist is not one of them.
 pub fn warnings() -> Vec<String> {
     state().warnings.clone()
 }
@@ -352,15 +356,15 @@ fn builtin_name(name: &str) -> bool {
 
 /// The installed profile `name`, read from its file the first time and then kept until
 /// [`use_folders`]: `None` when none is listed under that name, an error when its file can't be
-/// read or no longer holds a profile of the listed kind. The error is given again without reading
-/// the file until the next reading. Later lookups can start another reading after [`FRESH`], even
-/// if the profile was left out. The first reading after the error changes
+/// read or no longer holds a profile of the listed kind. A cached error is given again without
+/// reading the file until the next reading. Later lookups can start another reading after
+/// [`FRESH`], even if the profile was left out. Clearing a cached error changes
 /// [`super::profiles_generation`] so that conversions made without the profile are made again.
 pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
     if let Some((_, p)) = loaded().iter().find(|(entry, _)| entry.name == name) {
         return Some(Ok(p.clone()));
     }
-    let (entry, readings) = {
+    let (entry, folder_generation, readings) = {
         let mut st = state();
         if !st.folders.is_empty() && (st.read_at.is_none() || (st.retry_names.contains(name) && st.listing_is_stale())) {
             read(&mut st, LIMITS);
@@ -368,7 +372,7 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
         if let Some(e) = st.failed.get(name) {
             return Some(Err(e.clone()));
         }
-        (st.listed.iter().find(|p| p.name == name)?.clone(), st.readings)
+        (st.listed.iter().find(|p| p.name == name)?.clone(), st.folder_generation, st.readings)
     };
     let read = read_bytes(&entry.path, MAX_BYTES).and_then(|b| IccProfile::from_bytes(Some(name.to_string()), &b)).and_then(|p| {
         if p.kind == entry.kind && p.device_or_color_space() && p.usable() {
@@ -377,6 +381,10 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
             Err(CmsError::BadProfile(format!("{}: no longer the {:?} profile listed", entry.path.display(), entry.kind)))
         }
     });
+    #[cfg(test)]
+    if tests::RESCAN_AFTER_LOAD_READ.replace(false) {
+        rescan();
+    }
     let mut st = state();
     let mut l = loaded();
     if let Some((_, p)) = l.iter().find(|(e, _)| e.name == name) {
@@ -387,11 +395,13 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
             st.retry_names.remove(name);
             l.push((entry, p.clone()));
         }
-        // Cache the error if the folders have not been read since the lookup started.
-        Err(e) if st.readings == readings => {
-            st.failed.insert(name.to_string(), e.clone());
+        Err(e) if st.folder_generation == folder_generation => {
             st.retry_names.insert(name.to_string());
-            st.seen.remove(&entry.path);
+            // Cache the error if the folders have not been read since the lookup started.
+            if st.readings == readings {
+                st.failed.insert(name.to_string(), e.clone());
+                st.seen.remove(&entry.path);
+            }
         }
         Err(_) => {}
     }
@@ -402,6 +412,10 @@ pub(super) fn load(name: &str) -> Option<Result<Arc<IccProfile>, CmsError>> {
 mod tests {
     use super::*;
     use crate::cms::{self, ColorSettings, icc_bytes};
+
+    std::thread_local! {
+        pub(super) static RESCAN_AFTER_LOAD_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// A folder of the test's own. One test at a time uses the process-wide folders, and none are
     /// used again when it ends.
@@ -584,6 +598,29 @@ mod tests {
         assert!(matches!(load(name), Some(Err(_))));
         rescan();
         assert!(off(c.proof_lut(&proof).apply(red)) > 0.01, "proofed once the profile is read");
+        assert!(matches!(load(name), Some(Ok(_))));
+    }
+
+    #[test]
+    fn a_failed_load_during_a_reading_can_be_retried() {
+        let f = Folders::new("load-during-reading");
+        let file = f.dir.join("press.icc");
+        let name = "Test Load During Reading CMYK";
+        std::fs::write(&file, described(cms::GENERIC_CMYK, name)).unwrap();
+        use_folders(vec![f.dir.clone()]);
+        assert_eq!(names(&rescan()), [(name, ProfileKind::Cmyk)]);
+        std::fs::remove_file(&file).unwrap();
+
+        RESCAN_AFTER_LOAD_READ.set(true);
+        assert!(matches!(load(name), Some(Err(_))));
+        let st = state();
+        assert!(st.listed.is_empty());
+        assert!(st.retry_names.contains(name));
+        assert!(!st.failed.contains_key(name));
+        drop(st);
+
+        std::fs::write(&file, described(cms::GENERIC_CMYK, name)).unwrap();
+        set_listing_age(FRESH + Duration::from_secs(1));
         assert!(matches!(load(name), Some(Ok(_))));
     }
 

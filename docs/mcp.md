@@ -1509,8 +1509,9 @@ folders read are `System32\spool\drivers\color` on Windows, the system, computer
 on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
 with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. `warnings` names each
 folder or file the last reading could not read, with the error; a folder that does not exist is not named. Such a
-file is left out and read again at the next reading. A profile is named by its description, or by its file name
-without the extension when it has none. Input, display, output and color space profiles in RGB or CMYK that convert
+file is left out of the listing unless a setting has already used the profile. The file is read again at the next
+reading. A profile is named by its description, or by its file name without the extension when it has none.
+Input, display, output and color space profiles in RGB or CMYK that convert
 both to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a
 profile with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color
 Settings, Assign Profile, Document Setup and Proof Setup offer them with the other profiles of their kind, and Print

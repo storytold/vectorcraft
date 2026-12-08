@@ -859,11 +859,10 @@ impl Session {
     /// Keep Edit › Color Settings (the working spaces, intent and black point compensation) in the
     /// file `path`, and make the settings saved there the active ones (#6335). After
     /// [`Session::attach_profile_store`] and [`use_os_color_profiles`]: they may name a profile
-    /// either one makes available. Settings that can't be read, or that name a profile that is gone
-    /// (a loaded one, or an installed one whose file was removed, also when a profile of the other
-    /// kind has its name), leave the defaults with a log
-    /// record and a message for the app to show ([`Session::take_toasts`]), and the file as it is
-    /// until the settings change.
+    /// either one makes available. If the settings can't be read or applied, the defaults stay
+    /// in use. The session logs a warning and gives the app a message ([`Session::take_toasts`]).
+    /// The message names a working profile that is missing, unreadable, or of the wrong kind.
+    /// The file stays as it is until the settings change.
     pub fn attach_color_settings(&mut self, path: PathBuf) {
         use vectorcraft_color::cms;
         if path.exists() {
@@ -876,11 +875,19 @@ impl Session {
                 }
                 Ok(settings) => cms::set_active(&settings).err().map(|e| {
                     log::warn!("not using the saved color settings {}: {e}", path.display());
-                    // A profile of the other kind with the same name does not stand in for it.
-                    let gone = [(&settings.rgb, cms::ProfileKind::Rgb), (&settings.cmyk, cms::ProfileKind::Cmyk)]
-                        .into_iter()
-                        .find(|(n, kind)| cms::profile(n).is_none_or(|p| p.kind != *kind))
-                        .map(|(n, _)| n);
+                    let gone = match &e {
+                        cms::CmsError::UnknownProfile(name) => Some(name.as_str()),
+                        cms::CmsError::Unsupported(reason) => {
+                            if reason.strip_suffix(" is not an RGB profile") == Some(cms::canonical_name(&settings.rgb)) {
+                                Some(settings.rgb.as_str())
+                            } else if reason.strip_suffix(" is not a CMYK profile") == Some(cms::canonical_name(&settings.cmyk)) {
+                                Some(settings.cmyk.as_str())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
                     match gone {
                         Some(gone) => {
                             format!("The saved Color Settings use the profile “{gone}”, which is no longer available. The default settings are used.")
