@@ -1487,7 +1487,8 @@ fn a_popover_opened_from_an_auto_collapsing_flyout_leaves_the_flyout_open() {
 
 /// A Stroke link click in a pass egui discards still opens Stroke Options. The click is not
 /// replayed, so the rerun reads the open state saved on the discarded pass; the save runs on
-/// every pass.
+/// every pass. A closed popover's body still runs through its exit fade, so the last check is
+/// made a second later, after any fade has ended.
 #[test]
 fn a_discarded_stroke_link_click_opens_stroke_options() {
     for (control_bar, label) in [(true, "Stroke:"), (false, "Stroke")] {
@@ -1507,7 +1508,8 @@ fn a_discarded_stroke_link_click_opens_stroke_options() {
         let passes = h.click_in_discarded_pass(pos);
         assert!(passes > 1, "{label}: the click's pass was discarded and run again");
         assert!(has_stroke_options(&h), "{label}: Stroke Options opens after the discarded click");
+        h.time += 1.0;
         h.frames(2);
-        assert!(has_stroke_options(&h), "{label}: Stroke Options stays open on the frames after");
+        assert!(has_stroke_options(&h), "{label}: Stroke Options is still open once any exit fade has ended");
     }
 }
