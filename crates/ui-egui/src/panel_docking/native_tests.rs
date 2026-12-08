@@ -391,6 +391,33 @@ fn closing_one_document_on_home_shows_floating_tools_on_the_next_frame() {
     assert_eq!(h.host.borrow().windows[&tools].rect, before);
 }
 
+#[test]
+fn closing_an_inactive_tiled_document_on_home_restores_document_navigation() {
+    for draw_frame in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        let tiled = h.app.run("window.arrange.tile", json!({})).unwrap();
+        assert_eq!(tiled["panes"], 3);
+        h.app.run("document.activate", json!({"index": 0})).unwrap();
+        h.app.run("app.home", json!({})).unwrap();
+        h.main_frame(vec![]);
+        let home = h.app.ui.home.unwrap();
+
+        h.app.run("file.close", json!({"index": 2})).unwrap();
+        assert_eq!(h.app.session.active_index(), Some(0));
+        assert_eq!(h.app.ui.home, Some(home));
+        assert_eq!(crate::doc_windows::docked_windows(&h.app).len(), 2);
+        if draw_frame {
+            h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+            h.main_frame(vec![]);
+            assert_eq!(h.app.ui.home, None, "the tiled canvas clears stale Home in one pass");
+            assert!(h.app.ui.tiled);
+        }
+        assert_eq!(h.app.run("window.nextDocument", json!({})).unwrap()["index"], 1);
+    }
+}
+
 /// `window.toolbar.float` with x, y moves the OS window a toolbar made with New Toolbar already has.
 #[test]
 fn floating_a_toolbar_at_a_point_moves_its_native_window() {
