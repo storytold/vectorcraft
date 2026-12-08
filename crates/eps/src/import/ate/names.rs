@@ -14,10 +14,10 @@
 //! line and glyph strikes, a font record's name, type and axes, and a color's type and values:
 //! <https://github.com/Zignixx/firepixel/blob/60e3d5517df3106674b3208eb71e65471b4daec4/crates/fp-fwpng/src/ate_keys.rs>.
 //! The other names here (the sets' lists, a resource and its kind, a font record's version, the
-//! styles' name, parent and features, a Kinsoku set's name and data, a frame's point, curve, first
-//! baseline and path options, the runs and their kerning, a strike's kind and origin, the tab stops
-//! and the paints) are VectorCraft's own reading of the format, matched to the numbers the reader
-//! already uses.
+//! styles' name, parent and features, a Kinsoku set's name and data, a Mojikumi set's name, a
+//! frame's point, curve, first baseline and path options, the runs and their kerning, a strike's
+//! kind and origin, the tab stops and the paints) are VectorCraft's own reading of the format,
+//! matched to the numbers the reader already uses.
 //!
 //! Only the keys the text document's reader looks at, and the dictionaries on the way to them, are
 //! given numbers; any other key keeps its name and is skipped as before. A key that the dictionary
@@ -41,6 +41,9 @@ enum Kind {
     KinsokuSet,
     KinsokuEntry,
     Kinsoku,
+    MojikumiSet,
+    MojikumiEntry,
+    Mojikumi,
     CharSheetSet,
     CharSheetEntry,
     CharSheet,
@@ -90,12 +93,13 @@ const fn set(entry: Kind) -> [Key; 2] {
 
 const FONT_SET: [Key; 2] = set(Kind::FontEntry);
 const KINSOKU_SET: [Key; 2] = set(Kind::KinsokuEntry);
+const MOJIKUMI_SET: [Key; 2] = set(Kind::MojikumiEntry);
 const CHAR_SHEET_SET: [Key; 2] = set(Kind::CharSheetEntry);
 const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 21] = [
+const CHAR_FEATURES: [Key; 22] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -113,6 +117,7 @@ const CHAR_FEATURES: [Key; 21] = [
     ("StrokeColor", "54", Kind::Paint),
     ("FillFlag", "56", Kind::Other),
     ("StrokeFlag", "57", Kind::Other),
+    ("StrokeOverPrint", "60", Kind::Other),
     ("LineCap", "61", Kind::Other),
     ("LineJoin", "62", Kind::Other),
     ("LineWidth", "63", Kind::Other),
@@ -120,7 +125,7 @@ const CHAR_FEATURES: [Key; 21] = [
 ];
 
 /// The paragraph features the reader looks at.
-const PARA_FEATURES: [Key; 22] = [
+const PARA_FEATURES: [Key; 23] = [
     ("Justification", "0", Kind::Other),
     ("FirstLineIndent", "1", Kind::Other),
     ("StartIndent", "2", Kind::Other),
@@ -139,6 +144,7 @@ const PARA_FEATURES: [Key; 22] = [
     ("BurasagariType", "24", Kind::Other),
     ("KinsokuOrder", "25", Kind::Other),
     ("Kinsoku", "27", Kind::Other),
+    ("MojiKumiTable", "28", Kind::Other),
     ("TabStops", "30", Kind::TabStops),
     ("DefaultTabWidth", "31", Kind::Other),
     ("DefaultStyle", "32", Kind::Other),
@@ -169,6 +175,7 @@ impl Kind {
             K::Root => &[("DocumentResources", "0", K::Resources), ("DocumentObjects", "1", K::Objects)],
             K::Resources => &[
                 ("FontSet", "1", K::FontSet),
+                ("MojiKumiTableSet", "3", K::MojikumiSet),
                 ("KinsokuSet", "4", K::KinsokuSet),
                 ("StyleSheetSet", "5", K::CharSheetSet),
                 ("ParagraphSheetSet", "6", K::ParaSheetSet),
@@ -194,6 +201,9 @@ impl Kind {
             K::KinsokuSet => &KINSOKU_SET,
             K::KinsokuEntry => &[("Resource", "0", K::Kinsoku)],
             K::Kinsoku => &[("Name", "0", K::Other), ("Data", "5", K::Other)],
+            K::MojikumiSet => &MOJIKUMI_SET,
+            K::MojikumiEntry => &[("Resource", "0", K::Mojikumi)],
+            K::Mojikumi => &[("Name", "0", K::Other)],
             K::CharSheetSet => &CHAR_SHEET_SET,
             K::CharSheetEntry => &[("Resource", "0", K::CharSheet)],
             K::CharSheet => &[("Name", "0", K::Other), ("Parent", "5", K::Other), ("Features", "6", K::CharFeatures)],
@@ -339,6 +349,26 @@ mod tests {
         // A character style's `Leading` is its key 5; a line's and a glyph's keys the reader doesn't
         // look at keep their names.
         assert_eq!(numbered(named), numbered_form);
+    }
+
+    /// The Mojikumi sets and a paragraph's set take the numbers the reader looks them up by: key 3
+    /// of the resources, each set's name at key 0 of its resource, and key 28 of the features.
+    #[test]
+    fn mojikumi_sets_and_a_paragraphs_set_written_by_name_are_numbered() {
+        let named = parse(
+            "/DocumentResources << /MojiKumiTableSet << /Resources [ << /Resource << /Name (YakumonoHankaku) >> >> ] >> >> \
+             /DocumentObjects << /OriginalNormalParagraphFeatures << /MojiKumiTable 0 /Kinsoku /nil >> >>",
+        );
+        assert_eq!(numbered(named), parse("/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> ] >> >> /1 << /3 << /28 0 /27 /nil >> >>"));
+    }
+
+    #[test]
+    fn a_run_s_stroke_overprint_by_name_is_key_60() {
+        let doc = numbered(parse(
+            "/DocumentObjects << /TextObjects [ << /Model << /StyleRun << /RunArray [ << /RunData << /StyleSheet << \
+             /Features << /StrokeFlag true /StrokeOverPrint true >> >> >> /Length 2 >> ] >> >> >> ] >>",
+        ));
+        assert_eq!(doc, parse("/1 << /1 [ << /0 << /6 << /0 [ << /0 << /0 << /6 << /57 true /60 true >> >> >> /1 2 >> ] >> >> >> ] >>"));
     }
 
     #[test]
