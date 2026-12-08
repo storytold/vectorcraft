@@ -3,8 +3,10 @@
 //! freehand line, as the Knife does, and removes every stretch it crosses; an Alt-drag draws a
 //! rectangle and removes every stretch it touches. Each runs `addon.pathtools.trim` on release, as one undo step, on
 //! every path that can be edited, selected or not. Escape during a drag removes nothing. The
-//! `join` option (on by default) keeps the stretches a path has left side by side as one path;
-//! off, each stretch left between two crossings becomes a path of its own.
+//! `join` option (on by default) keeps the stretches a path has left side by side as one path.
+//! With `join` off, in a subpath that loses a stretch, each stretch that stays between two
+//! crossings or between a crossing and an open end becomes a path of its own or, for a path
+//! of several subpaths, a subpath of its own. A subpath that loses no stretch stays whole.
 //!
 //! Hovering shows in red the stretch a click would remove while finding its crossings takes at
 //! most a twentieth of the work a click may do ([`HOVER`]), and a drag shows what it would remove while

@@ -18965,10 +18965,11 @@ Commands:
   with its appearance, in its place in the stacking order. A path that nothing crosses is removed whole, a compound path that loses its
   last member is removed, and a live shape becomes a plain path. `join` (true or false, default true) says what happens to
   the stretches a path keeps: with true, stretches left side by side stay one piece, and no anchor is added where a stretch
-  that stays meets another; with false, in a subpath that loses a stretch, each stretch left between two crossings becomes
-  a piece of its own, ending in an anchor at each crossing it was divided at, a path of its own with the path's appearance,
-  the first in the path's place in the stacking order and the others just above it, or, for a path of several subpaths, a subpath of its own. A subpath that loses no stretch
-  stays whole. Omitting `join` or giving null keeps the default;
+  that stays meets another; with false, in a subpath that loses a stretch, each stretch that stays between two crossings
+  or between a crossing and an open end becomes a piece of its own, ending in an anchor at each crossing it was divided
+  at, a path of its own with the path's appearance, the first in the path's place in the stacking order and the others
+  just above it, or, for a path of several subpaths, a subpath of its own. A subpath that loses no stretch stays whole.
+  Omitting `join` or giving null keeps the default;
   any other value is an error. The
   pieces of a selected path are selected, and anchors and segments direct-selected on a trimmed path are deselected;
   the rest of the selection stays as it was. One undo step, none when nothing is removed. Only a path that `at`,
