@@ -100,7 +100,7 @@ queries; it has no canvas on which to draw decorations.
 
 ## Install and register
 
-From the repository root, with Rust 1.95+ and the platform's source-build prerequisites installed:
+From the repository root, with Rust 1.100+ and the platform's source-build prerequisites installed:
 
 ```sh
 cargo install --path apps/vectorcraft-cli --locked
@@ -188,7 +188,12 @@ the suite) keep the agent to the folders you give it:
 - A path the agent gives stays in a save or export reply, with the files written beside it. Paths it did not
   give are left out when they are outside the read roots. `save_file`, `document.save` and `file.save` without
   a `path` write the document's own file: the reply then has no `path`, and `files` and `linked` name the files
-  written beside it by their file names. A save without a path known (`file.saveAs` and `file.saveCopy` without
+  written beside it by their file names. In the desktop app, when the document's own file is outside the read
+  roots, `file.save` does not read the file to compare it with the version the app last read or wrote: it replies
+  `{pending: "changedOnDisk"}` when the file's metadata (size, modification time, and on Unix its inode and
+  change time, on Windows its creation time) changed since then, and writes it otherwise. A save to that file
+  (`file.saveCopy` over it included, when the path it is given has the file's own name, ignoring letter case)
+  records only that metadata for the next such check. A save without a path known (`file.saveAs` and `file.saveCopy` without
   one, a document never saved) leaves out the suggested `folder`. `document.exportForScreens` into the `folder`
   of its `exportPreset` leaves out the ZIP's `path` and lists `files` relative to that folder, and an error
   for that export names the folder by its name alone. With Background Export on, an export into the `folder` of
@@ -6196,7 +6201,7 @@ already walks Image Trace. Short agent entry points:
   Symbol Type, `static` by default for the command and `dynamic` by default in the Symbol Options dialog;
   `alignToPixelGrid` is Symbol Options › Align to Pixel Grid, off by default: when it is on, the horizontal and
   vertical straight segments of the paths in the symbol's art snap to whole points (half points for an odd centered
-  stroke) as the art is drawn at the symbol's natural size, its stroke weights become whole points, and each instance
+  stroke) as the art is drawn at the symbol's natural size, its stroke weights of 1 pt or more become whole points, and each instance
   placed at that size, reflected across one axis or not, moves to whole points and goes back to them after every move;
   VectorCraft leaves a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's
   art, where it is, snaps the art again after it is edited, and does not count
@@ -6796,13 +6801,14 @@ already walks Image Trace. Short agent entry points:
   than 8 MiB (`the action set would be larger than 8 MiB`), and then no recording starts. The panel's Create
   New Action button and menu's New Action… open the `actionNew` dialog, whose Record runs this; its Choose Align To at
   playback checkbox sets `automaticAlignTo`.
-- Actions: `ui.action.record {set?, action?, after?}` starts recording a new action in the chosen set, or the current
-  set when `set` is left out, and returns `{set, name}`. With no sets, it creates Set 1. The action gets the next
-  available `Action N` name in that set. With `action`, it records into the action at `action` in set `set` instead
+- Actions: `ui.action.record {set?, action?, after?}` adds a new action with no steps after the existing actions of the
+  chosen set, or the current set when `set` is left out, starts recording into it, and returns `{set, name}`. With no
+  sets, it creates Set 1. The action gets the next available `Action N` name in that set, and `ui.action.stop` puts
+  the recorded steps in it; when none were recorded, the action stays with no steps. With `action`, it records into the action at `action` in set `set` instead
   and returns `{set, action, name}`: `ui.action.stop` puts the recorded steps after step `after` of that action, or
   after its last step when `after` is left out, and the steps after them keep whether they are excluded. The Actions
-  panel's Begin Recording button runs this command with the selected action and its selected step, and with neither
-  when no action is selected. `action` without `set`, `after` without `action`, an index past the last set, action or
+  panel's Begin Recording button runs this command with the selected action and its selected step. When no action is
+  selected, the button opens the `actionNew` dialog instead, as the Create New Action button does. `action` without `set`, `after` without `action`, an index past the last set, action or
   step, an invalid set or an existing recording is an error and leaves the sets and recording unchanged, and so is a
   set where the new action
   would give it more than 1,000 actions or an action set file larger than 8 MiB. While a recording (this one or
@@ -6975,9 +6981,9 @@ already walks Image Trace. Short agent entry points:
   keeps its value. Any other `speed` or `seconds` is an error, and then nothing changes. The setting is kept with the UI
   preferences. The panel menu's Playback Options… opens the `actionPlayback` dialog (`speed`, `seconds`), whose OK runs
   this. Batch… (`action.batch`) plays every step at once whatever the setting.
-- Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` made
-  for it or the action `ui.action.record` named, at the place it named, else in a new action after the last action of
-  its set, and returns `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
+- Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
+  `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
+  `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
   stay, and the rest do not play. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
@@ -10608,15 +10614,18 @@ the help page,
 It returns `{ids}`, the objects whose property changed. While the property is on:
 
 - The object's horizontal and vertical straight segments sit on whole points, or on half points when a stroke centered
-  on the path has an odd weight, so that the stroke's edges fall on the pixel grid. A stroke that is hidden or has no
-  paint does not count. Its stroke weights are whole points, at least 1.
+  on the path has an odd weight, so that the edges of a stroke of whole points fall on the pixel grid. A stroke that is
+  hidden or has no paint does not count. Its stroke weights of 1 pt or more are whole points; a weight below 1 pt is
+  kept as it was set (VectorCraft's own rule), and its painted edges fall between grid lines. Its segments snap to
+  half points when another visible, painted, centered stroke on the object has an odd weight, and to whole points
+  otherwise.
 - Every move, scale, rotation, reflection, shear, Transform Each, Align or Distribute move (of objects or of
   direct-selected anchors), Transform panel change, move of direct-selected anchors or of one anchor
   (`path.moveAnchor`), new anchors from `path.setAnchors`, live shape change (`object.setLiveShape`), move of a
   compound path's path on its own, and artboard move or resize that carries the art (`artboard.move` with
   `moveArt`, `artboard.setProps` with art, Rearrange Artboards) snaps those segments again, as do the art copies of `artboard.move` with `copy` and Duplicate
   Artboards, the copies that `edit.duplicate` and the paste commands move, and `object.slice.move` of an object slice,
-  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds the new weight. An
+  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds a new weight of 1 pt or more. An
   appearance edit that adds, removes, hides, repaints or reweighs a stroke snaps them again too:
   `appearance.setItem`, `appearance.addStroke`, `appearance.removeItem`, `appearance.clear`,
   `appearance.reduceToBasic`, `appearance.showAllHidden`, `appearance.transfer` (both objects), `appearance.copyFrom`
@@ -14025,11 +14034,11 @@ Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
-same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` the bottom-left corner its `y`
-is measured up from, for `"cammGx24"` and `"cammGxPro"` the media's left edge level with the lowest point the cut
-reaches, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
+same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` and `"dmpl"` the bottom-left
+corner their `y` is measured up from, for `"cammGx24"` and `"cammGxPro"` the media's left edge level with the lowest
+point the cut reaches, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
 language with registration marks the first mark, which the machine measures from once it has found the marks. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
-`cut.export` writes; with `"hpgl"` or a CAMM-GL III language the head lifts where the last path ends. It also returns `pathCount` (the paths
+`cut.export` writes, and with `"dmpl"` the closing move back to the origin; with `"hpgl"` or a CAMM-GL III language the head lifts where the last path ends. It also returns `pathCount` (the paths
 cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
 (default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
 `mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
@@ -14043,8 +14052,11 @@ travel the same way as `cut.preview`.
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's
 left edge and `y` up from the media's bottom edge when `mediaLength` is given, else from the lowest point the cut
 reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
-[book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146))
-or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
+[book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146)),
+`"dmpl"` (`;:` and `EC1`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
+command per line, in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
+moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, and the program has
+not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
 describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
