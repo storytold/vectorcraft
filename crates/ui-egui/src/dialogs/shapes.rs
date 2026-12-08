@@ -184,12 +184,10 @@ fn shape_params(kind: &str, values: &Map<String, Value>, lengths: LengthUnits, i
             let shape = form::grid_params(kind, values, lengths);
             if matches!(kind, "polygon" | "star") {
                 params.push(Param::new("sizeByEdge", tl!("Size by Edge Length"), ParamKind::bool(false)));
-                params.push(Param::number("edgeLength", tl!("Edge Length:"), 50.0, 1.0, 3).length(lengths).enabled_when("sizeByEdge", true));
-                params.extend(
-                    shape.into_iter().map(|row| {
-                        if kind == "polygon" && row.key == "radius" { row.enabled_when("sizeByEdge", false) } else { row }
-                    }),
-                );
+                params.push(Param::number("edgeLength", tl!("Edge Length:"), 50.0, 1.0, 3).length(lengths).visible_when("sizeByEdge", true));
+                params.extend(shape.into_iter().map(|row| {
+                    if kind == "polygon" && row.key == "radius" { row.visible_when("sizeByEdge", false) } else { row }
+                }));
             } else {
                 params.extend(shape);
             }

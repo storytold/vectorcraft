@@ -46,6 +46,7 @@ fn own_rows(kind: &str) -> &'static [&'static str] {
     match kind {
         // The grids' Reference Point is their 9-point locator.
         "rectangularGrid" | "polarGrid" => &["reference"],
+        "polygon" | "star" => &["edgeLength"],
         _ => &[],
     }
 }
