@@ -128,6 +128,7 @@ impl VectorcraftApp {
                 renderer: vectorcraft_render::Renderer::new(),
                 texture: None,
                 key: None,
+                trace_source_frame: None,
                 shown: None,
                 last_ms: 0.0,
                 moved: false,

@@ -10,11 +10,12 @@ use craft_geom::{Affine, Point, Rect};
 use egui::{Color32, Ui, pos2, vec2};
 
 use super::artboards::{artboard_paper, paper_color, shows_artboards, shows_transparency_grid};
-use super::cursor::{STILL_SECS, still_wait};
+use super::cursor::{STILL_SECS, only_view_differs, still_wait};
 use super::fill::fill_uncovered;
 use super::grid::textured_quad;
 use super::guides::guide_color;
 use super::{BodyKind, in_gesture};
+use crate::caches::TraceSourceFrame;
 use crate::doc_windows::Win;
 use crate::{CacheKey, VectorcraftApp};
 
@@ -292,13 +293,34 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
 
 /// Upload the art's raster into the canvas texture in the buffer it was rendered into, without
 /// copying its pixels; Pixel Preview's document pixels keep hard edges when magnified.
-pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorcraft_render::Rendered<Vec<u32>>, pixel: bool) {
-    let color = color_image_owned(img);
-    let options = if pixel { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
-    match &mut app.canvas.texture {
-        Some(tex) => tex.set(color, options),
-        None => app.canvas.texture = Some(ctx.load_texture("canvas", color, options)),
+fn upload(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    img: vectorcraft_render::Rendered<Vec<u32>>,
+    key: &CacheKey,
+    opts: &vectorcraft_render::RenderOptions,
+) {
+    let canvas = &mut app.canvas;
+    if key.trace_preview.is_none() {
+        canvas.trace_source_frame = None;
+    } else if let (Some(shown), Some((_, shown_opts))) = (&canvas.key, &canvas.shown)
+        && source_frame_matches(shown, key)
+        && shown_opts == opts
+        && let Some(texture) = canvas.texture.take()
+    {
+        // The preview needs a separate texture so its upload cannot overwrite the source.
+        canvas.trace_source_frame = Some(TraceSourceFrame { key: shown.clone(), opts: shown_opts.clone(), texture });
     }
+    let color = color_image_owned(img);
+    let options = if key.pixel.is_some() { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+    match &mut canvas.texture {
+        Some(tex) => tex.set(color, options),
+        None => canvas.texture = Some(ctx.load_texture("canvas", color, options)),
+    }
+}
+
+fn source_frame_matches(source: &CacheKey, wanted: &CacheKey) -> bool {
+    source.trace_preview.is_none() && only_view_differs(source, &CacheKey { trace_preview: None, ..wanted.clone() })
 }
 
 /// The device pixels a point that the art's frame of a canvas `size` points across renders at:
@@ -383,7 +405,16 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     if vectorcraft_render::placed_document::busy() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
     }
+    if app.canvas.key.is_none() {
+        app.canvas.trace_source_frame = None;
+    }
     poll_worker(app, ui, &key);
+    let current_opts = app.canvas.trace_source_frame.as_ref().map(|_| frame_options(app, &key, mask_view, smooth_images));
+    if let Some((source, opts)) = app.canvas.trace_source_frame.as_ref().zip(current_opts.as_ref())
+        && (!source_frame_matches(&source.key, &key) || &source.opts != opts)
+    {
+        app.canvas.trace_source_frame = None;
+    }
     // With `waits_for_still` set (the web build, which has no render worker), a heavy document is
     // not rendered while only the view changes: the frame shown is drawn reprojected, and the
     // first frame after the view has been still for STILL_SECS renders. An edit meanwhile is drawn
@@ -411,7 +442,7 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     });
     if wait.is_none() && (!same_frame || app.canvas.texture.is_none() || settle) {
         let (fw, fh, frame) = frame_view(pixel, (w, h), &view, ppp);
-        let opts = frame_options(app, &key, mask_view, smooth_images);
+        let opts = current_opts.unwrap_or_else(|| frame_options(app, &key, mask_view, smooth_images));
         draw_frame(app, ui, Frame { key: &key, doc: &doc, effects: &effects, size: (fw, fh), view: frame, opts, pixel });
     }
     report_deferred(app, &effects);
@@ -659,7 +690,7 @@ fn show_worker_frame(app: &mut VectorcraftApp, ctx: &egui::Context, done: crate:
     if done.key.doc != wanted.doc || done.key.trace_preview != wanted.trace_preview || !not_older || done.key.color != color_key() {
         return;
     }
-    upload(app, ctx, done.img, done.key.pixel.is_some());
+    upload(app, ctx, done.img, &done.key, &done.opts);
     if let Some(d) = app.session.documents().iter().find(|d| d.uid as usize == done.key.doc) {
         d.plugin_effects.first_view_done();
     }
@@ -972,7 +1003,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
             effects.first_view_done();
             let width = img.width;
             crate::display_profile::convert_over(display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, view, key.over());
-            upload(app, ui.ctx(), img, pixel.is_some());
+            upload(app, ui.ctx(), img, key, &opts);
             app.canvas.key = Some(key.clone());
             app.canvas.shown = Some((doc.clone(), opts.clone()));
             app.perf.render_ms = render_ms(t0);
@@ -1023,10 +1054,17 @@ pub(super) fn backdrop(
 /// The last rendered frame, placed through the current view `view` while a new one is on its way.
 pub(super) fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasView, rect: egui::Rect, wanted: &CacheKey) {
     let rotation = view.rotation;
-    if let (Some(tex), Some(k)) = (&app.canvas.texture, &app.canvas.key)
-        && k.doc == wanted.doc
-        && (k.trace_preview.is_none() || k.trace_preview == wanted.trace_preview)
-    {
+    let frame = match (&app.canvas.texture, &app.canvas.key) {
+        (Some(tex), Some(k)) if k.doc == wanted.doc && (k.trace_preview.is_none() || k.trace_preview == wanted.trace_preview) => Some((tex, k)),
+        _ if wanted.trace_preview.is_none() => app
+            .canvas
+            .trace_source_frame
+            .as_ref()
+            .filter(|source| source_frame_matches(&source.key, wanted))
+            .map(|source| (&source.texture, &source.key)),
+        _ => None,
+    };
+    if let Some((tex, k)) = frame {
         // The frame being shown covers the canvas rect it was rendered for. While a panel is
         // dragged that rect is a different size, so reprojecting the frame through the *current*
         // rect stretches the art to the new size until the worker's frame arrives, then it snaps

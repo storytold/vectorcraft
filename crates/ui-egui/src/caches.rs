@@ -13,6 +13,7 @@ pub struct CanvasCache {
     pub renderer: vectorcraft_render::Renderer,
     pub texture: Option<egui::TextureHandle>,
     pub key: Option<CacheKey>,
+    pub(crate) trace_source_frame: Option<TraceSourceFrame>,
     /// The document the frame shown was rendered from, and the options it was rendered with, with
     /// [`Self::key`]: when only the document changes, the canvas renders again only where it
     /// changed, measured by [`Self::renderer`], which drew it ([`vectorcraft_render::Renderer::changed`]).
@@ -352,6 +353,13 @@ pub type CharacterQuadsCache = ((u64, u64, NodeId, usize, usize), (Vec<[Point; 4
 /// [`CanvasCache::tabs_guide_axis`]: the guide line, for (document uid, text object, paragraph,
 /// revision).
 pub type TabsGuideAxisCache = ((u64, NodeId, usize, u64), Option<(Point, Point, Vec2)>);
+
+/// The source artwork to show if the Image Trace preview is dismissed before a new source frame arrives.
+pub(crate) struct TraceSourceFrame {
+    pub(crate) key: CacheKey,
+    pub(crate) opts: vectorcraft_render::RenderOptions,
+    pub(crate) texture: egui::TextureHandle,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CacheKey {
