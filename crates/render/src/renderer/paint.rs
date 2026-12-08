@@ -21,6 +21,20 @@ impl Renderer {
         ctx.stroke_path(&screen);
     }
 
+    /// Path `bp` in Outline view: its black hairline, over its area filled black when it is a
+    /// glyph of live type ([`Self::outline_type`]).
+    pub(crate) fn outline_shape(&mut self, ctx: &mut RenderContext, f: &Frame, bp: &BezPath, rule: FillRule) {
+        if self.outline_type {
+            let mut screen = bp.clone();
+            screen.apply_affine(f.view);
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint(f.ink.fixed([0, 0, 0, 255]));
+            ctx.set_fill_rule(fill_rule(rule));
+            ctx.fill_path(&screen);
+        }
+        self.hairline(ctx, f, bp, [0, 0, 0, 255]);
+    }
+
     pub(super) fn draw_shape(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, bp: &BezPath, rule: FillRule) {
         if !drawable(self.control_box(n, bp), f.view, n) {
             return;
@@ -29,7 +43,7 @@ impl Renderer {
             return self.draw_shape_fx(ctx, f, n, bp, rule);
         }
         if f.opts.outline {
-            self.hairline(ctx, f, bp, [0, 0, 0, 255]);
+            self.outline_shape(ctx, f, bp, rule);
             return;
         }
         // Bounds only matter to gradients and patterns (their geometry is relative to the object).
