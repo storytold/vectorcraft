@@ -14095,7 +14095,8 @@ the media: for a Graphtec or Roland GX machine this is its cutting width, which 
 loads, listed as `mediaLoad`; a job for one may give the loaded media's width, up to `mediaLoad` (484 mm for a
 CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
-the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
+the machine's panel), for a Graphtec machine its tool conditions (`conditions`, the count, numbered from 1), the
+`speeds` it takes in cm/s and its `acceleration` range, its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
@@ -14125,11 +14126,22 @@ past the widest media the machine loads is refused (for a Graphtec machine, the 
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
 (3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
-`toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
-only in the Silhouette ones: given in another language, or for a
-machine that takes its speed or force from its panel, each is refused, and a step outside the machine's range (1 to
-255 without a machine) is refused too. Left out, `toolSpeed` and `toolForce` are set on the machine's panel; a
-Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+`toolSpeed` and `toolForce` are set only in the GP-GL languages, `toolAcceleration` and `toolCondition` only in
+`"gpgl"`, and `bladeOffset` (mm, from 0 to 2; default 0.9) only in the Silhouette ones: given in another language, or
+for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range is
+refused too. Without a machine, a Silhouette language takes only the forces every machine of that generation
+takes: 1 to 33 for `"silhouetteLegacy"`, `"silhouetteCameo3"` and `"silhouetteCameo4"`. Other steps are from 1 to
+255 without a machine. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
+all, and `toolCondition` names the machine's tool condition to cut with (from 1 to the machine's `conditions`, or 1
+to 8 without a machine); the speed, force and acceleration given are set on that condition. A Graphtec machine takes
+its speed in cm/s and only the speeds its `speeds` lists, as each series' user manual gives them (for example the
+[CE7000 User Manual](https://mygraphtec.jp/site_download/manual/CE7000-UM-152-ENG.pdf), "Setting the speed", and the
+[CE8000 manual](https://mygraphtec.jp/site_download/manual/ce8000/HTML_ENG/ce8000_eng/CE8000-151-02-01.html), 2.10
+"Selecting Tool Condition"); with an acceleration and a speed that the machine replaces with values it works out
+itself (64 cm/s with acceleration 3 on the CE6000-60, CE7000-60, CE8000-40 and CE8000-60, and 65 cm/s or faster with
+acceleration 2 on the CE6000-120, CE7000-130, CE7000-160 and CE8000-130), the job is made with a warning. Left out,
+the tool condition, speed, force and acceleration are set on the machine's panel; a Silhouette job with a blade, not a
+pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
 the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
 `deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
 for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
@@ -14162,7 +14174,10 @@ moves follow the device definition the [DMPL article](https://en.wikipedia.org/w
 not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
-describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
+describes; the cutter's panel must be set to 0.1 mm steps; before the moves, `toolCondition` adds `J` with the
+condition, `toolSpeed` adds `!` with the speed, and `toolForce` with `toolAcceleration` adds `*` with the
+acceleration and the force, the last two followed by `,` and the condition when one is given; a Graphtec machine's
+speed in cm/s is written as 100 plus the cm/s, which the command list reads as cm/s), or the GP-GL
 dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
@@ -14186,7 +14201,7 @@ ranges, layout and order rules above are VectorCraft's own.
 ```
 
 File › Cut… (`ui.cutDialog`) opens the `cut` dialog for the selected paths. Its fields are `machine`, `language`,
-`tool`, `toolSpeed`, `toolForce`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
+`tool`, `toolCondition`, `toolSpeed`, `toolForce`, `toolAcceleration`, `bladeOffset`, `toolDepth`, `passes`, `overcut`, `origin`, the position as `positionX` and
 `positionY`, `scale` in percent, `rotation`, `mirrorHorizontal`, `mirrorVertical`, `copies`, `columns` (unset for one
 row), `spacing`, `mediaWidth` and `mediaLength`; the tool settings a machine's language does not set are hidden. The
 dialog cuts the selection with the default `tolerance` and estimates the time at 100 mm per second; `ids`,
@@ -14196,7 +14211,9 @@ of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
 still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
-and media size last used with it. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
+and media size last used with it. A `ui.dialog.set` request keeps the tool settings it gives with the machine; send
+the machine and its tool settings in the same `fields` list, since a later request that chooses another machine before
+the dialog is next drawn loads that machine's settings over the ones an earlier request gave. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
 keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
 things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
 allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
