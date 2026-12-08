@@ -50,7 +50,7 @@ use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::text::{NumberField, NumberPick};
-use egui::{Pos2, Ui};
+use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{MAX_REPEATS, MIN_STOPS, insert_stop, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{Color, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
@@ -61,7 +61,7 @@ use vectorcraft_tools::params::stops_json;
 // PLAN: assumed hub-w2's `panels::{proxy(app, ui), part_hidden(app, key), set_part_hidden(app, key, on), live_run, Live}` (co.A2, op.A5).
 use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
-// PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Screen(Pos2)}` (co.A5).
+// PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
 use crate::dialogs::gradient_stop::{self, Anchor};
 use crate::edits::{EditPath, apply_edits, apply_event};
 // PLAN: assumed widgets-w13's `paint_preview::{paint_face(&GradientPaint) -> FacePaint, paint_rect(&ContentPainterCx, Rect, &Paint)}` (wg.S6).
@@ -110,6 +110,10 @@ pub struct GradientUi {
     /// A Location gesture's stop was lost in another edit's preview it joined and the selection was cleared: the stop
     /// selected when it began, selected again if that preview is canceled or undone.
     pub(crate) location_restore: Option<LocationRestore>,
+    /// Counts the stop popovers the slider's color requests opened. The slider is drawn under this number, so the
+    /// color popover the framework's editor opens with each request starts closed in the next pass and only the stop
+    /// popover stays.
+    pub(crate) slider_generation: u64,
 }
 
 /// The selection a Location gesture cleared in a joined preview, and the preview whose rollback restores it.
@@ -1031,7 +1035,7 @@ fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
         if chip.clicked
             && let Some(i) = sel
         {
-            gradient_stop::open_at(app, i, Anchor::Screen(chip.response.rect.left_bottom()));
+            gradient_stop::open_at(app, i, Anchor::Opener(chip.response.rect));
         }
         if let Some(p) = point {
             Text::new(p.color.to_hex().to_uppercase()).shade(Shade::Muted).show(ui);
@@ -1131,7 +1135,7 @@ fn host_fields(app: &mut VectorcraftApp, ui: &mut Ui, g: &Gradient, is_grad: boo
             Text::new(tl!("Color:")).shade(Shade::Muted).show(ui);
             let chip = Swatch::new(tl!("Edit the stop"), srgba(&s.color, 1.0)).tooltip(tl!("Edit the stop")).show(ui);
             if chip.clicked {
-                open_popover(app, i, chip.response.rect.left_bottom());
+                open_popover(app, i, chip.response.rect);
             }
             // A linked stop names its swatch and tint.
             let caption = match &s.swatch {
@@ -1434,14 +1438,19 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         None => shown_stop(app, stops).map(StopRef::Color),
     };
     let mut shared = selected;
-    let out = GradientEditor::new(tl!("Gradient"), Bind::given(editor_stops(g)))
-        .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
-        .fields(false)
-        .midpoints(midpoint_selectable(app))
-        .sampler(&sampler)
-        .shared_selection(Bind::bound(&mut shared))
-        .drop_target::<PanelDrag>()
-        .show(ui);
+    let midpoints = midpoint_selectable(app);
+    let out = ui
+        .push_id(app.ui.gradient_panel.slider_generation, |ui| {
+            GradientEditor::new(tl!("Gradient"), Bind::given(editor_stops(g)))
+                .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
+                .fields(false)
+                .midpoints(midpoints)
+                .sampler(&sampler)
+                .shared_selection(Bind::bound(&mut shared))
+                .drop_target::<PanelDrag>()
+                .show(ui)
+        })
+        .inner;
     let events = &out.edit.events;
     if !is_grad {
         // The slider shows the default gradient: an edit of it applies a gradient first.
@@ -1475,8 +1484,10 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         }
     }
     if let Some(request) = &out.color_requested {
-        let at = request.rect.map_or(out.edit.response.rect.left_bottom(), |r| r.left_bottom());
-        open_popover(app, request.index, at);
+        // The editor also opens its own color popover on the request (with its fields off, it does so whether or not
+        // `color_popover` is set), and the panel does not apply that popover's colors: a new generation drops it.
+        app.ui.gradient_panel.slider_generation += 1;
+        open_popover(app, request.index, request.rect.unwrap_or(out.edit.response.rect));
     }
     // A colour swatch dropped on the slider: a global or spot colour (or a tint of one) stays linked,
     // except when the color comes from another document. Swatch rows held across File › Revert change
@@ -1515,10 +1526,11 @@ fn gradient_eyedropper(app: &mut VectorcraftApp, option: &str) {
     app.session.set_tool_option(option, &json!(back));
 }
 
-/// Open the stop popover for stop `i` at screen position `at`, the stop selected first.
-fn open_popover(app: &mut VectorcraftApp, i: usize, at: Pos2) {
+/// Open the stop popover for stop `i` under `opener`, the screen rect of the control that opened it, the stop selected
+/// first.
+fn open_popover(app: &mut VectorcraftApp, i: usize, opener: egui::Rect) {
     select_stop(app, Some(i));
-    gradient_stop::open_at(app, i, Anchor::Screen(at));
+    gradient_stop::open_at(app, i, Anchor::Opener(opener));
 }
 
 /// The panel menu's rows, in the reference panel's order; each row is a `ui.gradient.*` command
