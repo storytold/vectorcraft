@@ -708,7 +708,7 @@ fn a_colour_glyph_on_a_path_turns_with_it() {
     let mut t = TextObject::point(KPoint::ZERO, &COLOUR_CHAR.to_string(), st);
     let upright = layout(&db, &t).glyphs[0].placed_colour(kurbo::Affine::IDENTITY).unwrap().geometric_bounds().unwrap();
     let down = kurbo::Shape::to_path(&kurbo::Line::new((0.0, 0.0), (0.0, 400.0)), 0.1);
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&down), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&down), start: 0.0, end: None };
     let b = layout(&db, &t).glyphs[0].placed_colour(kurbo::Affine::IDENTITY).unwrap().geometric_bounds().unwrap();
     assert!(upright.height() > 2.0 * upright.width(), "upright, the `l` is tall: {upright:?}");
     assert!((b.width() - upright.height()).abs() < 1.0 && (b.height() - upright.width()).abs() < 1.0, "on its side: {b:?}");

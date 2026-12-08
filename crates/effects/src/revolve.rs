@@ -2,10 +2,10 @@
 //! exporter.
 use std::sync::Arc;
 
+use craft_geom::{FillRule, PathData, PathEl, Point, Rect, Vec2};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
-use vectorcraft_geom::{FillRule, PathData, PathEl, Point, Rect, Vec2};
 use vectorcraft_three_d::{Edge, PlanarFace, Revolve, SolidFaces};
 
 use crate::solids::wireframe::{WireFace, wireframe_params};
@@ -701,7 +701,7 @@ fn surface(
     group.blend = blend;
     if let Some(mask) = mask {
         let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
-        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
     Some((keys, group, kept, seal, false))
@@ -1113,6 +1113,12 @@ pub fn revolve_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     art_reporting(doc, n, false, Build::Draw, &mut None)
 }
 
+/// [`revolve_art_drawn_in`] as the canvas draws it while a 3D and Materials panel control is
+/// dragged: a rendered image is made at Low quality, whatever quality the effect holds.
+pub fn revolve_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    art_reporting(doc, n, false, Build::Draft, &mut None)
+}
+
 /// [`revolve_art_in`], or with `expand` Revolve's Expand Appearance art, built for `build`, with
 /// the reason a rendered image can't be made kept in `warning`. Item effects separate the shadow
 /// plane behind every fill and stroke; opaque Normal object effects keep one image with shadows.
@@ -1264,7 +1270,7 @@ fn surface_image(
     warning: &mut Option<String>,
 ) -> Option<(Vec<Arc<Node>>, Arc<Node>)> {
     let p = merged_params(&fx.id, &fx.params);
-    let settings = crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?;
+    let settings = to.build.settings(crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?);
     let (paint, opacity, blend) = paint_of(item);
     let result = if crate::solids::rendered::reshapes_paths_only(later) {
         Err(crate::solids::rendered::PATHS_ONLY.into())
@@ -1282,7 +1288,7 @@ fn surface_image(
                 }
                 None => lighting,
             };
-            if to.build == Build::Draw {
+            if matches!(to.build, Build::Draw | Build::Draft) {
                 return crate::solids::rendered::art_apart(to.doc, to.id, &lighting, &meshes, settings, to.apart).map(Some);
             }
             image_for(to, &lighting, &meshes, settings).map(|image| image.map(|image| (vec![], image)))
@@ -1309,7 +1315,7 @@ fn members_image(
     warning: &mut Option<String>,
 ) -> Option<Arc<Node>> {
     let p = merged_params(&fx.id, &fx.params);
-    let settings = crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?;
+    let settings = to.build.settings(crate::render_settings(&fx.id, &p).filter(|_| to.build != Build::Vector)?);
     let profiles = shapes.iter().filter(|s| surface_item(&s.items).is_some());
     let surfaces = profiles.clone().filter_map(|s| surface_item(&s.items));
     let result = if profiles.clone().next().is_none() {
@@ -1720,9 +1726,9 @@ fn group_art(doc: Option<&Document>, n: &Node, expand: bool, build: Build, warni
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Affine, BezPath};
     use serde_json::json;
     use vectorcraft_doc::{Document, NodeId};
-    use vectorcraft_geom::{Affine, BezPath};
     fn profile_node() -> Node {
         let mut b = BezPath::new();
         b.move_to((100.0, 40.0));
@@ -1871,8 +1877,8 @@ mod tests {
     }
     #[test]
     fn a_fill_without_the_revolve_keeps_the_even_odd_hole() {
-        use vectorcraft_geom::FillRule;
-        use vectorcraft_geom::hit::fill_contains;
+        use craft_geom::FillRule;
+        use craft_geom::hit::fill_contains;
         // Two nested squares drawn in the same direction: only the even-odd rule leaves a hole.
         let [outer, inner] = [(100.0, 200.0), (130.0, 170.0)].map(|(lo, hi)| {
             let mut b = BezPath::new();
@@ -1921,7 +1927,7 @@ mod tests {
         let mut n = profile_node();
         n.id = d.alloc_id();
         n.appearance.effects.push(fx());
-        let mut stroke = |_: &mut Document, _: &PathData, _: vectorcraft_geom::FillRule, _: &vectorcraft_doc::StrokeLayer| None;
+        let mut stroke = |_: &mut Document, _: &PathData, _: craft_geom::FillRule, _: &vectorcraft_doc::StrokeLayer| None;
         let art = crate::expand_leaf(&mut d, &n, &mut stroke).unwrap();
         let mut ids = std::collections::HashSet::new();
         fn visit(n: &Node, ids: &mut std::collections::HashSet<NodeId>) {
@@ -2098,12 +2104,12 @@ mod tests {
             .map(|i| {
                 let (s, c) = (i as f64 * std::f64::consts::PI / 600.0).sin_cos();
                 let r = if i % 2 == 0 { 100.0 } else { 60.0 };
-                vectorcraft_geom::Anchor::corner(vectorcraft_geom::Point::new(200.0 + r * c, 200.0 + r * s))
+                craft_geom::Anchor::corner(craft_geom::Point::new(200.0 + r * c, 200.0 + r * s))
             })
             .collect();
         Arc::new(Node::path(
             NodeId(id),
-            PathData::new(vec![vectorcraft_geom::SubPath::new(anchors, true)]),
+            PathData::new(vec![craft_geom::SubPath::new(anchors, true)]),
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
         ))
     }
@@ -2268,8 +2274,8 @@ mod tests {
 
     #[test]
     fn paint_copies_are_counted_on_the_faces_the_fill_rule_draws() {
+        use craft_geom::FillRule;
         use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
-        use vectorcraft_geom::FillRule;
         // Three nested squares drawn in the same direction, swept part way with Cap: under the
         // even-odd rule each cut side is a ring and the inner square, and under the nonzero rule
         // each cut side is one whole square.

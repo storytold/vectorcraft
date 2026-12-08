@@ -524,6 +524,7 @@ struct Choices {
     select_similar: &'static str,
     recent_urls: Vec<String>,
     gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     active_appearance_item: Option<cmd::appearance::ActiveItem>,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
@@ -540,6 +541,7 @@ impl Choices {
             select_similar: s.select_similar,
             recent_urls: s.recent_urls.clone(),
             gradient_stop: s.gradient_stop,
+            gradient_mid: s.gradient_mid,
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             envelope_defaults: s.envelope_defaults,
@@ -555,6 +557,7 @@ impl Choices {
         s.select_similar = self.select_similar;
         s.recent_urls = self.recent_urls;
         s.gradient_stop = self.gradient_stop;
+        s.gradient_mid = self.gradient_mid;
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.envelope_defaults = self.envelope_defaults;
@@ -570,6 +573,7 @@ impl Choices {
         swap(&mut self.select_similar, &mut s.select_similar);
         swap(&mut self.recent_urls, &mut s.recent_urls);
         swap(&mut self.gradient_stop, &mut s.gradient_stop);
+        swap(&mut self.gradient_mid, &mut s.gradient_mid);
         swap(&mut self.freeform_point, &mut s.freeform_point);
         swap(&mut self.active_appearance_item, &mut s.active_appearance_item);
         swap(&mut self.envelope_defaults, &mut s.envelope_defaults);
@@ -2816,6 +2820,9 @@ impl Session {
         }
         note_ids(self);
         raise_ids(self);
+        // The selected gradient stop, midpoint and freeform point before the run: Undo of the run's step puts them back.
+        let c = &job.world.choices;
+        let gradient_marks = cmd::gradient::GradientMarks::new(c.gradient_stop, c.gradient_mid, c.freeform_point);
         let mut start = std::mem::take(&mut job.world.docs);
         for st in &self.docs {
             let changed = start.iter().find(|b| b.uid == st.uid).is_none_or(|b| !st.same_content(&b.doc));
@@ -2844,7 +2851,7 @@ impl Session {
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()));
+                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()), Some(gradient_marks));
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {

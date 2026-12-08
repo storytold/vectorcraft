@@ -57,12 +57,12 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and how many images
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
-    /// The last value records whether an image was left out while making the grid.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool),
+    /// The last two values record whether an image was left out and whether draft fallback pixels were drawn.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures and whether an image was left out.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool),
+    /// document space. The remaining values record decode failures, omitted images and draft fallback pixels.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -70,7 +70,7 @@ pub(super) enum KeptImage {
 pub(crate) struct ShadowEntry {
     pub(super) node: Drawn,
     pub(super) linear: [u64; 4],
-    pub(super) anchor: vectorcraft_geom::Point,
+    pub(super) anchor: craft_geom::Point,
     /// Pixel offset of the raster's top-left from the anchor's view position.
     pub(super) rel: (f64, f64),
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
@@ -98,6 +98,8 @@ pub(crate) struct ShadowEntry {
 /// A shadow or glow raster ready to draw ([`Renderer::draw_shadow`]).
 pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// Whether the silhouette contains draft fallback pixels.
+    pub(super) showed_still: bool,
     /// Raster to view pixels.
     pub(super) at: Affine,
     pub(super) mode: vectorcraft_doc::color::BlendMode,
@@ -221,7 +223,8 @@ pub(crate) struct Reads {
     /// Pattern paints: the pattern definitions. Their art can hold anything, so content painted
     /// with a pattern reads everything else too.
     pub(super) patterns: bool,
-    /// Symbol instances, type with inline graphics, pattern art and brush art: the symbols' art.
+    /// Symbol instances, visible 3D effects with mapped art, type with inline graphics, pattern
+    /// art and brush art: the symbols' art.
     /// Symbol art can hold anything, so content that shows a symbol reads everything else too.
     pub(super) symbols: bool,
     /// Images, placed documents, symbol art, pattern art and brush art: their pixels and files,
@@ -244,6 +247,10 @@ pub(crate) struct Reads {
     /// it shows are found with the document's inputs ([`DocInputs`]). Those in brush art are found
     /// with the brush library ([`crate::brush_fx::BrushCache`]).
     pub(super) plugins: bool,
+    /// 3D effects on its objects: whether their rendered images draw at Low quality
+    /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
+    /// can hold them too.
+    pub(super) three_d: bool,
 }
 
 impl Reads {
@@ -258,7 +265,7 @@ impl Reads {
     /// strokes. Pattern tiles draw with progressive previews off.
     pub(crate) fn of_all<'a>(nodes: impl Iterator<Item = &'a Node>) -> Self {
         let mut reads = Self::default();
-        nodes.for_each(|n| reads.add(n));
+        nodes.for_each(|n| reads.add(n, n.visible, false));
         reads.placed_documents |= reads.symbols || reads.brushes;
         if reads.symbols || reads.patterns || reads.brushes {
             return Self {
@@ -270,6 +277,7 @@ impl Reads {
                 brushes: true,
                 text: true,
                 plugins: reads.plugins,
+                three_d: true,
             };
         }
         reads
@@ -299,35 +307,62 @@ impl Reads {
         Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
     }
 
-    fn add(&mut self, n: &Node) {
+    /// Adds what `n` and its descendants read. `drawn` is whether `n` draws: a hidden child does
+    /// not. Opacity-mask art counts as drawn whatever its owner's visibility, since a forced draw
+    /// of a hidden object applies its mask. A drawn blend with at least two keys can show hidden
+    /// keys and their descendants in its steps, and `blend_step` keeps those descendants drawn
+    /// whatever their visibility. Symbols mapped by 3D effects count only on drawn nodes and
+    /// visible appearance items.
+    fn add(&mut self, n: &Node, drawn: bool, blend_step: bool) {
         let pattern = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Pattern { .. });
-        n.walk(&mut |c| {
-            self.plugins |= effects::has_plugin_effect(c);
-            for item in &c.appearance.items {
-                self.patterns |= pattern(item.paint());
-                self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        self.plugins |= effects::has_plugin_effect(n);
+        // A plug-in's painted pieces can name a pattern whose art holds 3D effects.
+        self.three_d |= effects::has_revolve(n) || effects::has_solid(n) || effects::has_plugin_effect(n);
+        self.symbols |= drawn
+            && std::iter::once(&n.appearance.effects)
+                .chain(n.appearance.items.iter().filter(|i| i.visible()).map(AppearanceItem::effects))
+                .flatten()
+                .any(|e| {
+                    e.visible
+                        && !effects::renders_wireframe(e)
+                        && ((effects::takes_graphics(&e.id) && !effects::mapped_graphics(&e.params).is_empty())
+                            || (effects::takes_map_art(&e.id)
+                                && effects::classic_shading(&e.params).surface.id() != "wireframe"
+                                && !effects::surface_maps(&e.params).is_empty()))
+                });
+        for item in &n.appearance.items {
+            self.patterns |= pattern(item.paint());
+            self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+        }
+        // A brush's art can hold 3D effects too.
+        self.three_d |= self.brushes;
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => self.symbols = true,
+            NodeKind::Image(_) => self.images = true,
+            // A placed document's art can hold type, drawn with the frame's type options.
+            NodeKind::PlacedDocument(_) => {
+                self.holds_placed_documents = true;
+                self.text = true;
+                self.images = true;
+                self.placed_documents = true;
+                self.three_d = true;
             }
-            match &c.kind {
-                NodeKind::SymbolInstance { .. } => self.symbols = true,
-                NodeKind::Image(_) => self.images = true,
-                // A placed document's art can hold type, drawn with the frame's type options.
-                NodeKind::PlacedDocument(_) => {
-                    self.holds_placed_documents = true;
-                    self.text = true;
-                    self.images = true;
-                    self.placed_documents = true;
-                }
-                NodeKind::Text(t) => {
-                    self.text = true;
-                    self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
-                    self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
-                }
-                _ => {}
+            NodeKind::Text(t) => {
+                self.text = true;
+                self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
+                self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
             }
-            if let Some(m) = c.extras().mask.as_deref() {
-                self.add(&m.art);
+            _ => {}
+        }
+        if let Some(m) = n.extras().mask.as_deref() {
+            self.add(&m.art, true, blend_step);
+        }
+        if let Some(children) = n.children() {
+            let blend_step = blend_step || matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1);
+            for child in children {
+                self.add(child, drawn && (blend_step || child.visible), blend_step);
             }
-        });
+        }
     }
 }
 

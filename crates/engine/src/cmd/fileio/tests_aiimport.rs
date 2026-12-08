@@ -36,7 +36,7 @@ fn check_sample(s: &Session) {
     let doc = &s.doc().unwrap().doc;
     assert_eq!(names(&doc.layers), ["Art", "Hidden"]);
     assert_eq!(doc.artboards.len(), 1);
-    assert_eq!(doc.artboards[0].rect, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
     let art = doc.layers[0].children().unwrap();
     assert_eq!(names(art), ["Pair", "Ring", "Window"]);
     let pair = art[0].children().unwrap();
@@ -210,7 +210,7 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let first = doc.artboards[0].clone();
     for (i, id) in [(1.0, 7), (2.0, 9)] {
         let x0 = i * 150.0;
-        doc.artboards.push(vectorcraft_doc::Artboard { id, rect: vectorcraft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
+        doc.artboards.push(vectorcraft_doc::Artboard { id, rect: craft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
     }
     let mut s = Session::new();
     // The view's artboard, one the document doesn't have, none, and the first.
@@ -1005,7 +1005,7 @@ fn the_error_says_why_the_editing_data_couldnt_be_read() {
 fn a_file_whose_pdf_part_cant_be_read_opens_at_its_size_in_points() {
     let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &format!("0 1 1 0 1 0 0 Xa\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0))));
     let file = ai::ai_with_entries_and_content(&compressed(data.as_bytes()), "1 0 0 rg 20 20 40 30 re f", "/UserUnit 10", REFUSED_CONTENT);
-    let near = |r: vectorcraft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
+    let near = |r: craft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
     let mut s = Session::new();
     let r = open(&mut s, "large.ai", &file, json!({})).unwrap();
     assert!(r["warnings"][0].as_str().unwrap().starts_with("the PDF part couldn't be read ("), "{r}");
@@ -1414,7 +1414,7 @@ fn link_pages_open_an_ai_file_on_its_trim_box_with_its_bleed() {
     let placed = doc.layers[0].children().unwrap()[0].clone();
     let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{:?}", placed.kind) };
     assert_eq!((p.width, p.height, p.page_box), (192.0, 96.0, vectorcraft_doc::PageBox::Bleed));
-    assert_eq!(p.xf.translation(), vectorcraft_geom::Vec2::new(-6.0, -8.0), "the trim box on the artboard");
+    assert_eq!(p.xf.translation(), craft_geom::Vec2::new(-6.0, -8.0), "the trim box on the artboard");
 
     s.execute("document.open", &json!({"path": path, "linkPages": true, "cropTo": "crop"})).unwrap();
     let cropped = &s.doc().unwrap().doc;
@@ -1525,7 +1525,7 @@ fn an_ai_file_whose_pdf_part_is_cropped_to_its_art_opens_from_its_layers() {
     let doc = &s.doc().unwrap().doc;
     assert_eq!(names(&doc.layers), ["Art"]);
     assert_eq!(doc.artboards.len(), 1);
-    assert_eq!(doc.artboards[0].rect, vectorcraft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), "the file's artboard, not its page");
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), "the file's artboard, not its page");
     let bars = doc.layers[0].children().unwrap();
     assert_eq!(bars.len(), 2);
     let b = bars[0].geometric_bounds().unwrap();
@@ -1803,7 +1803,7 @@ fn fit_to_artwork_bounds_leaves_out_the_hidden_art_and_guides_the_editing_data_h
     assert!(!kids[1].visible && matches!(kids[2].kind, NodeKind::Path { guide: true, .. }));
     s.execute("artboard.fitToArt", &json!({})).unwrap();
     // The square, 50 to 90 down the 100-point page.
-    assert_eq!(s.doc().unwrap().doc.artboards[0].rect, vectorcraft_geom::Rect::new(10.0, 50.0, 50.0, 90.0));
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect, craft_geom::Rect::new(10.0, 50.0, 50.0, 90.0));
 }
 
 #[test]
@@ -2137,7 +2137,7 @@ fn type_from_the_page_opens_with_a_note_on_the_characters_it_has_only_as_outline
 fn an_ai_file_with_a_user_unit_opens_at_its_size_in_points() {
     let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &format!("0 1 1 0 1 0 0 Xa\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0))));
     let file = ai::ai_with(&compressed(data.as_bytes()), "1 0 0 rg 20 20 40 30 re f", "/UserUnit 10");
-    let near = |r: vectorcraft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
+    let near = |r: craft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
     let mut s = Session::new();
     for (params, layers) in [(json!({}), ["Art"]), (json!({"editingData": false}), ["Page 1"])] {
         let r = open(&mut s, "large.ai", &file, params.clone()).unwrap();

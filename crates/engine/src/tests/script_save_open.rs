@@ -359,7 +359,7 @@ fn save_as_export_file_and_open_write_and_read_where_the_script_may() {
 #[cfg(unix)]
 #[test]
 fn save_as_selects_the_format_before_resolving_a_link() {
-    let base = folder("save-link-format");
+    let base = folder("save-link-format-select");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -2228,7 +2228,7 @@ fn setting_saved_records_the_saved_state() {
 /// The warnings of a save go to the console after the method's name.
 #[test]
 fn save_as_writes_its_warnings_to_the_console() {
-    let base = folder("warnings");
+    let base = folder("warnings-console");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();

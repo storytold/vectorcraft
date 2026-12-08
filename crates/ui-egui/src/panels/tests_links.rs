@@ -608,6 +608,7 @@ fn edit_original_opens_image_and_document_files_only() {
         "Art.SVG",
         "scan.dib",
         "photo.PDD",
+        "photo.JFIF",
         "run.exe",
         "run.bat",
         "photo.png.lnk",
@@ -623,7 +624,7 @@ fn edit_original_opens_image_and_document_files_only() {
     }
     let ok = |f: &str| super::links::openable_original(&dir.0.join(f).to_string_lossy()).is_ok();
     assert!(ok("photo.png") && ok("Art.SVG"));
-    assert!(ok("scan.dib") && ok("photo.PDD"), "BMP and Photoshop files by their other names");
+    assert!(ok("scan.dib") && ok("photo.PDD") && ok("photo.JFIF"), "BMP, Photoshop and JPEG files by their other names");
     // A format's id is not one of its extensions.
     for f in [
         "run.exe",
@@ -783,8 +784,8 @@ fn properties_shows_the_selected_image_and_its_link_actions() {
 #[test]
 fn replace_image_uses_browser_picker_bytes_and_fits_them_in_one_undo_step() {
     use crate::tests::picks::{poll, scripted};
+    use craft_geom::Rect;
     use vectorcraft_doc::{NodeId, NodeKind};
-    use vectorcraft_geom::Rect;
 
     let dir = Folder::new("replace-browser-bytes");
     let (mut app, linked, _) = app(&dir);

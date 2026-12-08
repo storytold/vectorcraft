@@ -17,8 +17,8 @@ use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::style::DataColor;
 use craft::ui::text::{LinkMode, LinkedFields, LinkedLayout};
 use craft::ui::value_drag::SliderScale;
+use craft_geom::{Point, Rect};
 use serde_json::{Map, Value, json};
-use vectorcraft_geom::{Point, Rect};
 
 use super::form;
 use super::host::open_held;
@@ -326,15 +326,15 @@ const ARC_PREVIEW_MARGIN: f32 = 12.0;
 /// or 100, which OK refuses, is drawn at that end, and a Base Along other than Y along X), as `shape.arc` draws it
 /// with its reference point at the origin and General › Constrain Angle `constrain` (degrees)
 /// turning it about that point. `None` when a length or the slope is not finite.
-fn arc_preview_path(fields: &DialogFields, constrain: f64) -> Option<vectorcraft_geom::path::PathData> {
+fn arc_preview_path(fields: &DialogFields, constrain: f64) -> Option<craft_geom::path::PathData> {
     let o = arc_options(fields);
     let num = |key: &str| o[key].as_f64().filter(|v| v.is_finite());
     let (lx, ly, slope) = (num("lengthX")?, num("lengthY")?, num("slope")?.clamp(-100.0, 100.0));
     let base_x = !o["baseAlong"].as_str().is_some_and(|b| b.eq_ignore_ascii_case("y"));
     let closed = o["closed"].as_bool().unwrap_or(false);
-    let path = vectorcraft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
-    Some(match vectorcraft_geom::constrain_rotation(constrain) {
-        Some(rotation) => path.transformed(vectorcraft_geom::rotate_deg(rotation)),
+    let path = craft_geom::shapes::arc_segment(Point::ZERO, reference_index(fields, "reference"), lx, ly, base_x, slope, closed);
+    Some(match craft_geom::constrain_rotation(constrain) {
+        Some(rotation) => path.transformed(craft_geom::rotate_deg(rotation)),
         None => path,
     })
 }
@@ -362,13 +362,13 @@ fn arc_preview_shape(fields: &DialogFields, constrain: f64, rect: egui::Rect) ->
         return None;
     }
     let c = rect.center();
-    let to_screen = vectorcraft_geom::Affine::translate((f64::from(c.x), f64::from(c.y)))
-        * vectorcraft_geom::Affine::scale(scale)
-        * vectorcraft_geom::Affine::translate(-b.center().to_vec2());
+    let to_screen = craft_geom::Affine::translate((f64::from(c.x), f64::from(c.y)))
+        * craft_geom::Affine::scale(scale)
+        * craft_geom::Affine::translate(-b.center().to_vec2());
     let pos = |p: Point| egui::pos2(p.x as f32, p.y as f32);
     let mut outline = Vec::new();
-    vectorcraft_geom::flatten(path.transformed(to_screen).to_bezpath(), 0.25, |el| match el {
-        vectorcraft_geom::PathEl::MoveTo(p) | vectorcraft_geom::PathEl::LineTo(p) => outline.push(pos(p)),
+    craft_geom::flatten(path.transformed(to_screen).to_bezpath(), 0.25, |el| match el {
+        craft_geom::PathEl::MoveTo(p) | craft_geom::PathEl::LineTo(p) => outline.push(pos(p)),
         _ => {}
     });
     // A closed arc's last segment ends where it starts; the outline keeps its corner as the last point.
@@ -449,7 +449,7 @@ fn box_origin(click: Click, width: f64, height: f64) -> (f64, f64) {
 
 /// The top-left corner of a grid of `width` × `height` whose reference point `reference` sits on the click.
 fn placed(click: Click, reference: usize, width: f64, height: f64) -> Point {
-    let at = vectorcraft_geom::reference_point(Rect::new(0.0, 0.0, width, height), reference);
+    let at = craft_geom::reference_point(Rect::new(0.0, 0.0, width, height), reference);
     Point::new(click.at.x - at.x, click.at.y - at.y)
 }
 
@@ -829,7 +829,7 @@ mod tests {
         d
     }
 
-    fn anchor_points(p: &vectorcraft_geom::path::PathData) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+    fn anchor_points(p: &craft_geom::path::PathData) -> Vec<(f64, f64, f64, f64, f64, f64)> {
         p.anchors().map(|(_, _, a)| (a.p.x, a.p.y, a.h_in.x, a.h_in.y, a.h_out.x, a.h_out.y)).collect()
     }
 
