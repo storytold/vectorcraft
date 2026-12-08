@@ -515,6 +515,10 @@ fn a_dialog_leaves_the_window_undimmed_under_its_picker() {
         time += 0.25;
         crate::testing::app_frame(app, &ctx, RawInput { time: Some(time), screen_rect: Some(screen), ..Default::default() })
     };
+    // The canvas has no area until the window has laid out, so `canvas_view` has no view to measure from before a frame.
+    for _ in 0..3 {
+        let _ = draw(&mut app);
+    }
     // The fill a modal cover paints, read from the same theme the app shows.
     let mut scrim = egui::Color32::TRANSPARENT;
     let mut theme = crate::testing::ui_context().run_ui(Default::default(), |ui| scrim = rgba_color(Env::of(ui).tokens.tokens().color.surface.scrim));
