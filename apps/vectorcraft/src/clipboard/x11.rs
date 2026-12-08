@@ -545,9 +545,29 @@ impl Drop for Conversion<'_> {
     }
 }
 
-/// A conversion that got no answer in its wait, or that couldn't be asked for.
+/// A conversion that could not start or did not finish within its wait.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Unanswered;
+
+/// The bytes of a transfer in pieces, at most `cap` in all: `wait_for_piece` waits for the next
+/// piece to arrive and `read_piece` reads it with the bytes still allowed, and an empty piece ends
+/// the transfer. `Err` when a piece does not arrive, `Ok(None)` when one can't be read or the data
+/// is more than `cap` bytes.
+fn read_pieces(
+    cap: usize,
+    mut wait_for_piece: impl FnMut() -> Option<()>,
+    mut read_piece: impl FnMut(usize) -> Option<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, Unanswered> {
+    let mut out = vec![];
+    loop {
+        wait_for_piece().ok_or(Unanswered)?;
+        let Some(piece) = read_piece(cap - out.len()) else { return Ok(None) };
+        if piece.is_empty() {
+            return Ok(Some(out));
+        }
+        out.extend_from_slice(&piece);
+    }
+}
 
 /// A connection that reads the CLIPBOARD selection, each conversion into a property of a hidden
 /// window of its own.
@@ -568,17 +588,16 @@ impl Reader {
         Some(Conversion { conn: &self.conn, window: hidden_window(&self.conn, self.root).ok()? })
     }
 
-    /// The selection converted to `target` and read from the property; `None` when the owner refuses,
-    /// the conversion does not come within `wait`, or it is more than `cap` bytes. Data sent in pieces
-    /// is read as [`Self::pieces`] says.
+    /// Reads the selection converted to `target`. Returns `None` if the conversion fails, exceeds
+    /// `cap` bytes, or does not finish within `wait`.
     fn convert(&self, target: Atom, cap: usize, wait: Duration) -> Option<(Atom, Vec<u8>)> {
         self.convert_answered(target, cap, wait).ok().flatten()
     }
 
-    /// [`Self::convert`], which tells apart a conversion that gets no answer within `wait` (or
-    /// can't be asked for), `Err`, from one the server or the owner answers: `Ok(None)` when the
-    /// owner refuses or nobody owns the selection, the data is more than `cap` bytes, or its
-    /// pieces don't all come.
+    /// Reads the selection converted to `target`. Returns `Err(Unanswered)` if the conversion
+    /// cannot start or if its reply or any piece fails to arrive within `wait`. Returns `Ok(None)`
+    /// if the owner refuses, nobody owns the selection, the property read fails, or the data exceeds
+    /// `cap` bytes.
     fn convert_answered(&self, target: Atom, cap: usize, wait: Duration) -> Result<Option<(Atom, Vec<u8>)>, Unanswered> {
         let conversion = self.conversion().ok_or(Unanswered)?;
         let window = conversion.window;
@@ -598,7 +617,7 @@ impl Reader {
         }
         let Some(reply) = self.read_property(window, cap) else { return Ok(None) };
         if reply.0 == self.atoms.incr {
-            return Ok(self.pieces(window, cap, until).map(|data| (target, data)));
+            return self.pieces(window, cap, until).map(|data| data.map(|data| (target, data)));
         }
         Ok(Some(reply))
     }
@@ -612,23 +631,24 @@ impl Reader {
         (reply.bytes_after == 0 && reply.value.len() <= cap).then_some((reply.type_, reply.value))
     }
 
-    /// The pieces of a transfer in pieces to `window`, at most `cap` bytes in all, each waited for
-    /// until `until` at most: deleting the `INCR` property (as [`Self::read_property`] reads it) asks
-    /// for the first piece, deleting each piece for the next, and an empty piece ends the transfer.
-    fn pieces(&self, window: Window, cap: usize, until: Instant) -> Option<Vec<u8>> {
-        let mut out = vec![];
-        loop {
-            match next_event(&self.conn, until)? {
-                Event::PropertyNotify(e) if e.window == window && e.atom == self.atoms.property && e.state == Property::NEW_VALUE => {
-                    let (_, piece) = self.read_property(window, cap - out.len())?;
-                    if piece.is_empty() {
-                        return Some(out);
-                    }
-                    out.extend_from_slice(&piece);
+    /// Reads the transfer to `window` until an empty piece ends it. Deleting the `INCR` property
+    /// requests the first piece, and deleting each piece requests the next. Returns `Err(Unanswered)`
+    /// if a piece does not arrive by `until`. Returns `Ok(None)` if a property read fails or the data
+    /// exceeds `cap` bytes.
+    fn pieces(&self, window: Window, cap: usize, until: Instant) -> Result<Option<Vec<u8>>, Unanswered> {
+        read_pieces(
+            cap,
+            || loop {
+                if let Event::PropertyNotify(e) = next_event(&self.conn, until)?
+                    && e.window == window
+                    && e.atom == self.atoms.property
+                    && e.state == Property::NEW_VALUE
+                {
+                    return Some(());
                 }
-                _ => {}
-            }
-        }
+            },
+            |remaining| self.read_property(window, remaining).map(|(_, piece)| piece),
+        )
     }
 
     /// Whether some window owns the CLIPBOARD selection, asked of the server; true when the server
@@ -689,6 +709,15 @@ mod tests {
 
     fn atoms() -> Atoms {
         Atoms { clipboard: 1, targets: 2, timestamp: 3, multiple: 4, incr: 5, atom_pair: 6, manager: 7, save_targets: 8, property: 9 }
+    }
+
+    #[test]
+    fn a_stalled_incremental_read_is_unanswered() {
+        let mut ready = [()].into_iter();
+        assert_eq!(read_pieces(1, || ready.next(), |_| Some(vec![42])), Err(Unanswered));
+        assert_eq!(read_pieces(1, || Some(()), |_| None), Ok(None));
+        let mut pieces = [vec![42], vec![]].into_iter();
+        assert_eq!(read_pieces(1, || Some(()), |_| pieces.next()), Ok(Some(vec![42])));
     }
 
     #[test]
@@ -792,7 +821,7 @@ mod tests {
         // The next Copy takes the clipboard and the first one is dropped mid-transfer.
         let next = Owner::take(types(&[("UTF8_STRING", b"next")])).unwrap_or_else(|e| panic!("the next owner did not start: {e}"));
         drop(first);
-        assert_eq!(reader.pieces(conversion.window, 1 << 20, until), Some(pdf));
+        assert_eq!(reader.pieces(conversion.window, 1 << 20, until), Ok(Some(pdf)));
         drop(next);
     }
 }

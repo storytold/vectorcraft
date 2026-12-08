@@ -335,6 +335,24 @@ fn copy_within(size: Option<usize>, limit: usize, copy: impl FnOnce() -> Option<
     copy().filter(|data| data.len() <= limit)
 }
 
+/// What `read` gives for the first of `formats` it reads, trying each in turn: a format whose read
+/// fails does not stop the others, and its error comes back only when none of them reads.
+/// `Ok(None)` when none is there.
+#[cfg(any(windows, test))]
+fn first_read<M, T, E>(formats: impl IntoIterator<Item = M>, mut read: impl FnMut(M) -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+    let mut first_error = None;
+    for format in formats {
+        match read(format) {
+            Ok(Some(data)) => return Ok(Some(data)),
+            Ok(None) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(None), Err)
+}
+
 /// The records of an enhanced metafile, which the Windows clipboard holds as a handle
 /// (`CF_ENHMETAFILE`) whose records `GetEnhMetaFileBits` copies: `bits` called without a buffer
 /// gives their size, and with a buffer copies them and gives how many bytes it copied (0 when it
@@ -481,8 +499,8 @@ mod win {
 
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
-        SVG, TEXT, TryLaterFlavor, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor,
-        read_image_flavor, read_later_flavor, try_read_later_flavor, utf8_most, windows_formats,
+        SVG, TEXT, TryLaterFlavor, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, first_read, png_flavour,
+        read_flavor, read_image_flavor, read_later_flavor, try_read_later_flavor, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -491,6 +509,15 @@ mod win {
 
     fn formats_of(mime: &str) -> impl Iterator<Item = u32> {
         windows_formats(mime).iter().filter_map(|n| raw::register_format(n)).map(NonZeroU32::get)
+    }
+
+    fn format_listed(mime: &str) -> bool {
+        match mime {
+            TEXT => raw::is_format_avail(formats::CF_UNICODETEXT),
+            BITMAP => DIBS.into_iter().chain(formats_of(PNG)).any(raw::is_format_avail),
+            EMF => raw::is_format_avail(formats::CF_ENHMETAFILE),
+            m => formats_of(m).any(raw::is_format_avail),
+        }
     }
 
     fn err(e: impl std::fmt::Display) -> ClipboardError {
@@ -519,7 +546,7 @@ mod win {
     impl Clipboard {
         /// A device-independent bitmap is copied off the clipboard here and decoded and encoded
         /// as PNG by the work that comes back. An error when the clipboard can't be opened (another
-        /// app keeps it open) or a bitmap it holds is over [`MAX_BYTES`].
+        /// app keeps it open), and the first failed read ([`read_one`]) when no flavour is read.
         fn read_deferred(&mut self, mimes: &[&'static str]) -> Result<Option<ClipboardRead>, String> {
             let files = file_paths()?;
             // The files are read with the clipboard closed again, not keeping other apps waiting.
@@ -527,12 +554,7 @@ mod win {
                 return Ok(Some(ClipboardRead::Now(f)));
             }
             let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| format!("the clipboard can't be opened: {e}"))?;
-            for m in mimes {
-                if let Some(read) = read_one(m)? {
-                    return Ok(Some(read));
-                }
-            }
-            Ok(None)
+            first_read(mimes.iter().copied(), read_one)
         }
     }
 
@@ -591,13 +613,7 @@ mod win {
         }
 
         fn has(&mut self, mimes: &[&str]) -> bool {
-            raw::is_format_avail(formats::CF_HDROP)
-                || mimes.iter().any(|m| match *m {
-                    TEXT => raw::is_format_avail(formats::CF_UNICODETEXT),
-                    BITMAP => DIBS.into_iter().chain(formats_of(PNG)).any(raw::is_format_avail),
-                    EMF => raw::is_format_avail(formats::CF_ENHMETAFILE),
-                    m => formats_of(m).any(raw::is_format_avail),
-                })
+            raw::is_format_avail(formats::CF_HDROP) || mimes.iter().copied().any(format_listed)
         }
     }
 
@@ -641,7 +657,16 @@ mod win {
     /// The first registered format of `mime` the clipboard holds that is not empty and at most
     /// [`MAX_BYTES`]; a larger one is skipped and the next tried.
     fn read_registered(mime: &str) -> Option<Vec<u8>> {
-        formats_of(mime).filter(|id| raw::is_format_avail(*id)).find_map(|id| copy_registered(id, MAX_BYTES).filter(|data| !data.is_empty()))
+        formats_of(mime).filter(|id| raw::is_format_avail(*id)).find_map(|id| {
+            let mut data = copy_registered(id, MAX_BYTES)?;
+            // Memory blocks can be longer than the data. SVG text ends at its first NUL.
+            if mime == SVG
+                && let Some(end) = data.iter().position(|b| *b == 0)
+            {
+                data.truncate(end);
+            }
+            (!data.is_empty()).then_some(data)
+        })
     }
 
     /// The enhanced metafile the clipboard holds, while it is open, as the bytes of an EMF file; at
@@ -687,10 +712,11 @@ mod win {
     }
 
     /// One flavour, while the clipboard is open. A device-independent bitmap is copied here, and
-    /// the work that comes back decodes each captured format in preference order. Text whose
-    /// UTF-16 block could come to more than [`MAX_BYTES`] as UTF-8 ([`utf8_most`]) is not read.
-    /// An error when the clipboard's bitmap can't be read ([`read_dibs`]), and when it lists a
-    /// bitmap format and none can be copied.
+    /// the work that comes back decodes each captured format in preference order ([`read_dibs`]).
+    /// Text whose UTF-16 block could come to more than [`MAX_BYTES`] as UTF-8 ([`utf8_most`]) is
+    /// not read. An error when the clipboard lists a picture format (a bitmap, SVG, PDF or EMF)
+    /// whose data can't be read or comes empty; `Ok(None)` when the format is not there, and for
+    /// text that can't be read or is empty.
     fn read_one(mime: &'static str) -> Result<Option<ClipboardRead>, String> {
         let read = match mime {
             BITMAP => match read_registered(PNG) {
@@ -721,14 +747,11 @@ mod win {
             EMF => read_enhmetafile().map(|emf| (EMF, emf)),
             m => read_registered(m).map(|data| (m, data)),
         };
-        let Some((mime, mut data)) = read else { return Ok(None) };
-        // Memory blocks can be longer than the data: SVG text ends at its first NUL.
-        if mime == SVG
-            && let Some(end) = data.iter().position(|b| *b == 0)
-        {
-            data.truncate(end);
+        match read {
+            Some((mime, data)) => Ok((!data.is_empty()).then_some(ClipboardRead::Now(Flavour { mime, data }))),
+            None if mime != TEXT && format_listed(mime) => Err(format!("the copied {mime} data can't be read")),
+            None => Ok(None),
         }
-        Ok((!data.is_empty()).then_some(ClipboardRead::Now(Flavour { mime, data })))
     }
 }
 
@@ -4781,6 +4804,20 @@ mod tests {
         // A bitmap the clipboard reports a size for but gives no data for can't be read either.
         let lost = win::read_dibs(|id| (id == CF_DIBV5).then_some(3), |_| None);
         assert!(lost.is_err(), "a bitmap that can't be copied is an error");
+    }
+
+    #[test]
+    fn clipboard_read_uses_later_data_or_keeps_the_first_error() {
+        let read = |mime| match mime {
+            SVG => Err("SVG read failed"),
+            PDF => Err("PDF read failed"),
+            TEXT => Ok(Some("readable text")),
+            _ => Ok(None),
+        };
+        assert_eq!(first_read([SVG, EMF, TEXT], read), Ok(Some("readable text")));
+        assert_eq!(first_read([SVG, EMF], read), Err("SVG read failed"));
+        assert_eq!(first_read([EMF, BITMAP], read), Ok(None));
+        assert_eq!(first_read([SVG, PDF], read), Err("SVG read failed"));
     }
 
     #[test]
