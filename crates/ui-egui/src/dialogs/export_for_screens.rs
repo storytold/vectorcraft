@@ -222,6 +222,7 @@ pub fn open(app: &mut VectorcraftApp) {
         renaming_in: None,
         tab_shown: None,
         items_view_rect: None,
+        items_focus: None,
         rename: None,
         leads: Default::default(),
         held: HeldAnswer::new(),
@@ -569,6 +570,8 @@ pub(crate) struct ExportForScreensDialog {
     tab_shown: Option<usize>,
     /// The bounds of the grid or list the last pass showed.
     items_view_rect: Option<egui::Rect>,
+    /// The focused shelf widget, including an item or rename editor scrolled out of view.
+    items_focus: Option<egui::Id>,
     /// A committed artboard or asset name: ((document uid, reverts), what it names, name), for the pump to run.
     rename: Option<((u64, u64), Renamed, String)>,
     /// The lead and anchor of the Artboards and the Assets view, by tab.
@@ -590,8 +593,9 @@ impl ExportForScreensDialog {
         // so the next Enter goes to the strip and not to Export or Download. Focus that has already moved out of the
         // grid or list stays where it is.
         let interrupted = self.tab_shown.is_some_and(|shown| shown != tab)
-            && self.items_view_rect.is_some_and(|rect| {
-                ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| rect.contains(r.rect.center()))
+            && ui.ctx().memory(|m| m.focused()).is_some_and(|id| {
+                self.items_focus == Some(id)
+                    || self.items_view_rect.is_some_and(|rect| ui.ctx().read_response(id).is_some_and(|r| rect.contains(r.rect.center())))
             });
         let titles = Items(vec![(0, tl!("Artboards").to_string()), (1, tl!("Assets").to_string())]);
         let mut strip = TabStrip::new(tl!("Export for Screens")).id_salt("efs-tabs").kind(TabKind::Text).shown(tab).natural_height(true);
@@ -665,7 +669,7 @@ impl ExportForScreensDialog {
             checked: &checked,
             paint: &paint,
         };
-        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0]);
+        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[0], &mut self.items_focus);
         self.items_view_rect = picks.view_rect;
         for key in picks.toggled {
             if let Some(b) = items.index_of(&key).and_then(|at| on.get_mut(at)) {
@@ -705,7 +709,7 @@ impl ExportForScreensDialog {
         let checked = |at: usize| items.0.get(at).is_some_and(|(id, _)| on.contains(id));
         let reveal = fields.get("__scrollTo").and_then(Value::as_u64).filter(|id| items.index_of(id).is_some());
         let shelf = Shelf { tab: "assets", items: &items, enabled: true, reveal, caption: &caption, checked: &checked, paint: &paint };
-        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1]);
+        let picks = shelf.show(ui, text(fields, "view") == "list", &mut self.leads[1], &mut self.items_focus);
         self.items_view_rect = picks.view_rect;
         if picks.rename_began {
             self.renaming_in = Some((key.0, reverts));
@@ -790,7 +794,7 @@ impl Shelf<'_> {
     /// Shows the items as a list of rows (`list`) or a grid of tiles in a sunken frame, with the checked items
     /// selected → what the user did to them. `lead` holds the selection's lead and anchor from pass to pass; its
     /// items are the checked ones.
-    fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>) -> Picks {
+    fn show(self, ui: &mut Ui, list: bool, lead: &mut Selection<u64>, focus: &mut Option<egui::Id>) -> Picks {
         let Shelf { tab, items, enabled, reveal, caption, checked, paint } = self;
         let mut picks = Picks::default();
         let at = |key: &u64| items.index_of(key).unwrap_or(usize::MAX);
@@ -858,6 +862,9 @@ impl Shelf<'_> {
             out.response.response.rect
         };
         picks.view_rect = Some(view_rect);
+        *focus = ui.ctx().memory(|m| m.focused()).filter(|id| {
+            *focus == Some(*id) || picks.rename_began || ui.ctx().read_response(*id).is_some_and(|r| view_rect.contains(r.rect.center()))
+        });
         // A click picks the item it lands on as the lead; the checks alone say which items are selected.
         (lead.lead, lead.anchor) = (selection.lead, selection.anchor);
         // Space on a selected item flips that item first and then the other selected items to the same value. The

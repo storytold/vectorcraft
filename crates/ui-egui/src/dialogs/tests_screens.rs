@@ -1718,6 +1718,53 @@ fn a_tab_switch_immediately_after_an_item_click_focuses_the_strip() {
     }
 }
 
+/// A tab switch after scrolling an active artboard rename out of view leaves Enter on the tab strip.
+#[test]
+fn a_tab_switch_after_scrolling_a_rename_out_of_view_focuses_the_strip() {
+    for view in ["grid", "list"] {
+        let (mut app, log) = app(12, true);
+        let id = app.run("assets.add", json!({"name": "Badge"})).unwrap()["assets"][0].as_u64().unwrap();
+        let mut w = Window::default();
+        w.names(&mut app);
+        open(&mut app);
+        set(&mut app, "view", json!(view));
+        type_artboard_name(&mut w, &mut app, "1  Artboard 1", "Carried");
+        let out = w.run(&mut app, vec![]);
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        let bounds = nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Export for Screens") && matches!(n.role(), Role::ListBox | Role::List))
+            .and_then(|(_, n)| n.bounds())
+            .expect("the items view has bounds");
+        let pane = egui::Rect::from_min_max(egui::pos2(bounds.x0 as f32, bounds.y0 as f32), egui::pos2(bounds.x1 as f32, bounds.y1 as f32));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let editor = ctx.memory(|m| m.focused()).expect("the rename editor has focus");
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -400.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        };
+        for _ in 0..10 {
+            w.run(&mut app, vec![egui::Event::PointerMoved(pane.center()), wheel.clone()]);
+        }
+        w.run(&mut app, vec![]);
+        let editor_rect = ctx.read_response(editor).expect("the scrolled rename editor is still drawn").rect;
+        assert!(!pane.contains(editor_rect.center()), "{view}: the editor at {editor_rect:?} is outside {pane:?}");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor), "{view}: scrolling keeps the editor focused");
+        set(&mut app, "tab", json!("assets"));
+        set(&mut app, "assets", json!([id]));
+        assert_eq!(w.focused(&mut app).as_deref(), Some("Assets"), "{view}");
+        w.key(&mut app, egui::Key::Enter);
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(doc.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Badge"], "{view}: the artboard's name renames no asset");
+        assert_eq!(doc.artboards[0].name, "Artboard 1", "{view}");
+        assert!(log.borrow().is_empty(), "{view}: Enter after the tab switch downloads nothing");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND), "{view}: the dialog stays open");
+    }
+}
+
 /// In a window of the default size and in one of the app's least size, every control of the dialog stays between its
 /// sides, the format rows stay in the right column, and in the default window the Formats heading's buttons end at
 /// the column's right edge.
