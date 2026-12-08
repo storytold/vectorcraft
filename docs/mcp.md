@@ -18961,13 +18961,13 @@ Commands:
   included; type, images and symbol instances take no part. In isolation mode only paths inside the isolated object
   are trimmed, and paths outside it still count as crossing. A path that ends on another, or within 0.001 pt of it, marks a place on the other. Paths that lie along each other do not cross there.
   Crossings are found on the paths' own outlines, without strokes, brushes or effects. A closed path that loses a
-  stretch becomes open. An open path that loses a middle stretch becomes two paths with its appearance, in its place in
-  the stacking order. A path that nothing crosses is removed whole, a compound path that loses its last member is
-  removed, and a live shape becomes a plain path. `join` (true or false, default true) says what happens to the
-  stretches a path keeps: with true, stretches left side by side stay one piece, and no anchor is added where a stretch
+  stretch becomes open. With `join` true, an open path of only one subpath that loses one middle stretch becomes two paths
+  with its appearance, in its place in the stacking order. A path that nothing crosses is removed whole, a compound path that loses its
+  last member is removed, and a live shape becomes a plain path. `join` (true or false, default true) says what happens to
+  the stretches a path keeps: with true, stretches left side by side stay one piece, and no anchor is added where a stretch
   that stays meets another; with false, in a subpath that loses a stretch, each stretch left between two crossings becomes
-  a piece of its own, ending in an anchor at each crossing it was divided at, a path of its own with the path's appearance
-  above it in the stacking order, or, for a path of several subpaths, a subpath of its own. A subpath that loses no stretch
+  a piece of its own, ending in an anchor at each crossing it was divided at, a path of its own with the path's appearance,
+  the first in the path's place in the stacking order and the others just above it, or, for a path of several subpaths, a subpath of its own. A subpath that loses no stretch
   stays whole. Omitting `join` or giving null keeps the default;
   any other value is an error. The
   pieces of a selected path are selected, and anchors and segments direct-selected on a trimmed path are deselected;
