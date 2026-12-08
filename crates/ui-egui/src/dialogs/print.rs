@@ -46,6 +46,7 @@ use vectorcraft_pdf::{
 };
 
 use super::form;
+use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
 
@@ -1196,7 +1197,7 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         std::iter::once((String::new(), tl!(SAME_AS_SOURCE).into())).chain(lists.profiles.iter().map(|p| (p.clone(), p.clone().into()))).collect();
     let intents = Intent::ALL
         .iter()
-        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), tl!(i.label()).into()))
+        .map(|i| (serde_json::to_value(i).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), intent_label(*i).into()))
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
@@ -1414,11 +1415,11 @@ pub(super) fn option_label(option: &str) -> String {
     std::iter::once(SECTIONS.get(section).copied().unwrap_or_default().to_string()).chain(keys).collect::<Vec<_>>().join(" › ")
 }
 
-/// Changed options (`{option, value}`) with their choices as the dialog names them
-/// (`tileFull` → "Tile Full Pages").
+/// Changed options (`{option, value}`) with their choices as the dialog names them, in the UI
+/// language (`tileFull` → "Tile Full Pages").
 pub(super) fn labelled(changed: &mut [Value]) {
     fn label<T: Choice>(id: &str) -> Option<&'static str> {
-        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).copied()
+        T::IDS.iter().position(|i| *i == id).and_then(|i| T::LABELS.get(i)).map(|l| tl!(*l))
     }
     for c in changed {
         let Some(id) = c["value"].as_str() else { continue };
@@ -1435,7 +1436,7 @@ pub(super) fn labelled(changed: &mut [Value]) {
             "output.image" => label::<PrintImage>(id),
             "graphics.fonts" => label::<FontDownload>(id),
             "advanced.overprints" => label::<PrintOverprints>(id),
-            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(|i| i.label()),
+            "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(intent_label),
             _ => None,
         };
         if let Some(l) = named {

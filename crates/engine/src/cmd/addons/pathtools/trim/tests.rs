@@ -638,6 +638,122 @@ fn the_tool_trims_on_release_as_one_step_and_escape_drops_a_drag() {
     assert_eq!(steps(&s), n + 3);
 }
 
+/// The tool's Join option is on by default and keeps what a click leaves of the line across one path; off, the click
+/// leaves each stretch between two crossings a path of its own, with the line's appearance and in its place in the
+/// stacking order, as one undo step. The option is kept while another tool is active, and a value that is not true
+/// or false is refused.
+#[test]
+fn with_join_off_the_tool_leaves_each_stretch_between_crossings_a_path_of_its_own() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let (h, v1, v2) = across_and_uprights(&mut s);
+    s.execute("select.set", &json!({"ids": [h.0]})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let look = s.doc().unwrap().doc.node(h).unwrap().appearance.clone();
+    let view = crate::ViewInfo { smart_guides: false, ..crate::ViewInfo::default() };
+    s.select_tool("trimAtCrossings", view).unwrap();
+    assert_eq!(s.tool_options_of("trimAtCrossings")["join"], json!(true));
+    let click = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Down, 40.0, 100.0), view).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 40.0, 100.0), view).unwrap();
+    };
+    // On: the line keeps 100 to 300 as one path, running through the crossing at 200.
+    let n = steps(&s);
+    click(&mut s);
+    assert_eq!(stack(&s), vec![h, v1, v2]);
+    assert!(near(ends(&s, h).0, 100.0, 100.0) && near(ends(&s, h).1, 300.0, 100.0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.set_tool_option_cmd(&json!({"key": "join", "value": "no"})).is_err());
+    s.set_tool_option_cmd(&json!({"key": "join", "value": false})).unwrap();
+    // Kept while another tool is active.
+    s.select_tool("selection", view).unwrap();
+    assert_eq!(s.tool_options_of("trimAtCrossings")["join"], json!(false));
+    s.select_tool("trimAtCrossings", view).unwrap();
+    // Off: 100 to 200 and 200 to 300, the first in the line's place and the second right above it.
+    click(&mut s);
+    assert_eq!(steps(&s), n + 1, "one undo step");
+    let after = stack(&s);
+    assert_eq!(after.len(), 4, "{after:?}");
+    assert_eq!((after[0], after[2], after[3]), (h, v1, v2));
+    assert!(near(ends(&s, h).0, 100.0, 100.0) && near(ends(&s, h).1, 200.0, 100.0));
+    assert!(near(ends(&s, after[1]).0, 200.0, 100.0) && near(ends(&s, after[1]).1, 300.0, 100.0));
+    for id in [h, after[1]] {
+        assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, look);
+    }
+    // One undo puts the line back whole.
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stack(&s), vec![h, v1, v2]);
+    assert!(near(ends(&s, h).0, 0.0, 100.0) && near(ends(&s, h).1, 300.0, 100.0));
+}
+
+/// `join: false` on closed paths, paths of several subpaths, compound path members and grouped paths: each stretch
+/// left is a piece of its own, in the same container; with `join` left out the stretches left side by side stay
+/// one piece.
+#[test]
+fn join_false_divides_what_is_left_at_every_crossing_in_closed_compound_and_grouped_paths() {
+    // A square crossed by a line across and a line down: four stretches. Removing the top-left one leaves three,
+    // joined into one open path by default and three paths without join.
+    for join in [true, false] {
+        let mut s = session();
+        let sq = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.none", &json!({})).unwrap();
+        line(&mut s, &[(50.0, 150.0), (250.0, 150.0)], false);
+        line(&mut s, &[(150.0, 50.0), (150.0, 250.0)], false);
+        let mut p = json!({"at": [125, 100]});
+        if !join {
+            p["join"] = json!(false);
+        }
+        let r = s.execute(TRIM, &p).unwrap();
+        assert_eq!(r["removed"], json!(1));
+        let pieces = ids(&r);
+        assert_eq!(pieces.len(), if join { 1 } else { 3 }, "join {join}: {pieces:?}");
+        assert_eq!(pieces[0], sq);
+        assert!(pieces.iter().all(|id| path(&s, *id).subpaths.iter().all(|sp| !sp.closed)));
+        // What is left is the same length either way: three quarters of the outline.
+        let left: f64 = pieces.iter().map(|id| path_length(&s, *id)).sum();
+        assert!((left - 300.0).abs() < 1e-6, "join {join}: {left}");
+    }
+
+    // A path of two subpaths, each a line across that an upright crosses twice: the pieces stay the path's subpaths.
+    let mut s = session();
+    let line_at = |y: f64| craft_geom::SubPath::polyline(&[Point::new(0.0, y), Point::new(300.0, y)], false);
+    let two = s
+        .edit("two", |d, _| {
+            let layer = d.layers[0].id;
+            let id = d.alloc_id();
+            d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, PathData::new(vec![line_at(100.0), line_at(200.0)]), Default::default()))?;
+            Ok(id)
+        })
+        .unwrap();
+    line(&mut s, &[(100.0, 50.0), (100.0, 250.0)], false);
+    line(&mut s, &[(200.0, 50.0), (200.0, 250.0)], false);
+    assert_eq!(ids(&s.execute(TRIM, &json!({"at": [40, 100], "join": false})).unwrap()), vec![two]);
+    assert_eq!(path(&s, two).subpaths.len(), 3, "100 to 200, 200 to 300, and the other subpath whole");
+
+    // Compound path members and grouped paths: the pieces stay in the compound path or the group.
+    let mut s = session();
+    let a = line(&mut s, &[(0.0, 100.0), (300.0, 100.0)], false);
+    let b = line(&mut s, &[(0.0, 200.0), (300.0, 200.0)], false);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    line(&mut s, &[(100.0, 50.0), (100.0, 250.0)], false);
+    line(&mut s, &[(200.0, 50.0), (200.0, 250.0)], false);
+    let r = s.execute(TRIM, &json!({"rect": [20, 90, 20, 120], "join": false})).unwrap();
+    assert_eq!(r["removed"], json!(2));
+    let children = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().children().unwrap().len();
+    assert_eq!((children(&s, compound), children(&s, group)), (2, 2));
+}
+
+/// The length of the path's outline.
+fn path_length(s: &Session, id: NodeId) -> f64 {
+    use craft_geom::kurbo::ParamCurveArclen;
+    path(s, id).to_bezpath().segments().map(|seg| seg.arclen(1e-9)).sum()
+}
+
 /// The ends of each red path the tool shows.
 fn highlighted(s: &mut Session, view: crate::ViewInfo) -> Vec<(Point, Point)> {
     use craft_geom::kurbo::ParamCurve;
@@ -800,6 +916,8 @@ fn bad_params_are_refused_and_change_nothing() {
         json!({"points": [[150, 80], [150]]}),
         json!({"points": "x"}),
         json!({"points": [[150, 80], [150, 130]], "at": [1, 2]}),
+        json!({"at": [150, 100], "join": "no"}),
+        json!({"rect": [140, 90, 20, 40], "join": 0}),
     ] {
         assert!(s.execute(TRIM, &bad).is_err(), "{bad}");
     }
