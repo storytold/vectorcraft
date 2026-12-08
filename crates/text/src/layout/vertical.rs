@@ -402,9 +402,17 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }
 
-pub(super) fn finish_bounds(out: &mut TextLayout) {
+pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) {
     let xf = out.line_xf;
-    let mut b: Option<Rect> = out.ink_bounds();
+    let mut ink: Vec<Option<Rect>> = vec![None; runs];
+    let mut b: Option<Rect> = None;
+    out.for_each_ink(|run, bounds| {
+        b = Some(b.map_or(bounds, |b| b.union(bounds)));
+        if let Some(ink) = ink.get_mut(run) {
+            *ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+        }
+    });
+    out.run_ink_bounds = ink;
     let mut add = |r: Rect| b = Some(b.map_or(r, |b| b.union(r)));
     if !out.on_path {
         for l in &out.lines {
@@ -529,13 +537,14 @@ pub(super) fn align_vertically(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &Tex
             std::mem::take(&mut cx.out.lines),
             std::mem::take(&mut cx.out.inlines),
             std::mem::take(&mut cx.out.markers),
+            std::mem::take(&mut cx.out.repeat_marks),
             std::mem::replace(&mut cx.out.overflow, false),
         );
         flow(cx, paras, t, Some(regions));
         if laid_out(&cx.out) < before {
             // Text no longer fits (lines got narrower, or flow around a wrap object): undo the
             // pass and try a smaller step.
-            (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.overflow) = prev;
+            (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.repeat_marks, cx.out.overflow) = prev;
             for (r, (shift, gap)) in regions.iter_mut().zip(saved) {
                 r.shift = shift;
                 r.gap = gap;

@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::SavedView;
-use vectorcraft_geom::Point;
 
 use crate::cmd::fileio::{SaveMode, save_plan};
 use crate::*;
@@ -130,6 +130,118 @@ fn pathless_save_rejection_hides_document_folder() {
     assert!(!e.contains(&hidden), "{e}");
     let e = confine(roots.as_ref(), || s.execute("document.save", &json!({"path": own}))).unwrap_err().to_string();
     assert!(e.contains(&format!("{own} is the file this document was read from")), "{e}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn multi_file_save_directory_errors_hide_paths_the_caller_did_not_give() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("multi-file-directory-error");
+    let (inside, outside) = (d.join("in"), d.join("kept-out"));
+    for folder in [&inside, &outside] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    let saved = s.execute("document.save", &json!({"path": own, "separateArtboards": true})).unwrap();
+    let files: Vec<String> = saved["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect();
+    assert!(files.len() > 1, "{saved}");
+    let primary = std::fs::read(&own).unwrap();
+    rect(&mut s);
+    let write_only = AutomationRoots::new(&[inside.as_path()], &[outside.as_path()]).unwrap();
+    let both = AutomationRoots::new(&[inside.as_path(), outside.as_path()], &[outside.as_path()]).unwrap();
+    for target in [&files[0], &files[1]] {
+        let original = std::fs::read(target).unwrap();
+        std::fs::remove_file(target).unwrap();
+        std::fs::create_dir(target).unwrap();
+        let name = std::path::Path::new(target).file_name().unwrap().to_string_lossy();
+        for (roots, params, shown) in [
+            (&write_only, json!({"separateArtboards": true}), name.as_ref()),
+            (&write_only, json!({"path": null, "separateArtboards": true}), name.as_ref()),
+            (&write_only, json!({"path": own, "separateArtboards": true}), target.as_str()),
+            (&both, json!({"separateArtboards": true}), target.as_str()),
+        ] {
+            let error = confine(roots.as_ref(), || s.execute("document.save", &params)).unwrap_err().to_string();
+            assert_eq!(error, format!("{shown}: not a file"), "{params}");
+            assert!(std::path::Path::new(target).is_dir());
+            if target != &own {
+                assert_eq!(std::fs::read(&own).unwrap(), primary);
+            }
+            assert!(s.doc().unwrap().is_dirty());
+        }
+        std::fs::remove_dir(target).unwrap();
+        std::fs::write(target, original).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn refused_multi_file_save_never_calls_the_writer() {
+    use crate::cmd::fileio::save_job;
+    use crate::file_access::{AutomationRoots, confine};
+
+    let d = dir("refused-writer");
+    let inside = d.join("in");
+    let outside = d.join("out");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&outside, "doc.vectorcraft");
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let original = std::fs::read(&own).unwrap();
+    let roots = AutomationRoots::new(&[inside.as_path()], &[inside.as_path()]).unwrap();
+    for explicit in [false, true] {
+        let p = if explicit { json!({"path": own, "separateArtboards": true}) } else { json!({"separateArtboards": true}) };
+        let plan = save_plan(&s, SaveMode::Save, &p).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let mut calls = 0;
+        let error = confine(roots.as_ref(), || {
+            job.write_unless(
+                |_| None,
+                |_, _| {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(calls, 0);
+        assert!(error.contains("outside the write root"), "{error}");
+        assert_eq!(error.contains(&outside.to_string_lossy().to_string()), explicit, "{error}");
+        assert_eq!(std::fs::read(&own).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A save of several files into a folder that may not be read fails as a write there fails, with
+/// READ_ONLY_LOCATION, and not because the files' real paths could not be compared.
+#[cfg(unix)]
+#[test]
+fn a_multi_file_save_into_a_locked_folder_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = dir("locked-multi");
+    let locked = d.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let own = path(&locked, "doc.vectorcraft");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Where permissions don't hold (root), the folder reads as any other.
+    let enforced = std::fs::read_dir(&locked).is_err();
+    let r = s.execute("document.save", &json!({"path": own, "separateArtboards": true}));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if enforced {
+        let e = r.unwrap_err();
+        assert!(matches!(e, EngineError::ReadOnlyLocation(_)), "{e}");
+        assert!(std::fs::read_dir(&locked).unwrap().next().is_none());
+    } else {
+        assert!(r.is_ok(), "{r:?}");
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
@@ -760,7 +872,23 @@ fn eps_save_bounds_large_page_preview_without_cropping_vector_or_editing_data() 
     let (ps, tiff) = vectorcraft_eps::sections(&bytes).unwrap();
     let tiff = tiff.unwrap();
     assert!(tiff.len() < 4 * 1024 * 1024 + 64 * 1024, "compatibility preview grew to {} bytes", tiff.len());
-    let preview = image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff).unwrap();
+    let preview = craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, tiff)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap();
     assert_eq!((preview.width(), preview.height()), (1024, 1024));
     assert!(std::str::from_utf8(ps).unwrap().contains("%%BoundingBox: 0 0 4000 4000"));
     let native = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();

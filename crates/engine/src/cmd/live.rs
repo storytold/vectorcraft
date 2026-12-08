@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{
@@ -14,7 +15,6 @@ use vectorcraft_doc::live::{
     GradientMesh, MeshAppearance, PreserveShape, Spine,
 };
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Vec2};
 
 use super::edit::selected_roots;
 use super::expand::gradient_sampler;
@@ -29,6 +29,8 @@ mod commands;
 mod common;
 mod envelope;
 mod mesh;
+#[cfg(test)]
+mod selected_tests;
 
 pub(crate) use blend::expand_blends;
 pub use commands::specs;

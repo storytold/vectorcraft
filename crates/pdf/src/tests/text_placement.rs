@@ -509,10 +509,29 @@ fn type3_with_actual_text() {
     assert_eq!(t.len(), 1, "Type 3 with ActualText should import as live text");
     assert_eq!(t[0].plain_text(), "XYZ");
 
-    // Empty ActualText suppresses mapped text
-    let d_empty = open_as(&page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", ""), TextAs::Text);
-    let t_empty = texts(&d_empty);
-    assert!(t_empty.is_empty(), "Empty ActualText should suppress text");
+    // Empty ActualText suppresses mapped text while keeping both glyphs' artwork.
+    let empty = page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
+    let d_empty = open_as(&empty, TextAs::Text);
+    assert!(texts(&d_empty).is_empty(), "Empty ActualText should suppress text");
+    let outline_contours = contours(&open_as(&empty, TextAs::Outlines));
+    assert_eq!(outline_contours.len(), 2, "The fixture draws two glyph boxes");
+    assert_eq!(contours(&d_empty), outline_contours, "Empty ActualText should keep both glyph drawings");
+}
+
+/// Invisible Type 3 glyphs in a span whose ActualText is empty are no text: they are left out
+/// with the invisible-text note, as invisible outline glyphs are, not typed with no characters.
+#[test]
+fn invisible_type3_in_empty_actual_text_is_left_out() {
+    let open = |content: &str| import_with_report(&page(content, ""), &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    let r = open("/Span << /ActualText () >> BDC BT /T3U 20 Tf 3 Tr 20 50 Td (ab) Tj ET EMC");
+    assert!(texts(&r.document).is_empty(), "{:?}", plain(&r.document));
+    assert!(r.warnings.iter().any(|w| w == INVISIBLE_TEXT_NOTE), "{:?}", r.warnings);
+    assert!(contours(&r.document).is_empty(), "invisible glyphs draw nothing");
+
+    // A replacement that has text still makes the invisible glyphs searchable type.
+    let r = open("/Span << /ActualText (XY) >> BDC BT /T3U 20 Tf 3 Tr 20 50 Td (ab) Tj ET EMC");
+    assert_eq!(plain(&r.document), ["XY"]);
+    assert!(!r.warnings.iter().any(|w| w == INVISIBLE_TEXT_NOTE), "{:?}", r.warnings);
 }
 
 /// A font that isn't embedded or installed is set in a stand-in: the line still starts where
@@ -592,8 +611,8 @@ fn vertical_type_takes_the_fonts_position_vectors() {
 /// (whose charset maps them) take /DW's.
 #[test]
 fn vertical_font_metrics_are_read_from_w2_w_and_dw() {
-    use craft_pdf::syntax::Pdf;
-    use craft_pdf::syntax::object::{Dict, ObjectIdentifier};
+    use craft::pdf::syntax::Pdf;
+    use craft::pdf::syntax::object::{Dict, ObjectIdentifier};
     let n = first_extra(1);
     // CID → glyph: 10 → 5, 20 → 6, 30 → 7, 31 → 9, 40 → 8 (others 0).
     let mut map = [0u16; 41];
@@ -745,7 +764,7 @@ fn text_heavy(columns: usize, rows: usize) -> Vec<u8> {
 
 /// How long a text-heavy file takes to open as type (run by hand: `-- --ignored --nocapture`).
 #[test]
-#[ignore]
+#[ignore = "timing, run by hand"]
 fn perf_text_heavy_open() {
     let bytes = text_heavy(20, 200);
     for _ in 0..2 {
@@ -756,5 +775,21 @@ fn perf_text_heavy_open() {
         let start = std::time::Instant::now();
         let _ = open_as(&bytes, TextAs::Outlines);
         println!("4000 lines: {n} text objects in {took:?} (as outlines: {:?})", start.elapsed());
+    }
+}
+
+/// Vertical type filled, then stroked (fill and stroke rendering draws a whole operator's glyphs
+/// filled before it strokes them): one column, each glyph filled and stroked (#8015).
+#[test]
+fn a_vertical_column_filled_then_stroked_is_one_filled_and_stroked_type() {
+    for mode in ["2", "6"] {
+        let content = format!("0 0 1 RG 1 0 0 rg 2 w BT {mode} Tr /F6 24 Tf 150 180 Td {} Tj 0 Tr ET", gids("§±×"));
+        let t = texts(&open_as(&page(&content, ""), TextAs::Text));
+        assert_eq!(t.len(), 1, "{content}: {t:#?}");
+        assert_eq!(t[0].plain_text(), "§±×");
+        for r in &t[0].runs {
+            assert!(!r.style.fill.is_none() && !r.style.stroke.is_none(), "{content}: {:?}", t[0].runs);
+            assert!((r.style.stroke_width - 2.0).abs() < 1e-6, "{content}");
+        }
     }
 }

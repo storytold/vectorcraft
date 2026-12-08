@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::Rect;
+use craft_geom::Rect;
 
 use crate::*;
 

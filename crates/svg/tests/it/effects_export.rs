@@ -1,10 +1,10 @@
 //! Live effects in SVG export: a fill or stroke's own raster effects become filters on that item's
 //! element, and geometry effects on type are baked through its outlines.
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, export};
 
 fn doc_with(mut n: Node) -> Document {
@@ -21,7 +21,7 @@ fn fx(id: &str) -> Effect {
 
 #[test]
 fn revolve_caps_export_as_additional_vector_faces_and_leave_source_editable() {
-    let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_svg("M100 30 L100 160").unwrap());
+    let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M100 30 L100 160").unwrap());
     let mut n = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::rgb(0.8, 0.2, 0.1)), Paint::None, 0.0));
     n.appearance.effects.push(Effect { params: json!({"offset":30,"rotationX":-35,"segments":16,"cap":false}), ..fx("threeD.revolve") });
     let mut d = doc_with(n);
@@ -41,12 +41,9 @@ fn revolve_caps_export_as_additional_vector_faces_and_leave_source_editable() {
 
 #[test]
 fn revolve_exports_shaded_vector_faces_and_keeps_the_source_live() {
-    let bp = vectorcraft_geom::BezPath::from_svg("M100 30 L130 50 L130 140 L100 160").unwrap();
-    let mut n = Node::path(
-        NodeId(0),
-        vectorcraft_geom::PathData::from_bezpath(&bp),
-        Appearance::basic(Paint::solid(Color::rgb(0.8, 0.2, 0.1)), Paint::None, 0.0),
-    );
+    let bp = craft_geom::BezPath::from_svg("M100 30 L130 50 L130 140 L100 160").unwrap();
+    let mut n =
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.8, 0.2, 0.1)), Paint::None, 0.0));
     n.appearance.effects.push(fx("threeD.revolve"));
     let d = doc_with(n);
     let before = d.clone();
@@ -58,12 +55,9 @@ fn revolve_exports_shaded_vector_faces_and_keeps_the_source_live() {
 
 #[test]
 fn smooth_revolve_exports_vector_gradients_without_rasterizing_or_editing_the_source() {
-    let bp = vectorcraft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
-    let mut n = Node::path(
-        NodeId(0),
-        vectorcraft_geom::PathData::from_bezpath(&bp),
-        Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0),
-    );
+    let bp = craft_geom::BezPath::from_svg("M100 30 C140 50 140 120 100 160").unwrap();
+    let mut n =
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::solid(Color::rgb(0.2, 0.55, 0.9)), Paint::None, 0.0));
     n.appearance.effects.push(Effect { params: json!({"offset":20,"rotationX":-25,"cap":true,"segments":16}), ..fx("threeD.revolve") });
     let d = doc_with(n);
     let before = d.clone();
@@ -144,4 +138,53 @@ fn geometry_effects_on_type_export_as_its_reshaped_outlines() {
     let svg = export(&doc_with(n), &ExportOptions::default());
     assert!(!svg.contains("<text") && svg.contains("<path"), "{svg}");
     assert!(svg.contains("<filter "), "the shadow stays a filter: {svg}");
+}
+
+/// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a
+/// red fill and 'g' for a green stroke, each with whether a clip group clips it. Clipping paths
+/// themselves are left out.
+fn painted_order(n: &Node, clipped: bool, out: &mut Vec<(char, bool)>) {
+    use vectorcraft_doc::AppearanceItem;
+    let solid = |p: &Paint, r: f32, g: f32, b: f32| matches!(p, Paint::Solid { color, .. } if *color == Color::rgb(r, g, b));
+    for i in &n.appearance.items {
+        let mark = match i {
+            AppearanceItem::Fill(f) if solid(&f.paint, 0.0, 0.0, 1.0) => 'b',
+            AppearanceItem::Fill(f) if solid(&f.paint, 1.0, 0.0, 0.0) => 'r',
+            AppearanceItem::Stroke(s) if s.width > 0.0 && solid(&s.paint, 0.0, 1.0, 0.0) => 'g',
+            _ => continue,
+        };
+        if out.last() != Some(&(mark, clipped)) {
+            out.push((mark, clipped));
+        }
+    }
+    let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
+    for c in n.children().into_iter().flatten().skip(usize::from(clips)) {
+        painted_order(c, clipped || clips, out);
+    }
+}
+
+#[test]
+fn painted_clipping_type_exports_with_group_effect() {
+    // Type filled blue and stroked green clips a red square in a group with an Offset Path effect:
+    // the SVG paints the type's fill inside the clip behind the square, and its stroke over the
+    // clipped art, outside the clip.
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let style = CharStyle { size: 40.0, fill: blue, stroke: green, stroke_width: 2.0, ..Default::default() };
+    let mut d = Document::new(200.0, 200.0);
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 60.0), "IIII", style))));
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), red);
+    let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(text), std::sync::Arc::new(square)], clip: true });
+    let mut outer = Node::group(d.alloc_id(), vec![std::sync::Arc::new(clip)]);
+    outer.appearance.effects.push(Effect { params: json!({"offset": 1}), ..fx("path.offsetPath") });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, outer).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    let back = vectorcraft_svg::import(&svg).unwrap_or_else(|e| panic!("{e}: {svg}"));
+    let mut order = vec![];
+    for layer in &back.layers {
+        painted_order(layer, false, &mut order);
+    }
+    assert_eq!(order, [('b', true), ('r', true), ('g', false)], "{svg}");
 }

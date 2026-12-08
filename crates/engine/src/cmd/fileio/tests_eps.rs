@@ -50,7 +50,23 @@ fn eps_covers_the_art_y_up_from_the_first_artboard_with_a_preview_and_the_docume
     let bytes = b64(&r);
     // The default TIFF preview sits behind the binary header.
     let (_, tiff) = vectorcraft_eps::sections(&bytes).unwrap();
-    let preview = image::load_from_memory_with_format(tiff.unwrap(), image::ImageFormat::Tiff).unwrap();
+    let preview = craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, tiff.unwrap())
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap();
     assert_eq!((preview.width(), preview.height()), (100, 40));
     let ps = postscript(&bytes);
     assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("50 100 150 140"), "60..100 down is 100..140 up");
@@ -196,11 +212,29 @@ fn flattening_cropped_art_keeps_the_art_under_its_hidden_part() {
 fn overprints_are_kept_or_discarded() {
     let mut s = session(100.0, 100.0, 1);
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
     s.execute("attributes.set", &json!({"ids": [id], "overprintFill": true})).unwrap();
     let kept = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
     assert!(kept.contains("true op\n"), "{kept}");
     let dropped = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none", "overprints": "discard"})).unwrap()));
     assert!(!dropped.contains("true op"));
+
+    // A white fill or stroke that overprints knocks out with Discard White Overprint (on by
+    // default), and overprints without it, as in PDF export.
+    let white = json!({"c": 0, "m": 0, "y": 0, "k": 0});
+    let filled = [json!({"ids": [id], "color": white}), json!({"ids": [id], "none": true})];
+    let stroked = [json!({"ids": [id], "none": true}), json!({"ids": [id], "color": white})];
+    for (i, [fill, stroke]) in [filled, stroked].iter().enumerate() {
+        s.execute("paint.setFill", fill).unwrap();
+        s.execute("paint.setStroke", stroke).unwrap();
+        s.execute("attributes.set", &json!({"ids": [id], "overprintFill": i == 0, "overprintStroke": i == 1})).unwrap();
+        s.execute("document.setup", &json!({"discardWhiteOverprint": true})).unwrap();
+        let knocked_out = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
+        assert!(!knocked_out.contains("true op"), "{i}: {knocked_out}");
+        s.execute("document.setup", &json!({"discardWhiteOverprint": false})).unwrap();
+        let overprinted = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
+        assert!(overprinted.contains("true op\n"), "{i}: {overprinted}");
+    }
 }
 
 #[test]
@@ -221,19 +255,53 @@ fn placed_images_are_written_and_previews_are_black_and_white_on_request() {
 /// The PNG thumbnail of an EPS file, decoded.
 fn thumbnail_png(bytes: &[u8]) -> image::RgbaImage {
     let png = vectorcraft_eps::thumbnail(bytes).expect("a thumbnail");
-    image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap().to_rgba8()
+    craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &png)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
 }
 
 /// The TIFF preview of an EPS file, decoded.
 fn preview_tiff(bytes: &[u8]) -> image::RgbaImage {
     let tiff = vectorcraft_eps::sections(bytes).unwrap().1.expect("a preview");
-    image::load_from_memory_with_format(tiff, image::ImageFormat::Tiff).unwrap().to_rgba8()
+    craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, tiff)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
 }
 
 /// The size of a thumbnail render of the rect an EPS file's preview shows (its bounding box).
 fn thumbnail_size(bytes: &[u8]) -> (u32, u32) {
     let b: Vec<f64> = dsc(&postscript(bytes), "BoundingBox").unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
-    let rect = vectorcraft_geom::Rect::new(b[0], b[1], b[2], b[3]);
+    let rect = craft_geom::Rect::new(b[0], b[1], b[2], b[3]);
     let long = rect.width().max(rect.height());
     vectorcraft_render::raster_size(rect, if long > 128.0 { 128.0 / long } else { 1.0 }).unwrap()
 }
@@ -255,7 +323,7 @@ fn the_thumbnail_is_made_from_the_preview() {
     let shown = vectorcraft_render::Rendered { width: 1000, height: 700, pixels: preview.into_raw() };
     assert!(thumb.as_raw() == &shown.area_resized(128, 90).unwrap().pixels, "the thumbnail isn't the preview made smaller");
     let doc = &s.doc().unwrap().doc;
-    let fresh = vectorcraft_render::Renderer::new().render_region(doc, vectorcraft_geom::Rect::new(0.0, 0.0, 1000.0, 700.0), 0.128, true);
+    let fresh = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(0.0, 0.0, 1000.0, 700.0), 0.128, true);
     let mut diffs: Vec<u8> = thumb.as_raw().iter().zip(&fresh.pixels).map(|(a, b)| a.abs_diff(*b)).collect();
     diffs.sort_unstable();
     let mean = diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / diffs.len() as f64;
@@ -271,7 +339,7 @@ fn thumbnails_of_transparent_and_black_and_white_previews_are_opaque_color() {
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap();
     let doc = &s.doc().unwrap().doc;
-    let fresh = vectorcraft_render::Renderer::new().render_region(doc, vectorcraft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), 0.32, true);
+    let fresh = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), 0.32, true);
     let red: [u8; 4] = fresh.pixels[(32 * 128 + 10) * 4..][..4].try_into().unwrap();
     for preview in ["tiffColor", "tiffBw"] {
         let r = s.execute("document.exportEps", &json!({"useArtboards": true, "previewFormat": preview})).unwrap();
@@ -279,6 +347,7 @@ fn thumbnails_of_transparent_and_black_and_white_previews_are_opaque_color() {
         assert_eq!(thumb.dimensions(), (128, 64), "{preview}");
         assert_eq!(thumb.get_pixel(10, 32).0, red, "{preview}");
         assert_eq!(thumb.get_pixel(120, 32).0, [255, 255, 255, 255], "{preview}");
+        assert_eq!(thumb.pixels().len(), 128 * 64, "{preview}");
         assert!(thumb.pixels().all(|p| p[3] == 255), "{preview}");
     }
 }

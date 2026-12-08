@@ -211,7 +211,7 @@ pub struct Carry(Vec<CarryStep>, Vec<usize>);
 /// would not reproduce the map (a turn, a reflection or an uneven scale) and `m` keeps area: a map
 /// that flattens the geometry to a line (a scale of 0) leaves the gradient fitted, since mapping it
 /// would flatten it to one color ([`vectorcraft_doc::node::flattens`]).
-pub(crate) fn fixes_fit(m: vectorcraft_geom::Affine) -> bool {
+pub(crate) fn fixes_fit(m: craft_geom::Affine) -> bool {
     !vectorcraft_doc::node::flattens(m) && !vectorcraft_doc::node::keeps_gradient_fit(m)
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn fixes_fit(m: vectorcraft_geom::Affine) -> bool {
 enum CarryStep {
     /// Map `m`; `from` is the geometric bounds of the geometry it takes, which a fitted gradient
     /// fits before `m` moves it (none: fitted gradients stay fitted).
-    Affine { m: vectorcraft_geom::Affine, from: Option<Rect> },
+    Affine { m: craft_geom::Affine, from: Option<Rect> },
     /// From box `from` to box `to` (strokes: their stroke-inflated boxes).
     Boxes { from: Rect, to: Rect },
 }
@@ -234,7 +234,7 @@ impl Carry {
         match id {
             "distort.transform" => {
                 let (m, copies) = distort::transform_map(b, p, seed);
-                copies == 0 && m != vectorcraft_geom::Affine::IDENTITY && m.is_finite()
+                copies == 0 && m != craft_geom::Affine::IDENTITY && m.is_finite()
             }
             "distort.freeDistort" => {
                 let corners = distort::free_distort_corners(b, p);
@@ -310,6 +310,36 @@ impl Carry {
                 CarryStep::Boxes { from, to } => crate::reshape::follow_boxes(ap, from, to),
             }
         }
+    }
+
+    /// Undo the actual maps of already placed gradients. Failure only changes this temporary
+    /// appearance; callers retain the stored row unchanged when a map cannot be inverted.
+    pub(crate) fn unapply_placed(&self, ap: &mut Appearance) -> Option<()> {
+        for step in self.0.iter().rev() {
+            for item in &mut ap.items {
+                if !matches!(item.paint(), vectorcraft_doc::color::Paint::Gradient(_)) {
+                    continue;
+                }
+                let map = match *step {
+                    CarryStep::Affine { m, .. } => m,
+                    CarryStep::Boxes { from, to } => match item {
+                        AppearanceItem::Fill(_) => crate::reshape::box_map(from, to),
+                        AppearanceItem::Stroke(s) => crate::reshape::box_map(s.paint_bounds(from), s.paint_bounds(to)),
+                    },
+                };
+                if vectorcraft_doc::node::flattens(map) {
+                    return None;
+                }
+                let inverse = map.inverse();
+                if !inverse.is_finite() {
+                    return None;
+                }
+                if let vectorcraft_doc::color::Paint::Gradient(g) = item.paint_mut() {
+                    g.transform(inverse);
+                }
+            }
+        }
+        Some(())
     }
 
     pub(crate) fn push(&mut self, more: Carry) {
@@ -417,6 +447,12 @@ pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &Geo
     budget.fits(Budget::of(&out)).then_some(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The subpaths the Offset Path effect has offset on this thread.
+    pub(crate) static OFFSET_SUBPATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Does geometry effect `id` build within the anchors it is given?
 fn builds_within(id: &str) -> bool {
     matches!(id, "distort.freeDistort" | "distort.roughen" | "distort.transform" | "distort.twist" | "distort.zigZag") || id.starts_with("warp.")
@@ -426,6 +462,7 @@ fn builds_within(id: &str) -> bool {
 fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, max: usize) -> PathData {
     use util::{join, num};
     if let Some(plugin) = vectorcraft_plugins::effect::plugin_id(id) {
+        crate::params::check_returned_effects();
         let paints = vectorcraft_plugins::effect::Paints { appearance: ctx.appearance, item: ctx.item, at: ctx.stage };
         return vectorcraft_plugins::effect::apply(plugin, p, path, b, ctx.rule, paints, ctx.doc).unwrap_or_else(|| path.clone());
     }
@@ -442,6 +479,8 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             if off.abs() < 1e-9 {
                 return path.clone();
             }
+            #[cfg(test)]
+            OFFSET_SUBPATHS.with(|n| n.set(n.get() + path.subpaths.len()));
             vectorcraft_pathops::offset_path(path, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0))
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its

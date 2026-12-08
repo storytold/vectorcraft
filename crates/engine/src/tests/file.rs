@@ -134,9 +134,58 @@ fn draw_behind_and_inside() {
     assert_eq!(d.parent_of(NodeId(a)), Some(g));
     // A second shape goes into the same clip group.
     s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().children().unwrap().len(), 4);
+    assert_eq!(s.doc().unwrap().doc.node(g).unwrap().children().unwrap().len(), 3);
     s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
     assert!(s.draw_inside.is_none());
+}
+
+/// #8753: Draw Inside makes the object drawn into the clipping path, keeping its fill and stroke,
+/// so its centred stroke stays whole and paints over the art drawn inside it. It used to clip by an
+/// unpainted copy of the object, the object itself becoming clipped art under the new art: the
+/// outer half of the stroke was cut off and the new art covered the inner half.
+#[test]
+fn draw_inside_keeps_the_objects_stroke_whole_and_over_the_new_art() {
+    use craft_geom::Affine;
+    use vectorcraft_render::{RenderOptions, Renderer};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 240, "height": 240})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ebb471"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#a8622a"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 12})).unwrap();
+    let a = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 140, "height": 140})).unwrap()["id"].as_u64().unwrap();
+    let look = s.doc().unwrap().doc.node(NodeId(a)).unwrap().appearance.clone();
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#c89a60"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 20, "y": 110, "width": 220, "height": 110})).unwrap()["id"].as_u64().unwrap();
+    let d = &s.doc().unwrap().doc;
+    // The clip group holds the object, its clipping path with its appearance, then the new art.
+    let g = d.parent_of(NodeId(a)).unwrap();
+    let children: Vec<u64> = d.node(g).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
+    assert_eq!(children, [a, b], "no unpainted copy of the object");
+    let target = d.node(NodeId(a)).unwrap();
+    assert!(matches!(target.kind, NodeKind::Path { clipping: true, .. }));
+    assert_eq!(target.appearance, look, "the object keeps its fill and stroke");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let img = Renderer::new().render(d, 240, 240, Affine::IDENTITY, &opts);
+    let rgb = |x: u32, y: u32| {
+        let p = img.pixel(x, y);
+        [p[0], p[1], p[2]]
+    };
+    let (stroke, fill, new) = ([0xa8, 0x62, 0x2a], [0xeb, 0xb4, 0x71], [0xc8, 0x9a, 0x60]);
+    // The stroke runs 6 pt either side of the edge: its outer half is not clipped away.
+    assert_eq!(rgb(120, 46), stroke, "outer half of the top stroke");
+    assert_eq!(rgb(120, 53), stroke, "inner half of the top stroke");
+    assert_eq!(rgb(120, 80), fill);
+    // Where the new art crosses the edge, the stroke paints over it, both halves.
+    for (x, y) in [(46, 150), (53, 150), (120, 186), (120, 193), (186, 150), (193, 150)] {
+        assert_eq!(rgb(x, y), stroke, "stroke at ({x}, {y})");
+    }
+    // The new art shows inside the object only.
+    assert_eq!(rgb(120, 150), new);
+    assert_eq!(rgb(30, 150), [255, 255, 255]);
 }
 
 /// In Draw Inside, a double-click with a selection tool outside the object being drawn into sets
@@ -181,11 +230,11 @@ fn double_clicking_outside_the_draw_inside_object_returns_to_draw_normal() {
 /// the object drawn into, as drawn art goes, each paste one undo step; the first one makes the
 /// clip group and the next ones add to it, with Paste Remembers Layers on and with the object
 /// isolated by a double-click too. Paste in Front and Paste in Back keep their places.
-/// Draw Inside a compound path: the clip group's mask is a copy whose subpaths have ids of their
-/// own, so no two objects share an id. An artboard copied without art, pasted on all artboards in
+/// Draw Inside a compound path: it becomes the clip group's clipping path, its first child, and no
+/// two objects share an id. An artboard copied without art, pasted on all artboards in
 /// Draw Inside, makes no clip group.
 #[test]
-fn draw_inside_a_compound_path_gives_its_mask_ids_of_its_own() {
+fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "artboards": 2})).unwrap();
     let a = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
@@ -202,7 +251,22 @@ fn draw_inside_a_compound_path_gives_its_mask_ids_of_its_own() {
     ids.sort_unstable();
     ids.dedup();
     assert_eq!(ids.len(), all, "an id is used twice");
-    assert_eq!(d.node(d.parent_of(NodeId(c)).unwrap()).unwrap().kind_label(), "Clip Group");
+    let g = d.node(d.parent_of(NodeId(c)).unwrap()).unwrap();
+    assert_eq!(g.kind_label(), "Clip Group");
+    assert_eq!(g.children().unwrap().first().map(|n| n.id.0), Some(c), "the compound path is the clipping path");
+    // Type too: it is the clipping path, keeping its paint, and drawing inside it again adds to
+    // the same clip group.
+    s.execute("view.drawMode", &json!({"mode": "normal"})).unwrap();
+    let t = s.execute("text.create", &json!({"x": 100, "y": 250, "text": "Type", "size": 40})).unwrap()["id"].as_u64().unwrap();
+    let look = s.doc().unwrap().doc.node(NodeId(t)).unwrap().clone();
+    s.execute("select.set", &json!({"ids": [t]})).unwrap();
+    s.execute("view.drawMode", &json!({"mode": "inside"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 220, "width": 30, "height": 30})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 110, "y": 220, "width": 30, "height": 30})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let g = d.node(d.parent_of(NodeId(t)).unwrap()).unwrap();
+    assert_eq!((g.kind_label(), g.children().unwrap().len()), ("Clip Group", 3));
+    assert_eq!(**g.children().unwrap().first().unwrap(), look, "the type is the clipping path, as it was");
     // An artboard alone on the clipboard: Paste on All Artboards adds nothing inside the object.
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "artboards": 2})).unwrap();
@@ -242,8 +306,7 @@ fn pasting_in_draw_inside_puts_the_copies_inside_the_object() {
     let all = pasted(s.execute("edit.pasteOnAllArtboards", &json!({})).unwrap());
     assert_eq!(all.len(), 2);
     let children: Vec<u64> = s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id.0).collect();
-    assert_eq!(children.len(), 6, "{children:?}");
-    assert_eq!(children[1..], [a, ids[0], in_place[0], all[0], all[1]]);
+    assert_eq!(children, [a, ids[0], in_place[0], all[0], all[1]]);
     // Paste Remembers Layers doesn't take the copy out of the object.
     s.execute("layer.pasteRemembersLayers", &json!({"on": true})).unwrap();
     let remembered = pasted(s.execute("edit.paste", &json!({})).unwrap());
@@ -279,7 +342,7 @@ fn pasting_in_draw_inside_puts_the_copies_inside_the_object() {
 /// group is gone.
 #[test]
 fn drawing_inside_an_isolated_object_keeps_the_new_art_in_isolation_mode() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     use vectorcraft_render::{RenderOptions, Renderer};
     use vectorcraft_tools::{PointerEvent, PointerKind};
     let mut s = session();
@@ -459,7 +522,24 @@ fn export_selection_keeps_the_effects_in_the_crop() {
         assert_eq!(plain["bounds"], json!([99.5, 99.5, 21.0, 21.0]), "a plain path keeps its crop: {plain}");
         s.execute("effect.apply", &json!({"effect": effect, "params": params})).unwrap();
         let png = |v: &serde_json::Value| {
-            image::load_from_memory(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).unwrap().to_rgba8()
+            craft_image_codecs::decode(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap())
+                .map(|__cimg| {
+                    let (__w, __h) = __cimg.dimensions();
+                    match (__cimg.layout(), __cimg.sample_type()) {
+                        (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                    }
+                })
+                .unwrap()
+                .to_rgba8()
         };
         let v = s.execute("document.exportSelection", &json!({"format": "png", "background": "transparent"})).unwrap();
         let b: Vec<f64> = v["bounds"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
@@ -485,7 +565,24 @@ fn a_screen_outer_glow_is_in_raster_exports() {
     s.execute("effect.apply", &json!({"effect": "stylize.outerGlow"})).unwrap();
     let mut pixel = |p: serde_json::Value| {
         let v = s.execute("document.export", &p).unwrap();
-        let img = image::load_from_memory(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).unwrap().to_rgba8();
+        let img = craft_image_codecs::decode(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap())
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_rgba8();
         // 2 pt past the square's stroke, on the right.
         *img.get_pixel(122, 110)
     };
@@ -512,7 +609,24 @@ fn export_selection_keeps_a_groups_shadow_in_the_crop() {
     let b: Vec<f64> = v["bounds"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
     // The shadow of the right square reaches x = 158.5.
     assert!(b[0] < 99.5 && b[0] + b[2] >= 158.5, "{v}");
-    let img = image::load_from_memory(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).unwrap().to_rgba8();
+    let img = craft_image_codecs::decode(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap())
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     assert!(img.get_pixel((155.0 - b[0]) as u32, img.height() / 2)[3] > 0, "the shadow is in the image");
 }
 
@@ -534,7 +648,24 @@ fn the_arts_bounds_take_in_the_shadow_of_a_group_and_of_type() {
         s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [id], "params": {"x": 8, "y": 0, "blur": 0}})).unwrap();
         s.execute("select.set", &json!({"ids": [id]})).unwrap();
         let png = |v: &serde_json::Value| {
-            image::load_from_memory(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).unwrap().to_rgba8()
+            craft_image_codecs::decode(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap())
+                .map(|__cimg| {
+                    let (__w, __h) = __cimg.dimensions();
+                    match (__cimg.layout(), __cimg.sample_type()) {
+                        (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                            image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                        }
+                        _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                    }
+                })
+                .unwrap()
+                .to_rgba8()
         };
         let art = s.execute("document.export", &json!({"format": "png", "useArtboards": false, "background": "transparent"})).unwrap();
         let sel = s.execute("document.exportSelection", &json!({"format": "png", "background": "transparent"})).unwrap();
@@ -573,7 +704,7 @@ fn export_selection_reports_the_encoders_warnings() {
     assert_eq!(plain["format"], "svg");
     assert!(warnings(&plain).is_empty(), "{plain}");
     for (format, options, says) in [
-        ("webp", json!({"lossless": false}), "lossless"),
+        ("webp", json!({"interlaced": true}), "interlaced"),
         ("svg", json!({"profile": "tiny12"}), "blend"),
         ("pdf", json!({"createLayers": true, "compatibility": "1.4"}), "layers"),
     ] {

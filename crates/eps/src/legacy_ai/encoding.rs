@@ -1,7 +1,7 @@
 use super::writer::Writer;
 use super::{
     Affine, AreaOptions, BezPath, CharPosition, CharStyle, CompositeFont, Document, Gradient, GradientKind, Paint, ParaStyle, PathAlign, PathEffect,
-    StrokeLayer, TextKind, TextObject, Write, latin, ps, stroke,
+    StrokeLayer, TextKind, TextObject, Write, latin, ps,
 };
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
@@ -111,6 +111,9 @@ pub(super) fn holds_as_text(t: &TextObject) -> bool {
             r.inline.is_none()
                 && solid(&r.style.fill)
                 && solid(&r.style.stroke)
+                // Long dash lists can reject the entire AI file. Keep their glyph paint by
+                // taking the existing type-outline path instead of writing a solid stroke.
+                && (!r.style.has_stroke() || crate::ai_ops::dash_fits(&r.style.stroke_layer()))
                 && (if r.style.all_caps { r.text.to_uppercase() } else { r.text.clone() }).chars().all(|c| latin::encode(c).is_some())
         })
 }
@@ -123,6 +126,9 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
             || s.optical_kerning
             || s.small_caps.is_some()
             || s.position != CharPosition::Normal
+            // Its text operators (§15.4) have no Insert Aki.
+            || s.aki_left != 0.0
+            || s.aki_right != 0.0
             || !s.features.is_empty()
             || !s.font_axes.is_empty()
     };
@@ -134,7 +140,11 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
         || !t.fractional_widths
         || (matches!(t.kind, TextKind::Area { .. }) && t.area != AreaOptions::default())
         || (matches!(t.kind, TextKind::OnPath { .. })
-            && (t.path_effect != PathEffect::default() || t.path_align != PathAlign::default() || t.path_spacing != 0.0 || end_bracket(t)))
+            && (t.path_effect != PathEffect::default()
+                || t.path_align != PathAlign::default()
+                || t.path_spacing != 0.0
+                || end_bracket(t)
+                || t.kind.starts_before_path()))
         || several_paths(&t.kind)
 }
 
@@ -214,5 +224,5 @@ pub(super) fn direct_fill(p: &Paint) -> bool {
 
 /// Can stroke `s` be written as the stroke of a path object (a plain line of a colour)?
 pub(super) fn direct_stroke(s: &StrokeLayer) -> bool {
-    matches!(s.paint, Paint::Solid { .. }) && stroke::is_plain(s)
+    matches!(s.paint, Paint::Solid { .. }) && crate::ai_ops::plain_stroke(s)
 }

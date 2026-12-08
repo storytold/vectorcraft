@@ -7,9 +7,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use vectorcraft_color::Paint;
 
+use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::{CharStyle, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Point, Vec2};
-use vectorcraft_text::TextLayout;
+use vectorcraft_text::{FileFontInfo, FileGlyph, TextLayout};
 
 use super::cid::Base;
 use super::graphics::MAX_APART;
@@ -44,7 +44,7 @@ fn style_word(w: &str) -> String {
 
 /// A font's PostScript name without a subset prefix (`ABCDEF+`) or the `*1` of a re-encoded copy
 /// (`ABCDEF+RollerBabyBV*1` is `RollerBabyBV`).
-fn bare_name(name: &str) -> &str {
+pub(super) fn bare_name(name: &str) -> &str {
     let name = match name.split_once('+') {
         Some((prefix, rest)) if prefix.len() == 6 && prefix.bytes().all(|b| b.is_ascii_uppercase()) => rest,
         _ => name,
@@ -56,14 +56,15 @@ fn bare_name(name: &str) -> &str {
 }
 
 /// The font of type that a text document's font record names: by `name`, its PostScript name, and
-/// `version`, the version string (name ID 5) the record keeps, if any. An installed face of that
-/// name gives its font ([`named_font`]). Without one, `name` is split ([`family_style`]) and the
-/// family spelled as an available family is ([`FontDb::find_family`]: `MicrosoftYaHei` is
+/// `version`, the version string (name ID 5) the record keeps, if any; `widths`, the widths the
+/// file's page gives the font's characters, if it has them ([`postscript_face`]). An installed face
+/// of that name gives its font ([`named_font`]). Without one, `name` is split ([`family_style`])
+/// and the family spelled as an available family is ([`FontDb::find_family`]: `MicrosoftYaHei` is
 /// Microsoft YaHei). → (family, style, version).
 ///
 /// [`FontDb::find_family`]: vectorcraft_text::FontDb::find_family
-pub(crate) fn document_font(name: &str, version: Option<&str>) -> (String, String, Option<String>) {
-    named_font(name, version).unwrap_or_else(|| {
+pub(crate) fn document_font(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> (String, String, Option<String>) {
+    named_font(name, version, widths).unwrap_or_else(|| {
         let (family, style) = family_style(name);
         let family = vectorcraft_text::FontDb::global().find_family(&family).unwrap_or(family);
         (family, style, None)
@@ -71,37 +72,69 @@ pub(crate) fn document_font(name: &str, version: Option<&str>) -> (String, Strin
 }
 
 /// The font of type set in the installed face of PostScript name `name` (a subset prefix and a
-/// re-encoded copy's `*1` aside) in `version` ([`postscript_face`]): that face's own family and
-/// style, and its version when the family and style alone resolve to another installed copy of
-/// the font. A library can keep two copies under one family and style that differ in their
-/// PostScript names or their versions, and draw the same text at different widths. → (family,
-/// style, version); `None` when no installed face has the name.
-pub(crate) fn named_font(name: &str, version: Option<&str>) -> Option<(String, String, Option<String>)> {
-    let face = postscript_face(bare_name(name), version)?;
+/// re-encoded copy's `*1` aside) in `version`, or that sets the characters at `widths`
+/// ([`postscript_face`]): that face's own family and style, and its version when the family and
+/// style alone resolve to another installed copy of the font. A library can keep two copies under
+/// one family and style that differ in their PostScript names or their versions, and draw the same
+/// text at different widths. → (family, style, version); `None` when no installed face has the name.
+pub(crate) fn named_font(
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> Option<(String, String, Option<String>)> {
+    let face = postscript_face(bare_name(name), version, widths)?;
     // As the PDF import names a version: only one that the family and style don't resolve to.
     let default = vectorcraft_text::FontDb::global().face(&face.family, &face.style);
     let version = default.filter(|d| d.version != face.version).map(|_| face.version.clone());
     Some((face.family.clone(), face.style.clone(), version))
 }
 
+/// How far an installed face's advance may be from the width a page gives a character, in
+/// thousandths of an em, for the face to set it at that width: files write widths rounded.
+const PAGE_WIDTH_SLACK: f64 = 1.0;
+
+/// The most characters of a page's font [`sets_page_widths`] compares.
+const MAX_WIDTHS_COMPARED: usize = 512;
+
+/// Does installed `face` set the characters of `widths` (a page's, [`vectorcraft_pdf::FontWidths`])
+/// at their widths, each within [`PAGE_WIDTH_SLACK`]? The first [`MAX_WIDTHS_COMPARED`] characters
+/// in code-point order are compared; a character the face has no glyph for isn't set at its width.
+fn sets_page_widths(face: &vectorcraft_text::FontFace, widths: &vectorcraft_pdf::FontWidths) -> bool {
+    let k = 1000.0 / face.units_per_em();
+    widths.iter().take(MAX_WIDTHS_COMPARED).all(|(c, w)| {
+        let gid = face.glyph_for(*c);
+        gid != 0 && (face.advance(gid) * k - f64::from(*w)).abs() <= PAGE_WIDTH_SLACK
+    })
+}
+
 /// The installed face of PostScript name `name` (without a subset prefix), among the installed
 /// faces that answer to it ([`FontDb::postscript_faces`]): those of exactly that name when there
 /// are any (PostScript names are case-sensitive, so `SampleSans` isn't the face named
 /// `SAMPLESANS`, and `SampleSerif-Bold` isn't `SampleSerifBold`), and of those the one in
-/// `version` when it is installed, else the first. `None` when no installed face has the name.
+/// `version` when it is installed. Without a version, copies whose names, family and style are all
+/// one can still set the type at other widths: of those, the first that sets the characters of
+/// `widths` (the file's page's, when it has them) at their widths ([`sets_page_widths`], which
+/// compares the first 512 characters). Else the first. `None` when no installed face has the name.
 ///
 /// [`FontDb::postscript_faces`]: vectorcraft_text::FontDb::postscript_faces
-pub(crate) fn postscript_face(name: &str, version: Option<&str>) -> Option<Arc<vectorcraft_text::FontFace>> {
+pub(crate) fn postscript_face(
+    name: &str,
+    version: Option<&str>,
+    widths: Option<&vectorcraft_pdf::FontWidths>,
+) -> Option<Arc<vectorcraft_text::FontFace>> {
     let db = vectorcraft_text::FontDb::global();
     let found = db.find_postscript(name)?;
-    if found.postscript_name() == name && version.is_none_or(|v| v == found.version) {
+    let widths = widths.filter(|_| version.is_none());
+    let on_page = |f: &vectorcraft_text::FontFace| widths.is_none_or(|w| sets_page_widths(f, w));
+    if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
     let faces = db.postscript_faces(name);
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_name() == name).cloned().collect();
     let pool = if named.is_empty() { faces } else { named };
     let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
-    Some(in_version.or_else(|| pool.into_iter().next()).unwrap_or(found))
+    let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
+    Some(in_version.or_else(by_widths).or_else(|| pool.into_iter().next()).unwrap_or(found))
 }
 
 /// A font's family and style from its PostScript name, without a subset prefix (`ABCDEF+`) or the
@@ -247,6 +280,15 @@ impl Interp<'_> {
                     let root = self.g.font.clone();
                     let before = self.cshow.take();
                     let r = self.named_cshow(named, &proc, root.clone());
+                    self.cshow = before;
+                    self.g.font = root;
+                    return r;
+                }
+                // In a composite font the file carries, once for each character it maps.
+                if let Some(glyphs) = self.composite_glyphs(&s)? {
+                    let root = self.g.font.clone();
+                    let before = self.cshow.take();
+                    let r = self.composite_cshow(&glyphs, &proc, root.clone());
                     self.cshow = before;
                     self.g.font = root;
                     return r;
@@ -509,9 +551,11 @@ impl Interp<'_> {
     /// Font name `name` as a CIDFont's name and the name of a predefined CMap other than a Unicode
     /// CMap ([`super::predefined_cmap::composite_font`]), unless an installed face has the whole
     /// name. A name that ends in the row-and-cell CMap `H` or `V` splits only when the part before
-    /// it names a CIDFont the file defines, or has a hyphen and names an installed face that covers
-    /// Japanese; otherwise it stays a font of the whole name (`Futura-H`, `Foo-Bold-H`), its
-    /// strings read byte by byte.
+    /// it names a CIDFont the file defines, one of the Japanese CIDFonts a printer carries
+    /// (`Ryumin-Light`, `GothicBBB-Medium`: Adobe Technical Note #5014, appendix A.2,
+    /// <https://adobe-type-tools.github.io/font-tech-notes/pdfs/5014.CIDFont_Spec.pdf>), or has a
+    /// hyphen and names an installed face that covers Japanese; otherwise it stays a font of the
+    /// whole name (`Futura-H`, `Foo-Bold-H`), its strings read byte by byte.
     fn predefined_split<'a>(&mut self, name: &'a str) -> Option<(&'a str, &'a str)> {
         let (cid_font, cmap) = super::predefined_cmap::composite_font(name)?;
         let db = vectorcraft_text::FontDb::global();
@@ -525,7 +569,8 @@ impl Interp<'_> {
             let defined = self.instances(&Obj::name("CIDFont")).is_ok_and(|d| d.borrow().contains_key(&key)) || cid_font_in(&self.fonts);
             // 日 is in the row-and-cell CMaps' character set (JIS X 0208).
             let installed = || db.find_postscript(cid_font).is_some_and(|face| face.covers('日'));
-            if !(defined || (cid_font.contains('-') && installed())) {
+            let printer = matches!(cid_font, "Ryumin-Light" | "GothicBBB-Medium");
+            if !(defined || printer || (cid_font.contains('-') && installed())) {
                 return None;
             }
         }
@@ -608,7 +653,7 @@ impl Interp<'_> {
         }
         // The installed face of that PostScript name, as type from a text document takes it; else
         // the available family's own spelling: `MicrosoftYaHei` is Microsoft YaHei, not "Microsoft Ya Hei".
-        let (font_family, font_style, font_version) = document_font(&name, None);
+        let (font_family, font_style, font_version) = document_font(&name, None, None);
         let fill = if self.g.paint.is_none() { Paint::solid(vectorcraft_color::Color::BLACK) } else { self.g.paint.clone() };
         let style = CharStyle { font_family, font_style, font_version, size, fill, stroke: Paint::None, ..CharStyle::default() };
         let mut t = TextObject::point(Point::ZERO, text, style);
@@ -663,6 +708,17 @@ impl Interp<'_> {
         {
             return self.show_type42_outlines(data, glyphs, s, spacing, at, f1);
         }
+        // Type in a font the file carries whose family isn't available is drawn in a font made of
+        // the file's glyphs (see `file_fonts`), spaced by their own advances. A character whose
+        // glyph differs from the one that font has for it keeps the string as outlines.
+        let kept = match &plain {
+            Some((data, glyphs)) => match self.keep_file_glyphs(data, glyphs)? {
+                Some(true) => true,
+                Some(false) => return self.show_type42_outlines(data, glyphs, s, spacing, at, f1),
+                None => false,
+            },
+            None => false,
+        };
         // Each code's character, if it has one that shows (control codes don't).
         let chars = match &plain {
             Some((_, glyphs)) => glyphs.iter().map(|g| g.ch).collect::<Vec<_>>(),
@@ -673,7 +729,49 @@ impl Interp<'_> {
             codes.push(u32::from(code), c.filter(|c| !c.is_control()));
         }
         let widths: Option<Vec<f64>> = plain.map(|(_, glyphs)| glyphs.iter().map(|g| g.width).collect());
-        self.show_codes(&codes, widths.as_deref(), spacing, false, s, Draw::Fill)
+        self.show_codes(&codes, widths.as_deref().map(|of| Widths { of, kept }), spacing, false, s, Draw::Fill)
+    }
+
+    /// The glyphs of codes `glyphs` in font program `data` (the current font's) gathered for the
+    /// font kept from the file for their family and style, when that family isn't available and
+    /// the type shows: `Some(true)` gathered, `Some(false)` a character's glyph differs from the
+    /// one that font has for it, `None` not kept (the family is available, the type draws nothing
+    /// or is drawn apart, or a glyph can't be read).
+    fn keep_file_glyphs(&mut self, data: &Embedded, glyphs: &[Plain]) -> Res<Option<bool>> {
+        if self.g.paint.is_none() || self.g.null || self.out.apart > 0 {
+            return Ok(None);
+        }
+        let (name, _) = self.font()?;
+        let (family, style) = family_style(&name);
+        if family.is_empty() || vectorcraft_text::FontDb::global().find_family(&family).is_some() {
+            return Ok(None);
+        }
+        let mut file = Vec::with_capacity(glyphs.len());
+        for g in glyphs {
+            let Some(ch) = g.ch.filter(|c| !c.is_control()) else { continue };
+            let Some((outline, advance)) = data.glyph(g.gid) else { return Ok(None) };
+            self.spend(data.take_work())?;
+            // Ems, y up, onto thousandths of an em.
+            file.push(FileGlyph { ch, outline: Affine::scale(1000.0) * outline, advance: advance * 1000.0 });
+        }
+        if file.is_empty() {
+            return Ok(None);
+        }
+        let postscript = match name.split_once('+') {
+            Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest.to_string(),
+            _ => name.clone(),
+        };
+        let (fs_type, metrics) = data.facts();
+        let (ascent, descent) = metrics.unwrap_or_default();
+        let info = || FileFontInfo { family: family.clone(), style: style.clone(), postscript, ascent, descent, fs_type };
+        let font = self.out.file_glyphs.font(&family, &style, info);
+        if !self.out.file_glyphs.fits(font, &file) {
+            return Ok(Some(false));
+        }
+        for g in file {
+            self.out.file_glyphs.add(font, g);
+        }
+        Ok(Some(true))
     }
 
     /// The codes `codes` (each standing for some of its characters, or none) shown in the current
@@ -686,12 +784,14 @@ impl Interp<'_> {
     fn show_codes<C: Copy + Into<i64>>(
         &mut self,
         codes: &Decoded,
-        widths: Option<&[f64]>,
+        widths: Option<Widths>,
         spacing: &Spacing,
         vertical: bool,
         kern: &[C],
         draw: Draw,
     ) -> Res {
+        let kept = widths.is_some_and(|w| w.kept);
+        let widths = widths.map(|w| w.of);
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
         let text = &codes.text;
@@ -703,6 +803,17 @@ impl Interp<'_> {
         for g in &layout.glyphs {
             if let Some(n) = starts.binary_search(&g.byte).ok().and_then(|k| natural.get_mut(k)) {
                 *n += g.advance;
+            }
+        }
+        if kept && let Some(widths) = widths {
+            let mut k = 0;
+            for (i, &(_, n)) in codes.codes.iter().enumerate() {
+                if n == 1
+                    && let Some(slot) = natural.get_mut(k)
+                {
+                    *slot = widths.get(i).copied().unwrap_or(0.0) * size;
+                }
+                k += n;
             }
         }
         // Each code's move (user space) and that move in text space, along the baseline (down the
@@ -745,10 +856,13 @@ impl Interp<'_> {
             for ((d, ..), &(_, n)) in moves.iter().zip(&codes.codes) {
                 let c: String = chars.by_ref().take(n).collect();
                 if painted && !c.trim().is_empty() {
-                    let (t, ..) = self.set_text_in(&c, pen, vertical)?;
+                    let (mut t, ..) = self.set_text_in(&c, pen, vertical)?;
                     if draw == Draw::Path {
                         self.type_path(&t)?;
                     } else {
+                        if kept {
+                            super::file_fonts::mark(&mut t);
+                        }
                         let clips = self.g.clips.clone();
                         self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips);
                     }
@@ -802,6 +916,9 @@ impl Interp<'_> {
             if draw == Draw::Path {
                 self.type_path(&t)?;
             } else {
+                if kept {
+                    super::file_fonts::mark(&mut t);
+                }
                 let clips = self.g.clips.clone();
                 if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
                     && let Some(after) = self.out.drawn.get_mut(start..)
@@ -826,7 +943,7 @@ impl Interp<'_> {
     }
 
     /// Glyph outline `o` added to the current path, unless the path would pass its most points.
-    fn extend_path(&mut self, o: vectorcraft_geom::BezPath) -> Res {
+    fn extend_path(&mut self, o: craft_geom::BezPath) -> Res {
         if self.g.path.elements().len().saturating_add(o.elements().len()) > super::graphics::MAX_PATH {
             return Err(PsError::Limit("a path has too many points"));
         }
@@ -895,7 +1012,7 @@ impl Interp<'_> {
 
     /// Glyph outline `outline` (glyph space) under font matrix `fm` at user point `at`: filled, or
     /// added to the current path (`charpath`).
-    fn type42_paint(&mut self, mut outline: vectorcraft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
+    fn type42_paint(&mut self, mut outline: craft_geom::BezPath, at: Point, fm: Affine, paint: Draw) -> Res {
         // Measuring a glyph reads its outline too, so `stringwidth` in a loop pays for it.
         self.spend((outline.elements().len() as u64).saturating_add(16))?;
         if paint == Draw::No {
@@ -903,7 +1020,7 @@ impl Interp<'_> {
         }
         outline.apply_affine(self.xf() * Affine::translate(at.to_vec2()) * fm);
         if paint == Draw::Fill {
-            return self.fill_path(outline, vectorcraft_geom::FillRule::NonZero);
+            return self.fill_path(outline, craft_geom::FillRule::NonZero);
         }
         self.extend_path(outline)
     }
@@ -989,6 +1106,7 @@ impl Spacing {
 /// A character of a composite font: the descendant font that draws it, its code there (its last
 /// byte for a CID), its CID and the notdef mapping's (`FMapType` 9), the composite font's matrix
 /// (over the descendant's own) and whether it is set vertically (`WMode` 1).
+#[derive(Clone)]
 struct Mapped {
     font: DictRef,
     /// The byte that picked the descendant (the font number).
@@ -999,6 +1117,15 @@ struct Mapped {
     cid: Option<(u32, Option<u32>)>,
     outer: Affine,
     vertical: bool,
+    /// The value of the character's code in the shown string (what `kshow` gives its procedure).
+    value: u32,
+}
+
+impl Mapped {
+    /// The last byte of the character's code in the shown string (what `cshow` gives its procedure).
+    fn last(&self) -> u8 {
+        (self.value & 0xff) as u8
+    }
 }
 
 /// Type in a CIDFont only named, over a predefined CMap ([`Interp::named_cid_type`]): its codes
@@ -1011,13 +1138,15 @@ struct NamedCid {
     ems: bool,
 }
 
-/// A `cshow` procedure running over type in a CIDFont only named ([`Interp::named_cshow`]): the
-/// CIDFont it sees as current, the composite font `rootfont` gives while that CIDFont is current,
-/// and the type of the code it was given.
+/// A `cshow` procedure running over a composite font's type ([`Interp::named_cshow`],
+/// [`Interp::composite_cshow`]): the descendant it sees as current, the composite font `rootfont`
+/// gives while that descendant is current, and the code it was given: over a CIDFont only named,
+/// its type; over a composite font the file carries, the character it maps to.
 pub(super) struct CShowFont {
     selected: DictRef,
     root: DictRef,
-    code: NamedCid,
+    code: Option<NamedCid>,
+    mapped: Option<Mapped>,
 }
 
 /// What drawing a glyph does with it.
@@ -1064,6 +1193,22 @@ impl Interp<'_> {
     /// codes mapped to a descendant and a CID, §5.11.5); `None` for other fonts and mappings,
     /// which are set as type in the font of the composite font's name.
     fn composite_glyphs(&mut self, s: &[u8]) -> Res<Option<Vec<Mapped>>> {
+        // Inside a `cshow` procedure over a composite font the file carries, with the descendant
+        // it selected current, the one byte the procedure was given stands for the character its
+        // code maps to: a CMap's CID, base-font code or glyph name. In a CIDFont any other string
+        // is a `rangecheck` error (PLRM 3rd ed., `cshow`: the glyph of the selected CID); in a
+        // base font it is shown as it is.
+        if let Some(c) = self.cshow.as_ref()
+            && let Some(mapped) = c.mapped.as_ref()
+            && self.g.font.as_ref().is_some_and(|f| f.same(&c.selected))
+        {
+            if s == [mapped.last()] {
+                return Ok(Some(vec![mapped.clone()]));
+            }
+            if mapped.cid.is_some() {
+                return ps_err("rangecheck", "a string shown in cshow");
+            }
+        }
         let Some(font) = self.g.font.clone() else { return Ok(None) };
         let map = {
             let f = font.borrow();
@@ -1097,7 +1242,8 @@ impl Interp<'_> {
             if let Some(Obj::Dict(d)) = index.and_then(|i| fonts.get(i as usize))
                 && font_type(&d.borrow()) != Some(0.0)
             {
-                out.push(Mapped { font: d.clone(), pick, code, name: None, cid: None, outer, vertical: false });
+                let value = u32::from(pick) * 256 + u32::from(code);
+                out.push(Mapped { font: d.clone(), pick, code, name: None, cid: None, outer, vertical: false, value });
             }
         }
         Ok(Some(out))
@@ -1124,21 +1270,28 @@ impl Interp<'_> {
             .filter_map(|c| match (fonts.get(c.font), c.base) {
                 // A base font's code, or its glyph name (at the code its encoding gives it, if any).
                 (Some(Obj::Dict(d)), Some(Base::Code(code))) => {
-                    Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, outer, vertical })
+                    Some(Mapped { font: d.clone(), pick: 0, code, name: None, cid: None, outer, vertical, value: c.value })
                 }
                 (Some(Obj::Dict(d)), Some(Base::Name(name))) => {
                     let code = encoded(&d.borrow(), &name);
                     let name = code.is_none().then_some(name);
-                    Some(Mapped { font: d.clone(), pick: 0, code: code.unwrap_or(0), name, cid: None, outer, vertical })
+                    Some(Mapped { font: d.clone(), pick: 0, code: code.unwrap_or(0), name, cid: None, outer, vertical, value: c.value })
                 }
                 // A code without a mapping in a base font (not a CIDFont): its code 0, the
                 // `.notdef` glyph CID 0 stands for in a CIDFont.
                 (Some(Obj::Dict(d)), None) if !d.borrow().contains_key(&Key::name("CIDFontType")) => {
-                    Some(Mapped { font: d.clone(), pick: 0, code: 0, name: None, cid: None, outer, vertical })
+                    Some(Mapped { font: d.clone(), pick: 0, code: 0, name: None, cid: None, outer, vertical, value: c.value })
                 }
-                (Some(Obj::Dict(d)), None) => {
-                    Some(Mapped { font: d.clone(), pick: 0, code: (c.cid & 0xff) as u8, name: None, cid: Some((c.cid, c.notdef)), outer, vertical })
-                }
+                (Some(Obj::Dict(d)), None) => Some(Mapped {
+                    font: d.clone(),
+                    pick: 0,
+                    code: (c.cid & 0xff) as u8,
+                    name: None,
+                    cid: Some((c.cid, c.notdef)),
+                    outer,
+                    vertical,
+                    value: c.value,
+                }),
                 _ => None,
             })
             .collect())
@@ -1207,17 +1360,18 @@ impl Interp<'_> {
     /// that code when `code` and with none otherwise, while the CIDFont it selected is current.
     fn cshow_code(&self, code: bool) -> Option<NamedCid> {
         let c = self.cshow.as_ref()?;
+        let given = c.code.as_ref()?;
         if !self.g.font.as_ref().is_some_and(|f| f.same(&c.selected)) {
             return None;
         }
         let mut codes = Decoded::default();
         if code {
-            let mut chars = c.code.codes.text.chars();
-            for &(value, n) in &c.code.codes.codes {
+            let mut chars = given.codes.text.chars();
+            for &(value, n) in &given.codes.codes {
                 codes.push(value, chars.by_ref().take(n));
             }
         }
-        Some(NamedCid { codes, font: c.code.font.clone(), vertical: c.code.vertical, ems: c.code.ems })
+        Some(NamedCid { codes, font: given.font.clone(), vertical: given.vertical, ems: given.ems })
     }
 
     /// The CMap's name, the composite font, the CIDFont's name and the writing mode of
@@ -1279,7 +1433,7 @@ impl Interp<'_> {
         };
         let saved = self.g.font.replace(named.font.clone());
         let before = std::mem::replace(&mut self.kshow_font, saved.clone());
-        let r = self.show_codes(&named.codes, widths.as_deref(), spacing, named.vertical, &kern, draw);
+        let r = self.show_codes(&named.codes, widths.as_deref().map(|of| Widths { of, kept: false }), spacing, named.vertical, &kern, draw);
         self.kshow_font = before;
         self.g.font = saved;
         r
@@ -1305,8 +1459,43 @@ impl Interp<'_> {
             self.push(Obj::Int(i64::from(code & 0xff)))?;
             self.push_num(v.x)?;
             self.push_num(v.y)?;
-            self.cshow = Some(CShowFont { selected: selected.clone(), root: composite.clone(), code: one });
+            self.cshow = Some(CShowFont { selected: selected.clone(), root: composite.clone(), code: Some(one), mapped: None });
             self.g.font = Some(selected.clone());
+            let go = self.body(proc);
+            self.g.font = root.clone();
+            if !go? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `cshow`'s procedure `proc` run for each character `glyphs` of composite font `root` maps,
+    /// with the last byte of its code and its width (PLRM 3rd ed., `cshow`). While it runs the
+    /// descendant that draws the character, at the size the composite font sets it, is the current
+    /// font and `rootfont` gives `root`. The current font is restored when the procedure completes.
+    fn composite_cshow(&mut self, glyphs: &[Mapped], proc: &Obj, root: Option<DictRef>) -> Res {
+        let Some(composite) = root.clone() else { return Ok(()) };
+        for g in glyphs {
+            let v = self.composite_glyph(g, Point::ZERO, Draw::No)?;
+            self.push(Obj::Int(i64::from(g.last())))?;
+            self.push_num(v.x)?;
+            self.push_num(v.y)?;
+            // Scaling the descendant copies its dictionary for every character: charged by its
+            // size, so a huge font dictionary in a loop runs out of the budget.
+            let entries = g.font.borrow().len();
+            self.spend(entries as u64)?;
+            // Without a matrix, a Type 42 font or a Type 2 CIDFont is in ems, as `composite_glyph`
+            // and `cid_glyph_at` draw it.
+            let selected = {
+                let f = g.font.borrow();
+                let default = if units(&f) == 1.0 { 1.0 } else { 0.001 };
+                let mut d = f.clone();
+                d.insert(Key::name("FontMatrix"), matrix_obj(g.outer * font_matrix(&f, default)));
+                DictRef::new(d)
+            };
+            self.cshow = Some(CShowFont { selected: selected.clone(), root: composite.clone(), code: None, mapped: Some(g.clone()) });
+            self.g.font = Some(selected);
             let go = self.body(proc);
             self.g.font = root.clone();
             if !go? {
@@ -1346,6 +1535,12 @@ impl Interp<'_> {
     fn show_composite(&mut self, glyphs: &[Mapped], spacing: &Spacing) -> Res {
         let start = self.out.drawn.len();
         let mut text = String::new();
+        let kern: Vec<u32> = match spacing {
+            Spacing::Kern(_) => glyphs.iter().map(|g| g.value).collect(),
+            _ => Vec::new(),
+        };
+        // Where in the objects drawn each run of `kshow`'s procedure put its art.
+        let mut kerned = Vec::new();
         for (i, g) in glyphs.iter().enumerate() {
             let at = self.user_point()?;
             let w = self.composite_glyph(g, at, Draw::Fill)?;
@@ -1353,6 +1548,12 @@ impl Interp<'_> {
             // times 256 plus its code (PLRM 3rd ed., `widthshow` in chapter 8).
             let d = spacing.advance(i, i64::from(g.pick) * 256 + i64::from(g.code), w);
             self.g.cur = Some(self.xf() * (at + d));
+            // `kshow`'s procedure runs between each two characters with the values of their codes.
+            let before = self.out.drawn.len();
+            self.kern(spacing, &kern, i, at + d)?;
+            if self.out.drawn.len() > before {
+                kerned.push(before..self.out.drawn.len());
+            }
             // A CID stands for no character (its code is only the CID's low byte).
             let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), glyph_char) };
             if c != '\u{2022}' {
@@ -1364,7 +1565,13 @@ impl Interp<'_> {
         {
             text = name.to_string();
         }
+        // What `kshow`'s procedure draws goes after the type, outside its group.
+        let mut art = Vec::new();
+        for run in kerned.into_iter().rev() {
+            art.splice(0..0, self.out.drawn.drain(run));
+        }
         self.group_glyphs(start, &text);
+        self.out.drawn.extend(art);
         Ok(())
     }
 
@@ -1442,7 +1649,7 @@ impl Interp<'_> {
             Some(g) => g,
             None => {
                 self.out.warn(MISSING_CID_FONT);
-                (vectorcraft_geom::BezPath::new(), em)
+                (craft_geom::BezPath::new(), em)
             }
         };
         if g.vertical {
@@ -1455,7 +1662,7 @@ impl Interp<'_> {
 
     /// Glyph `code` (or the glyph named `name`) of font `font` from the font program it carries
     /// (a Type 42 or Type 1 font): its outline and width in ems, or `None` when it carries none.
-    fn type42_glyph(&mut self, font: &DictRef, code: u8, name: Option<&str>) -> Res<Option<(vectorcraft_geom::BezPath, f64)>> {
+    fn type42_glyph(&mut self, font: &DictRef, code: u8, name: Option<&str>) -> Res<Option<(craft_geom::BezPath, f64)>> {
         let Some(data) = self.embedded(font)? else { return Ok(None) };
         let standard = font.borrow().get(&Key::name("Encoding")).and_then(|e| self.standard_encoding(e));
         let gid = match name {
@@ -1571,6 +1778,15 @@ impl Interp<'_> {
         self.type42.push((sfnts, data.clone()));
         Ok(data)
     }
+}
+
+/// The widths of the codes [`Interp::show_codes`] shows (glyph space, one unit an em). With
+/// `kept`, the type is drawn in a font kept from the file whose glyphs are that wide (see
+/// `file_fonts`), so they are its characters' advances, not the layout's.
+#[derive(Clone, Copy)]
+struct Widths<'a> {
+    of: &'a [f64],
+    kept: bool,
 }
 
 /// A character code of a font carrying its program: the character it stands for (`None` when

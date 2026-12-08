@@ -120,6 +120,18 @@ fn missing_or_mismatched_answer_rolls_back() {
     assert_eq!(s.script_report().unwrap()["dialogs"][0]["answer"], "missing");
 }
 
+/// The error about answers left over names their count with the matching noun.
+#[test]
+fn unused_answers_are_counted_in_the_singular_and_the_plural() {
+    let mut s = one_doc();
+    let ok = json!({"kind": "alert", "value": "ok"});
+    for (extra, says) in [(1, "`answers` has 1 answer the script did not use"), (2, "`answers` has 2 answers the script did not use")] {
+        let given = Value::Array(vec![ok.clone(); extra + 1]);
+        let e = headless(&mut s, "alert('x');", given).unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+}
+
 #[test]
 fn invalid_answers_are_rejected_before_run() {
     let mut s = one_doc();
@@ -165,6 +177,9 @@ fn a_framed_run_waits_at_each_dialog_and_takes_the_persons_answer() {
         error_icon: false,
         no_as_default: true,
         preset: String::new(),
+        color: None,
+        cmyk_document: false,
+        profiles: (None, None),
     };
     assert_eq!(s.script_dialog(), Some(want));
     assert!(!s.script_answer(DialogAnswer::Ok), "an answer for another kind of dialog is refused");
@@ -186,6 +201,30 @@ fn prompt_cancel_returns_null() {
     framed(&mut s, "vc.log(prompt('Name', '') === null);");
     assert!(s.script_answer(DialogAnswer::Prompt(None)));
     assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!([true]));
+}
+
+/// A prompt's answer that the engine's nearly full heap cannot hold ends the run, and the report
+/// lists the prompt with the answer `"error"`, not the text that did not reach the script.
+#[test]
+fn a_prompt_answer_that_cannot_reach_the_script_is_listed_as_an_error() {
+    use crate::script::TEST_ENGINE_HEAP;
+    TEST_ENGINE_HEAP.with(|h| h.set(Some(8 << 20)));
+    let mut s = one_doc();
+    let filled = headless(
+        &mut s,
+        "#targetengine full\nvar head = null, c = 'x';\nwhile (c.length < 4096) c += c;\nfor (var i = 0; ; i++) head = {s: c + i, n: head};",
+        json!([]),
+    );
+    framed(&mut s, "#targetengine full\nvar a = prompt('Name', '');");
+    let waited = pump(&mut s).is_none();
+    let answered = s.script_answer(DialogAnswer::Prompt(Some("x".repeat(dialogs::MAX_PROMPT_BYTES))));
+    let ended = pump(&mut s);
+    let report = s.script_report();
+    TEST_ENGINE_HEAP.with(|h| h.set(None));
+    assert!(filled.unwrap_err().to_string().contains("Heap"));
+    assert!(waited && answered);
+    assert!(ended.unwrap().is_err(), "the answer did not fit in the heap");
+    assert_eq!(report.unwrap()["dialogs"][0]["answer"], "error");
 }
 
 #[test]
@@ -306,4 +345,104 @@ fn a_dialog_in_a_callback_throws_in_the_app() {
     let r = pump(&mut s).unwrap().unwrap();
     assert!(r["log"][0].as_str().unwrap().contains("callback"), "{r}");
     assert_eq!(r["dialogCount"], 0);
+}
+
+/// `showColorPicker` with an RGB red, the answer, and the run's log line for the color it returns.
+const PICK_RED: &str = "var c = new RGBColor(); c.red = 255; var p = app.showColorPicker(c); vc.log([p.typename, p.red, p.green, p.blue].join());";
+
+#[test]
+fn a_run_with_nobody_to_ask_takes_the_picked_color_from_answers() {
+    let mut s = one_doc();
+    let source = format!("{PICK_RED} var g = new GrayColor(); g.gray = 40; var q = app.showColorPicker(g); vc.log([q.typename, q.gray].join());");
+    let r = headless(&mut s, &source, answers(&[json!({"kind": "colorPicker", "value": "#00FF00"}), json!({"kind": "colorPicker", "value": null})]))
+        .unwrap();
+    assert_eq!(r["log"], json!(["RGBColor,0,255,0", "GrayColor,40"]), "OK gives the picked color, Cancel the color given: {r}");
+    let dialogs = r["dialogs"].as_array().unwrap();
+    assert_eq!(dialogs.len(), 2);
+    assert!(dialogs.iter().all(|d| d["kind"] == "colorPicker" && d["color"].is_object() && d.get("message").is_none()), "{r}");
+    assert_eq!(dialogs[1]["answer"], Value::Null, "Cancel is listed as null");
+    let cmyk = headless(
+        &mut s,
+        "var c = new CMYKColor(); c.cyan = 20; vc.log(app.showColorPicker(c).typename);",
+        answers(&[json!({"kind": "colorPicker", "value": {"c": 0, "m": 100, "y": 100, "k": 0}})]),
+    )
+    .unwrap();
+    assert_eq!(cmyk["log"], json!(["CMYKColor"]), "the picked color keeps its own model: {cmyk}");
+}
+
+#[test]
+fn the_color_picker_ends_the_run_when_no_answer_is_left() {
+    let mut s = one_doc();
+    let before = art(&s);
+    let edit = "vc.run('shape.rectangle', {x: 20, y: 0, width: 5, height: 5});";
+    for (given, says) in [(json!([]), "no answer left"), (answers(&[json!({"kind": "prompt", "value": "x"})]), "is for prompt, not colorPicker")] {
+        let source = format!("{edit} try {{ {PICK_RED} }} catch (e) {{ vc.log('caught'); }}");
+        let e = headless(&mut s, &source, given).unwrap_err().to_string();
+        assert!(e.contains("showColorPicker") && e.contains(says), "{e}");
+        assert_eq!(art(&s), before, "the run's edit goes back");
+        let report = s.script_report().unwrap();
+        assert_eq!(report["log"], json!([]), "a missing answer cannot be caught");
+        assert_eq!(report["dialogs"][0]["answer"], "missing", "{report}");
+    }
+    let a = headless(&mut s, "alert('x');", answers(&[json!({"kind": "colorPicker", "value": null})])).unwrap_err().to_string();
+    assert!(a.contains("is for colorPicker, not alert"), "{a}");
+}
+
+#[test]
+fn the_color_picker_refuses_what_is_not_a_solid_color() {
+    let mut s = one_doc();
+    let source = "var out = []; [undefined, 'red', new NoColor(), {typename: 'SpotColor', tint: 100}].forEach(function (c) {\
+        try { app.showColorPicker(c); out.push('opened'); } catch (e) { out.push(e.name); } });\
+        try { var big = new RGBColor(); big.red = 300; app.showColorPicker(big); } catch (e) { out.push(e.name); } vc.log(out.join());";
+    let r = headless(&mut s, source, json!([])).unwrap();
+    assert_eq!(r["log"], json!(["TypeError,TypeError,TypeError,TypeError,RangeError"]), "{r}");
+    assert_eq!(r["dialogCount"], 0, "no picker opened");
+    for bad in [
+        json!("not a color"),
+        json!([255, 0, 0]),
+        json!({"model": "lab", "l": 120, "a": 0, "b": 0}),
+        json!(true),
+        json!("rgb 300 0 0"),
+        json!("cmyk 0 0 0 101"),
+        json!("gray -1"),
+        json!("lab 50 200 0"),
+        json!("rgb 255.000001 0 0"),
+        json!([1.00000001, 0, 0]),
+        json!({"c": 100.000001, "m": 0, "y": 0, "k": 0}),
+        json!({"gray": 100.000001}),
+        json!({"l": 100.000001, "a": 0, "b": 0}),
+        json!({"model": "rgb", "r": 1.00000001, "g": 0, "b": 0}),
+        json!({"model": "lab", "l": 50, "a": -128.000001, "b": 0}),
+    ] {
+        let e = headless(&mut s, PICK_RED, answers(&[json!({"kind": "colorPicker", "value": bad})])).unwrap_err().to_string();
+        assert!(e.contains("color picker's answer"), "{bad}: {e}");
+    }
+    for good in [
+        json!("rgb 255 0 0"),
+        json!("cmyk 0 100 100 0"),
+        json!("gray 100"),
+        json!("lab 50 -128 128"),
+        json!([1, 0, 0]),
+        json!({"c": 0, "m": 100, "y": 100, "k": 0}),
+        json!({"gray": 100}),
+        json!({"l": 100, "a": -128, "b": 128}),
+        json!({"model": "rgb", "r": 1, "g": 0, "b": 0}),
+    ] {
+        assert!(headless(&mut s, PICK_RED, answers(&[json!({"kind": "colorPicker", "value": good})])).is_ok(), "{good}");
+    }
+}
+
+#[test]
+fn a_framed_run_waits_at_the_color_picker() {
+    let mut s = one_doc();
+    framed(&mut s, &format!("{PICK_RED} var q = app.showColorPicker(p); vc.log(q.green);"));
+    let d = s.script_dialog().unwrap();
+    assert_eq!((d.kind, d.color), (DialogKind::ColorPicker, Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0))));
+    assert!(!s.script_answer(DialogAnswer::Ok), "an answer for another kind of dialog is refused");
+    assert!(s.script_answer(DialogAnswer::ColorPicker(Some(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)))));
+    assert!(pump(&mut s).is_none());
+    assert_eq!(s.script_dialog().unwrap().color, Some(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0)), "it opens on the color it is given");
+    assert!(s.script_answer(DialogAnswer::ColorPicker(None)));
+    let r = pump(&mut s).unwrap().unwrap();
+    assert_eq!(r["log"], json!(["RGBColor,0,0,255", 0]), "{r}");
 }

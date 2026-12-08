@@ -4,8 +4,12 @@ use super::{NodeId, Value, cmd, find_command};
 /// Paste in Place, in Front and in Back paste onto it, Align to Artboard aligns to it, Distribute
 /// Objects and Distribute Spacing with Align to Artboard distribute objects across it, All on
 /// Active Artboard selects on it, and Edit Symbol from the Symbols panel centers the symbol's art
-/// on it. A `command.batch` given `artboard` passes it on to each of their steps that names none.
-pub const ON_ACTIVE_ARTBOARD: [&str; 8] = [
+/// on it, and Add Artboard Guides puts its guide around it. A `command.batch` given `artboard`
+/// passes it on to each of their steps that names none.
+pub const ON_ACTIVE_ARTBOARD: [&str; 11] = [
+    "addon.arrange.artboardGuides",
+    "edit.copy",
+    "edit.cut",
     "edit.pasteInPlace",
     "edit.pasteInFront",
     "edit.pasteInBack",
@@ -24,14 +28,22 @@ pub const ON_ACTIVE_ARTBOARD: [&str; 8] = [
 /// `indices` instead.
 pub const FIT_ACTIVE_ARTBOARD: [&str; 2] = ["artboard.fitToArt", "artboard.fitToSelection"];
 
+/// The commands that the Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment
+/// tools and their dialogs, and the Shaper tool for a shape it recognizes, run to draw a shape
+/// ([`crate::Session::take_shape_drawn`]).
+pub const DRAWS_SHAPE: [&str; 5] = ["shape.rectangle", "shape.ellipse", "shape.polygon", "shape.star", "shape.line"];
+
 /// `(command, param)` pairs the journal records only so a replay reproduces the original run
 /// (dates from the clock: `cmd::clock_date`; the artboards the app passes to the
 /// [`ON_ACTIVE_ARTBOARD`] and [`FIT_ACTIVE_ARTBOARD`] commands and to a batch; the artboards the
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the view's center the app passes to Edit Symbol); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 35] = [
+const REPLAY_ONLY: [(&str, &str); 41] = [
+    ("edit.copy", "artboard"),
+    ("edit.cut", "artboard"),
     ("file.new", "created"),
+    ("addon.arrange.artboardGuides", "artboard"),
     ("edit.newDocumentFromState", "created"),
     ("document.save", "modified"),
     ("file.saveAs", "modified"),
@@ -58,6 +70,9 @@ const REPLAY_ONLY: [(&str, &str); 35] = [
     ("artboard.distribute", "activeArtboard"),
     ("artboard.distributeSpacing", "selectedArtboards"),
     ("artboard.distributeSpacing", "activeArtboard"),
+    ("addon.type.fontSheet", "activeArtboard"),
+    ("addon.document.floodFillArtboards", "activeArtboard"),
+    ("addon.color.screenMarks", "activeArtboard"),
     ("edit.copy", "selectedArtboards"),
     ("edit.copy", "art"),
     ("edit.cut", "selectedArtboards"),
@@ -100,6 +115,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "symbol.selectInstances",
     "view.guides.lock",
     "view.proofSetup",
+    "view.proofSetup.load",
     "view.proofColors",
     "view.overprintPreview",
     "view.separationsPreview",
@@ -112,11 +128,19 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
 /// Does command `id`, run on its own, first apply the edit the active tool is computing on
 /// another thread and the input held for it ([`Session::finish_tool_edit`])? Every command that
 /// can edit, select, save or give a document a new revision does; queries that only read do not
-/// (`commands_that_do_not_wait_for_a_tool_edit_change_no_document` in the command sweep checks
-/// them). A frontend that adds params from
+/// (`every_command_with_junk_params` and `commands_that_do_not_wait_for_a_tool_edit_change_no_document`
+/// in the command sweep check them). A frontend that adds params from
 /// its own state (the active artboard) applies them first itself.
 pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
+}
+
+/// Does command `id` first install the plug-ins still loading on other threads
+/// ([`crate::Session::finish_plugin_loads`])? Plug-in commands do, a plug-in's own commands
+/// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
+/// queries that only read, and view commands, go ahead while the plug-ins load.
+pub fn waits_for_plugin_loads(id: &str) -> bool {
+    id.starts_with(vectorcraft_plugins::PREFIX) || waits_for_tool_edit(id)
 }
 
 /// Journaled commands that write a file and change nothing in the document: with an object of a

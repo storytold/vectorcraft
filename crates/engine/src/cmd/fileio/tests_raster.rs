@@ -16,7 +16,24 @@ fn b64(v: &Value) -> Vec<u8> {
 }
 
 fn rgba(bytes: &[u8]) -> image::RgbaImage {
-    image::load_from_memory(bytes).unwrap().to_rgba8()
+    craft_image_codecs::decode(bytes)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
 }
 
 /// A chunk's data by type (first match) in a PNG file.
@@ -212,6 +229,31 @@ fn png_says_it_is_srgb_unless_embed_icc_is_false() {
     assert!(f["options"].get("embedIcc").is_some(), "png lists embedIcc");
 }
 
+/// WebP, lossless or lossy, holds the sRGB profile in an `ICCP` chunk unless `embedIcc` is false,
+/// in Export As and in Export for Screens' `settings.webp`, without a note on an unused option.
+#[test]
+fn webp_embeds_the_srgb_profile_unless_embed_icc_is_false() {
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+    let has_iccp = |file: &[u8]| file.windows(4).any(|w| w == b"ICCP");
+    for lossless in [true, false] {
+        let on = s.execute("document.export", &json!({"format": "webp", "lossless": lossless})).unwrap();
+        assert!(has_iccp(&b64(&on)), "lossless {lossless}");
+        let off = s.execute("document.export", &json!({"format": "webp", "lossless": lossless, "embedIcc": false})).unwrap();
+        assert!(!has_iccp(&b64(&off)), "lossless {lossless}");
+        assert_eq!(off["warnings"], json!([]), "lossless {lossless}: embedIcc is a WebP option");
+    }
+    let screens = |s: &mut Session, settings: Value| {
+        let r = s.execute("document.exportForScreens", &json!({"formats": [{"format": "webp"}], "settings": settings})).unwrap();
+        b64(&r["files"][0])
+    };
+    assert!(has_iccp(&screens(&mut s, json!({}))));
+    assert!(!has_iccp(&screens(&mut s, json!({"webp": {"embedIcc": false}}))));
+    let r = s.execute("document.formats", &json!({})).unwrap();
+    let f = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "webp").unwrap();
+    assert!(f["options"].get("embedIcc").is_some(), "webp lists embedIcc");
+}
+
 #[test]
 fn formats_list_the_raster_options() {
     let mut s = Session::new();
@@ -283,7 +325,7 @@ fn a_raster_export_says_nothing_of_images_another_thread_could_not_decode() {
         key: "broken".into(),
         width: 2,
         height: 1,
-        xf: vectorcraft_geom::Affine::scale(20.0),
+        xf: craft_geom::Affine::scale(20.0),
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -381,6 +423,30 @@ fn width_or_height_sets_the_pixel_size_of_a_raster_export() {
 }
 
 #[test]
+fn raster_pixel_size_clamping_reports_the_requested_and_written_size() {
+    for (points, axis, requested, written, limit, direction) in [
+        ((16.0, 8.0), "width", 1920, 1024, "more than 64", "wide"),
+        ((16.0, 8.0), "height", 1920, 512, "more than 64", "high"),
+        ((200.0, 100.0), "width", 1, 2, "less than 0.01", "wide"),
+        ((100.0, 200.0), "height", 1, 2, "less than 0.01", "high"),
+    ] {
+        let mut s = session(points.0, points.1, 1);
+        s.paint.stroke = vectorcraft_color::Paint::None;
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": points.0, "height": points.1})).unwrap();
+        for extra in [json!({}), json!({"rect": [0, 0, points.0, points.1]}), json!({"useArtboards": false})] {
+            let mut p = json!({"format": "png"});
+            p[axis] = json!(requested);
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let r = s.execute("document.export", &p).unwrap();
+            let size = rgba(&b64(&r)).dimensions();
+            assert_eq!(if axis == "width" { size.0 } else { size.1 }, written, "{p}");
+            let note = format!("{axis} {requested} px needs {limit} pixels per point: artboard 1 was written {written} px {direction}");
+            assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str() == Some(note.as_str())), "{p}: {r}");
+        }
+    }
+}
+
+#[test]
 fn a_width_or_height_that_is_not_a_positive_number_is_refused() {
     let mut s = session(200.0, 100.0, 1);
     for (p, msg) in [
@@ -426,4 +492,56 @@ fn export_for_screens_rows_keep_their_own_size() {
         )
         .unwrap();
     assert_eq!(rgba(&b64(&r["files"][0])).dimensions(), (512, 256), "{r}");
+}
+
+/// File › Open's raster path reads images through craft-image-codecs (#778) as it read them with
+/// the image crate: each format the image crate decoded for it (BMP, TGA, TIFF at 8 and 16 bits,
+/// gray and color, with and without alpha; a PNG, JPEG, GIF and WebP stored as they are) gives
+/// the same size, sample depth and pixels.
+#[test]
+fn opened_rasters_are_the_pixels_the_image_crate_read() {
+    use image::{DynamicImage as D, ImageFormat as F};
+    let rgba = image::RgbaImage::from_fn(11, 6, |x, y| image::Rgba([(x * 23) as u8, (y * 41) as u8, ((x ^ y) * 13) as u8, 255 - (x * y * 3) as u8]));
+    let deep = image::ImageBuffer::<image::Rgba<u16>, _>::from_fn(11, 6, |x, y| {
+        image::Rgba([(x * 5_003) as u16, (y * 9_011) as u16, 77, 65_535 - (x * y) as u16])
+    });
+    let images = [
+        D::ImageRgba8(rgba.clone()),
+        D::ImageRgb8(D::ImageRgba8(rgba.clone()).to_rgb8()),
+        D::ImageLuma8(D::ImageRgba8(rgba.clone()).to_luma8()),
+        D::ImageLumaA8(D::ImageRgba8(rgba).to_luma_alpha8()),
+        D::ImageRgba16(deep.clone()),
+        D::ImageRgb16(D::ImageRgba16(deep.clone()).to_rgb16()),
+        D::ImageLuma16(D::ImageRgba16(deep).to_luma16()),
+    ];
+    let mut checked = 0;
+    for img in &images {
+        for f in [F::Bmp, F::Tga, F::Tiff, F::Png, F::Jpeg, F::Gif, F::WebP] {
+            let mut bytes = Vec::new();
+            if img.write_to(&mut std::io::Cursor::new(&mut bytes), f).is_err() {
+                continue;
+            }
+            let what = format!("{f:?} {:?}", img.color());
+            let mut want = image::load_from_memory_with_format(&bytes, f).unwrap();
+            let opened = super::load::raster_image(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((opened.width, opened.height), (want.width(), want.height()), "{what}");
+            if opened.blob.mime != "image/png" {
+                // Stored as they are: the file's own bytes.
+                assert_eq!(opened.blob.bytes.as_slice(), bytes.as_slice(), "{what}");
+                checked += 1;
+                continue;
+            }
+            if f == F::Tga {
+                let mut px = want.to_rgba8();
+                super::tgaread::fix_alpha(&bytes, &mut px);
+                want = D::ImageRgba8(px);
+            }
+            let got = image::load_from_memory_with_format(&opened.blob.bytes, F::Png).unwrap();
+            let deep_samples = |c: image::ColorType| c.bytes_per_pixel() > c.channel_count();
+            assert_eq!(deep_samples(got.color()), deep_samples(want.color()), "{what}: {:?} {:?}", got.color(), want.color());
+            assert_eq!(got.to_rgba16().as_raw(), want.to_rgba16().as_raw(), "{what}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 25, "{checked}");
 }

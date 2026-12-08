@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::Color;
-use vectorcraft_geom::{BezPath, shapes};
 
 use super::*;
 use crate::solids::three_d_params_as;
@@ -280,6 +280,23 @@ fn under_several_lights_a_graphic_takes_each_faces_own_lit_art() {
 }
 
 #[test]
+fn under_a_colored_light_each_part_of_a_graphic_stays_right_after_its_face_over_the_underlay() {
+    let d = document();
+    let n = revolved(&CYLINDER, json!({"shade": true, "lightColor": "#ff8040", "graphics": [{"symbol": "Red"}]}));
+    let art = revolve_art_in(Some(&d), &n).unwrap();
+    // One run holds every face; a face with a part of the bar is a group of the face and that part.
+    let runs = super::tests::sealed_faces(&art);
+    assert_eq!(runs.len(), 1);
+    let carrying: Vec<&Arc<Node>> = runs[0].iter().filter(|f| matches!(f.kind, NodeKind::Group { clip: false, .. })).collect();
+    assert!(!carrying.is_empty());
+    assert!(carrying.iter().all(|f| f.children().is_some_and(|c| c.len() > 1 && parts(&c[0], false).is_empty())));
+    // Every part of the bar is drawn in the run, after its face, and none in the underlay.
+    let in_run: usize = carrying.iter().map(|f| parts(f, false).len()).sum();
+    assert!(in_run > 0);
+    assert_eq!(in_run, parts(&art, false).len());
+}
+
+#[test]
 fn graphics_past_the_point_limit_are_refused() {
     let mut d = document();
     let dots: Vec<Arc<Node>> = (0..2000)
@@ -365,7 +382,8 @@ fn revolve_takes_graphics_on_its_side_only() {
     let kept = three_d_params_as(crate::EXTRUDE, &both, REVOLVE);
     assert_eq!(kept["graphics"].as_array().map(Vec::len), Some(1));
     assert_eq!(kept["graphics"][0]["symbol"], "Red");
-    assert_eq!(three_d_params_as(REVOLVE, &front, crate::INFLATE).get("graphics"), None);
+    // Inflate keeps them, and its front takes them.
+    assert_eq!(three_d_params_as(REVOLVE, &front, crate::INFLATE)["graphics"], front["graphics"]);
 }
 
 #[test]
@@ -503,7 +521,8 @@ fn the_copies_of_a_graphics_paint_have_a_budget_of_their_own() {
     let faces = vectorcraft_three_d::revolve(path, path.bounds().unwrap(), options_of(REVOLVE, &p)).unwrap();
     let parts_of = |symbol: &str, copies: &mut usize| {
         let graphics = crate::solids::mapped_graphics(&json!({"graphics": [{"symbol": symbol}]}));
-        crate::solids::graphics::surface_parts(Some(&d), NodeId(0), &graphics, &faces, &|_, c| Paint::solid(c), copies).map(|p| p.concat().len())
+        crate::solids::graphics::surface_parts(Some(&d), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), copies)
+            .map(|p| p.concat().len())
     };
     // Each opaque part copies the paint into its fill and its seam stroke; a part with
     // transparent stops takes no seam stroke and copies it once.
@@ -573,4 +592,67 @@ fn a_gradient_with_transparent_stops_takes_no_stroke_over_its_seams() {
     assert!(!opaque.is_empty() && opaque.iter().all(|s| *s), "{opaque:?}");
     let clear = seams("Clear");
     assert!(!clear.is_empty() && clear.iter().all(|s| !*s), "{clear:?}");
+}
+
+/// Does node `n` screen its fills, as a material's highlight does?
+fn screens(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.blend == vectorcraft_doc::color::BlendMode::Screen))
+}
+
+/// A material's highlight on a face lies over the parts of the graphics drawn on that face: each
+/// blue part is drawn before the last child of a group whose last child is a highlight.
+#[test]
+fn a_material_highlight_lies_over_the_graphics_on_its_face() {
+    let d = document();
+    let n = revolved(&CYLINDER, json!({"shade": true, "graphics": [{"symbol": "Blue"}], "material": {"roughness": 0.5}}));
+    let art = revolve_art_in(Some(&d), &n).unwrap();
+    let blue = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |c| {
+            count += c
+                .appearance
+                .items
+                .iter()
+                .filter(|i| matches!(i, AppearanceItem::Fill(f) if !screens(c) && shade_of(&f.paint, true).is_some()))
+                .count();
+        });
+        count
+    };
+    let mut under = 0;
+    art.walk(&mut |g| {
+        if let NodeKind::Group { children, clip: false } = &g.kind
+            && let [before @ .., over] = children.as_slice()
+            && screens(over)
+        {
+            under += before.iter().map(|c| blue(c)).sum::<usize>();
+        }
+    });
+    assert!(blue(&art) > 0 && under > 0, "{} blue parts, {under} under a highlight", blue(&art));
+}
+
+/// A face painted with a gradient with transparent stops screens its highlight only as far as the
+/// paint covers the face, and takes that coverage once: every highlight lies under an opacity
+/// mask, and no face is drawn with the transparent stops themselves.
+#[test]
+fn a_material_highlight_on_a_transparent_gradient_is_masked() {
+    fn unmasked(n: &Node, masked: bool, out: &mut usize) {
+        let masked = masked || n.extras().mask.is_some();
+        if screens(n) && !masked {
+            *out += 1;
+        }
+        n.children().into_iter().flatten().for_each(|c| unmasked(c, masked, out));
+    }
+    // Open by a quarter turn and held off the axis, the solid has flat caps at both ends.
+    let mut n = revolved(&CYLINDER, json!({"shade": true, "angle": 270.0, "offset": 20.0, "rotationY": 30.0, "material": {"roughness": 0.5}}));
+    n.appearance.items = vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(ramp(2, 0.5)))];
+    let art = revolve_art_in(None, &n).unwrap();
+    let (mut highlights, mut bare, mut clear) = (0, 0, 0);
+    art.walk(&mut |c| {
+        highlights += usize::from(screens(c));
+        clear +=
+            c.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Fill(f) if crate::lighting::opaque_paint(&f.paint).1.is_some())).count();
+    });
+    unmasked(&art, false, &mut bare);
+    assert!(highlights > 0 && bare == 0, "{bare} of {highlights} highlights unmasked");
+    assert_eq!(clear, 0, "faces drawn with transparent stops under their highlights");
 }

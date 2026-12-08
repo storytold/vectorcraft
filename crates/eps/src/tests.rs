@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, shapes};
 
 use crate::*;
 
@@ -263,11 +263,11 @@ fn diamond_gradients_are_four_linear_gradients_clipped_to_quadrants() {
 fn spread_gradients_are_written_with_their_stops_repeated() {
     use vectorcraft_color::{GradientGeom, GradientSpread};
     let c = Point::new(100.0, 100.0);
-    let around = GradientGeom { start: c, end: c + vectorcraft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
+    let around = GradientGeom { start: c, end: c + craft_geom::Vec2::new(60.0, -25.0), aspect: 0.7, focal: None };
     let cases = [
         (GradientKind::Linear, GradientGeom { start: Point::new(70.0, 80.0), end: Point::new(150.0, 110.0), aspect: 1.0, focal: None }),
         (GradientKind::Radial, around),
-        (GradientKind::Radial, GradientGeom { focal: Some(c + vectorcraft_geom::Vec2::new(-15.0, 12.0)), ..around }),
+        (GradientKind::Radial, GradientGeom { focal: Some(c + craft_geom::Vec2::new(-15.0, 12.0)), ..around }),
         (GradientKind::Conic, around),
         (GradientKind::Diamond, around),
     ];
@@ -301,12 +301,23 @@ fn spread_gradients_are_written_with_their_stops_repeated() {
 fn a_spread_gradient_without_stops_is_written() {
     use vectorcraft_color::GradientSpread;
     for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
-        let g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 3, ..Gradient::new(kind, vec![]) });
-        let paint = Paint::Gradient(Box::new(g));
-        let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)]);
-        export(&d, &opts(&d), None, None).unwrap();
-        export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap();
-        crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap();
+        let doc = |spread: GradientSpread| {
+            let g = GradientPaint::new(Gradient { spread, repeats: 3, ..Gradient::new(kind, vec![]) });
+            let paint = Paint::Gradient(Box::new(g));
+            doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), paint.clone(), paint, 4.0)])
+        };
+        let (d, pad) = (doc(GradientSpread::Repeat), doc(GradientSpread::Pad));
+        assert_eq!(page_of(&d, &opts(&d)), page_of(&pad, &opts(&pad)), "{kind:?}: EPS");
+        assert_eq!(
+            export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes,
+            export_legacy_ai(&pad, &LegacyAiOptions::default()).unwrap().bytes,
+            "{kind:?}: legacy .ai"
+        );
+        assert_eq!(
+            crate::export_ai_editing(&d, &crate::AiEditingOptions::default()).unwrap().program,
+            crate::export_ai_editing(&pad, &crate::AiEditingOptions::default()).unwrap().program,
+            "{kind:?}: .ai editing data"
+        );
     }
 }
 
@@ -331,6 +342,72 @@ fn many_repeats_keep_their_places_in_a_smooth_shading() {
     }
 }
 
+/// Level 3 smooth shadings handle two-stop (`FunctionType 2`), hard-edge (duplicate offset),
+/// zero-span (solid fallback), and degenerate zero-length linear/radial gradients cleanly.
+#[test]
+fn smooth_shadings_handle_two_stop_hard_edge_and_degenerate_gradients() {
+    use vectorcraft_color::GradientGeom;
+
+    // Two-stop linear gradient emits a single FunctionType 2 (no stitching FunctionType 3).
+    let two_stop = Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))],
+    );
+    let two_doc = doc_with(|d| {
+        vec![path(
+            d,
+            shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)),
+            Paint::Gradient(Box::new(GradientPaint::new(two_stop))),
+            Paint::None,
+            0.0,
+        )]
+    });
+    let two_page = page_of(&two_doc, &opts(&two_doc));
+    assert!(two_page.contains("/ShadingType 2") && two_page.contains("/FunctionType 2"), "{two_page}");
+    assert!(!two_page.contains("/FunctionType 3"), "{two_page}");
+
+    // Hard-edge gradient (two stops at offset 0.5) skips the zero-width segment and stitches at 0.5.
+    let hard = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)),
+            GradientStop::new(0.5, Color::rgb(1.0, 0.0, 0.0)),
+            GradientStop::new(0.5, Color::rgb(0.0, 0.0, 1.0)),
+            GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0)),
+        ],
+    );
+    let hard_doc = doc_with(|d| {
+        vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::Gradient(Box::new(GradientPaint::new(hard))), Paint::None, 0.0)]
+    });
+    let hard_page = page_of(&hard_doc, &opts(&hard_doc));
+    assert!(hard_page.contains("/FunctionType 3") && hard_page.contains("/Bounds [0.5 ] /Encode [0 1 0 1 ]"), "{hard_page}");
+
+    // Two stops at the same interior offset pad to 0 and 1, emitting a hard-edge stitch at 0.5.
+    let flat = Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.5, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(0.5, Color::rgb(0.0, 0.0, 1.0))],
+    );
+    let flat_doc = doc_with(|d| {
+        vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::Gradient(Box::new(GradientPaint::new(flat))), Paint::None, 0.0)]
+    });
+    let flat_page = page_of(&flat_doc, &opts(&flat_doc));
+    assert!(flat_page.contains("/FunctionType 3") && flat_page.contains("/Bounds [0.5 ] /Encode [0 1 0 1 ]"), "{flat_page}");
+    assert!(flat_page.contains("/C0 [1 0 0] /C1 [1 0 0]") && flat_page.contains("/C0 [0 0 1] /C1 [0 0 1]"), "{flat_page}");
+
+    // Zero-length linear and radial gradients still emit valid shfill geometry.
+    for kind in [GradientKind::Linear, GradientKind::Radial] {
+        let mut gp = GradientPaint::new(Gradient::new(
+            kind,
+            vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))],
+        ));
+        gp.geom = Some(GradientGeom { start: Point::new(50.0, 50.0), end: Point::new(50.0, 50.0), aspect: 1.0, focal: None });
+        let deg_doc =
+            doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::Gradient(Box::new(gp)), Paint::None, 0.0)]);
+        let deg_page = page_of(&deg_doc, &opts(&deg_doc));
+        assert!(deg_page.contains("shfill"), "{kind:?}: {deg_page}");
+    }
+}
+
 #[test]
 fn strokes_keep_their_caps_joins_and_dashes() {
     let d = doc_with(|d| {
@@ -347,6 +424,61 @@ fn strokes_keep_their_caps_joins_and_dashes() {
     let page = page_of(&d, &opts(&d));
     assert!(page.contains("4 w 1 J 2 j 10 M [6 2 ] 1 d\n"), "{page}");
     assert!(page.contains("0 0 0 rg\n20 20 m\n80 20 l\n80 80 l\n20 80 l\n20 20 l\nh\nS\n"), "{page}");
+}
+
+/// The page for a square stroked 4 pt with `paint`, aligned `align`.
+fn aligned_stroke_page(align: vectorcraft_doc::StrokeAlign, paint: impl FnOnce(&mut Document) -> Paint) -> String {
+    let d = doc_with(|d| {
+        let paint = paint(d);
+        let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Paint::None, paint, 4.0);
+        for i in &mut n.appearance.items {
+            if let AppearanceItem::Stroke(s) = i {
+                s.align = align;
+            }
+        }
+        vec![n]
+    });
+    page_of(&d, &opts(&d))
+}
+
+/// Where the first line of `page` that `matches` is.
+fn line_at(page: &str, matches: impl Fn(&str) -> bool) -> Option<usize> {
+    page.lines().position(matches)
+}
+
+/// A stroke inside or outside a closed path is drawn at twice its width, clipped first: inside to
+/// the path, outside to everything but the path (even-odd), so only its own half shows.
+#[test]
+fn inside_and_outside_strokes_are_clipped_to_their_side_and_drawn_twice_as_wide() {
+    use vectorcraft_doc::StrokeAlign;
+    let black = |_: &mut Document| Paint::solid(Color::BLACK);
+    for (align, clip) in [(StrokeAlign::Inside, "W"), (StrokeAlign::Outside, "W*")] {
+        let page = aligned_stroke_page(align, black);
+        let clip_at = line_at(&page, |l| l == clip);
+        let width_at = line_at(&page, |l| l.starts_with("8 w "));
+        let stroke_at = line_at(&page, |l| l == "S");
+        assert!(clip_at.is_some() && clip_at < width_at && width_at < stroke_at, "{align:?}: {page}");
+        let other = if clip == "W" { "W*" } else { "W" };
+        assert_eq!(line_at(&page, |l| l == other), None, "{align:?}: {page}");
+    }
+    // Centered: the width as set, with no clip.
+    let page = aligned_stroke_page(StrokeAlign::Center, black);
+    assert!(line_at(&page, |l| l.starts_with("4 w ")).is_some(), "{page}");
+    assert_eq!(line_at(&page, |l| l == "W" || l == "W*"), None, "{page}");
+}
+
+/// A stroke painted with a pattern is written as the area it covers, filled with the pattern's
+/// tiles, not as a stroke.
+#[test]
+fn a_pattern_stroke_is_written_as_its_filled_outline() {
+    let pattern = |d: &mut Document| {
+        let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(square)]));
+        Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
+    };
+    let page = aligned_stroke_page(vectorcraft_doc::StrokeAlign::Center, pattern);
+    assert!(page.contains("0 0 1 rg"), "the tile is painted: {page}");
+    assert_eq!(line_at(&page, |l| l == "S" || l.contains("strokepath") || l.contains(" w ")), None, "{page}");
 }
 
 #[test]
@@ -380,6 +512,106 @@ fn spot_colours_are_separations_and_overprints_are_kept_or_dropped() {
     let page = checked_page(&ps);
     assert!(page.contains("true op\nVCsp0 setcolorspace 0.5 setcolor\n") && page.contains("false op"), "{page}");
     assert!(!page_of(&d, &EpsOptions { overprint: Overprint::Discard, ..opts(&d) }).contains("true op"));
+}
+
+/// Whether overprinting is on at each fill a page paints, by its `true op` and `false op` lines.
+fn overprint_at_fills(page: &str) -> Vec<bool> {
+    let mut on = false;
+    let mut fills = vec![];
+    for line in page.lines() {
+        match line {
+            "true op" => on = true,
+            "false op" => on = false,
+            l if l == "f" || l.ends_with(" f") || l.ends_with(" f*") || l == "f*" => fills.push(on),
+            _ => {}
+        }
+    }
+    fills
+}
+
+#[test]
+fn tiles_overprint_with_their_overprinting_pattern() {
+    // A rectangle filled with an overprinting pattern whose tile is a white square marked to
+    // overprint and then a cyan one that is not.
+    let mut d = doc_with(|_| vec![]);
+    let square = |d: &mut Document, paint: Paint, overprint: bool| {
+        let mut n = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), paint, Paint::None, 0.0);
+        if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+            f.overprint = overprint;
+        }
+        Arc::new(n)
+    };
+    let tile = vec![square(&mut d, Paint::solid(Color::WHITE), true), square(&mut d, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), false)];
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tile", tile));
+    let mut n = red_rect(&mut d);
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        f.overprint = true;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    // The whole pattern overprints, as in PDF export: the white square's own mark does not turn
+    // overprinting off for the cyan square after it, and Discard White Overprint applies to the
+    // pattern fill, not to its tiles.
+    let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+    assert!(!fills.is_empty() && fills.iter().all(|&on| on), "{fills:?}");
+    // On a plate too.
+    let plate = crate::scene::Scene::new(&d, &opts(&d)).on_plate(true).run();
+    let fills = overprint_at_fills(&plate.body);
+    assert!(!fills.is_empty() && fills.iter().all(|&on| on), "{fills:?}");
+}
+
+/// A white character fill, and a white fill of the type object itself, marked to overprint knock
+/// out with Discard White Overprint and overprint without it.
+#[test]
+fn white_type_fills_knock_out_with_discard_white_overprint() {
+    use vectorcraft_doc::{CharStyle, FillLayer, TextObject};
+    let white = Paint::solid(Color::WHITE);
+    let char_fill = CharStyle { size: 30.0, fill: white.clone(), overprint_fill: true, ..CharStyle::default() };
+    let object_fill = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+    for (i, style) in [char_fill, object_fill].into_iter().enumerate() {
+        let mut d = doc_with(|d| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 100.0), "AB", style))));
+            if i == 1 {
+                n.appearance.items = vec![AppearanceItem::Fill(FillLayer { overprint: true, ..FillLayer::new(white.clone()) })];
+            }
+            vec![n]
+        });
+        let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+        assert!(!fills.is_empty() && fills.iter().all(|&on| !on), "{i}: {fills:?}");
+        d.setup.discard_white_overprint = false;
+        let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+        assert!(!fills.is_empty() && fills.iter().all(|&on| on), "{i}: {fills:?}");
+    }
+}
+
+/// Discard White Overprint applies to paper white only: a white fill linked to a spot swatch
+/// still overprints, at 100% and 50%; one linked to a global process swatch, at a 0% tint of a
+/// spot swatch, or to a spot swatch without a color (written as process) knocks out.
+#[test]
+fn spot_white_fills_overprint_with_discard_white_overprint() {
+    let white = Paint::solid(Color::WHITE);
+    let cases = [
+        (true, white.clone(), 1.0, true),
+        (true, white.clone(), 0.5, true),
+        (false, white.clone(), 1.0, false),
+        (true, white.clone(), 0.0, false),
+        (true, Paint::None, 1.0, false),
+    ];
+    for (spot, swatch, tint, overprints) in cases {
+        let mut d = doc_with(|_| vec![]);
+        d.swatches.push(Swatch { name: "White Ink".into(), paint: swatch, global: true, spot });
+        let mut n = red_rect(&mut d);
+        if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+            f.paint = Paint::Solid { color: Color::WHITE, swatch: Some("White Ink".into()), tint };
+            f.overprint = true;
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, n).unwrap();
+        assert!(d.setup.discard_white_overprint);
+        let fills = overprint_at_fills(&page_of(&d, &opts(&d)));
+        assert_eq!(fills, vec![overprints], "spot: {spot}, tint: {tint}, expected to overprint: {overprints}");
+    }
 }
 
 const GOLD: Color = Color::Cmyk { c: 0.0, m: 0.2, y: 0.8, k: 0.1 };
@@ -1097,6 +1329,151 @@ fn continuous_colorized_coverage_without_clear_pixels_only_warns_for_midtones() 
     assert_eq!(&pixels[6..], &[255, 0, 255]);
 }
 
+/// A CMYK document holding [`colorized_doc`]'s image of `gray` colorized with `color`, its color
+/// overprinting or not.
+fn overprinting_colorized_doc(gray: Vec<u8>, color: Color, overprint: bool) -> Document {
+    let mut d = colorized_doc(gray, Some(Paint::solid(color)));
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_overprint = overprint;
+    d
+}
+
+/// At the page limit the Level 2 passes of an overprinting colorized image are left out
+/// together: the image is never written with some of its inks.
+#[test]
+fn an_overprinting_colorized_image_at_the_page_limit_keeps_all_its_inks_or_none() {
+    let gray: Vec<u8> = (0..2000u32).map(|i| (i * 37 % 251) as u8).collect();
+    let one = overprinting_colorized_doc(gray.clone(), Color::cmyk(0.0, 0.0, 0.0, 1.0), true);
+    let two = overprinting_colorized_doc(gray, Color::cmyk(0.4, 0.0, 0.0, 1.0), true);
+    let o = EpsOptions { level: Level::Two, ..opts(&two) };
+    let (one, all) = (crate::scene::Scene::new(&one, &o).run().body.len(), crate::scene::Scene::new(&two, &o).run().body.len());
+    assert!(all > one + 1000, "{one} {all}");
+    let page = crate::scene::Scene::new(&two, &o).with_max_body(one + (all - one) / 2).run();
+    assert!(page.warnings.iter().any(|w| w.contains("too large")), "{:?}", page.warnings);
+    assert!(!page.body.contains("image") && !page.body.contains("VCdn"), "{}", page.body);
+}
+
+/// An overprinting colorized image in a CMYK color is written in only the process inks it puts
+/// down, so the plates it leaves at zero keep the inks below: one DeviceN image at Level 3, a
+/// Separation image for each ink at Level 2. Not overprinting, it stays one CMYK image.
+#[test]
+fn an_overprinting_colorized_image_writes_only_its_process_inks() {
+    let doc = overprinting_colorized_doc;
+    let ink = Color::cmyk(0.4, 0.0, 0.0, 1.0);
+    let d = doc(vec![0, 128, 255], ink, true);
+
+    let (ps, pixels, _) = colorized_samples(&d, Level::Three);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Black ] /DeviceCMYK") && ps.contains("VCdn0 setcolorspace"), "{ps}");
+    assert!(!ps.contains("/DeviceCMYK setcolorspace") && ps.contains("/MaskColor [0 0 0 0]"), "{ps}");
+    assert_eq!(pixels, vec![102, 255, 51, 127, 0, 0]);
+
+    let (ps, pixels, _) = colorized_samples(&d, Level::Two);
+    assert!(ps.contains("/VCdn0 [/Separation /Cyan /DeviceCMYK {0 0 0}] def"), "{ps}");
+    assert!(ps.contains("/VCdn1 [/Separation /Black /DeviceCMYK {0 0 0 4 -1 roll}] def"), "{ps}");
+    assert!(ps.contains("VCdn0 setcolorspace") && ps.contains("VCdn1 setcolorspace") && !ps.contains("/DeviceN"), "{ps}");
+    assert_eq!(pixels, vec![102, 51, 0], "the cyan pass first");
+    assert_eq!(ps.matches("/ImageType 1").count(), 2, "one image per ink: {ps}");
+
+    // A gray color is black ink alone.
+    let gray = doc(vec![0, 128, 255], Color::Gray { k: 0.6 }, true);
+    for level in Level::ALL {
+        let (ps, ..) = colorized_samples(&gray, level);
+        assert!(ps.contains("/Black") && !ps.contains("/DeviceGray setcolorspace") && !ps.contains("/Cyan"), "{ps}");
+    }
+
+    // A stencil sets the pass's inks as its color.
+    let (ps, ..) = colorized_samples(&doc(vec![0, 255, 0], ink, true), Level::Three);
+    assert!(ps.contains("VCdn0 setcolorspace 0.4 1 setcolor") && ps.contains("imagemask"), "{ps}");
+
+    // Without overprinting, and with overprints discarded, one CMYK image as before.
+    let off = doc(vec![0, 128, 255], ink, false);
+    let discarded = |d: &Document, level| text(&export(d, &EpsOptions { level, overprint: Overprint::Discard, ..opts(d) }, None, None).unwrap());
+    for level in Level::ALL {
+        for ps in [colorized_samples(&off, level).0, discarded(&d, level)] {
+            assert!(ps.contains("/DeviceCMYK setcolorspace") && !ps.contains("VCdn"), "{ps}");
+        }
+    }
+
+    // Paper white that overprints (Discard White Overprint off) puts no ink down.
+    let mut white = doc(vec![0, 128, 255], Color::cmyk(0.0, 0.0, 0.0, 0.0), true);
+    white.setup.discard_white_overprint = false;
+    for level in Level::ALL {
+        let ps = page_of(&white, &EpsOptions { level, ..opts(&white) });
+        assert!(!ps.contains("image"), "{ps}");
+    }
+    // With Discard White Overprint on, it knocks out: one CMYK image, drawn without overprinting.
+    white.setup.discard_white_overprint = true;
+    for level in Level::ALL {
+        let ps = text(&export(&white, &EpsOptions { level, ..opts(&white) }, None, None).unwrap());
+        assert!(ps.contains("/DeviceCMYK setcolorspace") && !ps.contains("VCdn") && !ps.contains("true op"), "{ps}");
+    }
+
+    // The same image and color placed overprinting and not keeps two encodings.
+    let mut both = d.clone();
+    let mut n = (*both.layers[0].children().unwrap()[0]).clone();
+    n.id = both.alloc_id();
+    n.extras_mut().colorize_overprint = false;
+    both.insert(both.default_layer(), usize::MAX, n).unwrap();
+    let ps = text(&export(&both, &EpsOptions { level: Level::Three, ..opts(&both) }, None, None).unwrap());
+    assert!(ps.contains("VCdn0 setcolorspace") && ps.contains("/DeviceCMYK setcolorspace"), "{ps}");
+}
+
+/// An overprinting colorized image in the tile of an overprinting pattern fill is written in only
+/// the process inks it puts down, as it is outside a pattern, so the inks below it stay.
+#[test]
+fn an_overprinting_colorized_image_in_an_overprinting_pattern_writes_only_its_process_inks() {
+    let mut d = overprinting_colorized_doc(vec![0, 128, 255], Color::cmyk(1.0, 0.0, 0.0, 0.0), true);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let image = d.remove(id).unwrap();
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![image]));
+    let mut n = red_rect(&mut d);
+    if let Some(AppearanceItem::Fill(f)) = n.appearance.items.first_mut() {
+        f.paint = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+        f.overprint = true;
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, n).unwrap();
+    for level in Level::ALL {
+        let ps = page_of(&d, &EpsOptions { level, ..opts(&d) });
+        assert!(ps.contains("true op") && ps.contains("VCdn0 setcolorspace") && !ps.contains("/DeviceCMYK setcolorspace"), "{level:?}: {ps}");
+    }
+}
+
+/// On a separation plate, an overprinting colorized image whose color puts none of the plate's ink
+/// down is drawn as nothing, so the ink below stays; one that knocks out, or whose overprint is
+/// discarded, is drawn as paper. (The plate's colors come from the separator, which has already
+/// applied Discard White Overprint.)
+#[test]
+fn a_plate_leaves_out_an_overprinting_image_without_its_ink() {
+    let body = |overprint: bool, preserve: bool| {
+        let mut d = colorized_doc(vec![0, 128, 255], Some(Paint::solid(Color::WHITE)));
+        d.setup.discard_white_overprint = false;
+        let id = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_overprint = overprint;
+        let o = EpsOptions { overprint: if preserve { Overprint::Preserve } else { Overprint::Discard }, ..opts(&d) };
+        crate::scene::Scene::new(&d, &o).on_plate(true).run().body
+    };
+    assert!(!body(true, true).contains("image"), "{}", body(true, true));
+    assert!(body(false, true).contains("image"), "{}", body(false, true));
+    assert!(body(true, false).contains("image"), "{}", body(true, false));
+}
+
+/// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose
+/// color is white still overprints: it is written as that ink, which is not paper white.
+#[test]
+fn a_white_spot_ink_colorized_image_overprints_with_discard_white_overprint() {
+    let mut d = overprinting_colorized_doc(vec![0, 128, 255], Color::WHITE, true);
+    d.swatches.push(Swatch { name: "White Ink".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::Solid { color: Color::WHITE, swatch: Some("White Ink".into()), tint: 0.5 }));
+    d.setup.discard_white_overprint = true;
+    for level in Level::ALL {
+        let ps = text(&export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap());
+        assert!(ps.contains("(White Ink) cvn") && ps.contains("true op"), "{ps}");
+    }
+}
+
 #[test]
 fn uncolorized_image_stays_on_original_eps_path() {
     let d = colorized_doc(vec![0, 128, 255], None);
@@ -1252,6 +1629,50 @@ fn an_envelopes_image_pieces_draw_one_copy_of_its_samples() {
         assert!(!ps.contains("VCim1"), "{ps}");
         assert_eq!(ps.matches(if level == Level::Three { "/ReusableStreamDecode" } else { "<~" }).count(), 1, "{ps}");
         assert!(!out.warnings.iter().any(|w| w.contains("too large")), "{:?}", out.warnings);
+    }
+}
+
+/// An image changed by Perspective Distort is written as the pieces of its mesh, placed so that
+/// its pixel rectangle's corners land on its corners: read back, each corner of the quad is a
+/// corner of one of the pieces' images.
+#[test]
+fn a_distorted_image_is_written_with_its_corners_on_its_quad() {
+    let mut d = png_doc();
+    let id = d.layers[0].children().unwrap()[0].id;
+    let q = [(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y));
+    d.node_mut(id).unwrap().set_image_corners(q).unwrap();
+    for level in Level::ALL {
+        let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+        let back = import::import(&out.bytes).unwrap().document;
+        let (mut seen, mut pieces) = ([false; 4], 0);
+        back.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                pieces += 1;
+                let (w, h) = (f64::from(im.width), f64::from(im.height));
+                for p in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)] {
+                    let at = im.xf * Point::new(p.0, p.1);
+                    for (i, c) in q.iter().enumerate() {
+                        seen[i] |= at.distance(*c) < 0.01;
+                    }
+                }
+            }
+        });
+        assert!(pieces > 2, "{level:?}: {pieces}");
+        assert_eq!(seen, [true; 4], "{level:?}");
+        // The pieces are clipped by the quad: a clipping path with its bounds and its area.
+        let mut quad_clips = 0;
+        back.walk(|n| {
+            if let NodeKind::Group { children, clip: true } = &n.kind
+                && let Some(p) = children.first().and_then(|c| c.path_data())
+                && let Some(b) = p.bounds()
+            {
+                let area: f64 = p.subpaths.iter().map(|s| s.area()).sum::<f64>().abs();
+                if [b.x0 - 10.0, b.y0 - 10.0, b.x1 - 90.0, b.y1 - 90.0].iter().all(|v| v.abs() < 0.01) && (area - 4000.0).abs() < 1.0 {
+                    quad_clips += 1;
+                }
+            }
+        });
+        assert!(quad_clips >= 1, "{level:?}: no clipping path on the quad");
     }
 }
 
@@ -1495,6 +1916,284 @@ fn a_field_taken_back_at_the_page_limit_leaves_no_image_behind() {
     assert!(page.setup.contains("/VCim0 VCsrc") && !page.setup.contains("VCim1"), "{}", page.setup);
 }
 
+/// On a plate at Level 2, an overprinting field drawn again inside the clip of its inked cells
+/// is charged the reference to the image already kept against the page limit, not its samples a
+/// second time: a page with room for that reference keeps both placements.
+#[test]
+fn a_repeated_field_clipped_on_a_plate_is_charged_its_reference_at_the_page_limit() {
+    let square = |d: &mut Document| {
+        // Wide spreads of pure color: paper white around the left point.
+        let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+        let pure = |x: f64, c: Color| FreeformPoint { spread: 0.9, ..FreeformPoint::new(Point::new(x, 32.0), c) };
+        g.freeform = Some(Freeform { points: vec![pure(12.0, Color::gray(0.0)), pure(52.0, Color::gray(0.6))], ..Default::default() });
+        let mut n = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 64.0, 64.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+        for it in &mut n.appearance.items {
+            *it.overprint_mut() = true;
+        }
+        n
+    };
+    let twice = doc_with(|d| vec![square(d), square(d)]);
+    let o = EpsOptions { level: Level::Two, ..opts(&twice) };
+    let full = crate::scene::Scene::new(&twice, &o).on_plate(true).run();
+    assert!(full.warnings.is_empty(), "{:?}", full.warnings);
+    assert_eq!(reuses(&full.body, 0, Level::Two), 2, "{}", full.body);
+    assert!(full.body.contains("\nW\n"), "the inked cells clip the image: {}", full.body);
+    // The image's samples are in the setup and the body draws them twice. The limit leaves room
+    // for the body and the samples twice over (the clip is charged more than it writes), though
+    // not for the samples charged again at the second placement.
+    assert!(full.setup.len() > 2_000, "{}", full.setup.len());
+    let limit = full.body.len() + 2 * full.setup.len();
+    let page = crate::scene::Scene::new(&twice, &o).on_plate(true).with_max_body(limit).run();
+    assert!(page.warnings.is_empty(), "{:?}", page.warnings);
+    assert_eq!((&page.setup, &page.body), (&full.setup, &full.body));
+}
+
+/// On a plate, an overprinting freeform gradient whose cells are translucent enough that their
+/// opacity takes every sample to no ink (or to paper white in RGB) draws no image at either level.
+#[test]
+fn a_translucent_field_whose_samples_write_no_ink_on_a_plate_draws_no_image() {
+    let faint = [Color::cmyk(0.004, 0.0, 0.0, 0.0), Color::rgb(254.0 / 255.0, 254.0 / 255.0, 254.0 / 255.0)];
+    for color in faint {
+        let d = doc_with(|d| {
+            let mut g = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..Default::default() });
+            let point = |x: f64| FreeformPoint { opacity: 0.25, ..FreeformPoint::new(Point::new(x, 32.0), color) };
+            g.freeform = Some(Freeform { points: vec![point(12.0), point(52.0)], ..Default::default() });
+            let mut n = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 64.0, 64.0)), Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+            for it in &mut n.appearance.items {
+                *it.overprint_mut() = true;
+            }
+            vec![n]
+        });
+        for level in [Level::Three, Level::Two] {
+            let o = EpsOptions { level, ..opts(&d) };
+            let out = crate::scene::Scene::new(&d, &o).on_plate(true).run();
+            assert!(!out.body.contains("image"), "{color:?} at {level:?}: {}", out.body);
+        }
+    }
+}
+
+/// A 200 × 200 pt document holding 8 × 8 pixels of noise as image `pic` and a three-pixel gray ramp
+/// as image `gray`, its first layer holding what `nodes` makes.
+fn image_doc_with(nodes: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let mut png = vec![];
+    noise(8, 8).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    d.images.insert("pic".into(), ImageBlob::new("image/png", png));
+    let mut gray = vec![];
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(3, 1, vec![0, 128, 255]).unwrap())
+        .write_to(&mut std::io::Cursor::new(&mut gray), image::ImageFormat::Png)
+        .unwrap();
+    d.images.insert("gray".into(), ImageBlob::png(gray));
+    let nodes = nodes(&mut d);
+    let layer = d.layers[0].id;
+    for n in nodes {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    d
+}
+
+/// One of [`image_doc_with`]'s images: `pic`, or `gray` colorized in process red.
+#[derive(Clone, Copy, Debug)]
+enum Pic {
+    Placed,
+    Colorized,
+}
+
+/// An image of `pic` at (`x`, `y`), its pixels `scale` points wide.
+fn pic_node(d: &mut Document, pic: Pic, x: f64, y: f64, scale: f64) -> Node {
+    let (key, width, height) = match pic {
+        Pic::Placed => ("pic", 8, 8),
+        Pic::Colorized => ("gray", 3, 1),
+    };
+    let im = ImageObject {
+        key: key.into(),
+        width,
+        height,
+        xf: Affine::translate((x, y)) * Affine::scale(scale),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    if let Pic::Colorized = pic {
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    }
+    n
+}
+
+/// A pattern whose tile is an image of `pic` about 60 points wide.
+fn pic_pattern(d: &mut Document, pic: Pic) -> Paint {
+    let scale = match pic {
+        Pic::Placed => 8.0,
+        Pic::Colorized => 20.0,
+    };
+    let tile = pic_node(d, pic, 0.0, 0.0, scale);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(tile)]));
+    Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY }
+}
+
+/// A 2000-sided shape filled with each of `fills` in turn, and stroked in black when `stroked`.
+fn many_sided(d: &mut Document, fills: &[Paint], stroked: bool) -> Node {
+    let stroke = if stroked { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
+    let mut n = path(d, shapes::polygon(Point::new(100.0, 100.0), 90.0, 2000, 0.0), fills[0].clone(), stroke, 1.0);
+    let Some(AppearanceItem::Fill(first)) = n.appearance.items.first().cloned() else { panic!("a filled shape") };
+    for (k, paint) in fills.iter().enumerate().skip(1) {
+        let mut fill = first.clone();
+        fill.paint = paint.clone();
+        n.appearance.items.insert(k, AppearanceItem::Fill(fill));
+    }
+    n
+}
+
+/// A page limit that the many-sided shape of `build` (`true`: stroked) passes with its stroke and
+/// not without it.
+fn stroke_passes_the_limit(build: impl Fn(bool) -> Document, o: &EpsOptions) -> usize {
+    let fill = crate::scene::Scene::new(&build(false), o).run().body.len();
+    let both = crate::scene::Scene::new(&build(true), o).run().body.len();
+    assert!(both > fill + 20_000, "{fill} {both}");
+    fill + (both - fill) / 2
+}
+
+/// Art taken back for passing the page limit after it placed an image (a placed or a colorized
+/// one) keeps no encoding of that image, and no cache entry names one. A later placement of the
+/// image is encoded again and written where it is drawn, at both levels.
+#[test]
+fn a_rolled_back_node_frees_its_image_codes() {
+    for pic in [Pic::Placed, Pic::Colorized] {
+        for level in Level::ALL {
+            let case = format!("{pic:?}, {level:?}");
+            let build = |stroked: bool, after: bool| {
+                image_doc_with(|d| {
+                    let fill = pic_pattern(d, pic);
+                    let mut nodes = vec![many_sided(d, &[fill], stroked)];
+                    if after {
+                        nodes.push(pic_node(d, pic, 20.0, 20.0, 4.0));
+                    }
+                    nodes
+                })
+            };
+            let o = EpsOptions { level, ..opts(&build(false, false)) };
+            let limit = stroke_passes_the_limit(|stroked| build(stroked, false), &o);
+            let (page, uses, cached) = crate::scene::Scene::new(&build(true, false), &o).with_max_body(limit).run_with_codes();
+            assert!(page.warnings.iter().any(|w| w.contains("too large")), "{case}: {:?}", page.warnings);
+            assert_eq!((uses, cached), (vec![], vec![]), "{case}");
+            assert!(page.body.is_empty() && page.setup.is_empty(), "{case}: {} {}", page.setup, page.body);
+            let (page, uses, cached) = crate::scene::Scene::new(&build(true, true), &o).with_max_body(limit).run_with_codes();
+            assert_eq!((uses, cached), (vec![1], vec![0]), "{case}");
+            let alone = crate::scene::Scene::new(&image_doc_with(|d| vec![pic_node(d, pic, 20.0, 20.0, 4.0)]), &o).run();
+            assert_eq!(alone.body.matches("} exec\n").count(), 1, "{case}: {}", alone.body);
+            assert_eq!((&page.setup, &page.body), (&alone.setup, &alone.body), "{case}");
+        }
+    }
+}
+
+/// A field encoded before an image in art taken back for passing the page limit is forgotten with
+/// it. Two later fields sampled the same share one image, the first one the page keeps.
+#[test]
+fn a_rolled_back_image_does_not_pin_an_earlier_field_code() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for pic in [Pic::Placed, Pic::Colorized] {
+        for level in Level::ALL {
+            let case = format!("{pic:?}, {level:?}");
+            let build = |stroked: bool, after: bool| {
+                image_doc_with(|d| {
+                    let field = freeform(&[(60.0, 100.0, Color::rgb(0.0, 1.0, 0.0)), (140.0, 100.0, red)]);
+                    let fills = [field, pic_pattern(d, pic)];
+                    let mut nodes = vec![many_sided(d, &fills, stroked)];
+                    if after {
+                        nodes.extend([freeform_square(d, 0.0, 0.0, 64.0, red, blue), freeform_square(d, 0.0, 0.0, 64.0, red, blue)]);
+                    }
+                    nodes
+                })
+            };
+            let o = EpsOptions { level, ..opts(&build(false, false)) };
+            let limit = stroke_passes_the_limit(|stroked| build(stroked, false), &o);
+            let (page, uses, cached) = crate::scene::Scene::new(&build(true, false), &o).with_max_body(limit).run_with_codes();
+            assert!(page.warnings.iter().any(|w| w.contains("too large")), "{case}: {:?}", page.warnings);
+            assert_eq!((uses, cached), (vec![], vec![]), "{case}");
+            let (page, uses, cached) = crate::scene::Scene::new(&build(true, true), &o).with_max_body(limit).run_with_codes();
+            assert_eq!((uses, cached), (vec![2], vec![0]), "{case}");
+            assert_eq!(reuses(&page.body, 0, level), 2, "{case}: {}", page.body);
+            let alone = doc_with(|d| vec![freeform_square(d, 0.0, 0.0, 64.0, red, blue), freeform_square(d, 0.0, 0.0, 64.0, red, blue)]);
+            let alone = crate::scene::Scene::new(&alone, &o).run();
+            assert_eq!((&page.setup, &page.body), (&alone.setup, &alone.body), "{case}");
+        }
+    }
+}
+
+/// An image whose first placement doesn't fit under the page limit is left out with a warning and
+/// keeps no encoding, though the object that draws it fits. The art before it is written.
+#[test]
+fn an_image_rejected_by_the_page_limit_keeps_no_unused_code() {
+    for pic in [Pic::Placed, Pic::Colorized] {
+        for level in Level::ALL {
+            let case = format!("{pic:?}, {level:?}");
+            let d = image_doc_with(|d| vec![red_rect(d), pic_node(d, pic, 20.0, 20.0, 4.0)]);
+            let o = EpsOptions { level, ..opts(&d) };
+            let rect = crate::scene::Scene::new(&image_doc_with(|d| vec![red_rect(d)]), &o).run();
+            let full = crate::scene::Scene::new(&d, &o).run().body.len();
+            let (page, uses, cached) = crate::scene::Scene::new(&d, &o).with_max_body(full - 1).run_with_codes();
+            assert!(page.warnings.iter().any(|w| w.contains("too large")), "{case}: {:?}", page.warnings);
+            assert_eq!((uses, cached), (vec![], vec![]), "{case}");
+            assert_eq!((&page.setup, &page.body), (&rect.setup, &rect.body), "{case}");
+        }
+    }
+}
+
+/// An image turned away at the page limit is encoded once, not again at each later placement
+/// that doesn't fit either.
+#[test]
+fn an_image_rejected_by_the_page_limit_is_encoded_once() {
+    for pic in [Pic::Placed, Pic::Colorized] {
+        for level in Level::ALL {
+            let case = format!("{pic:?}, {level:?}");
+            let d = image_doc_with(|d| {
+                let mut nodes = vec![red_rect(d)];
+                nodes.extend((0..50).map(|k| pic_node(d, pic, f64::from(k), 20.0, 4.0)));
+                nodes
+            });
+            let o = EpsOptions { level, ..opts(&d) };
+            let rect = crate::scene::Scene::new(&image_doc_with(|d| vec![red_rect(d)]), &o).run();
+            let (page, encodes) = crate::scene::Scene::new(&d, &o).with_max_body(rect.body.len() + 64).run_counting_encodes();
+            assert!(page.warnings.iter().any(|w| w.contains("too large")), "{case}: {:?}", page.warnings);
+            assert_eq!(encodes, 1, "{case}");
+            assert_eq!((&page.setup, &page.body), (&rect.setup, &rect.body), "{case}");
+        }
+    }
+}
+
+/// An image turned away at the page limit inside art that is then taken back is encoded again
+/// once the page has room for it, and written where it is drawn.
+#[test]
+fn an_image_rejected_in_art_taken_back_is_encoded_again_when_it_fits() {
+    for pic in [Pic::Placed, Pic::Colorized] {
+        for level in Level::ALL {
+            let case = format!("{pic:?}, {level:?}");
+            let build = |stroked: bool, after: bool| {
+                image_doc_with(|d| {
+                    let fill = pic_pattern(d, pic);
+                    let mut nodes = vec![many_sided(d, &[fill], stroked)];
+                    if after {
+                        nodes.push(pic_node(d, pic, 20.0, 20.0, 4.0));
+                    }
+                    nodes
+                })
+            };
+            let o = EpsOptions { level, ..opts(&build(false, false)) };
+            let solid = image_doc_with(|d| vec![many_sided(d, &[Paint::solid(Color::rgb(1.0, 0.0, 0.0))], false)]);
+            // The shape's outline fits under this limit, and its first tile of the image doesn't.
+            let limit = crate::scene::Scene::new(&solid, &o).run().body.len() + 64;
+            let (page, encodes) = crate::scene::Scene::new(&build(false, false), &o).with_max_body(limit).run_counting_encodes();
+            assert!(page.warnings.iter().any(|w| w.contains("too large")), "{case}: {:?}", page.warnings);
+            assert_eq!((encodes, page.body.matches("} exec\n").count()), (1, 0), "{case}: {}", page.body);
+            let (page, encodes) = crate::scene::Scene::new(&build(true, true), &o).with_max_body(limit).run_counting_encodes();
+            assert_eq!(encodes, 2, "{case}");
+            let alone = crate::scene::Scene::new(&image_doc_with(|d| vec![pic_node(d, pic, 20.0, 20.0, 4.0)]), &o).run();
+            assert_eq!((&page.setup, &page.body), (&alone.setup, &alone.body), "{case}");
+        }
+    }
+}
+
 #[test]
 fn run_length_and_ascii85_round_trip() {
     let cycle: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
@@ -1655,16 +2354,86 @@ fn an_instance_whose_brush_art_reaches_the_region_is_written() {
 }
 
 #[test]
-fn level_preview_and_overprint_ids_read_back() {
-    for l in Level::ALL {
-        assert_eq!(Level::from_id(l.id()), Some(l));
+fn a_path_whose_brush_art_reaches_the_region_is_written() {
+    // A line from (-5, 40) to (-5, 60) with a 1 pt red stroke painted by a 20 pt round nib lies
+    // left of the artboard, and the nib paints 10 pt either side of it, onto the artboard: alone, in
+    // a group and as a compound path. Without its brush, or 100 pt left of the artboard, where the
+    // nib does not reach it, the line is left out.
+    let red = |x: f64, brushed: bool| {
+        let mut n = Node::path(
+            vectorcraft_doc::NodeId(0),
+            shapes::line((x, 40.0).into(), (x, 60.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0),
+        );
+        if brushed {
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        n
+    };
+    let cases: [(&str, f64, bool, bool); 5] = [
+        ("path", -5.0, true, true),
+        ("group", -5.0, true, true),
+        ("compound path", -5.0, true, true),
+        ("unbrushed path", -5.0, false, false),
+        ("far path", -100.0, true, false),
+    ];
+    for (what, x, brushed, written) in cases {
+        let mut d = Document::new(200.0, 200.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let line = red(x, brushed);
+        let mut n = match what {
+            "group" => Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(line)]),
+            "compound path" => {
+                let mut c = Node::new(
+                    vectorcraft_doc::NodeId(0),
+                    NodeKind::Compound { children: vec![Arc::new(red(x, false))], rule: craft_geom::FillRule::NonZero },
+                );
+                c.appearance = line.appearance;
+                c
+            }
+            _ => line,
+        };
+        n.id = d.alloc_id();
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        let page = page_of(&d, &opts(&d));
+        assert_eq!(page.contains("1 0 0 rg") || page.contains("1 0 0 RG"), written, "{what}: {page}");
     }
+}
+
+#[test]
+fn symbol_art_effects_are_written_where_they_draw() {
+    // The symbol's square at (10, 40), which a Transform effect moves 100 pt right, is drawn from
+    // x = 110 and not from x = 10.
+    let mut d = doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY })]);
+    let mut art = path(&mut d, shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    art.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 100.0}),
+        visible: true,
+    });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+    let page = page_of(&d, &opts(&d));
+    let starts: Vec<f64> = page.lines().filter(|l| l.ends_with(" m")).filter_map(|l| l.split_whitespace().next()?.parse().ok()).collect();
+    assert!(!starts.is_empty() && starts.iter().all(|x| (110.0..=120.0).contains(x)), "{starts:?}\n{page}");
+}
+
+#[test]
+fn level_preview_and_overprint_ids_read_back() {
+    assert_eq!(Level::from_id("3"), Some(Level::Three));
     assert_eq!(Level::from_id("LanguageLevel 2"), Some(Level::Two));
     assert_eq!(Level::from_id("1"), None);
-    for p in Preview::ALL {
-        assert_eq!(Preview::from_id(p.id()), Some(p));
-    }
+    assert_eq!(Level::from_id("23"), None);
+    assert_eq!(Preview::from_id(" TIFFCOLOR "), Some(Preview::TiffColor));
+    assert_eq!(Preview::from_id("tiffBw"), Some(Preview::TiffBlackWhite));
+    assert_eq!(Preview::from_id("tiff"), None);
     assert_eq!(Overprint::from_id("DISCARD"), Some(Overprint::Discard));
+    assert_eq!(Overprint::from_id(""), None);
 }
 
 #[test]
@@ -1735,4 +2504,53 @@ fn ruby_is_written_with_its_type() {
         page_of(&d, &opts(&d)).lines().filter(|l| l.ends_with(" m")).count()
     };
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
+}
+
+#[test]
+fn tiff_preview_round_trips_when_postscript_is_unreadable() {
+    let d = doc_with(|d| vec![red_rect(d)]);
+    for kind in [Preview::TiffColor, Preview::TiffBlackWhite] {
+        let out = export(&d, &EpsOptions { preview: kind, ..opts(&d) }, Some(&preview()), None).unwrap();
+        let (ps, tiff) = sections(&out.bytes).unwrap();
+        let tiff = tiff.unwrap();
+        // Corrupt the PostScript body while keeping the binary header and TIFF preview intact.
+        let bad_ps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\nunknown_op\n%%EOF\n";
+        let wrapped = craft_eps::wrap(bad_ps, Some(tiff), None).unwrap();
+        let imported = import_with(&wrapped, false).unwrap();
+        assert!(imported.preview, "{kind:?}: expected TIFF preview fallback");
+        let mut has_image = false;
+        imported.document.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                has_image = true;
+            }
+        });
+        assert!(has_image, "{kind:?}: expected preview image node");
+        assert!(ps.starts_with(b"%!PS-Adobe-3.0 EPSF-3.0"));
+    }
+}
+
+#[test]
+fn edit_payloads_and_bounded_malformed_inputs_preserve_benign_fixtures() {
+    // Ordinary benign fixture with native edit payload + TIFF preview round-trips cleanly.
+    let d = doc_with(|d| vec![red_rect(d)]);
+    let payload = b"vectorcraft-native-edit-payload".to_vec();
+    let out = export(&d, &EpsOptions { native: Some(payload.clone()), preview: Preview::TiffColor, ..opts(&d) }, Some(&preview()), None).unwrap();
+    assert!(super::has_native(&out.bytes));
+    assert_eq!(super::native(&out.bytes).as_deref(), Some(payload.as_slice()));
+    let benign = import_with(&out.bytes, false).unwrap();
+    assert!(!benign.preview);
+
+    // Truncated DOS EPS binary header is refused cleanly without panicking.
+    let mut bad_header = vec![0xC5, 0xD0, 0xD3, 0xC6];
+    bad_header.extend_from_slice(&[0xFF; 26]);
+    assert!(sections(&bad_header).is_none());
+    assert!(import_with(&bad_header, false).is_err());
+
+    // Bounded malformed currentfile filter hitting EOF early does not panic or hang.
+    let truncated_inline = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n2 2 8 [2 0 0 -2 0 2] currentfile /ASCII85Decode filter false 3 colorimage\n9jqo^";
+    let _ = import_with(truncated_inline, false);
+
+    // Unterminated PostScript string at EOF is refused cleanly.
+    let unterminated = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n%%EndComments\n(unterminated";
+    assert!(import_with(unterminated, false).is_err());
 }

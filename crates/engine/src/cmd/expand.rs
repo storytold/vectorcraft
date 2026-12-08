@@ -11,15 +11,14 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Scaling, TextObject};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 
 use super::dimension::EndedLink;
 use super::edit::selected_roots;
@@ -182,7 +181,7 @@ impl Expandable {
         n.walk(&mut |c| {
             let shape = matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             e.text |= matches!(c.kind, NodeKind::Text(_));
-            e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. });
+            e.live |= matches!(c.kind, NodeKind::Path { live: Some(_), .. }) || c.extras().flare.is_some() || c.extras().generated.is_some();
             e.effects |= !c.appearance.effects.is_empty();
             e.envelope |= matches!(c.kind, NodeKind::Envelope { .. });
             e.blends |= matches!(c.kind, NodeKind::Blend { .. });
@@ -265,25 +264,30 @@ fn gradient_expands(d: &Document, l: &Node) -> bool {
 
 /// Whether type `t` has a gradient fill that Fill expands once Object has outlined it: one of the
 /// paths `type.createOutlines` makes of its glyphs, ruby glyphs and underline and strikethrough
-/// bars, each painted as its run, has one ([`gradient_expands`] on that path's own box). Inline
-/// graphics and color glyphs become other art. Leaves the document as it is and stops at the
-/// first such path.
+/// bars, each painted as its run with its unplaced gradients fitted to the layout's bounds, or the
+/// path filled with its run's stroke under a transform that is not a similarity, has one
+/// ([`gradient_expands`] on that path). Inline graphics and color glyphs become other art. Leaves
+/// the document as it is and stops at the first such path.
 fn text_gradient_expands(d: &Document, t: &TextObject) -> bool {
-    if !t.runs.iter().any(|r| matches!(r.style.fill, Paint::Gradient(_))) {
+    let gradient =
+        |st: &vectorcraft_doc::CharStyle| matches!(st.fill, Paint::Gradient(_)) || (st.has_stroke() && matches!(st.stroke, Paint::Gradient(_)));
+    if !t.runs.iter().any(|r| gradient(&r.style)) {
         return false;
     }
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let first = t.first_style();
     let expands = |run: usize, outline: &BezPath| {
-        let style = t.runs.get(run).map(|r| &r.style);
-        if !matches!(style.map_or_else(|| t.first_style().fill, |s| s.fill.clone()), Paint::Gradient(_)) {
+        let style = t.runs.get(run).map_or(&first, |r| &r.style);
+        if !gradient(style) {
             return false;
         }
-        let path = PathData::from_bezpath(outline).transformed(t.xf);
+        let path = PathData::from_bezpath(outline);
         if path.is_empty() {
             return false;
         }
-        let appearance = style.map_or_else(|| t.first_style().appearance(), |s| s.appearance());
-        gradient_expands(d, &Node::path(NodeId(u64::MAX), path, appearance))
+        let mut piece = Node::path(NodeId(u64::MAX), path, Appearance::default());
+        let stroke = vectorcraft_render::effects::paint_type_piece(&mut piece, style, lay.bounds, t.xf);
+        gradient_expands(d, &piece) || stroke.is_some_and(|s| gradient_expands(d, &s))
     };
     let inline = |gi: usize| lay.inlines.iter().find(|i| i.glyph == gi).is_some_and(|i| t.runs.get(i.run).is_some_and(|r| r.inline.is_some()));
     lay.glyphs.iter().enumerate().any(|(gi, g)| !inline(gi) && g.image.is_none() && g.colour.is_none() && expands(g.run, &g.outline))
@@ -498,9 +502,17 @@ fn end_dimension_links(s: &mut Session, ended: &mut Vec<EndedLink>) -> Result<()
     Ok(())
 }
 
+/// Makes the live shapes in `n` plain paths, and the flares and generated art objects plain groups
+/// of their parts.
 fn drop_live(n: &mut Node) {
     if let NodeKind::Path { live, .. } = &mut n.kind {
         *live = None;
+    }
+    if n.extras().flare.is_some() {
+        n.extras_mut().flare = None;
+    }
+    if n.extras().generated.is_some() {
+        n.extras_mut().generated = None;
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
@@ -583,7 +595,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
 /// fill's opacity, blend mode and effects other than geometry effects ([`fill_effects`]).
 fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &FillLayer, g: &GradientPaint, to: GradientTo) -> Option<Node> {
     let content = if g.gradient.kind == GradientKind::Freeform {
-        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d.color_mode.model()))?;
+        let m = GradientMesh::for_path_with(path, FREEFORM_MESH, FREEFORM_MESH, &*gradient_sampler(g, bounds, d))?;
         vec![Node::new(d.alloc_id(), NodeKind::Mesh(m))]
     } else {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
@@ -1145,21 +1157,27 @@ fn random_brushes_baked<'a>(
     std::borrow::Cow::Owned(def)
 }
 
-/// Does brush `name` of `brushes` draw different art for different points: a calligraphic or
-/// scatter brush with Random variation, or a bristle brush?
-fn draws_random_art(brushes: &[vectorcraft_brush::Brush], name: &str) -> bool {
+/// Does brush `name` of `brushes`, with the stroke's own brush settings `options`, draw different
+/// art for different points: a calligraphic or scatter brush with Random variation, or a bristle
+/// brush?
+fn draws_random_art(brushes: &[vectorcraft_brush::Brush], name: &str, options: &serde_json::Map<String, Value>) -> bool {
     use vectorcraft_brush::{BrushKind, Variation};
-    brushes.iter().find(|b| b.name == name).is_some_and(|b| match &b.kind {
+    let Some(brush) = brushes.iter().find(|b| b.name == name) else { return false };
+    let edited = if options.is_empty() { None } else { brush.with_stroke_options(options).ok() };
+    let b = edited.as_ref().unwrap_or(brush);
+    match &b.kind {
         BrushKind::Calligraphic(c) => c.modes().contains(&Variation::Random),
         BrushKind::Scatter(s) => s.modes().contains(&Variation::Random),
         BrushKind::Bristle(_) => true,
         BrushKind::Art(_) | BrushKind::Pattern(_) => false,
-    })
+    }
 }
 
 /// Is `n` a path with a visible stroke whose brush varies at random ([`draws_random_art`])?
 fn random_brushed(brushes: &[vectorcraft_brush::Brush], n: &Node) -> bool {
-    let random = |st: &vectorcraft_doc::appearance::StrokeLayer| st.visible && st.brush.as_deref().is_some_and(|b| draws_random_art(brushes, b));
+    let random = |st: &vectorcraft_doc::appearance::StrokeLayer| {
+        st.visible && st.brush.as_deref().is_some_and(|b| draws_random_art(brushes, b, &st.brush_options))
+    };
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if random(st)))
 }
@@ -1348,17 +1366,27 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
 /// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
 /// color model their stops share; display RGB where models differ. Freeform points mix in the
 /// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored in `doc_model` (the document's model) the way `paint.setFill`
-/// stores an RGB color ([`super::paint::stored_color`]).
-pub(crate) fn gradient_sampler(g: &GradientPaint, bounds: Rect, doc_model: Model) -> Box<dyn Fn(Point) -> (Color, f32) + '_> {
+/// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
+/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
+/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
+/// space before it is stored.
+pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let field = g.freeform_on(b).model_field(spread_scale(b));
-        let store_in = (field.model().is_none() && doc_model != Model::Rgb).then_some(doc_model);
-        return Box::new(move |p| {
-            let (c, a) = field.sample(p);
-            (super::paint::stored_color(store_in, c), a)
-        });
+        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        if freeform.shared_model().is_none()
+            && let Some(to) = super::paint::StoreIn::document(doc)
+        {
+            let cms = to.cms().clone();
+            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
+            return Box::new(move |p| {
+                let (srgb, a) = mixed.sample(p);
+                let [r, g, b] = cms.srgb_to_rgb(srgb);
+                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
+            });
+        }
+        let field = freeform.model_field(scale);
+        return Box::new(move |p| field.sample(p));
     }
     let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
     Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))
@@ -1564,7 +1592,7 @@ impl Frame {
             // Every column is at a corner, where `from_grid`'s tangent is the mean of the two
             // sides: each handle along a ring points a third of the way along its own side, so
             // the sides stay straight.
-            let side = |v: f64, from: usize, to: Option<&f64>| to.map_or(vectorcraft_geom::Vec2::ZERO, |&u| (at(u, v) - at(CORNERS[from], v)) / 3.0);
+            let side = |v: f64, from: usize, to: Option<&f64>| to.map_or(craft_geom::Vec2::ZERO, |&u| (at(u, v) - at(CORNERS[from], v)) / 3.0);
             for (r, &v) in ts.iter().enumerate() {
                 for c in 0..CORNERS.len() {
                     if let Some(point) = mesh.points.get_mut(r * CORNERS.len() + c) {

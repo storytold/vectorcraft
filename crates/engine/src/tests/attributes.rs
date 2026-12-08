@@ -3,9 +3,9 @@
 //! the links SVG export writes for objects with a URL, and what objects keep for other software
 //! (their `data-*` attributes and their attributes in other applications' namespaces).
 
+use craft_geom::{Affine, FillRule};
 use serde_json::{Value, json};
 use vectorcraft_doc::{ImageMap, NodeKind};
-use vectorcraft_geom::{Affine, FillRule};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;
@@ -90,6 +90,23 @@ fn values_that_differ_read_null_and_recent_urls_keep_the_newest_first() {
     assert_eq!(info(&mut s, json!({"ids": [p.0, a.0]}))["showCenter"], Value::Null);
 }
 
+/// The recent URLs keep the 30 newest distinct URLs, the most the panel's URL menu can list, and
+/// a URL given again moves to the front without taking a second place.
+#[test]
+fn recent_urls_keep_the_thirty_newest() {
+    let mut s = session();
+    rect(&mut s, 0.0);
+    for i in 0..35 {
+        run(&mut s, "attributes.set", json!({"url": format!("https://example.com/{i}")}));
+    }
+    let want: Vec<String> = (5..35).rev().map(|i| format!("https://example.com/{i}")).collect();
+    assert_eq!(info(&mut s, json!({}))["recentUrls"], json!(want));
+    run(&mut s, "attributes.set", json!({"url": "https://example.com/20"}));
+    let urls = info(&mut s, json!({}))["recentUrls"].as_array().unwrap().clone();
+    assert_eq!((urls.len(), urls[0].as_str(), urls[1].as_str()), (30, Some("https://example.com/20"), Some("https://example.com/34")));
+    assert_eq!(urls.iter().filter(|u| *u == "https://example.com/20").count(), 1);
+}
+
 /// A five-pointed star drawn as one self-intersecting path (its centre is wound twice).
 fn star(s: &mut Session) -> NodeId {
     let (c, r) = (50.0f64, 45.0f64);
@@ -161,6 +178,194 @@ fn reverse_path_direction_on_and_off_set_the_winding() {
     assert_eq!(ccw(&s), start);
     run(&mut s, "select.none", json!({}));
     assert!(s.execute("path.reverse", &json!({})).is_err(), "nothing to reverse");
+}
+
+/// Points of what is direct-selected on one path, rounded to whole points.
+#[derive(Debug, PartialEq)]
+struct Picked {
+    /// The selected anchors' points, sorted.
+    anchors: Vec<(i64, i64)>,
+    /// The end points of the selected segments, each pair and the list sorted.
+    segments: Vec<[(i64, i64); 2]>,
+    /// The key anchor's point, when the key anchor is on the path.
+    key: Option<(i64, i64)>,
+}
+
+/// What is direct-selected on path `id`, as points.
+fn picked_points(s: &Session, id: NodeId) -> Picked {
+    let st = s.doc().unwrap();
+    let sp = &st.doc.node(id).unwrap().path_data().unwrap().subpaths;
+    let at = |(si, ai): (usize, usize)| {
+        let p = sp[si].anchors[ai].p;
+        (p.x.round() as i64, p.y.round() as i64)
+    };
+    let mut anchors: Vec<_> = st.selection.anchors.get(&id).into_iter().flatten().map(|r| at(*r)).collect();
+    anchors.sort_unstable();
+    let mut segments: Vec<_> = st
+        .selection
+        .segments
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .map(|&(si, j)| {
+            let mut ends = [at((si, j)), at((si, (j + 1) % sp[si].anchors.len()))];
+            ends.sort_unstable();
+            ends
+        })
+        .collect();
+    segments.sort_unstable();
+    let key = st.selection.key_anchor.filter(|(k, _)| *k == id).map(|(_, r)| at(r));
+    Picked { anchors, segments, key }
+}
+
+#[test]
+fn reverse_path_direction_keeps_the_same_anchors_and_segments_direct_selected() {
+    let mut s = session();
+    let path = |s: &mut Session, anchors: Value, closed: bool| {
+        NodeId(run(s, "path.create", json!({"anchors": anchors, "closed": closed}))["id"].as_u64().unwrap())
+    };
+    let open = path(&mut s, json!([{"x": 0, "y": 50}, {"x": 40, "y": 50}, {"x": 100, "y": 50}]), false);
+    let closed = path(&mut s, json!([{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}, {"x": 10, "y": 90}]), true);
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": open.0, "anchors": [[0, 0]]}, {"id": closed.0, "anchors": [[0, 1], [0, 2]]}]}));
+    run(&mut s, "select.key", json!({"id": closed.0, "anchor": [0, 1]}));
+    let before = [picked_points(&s, open), picked_points(&s, closed)];
+    assert_eq!(before[0].anchors, [(0, 50)]);
+    assert_eq!((before[1].anchors.clone(), before[1].key), (vec![(90, 10), (90, 90)], Some((90, 10))));
+    assert_eq!(run(&mut s, "path.reverse", json!({}))["changed"], 2);
+    let first = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p;
+    assert_eq!((first(&s, open).x, first(&s, closed).y), (100.0, 90.0), "both paths turned");
+    assert_eq!([picked_points(&s, open), picked_points(&s, closed)], before, "the same points stay direct-selected after Reverse Path Direction");
+    // Undo turns the paths back with the selection they had.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(first(&s, open).x, 0.0);
+    assert_eq!([picked_points(&s, open), picked_points(&s, closed)], before, "undo");
+
+    // Selected segments, the closing segment of a closed path included, stay the same segments.
+    run(&mut s, "select.segments", json!({"id": closed.0, "segments": [[0, 0], [0, 3]], "mode": "set"}));
+    run(&mut s, "select.segments", json!({"id": open.0, "segments": [[0, 0]], "mode": "add"}));
+    let before = [picked_points(&s, open), picked_points(&s, closed)];
+    assert_eq!(before[0].segments, [[(0, 50), (40, 50)]]);
+    assert_eq!(before[1].segments, [[(10, 10), (10, 90)], [(10, 10), (90, 10)]]);
+    assert_eq!(run(&mut s, "path.reverse", json!({}))["changed"], 2);
+    assert_eq!([picked_points(&s, open), picked_points(&s, closed)], before, "the same segments stay selected after Reverse Path Direction");
+}
+
+#[test]
+fn reverse_path_direction_of_one_subpath_leaves_the_others_selection_as_it_is() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "path.create", json!({"d": "M0 0 L40 0 L100 0 M0 200 L40 200 L100 200"}))["id"].as_u64().unwrap());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": id.0, "anchors": [[0, 0], [1, 0]]}]}));
+    run(&mut s, "select.key", json!({"id": id.0, "anchor": [0, 0]}));
+    let before = picked_points(&s, id);
+    assert_eq!((before.anchors.clone(), before.key), (vec![(0, 0), (0, 200)], Some((0, 0))));
+    assert_eq!(run(&mut s, "path.reverse", json!({"subpath": 1}))["changed"], 1);
+    let first = |s: &Session, si: usize| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[si].anchors[0].p;
+    assert_eq!((first(&s, 0).x, first(&s, 1).x), (0.0, 100.0), "only the second subpath turned");
+    assert_eq!(picked_points(&s, id), before, "the same points stay direct-selected on both subpaths");
+}
+
+#[test]
+fn add_anchor_point_keeps_the_key_anchor_on_its_point() {
+    let mut s = session();
+    let anchors = json!([{"x": 10, "y": 10}, {"x": 90, "y": 10}, {"x": 90, "y": 90}, {"x": 10, "y": 90}]);
+    let id = NodeId(run(&mut s, "path.create", json!({"anchors": anchors, "closed": true}))["id"].as_u64().unwrap());
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": id.0, "anchors": [[0, 1], [0, 2]]}]}));
+    run(&mut s, "select.key", json!({"id": id.0, "anchor": [0, 2]}));
+    let before = picked_points(&s, id);
+    assert_eq!((before.anchors.clone(), before.key), (vec![(90, 10), (90, 90)], Some((90, 90))));
+    run(&mut s, "path.insertAnchor", json!({"id": id.0, "segment": 0}));
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.len(), 5);
+    assert_eq!(picked_points(&s, id), before, "the key anchor and the selected anchors stay on their points after Add Anchor Point");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(picked_points(&s, id), before, "undo");
+}
+
+#[test]
+fn reverse_path_direction_turns_the_width_profile_and_pen_records_with_the_path() {
+    use vectorcraft_doc::{AngleProfile, PressureProfile, WidthProfile};
+    let mut s = session();
+    let open =
+        NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 0, "y": 50}, {"x": 40, "y": 50}, {"x": 100, "y": 50}]}))["id"].as_u64().unwrap());
+    let closed = rect(&mut s, 10.0);
+    let profile = WidthProfile { points: vec![(0.0, 0.2, 0.6), (0.3, 1.0, 0.4), (1.0, 0.5, 0.9)] };
+    let pressure = PressureProfile { points: vec![(0.0, 0.1), (0.25, 0.9), (1.0, 0.4)] };
+    let bearing = AngleProfile { points: vec![(0.0, 10.0), (0.6, 80.0), (1.0, 170.0)] };
+    s.edit("set", |d, _| {
+        for id in [open, closed] {
+            let st = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+            st.profile = Some(profile.clone());
+            st.pressure = Some(pressure.clone());
+            st.tilt = Some(pressure.clone());
+            st.bearing = Some(bearing.clone());
+            st.rotation = Some(bearing.clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    // (anchor point, its fraction of the path's length) for each anchor.
+    let along = |s: &Session, id: NodeId| {
+        let sp = s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
+        let pos = sp.anchor_arc_positions();
+        let total = *pos.last().unwrap();
+        sp.anchors.iter().zip(pos).map(|(a, at)| (a.p, at / total)).collect::<Vec<_>>()
+    };
+    let before = [along(&s, open), along(&s, closed)];
+    run(&mut s, "select.set", json!({"ids": [open.0, closed.0]}));
+    assert_eq!(run(&mut s, "path.reverse", json!({}))["changed"], 2);
+    for ((id, before), closed) in [open, closed].into_iter().zip(before).zip([false, true]) {
+        let after = along(&s, id);
+        let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+        // Each anchor keeps the widths it had (its sides swapped, as the path runs the other way)
+        // and what the pen recorded there. (A closed path's start is where its profile steps.) A
+        // closed path now starts part way along a span of the width profile, which is resampled
+        // there, so its smooth curve moves a little.
+        let near = if closed { 0.02 } else { 1e-6 };
+        for (p, t) in before.iter().filter(|(_, t)| !closed || *t > 0.0) {
+            let u = after.iter().find(|(q, _)| q.distance(*p) < 1e-9).unwrap().1;
+            let (l, r) = profile.at(*t);
+            let (l2, r2) = st.profile.as_ref().unwrap().at(u);
+            assert!((l - r2).abs() < near && (r - l2).abs() < near, "{id:?} at {p:?}: {:?} then {:?}", (l, r), (l2, r2));
+            for got in [&st.pressure, &st.tilt] {
+                assert!((pressure.at(*t) - got.as_ref().unwrap().at(u)).abs() < 1e-6, "{id:?} pressure at {p:?}");
+            }
+            for got in [&st.bearing, &st.rotation] {
+                assert!((bearing.at(*t) - got.as_ref().unwrap().at(u)).abs() < 1e-6, "{id:?} bearing at {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reverse_path_direction_turns_a_compound_paths_own_width_profile_and_pen_records() {
+    use vectorcraft_doc::{AngleProfile, PressureProfile, WidthProfile};
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 50.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "object.compoundPath.make", json!({}));
+    let compound = s.doc().unwrap().selection.objects[0];
+    // A lone rectangle of the same shape, whose strokes Reverse Path Direction already turns.
+    let lone = rect(&mut s, 0.0);
+    let profile = WidthProfile { points: vec![(0.0, 0.2, 0.6), (0.3, 1.0, 0.4), (1.0, 0.5, 0.9)] };
+    let pressure = PressureProfile { points: vec![(0.0, 0.1), (0.25, 0.9), (1.0, 0.4)] };
+    let bearing = AngleProfile { points: vec![(0.0, 10.0), (0.6, 80.0), (1.0, 170.0)] };
+    s.edit("set", |d, _| {
+        for id in [compound, lone] {
+            let st = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+            st.profile = Some(profile.clone());
+            st.pressure = Some(pressure.clone());
+            st.bearing = Some(bearing.clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "select.set", json!({"ids": [compound.0, lone.0]}));
+    assert_eq!(run(&mut s, "path.reverse", json!({}))["changed"], 3);
+    let stroke = |id: NodeId| s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+    let (got, want) = (stroke(compound), stroke(lone));
+    assert_ne!(want.profile.as_ref(), Some(&profile), "the lone rectangle's profile turned");
+    assert_eq!(got.profile, want.profile, "both members turned alike, so the compound path's profile turns as the rectangle's does");
+    assert_eq!(got.pressure, want.pressure);
+    assert_eq!(got.bearing, want.bearing);
 }
 
 #[test]

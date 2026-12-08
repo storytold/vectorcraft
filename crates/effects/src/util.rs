@@ -1,7 +1,7 @@
 //! Parameter parsing, deterministic noise and path-mapping helpers.
 
+use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::Value;
-use vectorcraft_geom::{Anchor, CubicBez, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 
 /// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
 pub fn num(p: &Value, key: &str, default: f64) -> f64 {
@@ -71,7 +71,7 @@ pub fn seg_cubic(sp: &SubPath, i: usize) -> CubicBez {
 
 /// Non-linear path mapping (shared with live envelopes in `vectorcraft-doc`), and the split of
 /// segments into pieces within an anchor budget.
-pub use vectorcraft_doc::live::{fit_piece, map_nonlinear_within, pieces};
+pub use vectorcraft_doc::live::{fit_piece, map_handles_within, map_nonlinear_within, pieces};
 
 /// About how many lines the renderer flattens `path` into at 1 px/pt: one for a straight
 /// segment, and for a curve the count Wang's formula gives at vello's tolerance of 0.25 px,

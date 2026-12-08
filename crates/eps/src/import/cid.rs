@@ -9,12 +9,12 @@
 
 use std::rc::Rc;
 
+use craft_geom::BezPath;
 use skrifa::raw::ps::cff::CffFontRef;
 use skrifa::raw::ps::cff::index::Index;
 use skrifa::raw::ps::cs::{CharstringContext, CharstringKind, CommandSink, NopFilterSink, TransformSink};
 use skrifa::raw::ps::error::Error as CsError;
 use skrifa::raw::types::{Fixed, GlyphId};
-use vectorcraft_geom::BezPath;
 
 use super::interp::{Interp, matrix_obj};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
@@ -70,6 +70,8 @@ pub(super) struct CidChar {
     /// The base-font code or glyph name a `bfchar` or `bfrange` mapping gives it, instead of a
     /// CID.
     pub base: Option<Base>,
+    /// The value of its code (`<8001>` is 32769).
+    pub value: u32,
 }
 
 impl CMap {
@@ -146,12 +148,12 @@ impl CMap {
             work += at.map_or(self.bases.len(), |k| k + 1) as u64;
             let base = at.and_then(|k| self.bases.get(k)).and_then(|m| Some((m.4, base_of(&m.3, c - m.1)?)));
             out.push(match (matched.is_some(), find(&self.cids, &mut work), base) {
-                (true, Some((font, cid, _)), _) => CidChar { font, cid, notdef, base: None },
-                (true, None, Some((font, base))) => CidChar { font, cid: 0, notdef: None, base: Some(base) },
+                (true, Some((font, cid, _)), _) => CidChar { font, cid, notdef, base: None, value: c },
+                (true, None, Some((font, base))) => CidChar { font, cid: 0, notdef: None, base: Some(base), value: c },
                 // No character mapping: the notdef mapping's CID, else font 0's CID 0.
                 _ => match find(&self.notdefs, &mut work) {
-                    Some((font, _, base)) if matched.is_some() => CidChar { font, cid: base, notdef: None, base: None },
-                    _ => CidChar { font: 0, cid: 0, notdef: None, base: None },
+                    Some((font, _, base)) if matched.is_some() => CidChar { font, cid: base, notdef: None, base: None, value: c },
+                    _ => CidChar { font: 0, cid: 0, notdef: None, base: None, value: c },
                 },
             });
             i += n;
@@ -402,7 +404,7 @@ impl Interp<'_> {
         d.insert(Key::name("CIDFontName"), key.obj());
         d.insert(Key::name("CIDFontType"), Obj::Int(0));
         d.insert(Key::name("FontType"), Obj::Int(9));
-        d.insert(Key::name("FontMatrix"), matrix_obj(vectorcraft_geom::Affine::scale(0.001)));
+        d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::scale(0.001)));
         Ok(DictRef::new(d))
     }
 
@@ -429,7 +431,7 @@ impl Interp<'_> {
         d.insert(Key::name("FontName"), key.obj());
         d.insert(Key::name("FontType"), Obj::Int(0));
         d.insert(Key::name("FMapType"), Obj::Int(9));
-        d.insert(Key::name("FontMatrix"), matrix_obj(vectorcraft_geom::Affine::IDENTITY));
+        d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::IDENTITY));
         d.insert(Key::name("Encoding"), Obj::array((0..deps.len() as i64).map(Obj::Int).collect()));
         d.insert(Key::name("FDepVector"), Obj::array(deps));
         if let Some(w) = cmap.borrow().get(&Key::name("WMode")).cloned() {
@@ -483,13 +485,13 @@ impl Interp<'_> {
         // fonts, and each FDArray matrix scaled to it (PLRM 3rd ed., §5.11.3).
         // The changes go through the journal, so `restore` undoes them as it does the program's.
         if !d.borrow().contains_key(&Key::name("FontMatrix")) {
-            self.insert(&d, Key::name("FontMatrix"), Some(matrix_obj(vectorcraft_geom::Affine::scale(0.001))))?;
+            self.insert(&d, Key::name("FontMatrix"), Some(matrix_obj(craft_geom::Affine::scale(0.001))))?;
             let fds = d.borrow().get(&Key::name("FDArray")).and_then(|a| a.items().map(|i| i.to_vec())).unwrap_or_default();
             for fd in fds {
                 if let Obj::Dict(fd) = fd {
                     let m = fd.borrow().get(&Key::name("FontMatrix")).and_then(|o| o.items().and_then(|i| super::interp::matrix_of(&i.borrow())));
                     if let Some(m) = m {
-                        self.insert(&fd, Key::name("FontMatrix"), Some(matrix_obj(vectorcraft_geom::Affine::scale(1000.0) * m)))?;
+                        self.insert(&fd, Key::name("FontMatrix"), Some(matrix_obj(craft_geom::Affine::scale(1000.0) * m)))?;
                     }
                 }
             }
@@ -529,7 +531,7 @@ impl Interp<'_> {
             d.insert(Key::name("CIDFontName"), Obj::name(&name));
             d.insert(Key::name("CIDFontType"), Obj::Int(0));
             d.insert(Key::name("FontType"), Obj::Int(9));
-            d.insert(Key::name("FontMatrix"), matrix_obj(vectorcraft_geom::Affine::scale(1.0 / upem)));
+            d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::scale(1.0 / upem)));
             let d = DictRef::new(d);
             self.instances(&Obj::name("CIDFont"))?.borrow_mut().insert(Key::name(&name), Obj::Dict(d.clone()));
             self.cff.push((d, Rc::new(Cff::new(data.clone(), index))));
@@ -701,7 +703,7 @@ impl Interp<'_> {
         let fdm = fd
             .get(&Key::name("FontMatrix"))
             .and_then(|o| o.items().and_then(|i| super::interp::matrix_of(&i.borrow())))
-            .unwrap_or(vectorcraft_geom::Affine::IDENTITY);
+            .unwrap_or(craft_geom::Affine::IDENTITY);
         let Some(Obj::Dict(private)) = fd.get(&Key::name("Private")).cloned() else { return Ok(None) };
         drop(fd);
         let len_iv = private.borrow().get(&Key::name("lenIV")).and_then(Obj::as_num).unwrap_or(4.0);
@@ -714,7 +716,7 @@ impl Interp<'_> {
         let Some((outline, width)) = glyph else { return Ok(None) };
         let mut outline = outline;
         outline.apply_affine(fdm);
-        let w = fdm * vectorcraft_geom::Point::new(width, 0.0) - fdm * vectorcraft_geom::Point::ZERO;
+        let w = fdm * craft_geom::Point::new(width, 0.0) - fdm * craft_geom::Point::ZERO;
         Ok(Some((outline, w.x)))
     }
 

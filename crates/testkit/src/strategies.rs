@@ -2,96 +2,16 @@
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::{Location, key_location, location_in, location_keys};
+use vectorcraft_engine::cmd::{Location, ParamsPlace, key_location, location_keys};
 use vectorcraft_engine::{CommandSpec, Session, command_specs};
-use vectorcraft_geom::{Anchor, PathData, Point, Rect, SubPath};
 
 use crate::fixtures::{art_nodes, top_level_ids};
 
 // ---------------------------------------------------------------- geometry
 
-pub fn arb_point(lo: f64, hi: f64) -> impl Strategy<Value = Point> {
-    (lo..hi, lo..hi).prop_map(|(x, y)| Point::new(x, y))
-}
-
-/// A non-degenerate rectangle inside `[0, 200]²`.
-pub fn arb_rect() -> impl Strategy<Value = Rect> {
-    (0.0..150.0f64, 0.0..150.0f64, 2.0..80.0f64, 2.0..80.0f64).prop_map(|(x, y, w, h)| Rect::new(x, y, x + w, y + h))
-}
-
-/// A simple (non self-intersecting) star-shaped polygon: points at increasing angles around a
-/// centre with random radii. Every angular step stays below half a turn: a wider one puts the
-/// centre outside and can make the polygon cross itself.
-pub fn arb_star_polygon() -> impl Strategy<Value = Vec<Point>> {
-    let steps = prop::collection::vec((0.2f64..1.0, 5.0f64..40.0), 3..12).prop_filter("an angular step of half a turn or more", |v| {
-        let total: f64 = v.iter().map(|(a, _)| a).sum();
-        v.iter().all(|(a, _)| 2.0 * a < total)
-    });
-    (arb_point(40.0, 160.0), steps).prop_map(|(c, v)| {
-        let total: f64 = v.iter().map(|(a, _)| a).sum();
-        let mut ang = 0.0;
-        v.iter()
-            .map(|&(a, r)| {
-                ang += a / total * std::f64::consts::TAU;
-                Point::new(c.x + r * ang.cos(), c.y + r * ang.sin())
-            })
-            .collect()
-    })
-}
-
-/// A convex polygon (regular polygon with jittered radius kept convex by using a single radius per
-/// polygon and jittered angles only).
-pub fn arb_convex_polygon() -> impl Strategy<Value = Vec<Point>> {
-    (arb_point(40.0, 160.0), 5.0f64..40.0, prop::collection::vec(0.3f64..1.0, 3..10)).prop_map(|(c, r, v)| {
-        let total: f64 = v.iter().sum();
-        let mut ang = 0.0;
-        v.iter()
-            .map(|a| {
-                ang += a / total * std::f64::consts::TAU;
-                Point::new(c.x + r * ang.cos(), c.y + r * ang.sin())
-            })
-            .collect()
-    })
-}
-
-pub fn polygon_path(pts: &[Point]) -> PathData {
-    PathData::single(SubPath::polyline(pts, true))
-}
-
-/// An axis-aligned ellipse as a path.
-pub fn arb_ellipse() -> impl Strategy<Value = PathData> {
-    arb_rect().prop_map(vectorcraft_geom::shapes::ellipse)
-}
-
-/// Rectangles, ellipses and star-shaped polygons.
-pub fn arb_closed_shape() -> impl Strategy<Value = PathData> {
-    prop_oneof![arb_rect().prop_map(vectorcraft_geom::shapes::rectangle), arb_ellipse(), arb_star_polygon().prop_map(|p| polygon_path(&p)),]
-}
-
-/// A random cubic Bézier path (open or closed, possibly several subpaths, arbitrary handles).
-pub fn arb_path_data() -> impl Strategy<Value = PathData> {
-    let anchor = (arb_point(0.0, 200.0), arb_point(-30.0, 30.0), arb_point(-30.0, 30.0), any::<bool>())
-        .prop_map(|(p, i, o, corner)| if corner { Anchor::corner(p) } else { Anchor::with_handles(p, p + i.to_vec2(), p + o.to_vec2()) });
-    let sub = (prop::collection::vec(anchor, 2..8), any::<bool>()).prop_map(|(a, closed)| SubPath::new(a, closed));
-    prop::collection::vec(sub, 1..3).prop_map(PathData::new)
-}
-
-/// A smooth open curve through points on a gently varying function (for simplify tests): densely
-/// sampled polyline-like cubic chain with C1 handles.
-pub fn arb_smooth_curve() -> impl Strategy<Value = PathData> {
-    (prop::collection::vec(-20.0f64..20.0, 4..9), 10.0f64..30.0).prop_map(|(ys, step)| {
-        // Catmull-Rom through (i*step, y_i), converted to cubic handles.
-        let pts: Vec<Point> = ys.iter().enumerate().map(|(i, y)| Point::new(i as f64 * step, 100.0 + y)).collect();
-        let n = pts.len();
-        let tangent = |i: usize| {
-            let a = pts[i.saturating_sub(1)];
-            let b = pts[(i + 1).min(n - 1)];
-            (b - a) / 6.0
-        };
-        let anchors = (0..n).map(|i| Anchor::with_handles(pts[i], pts[i] - tangent(i), pts[i] + tangent(i))).collect();
-        PathData::single(SubPath::new(anchors, false))
-    })
-}
+pub use craft_testkit::strategies::{
+    arb_closed_shape, arb_convex_polygon, arb_ellipse, arb_path_data, arb_point, arb_rect, arb_smooth_curve, arb_star_polygon, polygon_path,
+};
 
 // ---------------------------------------------------------------- engine ops
 
@@ -518,20 +438,8 @@ pub fn command_param_keys(spec: &CommandSpec) -> Vec<String> {
     keys
 }
 
-/// Parameter-name keys that name a file or folder in some command ([`key_location`]): fuzzing these
-/// with arbitrary strings could write files anywhere, so callers substitute a temp path.
-pub fn is_path_key(k: &str) -> bool {
-    key_location(k).is_some()
-}
-
-/// Path keys that name a folder a command reads, creates or writes files into ([`key_location`]):
-/// `folder`, `folders`, `dir`, `directory`, `destinationFolder` and `sourceFolder`.
-pub fn is_folder_key(k: &str) -> bool {
-    key_location(k) == Some(Location::Folder)
-}
-
-/// The location to send under the path key `k`: `safe_path` for a file, a folder next to it (in
-/// the same temp folder) for a folder key.
+/// The location to send under the path key `k` ([`key_location`]): `safe_path` for a file, a folder
+/// next to it (in the same temp folder) for a folder key.
 pub fn safe_location(k: &str, safe_path: &str) -> String {
     location(key_location(k).unwrap_or(Location::File), safe_path)
 }
@@ -542,55 +450,74 @@ fn location(l: Location, safe_path: &str) -> String {
     if l == Location::Folder { format!("{safe_path}-folder") } else { safe_path.to_string() }
 }
 
-/// `v` with every string in it that can name a place on disk sent to the temp location: `v`
-/// itself and the members of arrays in it, at any depth, when `kind` is `Some`, and in an object
-/// at any depth, the strings under a path key ([`is_path_key`]). Other values keep their junk
-/// shape.
-fn redirect(kind: Option<Location>, v: &Value, safe_path: &str) -> Value {
+/// `v`, found at `place` in a command's params, with every string in it that can name a place on
+/// disk sent to the temp location: `v` itself and the members of arrays in it, at any depth, when
+/// `kind` is `Some`, and in an object at any depth, the strings under a key that names a file or a
+/// folder there ([`ParamsPlace::member`]: a call or a recorded step inside `v` keeps its command's
+/// meaning). Other values keep their junk shape.
+fn redirect(place: ParamsPlace, kind: Option<Location>, v: &Value, safe_path: &str) -> Value {
     match v {
         Value::String(_) => kind.map_or_else(|| v.clone(), |l| json!(location(l, safe_path))),
-        Value::Array(a) => Value::Array(a.iter().map(|x| redirect(kind, x, safe_path)).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), redirect(key_location(k), x, safe_path))).collect()),
+        Value::Array(a) => {
+            let step = ParamsPlace::step(a);
+            Value::Array(a.iter().enumerate().map(|(i, x)| redirect(place.item(i, step), kind, x, safe_path)).collect())
+        }
+        Value::Object(o) => {
+            let carried = ParamsPlace::carried(o);
+            let member = |k: &String, x: &Value| {
+                let (below, l) = place.member(k, carried);
+                (k.clone(), redirect(below, l, x, safe_path))
+            };
+            Value::Object(o.iter().map(|(k, x)| member(k, x)).collect())
+        }
         _ => v.clone(),
     }
 }
 
-/// `v`, with its strings sent to the temp location when `k` is a path key in any command
-/// ([`is_path_key`]), and the strings under path keys in objects inside it too.
-pub fn safe_value(k: &str, v: &Value, safe_path: &str) -> Value {
-    redirect(key_location(k), v, safe_path)
+/// `v`, sent under key `k` at `place`, as [`redirect`] makes it.
+fn redirect_under(place: ParamsPlace, k: &str, v: &Value, safe_path: &str) -> Value {
+    let (below, kind) = place.member(k, None);
+    redirect(below, kind, v, safe_path)
 }
 
-/// `v` as [`safe_value`] makes it for command `spec` ([`location_in`]): a key that names part of
-/// the document in it keeps its strings.
+/// `v`, with its strings sent to the temp location when `k` is a path key in a command that gives it
+/// no other meaning ([`key_location`]), and the strings under path keys in objects inside it too.
+pub fn safe_value(k: &str, v: &Value, safe_path: &str) -> Value {
+    redirect_under(ParamsPlace::top(None), k, v, safe_path)
+}
+
+/// `v` as [`safe_value`] makes it for command `spec` ([`vectorcraft_engine::cmd::location_in`]): a key that names part of
+/// the document in it keeps its strings, at the top level and below.
 pub fn safe_value_for_command(spec: &CommandSpec, k: &str, v: &Value, safe_path: &str) -> Value {
-    redirect(location_in(spec, k), v, safe_path)
+    redirect_under(ParamsPlace::top(Some(spec)), k, v, safe_path)
 }
 
 /// A deterministic list of junk param objects for `doc` (the command's params doc): each
 /// documented key set to each junk value, all keys junk at once, wrong top-level types. A string
-/// under a key that names a file or folder in any command ([`is_path_key`]) is a temp location.
+/// under a key that names a file or folder in a command that gives it no other meaning
+/// ([`key_location`]) is a temp location.
 pub fn junk_params(doc: &str, safe_path: &str) -> Vec<Value> {
-    junk_params_with(&param_keys(doc), |k, v| safe_value(k, v, safe_path), key_location, safe_path)
+    junk_params_with(&param_keys(doc), ParamsPlace::top(None), safe_path)
 }
 
 /// [`junk_params`] for command `spec`, with the keys of its schema and its file and folder keys too
 /// ([`command_param_keys`]), and a string under each key that names a file or folder in it
-/// ([`location_in`]) a temp location, as are the strings in an array of them and under the path
+/// ([`vectorcraft_engine::cmd::location_in`]) a temp location, as are the strings in an array of them and under the path
 /// keys of objects in one (`paths: [{ids, path}]`), which it also sends.
 pub fn junk_params_for_command(spec: &CommandSpec, safe_path: &str) -> Vec<Value> {
-    junk_params_with(&command_param_keys(spec), |k, v| safe_value_for_command(spec, k, v, safe_path), |k| location_in(spec, k), safe_path)
+    junk_params_with(&command_param_keys(spec), ParamsPlace::top(Some(spec)), safe_path)
 }
 
-/// The junk cases for `keys`: `safe(k, v)` is what is sent for junk value `v` under `k`, and
-/// `kind(k)` what `k` names on disk, if anything, whose keys also get a list of locations and a
-/// list of objects with a `path`.
-fn junk_params_with(keys: &[String], safe: impl Fn(&str, &Value) -> Value, kind: impl Fn(&str) -> Option<Location>, safe_path: &str) -> Vec<Value> {
+/// The junk cases for `keys` at `place`, the top of a command's params: what is sent for a junk value
+/// under a key is [`redirect_under`] it, and a key that names a file or a folder there also gets a
+/// list of locations and a list of objects with a `path`.
+fn junk_params_with(keys: &[String], place: ParamsPlace, safe_path: &str) -> Vec<Value> {
     let junk = junk_values();
     let mut out = vec![Value::Null, json!([]), json!("str"), json!(42), json!({"unknownKey": 1})];
     for k in keys {
+        let (below, kind) = place.member(k, None);
         for (i, v) in junk.iter().enumerate() {
-            let v = safe(k, v);
+            let v = redirect(below, kind, v, safe_path);
             // Sparse: one key at a time with every junk value, plus a few combos.
             let mut o = serde_json::Map::new();
             o.insert(k.clone(), v.clone());
@@ -598,17 +525,62 @@ fn junk_params_with(keys: &[String], safe: impl Fn(&str, &Value) -> Value, kind:
             if i % 5 == 0 {
                 let mut all = serde_json::Map::new();
                 for k2 in keys {
-                    let v2 = kind(k2).map_or_else(|| v.clone(), |l| json!(location(l, safe_path)));
+                    let v2 = place.member(k2, None).1.map_or_else(|| v.clone(), |l| json!(location(l, safe_path)));
                     all.insert(k2.clone(), v2);
                 }
                 out.push(Value::Object(all));
             }
         }
-        if let Some(l) = kind(k) {
+        if let Some(l) = kind {
             for v in [json!(["junk", "", 1]), json!([{"ids": [1], "path": "junk"}, {"path": null}])] {
-                out.push(json!({ k.as_str(): redirect(Some(l), &v, safe_path) }));
+                out.push(json!({ k.as_str(): redirect(below, Some(l), &v, safe_path) }));
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The strings the sweeps send keep the meaning the command gives their key, at every depth: an
+    /// export's folder grouping and a web link stay as sent, also inside a `command.batch` step and
+    /// a recorded step, and a real file or folder key there goes to the temp location. A key that names
+    /// part of the document in a recorded step's command stays, and the same key in a command that
+    /// doesn't take it as a param names a file.
+    #[test]
+    fn nested_locations_keep_command_meaning() {
+        let spec = |id: &str| command_specs().iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no command {id}"));
+        let safe = "/tmp/sweep/out.bin";
+        let settings = json!({"folders": "rows", "formats": [{"format": "png", "folder": "junk"}]});
+        assert_eq!(
+            safe_value_for_command(spec("document.exportPresets.save"), "settings", &settings, safe),
+            json!({"folders": "rows", "formats": [{"format": "png", "folder": "/tmp/sweep/out.bin-folder"}]})
+        );
+        let steps = json!([
+            {"command": "attributes.set", "params": {"url": "https://example.com/a"}},
+            {"command": "document.save", "params": {"path": "junk"}},
+            {"command": "object.path.simplify", "params": {"wholePaths": "junk"}},
+        ]);
+        assert_eq!(
+            safe_value_for_command(spec("command.batch"), "commands", &steps, safe),
+            json!([
+                {"command": "attributes.set", "params": {"url": "https://example.com/a"}},
+                {"command": "document.save", "params": {"path": safe}},
+                {"command": "object.path.simplify", "params": {"wholePaths": "junk"}},
+            ])
+        );
+        let recorded = json!([
+            ["text.createInPath", {"path": "junk"}],
+            ["object.setLiveShape", {"path": "junk"}],
+            ["document.compare", {"diffPath": "junk"}],
+        ]);
+        assert_eq!(
+            safe_value("steps", &recorded, safe),
+            json!([["text.createInPath", {"path": "junk"}], ["object.setLiveShape", {"path": safe}], ["document.compare", {"diffPath": safe}]])
+        );
+        assert_eq!(safe_value("url", &json!("https://example.com/a"), safe), json!("https://example.com/a"));
+        assert_eq!(safe_value("destinationFolder", &json!("junk"), safe), json!("/tmp/sweep/out.bin-folder"));
+    }
 }

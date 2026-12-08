@@ -1,9 +1,9 @@
 //! Drawing again only what an edit changed gives the pixels of drawing it all again.
 
 use crate::*;
+use craft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::Appearance;
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath, Vec2, shapes};
 
 const W: u32 = 160;
 const H: u32 = 120;
@@ -100,6 +100,42 @@ fn area(c: Changed) -> Rect {
 }
 
 #[test]
+fn removing_the_last_blend_in_trim_view_repaints_the_artboard_edges() {
+    use vectorcraft_color::BlendMode;
+
+    let mut before = Document::new(110.0, 80.0);
+    let layer = before.layers[0].id;
+    for color in [Color::BLACK, Color::WHITE] {
+        let shape = rect(&mut before, Rect::new(-10.0, 18.0, 25.0, 44.0), color);
+        before.insert(Some(layer), usize::MAX, shape).unwrap();
+    }
+    let mut blend = rect(&mut before, Rect::new(70.0, 35.0, 85.0, 50.0), Color::rgb(0.7, 0.4, 0.3));
+    blend.blend = BlendMode::Multiply;
+    let id = before.insert(Some(layer), usize::MAX, blend).unwrap();
+    let mut after = before.clone();
+    after.node_mut(id).unwrap().blend = BlendMode::Normal;
+
+    let opts = RenderOptions { trim: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let first = r.render(&before, W, H, view(), &opts);
+    let change = r.changed(&before, &after, &opts);
+    let last = Renderer::new().render(&after, W, H, view(), &opts);
+    patched(&mut r, &first, &after, change, &last, &opts);
+    assert_eq!(change, Changed::Everything);
+    assert!(matches!(r.changed(&before, &after, &RenderOptions::default()), Changed::Area(_)));
+
+    // An overprinting fill gets its blend while preparing the proof.
+    let mut overprinting = after.clone();
+    overprinting.node_mut(id).unwrap().appearance.fill_mut().unwrap().overprint = true;
+    let proof = RenderOptions { overprint_preview: true, ..opts };
+    let first = r.render(&overprinting, W, H, view(), &proof);
+    let change = r.changed(&overprinting, &after, &proof);
+    let last = Renderer::new().render(&after, W, H, view(), &proof);
+    patched(&mut r, &first, &after, change, &last, &proof);
+    assert_eq!(change, Changed::Everything, "the proofed fill changes the clipping mode");
+}
+
+#[test]
 fn moving_an_object_changes_where_it_was_and_is() {
     let (old, [loose, ..]) = document();
     let mut new = old.clone();
@@ -133,6 +169,95 @@ fn moving_a_shadowed_object_changes_where_its_shadow_falls() {
     new.node_mut(shadowed).unwrap().transform(Affine::translate((-5.0, 5.0)), false);
     let a = area(redraw(&old, &new));
     assert!(a.x1 > 86.0 && a.y1 > 70.0, "the shadow, before and after: {a:?}");
+}
+
+#[test]
+fn moving_a_radial_repeat_redraws_the_effects_on_its_rotated_copies() {
+    for effected in [false, true] {
+        let mut old = Document::new(110.0, 80.0);
+        let source_id = old.alloc_id();
+        let mut source = Node::path(
+            source_id,
+            shapes::rectangle(Rect::new(47.0, 25.0, 49.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        if effected {
+            source.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"scaleH": 400, "scaleV": 100, "reference": 4}),
+                visible: true,
+            });
+        }
+        let repeat = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(source)], 4, Some(12.0));
+        let id = old.alloc_id();
+        old.insert(Some(old.layers[0].id), 0, Node::new(id, vectorcraft_doc::NodeKind::Repeat(repeat))).unwrap();
+        let mut moved = old.clone();
+        moved.node_mut(id).unwrap().transform(Affine::translate((3.0, 4.0)), false);
+        // A partial redraw must reproduce the whole frame, both on the move and on Undo.
+        area(redraw(&old, &moved));
+        area(redraw(&moved, &old));
+    }
+}
+
+#[test]
+fn moving_a_slanted_mirror_repeat_redraws_the_effects_on_its_reflected_copy() {
+    for effected in [false, true] {
+        let mut old = Document::new(110.0, 80.0);
+        let source_id = old.alloc_id();
+        let mut source = Node::path(
+            source_id,
+            shapes::rectangle(Rect::new(47.0, 25.0, 49.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        if effected {
+            source.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"scaleH": 400, "scaleV": 100, "reference": 4}),
+                visible: true,
+            });
+        }
+        let repeat = vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(source)], 45.0, 6.0);
+        let id = old.alloc_id();
+        old.insert(Some(old.layers[0].id), 0, Node::new(id, vectorcraft_doc::NodeKind::Repeat(repeat))).unwrap();
+        let mut moved = old.clone();
+        moved.node_mut(id).unwrap().transform(Affine::translate((3.0, 4.0)), false);
+        // A partial redraw must reproduce the whole frame, both on the move and on Undo.
+        area(redraw(&old, &moved));
+        area(redraw(&moved, &old));
+    }
+}
+
+#[test]
+fn moving_a_shadowed_radial_or_mirror_repeat_redraws_the_effects_on_its_copies() {
+    for radial in [true, false] {
+        let mut old = Document::new(110.0, 80.0);
+        let source_id = old.alloc_id();
+        let mut source = Node::path(
+            source_id,
+            shapes::rectangle(Rect::new(47.0, 25.0, 49.0, 45.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        source.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"scaleH": 400, "scaleV": 100, "reference": 4}),
+            visible: true,
+        });
+        let repeat = if radial {
+            vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(source)], 4, Some(12.0))
+        } else {
+            vectorcraft_doc::RepeatSpec::mirror(vec![Arc::new(source)], 45.0, 6.0)
+        };
+        let id = old.alloc_id();
+        let mut node = Node::new(id, vectorcraft_doc::NodeKind::Repeat(repeat));
+        // The repeat's own effect sends its bounds through the object-effects branch.
+        node.appearance.effects.push(shadow());
+        old.insert(Some(old.layers[0].id), 0, node).unwrap();
+        let mut moved = old.clone();
+        moved.node_mut(id).unwrap().transform(Affine::translate((3.0, 4.0)), false);
+        // A partial redraw must reproduce the whole frame, both on the move and on Undo.
+        area(redraw(&old, &moved));
+        area(redraw(&moved, &old));
+    }
 }
 
 #[test]
@@ -189,7 +314,7 @@ fn reshaping_the_path_of_type_on_a_path_changes_where_its_letters_were_and_are()
             vectorcraft_doc::text::CharStyle { size: 14.0, ..Default::default() },
         );
         let line = kurbo::Line::new((10.0, 60.0), (90.0, y)).to_path(0.1);
-        t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
         t.xf = Affine::IDENTITY;
         // The engine lays out type that changed ([`vectorcraft_doc::TextObject::cached_bounds`]).
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
@@ -477,7 +602,7 @@ fn a_3d_effect_changed_on_type_or_a_group_changes_where_its_solid_was() {
         let style = CharStyle { size: 14.0, fill: Paint::solid(blue), ..Default::default() };
         let mut t = TextObject::point(Point::ZERO, "Along", style);
         let line = kurbo::Line::new((30.0, 55.0), (80.0, 35.0)).to_path(0.1);
-        t.kind = vectorcraft_doc::TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
         t.xf = Affine::IDENTITY;
         t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
         Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
@@ -547,7 +672,41 @@ fn traced(view: &str) -> (Document, NodeId, NodeId, NodeId) {
     let mut d = Document::new(W as f64, H as f64);
     let mut png = vec![];
     let red = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
-    red.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = red.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
     let source = red_image(&mut d, 10.0);
     let a = rect(&mut d, Rect::new(60.0, 10.0, 70.0, 20.0), Color::rgb(0.0, 0.5, 0.0));

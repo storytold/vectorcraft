@@ -111,14 +111,41 @@ fn the_end_handle_changes_only_the_end_and_the_start_moves_both() {
     let p = paint();
     let cx = cx(&d, &s, &p);
     let mut t = GradientTool::default();
-    t.pointer(&cx, &ev(PointerKind::Down, Point::new(200.0, 150.0)));
-    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(220.0, 170.0)))).clone();
+    // Alt-drag moves the end freely: the length and the angle change together.
+    t.pointer(&cx, &with(ALT, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+    let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(220.0, 170.0))))).clone();
     assert_eq!((point(&v["start"]), point(&v["end"])), (Point::new(100.0, 150.0), Point::new(220.0, 170.0)));
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(220.0, 170.0))), vec![Action::Commit]);
     // The start handle moves the whole vector.
     t.pointer(&cx, &ev(PointerKind::Down, Point::new(100.0, 150.0)));
     let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(110.0, 140.0)))).clone();
     assert_eq!((point(&v["start"]), point(&v["end"])), (Point::new(110.0, 140.0), Point::new(210.0, 140.0)));
+}
+
+/// A plain drag of the end handle changes only the length: the end stays on the bar's line, with
+/// Shift too, never nearer the start than `MIN_LENGTH`, and it does not snap to a target off
+/// that line.
+#[test]
+fn a_plain_drag_of_the_end_handle_changes_only_the_length() {
+    let (d, s) = graded(two());
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GradientTool::default();
+    let drag = |t: &mut GradientTool, m: Mods, to: Point| {
+        t.pointer(&cx, &with(m, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+        let v = preview(&t.pointer(&cx, &with(m, ev(PointerKind::Drag, to)))).clone();
+        let guides = t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { .. }));
+        t.pointer(&cx, &with(m, ev(PointerKind::Up, to)));
+        (point(&v["start"]), point(&v["end"]), guides)
+    };
+    let start = Point::new(100.0, 150.0);
+    assert_eq!(drag(&mut t, Mods::default(), Point::new(220.0, 170.0)), (start, Point::new(220.0, 150.0), false));
+    assert_eq!(drag(&mut t, SHIFT, Point::new(230.0, 100.0)), (start, Point::new(230.0, 150.0), false));
+    // Near the rectangle's corner, off the line: no snap.
+    assert_eq!(drag(&mut t, Mods::default(), Point::new(202.0, 197.0)), (start, Point::new(202.0, 150.0), false));
+    // Dragged back past the start, the end stops short of it.
+    let (_, end, _) = drag(&mut t, Mods::default(), Point::new(60.0, 160.0));
+    assert!(end.distance(Point::new(100.0 + cx.tol(MIN_LENGTH), 150.0)) < 1e-9, "{end:?}");
 }
 
 #[test]
@@ -140,9 +167,9 @@ fn handles_snap_to_anchors_and_shift_uses_the_constrain_angle() {
     let p = paint();
     let mut cx = cx(&d, &s, &p);
     let mut t = GradientTool::default();
-    // The end handle dragged near the rectangle's corner lands on it, with a guide label.
-    t.pointer(&cx, &ev(PointerKind::Down, Point::new(200.0, 150.0)));
-    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(202.0, 197.0)))).clone();
+    // The end handle Alt-dragged near the rectangle's corner lands on it, with a guide label.
+    t.pointer(&cx, &with(ALT, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+    let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(202.0, 197.0))))).clone();
     assert_eq!(point(&v["end"]), Point::new(200.0, 200.0));
     assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "anchor")));
     t.pointer(&cx, &ev(PointerKind::Up, Point::new(202.0, 197.0)));
@@ -156,12 +183,13 @@ fn handles_snap_to_anchors_and_shift_uses_the_constrain_angle() {
     let v = preview(&t.pointer(&cx2, &ev(PointerKind::Drag, Point::new(150.0, 130.0)))).clone();
     assert_eq!(point(&v["start"]), Point::new(100.0, 100.0));
     t.pointer(&cx2, &ev(PointerKind::Up, Point::new(150.0, 130.0)));
-    // Constrain Angle 30: Shift gives 30 and 75 degrees (and no snapping).
+    // Constrain Angle 30: Shift with Alt gives 30 and 75 degrees (and no snapping).
     cx.constrain_angle = 30.0;
     let angle = |v: &Value| GradientGeom { start: point(&v["start"]), end: point(&v["end"]), aspect: 1.0, focal: None }.angle_deg();
+    let shift_alt = Mods { alt: true, ..SHIFT };
     for (to, want) in [(Point::new(190.0, 100.0), 30.0), (Point::new(125.0, 60.0), 75.0)] {
-        t.pointer(&cx, &ev(PointerKind::Down, Point::new(200.0, 150.0)));
-        let v = preview(&t.pointer(&cx, &with(SHIFT, ev(PointerKind::Drag, to)))).clone();
+        t.pointer(&cx, &with(shift_alt, ev(PointerKind::Down, Point::new(200.0, 150.0))));
+        let v = preview(&t.pointer(&cx, &with(shift_alt, ev(PointerKind::Drag, to)))).clone();
         assert!((angle(&v) - want).abs() < 1e-9, "{want}: {v}");
         t.pointer(&cx, &ev(PointerKind::Up, to));
     }
@@ -274,8 +302,7 @@ fn a_click_inside_the_art_applies_the_gradient_from_there() {
 fn a_click_on_a_dynamic_instance_with_a_picked_object_names_no_object() {
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, Symbol};
-    let square =
-        Node::path(NodeId(0), vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let square = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
     let art = Node::group(NodeId(0), vec![Arc::new(square)]);
     let (mut d, _) = doc_with_rect();
     d.symbols.push(Symbol { dynamic: true, name: "One".into(), art: Arc::new(art) });
@@ -424,7 +451,7 @@ fn a_diamond_shows_its_square_and_aspect_handle() {
         for want in [geom.end, geom.start - w, geom.start - u, geom.start + w] {
             assert!(corners.iter().any(|c| c.distance(want) < 1e-9), "{aspect}: {want:?} in {corners:?}");
         }
-        assert!(!squares[0].elements().iter().any(|e| matches!(e, vectorcraft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
+        assert!(!squares[0].elements().iter().any(|e| matches!(e, craft_geom::kurbo::PathEl::CurveTo(..))), "straight sides");
         assert!(o.contains(&Overlay::Handle { p: Point::new(100.0, 100.0), color: BAR }), "{aspect}: {o:?}");
         let a = Annotator::of(&cx).unwrap();
         assert_eq!(a.hit(&cx, Point::new(100.0, 100.0)), Some(Part::Aspect));

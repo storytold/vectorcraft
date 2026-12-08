@@ -1,10 +1,10 @@
 use super::*;
 use crate::edit::{slice_runs, style_at};
+use craft_geom::{Affine, PathData, Rect, shapes};
 use vectorcraft_doc::{Justify, TextKind};
-use vectorcraft_geom::{Affine, PathData, Rect, shapes};
 
 fn frame(x: f64) -> TextObject {
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", CharStyle::default());
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
     t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(x, 0.0, x + 120.0, 60.0)) };
     t.xf = Affine::IDENTITY;
     t
@@ -12,7 +12,7 @@ fn frame(x: f64) -> TextObject {
 
 /// Type on a straight path `length` long.
 fn path_frame(length: f64) -> TextObject {
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", CharStyle::default());
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
     let line = kurbo::Line::new((0.0, 0.0), (length, 0.0));
     t.kind = TextKind::OnPath { path: PathData::from_bezpath(&kurbo::Shape::to_path(&line, 0.1)), start: 0.0, end: None };
     t.xf = Affine::IDENTITY;
@@ -415,8 +415,7 @@ fn stepped_frame(w: f64, narrow: f64, y: f64, bottom: f64) -> TextObject {
 
 /// A paragraph of mixed type sizes that a stepped frame cannot hold goes on in the next frame. The
 /// every-line composer breaks the lines the first frame holds as one paragraph, as in a frame tall
-/// enough for all of it and not as the single-line composer breaks them, and the first frame
-/// takes the text of those lines. The next frame sets the rest at its own width, without the
+/// enough for all of it, and the first frame takes the text of those lines. The next frame sets the rest at its own width, without the
 /// first-line indent, and no character is lost or repeated. The frames take the same shares as
 /// when each is measured with the whole rest of the story.
 #[test]
@@ -425,7 +424,7 @@ fn a_mixed_size_paragraph_continued_from_a_shaped_frame_is_composed_in_both() {
     let db = FontDb::global();
     let small = CharStyle { size: 12.0, ..CharStyle::default() };
     let big = CharStyle { size: 36.0, ..CharStyle::default() };
-    let probe = layout(db, &TextObject::point(vectorcraft_geom::Point::ZERO, "Destroy all creatures with toughness X or", small.clone()));
+    let probe = layout(db, &TextObject::point(craft_geom::Point::ZERO, "Destroy all creatures with toughness X or", small.clone()));
     let w = probe.lines[0].x1 - probe.lines[0].x0 + 2.0;
     let story = vec![
         TextRun { text: "Destroy all creatures with toughness ".into(), style: small.clone(), inline: None },
@@ -460,8 +459,10 @@ fn a_mixed_size_paragraph_continued_from_a_shaped_frame_is_composed_in_both() {
         assert_eq!(every, whole[..every.len()], "indent {indent}");
         if indent == 0.0 {
             assert_eq!(every, ["Destroy all creatures with toughness", "X or less. Then", "draw a card for each"]);
+            // The single-line composer measures each line across its height too, and breaks the
+            // first frame's lines the same way.
             let (greedy, ..) = shares(Composer::SingleLine, indent);
-            assert_eq!(greedy, ["Destroy all creatures with toughness X", "or less. Then draw a", "card for each", "creature destroyed"]);
+            assert_eq!(greedy, every);
         }
         // The next frame starts at its left edge, and its lines keep within it.
         assert!((line_start(&lays[1], 0) - 200.0).abs() < 1e-6, "{}", line_start(&lays[1], 0));

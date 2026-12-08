@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::typst::{MAX_TYPST_SOURCE, TypstSpec};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, cmd, finite_numbers, has_doc};
 use crate::MAX_COORD;
@@ -141,7 +141,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = st.insertion_parent();
     let spec = TypstSpec { source, preamble, font_size, page: art.page, xf: Affine::IDENTITY };
     s.edit("Insert Typst", |d, sel| {
-        let node = group(d, art, spec, m);
+        let node = group(d, art, spec, m, INSERT)?;
         let size = node.geometric_bounds_with(&d.symbol_boxes()).unwrap_or_default();
         let id = d.insert(parent, usize::MAX, node)?;
         sel.set([id]);
@@ -180,7 +180,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let kept = old.clone();
     let spec = TypstSpec { source, preamble, font_size, page: art.page, xf: Affine::IDENTITY };
     s.edit("Edit Typst", |d, sel| {
-        let new = group(d, art, spec, m);
+        let new = group(d, art, spec, m, EDIT)?;
         let mut node = kept;
         node.id = new.id;
         node.bbox_angle = new.bbox_angle;
@@ -209,14 +209,15 @@ pub(crate) struct Typeset {
     page: Rect,
 }
 
-/// The art of a Typst object as a group of `d` that keeps `spec`, moved by `m`.
-fn group(d: &mut Document, mut art: Typeset, spec: TypstSpec, m: Affine) -> Node {
-    super::place::adopt::adopt(d, &art.doc, &mut art.nodes);
+/// The art of a Typst object as a group of `d` that keeps `spec`, moved by `m`. Fails when the
+/// art's resources can't come into `d` (`cmd` names the command in the error).
+fn group(d: &mut Document, mut art: Typeset, spec: TypstSpec, m: Affine, cmd: &str) -> Result<Node> {
+    super::place::adopt::adopt(d, &art.doc, &mut art.nodes, cmd)?;
     let children = art.nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
     let mut g = Node::group(d.alloc_id(), children);
     g.extras_mut().typst = Some(Box::new(spec));
     // The spec's `xf` becomes `m` with the art.
-    super::place::transformed(g, m)
+    Ok(super::place::transformed(g, m))
 }
 
 /// Refused while Preferences › Type › Enable Typst is off.

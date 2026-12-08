@@ -30,6 +30,7 @@ pub enum Data {
 }
 
 /// How much one crossing may carry.
+/// Host receivers, their handles and explicit arguments share these limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DataLimits {
     /// How deeply arrays and objects may nest.
@@ -105,6 +106,7 @@ pub enum Arg {
 pub(crate) enum ArgRead {
     /// Each as [`Data`].
     Data,
+    DataWithin(DataLimits),
     /// Each as [`Data`], with the result given frozen, as [`HostItem::Value`] gives its value.
     Frozen,
     /// Each as the string `String(value)` gives.
@@ -113,6 +115,20 @@ pub(crate) enum ArgRead {
     Each(Rc<[Arg]>),
     /// None: the function is given the [`CallSite`] of the code that calls it, as three numbers.
     Site,
+    /// A member of a host class ([`crate::host_classes`]): `this` first, then each argument as
+    /// [`Data`], objects of host classes in them as [`crate::host_ref`] gives them; the objects of
+    /// host classes in the result are made from theirs.
+    Hosted,
+    /// A read of a host property whose reflected type is `File`.
+    HostedFileGet,
+    /// An assignment to a host property whose reflected type is `File`.
+    HostedFileSet,
+}
+
+impl ArgRead {
+    fn hosted(&self) -> bool {
+        matches!(self, Self::Hosted | Self::HostedFileGet | Self::HostedFileSet)
+    }
 }
 
 /// A member of an object the host adds to the global environment.
@@ -121,6 +137,12 @@ pub enum HostItem {
     /// A read-only copy of a value.
     Value(Data),
     Function(HostFunction),
+    /// A function whose explicit arguments use `limits`. The realm's other crossings keep their
+    /// configured limits. The result uses the realm's limits.
+    FunctionWithLimits {
+        limits: DataLimits,
+        function: HostFunction,
+    },
     /// A function whose arguments arrive as strings, each the string `String(value)` gives.
     TextFunction(HostFunction),
     /// A function whose arguments arrive converted one by one as the list says. Arguments past the
@@ -148,11 +170,14 @@ pub enum HostItem {
     /// that is not a string is the call's result. `end` is called when the source has run,
     /// normally or not. Each source given has the next tag of [`crate::Realm::error_source`],
     /// from 1. `strict_writes`, called after `source`, gives [`crate::Realm::set_strict_writes`]
-    /// for that source alone; with `None` it takes the calling code's.
+    /// for that source alone; with `None` it takes the calling code's. With `site`, `source` is
+    /// given the [`CallSite`] of the code that calls it first, as the three numbers its source
+    /// tag, line and column, and the arguments after them.
     Evaluator {
         source: HostFunction,
         end: Rc<dyn Fn()>,
         strict_writes: Rc<dyn Fn() -> Option<bool>>,
+        site: bool,
     },
     /// A read-only property that reads the interpreter's own state.
     Script(ScriptItem),
@@ -169,7 +194,9 @@ pub enum ScriptItem {
     Line,
     /// The running frames of the script's code, outermost first, one a line as `name:line`: the
     /// global code is `[global]` and a function without a name `[anonymous]`. At most 64 frames
-    /// are listed, the innermost ones, after a line `…` when some are left out.
+    /// are listed, the innermost ones, after a line `…` when some are left out. A first line
+    /// `[name]` names the running script when the realm has its name
+    /// ([`crate::Realm::set_script_name`]).
     Stack,
 }
 
@@ -186,6 +213,10 @@ struct Reading {
     ancestors: Vec<ObjId>,
     path: Vec<Step>,
     function: Rc<str>,
+    /// Objects of host classes are read as [`crate::host_ref`] gives them, a `File` or a `Folder` as its
+    /// path under [`crate::FILE_REF_KEY`] or [`crate::FOLDER_REF_KEY`], and a plain object that has
+    /// one of those keys is refused.
+    hosted: bool,
 }
 
 impl Reading {
@@ -243,6 +274,7 @@ impl Interp {
                 Ok(Data::String(s.to_rust_string()))
             }
             Value::Object(id) => self.read_object(*id, r),
+            Value::Symbol(_) => Err(self.data_error(r, ErrorType::Type, "is a Symbol, not plain data")),
         }
     }
 
@@ -254,20 +286,44 @@ impl Interp {
         if r.ancestors.len() >= r.limits.depth {
             return Err(self.data_error(r, ErrorType::Range, "is nested too deep"));
         }
+        // A `File` or a `Folder` reads as its path ([`crate::FILE_REF_KEY`], [`crate::FOLDER_REF_KEY`]).
+        if r.hosted
+            && let Some(file) = self.file_ref_of(id)?
+        {
+            let len: usize = match &file {
+                Data::Object(items) => items.iter().map(|(_, v)| if let Data::String(p) = v { p.len() } else { 0 }).sum(),
+                _ => 0,
+            };
+            self.charge_reading(r, len.saturating_add(16))?;
+            return Ok(file);
+        }
         let shape = match &self.object(id)?.class {
+            Class::Host(_) if r.hosted => return self.read_host_ref(id, r),
+            Class::Host(_) => return Err(self.data_error(r, ErrorType::Type, "is an object of a host class, not plain data")),
             Class::Array { length, .. } => Shape::Array(*length),
-            Class::Ordinary => {
+            Class::Ordinary | Class::FsEntry(..) => {
                 let o = self.object(id)?;
                 if o.props.len() > r.limits.entries {
                     return Err(self.data_error(r, ErrorType::Range, "has too many entries"));
                 }
                 Shape::Plain(o.props.iter().filter(|(_, p)| p.enumerable()).map(|(k, p)| (k.clone(), p.clone())).collect())
             }
+            // A host reads plain data without running script, so a proxy, whose traps are script,
+            // is refused, as is any other object that is not plain data.
+            Class::Proxy(_) => return Err(self.data_error(r, ErrorType::Type, "is a proxy, not plain data")),
             other => {
                 let what = format!("is a {}, not plain data", other.name());
                 return Err(self.data_error(r, ErrorType::Type, &what));
             }
         };
+        // Each Symbol key the scan may visit takes a unit of fuel first.
+        let syms = self.object(id)?.syms.as_ref().map_or(0, |m| m.len());
+        if syms > 0 {
+            crate::regexp_vm::use_fuel_n(self, syms as u64)?;
+        }
+        if self.object(id)?.syms.as_ref().is_some_and(|m| m.iter().any(|(_, p)| p.enumerable())) {
+            return Err(self.data_error(r, ErrorType::Type, "has a Symbol-keyed property, not plain data"));
+        }
         r.ancestors.push(id);
         let out = match shape {
             Shape::Array(length) => self.read_array(id, length, r),
@@ -275,6 +331,16 @@ impl Interp {
         };
         r.ancestors.pop();
         out
+    }
+
+    /// The [`crate::host_ref`] of the object of a host class `id`, its key, class name and handle
+    /// charged to `r` as the plain data they are before they are copied.
+    fn read_host_ref(&mut self, id: ObjId, r: &mut Reading) -> JsResult<Data> {
+        let Some((name, len)) = self.host_ref_size(id)? else { return Err(Abrupt::Internal("host object without a class".into())) };
+        self.charge_entries(r, len.saturating_add(2))?;
+        let key = crate::HOST_REF_KEY.len().saturating_mul(3).saturating_add(8);
+        self.charge_reading(r, key.saturating_add(name.saturating_mul(3)).saturating_add(2))?;
+        self.host_ref_of(id)?.ok_or_else(|| Abrupt::Internal("host object without a class".into()))
     }
 
     fn read_array(&mut self, id: ObjId, length: u32, r: &mut Reading) -> JsResult<Data> {
@@ -302,6 +368,9 @@ impl Interp {
             self.use_fuel()?;
             self.charge_reading(r, k.len().saturating_mul(3).saturating_add(8))?;
             let name = String::from_utf16_lossy(&k);
+            if r.hosted && (name == crate::HOST_REF_KEY || name == crate::FILE_REF_KEY || name == crate::FOLDER_REF_KEY) {
+                return Err(self.data_error(r, ErrorType::Type, "is not plain data"));
+            }
             r.path.push(Step::Name(k));
             let item = match prop {
                 // A property holding `undefined` reads as one left out.
@@ -323,6 +392,14 @@ impl Interp {
         if depth > self.data_limits.depth {
             return Err(self.throw(ErrorType::Range, "a host value is nested too deep"));
         }
+        // A host member's `File` or `Folder` ([`crate::file_ref`], [`crate::folder_ref`]).
+        if self.write_hosted
+            && let Data::Object(items) = &d
+            && let [(k, Data::String(path))] = items.as_slice()
+            && (k == crate::FILE_REF_KEY || k == crate::FOLDER_REF_KEY)
+        {
+            return self.write_fs_ref(path, k == crate::FOLDER_REF_KEY);
+        }
         Ok(match d {
             Data::Undefined => Value::Undefined,
             Data::Null => Value::Null,
@@ -336,6 +413,9 @@ impl Interp {
             }
             Data::Array(items) => {
                 self.write_container(items.into_iter().enumerate().map(|(i, d)| (Slot::Index(i), d)).collect(), true, depth, frozen)?
+            }
+            Data::Object(items) if self.write_hosted && matches!(items.as_slice(), [(k, _)] if k == crate::HOST_REF_KEY) => {
+                self.write_host_ref(&Data::Object(items))?
             }
             Data::Object(items) => self.write_container(items.into_iter().map(|(k, d)| (Slot::Name(k), d)).collect(), false, depth, frozen)?,
         })
@@ -376,26 +456,168 @@ impl Interp {
 
     /// Calls host function `f`: reads its arguments as `how` says, runs it, and gives its result to
     /// the script.
-    pub(crate) fn call_data(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, args: &[Value], how: &ArgRead) -> JsResult<Value> {
+    pub(crate) fn call_data(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, this: &Value, args: &[Value], how: &ArgRead) -> JsResult<Value> {
+        // The receiver and the arguments may be held only here (an `apply` of an array-like): they
+        // stay rooted while the files sync, the host runs and the assigned File is kept.
+        let mark = self.temp_roots.len();
+        self.temp_roots.push(this.clone());
+        self.temp_roots.extend(args.iter().cloned());
+        let r = self.call_data_rooted(f, name, this, args, how);
+        self.temp_roots.truncate(mark);
+        r
+    }
+
+    fn call_data_rooted(&mut self, f: &crate::heap::DataFn, name: &Rc<str>, this: &Value, args: &[Value], how: &ArgRead) -> JsResult<Value> {
+        if how.hosted() {
+            self.sync_host_files()?;
+        }
         let data = match how {
             ArgRead::Site => site_data(self.call_site()),
-            _ => self.read_args(name, args, how)?,
+            how if how.hosted() => self.read_args(name, Some(this), args, how)?,
+            _ => self.read_args(name, None, args, how)?,
         };
-        // Only the script's own code, in a run that can pause, can wait for a result.
-        let can_wait = self.in_slice && self.reentry == 0;
+        // Only the script's own code, in a run that can pause, can wait for a result, and a host
+        // class's constructor called with `new` cannot.
+        let can_wait = self.in_slice && self.reentry == 0 && !self.constructing;
         self.can_wait.set(can_wait);
         let result = f(data);
         self.can_wait.set(false);
+        if result.is_ok()
+            && let Some(id) = this.as_object()
+        {
+            if matches!(how, ArgRead::HostedFileSet) {
+                let file = args.first().cloned().unwrap_or(Value::Undefined);
+                self.keep_host_file(id, name.clone(), file)?;
+            } else if matches!(how, ArgRead::HostedFileGet)
+                && let Class::Host(h) = &self.object(id)?.class
+                && let Some((_, file, kept)) = h.files.iter().find(|(n, _, _)| n == name)
+                && let Ok(d) = &result
+            {
+                // The assigned File keeps its identity while the getter still names its file;
+                // otherwise the host changed the property, and the getter's value is given.
+                let (file, kept, d) = (file.clone(), kept.clone(), d.clone());
+                let (same, got) = self.names_file(d, &kept)?;
+                if same {
+                    return Ok(file);
+                }
+                self.keep_host_file(id, name.clone(), Value::Undefined)?;
+                return match got {
+                    Some(got) => Ok(got),
+                    None => Ok(Value::Undefined),
+                };
+            }
+        }
         match result {
+            Ok(d) if how.hosted() => self.write_hosted(d),
             Ok(d) => self.write_data(d, 0, matches!(how, ArgRead::Frozen)),
             Err(HostError::Wait) if can_wait => {
                 self.waiting = true;
+                self.waiting_hosted = how.hosted();
                 self.pause.set(true);
                 Ok(Value::Undefined)
             }
             Err(HostError::Wait) => Err(Abrupt::Internal(format!("{name} waited for its result where the run cannot pause"))),
             Err(e) => Err(self.host_error(e)?),
         }
+    }
+
+    fn keep_host_file(&mut self, id: ObjId, name: Rc<str>, file: Value) -> JsResult<()> {
+        let path = match file.as_object() {
+            Some(file) => crate::file_classes::file_path(self, file)?,
+            None => None,
+        };
+        let Class::Host(h) = &self.object(id)?.class else { return Ok(()) };
+        let before = h.files.iter().find(|(n, _, _)| n == &name).map_or(0, |(n, _, p)| PROP_BYTES + n.len() + p.len());
+        let after = path.as_ref().map_or(0, |p| PROP_BYTES + name.len() + p.len());
+        if after > before {
+            self.reserve_heap(after - before)?;
+        }
+        self.heap.bytes = self.heap.bytes.saturating_sub(before).saturating_add(after);
+        if let Class::Host(h) = &mut self.object_mut(id)?.class {
+            h.files.retain(|(n, _, _)| n != &name);
+            if let Some(path) = path {
+                h.files.push((name, file, path));
+            }
+        }
+        if after > 0 && !self.host_file_objects.contains(&id) {
+            self.host_file_objects.push(id);
+        } else if after == 0 && matches!(&self.object(id)?.class, Class::Host(h) if h.files.is_empty()) {
+            self.host_file_objects.retain(|&kept| kept != id);
+        }
+        Ok(())
+    }
+
+    /// Whether the host's value `d` is a File for `path`, compared as the File the script receives
+    /// for it; with the File made to compare it, when one was made.
+    fn names_file(&mut self, d: Data, path: &str) -> JsResult<(bool, Option<Value>)> {
+        if crate::file_ref_path(&d) == Some(path) {
+            return Ok((true, None));
+        }
+        let got = self.write_hosted(d)?;
+        let same = match got.as_object() {
+            Some(g) => crate::file_classes::file_path(self, g)?.as_deref() == Some(path),
+            None => false,
+        };
+        Ok((same, Some(got)))
+    }
+
+    pub(crate) fn sync_host_files(&mut self) -> JsResult<()> {
+        let mut updates = Vec::new();
+        let mut untracked = Vec::new();
+        for id in self.host_file_objects.clone() {
+            self.use_fuel()?;
+            let Some(object) = self.heap.object(id) else { continue };
+            let Class::Host(h) = &object.class else { continue };
+            let class = h.class;
+            for (name, file, previous) in &h.files {
+                let Some(file_id) = file.as_object() else { continue };
+                match crate::file_classes::file_path(self, file_id)? {
+                    // An object that is no longer a File (its prototype changed) is not tracked
+                    // any more, and the host keeps the path it has.
+                    None => untracked.push((id, name.clone())),
+                    Some(path) if path != *previous => {
+                        if let Some((get, set)) = self.file_accessors(class, name) {
+                            updates.push((id, name.clone(), file.clone(), previous.clone(), get, set));
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        for (id, name) in untracked {
+            self.keep_host_file(id, name, Value::Undefined)?;
+        }
+        for (id, name, file, previous, get, set) in updates {
+            self.use_fuel()?;
+            // A property the host changed since the assignment no longer holds this File: it is
+            // not tracked any more, and the host's value stays.
+            let this = self.read_args(&name, Some(&Value::Object(id)), &[], &ArgRead::Hosted)?;
+            let same = match get(this) {
+                Ok(d) => self.names_file(d, &previous).map(|(same, _)| same),
+                Err(error) => Err(self.host_error(error).unwrap_or_else(|e| e)),
+            };
+            match same {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.keep_host_file(id, name, Value::Undefined)?;
+                    continue;
+                }
+                Err(e) => {
+                    // A getter that fails stops tracking too, so the error is thrown once.
+                    self.keep_host_file(id, name, Value::Undefined)?;
+                    return Err(e);
+                }
+            }
+            let data = self.read_args(&name, Some(&Value::Object(id)), std::slice::from_ref(&file), &ArgRead::Hosted)?;
+            if let Err(error) = set(data) {
+                // The host refused the new path: the File is no longer tracked, so the error is
+                // thrown once and a later assignment can replace it.
+                self.keep_host_file(id, name, Value::Undefined)?;
+                return Err(self.host_error(error)?);
+            }
+            self.keep_host_file(id, name, file)?;
+        }
+        Ok(())
     }
 
     /// Where the innermost frame of the script's code is: its source's tag and the line and column
@@ -414,7 +636,8 @@ impl Interp {
     /// source it gives as global code, as an indirect `eval` does, giving that code's completion
     /// value. A result that is not a string is given to the script as it is. `end` is called once
     /// the source has run, normally or not. `strict_writes` gives the source's
-    /// [`crate::bytecode::Source::strict_writes`], or `None` for the calling code's.
+    /// [`crate::bytecode::Source::strict_writes`], or `None` for the calling code's. With `site`,
+    /// `f` is given the calling code's [`CallSite`] before the arguments.
     pub(crate) fn call_evaluator(
         &mut self,
         f: &crate::heap::DataFn,
@@ -422,8 +645,13 @@ impl Interp {
         strict_writes: &Rc<dyn Fn() -> Option<bool>>,
         name: &Rc<str>,
         args: &[Value],
+        site: bool,
     ) -> JsResult<Value> {
-        let data = self.read_args(name, args, &ArgRead::Data)?;
+        let caller = site.then(|| self.call_site());
+        let mut data = self.read_args(name, None, args, &ArgRead::Data)?;
+        if let Some(caller) = caller {
+            data.splice(0..0, site_data(caller));
+        }
         let source = match f(data) {
             Ok(Data::String(source)) => source,
             Ok(d) => return self.write_data(d, 0, false),
@@ -447,7 +675,12 @@ impl Interp {
                 Ok(units) => self.prepare_source(units.len().saturating_sub(floor)),
                 Err(_) => Ok(()),
             };
-            rest.map(|()| units.and_then(|units| self.compile_source_writes(&units, false, writes, crate::bytecode::CodeKind::Eval)))
+            rest.map(|()| {
+                units.and_then(|units| {
+                    self.observe_code(&units);
+                    self.compile_source_writes(&units, false, writes, crate::bytecode::CodeKind::Eval)
+                })
+            })
         });
         let code = code.and_then(|c| c);
         self.source_tag = tag;
@@ -460,24 +693,50 @@ impl Interp {
         r
     }
 
-    /// The arguments of host function `name` as [`Data`], read as `how` says.
-    fn read_args(&mut self, name: &Rc<str>, args: &[Value], how: &ArgRead) -> JsResult<Vec<Data>> {
-        let mut reading = Reading { limits: self.data_limits, bytes: 0, entries: 0, ancestors: Vec::new(), path: Vec::new(), function: name.clone() };
+    /// The arguments of host function `name` as [`Data`], read as `how` says. With `this`, the
+    /// first is the object `this` stands for, or `undefined` when it is not an object of a host
+    /// class, charged to the same limits as the arguments.
+    fn read_args(&mut self, name: &Rc<str>, this: Option<&Value>, args: &[Value], how: &ArgRead) -> JsResult<Vec<Data>> {
+        let mut reading = Reading {
+            limits: match how {
+                ArgRead::DataWithin(limits) => *limits,
+                _ => self.data_limits,
+            },
+            bytes: 0,
+            entries: 0,
+            ancestors: Vec::new(),
+            path: Vec::new(),
+            function: name.clone(),
+            hosted: how.hosted(),
+        };
         let args = match how {
             ArgRead::Each(list) => args.get(..list.len().min(args.len())).unwrap_or(args),
             _ => args,
         };
-        let mut data = Vec::with_capacity(args.len());
+        let mut data = Vec::with_capacity(args.len() + 1);
+        if let Some(this) = this {
+            let this = match this {
+                Value::Object(o) if self.host_ref_size(*o)?.is_some() => self.read_host_ref(*o, &mut reading)?,
+                _ => Data::Undefined,
+            };
+            data.push(this);
+        }
         // A conversion can run the script's own `toString`, which may collect garbage.
         let mark = self.temp_roots.len();
-        if !matches!(how, ArgRead::Data | ArgRead::Frozen) {
+        if !matches!(how, ArgRead::Data | ArgRead::DataWithin(_) | ArgRead::Frozen) && !how.hosted() {
             self.temp_roots.extend(args.iter().cloned());
         }
         let mut read = Ok(());
         for (i, a) in args.iter().enumerate() {
             reading.path.push(Step::Index(u32::try_from(i).unwrap_or(u32::MAX)));
             let d = match how {
-                ArgRead::Data | ArgRead::Frozen | ArgRead::Site => self.read_data(a, &mut reading),
+                ArgRead::Data
+                | ArgRead::DataWithin(_)
+                | ArgRead::Frozen
+                | ArgRead::Site
+                | ArgRead::Hosted
+                | ArgRead::HostedFileGet
+                | ArgRead::HostedFileSet => self.read_data(a, &mut reading),
                 ArgRead::Text => self.read_text(a, &mut reading),
                 ArgRead::Each(list) => match list.get(i) {
                     Some(Arg::TextOrUndefined) if matches!(a, Value::Undefined) => Ok(Data::Undefined),
@@ -499,10 +758,33 @@ impl Interp {
         Ok(data)
     }
 
+    pub(crate) fn read_index_args(&mut self, id: ObjId, key: Data, probe: bool) -> JsResult<Vec<Data>> {
+        let mut reading = Reading {
+            limits: self.data_limits,
+            bytes: 0,
+            entries: 0,
+            ancestors: Vec::new(),
+            path: Vec::new(),
+            function: Rc::from("host indexer"),
+            hosted: true,
+        };
+        let receiver = self.read_host_ref(id, &mut reading)?;
+        match &key {
+            Data::String(s) => self.charge_reading(&mut reading, s.encode_utf16().count().saturating_mul(3).saturating_add(2))?,
+            Data::Number(_) => {}
+            _ => return Err(Abrupt::Internal("a host indexer key is not a number or string".into())),
+        }
+        let mut args = vec![receiver, key];
+        if probe {
+            args.push(Data::Bool(true));
+        }
+        Ok(args)
+    }
+
     /// What host error `e` throws, or the limit it ends the run with. A function that waits
     /// ([`HostError::Wait`]) where its caller does not handle the wait ends the run with an internal
     /// error.
-    fn host_error(&mut self, e: HostError) -> JsResult<Abrupt> {
+    pub(crate) fn host_error(&mut self, e: HostError) -> JsResult<Abrupt> {
         match e {
             HostError::Wait => Ok(Abrupt::Internal("a host function waited for its result where the run cannot pause".into())),
             HostError::Abort(message) => {
@@ -523,7 +805,14 @@ impl Interp {
 
     /// `v` as the string `String(v)` gives, within the limits of a crossing.
     fn read_text(&mut self, v: &Value, r: &mut Reading) -> JsResult<Data> {
-        let s = self.to_str(v)?;
+        let s = match v {
+            // `String(symbol)` gives `Symbol(description)` (ECMA-262 11th edition, section 21.1.1.1).
+            Value::Symbol(k) => match self.descriptive_string(k)? {
+                Value::String(s) => s,
+                _ => return Err(Abrupt::Internal("a Symbol's descriptive string is not a string".into())),
+            },
+            _ => self.to_str(v)?,
+        };
         self.charge_reading(r, s.len().saturating_mul(3).saturating_add(2))?;
         Ok(Data::String(s.to_rust_string()))
     }
@@ -577,20 +866,23 @@ impl Interp {
             },
             HostItem::Object(items) => Prop::Data { value: Value::Object(self.host_object(&full, items)?), flags: ENUMERABLE },
             HostItem::Function(f) => Prop::Data { value: Value::Object(self.host_function(f, &full, ArgRead::Data)), flags: ENUMERABLE },
+            HostItem::FunctionWithLimits { limits, function } => {
+                Prop::Data { value: Value::Object(self.host_function(function, &full, ArgRead::DataWithin(limits))), flags: ENUMERABLE }
+            }
             HostItem::TextFunction(f) => Prop::Data { value: Value::Object(self.host_function(f, &full, ArgRead::Text)), flags: ENUMERABLE },
             HostItem::Converted(list, f) => {
                 Prop::Data { value: Value::Object(self.host_function(f, &full, ArgRead::Each(list.into()))), flags: ENUMERABLE }
             }
-            HostItem::Evaluator { source, end, strict_writes } => {
+            HostItem::Evaluator { source, end, strict_writes, site } => {
                 let proto = self.intrinsics.function_proto;
-                let func = Func::Eval { f: source, end, strict_writes, name: full.into() };
+                let func = Func::Eval { f: source, end, strict_writes, name: full.into(), site };
                 let f = self.heap.alloc_object(Object::new(Class::Function(func), Some(proto)));
                 Prop::Data { value: Value::Object(f), flags: ENUMERABLE }
             }
             HostItem::Script(item) => match crate::builtins::extensions::getter(item) {
                 None => Prop::Data { value: Value::Object(self.global), flags: ENUMERABLE },
                 Some((name, f)) => {
-                    let get = crate::builtins::native(self, name, f, 0, crate::heap::NativeKind::Plain, false)?;
+                    let get = crate::builtins::accessor_native(self, "get ", name, f, 0)?;
                     Prop::Accessor { get: Some(get), set: None, flags: ENUMERABLE }
                 }
             },
@@ -630,4 +922,31 @@ fn read_site(data: &[Data]) -> CallSite {
         _ => missing,
     };
     CallSite { source: at(0, crate::UNKNOWN_SOURCE), line: at(1, 0), column: at(2, 0) }
+}
+
+#[cfg(test)]
+mod argument_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_binding_argument_budget_does_not_change_other_crossings() {
+        let mut realm = crate::Realm::with_options(crate::Options::default(), crate::Limits::default());
+        let function: HostFunction = Rc::new(|_| Ok(Data::Bool(true)));
+        realm
+            .define_host_object(
+                "h",
+                vec![
+                    ("normal".into(), HostItem::Function(function.clone())),
+                    ("wide".into(), HostItem::FunctionWithLimits { limits: DataLimits { bytes: 64, ..DataLimits::default() }, function }),
+                ],
+            )
+            .unwrap();
+        realm.set_data_limits(DataLimits { bytes: 16, ..DataLimits::default() });
+        assert_eq!(realm.run("h.wide('abcdefgh')").unwrap(), crate::JsValue::Bool(true));
+        assert_eq!(realm.run("try { h.normal('abcdefgh'); false } catch (e) { e instanceof RangeError }").unwrap(), crate::JsValue::Bool(true));
+        assert_eq!(
+            realm.run("try { h.wide('abcdefghijklmnopqrstuvwxyz'); false } catch (e) { e instanceof RangeError }").unwrap(),
+            crate::JsValue::Bool(true)
+        );
+    }
 }

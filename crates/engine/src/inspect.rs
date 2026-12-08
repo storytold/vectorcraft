@@ -1,13 +1,18 @@
 //! Agent-friendly document summaries and view-models for panels.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 
-pub(crate) fn rect_json(r: Option<vectorcraft_geom::Rect>) -> Value {
+/// The new-art paint state before the running preview, or its current value without a preview.
+pub fn new_art_paint_before_preview(s: &Session) -> &vectorcraft_tools::PaintDefaults {
+    s.active().and_then(|st| st.interaction.as_ref()).map_or(&s.paint, |it| &it.paint)
+}
+
+pub(crate) fn rect_json(r: Option<craft_geom::Rect>) -> Value {
     match r {
         Some(r) => json!({ "x": r.x0, "y": r.y0, "width": r.width(), "height": r.height() }),
         None => Value::Null,
@@ -308,6 +313,8 @@ fn document_base(s: &Session) -> Value {
         "key": st.selection.key.map(|k| k.0),
         // The ruler guide that is the key instead (`select.key {guide}`): an index into `guide.list`.
         "keyGuide": st.selection.key_guide.and_then(|id| crate::cmd::guide_indexes(d, &[id]).first().copied()),
+        // The anchor point that is the key instead (`select.key {id, anchor}`): {id, anchor}.
+        "keyAnchor": st.selection.key_anchor.map(|(id, (si, ai))| json!({"id": id.0, "anchor": [si, ai]})),
         "history": st.history.undo.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "redo": st.history.redo.iter().rev().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "objects": d.node_count(),

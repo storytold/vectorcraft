@@ -16,8 +16,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point};
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::{Affine, PathData, Point};
 
 use crate::blend::Spine;
 use crate::symbols::SymbolBoxes;
@@ -234,8 +234,14 @@ pub fn is_objects_on_path(n: &Node) -> bool {
 /// The path of `n` if it is a path object an Objects on Path group can attach objects to: a path
 /// (not a guide) whose first subpath has a length ([`path_length`]).
 pub fn attachable_path(n: &Node) -> Option<&PathData> {
+    attachable(n).map(|(path, _)| path)
+}
+
+/// [`attachable_path`] with the path measured ([`Measured`]), from the one flattening that checks
+/// its length.
+pub fn attachable(n: &Node) -> Option<(&PathData, Measured)> {
     match &n.kind {
-        NodeKind::Path { path, guide: false, .. } if path_length(path).is_some() => Some(path),
+        NodeKind::Path { path, guide: false, .. } => Some((path, Measured::new(path)?)),
         _ => None,
     }
 }
@@ -301,19 +307,50 @@ pub fn path_length(path: &PathData) -> Option<(f64, bool)> {
 
 /// A path's first subpath flattened ([`Spine`]), with its length and whether it is closed, so that
 /// one flattening serves both measuring the path and finding points along it.
-struct Measured {
+pub struct Measured {
     spine: Spine,
     len: f64,
     closed: bool,
 }
 
+impl std::fmt::Debug for Measured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Measured").field("len", &self.len).field("closed", &self.closed).finish_non_exhaustive()
+    }
+}
+
 impl Measured {
     /// `None` for a path without length, or with a length too large to be finite.
-    fn new(path: &PathData) -> Option<Self> {
+    pub fn new(path: &PathData) -> Option<Self> {
         let spine = Spine::new(path)?;
         let len = spine.length();
         let closed = path.subpaths.first().is_some_and(|s| s.closed);
         (len.is_finite() && len > 1e-9).then_some(Self { spine, len, closed })
+    }
+    /// The flattened first subpath, to measure along.
+    pub fn spine(&self) -> &Spine {
+        &self.spine
+    }
+    /// The length of the first subpath (points), as [`path_length`] gives it.
+    pub fn length(&self) -> f64 {
+        self.len
+    }
+    /// Is the first subpath closed?
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+    /// [`stops`] on this path.
+    pub fn stops(&self, n: usize, spacing: Option<f64>, start: f64) -> Vec<(Point, f64)> {
+        let (start, gap) = layout(self.len, self.closed, n, spacing, start);
+        (0..n).map(|i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i))).collect()
+    }
+    /// [`stop`] on this path: `None` for an `i` of `n` or more.
+    pub fn stop(&self, n: usize, spacing: Option<f64>, start: f64, i: usize) -> Option<(Point, f64)> {
+        if i >= n {
+            return None;
+        }
+        let (start, gap) = layout(self.len, self.closed, n, spacing, start);
+        Some(self.spine.at_length(nth_length(self.len, self.closed, start, gap, i)))
     }
 }
 
@@ -359,9 +396,7 @@ fn wrap(s: f64, len: f64) -> f64 {
 /// (radians, as `atan2` gives in the document's axes). They go along it as [`layout`] spaces them
 /// for Space `spacing` (`None`: Auto) from `start`. `None` for a path without length.
 pub fn stops(path: &PathData, n: usize, spacing: Option<f64>, start: f64) -> Option<Vec<(Point, f64)>> {
-    let Measured { spine, len, closed } = Measured::new(path)?;
-    let (start, gap) = layout(len, closed, n, spacing, start);
-    Some((0..n).map(|i| spine.at_length(nth_length(len, closed, start, gap, i))).collect())
+    Some(Measured::new(path)?.stops(n, spacing, start))
 }
 
 /// Where object `i` of `n` attaches along `path`, as [`stops`] places it, without the others.
@@ -370,9 +405,7 @@ pub fn stop(path: &PathData, n: usize, spacing: Option<f64>, start: f64, i: usiz
     if i >= n {
         return None;
     }
-    let Measured { spine, len, closed } = Measured::new(path)?;
-    let (start, gap) = layout(len, closed, n, spacing, start);
-    Some(spine.at_length(nth_length(len, closed, start, gap, i)))
+    Measured::new(path)?.stop(n, spacing, start, i)
 }
 
 /// The distance along a path of length `len` (closed or not) to object `i`, from `start` and
@@ -398,7 +431,7 @@ fn placed_frame(n: &Node, symbols: &SymbolBoxes, m: &Member, pivot: u8, at: Poin
     }
     let mut local = n.clone();
     local.transform(m.frame.inverse(), false);
-    let q = vectorcraft_geom::reference_point(local.geometric_bounds_with(symbols)?, usize::from(pivot.min(8)));
+    let q = craft_geom::reference_point(local.geometric_bounds_with(symbols)?, usize::from(pivot.min(8)));
     let [a0, a1, a2, a3, _, _] = m.frame.as_coeffs();
     let shape = Affine::rotate(-m.angle) * Affine::new([a0, a1, a2, a3, 0.0, 0.0]);
     Some(Affine::translate(at.to_vec2()) * Affine::rotate(angle) * shape * Affine::translate(-q.to_vec2()))
@@ -461,7 +494,7 @@ pub fn place(g: &mut Node, symbols: &SymbolBoxes) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::{Rect, shapes};
 
     fn rect(id: u64, r: Rect) -> Node {
         Node::path(NodeId(id), shapes::rectangle(r), Default::default())
@@ -599,7 +632,7 @@ mod tests {
     fn a_stretch_keeps_the_first_and_last_objects_where_it_takes_them() {
         // 100 pt to the right, then 100 pt down; twice as wide, the first part is 200 pt long.
         let points = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
-        let corner = PathData::single(vectorcraft_geom::SubPath::polyline(&points, false));
+        let corner = PathData::single(craft_geom::SubPath::polyline(&points, false));
         let stretch = Affine::scale_non_uniform(2.0, 1.0);
         let wide = corner.transformed(stretch);
         let (a, b) = (rect(2, Rect::new(0.0, 0.0, 10.0, 10.0)), rect(3, Rect::new(20.0, 0.0, 30.0, 10.0)));
@@ -655,7 +688,7 @@ mod tests {
     fn length_near_measures_along_the_path_and_past_its_ends() {
         // An L: 400 pt to the right, then 300 pt up.
         let points = [Point::new(0.0, 300.0), Point::new(400.0, 300.0), Point::new(400.0, 0.0)];
-        let l = PathData::single(vectorcraft_geom::SubPath::polyline(&points, false));
+        let l = PathData::single(craft_geom::SubPath::polyline(&points, false));
         let spine = Spine::new(&l).unwrap();
         assert!((spine.length_near(Point::new(300.0, 320.0), None) - 300.0).abs() < 1e-9);
         assert!((spine.length_near(Point::new(420.0, 100.0), None) - 600.0).abs() < 1e-9);
@@ -664,7 +697,7 @@ mod tests {
         // A path that turns back near its start: beyond its end, the pointer is nearer the first
         // segment than the last one, but on the line of the last one.
         let hook = [Point::new(0.0, 0.0), Point::new(200.0, 0.0), Point::new(200.0, 10.0), Point::new(100.0, 10.0)];
-        let hook = Spine::new(&PathData::single(vectorcraft_geom::SubPath::polyline(&hook, false))).unwrap();
+        let hook = Spine::new(&PathData::single(craft_geom::SubPath::polyline(&hook, false))).unwrap();
         assert!((hook.length_near(Point::new(80.0, 10.0), None) - 330.0).abs() < 1e-9);
         assert!((hook.length_near(Point::new(50.0, 10.0), None) - 360.0).abs() < 1e-9);
         let closed = Spine::new(&shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))).unwrap();
@@ -675,7 +708,7 @@ mod tests {
     fn length_near_a_point_followed_stays_on_that_part_of_the_path() {
         // A narrow U, open on the left: its ends are 20 pt apart, 620 pt from each other along it.
         let u = [Point::new(0.0, 0.0), Point::new(300.0, 0.0), Point::new(300.0, 20.0), Point::new(0.0, 20.0)];
-        let u = Spine::new(&PathData::single(vectorcraft_geom::SubPath::polyline(&u, false))).unwrap();
+        let u = Spine::new(&PathData::single(craft_geom::SubPath::polyline(&u, false))).unwrap();
         assert!((u.length_near(Point::new(-26.0, 20.0), None) - 646.0).abs() < 1e-9, "beyond the end");
         // Nearer the first segment's line, the pointer stays beyond the end it was following.
         assert!((u.length_near(Point::new(-26.0, 8.0), None) + 26.0).abs() < 1e-9);

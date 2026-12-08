@@ -25,6 +25,8 @@ pub struct PaintDefaults {
     pub blend: vectorcraft_color::BlendMode,
     /// The graphic style the template came from (by name): new art is linked to it.
     pub style: Option<String>,
+    /// The document `style` is in (its session id): new art in another document is not linked.
+    pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
@@ -41,6 +43,7 @@ impl Default for PaintDefaults {
             opacity: 1.0,
             blend: Default::default(),
             style: None,
+            style_doc: None,
             inherited: false,
         }
     }
@@ -164,6 +167,17 @@ pub enum PixelOp {
     Scaling,
 }
 
+/// The isolated group, layer or object in isolation mode, of `isolation` (the document's isolated
+/// node). Pattern editing mode, opacity mask editing and symbol editing mode isolate their own
+/// layer, which does not count here; an object isolated inside them counts.
+pub fn ordinary_isolation(doc: &Document, isolation: Option<NodeId>) -> Option<NodeId> {
+    isolation.filter(|l| {
+        !doc.pattern_edit.as_ref().is_some_and(|e| e.layer == *l)
+            && !doc.mask_edit.as_ref().is_some_and(|e| e.layer == *l)
+            && !doc.symbol_edit.as_ref().is_some_and(|e| e.layer == *l)
+    })
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
@@ -198,9 +212,11 @@ pub struct ToolContext<'a> {
     /// [`Self::snap_tolerance`].
     pub snap_to_point: bool,
     /// View → Snapping → Snap to Tangent: with Smart Guides on, a line drawn
-    /// from an anchor lands where it touches a nearby curve.
+    /// from an anchor lands where it touches a nearby curve, and a Line Segment
+    /// drag from one convex curved path to another lands on their common tangent.
     pub snap_tangent: bool,
-    /// View → Snapping → Snap to Perpendicular: likewise where it meets a nearby segment square.
+    /// View → Snapping → Snap to Perpendicular: with Smart Guides on, a line drawn from an anchor
+    /// lands where it meets a nearby segment square.
     pub snap_perpendicular: bool,
     /// View → Snap to Glyph: drawn points snap to live-text glyph bounds, and on a single line of type
     /// to its baseline, x-height, character widths and glyph anchor points (with Smart Guides).
@@ -209,10 +225,22 @@ pub struct ToolContext<'a> {
     pub glyph_snap: GlyphSnap,
     /// View → Show Corner Widget: paths show draggable Live Corners widgets in their corners.
     pub corner_widgets: bool,
+    /// The Control bar's Show Shape Widgets: selected live shapes show their corner, pie and side
+    /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
+    /// [`Self::corner_widgets`] alone.
+    pub shape_widgets: bool,
     /// Which paint proxy is in front (true = Fill): the one the Gradient tool edits.
     pub fill_active: bool,
-    /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator.
+    /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator. For
+    /// an Eyedropper pick armed for a stop of the gradient a tool paints with, only a stop still
+    /// selected on that gradient.
     pub gradient_stop: Option<usize>,
+    /// Is [`Self::paint`]'s paint behind the proxy in front ([`Self::fill_active`]) the color the
+    /// active tool, or the tool an armed one-shot pick returns to, paints with (the Live Paint
+    /// Bucket's fill and stroke, the Shape Builder's fill), or was the pick armed for a stop of
+    /// that tool's paint? A pick armed for such a stop then ends once [`Self::gradient_stop`] no
+    /// longer names it, also after the stop was cleared or the other proxy came to the front.
+    pub tool_paints: bool,
     /// The Appearance panel's active fill/stroke (paint-order index into the first selected
     /// object's stack); paint tools show and edit that item.
     pub appearance_item: Option<usize>,
@@ -228,6 +256,8 @@ pub struct ToolContext<'a> {
     pub raster_sample: u32,
     /// General → Use Preview Bounds: the bounding box measures visual bounds (strokes included).
     pub preview_bounds: bool,
+    /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
+    pub scale_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
@@ -261,16 +291,27 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
+    /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
+    /// starting a marquee.
+    pub unfilled_interiors: bool,
     /// Type → Type Object Selection by Path Only: type is picked on its type path only (point
     /// type's baseline, area type's frame, type on a path's path), not anywhere in its bounds.
     pub type_path_only: bool,
     /// General → Double Click To Isolate: a double-click on a group with the Selection tool
     /// isolates it.
     pub double_click_isolate: bool,
-    /// Selection & Anchor Display → Command Click to Select Objects Behind: Cmd/Ctrl-click with the
-    /// Selection tool selects the object under the selected one, the next click the one under
-    /// that.
+    /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
+    /// Selection adds an anchor there.
+    pub double_click_adds_anchor: bool,
+    /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
+    /// with the Selection tool has armed it ([`Self::behind_armed`]), a Cmd/Ctrl-click selects the
+    /// object under the selected one, the next click the one under that.
     pub select_behind: bool,
+    /// A Cmd/Ctrl press with the Selection tool came before, and Cmd/Ctrl has been held since: the
+    /// next Cmd/Ctrl-click over the selection selects behind ([`Self::select_behind`]). The first
+    /// press is lent to Direct Selection or Group Selection.
+    pub behind_armed: bool,
     /// Selection & Anchor Display → Highlight anchors on mouse over: Direct Selection marks the
     /// anchor under the pointer.
     pub highlight_anchors: bool,
@@ -329,12 +370,18 @@ pub struct ToolContext<'a> {
     pub screen: Option<ScreenFrame>,
     /// Where the Plane Switching Widget sits (Perspective Grid Options); None while it's hidden.
     pub plane_widget: Option<distort::perspective::widget::WidgetCorner>,
+    /// What Automatic Plane Positioning takes a point from (Perspective Grid Options).
+    pub plane_targets: distort::perspective::widget::PlaneTargets,
     /// General › Use Precise Cursors, or Caps Lock while it is on: the drawing tools' pointers are
     /// crosshairs ([`crate::Cursor::precise`]), and the Blob Brush and the Eraser show no tip outline.
     pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
-    pub global_edit: &'a [(NodeId, vectorcraft_geom::Affine)],
+    pub global_edit: &'a [(NodeId, craft_geom::Affine)],
+    /// While an interaction is in progress: the document as it was when the interaction began,
+    /// which each preview of the interaction replaces the document with before it applies. None
+    /// outside an interaction.
+    pub interaction_doc: Option<&'a Document>,
 }
 
 impl ToolContext<'_> {
@@ -369,11 +416,12 @@ impl ToolContext<'_> {
     pub fn star_radii_label(&self, outer: f64, inner: f64) -> String {
         format!("R1: {}\nR2: {}", self.len(outer), self.len(inner))
     }
-    /// The move an arrow key nudges by: General › Keyboard Increment (ten times with Shift),
-    /// along General › Constrain Angle's axes; `None` for other keys.
+    /// The move an arrow key nudges by: General › Keyboard Increment, ten times with Shift and a
+    /// tenth with Ctrl/Cmd ([`nudge_step`]), along General › Constrain Angle's axes; `None` for
+    /// other keys.
     pub fn arrow_nudge(&self, key: crate::ToolKey, mods: crate::Mods) -> Option<Vec2> {
         use crate::ToolKey;
-        let step = self.keyboard_increment * if mods.shift { 10.0 } else { 1.0 };
+        let step = nudge_step(self.keyboard_increment, mods.shift, mods.cmd);
         let d = match key {
             ToolKey::Left => Point::new(-step, 0.0),
             ToolKey::Right => Point::new(step, 0.0),
@@ -381,7 +429,7 @@ impl ToolContext<'_> {
             ToolKey::Down => Point::new(0.0, step),
             _ => return None,
         };
-        Some(vectorcraft_geom::constrain_axes(self.constrain_angle).map_or(d, |axes| axes * d).to_vec2())
+        Some(craft_geom::constrain_axes(self.constrain_angle).map_or(d, |axes| axes * d).to_vec2())
     }
     /// A move label: `dX: …` over `dY: …`.
     pub fn offset_label(&self, dx: f64, dy: f64) -> String {
@@ -427,16 +475,35 @@ impl ToolContext<'_> {
             scope: self.isolation,
             skip_guides: !self.guides,
             clip_outlines: false,
+            area_type_interior: false,
+            ignore_layer_preview: false,
+            unfilled_interiors: false,
         }
     }
 
     /// [`Self::hit_options`] for the selection tools (Selection, Direct Selection, Group
-    /// Selection): a clipping path is also hit on its outline ([`HitOptions::clip_outlines`]).
+    /// Selection): a clipping path is also hit on its outline ([`HitOptions::clip_outlines`]), and
+    /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
+    /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
+    /// ([`HitOptions::unfilled_interiors`]).
     /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
     /// acts on what is drawn and takes [`Self::hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
+    /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
+    }
+}
+
+/// The arrow keys' step: the keyboard increment, ×10 with Shift (`big`) and ÷10 with Ctrl/Cmd
+/// (`fine`), so Shift+Ctrl+arrow moves by one increment. Divided, not multiplied by 0.1, so a tenth
+/// of a 1 pt increment is the nearest `f64` to 0.1.
+pub fn nudge_step(increment: f64, big: bool, fine: bool) -> f64 {
+    match (big, fine) {
+        (true, true) => increment,
+        (true, false) => increment * 10.0,
+        (false, true) => increment / 10.0,
+        (false, false) => increment,
     }
 }

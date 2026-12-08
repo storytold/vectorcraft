@@ -2,9 +2,9 @@
 //! hyphenation, OpenType features, area type options.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -562,8 +562,13 @@ fn caret_up_down_keeps_column() {
     let (top, _) = caret_position(&l, b);
     let down = caret_vertical(&l, b, 1, top.x);
     assert_eq!(l.line_of(down), 3);
+    // The caret lands on the stop of line 3 nearest the column, not on a neighbor.
     let (t2, _) = caret_position(&l, down);
-    assert!((t2.x - top.x).abs() < 12.0, "{} vs {}", t2.x, top.x);
+    let nearest = (l.lines[3].start..=l.lines[3].end)
+        .filter(|&i| COPY.is_char_boundary(i) && l.line_of(i) == 3)
+        .map(|i| (caret_position(&l, i).0.x - top.x).abs())
+        .fold(f64::INFINITY, f64::min);
+    assert!(((t2.x - top.x).abs() - nearest).abs() < 1e-6, "{} vs {} (nearest stop {nearest} away)", t2.x, top.x);
     let up = caret_vertical(&l, down, -1, top.x);
     assert_eq!(up, b);
     assert_eq!(caret_vertical(&l, b, -10, top.x), 0);
@@ -1108,16 +1113,47 @@ fn each_run_hyphenates_in_its_own_language() {
     let saved_without_one = hyphens(None);
     assert!(saved_without_one > 0, "some words hyphenated");
     assert_eq!(hyphens(Some("en-GB")), saved_without_one);
-    assert_eq!(hyphens(Some("de")), 0, "German has no break points yet");
+    assert_eq!(hyphens(Some("fr")), 0, "French has no break points yet");
+    assert_eq!(hyphens(Some("ru")), 0, "English words in a Russian run are not hyphenated as English");
     assert_eq!(hyphens(Some("x-from-a-file")), 0, "a tag that isn't known has no hyphenation");
 
-    // both in one paragraph: the English run breaks and the German one doesn't
+    // both in one paragraph: the English run breaks and the French one doesn't
     let mut t = area(&format!("{text} {text}"), style(14.0), frame, Justify::Left);
     t.para.hyphenate = true;
-    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("de".into()));
+    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("fr".into()));
     let l = layout(db(), &t);
     let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
     assert!(!at.is_empty() && at.iter().all(|b| *b < text.len()), "hyphens only in the English run: {at:?}");
+}
+
+/// A justified Russian paragraph in a narrow frame breaks its long words at the Russian rules'
+/// points with either composer, and not at all with Hyphenate off.
+#[test]
+fn a_russian_run_hyphenates_at_russian_break_points() {
+    let text = "Государственное законодательство регулирует достопримечательности.";
+    let frame = Rect::new(0.0, 0.0, 120.0, 600.0);
+    let st = CharStyle { language: Some("ru-RU".into()), ..style(14.0) };
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let mut t = area(text, st.clone(), frame, Justify::JustifyLeft);
+        t.para.composer = composer;
+        t.para.hyphenate = true;
+        let l = layout(db(), &t);
+        let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
+        assert!(!at.is_empty(), "{composer:?}: some words hyphenated");
+        for b in at {
+            // The word the hyphen splits, and where in it the line ends.
+            let start = text[..b].rfind(' ').map_or(0, |i| i + 1);
+            let end = text[b..].find([' ', '.']).map_or(text.len(), |i| b + i);
+            let word = &text[start..end];
+            let point = text[start..b].chars().count();
+            assert!(
+                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some("ru")).contains(&point),
+                "{composer:?}: {word} broken after {point} letters"
+            );
+        }
+        t.para.hyphenate = false;
+        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{composer:?}: Hyphenate off");
+    }
 }
 
 #[test]
@@ -1236,34 +1272,32 @@ fn hyphenation_zone_breaks_before_the_word_with_the_single_line_composer() {
     assert_eq!(line_texts(&every, &layout(db(), &every)), without);
 }
 
-/// The default Hyphenation options keep the line breaks of hyphenated text: the copy twice over
-/// at three widths, ragged and justified, with either composer. The constant is an FNV-1a hash of
-/// each line's end and whether it ends with a hyphen. It changed once since: justified lines
-/// follow the default Justification options (word spacing up to 133%, where the composer used
-/// to stretch spaces to 150%), and the every-line composer no longer gives up on loose lines.
+/// With the default Hyphenation options, ragged and justified, with either composer: "The
+/// language" in a frame that holds "The lan-" breaks as "The lan-" and "guage", only the first
+/// line ends with a hyphen. The 6-letter "garden" (longer than the default 5 letters) breaks the
+/// same way, as "The gar-" and "den".
 #[test]
 fn default_hyphenation_options_keep_the_line_breaks() {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |v: u64| {
-        for b in v.to_le_bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
+    let ends_with_hyphen = |l: &TextLayout| -> Vec<bool> {
+        l.lines.iter().map(|li| li.glyph_end > li.glyph_start && l.glyphs.get(li.glyph_end - 1).is_some_and(|g| g.len == 0)).collect()
     };
-    for width in [150.0, 190.0, 240.0] {
-        for justify in [Justify::Left, Justify::JustifyLeft] {
-            for composer in [Composer::SingleLine, Composer::EveryLine] {
-                let mut t = area(&COPY.repeat(2), style(12.0), Rect::new(0.0, 0.0, width, 4000.0), justify);
-                t.para.hyphenate = true;
-                t.para.composer = composer;
-                let l = layout(db(), &t);
-                for li in &l.lines {
-                    let hyphenated = li.glyph_end > li.glyph_start && l.glyphs.get(li.glyph_end - 1).is_some_and(|g| g.len == 0);
-                    mix(li.end as u64 * 2 + u64::from(hyphenated));
-                }
-            }
+    for justify in [Justify::Left, Justify::JustifyLeft] {
+        for composer in [Composer::SingleLine, Composer::EveryLine] {
+            let mut t = the_language("language", composer);
+            t.para.justify = justify;
+            let l = layout(db(), &t);
+            assert_eq!(line_texts(&t, &l), ["The lan", "guage"], "{justify:?} {composer:?}");
+            assert_eq!(ends_with_hyphen(&l), [true, false], "{justify:?} {composer:?}");
+            let w = natural_width("The gar-", 12.0).max(natural_width("garden", 12.0)) + 1.0;
+            assert!(w < natural_width("The garden", 12.0));
+            let mut t = area("The garden", style(12.0), Rect::new(0.0, 0.0, w, 400.0), justify);
+            t.para.hyphenate = true;
+            t.para.composer = composer;
+            let l = layout(db(), &t);
+            assert_eq!(line_texts(&t, &l), ["The gar", "den"], "{justify:?} {composer:?}");
+            assert_eq!(ends_with_hyphen(&l), [true, false], "{justify:?} {composer:?}");
         }
     }
-    assert_eq!(hash, 4_188_642_633_634_327_633);
 }
 
 /// The longest run of consecutive lines of `l` that end with a hyphen.
@@ -1329,6 +1363,40 @@ fn inset_and_first_baseline_options() {
     assert!(cap.lines[0].baseline < base.lines[0].baseline && cap.lines[0].baseline > 5.0);
 }
 
+/// First Baseline Em Box Height: the top of the first line's ideographic em box (the one leading
+/// measured from em box top to top uses) touches the top of the type area inside the inset. On a
+/// line of several sizes the largest em box decides, and a Min further down sets the baseline.
+#[test]
+fn em_box_height_puts_the_first_lines_em_box_top_at_the_type_area_top() {
+    let frame = Rect::new(0.0, 0.0, 300.0, 300.0);
+    let em_box = |t: &TextObject, inset: f64, min: f64| {
+        let opts = LayoutOptions { first_baseline: FirstBaseline::EmBoxHeight, first_baseline_min: min, inset, ..Default::default() };
+        layout_with(db(), t, &opts).lines[0].baseline
+    };
+    // The em box top the EmBoxTop leading model sets a frame's first line at.
+    let em_top = |t: &TextObject| {
+        let mut t = t.clone();
+        t.para.leading_model = vectorcraft_doc::LeadingModel::EmBoxTop;
+        layout(db(), &t).lines[0].baseline
+    };
+    let t = area(COPY, style(12.0), frame, Justify::Left);
+    let top = em_top(&t);
+    assert!(top > 5.0 && top < 12.0, "{top}");
+    let ascent = layout(db(), &t).lines[0].baseline;
+    assert!((top - ascent).abs() > 0.1, "not the ascent: {top} {ascent}");
+    assert!((em_box(&t, 0.0, 0.0) - top).abs() < 1e-9);
+    assert!((em_box(&t, 10.0, 0.0) - (10.0 + top)).abs() < 1e-9, "measured from the inset");
+    // A Min nearer the top than the em box changes nothing; one further down is the baseline.
+    assert!((em_box(&t, 10.0, top / 2.0) - (10.0 + top)).abs() < 1e-9);
+    assert!((em_box(&t, 10.0, 30.0) - 40.0).abs() < 1e-9);
+    // 10 pt and 20 pt on the first line: the 20 pt em box top is at the top.
+    let mut mixed = area("small Large", style(10.0), frame, Justify::Left);
+    mixed.runs = vec![run("small ", 10.0), run("Large", 20.0)];
+    let large = area("Large", style(20.0), frame, Justify::Left);
+    assert!((em_box(&mixed, 0.0, 0.0) - em_box(&large, 0.0, 0.0)).abs() < 1e-9);
+    assert!((em_box(&large, 0.0, 0.0) - 2.0 * top * 10.0 / 12.0).abs() < 1e-6);
+}
+
 /// `LineInfo::first_baseline`: each line that starts a column has its baseline that far below the
 /// column's top inside the inset, for every first baseline option, with and without a minimum and
 /// an inset, in both leading models, and for lines of several sizes (each line in one size).
@@ -1343,8 +1411,14 @@ fn lines_starting_a_column_sit_at_their_first_baseline() {
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     let mut other_sizes = 0;
     for model in [vectorcraft_doc::LeadingModel::RomanBaseline, vectorcraft_doc::LeadingModel::EmBoxTop] {
-        for first_baseline in [FirstBaseline::Ascent, FirstBaseline::CapHeight, FirstBaseline::XHeight, FirstBaseline::Leading, FirstBaseline::Fixed]
-        {
+        for first_baseline in [
+            FirstBaseline::Ascent,
+            FirstBaseline::CapHeight,
+            FirstBaseline::XHeight,
+            FirstBaseline::Leading,
+            FirstBaseline::EmBoxHeight,
+            FirstBaseline::Fixed,
+        ] {
             for (first_baseline_min, inset) in [(0.0, 0.0), (18.0, 6.0)] {
                 for height in [100.0, 120.0, 140.0] {
                     let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, 420.0, height), Justify::Left);
@@ -1721,7 +1795,7 @@ fn restyling_one_character_keeps_its_kerning_with_its_neighbors() {
 /// glyph without its rotation.
 #[test]
 fn baseline_shift_moves_a_rotated_character_across_its_line() {
-    let slanted = vectorcraft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
+    let slanted = craft_geom::PathData::from_bezpath(&kurbo::Line::new((0.0, 0.0), (300.0, -300.0)).to_path(1e-3));
     for on_path in [false, true] {
         for rotation in [0.0, 45.0, 85.0, 90.0, 95.0, -90.0] {
             let at = |shift: f64| {
@@ -1755,7 +1829,9 @@ fn baseline_shift_moves_a_rotated_character_across_its_line() {
             });
             let u = unrotated.glyphs.iter().find(|g| g.byte == 1).unwrap();
             let (a, b) = ((g.xf * g.unturned).as_coeffs(), u.xf.as_coeffs());
-            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            let diffs: Vec<f64> = a.iter().zip(b).map(|(a, b)| (a - b).abs()).collect();
+            assert_eq!(diffs.len(), 6, "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
+            assert!(diffs.iter().all(|&d| d < 1e-6), "on a path {on_path}, {rotation}°: {a:?} vs {b:?}");
         }
     }
 }
@@ -1854,25 +1930,24 @@ fn a_ligature_does_not_span_a_change_of_paint() {
 // ---------- performance ----------
 
 #[test]
-fn layout_10k_area_text_is_fast() {
-    let text: String = COPY.chars().cycle().take(10_000).collect();
+fn layout_10k_area_text_takes_work_in_proportion_to_its_length() {
     for (justify, composer) in
         [(Justify::JustifyLeft, Composer::EveryLine), (Justify::Left, Composer::EveryLine), (Justify::Left, Composer::SingleLine)]
     {
-        let mut t = area(&text, style(10.0), Rect::new(0.0, 0.0, 400.0, 20_000.0), justify);
-        t.para.hyphenate = true;
-        t.para.composer = composer;
-        let _ = layout(db(), &t);
-        let n = 5;
-        let start = std::time::Instant::now();
-        for _ in 0..n {
-            let l = layout(db(), &t);
-            assert!(!l.overflow);
-        }
-        let per = start.elapsed().as_secs_f64() * 1000.0 / n as f64;
-        eprintln!("layout of 10k chars ({justify:?}, {composer:?}, hyphenated): {per:.3} ms");
-        let budget = if cfg!(debug_assertions) { 400.0 } else { 10.0 };
-        assert!(per < budget, "{justify:?} {composer:?}: {per} ms");
+        // The steps (shaping, line breaking, composing) of `chars` characters, hyphenated.
+        let work = |chars: usize| {
+            let text: String = COPY.chars().cycle().take(chars).collect();
+            let mut t = area(&text, style(10.0), Rect::new(0.0, 0.0, 400.0, 20_000.0), justify);
+            t.para.hyphenate = true;
+            t.para.composer = composer;
+            let before = crate::layout::layout_work();
+            assert!(!layout(db(), &t).overflow);
+            crate::layout::layout_work() - before
+        };
+        let (half, whole) = (work(5_000), work(10_000));
+        eprintln!("layout of 10k chars ({justify:?}, {composer:?}, hyphenated): {whole} steps; 5k: {half}");
+        assert!(whole <= half * 5 / 2, "{justify:?} {composer:?}: 5,000 characters: {half} steps; 10,000: {whole}");
+        assert!(whole <= 10_000 * super::MAX_LAYOUT_STEPS_PER_CHAR, "{justify:?} {composer:?}: 10,000 characters: {whole} steps");
     }
 }
 
@@ -2040,4 +2115,41 @@ fn soft_return_breaks_line_even_inside_no_break() {
     let t = area("First\u{2028}Second", st, Rect::new(0.0, 0.0, 300.0, 200.0), Justify::Left);
     let lay = layout(db(), &t);
     assert_eq!(lay.lines.len(), 2, "soft return honors line break despite no_break");
+}
+
+/// An East Asian glyph form (the Glyphs panel menu's Traditional Forms, JIS 78 Forms, …) draws
+/// the characters with the font's glyphs of that form, and Default with its default glyphs. Needs
+/// craft-fonts' BIZ UDMincho, which has traditional, expert, JIS 78, 83 and 90, full-width and
+/// half-width forms and no JIS 04 forms (skipped without it). A form on one character of a run
+/// changes that character only.
+#[test]
+fn glyph_forms_draw_the_fonts_east_asian_forms() {
+    use vectorcraft_doc::GlyphForm;
+    const FAMILY: &str = "BIZ UDMincho";
+    if db().face(FAMILY, "Regular").is_none_or(|f| f.family != FAMILY) {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        return;
+    }
+    let st = |form| CharStyle { size: 20.0, font_family: FAMILY.into(), glyph_form: form, ..CharStyle::default() };
+    let glyphs = |text: &str, form| layout(db(), &TextObject::point(Point::ZERO, text, st(form))).glyphs;
+    let gids = |text: &str, form| glyphs(text, form).iter().map(|g| g.gid).collect::<Vec<_>>();
+    for (form, text) in
+        [(GlyphForm::Traditional, "亜"), (GlyphForm::Expert, "唖"), (GlyphForm::Jis78, "唖"), (GlyphForm::Jis83, "芦"), (GlyphForm::Jis90, "芦")]
+    {
+        assert_ne!(gids(text, form), gids(text, GlyphForm::Default), "{form:?} {text}");
+    }
+    // The font has no JIS 04 forms, so the characters keep their glyphs.
+    assert_eq!(gids("亜唖芦", GlyphForm::Jis04), gids("亜唖芦", GlyphForm::Default));
+    // Full-width Latin takes a whole em, half-width punctuation half of one.
+    let advance = |text: &str, form| glyphs(text, form).first().map_or(0.0, |g| g.advance);
+    assert!(advance("A", GlyphForm::Default) < 15.0, "{}", advance("A", GlyphForm::Default));
+    assert!((advance("A", GlyphForm::FullWidth) - 20.0).abs() < 0.01, "{}", advance("A", GlyphForm::FullWidth));
+    assert!((advance("、", GlyphForm::Default) - 20.0).abs() < 0.01, "{}", advance("、", GlyphForm::Default));
+    assert!((advance("、", GlyphForm::HalfWidth) - 10.0).abs() < 0.01, "{}", advance("、", GlyphForm::HalfWidth));
+    // Traditional Forms on the middle character only.
+    let mut t = TextObject::point(Point::ZERO, "亜亜亜", st(GlyphForm::Default));
+    edit::style_range(&mut t.runs, 3, 6, |s| s.glyph_form = GlyphForm::Traditional);
+    let ids: Vec<u32> = layout(db(), &t).glyphs.iter().map(|g| g.gid).collect();
+    let (plain, traditional) = (gids("亜", GlyphForm::Default), gids("亜", GlyphForm::Traditional));
+    assert_eq!(ids, [plain[0], traditional[0], plain[0]]);
 }

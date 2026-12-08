@@ -5,8 +5,10 @@
 //! runs, so each pixel is instead explained as a mix of at most three classes, whichever mix
 //! reproduces the pixel best. When another mix also reproduces it (with a gray between black and
 //! white among the classes, a black-to-white edge pixel is a mix of black and gray as well as of
-//! black and white), the pixel takes the mix whose classes lie nearest it in the flat areas around it,
-//! when its neighbors show an edge between those classes.
+//! black and white, and a gray-to-black edge pixel is a mix of white and black as well as of gray
+//! and black), the pixel takes the mix whose classes lie nearest it in the flat areas around it,
+//! or, on an edge blurred over several pixels, along the pixels that lead across the edge, when its
+//! neighbors show an edge between those classes.
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,14 +23,16 @@ const PURE: f64 = 4.0 / 255.0;
 const REPRODUCES: f64 = PURE * PURE;
 /// How far (in pixels, each way) a class is looked for around a pixel that two mixes reproduce.
 const NEARBY: usize = 6;
+/// How many steps a path across an edge takes at most ([`across_edge`]).
+const WALK: usize = 5;
 /// A pixel whose neighbors are all this close to it (in 0..1 premultiplied RGBA) lies in a flat area.
 const FLAT: f64 = 1.5 / 255.0;
-/// How many joined pixels within [`PURE`] of one class are taken as art of that class, such as a
-/// one-pixel line. The edge pixels of a curve that come within `PURE` of a class join in far fewer.
-/// A straight edge whose anti-aliased pixels come within `PURE` of
-/// a class gives the same pixels as a line of that class, and keeps the class too. A one-pixel line
-/// between two classes that is shorter, falls between pixels or is blurred is read as a blend of
-/// those two classes.
+/// How many joined pixels within [`PURE`] of one class (or of the colors of its flat areas, for a
+/// class named some levels off them, [`area_colors`]) are taken as art of that class, such as a
+/// one-pixel line. The edge pixels of a curve that come within `PURE` of a class join in far fewer. A
+/// straight edge whose anti-aliased pixels come within `PURE` of a class gives the same pixels as a
+/// line of that class, and keeps the class too. A one-pixel line between two classes that is shorter,
+/// falls between pixels or is blurred is read as a blend of those two classes.
 const LINE: usize = 2 * NEARBY + 1;
 
 struct Subset {
@@ -199,25 +203,40 @@ pub(crate) fn unmix(pix: &[Px], width: usize, height: usize, classes: &[[f64; 4]
     if tied.is_empty() {
         return (planes, residual, switched);
     }
-    // A pixel two mixes reproduce takes another mix of two classes whose farthest class lies nearer
-    // it than the best mix's does, in the flat areas around it ([`flat_classes`], [`RowDistances::around`]),
-    // when the pixel lies on an edge between that mix's classes ([`across_edge`]). For the best mix,
+    // A pixel two mixes reproduce takes another mix of two classes, when the pixel lies on an edge
+    // between that mix's classes ([`across_edge`]) and that mix lies nearer it than the best mix
+    // does. A mix lies as near as its farthest class in the flat areas around the pixel
+    // ([`flat_classes`], [`RowDistances::around`]); the other mix lies as near as the steps that
+    // `across_edge` counts when those are fewer. For the best mix,
     // the classes held by flat areas between two classes count as well ([`between_classes`]). A
-    // pixel within `PURE` of a class that is joined to at least [`LINE`] such pixels of that class
+    // pixel of a class (within `PURE` of it, or of the colors of its flat areas when it is named some
+    // levels off them, [`area_colors`]) that is joined to at least [`LINE`] such pixels of that class
     // (itself included) keeps it ([`pure_runs`]), as a one-pixel line of gray between black and white.
     let flat = flat_classes(pix, &stands_for, width, height);
     let between = between_classes(pix, &flat, &mixed, width, height);
-    let runs = pure_runs(&pure, width, height);
+    let colors = area_colors(pix, classes, &flat, &between);
+    let of_class = (!colors.iter().all(FlatColors::is_empty)).then(|| {
+        pure.iter()
+            .zip(pix)
+            .map(|(&q, px)| q.or_else(|| (0..k).find(|&c| colors.get(c).is_some_and(|cs| near_area_color(px, cs)))))
+            .collect::<Vec<_>>()
+    });
+    let of_class = of_class.as_deref().unwrap_or(&pure);
+    let runs = pure_runs(of_class, width, height);
     let mut flat_rows = RowDistances::new(|j| [flat.get(j).copied().flatten(), None], width, height, k);
     let mut between_rows = (!between.is_empty()).then(|| RowDistances::new(|j| between.get(j).copied().unwrap_or([None; 2]), width, height, k));
     let mut dist = vec![NEARBY + 1; k];
     let mut kept = vec![NEARBY + 1; k];
     for (i, key) in tied {
-        if pure.get(i).copied().flatten().is_some() && runs.get(i).is_some_and(|&r| r >= LINE) {
+        if of_class.get(i).copied().flatten().is_some() && runs.get(i).is_some_and(|&r| r >= LINE) {
             continue;
         }
         let Some(mixes) = mixed.get(&key) else { continue };
-        let edges: Vec<&Weights> = mixes.tied.iter().filter(|m| across_edge(pix, width, height, i, classes, &mixes.best, m)).collect();
+        let edges: Vec<(&Weights, usize)> = mixes
+            .tied
+            .iter()
+            .filter_map(|m| across_edge(pix, (&flat, &stands_for, &colors), (width, height), i, classes, &mixes.best, m).map(|r| (m, r)))
+            .collect();
         if edges.is_empty() {
             continue;
         }
@@ -230,8 +249,8 @@ pub(crate) fn unmix(pix: &[Px], width: usize, height: usize, classes: &[[f64; 4]
             }
         }
         let now = farthest(&mixes.best, &kept);
-        let other = edges.into_iter().filter(|m| farthest(m, &dist) < now).min_by_key(|m| farthest(m, &dist));
-        if let Some(other) = other {
+        let other = edges.into_iter().map(|(m, r)| (m, farthest(m, &dist).min(r))).filter(|&(_, d)| d < now).min_by_key(|&(_, d)| d);
+        if let Some((other, _)) = other {
             switched.push((i, planes.iter().map(|pl| pl.get(i).copied().unwrap_or(0.0)).collect()));
             // (`residual` keeps the best mix's error; the mix taken comes within `REPRODUCES` of the
             // pixel as well.)
@@ -243,17 +262,48 @@ pub(crate) fn unmix(pix: &[Px], width: usize, height: usize, classes: &[[f64; 4]
 }
 
 /// Whether pixel `i` lies on an edge between the two classes of `other`, rather than in an area of
-/// a class of `best` that `other` leaves out: for each such class, the pixel has a neighbor beyond
-/// it toward each class of `other`, along the line between them. (A black-to-white edge pixel as
-/// light as a gray has a darker neighbor and a lighter one; a gray stroke on white has no neighbor
-/// darker than the gray.)
-fn across_edge(pix: &[Px], width: usize, height: usize, i: usize, classes: &[[f64; 4]], best: &Weights, other: &Weights) -> bool {
-    let [(a, _), (b, _)] = other.as_slice() else { return false };
-    let (Some(ca), Some(cb)) = (classes.get(*a), classes.get(*b)) else { return false };
+/// a class of `best` that `other` leaves out. For a class left out that lies between the classes of
+/// `other` on the line between them, a path of pixels from `i` that keeps going toward one class of
+/// `other` gets past the class left out within [`WALK`] steps through the eight neighbors, and so
+/// does one that keeps going toward the other. When the first step of one path comes to a pixel
+/// that stands for its class of `other` (the edge on that side is sharp), the other path stops at
+/// a pixel of the class left out that it comes to before it gets past that class: a pixel within
+/// [`PURE`] of it, or, for a class named some levels off the colors of its flat areas
+/// ([`area_colors`]), within `PURE` of one of those colors, or within `PURE` of the class as named
+/// together with the pixel before it.
+/// For a class left out that lies beyond both classes of `other` on that line, the pixel has a
+/// neighbor on each side of that class, or a neighbor on each side of the pixel itself, none past
+/// the class of `other` nearer the class left out, and a chain of neighbors from the pixel to that
+/// nearer class or a flat area of it (`flat`), each nearer it than the one before.
+///
+/// (A black-to-white edge pixel as light as a gray has a darker neighbor and a lighter one, or, on
+/// an edge blurred over several pixels, reaches darker and lighter pixels through pixels that keep
+/// getting darker or lighter; from a gray stroke on white, a path that keeps getting darker ends in
+/// the stroke, at the gray; from the outer pixels of a gray band along black, with nearly sharp
+/// edges, the first step outward is white and the path toward black comes to the band's gray; a
+/// gray-to-black edge pixel has a lighter neighbor and a darker one, and lighter pixels lead to the
+/// flat gray; a pale line one pixel wide on black has only darker neighbors; the pixels beside a
+/// blurred pale line's middle reach no flat gray; and a white gap between black and gray has a
+/// neighbor lighter than the gray.)
+///
+/// When it does, the number of steps the longer of the two paths takes to a pixel that stands for its
+/// class of `other` (`stands_for`), the largest over the classes left out. It is `NEARBY + 1` when a
+/// path does not come to such a pixel, and when a class left out lies beyond both classes of `other`.
+fn across_edge(
+    pix: &[Px],
+    (flat, stands_for, colors): (&[Option<usize>], &[Option<usize>], &AreaColors),
+    (width, height): (usize, usize),
+    i: usize,
+    classes: &[[f64; 4]],
+    best: &Weights,
+    other: &Weights,
+) -> Option<usize> {
+    let [(a, _), (b, _)] = other.as_slice() else { return None };
+    let (ca, cb) = (classes.get(*a)?, classes.get(*b)?);
     let ab: [f64; 4] = std::array::from_fn(|j| cb[j] - ca[j]);
     let len2: f64 = ab.iter().map(|v| v * v).sum();
     if len2 <= 1e-12 {
-        return false;
+        return None;
     }
     let len = len2.sqrt();
     // Where `v` lies along the line from `a` to `b` (0 at `a`, 1 at `b`), and how far off it.
@@ -262,22 +312,128 @@ fn across_edge(pix: &[Px], width: usize, height: usize, i: usize, classes: &[[f6
         let off = (0..4).map(|j| (v[j] - ca[j] - t * ab[j]).powi(2)).sum::<f64>().sqrt();
         (t, off)
     };
-    let (x, y) = (i % width.max(1), i / width.max(1));
-    let neighbors: Vec<f64> = (y.saturating_sub(1)..(y + 2).min(height))
-        .flat_map(|yy| (x.saturating_sub(1)..(x + 2).min(width)).map(move |xx| yy * width + xx))
-        .filter(|&j| j != i)
-        .filter_map(|j| pix.get(j))
-        .map(|q| place([f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])]))
-        .filter(|&(_, off)| off <= 2.0 * PURE)
-        .map(|(t, _)| t)
-        .collect();
+    // Where pixel `j` lies along the line, when it lies within `2 * PURE` of it.
+    let at = |j: usize| {
+        pix.get(j)
+            .map(|q| place([f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])]))
+            .filter(|&(_, off)| off <= 2.0 * PURE)
+            .map(|(t, _)| t)
+    };
+    // The pixels around pixel `j`.
+    let around = |j: usize| {
+        let (x, y) = (j % width.max(1), j / width.max(1));
+        (y.saturating_sub(1)..(y + 2).min(height))
+            .flat_map(move |yy| (x.saturating_sub(1)..(x + 2).min(width)).map(move |xx| yy * width + xx))
+            .filter(move |&n| n != j)
+    };
+    let neighbors: Vec<f64> = around(i).filter_map(at).collect();
     let left_out: Vec<usize> = best.iter().filter(|&&(c, w)| w > 0.0 && c != *a && c != *b).map(|&(c, _)| c).collect();
-    !left_out.is_empty()
-        && left_out.iter().all(|&c| {
-            let Some(&cv) = classes.get(c) else { return false };
-            let (tc, _) = place(cv);
-            neighbors.iter().any(|&t| (tc - t) * len > PURE) && neighbors.iter().any(|&t| (t - tc) * len > PURE)
-        })
+    // Whether the pixel has a neighbor on each side of place `t` along the line.
+    let straddled = |t: f64| neighbors.iter().any(|&tn| (t - tn) * len > PURE) && neighbors.iter().any(|&tn| (tn - t) * len > PURE);
+    // Whether pixel `j`, at place `t`, lies within `PURE` of class `c` (at place `to`), or in a flat
+    // area of class `c` ([`flat_classes`]), or beside one and within `PURE` of its color along the
+    // line (as when `c` is named some levels off the area's color).
+    let touches = |j: usize, t: f64, c: usize, to: f64| {
+        let in_c = |n: usize| flat.get(n).copied().flatten() == Some(c);
+        (t - to).abs() * len <= PURE || in_c(j) || around(j).any(|n| in_c(n) && at(n).is_some_and(|tn| (tn - t).abs() * len <= PURE))
+    };
+    // Whether a chain of neighbors from the pixel, each nearer place `to` than the one before and
+    // none past it (`past`), comes to class `c` ([`touches`]) in at most `NEARBY` steps. (From a
+    // pixel beside a pale line's middle, the middle is the only neighbor nearer the gray, and it has
+    // none, and it is far from the gray.)
+    let reaches = |to: f64, c: usize, past: &dyn Fn(f64) -> bool| {
+        let Some(t) = at(i) else { return false };
+        let mut front = vec![(i, t)];
+        let mut seen = HashSet::from([i]);
+        for step in 0..=NEARBY {
+            let mut next = Vec::new();
+            for &(j, t) in &front {
+                if touches(j, t, c, to) {
+                    return true;
+                }
+                if step < NEARBY {
+                    for n in around(j) {
+                        if let Some(tn) = at(n).filter(|&tn| !past(tn) && (tn - to).abs() < (t - to).abs())
+                            && seen.insert(n)
+                        {
+                            next.push((n, tn));
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                return false;
+            }
+            front = next;
+        }
+        false
+    };
+    // Whether pixel `j` comes within `PURE` of class `c` as named.
+    let named = |j: usize, c: usize| {
+        let (Some(q), Some(cv)) = (pix.get(j), classes.get(c)) else { return false };
+        (0..4).map(|k| (f64::from(q[k]) - cv[k]).powi(2)).sum::<f64>().sqrt() < PURE
+    };
+    // Whether pixel `j`, reached from pixel `prev`, is a pixel of class `c`: within `PURE` of it, or,
+    // for a class named some levels off the colors of its flat areas ([`area_colors`]), within `PURE`
+    // of one of those colors, or within `PURE` of the class as named with `prev` too (the class as
+    // named lies across at least two pixels there, which the pixels of a black-to-white edge do not).
+    let within = |prev: usize, j: usize, c: usize| match colors.get(c) {
+        Some(cs) if !cs.is_empty() => pix.get(j).is_some_and(|q| near_area_color(q, cs)) || (named(prev, c) && named(j, c)),
+        _ => named(j, c),
+    };
+    // The neighbor of pixel `j` near the line that lies farthest toward `a` (`toward` -1) or `b`
+    // (`toward` 1), with its place.
+    let next = |j: usize, toward: f64| around(j).filter_map(|n| at(n).map(|tn| (n, tn))).max_by(|p, q| (p.1 * toward).total_cmp(&(q.1 * toward)));
+    // A path from `i` toward `a` or `b`: each step goes to [`next`], while it lies farther than the
+    // pixel before (the first step is taken whatever `i` itself is). `None` when it does not get more
+    // than `PURE` past `tc` in [`WALK`] steps; otherwise the steps to the first pixel past it that
+    // stands for `class` (`stands_for`), or `NEARBY + 1`. With `halt`, the path also ends at a pixel
+    // of that class ([`within`]) that it comes to before it gets past `tc`.
+    let walk = |toward: f64, tc: f64, class: usize, halt: Option<usize>| {
+        let (mut cur, mut t) = (i, f64::NEG_INFINITY * toward);
+        let mut past = false;
+        for step in 1..=WALK {
+            let prev = cur;
+            match next(cur, toward) {
+                Some((j, tj)) if (tj - t) * toward > 0.0 => (cur, t) = (j, tj),
+                _ => break,
+            }
+            // (A pixel of a flat area's color can lie past `tc` itself, when the class is named some
+            // levels off that color: the path stops there when it was not past `tc` before.)
+            if !past && halt.is_some_and(|h| within(prev, cur, h)) {
+                break;
+            }
+            past = past || (t - tc) * toward * len > PURE;
+            if past && stands_for.get(cur).copied().flatten() == Some(class) {
+                return Some(step);
+            }
+        }
+        past.then_some(NEARBY + 1)
+    };
+    // Whether the first step of a path toward `class` (`toward` as in [`walk`]) comes to a pixel that
+    // stands for it: the edge on that side is sharp.
+    let sharp = |toward: f64, class: usize| next(i, toward).is_some_and(|(j, _)| stands_for.get(j).copied().flatten() == Some(class));
+    if left_out.is_empty() {
+        return None;
+    }
+    let mut reach = 0;
+    for &c in &left_out {
+        let (tc, _) = place(*classes.get(c)?);
+        if (0.0..=1.0).contains(&tc) {
+            // When one side's edge is sharp, the other side's path stops at a pixel of the class left out.
+            let ra = walk(-1.0, tc, *a, sharp(1.0, *b).then_some(c))?;
+            let rb = walk(1.0, tc, *b, sharp(-1.0, *a).then_some(c))?;
+            reach = reach.max(ra.max(rb));
+            continue;
+        }
+        let beyond = |tn: f64| if tc < 0.0 { -tn * len > PURE } else { (tn - 1.0) * len > PURE };
+        let (to, near) = if tc < 0.0 { (0.0, *a) } else { (1.0, *b) };
+        if !(straddled(tc) || !neighbors.iter().any(|&tn| beyond(tn)) && at(i).is_some_and(straddled) && reaches(to, near, &beyond)) {
+            return None;
+        }
+        reach = NEARBY + 1;
+    }
+    Some(reach)
 }
 
 /// How far the farthest class of `mix` lies, by the distances `dist` ([`RowDistances::around`]).
@@ -349,6 +505,88 @@ fn between_classes(pix: &[Px], flat: &[Option<usize>], mixed: &HashMap<[u32; 4],
         }
     }
     held
+}
+
+/// For each class with a flat area [`PURE`] or more from it (as when it is named some levels off its
+/// color), the distinct colors of its flat areas: the flat areas that
+/// stand for it (`flat`) and those whose mix holds it most (`between`, [`between_classes`]). Empty for
+/// a class whose flat areas all come within `PURE` of it.
+fn area_colors(pix: &[Px], classes: &[[f64; 4]], flat: &[Option<usize>], between: &[[Option<usize>; 2]]) -> Vec<FlatColors> {
+    let mut colors: Vec<FlatColors> = vec![FlatColors::default(); classes.len()];
+    let mut off_named = vec![false; classes.len()];
+    let mut kept: HashSet<(usize, [u32; 4])> = HashSet::new();
+    for (i, px) in pix.iter().enumerate() {
+        let Some(c) = flat.get(i).copied().flatten().or_else(|| between.get(i).and_then(|b| b[0])) else { continue };
+        let (Some(cv), Some(seen), Some(off)) = (classes.get(c), colors.get_mut(c), off_named.get_mut(c)) else { continue };
+        *off = *off || (0..4).map(|j| (f64::from(px[j]) - cv[j]).powi(2)).sum::<f64>().sqrt() >= PURE;
+        if kept.insert((c, px.map(f32::to_bits))) {
+            seen.push(*px);
+        }
+    }
+    for (seen, off) in colors.iter_mut().zip(off_named) {
+        if !off {
+            seen.clear();
+        }
+    }
+    colors
+}
+
+/// Whether `px` comes within [`PURE`] of one of `colors`.
+fn near_area_color(px: &Px, colors: &FlatColors) -> bool {
+    colors.near(px)
+}
+
+/// The colors of one class's flat areas, kept in cells `2 * PURE` wide on each channel, so a color
+/// within [`PURE`] of a pixel lies in the pixel's cell or, on each channel, the next cell on the side
+/// the pixel lies nearer: 16 cells in all.
+#[derive(Clone, Default)]
+struct FlatColors {
+    cells: HashMap<[i32; 4], Vec<Px>>,
+}
+
+impl FlatColors {
+    fn cell(px: &Px) -> [i32; 4] {
+        px.map(|v| (f64::from(v) / (2.0 * PURE)).floor() as i32)
+    }
+
+    fn push(&mut self, px: Px) {
+        self.cells.entry(Self::cell(&px)).or_default().push(px);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.cells.clear();
+    }
+
+    /// Whether one of the colors lies within [`PURE`] of `px`.
+    fn near(&self, px: &Px) -> bool {
+        if self.cells.is_empty() {
+            return false;
+        }
+        let at = Self::cell(px);
+        // On each channel, -1 or +1: the neighboring cell on the side of the cell's middle the pixel lies.
+        let side = [0, 1, 2, 3].map(|j| {
+            let pos = f64::from(px[j]) / (2.0 * PURE) - f64::from(at[j]);
+            if pos < 0.5 { -1 } else { 1 }
+        });
+        (0..16usize).any(|n| {
+            let mut key = at;
+            for (j, k) in key.iter_mut().enumerate() {
+                if (n >> j) & 1 == 1 {
+                    *k = k.saturating_add(side[j]);
+                }
+            }
+            self.cells.get(&key).is_some_and(|qs| qs.iter().any(|q| distance(px, q) < PURE))
+        })
+    }
+}
+
+/// How far apart two pixels are (in 0..1 premultiplied RGBA).
+fn distance(a: &Px, b: &Px) -> f64 {
+    (0..4).map(|j| (f64::from(a[j]) - f64::from(b[j])).powi(2)).sum::<f64>().sqrt()
 }
 
 /// For each of `k` classes, how far along each row the nearest pixel holding that class (`at`, the
@@ -478,6 +716,9 @@ fn in_flat_area(pix: &[Px], width: usize, height: usize, x: usize, y: usize) -> 
 
 /// Each class's weight in a pixel's mix.
 type Weights = Vec<(usize, f32)>;
+
+/// For each class, the colors of its flat areas that lie [`PURE`] or more from it ([`area_colors`]).
+type AreaColors = [FlatColors];
 
 /// A mix tried for a pixel: its squared error with its penalty, the penalty, and its classes with
 /// their weights (the first `n`).
@@ -671,6 +912,133 @@ mod tests {
     }
 
     #[test]
+    fn a_column_as_light_as_a_class_keeps_it_beside_a_flat_area_some_levels_off_it() {
+        // As above, with a flat area of the gray some levels darker than it is named to the right of
+        // the white: a column of `LINE` rows at the named value is still gray art.
+        let classes = vec![[0.9, 0.9, 0.9, 1.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]];
+        let mut pix = Vec::new();
+        for _ in 0..LINE {
+            pix.extend([[0.0f32, 0.0, 0.0, 1.0]; 5]);
+            pix.push([0.9, 0.9, 0.9, 1.0]);
+            pix.extend([[1.0f32, 1.0, 1.0, 1.0]; 5]);
+            pix.extend([[0.87f32, 0.87, 0.87, 1.0]; 5]);
+        }
+        let (pl, _, _) = unmix(&pix, 16, LINE, &classes);
+        for y in 0..LINE {
+            assert_eq!(pl[0][y * 16 + 5], 1.0, "gray in row {y}");
+            assert!(pl[0][y * 16 + 13] > 0.9, "the flat area in row {y}");
+        }
+    }
+
+    #[test]
+    fn a_short_strip_as_light_as_a_class_traces_the_same_beside_a_flat_area_some_levels_off_it() {
+        // Three rows of flat black, a strip 1 to 3 pixels wide at the gray's value and flat white: with
+        // a flat area of the gray some levels darker than it is named to the right of the white, the
+        // strip's pixels take the same mixes as without it (a strip 2 or 3 pixels wide stays gray).
+        let classes = vec![[0.9, 0.9, 0.9, 1.0], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]];
+        for wide in [1usize, 2, 3] {
+            let rows = |area: bool| {
+                let mut pix = Vec::new();
+                for _ in 0..3 {
+                    pix.extend([[0.0f32, 0.0, 0.0, 1.0]; 5]);
+                    pix.extend(vec![[0.9f32, 0.9, 0.9, 1.0]; wide]);
+                    pix.extend([[1.0f32, 1.0, 1.0, 1.0]; 5]);
+                    if area {
+                        pix.extend([[0.87f32, 0.87, 0.87, 1.0]; 5]);
+                    }
+                }
+                pix
+            };
+            let w = 10 + wide;
+            let (alone, _, _) = unmix(&rows(false), w, 3, &classes);
+            let (beside, _, _) = unmix(&rows(true), w + 5, 3, &classes);
+            for y in 0..3 {
+                for x in 0..w {
+                    let mix = |pl: &[Vec<f32>], w: usize| pl.iter().take(3).map(|p| p[y * w + x]).collect::<Vec<_>>();
+                    assert_eq!(mix(&beside, w + 5), mix(&alone, w), "{wide} px strip: the mix at ({x}, {y})");
+                }
+            }
+            if wide > 1 {
+                assert_eq!(beside[0][w + 5 + 5], 1.0, "{wide} px strip: gray");
+            }
+        }
+    }
+
+    #[test]
+    fn an_edge_pixel_takes_no_class_beyond_both_classes_beside_it() {
+        // A pale ground, a gray and a charcoal on one line: a row of flat gray, one edge pixel halfway
+        // to charcoal, flat charcoal. The edge pixel is a mix of the gray and the charcoal, with none
+        // of the ground in it.
+        let g = |v: f64| [v / 255.0, v / 255.0, v / 255.0, 1.0];
+        let classes = vec![g(240.0), g(200.0), g(60.0), [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]];
+        let px = |v: f32| [v / 255.0, v / 255.0, v / 255.0, 1.0];
+        let mut pix = vec![px(200.0); 5];
+        pix.push(px(130.0));
+        pix.extend([px(60.0); 5]);
+        let (pl, _, _) = unmix(&pix, 11, 1, &classes);
+        assert_eq!(pl[0][5], 0.0, "ground in the edge pixel");
+        assert!((pl[1][5] - 0.5).abs() < 0.02 && (pl[2][5] - 0.5).abs() < 0.02, "gray {} charcoal {}", pl[1][5], pl[2][5]);
+        // The cases below are vertical lines: three rows alike, read in the middle row.
+        // The same edge with the panel's pixels three levels darker than the named gray.
+        let mut pix = vec![px(197.0); 5];
+        pix.push(px(130.0));
+        pix.extend([px(60.0); 5]);
+        let (pl, _, _) = unmix(&pix.repeat(3), 11, 3, &classes);
+        assert_eq!(pl[0][11 + 5], 0.0, "ground in the edge pixel beside a gray three levels off");
+        // An edge pixel whose lightest neighbor leads nowhere, with another chain of lighter pixels
+        // to the gray.
+        let outer = [vec![px(200.0); 5], vec![px(170.0)], vec![px(60.0); 7]].concat();
+        let middle = [vec![px(200.0); 5], vec![px(170.0), px(130.0), px(180.0)], vec![px(60.0); 5]].concat();
+        let (pl, _, _) = unmix(&[outer.clone(), middle, outer].concat(), 13, 3, &classes);
+        assert_eq!(pl[0][13 + 6], 0.0, "ground in the edge pixel beside a dead end");
+        // A pixel half ground and half charcoal between charcoal pixels, flat gray three pixels off:
+        // a thin pale line on the charcoal, kept.
+        let mut pix = vec![px(200.0); 3];
+        pix.extend([px(60.0); 2]);
+        pix.push(px(150.0));
+        pix.extend([px(60.0); 5]);
+        let (pl, _, _) = unmix(&pix.repeat(3), 11, 3, &classes);
+        assert!((pl[0][11 + 5] - 0.5).abs() < 0.02, "the line: ground {}", pl[0][11 + 5]);
+        // A gap of the ground's color one pixel wide between flat charcoal and flat gray: the pixel
+        // half charcoal and half ground beside it keeps its ground.
+        let mut pix = vec![px(60.0); 5];
+        pix.extend([px(150.0), px(236.0)]);
+        pix.extend([px(200.0); 5]);
+        let (pl, _, _) = unmix(&pix.repeat(3), 12, 3, &classes);
+        assert!((pl[0][12 + 5] - 0.5).abs() < 0.02, "the gap: ground {}", pl[0][12 + 5]);
+        // A pale line blurred over three pixels on the charcoal, flat gray five pixels off: the pixels
+        // beside its middle have a lighter neighbor and a darker one, and keep their ground.
+        let mut pix = vec![px(200.0); 5];
+        pix.extend([px(60.0); 3]);
+        pix.extend([px(103.0), px(154.0), px(103.0)]);
+        pix.extend([px(60.0); 9]);
+        let (pl, _, _) = unmix(&pix.repeat(3), 20, 3, &classes);
+        for j in [20 + 8, 20 + 10] {
+            assert!((pl[0][j] - 43.0 / 180.0).abs() < 0.02 && pl[1][j] == 0.0, "the blurred line at {j}: ground {} gray {}", pl[0][j], pl[1][j]);
+        }
+        // A pale line one pixel wide that falls between two pixels, covering half of one and three
+        // quarters of the other: both pixels keep their ground.
+        let mut pix = vec![px(200.0); 5];
+        pix.extend([px(60.0); 3]);
+        pix.extend([px(150.0), px(195.0)]);
+        pix.extend([px(60.0); 10]);
+        let (pl, _, _) = unmix(&pix.repeat(3), 20, 3, &classes);
+        for (j, want) in [(20 + 8, 0.5), (20 + 9, 0.75)] {
+            let (ground, gray) = (pl[0][j], pl[1][j]);
+            assert!((ground - want).abs() < 0.02 && gray == 0.0, "the line between pixels at {j}: ground {ground} gray {gray}");
+        }
+        // An edge from the gray to the charcoal blurred by 0.7 pixel: the pixels between take no
+        // ground.
+        let mut pix = vec![px(200.0); 5];
+        pix.extend([px(199.97), px(197.8), px(166.7), px(93.3), px(62.2)]);
+        pix.extend([px(60.0); 5]);
+        let (pl, _, _) = unmix(&pix.repeat(3), 15, 3, &classes);
+        for j in [15 + 7, 15 + 8] {
+            assert_eq!(pl[0][j], 0.0, "the blurred edge at {j}: ground");
+        }
+    }
+
+    #[test]
     fn row_distances_match_a_scan_of_the_window_around_each_pixel() {
         // Three classes scattered over 23 x 17 pixels, some pixels holding two, most none.
         let (w, h, k) = (23usize, 17usize, 3usize);
@@ -696,6 +1064,43 @@ mod tests {
             }
             rows.around(i, &mut dist);
             assert_eq!(dist, want, "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn every_flat_area_color_keeps_its_whole_neighborhood() {
+        // A class named 228, 228, 227 and flat areas of 222 then 223: a pixel of 225 lies within
+        // `PURE` of 223 but not of 222, so it counts as art of the class only when 223 is kept.
+        let level = |v: f32| [v / 255.0, v / 255.0, v / 255.0, 1.0];
+        let classes = vec![[228.0 / 255.0, 228.0 / 255.0, 227.0 / 255.0, 1.0], [0.0, 0.0, 0.0, 1.0]];
+        let pix = vec![level(222.0), level(222.0), level(223.0), level(223.0)];
+        let flat = vec![Some(0); pix.len()];
+        let between = vec![[None; 2]; pix.len()];
+        let colors = area_colors(&pix, &classes, &flat, &between);
+        assert_eq!(colors[0].cells.values().map(Vec::len).sum::<usize>(), 2);
+        assert!(near_area_color(&level(225.0), &colors[0]));
+        let mut only_222 = FlatColors::default();
+        only_222.push(level(222.0));
+        assert!(!near_area_color(&level(225.0), &only_222));
+    }
+
+    #[test]
+    fn flat_colors_find_what_a_scan_of_every_color_finds() {
+        let at = |r: f32, g: f32, b: f32, a: f32| [r / 255.0, g / 255.0, b / 255.0, a / 255.0];
+        let stored: Vec<Px> = (0..40u8).map(|n| at(f32::from(n) * 6.3, 255.0 - f32::from(n) * 2.9, f32::from(n % 7) * 3.1, 255.0)).collect();
+        let mut index = FlatColors::default();
+        for &q in &stored {
+            index.push(q);
+        }
+        assert!(stored.iter().all(|q| index.near(q)));
+        for r in (0..=255u8).step_by(3) {
+            for g in [0.0f32, 100.0, 140.0, 200.0, 254.0] {
+                for b in [0.0f32, 2.0, 5.0, 9.0, 18.0] {
+                    let px = at(f32::from(r), g, b, 255.0);
+                    let scan = stored.iter().any(|q| distance(&px, q) < PURE);
+                    assert_eq!(index.near(&px), scan, "{px:?}");
+                }
+            }
         }
     }
 

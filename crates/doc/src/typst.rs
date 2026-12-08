@@ -2,7 +2,7 @@
 //! the [`TypstSpec`] it keeps, so it can be edited and typeset again.
 
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect};
 
 /// The longest source or preamble typeset (bytes). A file's longer one is kept as it is, but
 /// editing refuses to typeset it.
