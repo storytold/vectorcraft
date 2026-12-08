@@ -341,6 +341,53 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// #11285: a file may hold a mapped surface's number as `1.0`, which the 3D effect does not read,
+/// so that copy draws without its mapped art. Opened from a file, the mapped rectangle and its
+/// unmapped copy are different objects: not equal, not what Select > Same > Appearance selects and
+/// not a duplicate to remove. Two copies stored alike are.
+#[test]
+fn a_copy_whose_mapped_surface_is_stored_as_a_float_is_no_duplicate() {
+    let mut s = session();
+    let mark = rect(&mut s, 300.0, 200.0, 10.0, 10.0);
+    select(&mut s, &[mark]);
+    s.execute("symbol.new", &json!({"name": "Logo"})).unwrap();
+    let a = rect(&mut s, 20.0, 20.0, 80.0, 60.0);
+    select(&mut s, &[a]);
+    let maps = json!([{"surface": 1, "symbol": "Logo"}]);
+    s.execute("effect.apply", &json!({"effect": "threeD.classicExtrude", "params": {"mapArt": maps}})).unwrap();
+    let copy = |s: &mut Session| {
+        s.edit("t", |d, _| {
+            let mut copy = d.node(a).unwrap().clone();
+            copy.id = d.alloc_id();
+            let (parent, i, _) = d.position(a).unwrap();
+            let id = copy.id;
+            d.insert(parent, i + 1, copy)?;
+            Ok(id)
+        })
+        .unwrap()
+    };
+    let b = copy(&mut s);
+    // The file, with the copy's surface written as a float.
+    let file = String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let (as_int, as_float) = (r#""surface":1,"#, r#""surface":1.0,"#);
+    assert_eq!(file.matches(as_int).count(), 2, "both copies store the integer");
+    let at = file.rfind(as_int).unwrap();
+    let edited = format!("{}{as_float}{}", &file[..at], &file[at + as_int.len()..]);
+    for (file, alike) in [(file, true), (edited, false)] {
+        let mut s = Session::new();
+        s.execute("document.open", &json!({"name": "maps.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(file.as_bytes())})).unwrap();
+        let (na, nb) = (node(&s, a).unwrap(), node(&s, b).unwrap());
+        let drawn = |n: &Node| vectorcraft_render::effects::surface_maps(&n.appearance.effects[0].params).len();
+        assert_eq!(drawn(&na) == drawn(&nb), alike, "the maps each copy draws");
+        assert_eq!(na.appearance == nb.appearance, alike);
+        select(&mut s, &[a]);
+        s.execute("select.same.appearance", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.objects.contains(&b), alike, "Select > Same > Appearance");
+        select(&mut s, &[]);
+        assert_eq!(found(&mut s, "duplicateObjects", "document") > 0, alike, "Clean Up's Duplicate Objects");
+    }
+}
+
 /// The pixel at (100, 100) of the document drawn on white.
 fn pixel(s: &Session) -> [u8; 4] {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };

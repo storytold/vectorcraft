@@ -207,7 +207,8 @@ fn path_effects_with_junk_params_round_trip() {
     .collect();
     d.node_mut(id).unwrap().appearance.effects = effects.clone();
     let back = load(&save(&d, true)).unwrap();
-    assert_eq!(back.node(id).unwrap().appearance.effects, effects);
+    // As JSON: effects with a number in another form (`3` and `3.0`) are equal, and the file keeps the form.
+    assert_eq!(serde_json::to_value(&back.node(id).unwrap().appearance.effects).unwrap(), serde_json::to_value(&effects).unwrap());
 }
 
 #[test]
