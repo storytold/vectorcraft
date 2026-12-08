@@ -3,7 +3,8 @@
 //! - **Paths** are matched anchor by anchor ([`PathPair`]): subpaths paired in order (a missing
 //!   one grows out of a point), resampled to equal anchor counts, closed ones turned to the same
 //!   winding and to the start points that keep them from twisting, or to the anchors the Blend
-//!   tool clicked.
+//!   tool clicked. An open subpath paired with a closed one runs along itself and back as a
+//!   closed one; a key that is a single point takes the other key's open or closed state.
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
@@ -524,26 +525,85 @@ pub fn lerp_affine(x: Affine, y: Affine, t: f64) -> Affine {
 // Path interpolation
 // =====================================================================================
 
-/// Grow a subpath to `n` anchors by splitting its longest segments.
+/// Grow a subpath to `n` anchors (at most 20,000 more) by splitting its segments into parts of
+/// equal length, each new anchor going to the segment whose parts are longest, so they spread
+/// evenly along it.
 fn grow(sp: &mut SubPath, n: usize) {
-    let mut guard = 0;
-    while sp.anchors.len() < n && guard < 20_000 {
-        guard += 1;
-        if sp.segment_count() == 0 {
-            match sp.anchors.last().copied() {
-                Some(a) => sp.anchors.push(Anchor::corner(a.p)),
-                None => return,
-            }
-            continue;
-        }
-        let seg = (0..sp.segment_count())
-            .max_by(|i, j| {
-                let (ci, cj) = (sp.segment(*i), sp.segment(*j));
-                (ci.p3 - ci.p0).hypot().total_cmp(&(cj.p3 - cj.p0).hypot())
-            })
-            .unwrap_or(0);
-        sp.insert_anchor(seg, 0.5);
+    let n = n.min(sp.anchors.len() + 20_000);
+    if sp.anchors.len() >= n {
+        return;
     }
+    let Some(last) = sp.anchors.last().copied() else { return };
+    if sp.segment_count() == 0 {
+        while sp.anchors.len() < n {
+            sp.anchors.push(Anchor::corner(last.p));
+        }
+        return;
+    }
+    let lens: Vec<f64> = (0..sp.segment_count()).map(|i| sp.segment(i).arclen(1e-4)).collect();
+    let mut parts = vec![1usize; lens.len()];
+    for _ in sp.anchors.len()..n {
+        let seg = (0..lens.len()).max_by(|&i, &j| (lens[i] / parts[i] as f64).total_cmp(&(lens[j] / parts[j] as f64))).unwrap_or(0);
+        if let Some(k) = parts.get_mut(seg) {
+            *k += 1;
+        }
+    }
+    // Split from the last segment back, so the segments before keep their indices. Each split
+    // cuts the first of `left` equal lengths off what remains of the segment.
+    for (seg, &k) in parts.iter().enumerate().rev() {
+        for left in (2..=k).rev() {
+            let at = seg + k - left;
+            let c = sp.segment(at);
+            let t = c.inv_arclen(c.arclen(1e-4) / left as f64, 1e-4);
+            sp.insert_anchor(at, if t.is_finite() && t > 0.0 && t < 1.0 { t } else { 1.0 / left as f64 });
+        }
+    }
+}
+
+/// Run open subpath `open` from its end nearer the start of `closed`, each measured within its
+/// own box scaled to unit size (as [`best_rotation`] compares them). When both ends are equally
+/// near, it runs from the end with the smaller x (then the smaller y). `o` turns with it.
+fn face_start(open: &mut SubPath, o: &mut Orient, closed: &SubPath) {
+    let (q, c) = (normalised(open), normalised(closed));
+    if let (Some(&first), Some(&last), Some(&start)) = (q.first(), q.last(), c.first()) {
+        let (to_last, to_first) = ((last - start).hypot2(), (first - start).hypot2());
+        let flip = if (to_last - to_first).abs() <= 1e-9 { (last.x, last.y) < (first.x, first.y) } else { to_last < to_first };
+        if flip {
+            open.reverse();
+            o.reverse();
+        }
+    }
+}
+
+/// Pad a subpath to `n` anchors with anchors on its last one, joined to it by segments of no
+/// length, so that its shape stays as it is (the last anchor's out handle moves to the last pad).
+fn pad(sp: &mut SubPath, n: usize) {
+    let len = sp.anchors.len();
+    let Some(last) = sp.anchors.last_mut().filter(|_| len < n) else { return };
+    let h_out = std::mem::replace(&mut last.h_out, last.p);
+    let fill = Anchor::corner(last.p);
+    sp.anchors.extend(std::iter::repeat_n(fill, n - len));
+    if let Some(l) = sp.anchors.last_mut() {
+        l.h_out = h_out;
+    }
+}
+
+/// Turn an open subpath into a closed one that runs along it and back again, so that it pairs
+/// with a closed subpath: every step between them stays closed and can start where they match.
+fn out_and_back(sp: &mut SubPath) {
+    let n = sp.anchors.len();
+    if sp.closed || n < 2 {
+        return;
+    }
+    let back: Vec<Anchor> = sp.anchors.get_range(1..n - 1).unwrap_or_default().iter().rev().map(|a| a.reversed()).collect();
+    if let Some(l) = sp.anchors.last_mut() {
+        l.h_out = l.h_in;
+    }
+    if let Some(f) = sp.anchors.first_mut() {
+        f.h_in = f.h_out;
+    }
+    sp.anchors.extend(back);
+    sp.closed = true;
 }
 
 /// Where `sp` sits when everything it draws is one point (a one-click path), or `None` when it
@@ -601,6 +661,9 @@ struct Orient {
     start: f64,
     reversed: bool,
     closed: bool,
+    /// An open subpath turned (as above) and then run along itself and back ([`out_and_back`]):
+    /// where that closed path now starts, as a fraction of its length.
+    fold: Option<f64>,
 }
 
 impl Orient {
@@ -610,7 +673,10 @@ impl Orient {
 
     /// The subpath now starts at the fraction `f` of its length.
     fn rotate(&mut self, f: f64) {
-        self.start += if self.reversed { -f } else { f };
+        match &mut self.fold {
+            Some(s) => *s = (*s + f).rem_euclid(1.0),
+            None => self.start += if self.reversed { -f } else { f },
+        }
     }
 
     /// The subpath now runs the other way.
@@ -639,12 +705,16 @@ impl Orient {
     }
 
     fn is_identity(&self) -> bool {
-        !self.reversed && self.seam() == 0.0
+        !self.reversed && self.seam() == 0.0 && self.fold.is_none()
     }
 
     /// Whether two subpaths were turned alike, so one stroke along both turns the same way.
     fn same_turn(&self, o: &Self) -> bool {
-        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9
+        let fold = match (self.fold, o.fold) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
     }
 }
 
@@ -845,6 +915,57 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
         let out = reoriented(&p.points, o, |f| p.unwrapped_at(f), |v| v + turns, same);
         p.points = out;
     }
+    if let Some(seam) = o.fold {
+        fold_stroke(s);
+        let doubled: Vec<f64> = lens.iter().map(|l| 2.0 * l).collect();
+        reorient_stroke(s, Orient { start: seam, closed: true, ..Orient::default() }, &doubled);
+    }
+}
+
+/// Samples along a subpath read along it and back again ([`out_and_back`]): the first half runs
+/// them at half the spacing, the second half runs them backwards (`flip` applied). Samples at the
+/// subpath's ends (read with `at` where there are none) keep the values held past the first and
+/// last samples, and the step `flip` makes where the subpath turns back.
+fn folded<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, flip: impl Fn(V) -> V) -> Vec<(f64, V)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    // An added end sample comes with a copy of the sample next to it, so the held value runs on its
+    // own and does not change the curve through the samples.
+    let mut pts = Vec::with_capacity(points.len() + 4);
+    if let Some(&first) = points.first().filter(|p| p.0 > 0.0) {
+        pts.extend([(0.0, at(0.0)), first]);
+    }
+    pts.extend_from_slice(points);
+    if let Some(&last) = points.last().filter(|p| p.0 < 1.0) {
+        pts.extend([last, (1.0, at(1.0))]);
+    }
+    let out = pts.iter().map(|&(t, v)| (t / 2.0, v));
+    let back = pts.iter().rev().map(|&(t, v)| (1.0 - t / 2.0, flip(v)));
+    out.chain(back).collect()
+}
+
+/// A stroke read along its open subpath and back again, as [`out_and_back`] runs the subpath:
+/// its width profile (sides swapped on the way back), pen recordings and a gradient along the path
+/// run out and back. Its dashes run on along the doubled length.
+fn fold_stroke(s: &mut StrokeLayer) {
+    if s.path_gradient().is_some()
+        && s.gradient_mode == StrokeGradientMode::Along
+        && let Paint::Gradient(g) = &mut s.paint
+    {
+        g.gradient = Gradient { spread: GradientSpread::Reflect, repeats: 2, ..g.gradient.unrolled().into_owned() };
+        g.swatch = None;
+    }
+    if let Some(p) = &mut s.profile {
+        let pts: Vec<(f64, (f64, f64))> = p.points.iter().map(|&(t, l, r)| (t, (l, r))).collect();
+        p.points = folded(&pts, |f| p.at(f), |(l, r)| (r, l)).into_iter().map(|(t, (l, r))| (t, l, r)).collect();
+    }
+    for p in [&mut s.pressure, &mut s.tilt, &mut s.wheel].into_iter().flatten() {
+        p.points = folded(&p.points, |f| p.at(f), |v| v);
+    }
+    for p in [&mut s.bearing, &mut s.rotation].into_iter().flatten() {
+        p.points = folded(&p.points, |f| p.unwrapped_at(f), |v| v);
+    }
 }
 
 /// `n` with every stroke read along its subpaths turned as `o` says, and on a reversed open path
@@ -975,14 +1096,42 @@ impl PathPair {
                 ob.start_at(&sb, s);
                 start_at(&mut sb, s);
             }
-            let closed = sa.closed && sb.closed && sa.anchors.len() > 2 && sb.anchors.len() > 2;
-            if closed && (sa.area() * sb.area()) < 0.0 {
+            // A closed subpath paired with an open one: the open one becomes a closed path that runs
+            // along it and back, so every step keeps its closing segment and the closed one starts
+            // where the two match best. That path has no area, so the winding check is skipped. The
+            // open key's strokes run out and back with it. Unless the Blend tool clicked it, the open
+            // one first runs from its end nearer the closed one's start, so its direction does not
+            // change the steps. A key that is a single point is not folded: it takes the other key's
+            // segments below.
+            let folded = sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1 && points.0.is_none() && points.1.is_none();
+            if folded {
+                if !sa.closed {
+                    if ka.is_none() {
+                        face_start(&mut sa, &mut oa, &sb);
+                    }
+                    out_and_back(&mut sa);
+                    oa.fold = Some(0.0);
+                }
+                if !sb.closed {
+                    if kb.is_none() {
+                        face_start(&mut sb, &mut ob, &sa);
+                    }
+                    out_and_back(&mut sb);
+                    ob.fold = Some(0.0);
+                }
+            }
+            let closed = sa.closed && sb.closed && (folded || (sa.anchors.len() > 2 && sb.anchors.len() > 2));
+            if closed && !folded && (sa.area() * sb.area()) < 0.0 {
                 ob.reverse();
                 reverse_closed(&mut sb);
             }
             let m = sa.anchors.len().max(sb.anchors.len());
             grow(&mut sa, m);
             grow(&mut sb, m);
+            // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
+            // length at its end, so that pairing the anchors drops none of the other side's.
+            pad(&mut sa, m);
+            pad(&mut sb, m);
             // A key that is a single point has no segments to keep open or closed, so it takes the
             // other key's: every step of a closed path blended to a point keeps its closing segment.
             // Its anchors and handles all go to the point, so a handle that drew nothing on the
@@ -1005,7 +1154,7 @@ impl PathPair {
             }
             if closed && !explicit {
                 let r = best_rotation(&sa, &sb);
-                if r != 0 {
+                if r != 0 && (ob.closed || ob.fold.is_some()) {
                     ob.rotate(arc_fraction(&sb, r));
                 }
                 sb.anchors.rotate_left(r);
@@ -2494,6 +2643,162 @@ mod tests {
         let line = |x: f64| PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0)], false));
         let m = PathPair::new(&line(0.0), &line(100.0), (None, Some(1))).at(0.5);
         assert_eq!(m.subpaths[0].anchors[0].p, Point::new(55.0, 0.0));
+    }
+
+    /// A square blended to a straight line: every step keeps its closing segment, whichever key
+    /// the line is, and the line drawn either way gives the same steps.
+    #[test]
+    fn closed_shape_blended_to_a_line_stays_closed_either_way() {
+        let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+        let line = |y0: f64, y1: f64| PathData::single(SubPath::polyline(&[Point::new(350.0, y0), Point::new(350.0, y1)], false));
+        let down = PathPair::new(&square, &line(100.0, 200.0), (None, None));
+        // The steps nearer the line were open, one segment short.
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &down.at(t).subpaths[0];
+            assert!(sp.closed && sp.segment_count() == 4, "the step at {t} is closed with 4 segments: {sp:?}");
+        }
+        // Key order does not matter.
+        let up_first = PathPair::new(&line(100.0, 200.0), &square, (None, None)).at(0.25);
+        assert!(up_first.subpaths[0].closed, "the step nearer a line given as the first key is closed");
+        // The line drawn upwards gives the same middle step (it twisted).
+        let sorted = |p: PathData| {
+            let mut v: Vec<(i64, i64)> = p.subpaths[0].anchors.iter().map(|a| ((a.p.x * 1e6).round() as i64, (a.p.y * 1e6).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let up = PathPair::new(&square, &line(200.0, 100.0), (None, None));
+        assert_eq!(sorted(down.at(0.5)), sorted(up.at(0.5)), "the line's direction does not change the steps");
+    }
+
+    /// A line's pen pressure, blended to a square, runs out along the line and back, so the steps
+    /// beside the line match its pressure at each end, whichever way the line was drawn.
+    #[test]
+    fn a_line_blended_to_a_square_keeps_its_pressure_at_its_ends() {
+        let keyed = |path: PathData, pressure: Option<PressureProfile>| {
+            let mut ap = Appearance::default();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            if let Some(s) = ap.stroke_mut() {
+                s.pressure = pressure;
+            }
+            Node::path(NodeId(1), path, ap)
+        };
+        let square = keyed(shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), None);
+        let line = |y0: f64, y1: f64| {
+            let path = PathData::single(SubPath::polyline(&[Point::new(350.0, y0), Point::new(350.0, y1)], false));
+            keyed(path, Some(PressureProfile { points: vec![(0.0, 0.0), (1.0, 1.0)] }))
+        };
+        for (y0, y1) in [(100.0, 200.0), (200.0, 100.0)] {
+            let step = Lerp::new(&square, &line(y0, y1), (None, None)).at(1.0);
+            let path = step.path_data().cloned().unwrap_or_else(|| panic!("a path"));
+            let sp = &path.subpaths[0];
+            let s = step.appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+            let pressure = |f: f64| s.pressure.as_ref().map_or(PressureProfile::MID, |p| p.at(f));
+            // The step's start and its point half way along are the line's two ends.
+            let (start, half) = (sp.anchors[0].p, sp.anchors[sp.anchors.len() / 2].p);
+            assert!((start.y - half.y).abs() > 99.0, "the step runs along the line and back: {sp:?}");
+            let want = |p: Point| if (p.y - y1).abs() < 1e-6 { 1.0 } else { 0.0 };
+            assert!((pressure(0.0) - want(start)).abs() < 1e-6, "pressure at the start {start:?}: {:?}", s.pressure);
+            assert!((pressure(0.5) - want(half)).abs() < 1e-6, "pressure half way at {half:?}: {:?}", s.pressure);
+        }
+        // A width profile with one sample is wide on one side all along the line: its sides swap
+        // where the step turns back, with no blend between them.
+        let mut wide = line(100.0, 200.0);
+        if let Some(s) = wide.appearance.stroke_mut() {
+            s.profile = Some(WidthProfile { points: vec![(0.5, 2.0, 0.0)] });
+        }
+        let s = Lerp::new(&square, &wide, (None, None)).at(1.0).appearance.stroke().cloned().unwrap_or_else(|| panic!("a stroke"));
+        let side = |f: f64| s.profile.as_ref().map(|p| p.at(f));
+        assert_eq!(
+            (side(0.1), side(0.4), side(0.6), side(0.9)),
+            (Some((2.0, 0.0)), Some((2.0, 0.0)), Some((0.0, 2.0)), Some((0.0, 2.0))),
+            "{:?}",
+            s.profile
+        );
+    }
+
+    /// A width profile read out and back gives the key's widths on the way out and the same widths
+    /// with their sides swapped on the way back, its curve unchanged by the samples added at the ends.
+    #[test]
+    fn a_folded_width_profile_reads_the_same_curve_out_and_back() {
+        let key = [(0.25, 0.0, 1.0), (0.75, 2.0, 3.0)];
+        let pts: Vec<(f64, (f64, f64))> = key.iter().map(|&(t, l, r)| (t, (l, r))).collect();
+        let fold: Vec<(f64, f64, f64)> =
+            folded(&pts, |f| WidthProfile::at_points(&key, f), |(l, r)| (r, l)).into_iter().map(|(t, (l, r))| (t, l, r)).collect();
+        // At the far end itself (u = 1) the path turns back, and the way out's widths hold there.
+        for u in [0.0, 0.1, 0.375, 0.6, 0.9, 0.999] {
+            let (l, r) = WidthProfile::at_points(&key, u);
+            let (ol, or) = WidthProfile::at_points(&fold, u / 2.0);
+            let (bl, br) = WidthProfile::at_points(&fold, 1.0 - u / 2.0);
+            assert!((ol - l).abs() < 1e-9 && (or - r).abs() < 1e-9, "out at {u}: {:?} against {:?}", (ol, or), (l, r));
+            assert!((bl - r).abs() < 1e-9 && (br - l).abs() < 1e-9, "back at {u}: {:?} against {:?}", (bl, br), (l, r));
+        }
+    }
+
+    /// An open line grown to more anchors gets them at equal spacing (halving the longest segment
+    /// gave 100, 150, 175, 200).
+    #[test]
+    fn grown_line_spaces_its_new_anchors_evenly() {
+        let mut sp = SubPath::polyline(&[Point::new(0.0, 100.0), Point::new(0.0, 200.0)], false);
+        grow(&mut sp, 4);
+        let ys: Vec<f64> = sp.anchors.iter().map(|a| a.p.y).collect();
+        assert_eq!(ys.len(), 4);
+        for (y, want) in ys.iter().zip([100.0, 100.0 + 100.0 / 3.0, 100.0 + 200.0 / 3.0, 200.0]) {
+            assert!((y - want).abs() < 1e-3, "anchors at thirds: {ys:?}");
+        }
+    }
+
+    /// A line whose ends lie equally near the start of the closed shape it blends to gives the
+    /// same steps whichever way it was drawn.
+    #[test]
+    fn a_line_with_ends_equally_near_the_closed_start_blends_alike_either_way() {
+        let triangle = PathData::single(SubPath::polyline(&[Point::new(0.0, -100.0), Point::new(100.0, 100.0), Point::new(-100.0, 100.0)], true));
+        let line = |x0: f64, x1: f64| PathData::single(SubPath::polyline(&[Point::new(x0, 0.0), Point::new(x1, 0.0)], false));
+        let sorted = |p: PathData| {
+            let mut v: Vec<(i64, i64)> = p.subpaths[0].anchors.iter().map(|a| ((a.p.x * 1e6).round() as i64, (a.p.y * 1e6).round() as i64)).collect();
+            v.sort_unstable();
+            v
+        };
+        let right = PathPair::new(&triangle, &line(-100.0, 100.0), (None, None)).at(0.5);
+        let left = PathPair::new(&triangle, &line(100.0, -100.0), (None, None)).at(0.5);
+        assert_eq!(sorted(right), sorted(left), "the line's direction does not change the steps");
+    }
+
+    /// An open subpath of many anchors, run along itself and back, can outgrow the closed one it
+    /// pairs with by more than `grow` adds: every step still holds all of its anchors, the way
+    /// back included.
+    #[test]
+    fn a_long_line_blended_to_a_square_keeps_its_way_back() {
+        let square = shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0));
+        let n = 10_600;
+        let pts: Vec<Point> = (0..n).map(|i| Point::new(350.0, 100.0 + i as f64 / 100.0)).collect();
+        let line = PathData::single(SubPath::polyline(&pts, false));
+        let step = PathPair::new(&square, &line, (None, None)).at(0.5);
+        let sp = &step.subpaths[0];
+        assert!(sp.closed);
+        assert_eq!(sp.anchors.len(), 2 * n - 2, "every anchor of the line out and back is in the step");
+    }
+
+    /// A Blend tool click on a line that is a later subpath starts the line there, though the
+    /// other end lies nearer the closed shape's start.
+    #[test]
+    fn a_clicked_line_in_a_later_subpath_runs_from_the_click() {
+        let square = |x0: f64, y0: f64| shapes::rectangle(Rect::new(x0, y0, x0 + 10.0, y0 + 10.0));
+        let line = SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false);
+        let a = PathData::new(square(0.0, 0.0).subpaths.into_iter().chain([line]).collect());
+        let b = PathData::new(square(200.0, 0.0).subpaths.into_iter().chain(square(80.0, 20.0).subpaths).collect());
+        // Anchor 5 is the line's second anchor, its end at x = 110.
+        let first = PathPair::new(&a, &b, (Some(5), None)).at(0.0).subpaths[1].anchors[0].p;
+        assert_eq!(first, Point::new(110.0, 0.0));
+    }
+
+    /// A closed path that is a single point, blended to an open line, takes the line's open ends:
+    /// the line is not run out and back.
+    #[test]
+    fn a_closed_point_blended_to_a_line_stays_open() {
+        let point = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.0, 0.0)], true));
+        let line = PathData::single(SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false));
+        let sp = &PathPair::new(&point, &line, (None, None)).at(0.5).subpaths[0];
+        assert!(!sp.closed && sp.anchors.len() == 2, "{sp:?}");
     }
 
     /// A start past the first subpath's anchors starts a later subpath, of a path, of a compound
