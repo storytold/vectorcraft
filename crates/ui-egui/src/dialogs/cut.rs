@@ -347,6 +347,8 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
         number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2).tooltip(if language.id == "hpgl" {
             tl!("Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.")
+        } else if language.id.starts_with("camm") {
+            tl!("Y places the cut down from the media's top edge. CAMM-GL III writes Y up from the cut's bottom edge, so Y does not move the cut in the file: the cut starts at the origin set on the machine.")
         } else {
             tl!("Distance from the media's top edge.")
         }),
@@ -373,22 +375,32 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
 /// The rows that say where Send sends the job, each shown for its kind of connection.
 #[cfg(not(target_arch = "wasm32"))]
 fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
-    let kind = fields.text("connection").unwrap_or("usb");
+    let kind = connection_kind(fields);
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("First Cutter Found").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
+    let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
+    let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
     vec![
         Param::section(tl!("Connection")),
         choice_param(
             "connection",
             tl!("Connection:"),
-            [("usb", "USB"), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")],
+            kinds.into_iter().filter(|(id, _)| vectorcraft_cut::device::USB || kind == "usb" || *id != "usb"),
         ),
-        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string()))).shown(kind == "usb"),
+        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string())))
+            .shown(kind == "usb" && vectorcraft_cut::device::USB),
         Param::new("serialPort", tl!("Serial Port:"), ParamKind::text(catalog.serial.clone().unwrap_or_default())).shown(kind == "serial"),
         Param::new("baud", tl!("Speed (bits per second):"), ParamKind::int(Some(300), Some(921_600), DEFAULT_BAUD)).shown(kind == "serial"),
         Param::new("address", tl!("Address:"), ParamKind::text("")).shown(kind == "network"),
         Param::new("devicePath", tl!("File or Device:"), ParamKind::text("")).shown(kind == "file"),
     ]
+}
+
+/// The kind of connection `fields` choose. When they choose none, it is `usb`, or `serial` in a build
+/// without USB support ([`vectorcraft_cut::device::USB`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_kind(fields: &DialogFields) -> &str {
+    fields.text("connection").unwrap_or(if vectorcraft_cut::device::USB { "usb" } else { "serial" })
 }
 
 /// The web build sends nothing, so it has no Connection rows.
@@ -402,7 +414,9 @@ fn connection_rows(_: &Catalog, _: &DialogFields) -> Vec<Param> {
 fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
     use vectorcraft_cut::device::{BAUDS, Connection};
     let text = |key: &str| fields.text(key).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    match fields.text("connection").unwrap_or("usb") {
+    match connection_kind(fields) {
+        // A saved choice of USB, in a build without it, until another connection is chosen.
+        "usb" if !vectorcraft_cut::device::USB => Err("USB cutters are not available on this system: choose another connection".to_string()),
         "usb" => Ok(Connection::Usb { location: text("usbDevice").filter(|at| at != FIRST_CUTTER) }),
         "serial" => {
             let path = text("serialPort").ok_or("enter the serial port the cutter is on")?;
@@ -507,6 +521,11 @@ fn preset(app: &VectorcraftApp, catalog: &Catalog, machine: &str) -> Map<String,
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("no document".into());
+    }
+    // Cut is open with a send running: it stays open as it is, so the send keeps its progress and
+    // its result.
+    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        return Ok(Value::Null);
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
     let catalog = Catalog::read(&reply);
@@ -815,9 +834,11 @@ fn tools_of(fields: &DialogFields) -> DialogFields {
 }
 
 /// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
-/// open dialog, and whether one was. A tool setting changed since the last call, in the same
-/// request as the machine, is kept.
+/// open dialog, and whether one was. A tool setting changed since the last call, or set by a
+/// request since then to the value it already had, in the same request as the machine, is kept.
 fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
+    let named = app.dialogs().and_then(|d| d.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_named())));
+    let named = named.unwrap_or_default();
     let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
@@ -828,7 +849,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
         let probe = DialogFields::from_pairs([("machine", id.as_str())]);
         let loaded = form::fields_of(&rows(&catalog, &probe), &json);
         for key in TOOL_KEYS {
-            if out.get(key) != open.tools.get(key) {
+            if out.get(key) != open.tools.get(key) || named.iter().any(|n| n == key) {
                 continue;
             }
             let value = loaded.get(key).cloned();
@@ -854,6 +875,16 @@ fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields 
     match synced(app, fields) {
         (fields, true) => fields_of(app).unwrap_or(fields),
         (fields, false) => fields,
+    }
+}
+
+/// Before each `ui.dialog.set`: loads the tool settings of a machine that earlier requests chose, so the fields the
+/// next request names are judged against that request alone.
+pub(crate) fn sync(app: &mut VectorcraftApp) {
+    if app.cut_dialog.is_some()
+        && let Some(fields) = fields_of(app)
+    {
+        sync_machine(app, fields);
     }
 }
 

@@ -240,7 +240,7 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }
-    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, x.label().to_string())).collect();
+    let intents = Intent::ALL.iter().enumerate().map(|(i, x)| (i, intent_label(*x).to_string())).collect();
     let current = Intent::ALL.iter().position(|i| i.id() == st.intent.id()).unwrap_or_default();
     if let Some(i) = pick(ui, tl!("Intent:"), true, true, current, intents)
         && let Some(intent) = Intent::ALL.get(i)
@@ -412,6 +412,16 @@ fn policy_label(p: Policy) -> &'static str {
     }
 }
 
+/// The name of rendering intent `i` in the UI language.
+pub(crate) fn intent_label(i: Intent) -> &'static str {
+    match i {
+        Intent::Perceptual => tl!("Perceptual"),
+        Intent::RelativeColorimetric => tl!("Relative Colorimetric"),
+        Intent::Saturation => tl!("Saturation"),
+        Intent::AbsoluteColorimetric => tl!("Absolute Colorimetric"),
+    }
+}
+
 /// The status bar's line after Gamut Check finds `n` colors outside the CMYK gamut.
 pub(crate) fn gamut_check_status(n: usize) -> String {
     if n == 0 {
@@ -555,6 +565,26 @@ mod tests {
         panel.secondary_click("Menu Test Ink (spot)");
         panel.click_menu_item("Show All Plates");
         assert_eq!(visible(), all);
+    }
+
+    /// The Intent menu shows the working intent's name in the interface language.
+    #[test]
+    fn intent_menu_names_the_intent_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        // The interface language is process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::intent_menu_names_the_intent_in_the_interface_language") {
+            return;
+        }
+        let intent = cms::working_settings().intent;
+        crate::i18n::set_current(crate::i18n::Lang::from_code("cs").expect("cs registered"));
+        let shown = intent_label(intent);
+        assert_ne!(shown, intent.label(), "the catalog names the intent");
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let panel = Panel::new(app, settings_rows);
+        let (czech, english) = (panel.shows_value(shown), panel.shows_value(intent.label()));
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert!(czech && !english, "the menu shows {shown:?}");
     }
 
     #[test]

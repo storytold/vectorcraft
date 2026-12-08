@@ -1755,3 +1755,48 @@ fn ok_keeps_an_agent_setting_changed_while_preferences_is_open() {
     assert_eq!(last.read_root, "/elsewhere", "the window did not send back the folder it opened with");
     assert_eq!(last.when_app_closed, craft::automation::agents::WhenAppClosed::Error);
 }
+
+/// After a frame of the whole app: whether the root it gives the runtime runs right to left, and whether egui's own
+/// widgets are laid out right to left.
+fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    crate::testing::app_frame(a, &ctx, egui::RawInput::default());
+    let root = a.frame_input(craft::ui::runtime::frame::take_output(&ctx)).root.direction.is_rtl();
+    (root, ctx.global_style().right_to_left)
+}
+
+/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
+/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+#[test]
+fn direction_follows_the_language_unless_set() {
+    let mut a = app();
+    assert_eq!(a.session.prefs.ui_direction, "language");
+    assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
+    for rtl in ["ar", "fa"] {
+        a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
+        assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
+    }
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "ltr"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "Left to Right keeps a Persian interface left to right");
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "en"})).unwrap();
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "rtl"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "Right to Left lays an English interface out right to left");
+    a.run("prefs.set", json!({"key": "uiDirection", "value": "language"})).unwrap();
+    assert_eq!(interface_rtl(&mut a), (false, false), "back to the language's direction");
+}
+
+/// Direction chosen in Preferences shows before OK, Cancel puts the saved one back, and OK keeps it.
+#[test]
+fn direction_shows_before_ok_and_cancel_restores_it() {
+    let mut a = app();
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    assert_eq!(interface_rtl(&mut a), (true, true), "the draft's direction shows while the window is open");
+    cancel(&mut a);
+    assert_eq!(interface_rtl(&mut a), (false, false), "Cancel puts the saved direction back");
+    open(&mut a, Some("User Interface"));
+    set_field(&mut a, "uiDirection", json!("rtl")).unwrap();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.ui_direction, "rtl");
+    assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
+}
