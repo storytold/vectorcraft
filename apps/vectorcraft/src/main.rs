@@ -809,7 +809,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(feature = "wgpu")]
     let compositor = gpu::preferred_compositor(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
-    let chosen_gpu = !matches!(&gpu_pref, craft_gpu_device::Preference::Auto) || power_env.is_some();
+    let chosen_gpu = !gpu::automatic(&gpu_pref, power_env);
     #[cfg(feature = "wgpu")]
     if !chosen_gpu {
         let listed: Vec<String> = displays.iter().map(ToString::to_string).collect();
