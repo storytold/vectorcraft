@@ -1175,6 +1175,148 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     compare(&mut app, "the Curvature tool", &same);
 }
 
+/// How many stroked lines in `shapes` reach further than four line widths and a point from their own points, as the
+/// frame tessellates them: a corner drawn as a miter spike.
+fn spikes(shapes: &[egui::Shape], ctx: &egui::Context) -> usize {
+    let options = ctx.tessellation_options(|options| *options);
+    let spiked = |shape: &egui::Shape| {
+        let egui::Shape::Path(path) = shape else { return false };
+        if path.stroke.width <= 0.0 || path.points.is_empty() {
+            return false;
+        }
+        let mut tessellator = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+        let reach = Rect::from_points(&path.points).expand(4.0 * path.stroke.width + 1.0);
+        mesh.vertices.iter().any(|vertex| !reach.contains(vertex.pos))
+    };
+    shapes.iter().filter(|shape| spiked(shape)).count()
+}
+
+// A closed path with a corner that turns back almost on itself (0.09°) is outlined without a spike: under the
+// Selection tool, with Direct Selection, with a segment selected, and with a path thickness set on the anchors layer.
+#[test]
+fn a_corner_that_turns_back_draws_no_spike_when_selected() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let sliver = id_of(&app.run("path.create", json!({"d": "M100 100 L300 100 L100 100.3 Z"})).unwrap());
+    let ctx = crate::testing::ui_context();
+    let check = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+        canvas_frame(app, &ctx, vec![]);
+        if let Some(marks) = app.canvas.selection_marks.as_mut() {
+            change(&mut marks.anchors);
+        }
+        let shapes = canvas_shapes(app, &ctx, false);
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Path(_))), "{case}: the outline is drawn");
+        assert_eq!(spikes(&shapes, &ctx), 0, "{case}: no line reaches past its corners");
+    };
+    let same = |_: &mut Anchors| {};
+    app.run("select.set", json!({"ids": [sliver.0]})).unwrap();
+    app.select_tool("selection");
+    check(&mut app, "the Selection tool", &same);
+    app.select_tool("directSelection");
+    check(&mut app, "Direct Selection", &same);
+    app.session.active_mut().unwrap().selection.segments.insert(sliver, [(0, 0)].into_iter().collect());
+    app.canvas.selection_marks = None;
+    check(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.canvas.selection_marks = None;
+    check(&mut app, "a path thickness", &|anchors| anchors.options.thickness = Some(3.0));
+}
+
+// Each selected path is stroked once, by the selection's outline: the anchors layer draws no second line over it.
+#[test]
+fn a_selected_path_is_outlined_once() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    // A triangle, so the bounding box does not trace it too.
+    let triangle = id_of(&app.run("path.create", json!({"d": "M100 100 L200 100 L150 200 Z"})).unwrap());
+    app.run("select.set", json!({"ids": [triangle.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        let shapes = canvas_shapes(&mut app, &ctx, false);
+        let view = app.canvas_view().unwrap();
+        let corners = [(100.0, 100.0), (200.0, 100.0), (150.0, 200.0)].map(|(x, y)| view.to_screen(Point::new(x, y)));
+        let traces = |shape: &&egui::Shape| {
+            let egui::Shape::Path(path) = shape else { return false };
+            path.stroke.width > 0.0 && corners.iter().all(|corner| path.points.iter().any(|p| p.distance(*corner) < 0.5))
+        };
+        assert_eq!(shapes.iter().filter(traces).count(), 1, "{tool}: one line traces the triangle");
+    }
+}
+
+/// The widths of the lines among `shapes` that pass within half a point of every corner in `corners`.
+fn widths_tracing(shapes: &[egui::Shape], corners: &[egui::Pos2]) -> Vec<f32> {
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Path(path) if corners.iter().all(|corner| path.points.iter().any(|p| p.distance(*corner) < 0.5)) => Some(path.stroke.width),
+            _ => None,
+        })
+        .filter(|width| *width > 0.0)
+        .collect()
+}
+
+fn widest(widths: &[f32]) -> f32 {
+    widths.iter().copied().fold(0.0, f32::max)
+}
+
+// With two objects selected, the key object (`select.key`) is drawn with a line at least twice as heavy as the line
+// around the other selected object, so the key can be told apart from the rest of the selection (#11168).
+#[test]
+fn the_key_object_is_outlined_at_least_twice_as_heavy_as_the_other_selected_object() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    // Triangles, so the bounding box does not trace them.
+    let plain = [(40.0, 60.0), (140.0, 60.0), (90.0, 160.0)];
+    let keyed = [(220.0, 60.0), (320.0, 60.0), (270.0, 160.0)];
+    let d = |c: [(f64, f64); 3]| format!("M{} {} L{} {} L{} {} Z", c[0].0, c[0].1, c[1].0, c[1].1, c[2].0, c[2].1);
+    let a = id_of(&app.run("path.create", json!({"d": d(plain)})).unwrap());
+    let b = id_of(&app.run("path.create", json!({"d": d(keyed)})).unwrap());
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("select.key", json!({"id": b.0})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let shapes = canvas_shapes(&mut app, &ctx, false);
+    let view = app.canvas_view().unwrap();
+    let screen = |c: [(f64, f64); 3]| c.map(|(x, y)| view.to_screen(Point::new(x, y)));
+    let (line, key) = (widths_tracing(&shapes, &screen(plain)), widths_tracing(&shapes, &screen(keyed)));
+    assert!(!line.is_empty() && !key.is_empty(), "both objects are outlined: {line:?} {key:?}");
+    assert!(widest(&key) >= 2.0 * widest(&line), "the key line is {key:?} wide over a selection line {line:?} wide");
+}
+
+// A key anchor (Align to Key Anchor) is framed with a line at least twice as heavy as the selection's line around its
+// path, as heavy as a key object's outline.
+#[test]
+fn the_key_anchor_frame_is_at_least_twice_as_heavy_as_the_selection_line() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let corners = [(100.0, 40.0), (200.0, 60.0), (150.0, 160.0)];
+    let id = id_of(&app.run("path.create", json!({"d": "M100 40 L200 60 L150 160 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    app.run("select.key", json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let shapes = canvas_shapes(&mut app, &ctx, false);
+    let view = app.canvas_view().unwrap();
+    let line = widths_tracing(&shapes, &corners.map(|(x, y)| view.to_screen(Point::new(x, y))));
+    let anchor = view.to_screen(Point::new(150.0, 160.0));
+    let frames: Vec<f32> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.rect.center().distance(anchor) < 0.5 => Some(rect.stroke.width),
+            _ => None,
+        })
+        .collect();
+    assert!(!line.is_empty() && !frames.is_empty(), "the path is outlined and the key anchor framed: {line:?} {frames:?}");
+    assert!(widest(&frames) >= 2.0 * widest(&line), "the key anchor's frame is {frames:?} wide over a selection line {line:?} wide");
+}
+
 // The canvas tessellates the anchor marks once and paints the kept mesh while nothing they show changes: frames that
 // change nothing tessellate none, and a new selection, a scroll of the view and a new zoom each tessellate them once.
 #[test]

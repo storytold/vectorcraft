@@ -65,7 +65,7 @@ fn turning_it_on_snaps_the_path_in_one_undo_step() {
     assert_eq!(points(&s, id), before);
     // An odd stroke weight centered on the path puts the edges on half points, and the stroke
     // weight becomes whole.
-    s.execute("stroke.set", &json!({"weight": 0.8})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1.2})).unwrap();
     s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
     assert_eq!(points(&s, id), [(10.5, 20.5), (40.5, 20.5), (40.5, 30.5), (10.5, 30.5)]);
     assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 1.0);
@@ -348,9 +348,10 @@ fn compound_points(s: &Session, id: u64) -> Vec<(f64, f64)> {
     n.children().unwrap().iter().flat_map(|k| k.path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect::<Vec<_>>()).collect()
 }
 
-/// A stroke edit on a pixel-aligned path rounds the new weight and snaps the path again: a 0.8 pt
-/// weight becomes 1 pt with the edges on half points, a centered 3 pt stroke keeps the edges on
-/// half points, and Stroke Weight Up keeps the weight whole; all in the stroke edit's one undo step.
+/// A stroke edit on a pixel-aligned path rounds a new weight of 1 pt or more and snaps the path
+/// again: a 1.2 pt weight becomes 1 pt with the edges on half points, a centered 3 pt stroke keeps
+/// the edges on half points, and Stroke Weight Up keeps the weight whole; all in the stroke edit's
+/// one undo step.
 #[test]
 fn stroke_edits_keep_it_aligned() {
     let mut s = new_doc();
@@ -358,7 +359,7 @@ fn stroke_edits_keep_it_aligned() {
     s.execute("object.setPixelAligned", &json!({})).unwrap();
     assert_eq!(points(&s, id), [(10.0, 21.0), (41.0, 21.0), (41.0, 30.0), (10.0, 30.0)]);
     let steps = undo_len(&s);
-    s.execute("stroke.set", &json!({"weight": 0.8})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1.2})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 1.0);
     assert_eq!(points(&s, id), [(10.5, 21.5), (41.5, 21.5), (41.5, 30.5), (10.5, 30.5)]);
     assert_eq!(undo_len(&s), steps + 1);
@@ -371,7 +372,7 @@ fn stroke_edits_keep_it_aligned() {
     // Inside alignment puts the stroke within the path, so the anchors go back to whole points.
     s.execute("stroke.set", &json!({"align": "inside"})).unwrap();
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
-    s.execute("stroke.set", &json!({"align": "center", "weight": 0.6})).unwrap();
+    s.execute("stroke.set", &json!({"align": "center", "weight": 1.4})).unwrap();
     s.execute("stroke.weightUp", &json!({})).unwrap();
     let w = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width();
     assert_eq!(w, w.round(), "{w}");
@@ -1099,6 +1100,55 @@ fn align_new_objects_reaches_grids_flares_and_add_on_shapes() {
     s.execute("object.setPixelAligned", &json!({"ids": [later]})).unwrap();
     assert_eq!(points(&s, drawn), points(&s, later));
     assert_ne!(points(&s, drawn), unaligned, "the box has segments to snap");
+}
+
+/// A stroke weight below 1 pt on a pixel-aligned path is kept as it was set, by `stroke.set`, by
+/// Stroke Weight Down from 1 pt and for art drawn with it, and the path still snaps, its horizontal
+/// and vertical segments on whole points (the painted edges of the thin stroke fall between grid
+/// lines); a weight of 1 pt or more still becomes whole. Covers the lines of a rectangular
+/// grid drawn while Align New Objects to Pixel Grid is on (#11244).
+#[test]
+fn a_stroke_weight_below_one_point_is_kept() {
+    let mut s = new_doc();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    let grid = s.execute("shape.rectangularGrid", &json!({"x": 10.3, "y": 20.6, "width": 100.4, "height": 50.7})).unwrap()["id"].as_u64().unwrap();
+    let lines: Vec<u64> = s.doc().unwrap().doc.node(NodeId(grid)).unwrap().children().unwrap().iter().map(|c| c.id.0).collect();
+    assert!(lines.len() > 1, "the grid has a frame and dividers: {lines:?}");
+    s.execute("select.set", &json!({"ids": [grid]})).unwrap();
+    let steps = undo_len(&s);
+    s.execute("stroke.set", &json!({"weight": 0.5})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    assert!(
+        lines.iter().all(|id| aligned(&s, *id) && !strokes(&s, *id).is_empty() && strokes(&s, *id).iter().all(|(_, w)| *w == 0.5)),
+        "{:?}",
+        lines.iter().map(|id| strokes(&s, *id)).collect::<Vec<_>>()
+    );
+    // A weight that is not odd puts a divider on a whole point across its length, and the frame
+    // has every corner on whole points.
+    let on_whole = |p: &[(f64, f64)]| {
+        whole(p) || (p.iter().all(|q| q.1 == p[0].1) && p[0].1 == p[0].1.round()) || (p.iter().all(|q| q.0 == p[0].0) && p[0].0 == p[0].0.round())
+    };
+    assert!(lines.iter().all(|id| on_whole(&points(&s, *id))), "{:?}", lines.iter().map(|id| points(&s, *id)).collect::<Vec<_>>());
+    // A rectangle drawn with the 0.5 pt stroke keeps it.
+    let rect = s.execute("shape.rectangle", &json!({"x": 10.3, "y": 200.6, "width": 30.4, "height": 9.7})).unwrap()["id"].as_u64().unwrap();
+    assert!(aligned(&s, rect));
+    assert_eq!(strokes(&s, rect).iter().map(|(_, w)| *w).collect::<Vec<_>>(), [0.5]);
+    assert_eq!(points(&s, rect), [(10.0, 201.0), (41.0, 201.0), (41.0, 210.0), (10.0, 210.0)]);
+    // Stroke Weight Down from 1 pt goes below it.
+    s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+    s.execute("stroke.weightDown", &json!({})).unwrap();
+    let w = s.doc().unwrap().doc.node(NodeId(rect)).unwrap().appearance.stroke_width();
+    assert!(w > 0.0 && w < 1.0, "{w}");
+    // 1 pt or more still becomes whole.
+    s.execute("stroke.set", &json!({"weight": 1.4})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(rect)).unwrap().appearance.stroke_width(), 1.0);
+    // Turning the property on keeps a weight below 1 pt too.
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": false})).unwrap();
+    let plain = path(&mut s, "M110.3 20.6 L140.7 20.6 L140.7 30.3 L110.3 30.3 Z", 0.3);
+    assert!(!aligned(&s, plain));
+    s.execute("object.setPixelAligned", &json!({"ids": [plain]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(plain)).unwrap().appearance.stroke_width(), 0.3);
+    assert_eq!(points(&s, plain), [(110.0, 21.0), (141.0, 21.0), (141.0, 30.0), (110.0, 30.0)]);
 }
 
 /// The document's Align New Objects to Pixel Grid is saved in the native file only when on and

@@ -475,6 +475,45 @@ mod tests {
         assert!(!crate::menus::enabled(&app, "ui.expandDialog"));
     }
 
+    /// The Expand dialog's enabled-state fields in docs/control-protocol.md.
+    const CONTROL_EXPAND: [&str; 3] = [
+        "`__canObject`, `__canFill` and `__canStroke` say which of them is enabled",
+        "`__canGradient` says whether `gradient` is enabled",
+        "`__canSteps` says whether `steps` is, which also needs `gradient: \"objects\"`",
+    ];
+
+    /// The fields that say which Expand options are enabled, as docs/control-protocol.md names them and `ui.inspect`
+    /// lists them, follow the selection and the `gradient` set through the control channel.
+    #[test]
+    fn the_documented_can_fields_say_which_options_are_enabled() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &CONTROL_EXPAND);
+        let mut app = app();
+        gradient_rectangle(&mut app);
+        app.run("ui.expandDialog", json!({})).unwrap();
+        let listed = |app: &VectorcraftApp| {
+            let top = crate::control::inspect(app, &ctx(app))["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Expand is listed");
+            top["fields"].clone()
+        };
+        let f = listed(&app);
+        let can = |f: &Value| {
+            (f["__canObject"].clone(), f["__canFill"].clone(), f["__canStroke"].clone(), f["__canGradient"].clone(), f["__canSteps"].clone())
+        };
+        assert_eq!(can(&f), (json!(true), json!(true), json!(false), json!(true), json!(true)), "a gradient fill and no stroke: {f}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "gradient", "value": "mesh"}));
+        assert_eq!(r["ok"], true, "{r}");
+        // The dialog works its enabled states out when it draws.
+        let window = ctx(&app);
+        crate::testing::app_frame(&mut app, &window, egui::RawInput::default());
+        let f = listed(&app);
+        assert_eq!(can(&f), (json!(true), json!(true), json!(false), json!(true), json!(false)), "a mesh takes no object count: {f}");
+        let field = "__canSteps";
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": true}));
+        assert_eq!(r["ok"], false, "the enabled states are not set through `ui.dialog.set`: {r}");
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.cancel", json!({}));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+
     /// A rectangle with a linear gradient fill and no stroke is selected.
     fn gradient_rectangle(app: &mut VectorcraftApp) {
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();

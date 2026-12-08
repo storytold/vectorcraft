@@ -100,7 +100,7 @@ queries; it has no canvas on which to draw decorations.
 
 ## Install and register
 
-From the repository root, with Rust 1.95+ and the platform's source-build prerequisites installed:
+From the repository root, with Rust 1.100+ and the platform's source-build prerequisites installed:
 
 ```sh
 cargo install --path apps/vectorcraft-cli --locked
@@ -188,7 +188,12 @@ the suite) keep the agent to the folders you give it:
 - A path the agent gives stays in a save or export reply, with the files written beside it. Paths it did not
   give are left out when they are outside the read roots. `save_file`, `document.save` and `file.save` without
   a `path` write the document's own file: the reply then has no `path`, and `files` and `linked` name the files
-  written beside it by their file names. A save without a path known (`file.saveAs` and `file.saveCopy` without
+  written beside it by their file names. In the desktop app, when the document's own file is outside the read
+  roots, `file.save` does not read the file to compare it with the version the app last read or wrote: it replies
+  `{pending: "changedOnDisk"}` when the file's metadata (size, modification time, and on Unix its inode and
+  change time, on Windows its creation time) changed since then, and writes it otherwise. A save to that file
+  (`file.saveCopy` over it included, when the path it is given has the file's own name, ignoring letter case)
+  records only that metadata for the next such check. A save without a path known (`file.saveAs` and `file.saveCopy` without
   one, a document never saved) leaves out the suggested `folder`. `document.exportForScreens` into the `folder`
   of its `exportPreset` leaves out the ZIP's `path` and lists `files` relative to that folder, and an error
   for that export names the folder by its name alone. With Background Export on, an export into the `folder` of
@@ -876,7 +881,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
 | `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
 | `type_text` | `{text}` | Remote only. |
-| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` cannot change a `__` field other than the dialog's controls held under a `__` name (such as Save PDF's `__section` or the Preferences `__search`): the `__command` and `__params` of a `confirm` or `command` dialog, and every other `__` field that holds what OK acts on, are refused with "the `<kind>` dialog cannot set protected field `<field>`", so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
+| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
@@ -6196,7 +6201,7 @@ already walks Image Trace. Short agent entry points:
   Symbol Type, `static` by default for the command and `dynamic` by default in the Symbol Options dialog;
   `alignToPixelGrid` is Symbol Options › Align to Pixel Grid, off by default: when it is on, the horizontal and
   vertical straight segments of the paths in the symbol's art snap to whole points (half points for an odd centered
-  stroke) as the art is drawn at the symbol's natural size, its stroke weights become whole points, and each instance
+  stroke) as the art is drawn at the symbol's natural size, its stroke weights of 1 pt or more become whole points, and each instance
   placed at that size, reflected across one axis or not, moves to whole points and goes back to them after every move;
   VectorCraft leaves a scaled, rotated (a half turn included) or sheared instance, and an instance in another symbol's
   art, where it is, snaps the art again after it is edited, and does not count
@@ -6796,13 +6801,14 @@ already walks Image Trace. Short agent entry points:
   than 8 MiB (`the action set would be larger than 8 MiB`), and then no recording starts. The panel's Create
   New Action button and menu's New Action… open the `actionNew` dialog, whose Record runs this; its Choose Align To at
   playback checkbox sets `automaticAlignTo`.
-- Actions: `ui.action.record {set?, action?, after?}` starts recording a new action in the chosen set, or the current
-  set when `set` is left out, and returns `{set, name}`. With no sets, it creates Set 1. The action gets the next
-  available `Action N` name in that set. With `action`, it records into the action at `action` in set `set` instead
+- Actions: `ui.action.record {set?, action?, after?}` adds a new action with no steps after the existing actions of the
+  chosen set, or the current set when `set` is left out, starts recording into it, and returns `{set, name}`. With no
+  sets, it creates Set 1. The action gets the next available `Action N` name in that set, and `ui.action.stop` puts
+  the recorded steps in it; when none were recorded, the action stays with no steps. With `action`, it records into the action at `action` in set `set` instead
   and returns `{set, action, name}`: `ui.action.stop` puts the recorded steps after step `after` of that action, or
   after its last step when `after` is left out, and the steps after them keep whether they are excluded. The Actions
-  panel's Begin Recording button runs this command with the selected action and its selected step, and with neither
-  when no action is selected. `action` without `set`, `after` without `action`, an index past the last set, action or
+  panel's Begin Recording button runs this command with the selected action and its selected step. When no action is
+  selected, the button opens the `actionNew` dialog instead, as the Create New Action button does. `action` without `set`, `after` without `action`, an index past the last set, action or
   step, an invalid set or an existing recording is an error and leaves the sets and recording unchanged, and so is a
   set where the new action
   would give it more than 1,000 actions or an action set file larger than 8 MiB. While a recording (this one or
@@ -6975,9 +6981,9 @@ already walks Image Trace. Short agent entry points:
   keeps its value. Any other `speed` or `seconds` is an error, and then nothing changes. The setting is kept with the UI
   preferences. The panel menu's Playback Options… opens the `actionPlayback` dialog (`speed`, `seconds`), whose OK runs
   this. Batch… (`action.batch`) plays every step at once whatever the setting.
-- Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` made
-  for it or the action `ui.action.record` named, at the place it named, else in a new action after the last action of
-  its set, and returns `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
+- Actions: `ui.action.stop {}` ends the recording in progress and keeps its steps, in the action `ui.action.new` or
+  `ui.action.record` made for it, or the action `ui.action.record` named, at the place it named, and returns
+  `{stopped}`. It also ends an action playing at Step by Step or Pause For, or one waiting at a stop, whose message box closes: the steps already played
   stay, and the rest do not play. With nothing
   recording or playing it changes nothing. The panel's Stop Playing/Recording button runs this.
 - Action sets: `ui.actionSet.delete {sets?: [index], ids?: [id]}` deletes the Actions panel's sets at these indexes
@@ -10608,15 +10614,18 @@ the help page,
 It returns `{ids}`, the objects whose property changed. While the property is on:
 
 - The object's horizontal and vertical straight segments sit on whole points, or on half points when a stroke centered
-  on the path has an odd weight, so that the stroke's edges fall on the pixel grid. A stroke that is hidden or has no
-  paint does not count. Its stroke weights are whole points, at least 1.
+  on the path has an odd weight, so that the edges of a stroke of whole points fall on the pixel grid. A stroke that is
+  hidden or has no paint does not count. Its stroke weights of 1 pt or more are whole points; a weight below 1 pt is
+  kept as it was set (VectorCraft's own rule), and its painted edges fall between grid lines. Its segments snap to
+  half points when another visible, painted, centered stroke on the object has an odd weight, and to whole points
+  otherwise.
 - Every move, scale, rotation, reflection, shear, Transform Each, Align or Distribute move (of objects or of
   direct-selected anchors), Transform panel change, move of direct-selected anchors or of one anchor
   (`path.moveAnchor`), new anchors from `path.setAnchors`, live shape change (`object.setLiveShape`), move of a
   compound path's path on its own, and artboard move or resize that carries the art (`artboard.move` with
   `moveArt`, `artboard.setProps` with art, Rearrange Artboards) snaps those segments again, as do the art copies of `artboard.move` with `copy` and Duplicate
   Artboards, the copies that `edit.duplicate` and the paste commands move, and `object.slice.move` of an object slice,
-  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds the new weight. An
+  and so does every `stroke.set`, `stroke.weightUp` and `stroke.weightDown` edit, which also rounds a new weight of 1 pt or more. An
   appearance edit that adds, removes, hides, repaints or reweighs a stroke snaps them again too:
   `appearance.setItem`, `appearance.addStroke`, `appearance.removeItem`, `appearance.clear`,
   `appearance.reduceToBasic`, `appearance.showAllHidden`, `appearance.transfer` (both objects), `appearance.copyFrom`
@@ -13990,15 +13999,25 @@ checked. A job whose toolpaths, each pass and the overcut counted, would hold mo
 before they are made. Every value is checked: one of the wrong type or out of range is an error, and nothing is written.
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
-(the default first), `mediaWidth` and `mediaLength` where they are published, the program's step for each language
+(the default first), `mediaWidth` and `mediaLength` where they are published (`mediaWidth` is the widest cut across
+the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads; a job
+for one may give the loaded media's width, up to the widest it loads (484 mm for a CE7000-40 that cuts 375 mm), and
+its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
 the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
+and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
+[Expert II](https://www.gccworld.com/product/cutting-plotter-standard/expert-ii),
+[Jaguar V](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar-v),
+[Jaguar VI](https://www.gccworld.com/product/cutting-plotter-supremacy/jaguar6),
+[RX II](https://www.gccworld.com/product/cutting-plotter-supremacy/rx-ii); the RX II 101S takes the page's 1010 mm),
 and none of its rows has been checked on the machine itself. The reply also lists the `tools` and `languages` with
 what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
-`tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, and a media size
-past the machine's is refused. `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
+`tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
+past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
+width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
+(3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
 `toolSpeed` is set only in the GP-GL languages and `toolForce` and `bladeOffset` (mm, from 0 to 2; default 0.9)
 only in the Silhouette ones: given in another language, or for a
@@ -14009,10 +14028,10 @@ Silhouette job with a blade, not a pen, and without `bladeOffset` writes a blade
 `cut.preview` returns `paths`, the toolpaths in cut order with each pass and the overcut, and `travel`, the head-up
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
-same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` the bottom-left corner its `y`
-is measured up from, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
+same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` and `"dmpl"` the bottom-left
+corner their `y` is measured up from, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
 language with registration marks the first mark, which the machine measures from once it has found the marks. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
-`cut.export` writes; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+`cut.export` writes, and with `"dmpl"` the closing move back to the origin; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
 cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
 (default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
 `mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
@@ -14026,8 +14045,11 @@ travel the same way as `cut.preview`.
 then `PUx,y;` and `PDx,y,…;` for each path, then `PU;` and `SP0;`, 40 units to the millimeter, `x` from the media's
 left edge and `y` up from the media's bottom edge when `mediaLength` is given, else from the lowest point the cut
 reaches, as the HP-GL/2 and HP RTL Reference Guide defines the instructions;
-[book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146))
-or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
+[book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146)),
+`"dmpl"` (`;:` and `EC1`, then `Ux,y` to the start of each path and `Dx,y,…` along it, then `U0,0` and `@`, one
+command per line, in 0.001 in steps, `x` and `y` measured as for `"hpgl"`; the `EC1` setup and the `U` and `D`
+moves follow the device definition the [DMPL article](https://en.wikipedia.org/wiki/DMPL) lists, and the program has
+not been checked on a machine), or `"gpgl"` (`M` to the start and `D` to each further point, the feed axis first, in 0.1 mm steps, each command
 followed by ETX, then a move below the cut, as the
 [GP-GL command list](https://web.archive.org/web/20160801023226/http://ohthehugemanatee.net/uploads/2011/07/GP-GL.pdf)
 describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` with the speed), or the GP-GL
@@ -14057,12 +14079,42 @@ dialog cuts the selection with the default `tolerance` and estimates the time at
 cut to the last, with the head-up moves, the media's edges, the path count, lengths and time, the start point of each
 of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
-changes. Choosing a machine loads the tool settings and media size last used with it. Export Cut File (OK) asks where
-to save and runs `cut.export`; a refused setting keeps the dialog open, and so does a path naming the file the document
-was read from when reading it left things out. That file picked in the save panel is not written either: the status
-line says why, and OK can be chosen again to pick another file. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
-first 500 lines, then how many more lines the program has. Send is disabled. OK and Dry Run remember the settings in
-the preferences, the tool settings and media size under the machine.
+changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
+still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
+and media size last used with it. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
+keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
+things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
+allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
+first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
+preferences, the tool settings and media size under the machine.
+
+Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
+it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
+`first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
+`baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
+(`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its
+progress, and the port is closed once the job is sent, which is when some machines start it. A Silhouette machine
+reached by `usb`, `serial` or `network` is asked for its status until it reports ready, and a job with registration
+marks waits for the machine to find them before the cut is sent. A status query is sent only once the one before it
+has been answered up to the reply's end mark (ETX); a reply cut off by a read that timed out is read on, and a reply
+that reaches 256 bytes without its ETX fails the send. Input that arrives unasked is dropped before each status
+query: over `usb` or `network`, more than 64 KiB of it still arriving fails the send, and over `serial` the port's
+input buffer is cleared. A `file` cannot answer: a job sent there gets no status check, and a job with registration
+marks is refused. Opening (finding the file's folder included) or writing a `file`, or a `serial` port's sending of
+what it holds queued, that takes more than 30 seconds fails the send, but the system may still finish that open or
+write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
+A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
+connection open to is refused until that connection closes.
+Send becomes Cancel Send while a job goes out. The send checks for a cancel before each 1,000-byte piece, each
+status query and each read of a reply, and stops at the first check after the cancel. A piece being written when the
+cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
+cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
+stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
+job goes out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog asks the send to stop.
+The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
+send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
+send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
+dry-run and export a cut job but not run a machine.
 
 ### Registration marks for print and cut
 

@@ -1187,6 +1187,81 @@ fn a_recent_color_chip_paints_its_own_color_when_another_chip_draws_the_same() {
     assert_eq!(fill_of(&panel.app(), vectorcraft_doc::NodeId(id)), Some(Paint::solid(cmyk)), "the second chip's CMYK color");
 }
 
+/// A secondary click on a Recent Colors chip paints the selection with its color, as a click does.
+#[test]
+fn a_secondary_click_on_a_recent_color_chip_paints_its_color() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let (id, cmyk) = art_with_two_recent_colors(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(&cmyk.to_hex());
+    assert_eq!(fill_of(&panel.app(), id), Some(Paint::solid(cmyk)), "the chip's CMYK color");
+}
+
+/// Recent Colors draws its cells no larger than the panel's swatch tiles, at one size in a wide panel and a narrow one,
+/// and a full list wraps inside the panel instead of stretching or growing its cells.
+#[test]
+fn recent_color_cells_fit_the_swatch_tiles_and_wrap_inside_the_panel() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (app, recent) = app_with_full_recent_colors();
+    let mut panel = Panel::new(app, show);
+    let mut sizes = Vec::new();
+    for room in [vec2(1100.0, 700.0), vec2(260.0, 700.0)] {
+        panel.room(room);
+        panel.frame();
+        let swatch = panel.rect_role("Green, #39b54a", Role::LIST_ITEM);
+        let first = panel.rect_role(&recent[0], Role::LIST_BOX_OPTION);
+        let last = panel.rect_role(&recent[recent.len() - 1], Role::LIST_BOX_OPTION);
+        let over = first.size() - swatch.size();
+        assert!(over.max_elem() <= 0.5, "at {room:?} a recent cell {first:?} is no larger than a swatch tile {swatch:?}");
+        assert!((last.size() - first.size()).abs().max_elem() <= 0.5, "at {room:?} every recent cell has one size");
+        let row = panel.rect_role("Recent Colors", Role::LIST_BOX);
+        assert!(row.max.x <= room.x && last.max.x <= row.max.x + 0.5, "at {room:?} the row {row:?} stays inside the panel");
+        sizes.push(first.size());
+    }
+    assert!((sizes[0] - sizes[1]).abs().max_elem() <= 0.5, "a wide panel does not stretch the cells: {sizes:?}");
+    // The narrow panel wraps the list onto more than one line.
+    let first = panel.rect_role(&recent[0], Role::LIST_BOX_OPTION);
+    let last = panel.rect_role(&recent[recent.len() - 1], Role::LIST_BOX_OPTION);
+    assert!(last.min.y >= first.max.y, "the list wraps: first {first:?}, last {last:?}");
+}
+
+/// In a Fill/Stroke chip popover, which takes its width from its content, a full Recent Colors list wraps after as
+/// many cells as the grid has columns instead of widening the popover to one row of every color.
+#[test]
+fn recent_colors_wrap_at_the_grid_width_in_the_popover() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let (app, recent) = app_with_full_recent_colors();
+    let mut panel = Panel::new(app, popover);
+    panel.room(vec2(1600.0, 900.0));
+    panel.frame();
+    let cell = |i: usize| panel.rect_role(&recent[i], Role::LIST_BOX_OPTION);
+    let columns = usize::from(POPOVER_COLUMNS);
+    let (first, end, next) = (cell(0), cell(columns - 1), cell(columns));
+    assert!((end.center().y - first.center().y).abs() <= 0.5, "the first {columns} cells share a line: {first:?}, {end:?}");
+    assert!(next.min.y >= first.max.y, "cell {columns} starts the next line: {next:?} under {first:?}");
+    assert!((next.min.x - first.min.x).abs() <= 0.5, "the next line starts under the first cell: {next:?}, {first:?}");
+}
+
+/// The app with a filled rectangle whose fill changed more times than Recent Colors keeps; → it and the recent
+/// colors' hex names, newest first.
+fn app_with_full_recent_colors() -> (VectorcraftApp, Vec<String>) {
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    for i in 0..40u32 {
+        app.run("paint.setFill", json!({"ids": [id], "color": format!("#{:02x}40{:02x}", i * 6, 255 - i * 6)})).unwrap();
+    }
+    let recent: Vec<String> = app.session.recent_colors.iter().map(Color::to_hex).collect();
+    assert!(recent.len() > 20, "a long recent list: {}", recent.len());
+    (app, recent)
+}
+
 /// A rectangle filled with a CMYK color and then an RGB one, so Recent Colors holds the RGB color
 /// first and the CMYK one second; → its id and the CMYK color.
 fn art_with_two_recent_colors(app: &mut VectorcraftApp) -> (vectorcraft_doc::NodeId, Color) {
