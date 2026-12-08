@@ -4146,8 +4146,11 @@ fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and
         [sharp_mask_id, tip_child_id],
         "sharp clip corner contact selects clipped child"
     );
+}
 
-    // 10. Curved cusp with coincident tangents (y = x^2 and y = -x^2) selects clipped child at tip.
+#[test]
+fn touched_by_path_handles_curved_and_line_curve_cusps_without_disconnected_fill_leak() {
+    // 1. Curved cusp with coincident tangents (y = ±x^2) selects clipped child at tip.
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let cusp_mask = Node::path(
@@ -4174,7 +4177,63 @@ fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and
         "curved cusp tip contact selects mask and clipped child"
     );
 
-    // 11. Width-profile step tested on both sides (0 -> 1 at t = 0.5).
+    // 2. Line-curve cusp (y = 0 and y = 0.01 x^2 on 0..100) selects clipped child at tip.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let lc_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.line_to((100.0, 0.0));
+            bp.line_to((100.0, 100.0));
+            bp.quad_to((50.0, 0.0), (0.0, 0.0));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let lc_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (lc_mask_id, lc_child_id) = (lc_mask.id, lc_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(lc_mask), Arc::new(lc_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false),
+        [lc_mask_id, lc_child_id],
+        "line-curve cusp tip contact selects mask and clipped child"
+    );
+
+    // 3. Canceled EvenOdd zero-derivative cusps near a disconnected filled rectangle must not leak.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let make_cubic_cusp = || {
+        // x = 10000 u^2, y = ±10000 u^3 (cubic Bezier control points: (0,0), (0,0), (10000/3,0), (10000,±10000)).
+        let mut bp = BezPath::new();
+        bp.move_to((0.0, 0.0));
+        bp.curve_to((0.0, 0.0), (10_000.0 / 3.0, 0.0), (10_000.0, 10_000.0));
+        bp.line_to((10_000.0, -10_000.0));
+        bp.curve_to((10_000.0 / 3.0, 0.0), (0.0, 0.0), (0.0, 0.0));
+        bp.close_path();
+        PathData::from_bezpath(&bp)
+    };
+    let c1 = Node::path(d.alloc_id(), make_cubic_cusp(), Appearance::default());
+    let c2 = Node::path(d.alloc_id(), make_cubic_cusp(), Appearance::default());
+    let sep = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.005, -0.001, 0.015, 0.001)), Appearance::default());
+    let mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(c1), Arc::new(c2), Arc::new(sep)], rule: FillRule::EvenOdd });
+    let hidden = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-0.002, -0.002, 0.002, 0.002)), Appearance::default_art());
+    let hidden_id = hidden.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(hidden)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_by_path_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false).contains(&hidden_id),
+        "disconnected fill past canceled zero-derivative cusps must not select hidden child at origin"
+    );
+}
+
+#[test]
+fn touched_by_path_handles_width_profile_step_boundaries_precisely() {
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let mut step_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
@@ -4198,5 +4257,10 @@ fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and
     assert!(
         touched_by_path_in_view(&d, &[Point::new(50.0, 9.0), Point::new(60.0, 9.0)], None, false, false).is_empty(),
         "drag staying on zero-width side of step misses"
+    );
+    assert!(
+        touched_by_path_in_view(&d, &[Point::new(64.0 - 2.0_f64.powi(-17), 6.0), Point::new(64.0 - 2.0_f64.powi(-18), 9.0)], None, false, false)
+            .is_empty(),
+        "drag stopping just short of step on zero-width side must not snap to wide side"
     );
 }

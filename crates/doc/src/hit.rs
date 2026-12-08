@@ -2935,7 +2935,7 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
     for &(sa, sb) in probe_segs {
         if sa == sb {
             let inside = prepared.iter().any(|(bp, rule, bb, segs)| {
-                bb.inflate(1e-6, 1e-6).contains(sa) && (fill_contains(bp, *rule, sa) || point_on_effective_boundary(bp, *rule, segs, sa))
+                bb.inflate(1e-6, 1e-6).contains(sa) && (fill_contains(bp, *rule, sa) || point_on_effective_boundary(*rule, segs, sa))
             });
             if inside {
                 clipped.push((sa, sa));
@@ -2981,14 +2981,13 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
                 let mid = line.eval(0.5 * (t0 + t1));
                 // Keep sub-segments inside the filled region or running along an effective fill
                 // boundary (not along canceled contours where no adjacent sector is filled).
-                if fill_contains(bp, *rule, mid) || point_on_effective_boundary(bp, *rule, segs, mid) {
+                if fill_contains(bp, *rule, mid) || point_on_effective_boundary(*rule, segs, mid) {
                     intervals.push((t0, t1));
                 }
             }
             // Keep isolated corner/tangent contacts only when they touch an effective fill boundary.
             for t in touch_ts {
-                if !intervals[before..].iter().any(|&(a, b)| t >= a - 1e-9 && t <= b + 1e-9)
-                    && point_on_effective_boundary(bp, *rule, segs, line.eval(t))
+                if !intervals[before..].iter().any(|&(a, b)| t >= a - 1e-9 && t <= b + 1e-9) && point_on_effective_boundary(*rule, segs, line.eval(t))
                 {
                     intervals.push((t, t));
                 }
@@ -3017,56 +3016,168 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
     Some(Probe::Path { segs: Rc::from(clipped), bounds })
 }
 
-/// Returns `true` when `p` lies on a contour of `bp` and at least one immediately adjacent angular
-/// sector around `p` is filled under `rule` (without stepping across another contour).
-fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p: Point) -> bool {
-    const MAX_STEP: f64 = 1e-5;
-    let mut branches: Vec<(f64, Option<Point>)> = Vec::new();
-    let push_branch = |s: PathSeg, u: f64, forward: bool, branches: &mut Vec<(f64, Option<Point>)>| match s {
-        PathSeg::Line(l) => {
-            let v = if forward { l.p1 - l.p0 } else { l.p0 - l.p1 };
-            if v.hypot2() > 1e-24 {
-                branches.push((v.y.atan2(v.x), None));
-            }
+/// Winding contribution of a `y`-monotonic subsegment using bisection for curves so elevated
+/// quadratics (`c3 ≈ 1e-14`) do not suffer cubic-solver cancellation near cusps.
+fn exact_winding_sub(sub: PathSeg, p: Point) -> i32 {
+    let start = sub.start();
+    let end = sub.end();
+    let sign = if end.y > start.y {
+        if p.y < start.y || p.y >= end.y {
+            return 0;
         }
-        PathSeg::Quad(q) => {
-            let d = (q.p1 - q.p0) * (2.0 * (1.0 - u)) + (q.p2 - q.p1) * (2.0 * u);
-            let dl = d.hypot();
-            let du = if dl > 1e-12 { (MAX_STEP / dl).clamp(1e-6, 0.25) } else { 1e-3 };
-            let u2 = if forward { (u + du).min(1.0) } else { (u - du).max(0.0) };
-            let pt = s.eval(u2);
-            let v = pt - p;
-            if v.hypot2() > 1e-24 {
-                branches.push((v.y.atan2(v.x), Some(pt)));
-            }
+        -1
+    } else if end.y < start.y {
+        if p.y < end.y || p.y >= start.y {
+            return 0;
         }
-        PathSeg::Cubic(c) => {
-            let om = 1.0 - u;
-            let d = (c.p1 - c.p0) * (3.0 * om * om) + (c.p2 - c.p1) * (6.0 * om * u) + (c.p3 - c.p2) * (3.0 * u * u);
-            let dl = d.hypot();
-            let du = if dl > 1e-12 { (MAX_STEP / dl).clamp(1e-6, 0.25) } else { 1e-3 };
-            let u2 = if forward { (u + du).min(1.0) } else { (u - du).max(0.0) };
-            let pt = s.eval(u2);
-            let v = pt - p;
-            if v.hypot2() > 1e-24 {
-                branches.push((v.y.atan2(v.x), Some(pt)));
-            }
-        }
+        1
+    } else {
+        return 0;
     };
+    let (min_x, max_x) = match sub {
+        PathSeg::Line(l) => (l.p0.x.min(l.p1.x), l.p0.x.max(l.p1.x)),
+        PathSeg::Quad(q) => (q.p0.x.min(q.p1.x).min(q.p2.x), q.p0.x.max(q.p1.x).max(q.p2.x)),
+        PathSeg::Cubic(c) => (c.p0.x.min(c.p1.x).min(c.p2.x).min(c.p3.x), c.p0.x.max(c.p1.x).max(c.p2.x).max(c.p3.x)),
+    };
+    if p.x < min_x {
+        return 0;
+    }
+    if p.x >= max_x {
+        return sign;
+    }
+    match sub {
+        PathSeg::Line(_) => {
+            let a = end.y - start.y;
+            let b = start.x - end.x;
+            let c = a * start.x + b * start.y;
+            if (a * p.x + b * p.y - c) * f64::from(sign) <= 0.0 { sign } else { 0 }
+        }
+        PathSeg::Quad(_) | PathSeg::Cubic(_) => {
+            let increasing = end.y > start.y;
+            let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+            for _ in 0..54 {
+                let mid = 0.5 * (lo + hi);
+                if (sub.eval(mid).y < p.y) == increasing {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            if p.x >= sub.eval(0.5 * (lo + hi)).x { sign } else { 0 }
+        }
+    }
+}
+
+fn exact_fill_contains(segs: &[PathSeg], rule: FillRule, p: Point) -> bool {
+    let w: i32 = segs
+        .iter()
+        .flat_map(|&s| vectorcraft_geom::kurbo::ParamCurveExtrema::extrema_ranges(&s).into_iter().map(move |r| exact_winding_sub(s.subsegment(r), p)))
+        .sum();
+    match rule {
+        FillRule::NonZero => w != 0,
+        FillRule::EvenOdd => w % 2 != 0,
+    }
+}
+
+/// Sample a branch leaving `p` along `s` at Euclidean distance `<= r_safe` from `p`.
+fn sample_branch_at_radius(s: PathSeg, u: f64, forward: bool, p: Point, r_safe: f64) -> Option<(f64, Point)> {
+    match s {
+        PathSeg::Line(l) => {
+            let end = if forward { l.p1 } else { l.p0 };
+            let v = end - p;
+            let len = v.hypot();
+            if len <= 1e-12 {
+                return None;
+            }
+            Some((v.y.atan2(v.x), p + v * (r_safe.min(len) / len)))
+        }
+        PathSeg::Quad(_) | PathSeg::Cubic(_) => {
+            let target_u = if forward { 1.0 } else { 0.0 };
+            let max_du = (target_u - u).abs();
+            if max_du <= 1e-9 {
+                return None;
+            }
+            let sign = if forward { 1.0 } else { -1.0 };
+            let mut hi = max_du;
+            let mut exits = (s.eval(u + sign * hi) - p).hypot() > r_safe;
+            if !exits {
+                let mut best_du = max_du;
+                let mut best_d = (s.eval(u + sign * max_du) - p).hypot();
+                for frac in [0.25_f64, 0.5, 0.75] {
+                    let du = max_du * frac;
+                    let d = (s.eval(u + sign * du) - p).hypot();
+                    if d > r_safe {
+                        hi = du;
+                        exits = true;
+                        break;
+                    }
+                    if d > best_d {
+                        best_d = d;
+                        best_du = du;
+                    }
+                }
+                if !exits {
+                    hi = best_du;
+                }
+            }
+            let mut lo = 0.0_f64;
+            if exits {
+                for _ in 0..48 {
+                    let mid = 0.5 * (lo + hi);
+                    if (s.eval(u + sign * mid) - p).hypot() > r_safe {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                    if hi - lo <= 1e-12 {
+                        break;
+                    }
+                }
+            } else {
+                lo = hi;
+            }
+            let pt = s.eval(u + sign * lo);
+            let v = pt - p;
+            (v.hypot2() > 1e-28).then(|| (v.y.atan2(v.x), pt))
+        }
+    }
+}
+
+/// Returns `true` when `p` lies on a contour of `segs` and at least one immediately adjacent angular
+/// sector around `p` is filled under `rule` (without stepping across any other contour).
+fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bool {
+    const MAX_STEP: f64 = 1e-2;
+    // Shrink the local sampling disc so no non-incident contour lies within `2 * r_safe` of `p`.
+    let mut r_safe = MAX_STEP;
+    let mut incident: Vec<(PathSeg, f64)> = Vec::new();
     for &s in segs {
-        if !s.bounding_box().inflate(1e-6, 1e-6).contains(p) {
+        if !s.bounding_box().inflate(2.0 * r_safe + 1e-6, 2.0 * r_safe + 1e-6).contains(p) {
             continue;
         }
         let nr = s.nearest(p, 1e-9);
-        if nr.distance_sq > 1e-12 {
-            continue;
+        if nr.distance_sq <= 1e-12 {
+            incident.push((s, nr.t.clamp(0.0, 1.0)));
+        } else {
+            let d = nr.distance_sq.sqrt();
+            if d > 0.0 {
+                r_safe = r_safe.min(0.5 * d);
+            }
         }
-        let u = nr.t.clamp(0.0, 1.0);
-        if u < 1.0 - 1e-9 {
-            push_branch(s, u, true, &mut branches);
+    }
+    if incident.is_empty() || r_safe <= 1e-15 {
+        return false;
+    }
+    let mut branches: Vec<(f64, Point)> = Vec::new();
+    for &(s, u) in &incident {
+        if u < 1.0 - 1e-9
+            && let Some(b) = sample_branch_at_radius(s, u, true, p, r_safe)
+        {
+            branches.push(b);
         }
-        if u > 1e-9 {
-            push_branch(s, u, false, &mut branches);
+        if u > 1e-9
+            && let Some(b) = sample_branch_at_radius(s, u, false, p, r_safe)
+        {
+            branches.push(b);
         }
     }
     if branches.is_empty() {
@@ -3090,49 +3201,38 @@ fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p
     };
     for ang in bisectors {
         let dir = vectorcraft_geom::Vec2::new(ang.cos(), ang.sin());
-        let ray_end = p + dir * MAX_STEP;
+        let ray_end = p + dir * r_safe;
         let ray = Line::new(p, ray_end);
-        let ray_bb = Rect::from_points(p, ray_end).inflate(1e-9, 1e-9);
         let mut min_t: Option<f64> = None;
-        for &s in segs {
-            if !s.bounding_box().inflate(1e-9, 1e-9).intersect(ray_bb).area().is_finite()
-                || cut_segment(p, ray_end, s.bounding_box().inflate(1e-9, 1e-9)).is_none()
-            {
-                continue;
-            }
+        for &(s, _) in &incident {
             for x in s.intersect_line(ray) {
                 if x.line_t > 1e-9 && x.line_t <= 1.0 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
                     min_t = Some(min_t.map_or(x.line_t, |m| m.min(x.line_t)));
                 }
             }
-            for end_pt in [s.start(), s.end()] {
-                if (end_pt - p).hypot2() <= 1e-18 {
-                    continue;
-                }
-                let nr = ray.nearest(end_pt, 1e-9);
-                if nr.t > 1e-9 && nr.distance_sq <= 1e-18 {
-                    min_t = Some(min_t.map_or(nr.t, |m| m.min(nr.t)));
-                }
-            }
         }
-        let sample_t = min_t.map_or(1.0, |mt| 0.5 * mt);
-        if fill_contains(bp, rule, p + dir * (MAX_STEP * sample_t)) {
+        let sample_t = min_t.map_or(0.5, |mt| 0.5 * mt);
+        if exact_fill_contains(segs, rule, p + dir * (r_safe * sample_t)) {
             return true;
         }
     }
-    // Check chord midpoints between adjacent curved branches for asymmetric cusps whose interior
-    // curves away from the straight ray out of `p`.
+    // Check chord midpoints between adjacent branches (line or curve) inside the clear disc
+    // B(p, r_safe), handling narrow line-curve and asymmetric curve-curve cusps.
     for k in 0..branches.len() {
-        let (Some(q0), Some(q1)) = (branches[k].1, branches[(k + 1) % branches.len()].1) else { continue };
-        if (q1 - q0).hypot2() <= 1e-24 {
+        let next = (k + 1) % branches.len();
+        let gap = if next > k { branches[next].0 - branches[k].0 } else { branches[next].0 + std::f64::consts::TAU - branches[k].0 };
+        if gap >= std::f64::consts::FRAC_PI_2 {
+            continue;
+        }
+        let (q0, q1) = (branches[k].1, branches[next].1);
+        if (q1 - q0).hypot2() <= 1e-28 {
             continue;
         }
         let chord = Line::new(q0, q1);
-        let clear = !segs.iter().any(|&s| {
-            cut_segment(q0, q1, s.bounding_box().inflate(1e-9, 1e-9)).is_some()
-                && s.intersect_line(chord).iter().any(|x| x.line_t > 1e-6 && x.line_t < 1.0 - 1e-6 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t))
+        let clear = !incident.iter().any(|&(s, _)| {
+            s.intersect_line(chord).iter().any(|x| x.line_t > 1e-3 && x.line_t < 1.0 - 1e-3 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t))
         });
-        if clear && fill_contains(bp, rule, q0.lerp(q1, 0.5)) {
+        if clear && exact_fill_contains(segs, rule, q0.lerp(q1, 0.5)) {
             return true;
         }
     }

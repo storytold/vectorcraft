@@ -539,7 +539,7 @@ impl StrokeLayer {
             let full = half * self.profile_max() * dash_caps.unwrap_or(1.0);
             let squared = self.profile.is_none() && self.stops_at_corners(closed);
             let sub = SubpathCtx { bp, rule, segs: &segs, closed, half, full, region, squared, dash_caps };
-            let mut lengths: Option<(Vec<f64>, f64)> = None;
+            let mut arclen: Option<SubpathArcLen> = None;
             let on_side = |pt: Point| region.is_none_or(|inside| fill_contains(bp, rule, pt) == inside);
             let mut reachable: Vec<usize> = Vec::new();
             for (i, &seg) in segs.iter().enumerate() {
@@ -547,11 +547,11 @@ impl StrokeLayer {
                     continue;
                 }
                 reachable.push(i);
-                if sub.hits_seg(self, i, proj(seg.start()), &mut lengths) || sub.hits_seg(self, i, proj(seg.end()), &mut lengths) {
+                if sub.hits_seg(self, i, proj(seg.start()), &mut arclen) || sub.hits_seg(self, i, proj(seg.end()), &mut arclen) {
                     return true;
                 }
                 for u in curve_tangent_extrema(seg, normal).into_iter().flatten() {
-                    if sub.hits_seg(self, i, proj(seg.eval(u)), &mut lengths) {
+                    if sub.hits_seg(self, i, proj(seg.eval(u)), &mut arclen) {
                         return true;
                     }
                 }
@@ -560,7 +560,7 @@ impl StrokeLayer {
                     for (at, tn) in [(seg.start(), tangent(&seg, 0.0)), (seg.end(), tangent(&seg, 1.0))] {
                         let n = Vec2::new(-tn.y, tn.x) * full;
                         if let Some(pt) = segment_intersects_segment(a, b, at - n, at + n)
-                            && sub.hits_seg(self, i, pt, &mut lengths)
+                            && sub.hits_seg(self, i, pt, &mut arclen)
                         {
                             return true;
                         }
@@ -570,7 +570,7 @@ impl StrokeLayer {
             if !reachable.is_empty()
                 && let Some(pr) = &self.profile
                 && !pr.points.is_empty()
-                && self.profile_hits_segment(&sub, &reachable, pr, &mut lengths, a, b)
+                && self.profile_hits_segment(&sub, &reachable, pr, &mut arclen, a, b)
             {
                 return true;
             }
@@ -651,22 +651,13 @@ impl StrokeLayer {
         sub: &SubpathCtx<'_>,
         reachable: &[usize],
         pr: &WidthProfile,
-        lengths: &mut Option<(Vec<f64>, f64)>,
+        arclen: &mut Option<SubpathArcLen>,
         a: Point,
         b: Point,
     ) -> bool {
         let (segs, closed, half, full) = (sub.segs, sub.closed, sub.half, sub.full);
-        let (lens, total) = lengths.get_or_insert_with(|| {
-            let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-            let total = lens.iter().sum::<f64>().max(1e-12);
-            (lens, total)
-        });
-        let (lens, total) = (lens.clone(), *total);
-        let mut prefix: Vec<f64> = Vec::with_capacity(segs.len() + 1);
-        prefix.push(0.0);
-        for &len in &lens {
-            prefix.push(prefix.last().copied().unwrap_or(0.0) + len);
-        }
+        let al = arclen.get_or_insert_with(|| SubpathArcLen::new(segs));
+        let (lens, prefix, total) = (al.lens.clone(), al.prefix.clone(), al.total);
         for &i in reachable {
             let seg = segs[i];
             let seg_bb = Shape::bounding_box(&seg).inflate(full, full);
@@ -693,7 +684,7 @@ impl StrokeLayer {
                     continue;
                 }
                 let p_near = sub_line.eval(sub_line.nearest(at, 1e-9).t);
-                if sub.hits_seg(self, i, p_near, lengths) {
+                if sub.hits_seg(self, i, p_near, arclen) {
                     return true;
                 }
                 let tn = tangent(&seg, u);
@@ -702,25 +693,25 @@ impl StrokeLayer {
                 let c0 = at - ln * (half * rf.max(0.0));
                 let c1 = at + ln * (half * lf.max(0.0));
                 if let Some(pt) = segment_intersects_segment(ca, cb, c0, c1)
-                    && sub.hits_seg(self, i, pt, lengths)
+                    && sub.hits_seg(self, i, pt, arclen)
                 {
                     return true;
                 }
             }
             if sub_len <= 1e-12 {
-                if sub.hits_seg(self, i, ca, lengths) {
+                if sub.hits_seg(self, i, ca, arclen) {
                     return true;
                 }
                 continue;
             }
             // Exact analytical solution for straight segments; side-aware golden-section search for curves.
             if let PathSeg::Line(l) = seg {
-                if self.profile_hits_line(sub, (i, l, f0, f1), pr, lengths, (ca, cb)) {
+                if self.profile_hits_line(sub, (i, l, f0, f1), pr, arclen, (ca, cb)) {
                     return true;
                 }
                 continue;
             }
-            if self.profile_hits_curve(sub, (i, seg, seg_max_f), (&lens, total), pr, lengths, (ca, cb)) {
+            if self.profile_hits_curve(sub, (i, seg, seg_max_f), pr, arclen, (ca, cb)) {
                 return true;
             }
         }
@@ -733,7 +724,7 @@ impl StrokeLayer {
         sub: &SubpathCtx<'_>,
         (i, l, f0, f1): (usize, Line, f64, f64),
         pr: &WidthProfile,
-        lengths: &mut Option<(Vec<f64>, f64)>,
+        arclen: &mut Option<SubpathArcLen>,
         (ca, cb): (Point, Point),
     ) -> bool {
         let half = sub.half;
@@ -750,7 +741,7 @@ impl StrokeLayer {
         let piece_count = if sa_side * sb_side < 0.0 {
             let t_cross = sa_side / (sa_side - sb_side);
             let mid = ca.lerp(cb, t_cross);
-            if sub.hits_seg(self, i, mid, lengths) {
+            if sub.hits_seg(self, i, mid, arclen) {
                 return true;
             }
             pieces[0] = (ca, mid);
@@ -774,7 +765,7 @@ impl StrokeLayer {
                 (lo, hi)
             };
             let (qa, qb) = (pa.lerp(pb, l0), pa.lerp(pb, l1));
-            if sub.hits_seg(self, i, qa, lengths) || sub.hits_seg(self, i, qb, lengths) {
+            if sub.hits_seg(self, i, qa, arclen) || sub.hits_seg(self, i, qb, arclen) {
                 return true;
             }
             let is_left = (qa.lerp(qb, 0.5) - l.p0).dot(ln) >= 0.0;
@@ -788,21 +779,33 @@ impl StrokeLayer {
                 let target_slope = ((yb - ya) / (fb - fa)) / half;
                 for t in pr.slope_roots(is_left, f_lo, f_hi, target_slope) {
                     let lam = ((t - fa) / (fb - fa)).clamp(0.0, 1.0);
-                    let pt = qa.lerp(qb, lam);
-                    if sub.hits_seg(self, i, pt, lengths) {
+                    if sub.hits_seg(self, i, qa.lerp(qb, lam), arclen) {
                         return true;
                     }
-                    let ((bl, br), (al, ar)) = pr.around(t);
-                    if (bl, br) != (al, ar) {
+                }
+                // Check actual step discontinuities in `[f_lo, f_hi]` using exact step positions
+                // (never snapping a nearby point that stopped short of the step).
+                let pts = &pr.points;
+                let mut k = 0;
+                while k < pts.len() {
+                    let t_step = pts[k].0.clamp(0.0, 1.0);
+                    let mut end_k = k;
+                    while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-7 {
+                        end_k += 1;
+                    }
+                    if end_k > k && t_step >= f_lo && t_step <= f_hi {
+                        let lam = ((t_step - fa) / (fb - fa)).clamp(0.0, 1.0);
+                        let pt = qa.lerp(qb, lam);
                         let y_at_t = ya + (yb - ya) * lam;
-                        let bf = if is_left { bl } else { br };
-                        let af = if is_left { al } else { ar };
-                        let hit_before = t > f_lo + 1e-12 && y_at_t <= half * bf.max(0.0);
-                        let hit_after = t < f_hi - 1e-12 && y_at_t <= half * af.max(0.0);
+                        let bf = if is_left { pts[k].1 } else { pts[k].2 };
+                        let af = if is_left { pts[end_k].1 } else { pts[end_k].2 };
+                        let hit_before = t_step > f_lo && y_at_t <= half * bf.max(0.0);
+                        let hit_after = t_step < f_hi && y_at_t <= half * af.max(0.0);
                         if (hit_before || hit_after) && sub.on_side(pt, y_at_t) {
                             return true;
                         }
                     }
+                    k = end_k + 1;
                 }
             }
         }
@@ -814,17 +817,17 @@ impl StrokeLayer {
         &self,
         sub: &SubpathCtx<'_>,
         (i, seg, seg_max_f): (usize, PathSeg, f64),
-        (lens, total): (&[f64], f64),
         pr: &WidthProfile,
-        lengths: &mut Option<(Vec<f64>, f64)>,
+        arclen: &mut Option<SubpathArcLen>,
         (ca, cb): (Point, Point),
     ) -> bool {
         let (half, full) = (sub.half, sub.full);
         let sub_len = (cb - ca).hypot();
-        let side_clearance = |lam: f64| -> f64 {
+        let al = arclen.get_or_insert_with(|| SubpathArcLen::new(sub.segs));
+        let side_clearance = |lam: f64, al: &SubpathArcLen| -> f64 {
             let p = ca.lerp(cb, lam);
             let n = seg.nearest(p, 1e-9);
-            let (lw, rw) = profile_at(pr, sub.segs, lens, total, sub.closed, i, n.t);
+            let (lw, rw) = profile_at_prefix(pr, sub.segs, al, sub.closed, i, n.t);
             let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
             let tn = tangent(&seg, n.t);
             let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
@@ -837,17 +840,17 @@ impl StrokeLayer {
             };
             n.distance_sq.sqrt() - half * factor.max(0.0)
         };
-        let refine_interval = |mut a_l: f64, mut b_l: f64, lengths: &mut Option<(Vec<f64>, f64)>| -> bool {
+        let refine_interval = |mut a_l: f64, mut b_l: f64, al: &SubpathArcLen| -> bool {
             const INV_PHI: f64 = 0.618_033_988_749_894_9;
             let mut c_l = b_l - (b_l - a_l) * INV_PHI;
             let mut d_l = a_l + (b_l - a_l) * INV_PHI;
-            let mut fc = side_clearance(c_l);
-            let mut fd = side_clearance(d_l);
+            let mut fc = side_clearance(c_l, al);
+            let mut fd = side_clearance(d_l, al);
             for _ in 0..32 {
-                if fc <= 0.0 && sub.hits_seg(self, i, ca.lerp(cb, c_l), lengths) {
+                if fc <= 0.0 && sub.hits_seg_with(self, i, ca.lerp(cb, c_l), Some(al)) {
                     return true;
                 }
-                if fd <= 0.0 && sub.hits_seg(self, i, ca.lerp(cb, d_l), lengths) {
+                if fd <= 0.0 && sub.hits_seg_with(self, i, ca.lerp(cb, d_l), Some(al)) {
                     return true;
                 }
                 if fc < fd {
@@ -855,16 +858,16 @@ impl StrokeLayer {
                     d_l = c_l;
                     fd = fc;
                     c_l = b_l - (b_l - a_l) * INV_PHI;
-                    fc = side_clearance(c_l);
+                    fc = side_clearance(c_l, al);
                 } else {
                     a_l = c_l;
                     c_l = d_l;
                     fc = fd;
                     d_l = a_l + (b_l - a_l) * INV_PHI;
-                    fd = side_clearance(d_l);
+                    fd = side_clearance(d_l, al);
                 }
             }
-            sub.hits_seg(self, i, ca.lerp(cb, 0.5 * (a_l + b_l)), lengths)
+            sub.hits_seg_with(self, i, ca.lerp(cb, 0.5 * (a_l + b_l)), Some(al))
         };
         let mut queue: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 1.0)];
         let mut evals = 0usize;
@@ -874,7 +877,7 @@ impl StrokeLayer {
             let pm = ca.lerp(cb, lm);
             let nr = seg.nearest(pm, 1e-9);
             let d = nr.distance_sq.sqrt();
-            if d <= full && sub.hits_seg(self, i, pm, lengths) {
+            if d <= full && sub.hits_seg_with(self, i, pm, Some(al)) {
                 return true;
             }
             let half_len = 0.5 * (l1 - l0) * sub_len;
@@ -883,7 +886,7 @@ impl StrokeLayer {
                 continue;
             }
             if half_len <= 1e-4 || evals >= 64 {
-                if refine_interval(l0, l1, lengths) {
+                if refine_interval(l0, l1, al) {
                     return true;
                 }
                 if evals >= 64 {
@@ -891,8 +894,8 @@ impl StrokeLayer {
                 }
                 continue;
             }
-            let s_left = side_clearance(0.5 * (l0 + lm));
-            let s_right = side_clearance(0.5 * (lm + l1));
+            let s_left = side_clearance(0.5 * (l0 + lm), al);
+            let s_right = side_clearance(0.5 * (lm + l1), al);
             if s_left < s_right {
                 queue.push((s_right, lm, l1));
                 queue.push((s_left, l0, lm));
@@ -1144,6 +1147,43 @@ fn segment_intersects_segment(a: Point, b: Point, c: Point, d: Point) -> Option<
         .or_else(|| [c, d].into_iter().find(|&pt| ab.nearest(pt, 1e-9).distance_sq <= 1e-12))
 }
 
+struct SubpathArcLen {
+    lens: Vec<f64>,
+    prefix: Vec<f64>,
+    total: f64,
+}
+
+impl SubpathArcLen {
+    fn new(segs: &[PathSeg]) -> Self {
+        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+        let mut prefix = Vec::with_capacity(lens.len() + 1);
+        prefix.push(0.0);
+        for &len in &lens {
+            prefix.push(prefix.last().copied().unwrap_or(0.0) + len);
+        }
+        let total = prefix.last().copied().unwrap_or(0.0).max(1e-12);
+        Self { lens, prefix, total }
+    }
+}
+
+/// O(1) prefix-indexed equivalent of [`profile_at`].
+fn profile_at_prefix(profile: &WidthProfile, segs: &[PathSeg], al: &SubpathArcLen, closed: bool, i: usize, t: f64) -> (f64, f64) {
+    let n = segs.len();
+    let before = al.prefix[i];
+    let mut w = profile.at((before + segs[i].subsegment(0.0..t).arclen(ARCLEN_ACCURACY)) / al.total);
+    let corner = |a: usize, b: usize| (closed || a < b) && kink(&segs[a], &segs[b]);
+    let starts = n > 1 && corner((i + n - 1) % n, i);
+    let ends = n > 1 && corner(i, (i + 1) % n);
+    let end = if i + 1 == n { 0.0 } else { al.prefix[i + 1] };
+    for (is, at) in [(starts, before), (ends, end)] {
+        if is {
+            let (l, r) = profile.at(at / al.total);
+            w = (w.0.max(l), w.1.max(r));
+        }
+    }
+    w
+}
+
 struct SubpathCtx<'a> {
     bp: &'a BezPath,
     rule: FillRule,
@@ -1161,34 +1201,55 @@ impl SubpathCtx<'_> {
         self.region.is_none_or(|inside| d <= 0.0 || fill_contains(self.bp, self.rule, p) == inside)
     }
 
-    /// Segment-local hit check for `self.segs[i]` at `p` (O(1) instead of rescanning the whole stroke).
-    fn hits_seg(&self, stroke: &StrokeLayer, i: usize, p: Point, lengths: &mut Option<(Vec<f64>, f64)>) -> bool {
+    /// Segment-local hit check for `self.segs[i]` at `p` (O(1) with cached prefix arc-lengths).
+    fn hits_seg(&self, stroke: &StrokeLayer, i: usize, p: Point, arclen: &mut Option<SubpathArcLen>) -> bool {
         let nr = self.segs[i].nearest(p, 1e-9);
         let d = nr.distance_sq.sqrt();
         if d > self.full {
             return false;
         }
+        let al_ref = if self.dash_caps.is_none() && stroke.profile.is_some() {
+            Some(&*arclen.get_or_insert_with(|| SubpathArcLen::new(self.segs)))
+        } else {
+            None
+        };
+        self.hits_seg_nr(stroke, i, p, nr, d, al_ref)
+    }
+
+    fn hits_seg_with(&self, stroke: &StrokeLayer, i: usize, p: Point, al: Option<&SubpathArcLen>) -> bool {
+        let nr = self.segs[i].nearest(p, 1e-9);
+        let d = nr.distance_sq.sqrt();
+        if d > self.full {
+            return false;
+        }
+        self.hits_seg_nr(stroke, i, p, nr, d, al)
+    }
+
+    fn hits_seg_nr(
+        &self,
+        stroke: &StrokeLayer,
+        i: usize,
+        p: Point,
+        nr: vectorcraft_geom::kurbo::Nearest,
+        d: f64,
+        al: Option<&SubpathArcLen>,
+    ) -> bool {
         let factor = if self.dash_caps.is_some() {
             self.full / self.half.max(1e-12)
+        } else if let (Some(pr), Some(al)) = (&stroke.profile, al) {
+            let (l, rt) = profile_at_prefix(pr, self.segs, al, self.closed, i, nr.t);
+            let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
+            let tn = tangent(&self.segs[i], nr.t);
+            let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+            if at_end {
+                l.max(rt)
+            } else if left {
+                l
+            } else {
+                rt
+            }
         } else {
-            stroke.profile.as_ref().map_or(1.0, |pr| {
-                let (lens, total) = lengths.get_or_insert_with(|| {
-                    let lens: Vec<f64> = self.segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-                    let total = lens.iter().sum::<f64>().max(1e-12);
-                    (lens, total)
-                });
-                let (l, rt) = profile_at(pr, self.segs, lens, *total, self.closed, i, nr.t);
-                let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
-                let tn = tangent(&self.segs[i], nr.t);
-                let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-                if at_end {
-                    l.max(rt)
-                } else if left {
-                    l
-                } else {
-                    rt
-                }
-            })
+            1.0
         };
         d <= self.half * factor.max(0.0)
             && self.on_side(p, d)
@@ -1204,7 +1265,7 @@ fn profile_max_on_range(pr: &WidthProfile, lo: f64, hi: f64) -> f64 {
     let mut max_f = l0.max(r0).max(l1.max(r1)).max(0.0);
     for &(t, l, r) in &pr.points {
         let t = t.clamp(0.0, 1.0);
-        if t > lo && t < hi {
+        if t >= lo && t <= hi {
             max_f = max_f.max(l).max(r);
         }
     }
