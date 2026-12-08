@@ -2242,6 +2242,9 @@ fn the_bar_is_outlined_in_the_accent_on_its_surface() {
     assert!(corners.nw > 0, "the floating surface has rounded corners: {corners:?}");
     let edged = outlines.iter().find(|o| o.1 == accent).unwrap_or_else(|| panic!("the bar at {bar:?} has an accent outline: {outlines:?}"));
     assert_eq!(edged.2, corners, "the accent outline takes the floating surface's corners");
+    // The outline lies on the bar's surface rect, which the surface rounds to whole pixels.
+    let off = (edged.0.min - bar.min).abs().max_elem().max((edged.0.max - bar.max).abs().max_elem());
+    assert!(off <= 0.5, "the accent outline {:?} lies on the bar's surface {bar:?}, off by {off}", edged.0);
     assert_eq!(outlines.len(), 1, "the accent outline replaces the surface's own border, so the bar has one edge: {outlines:?}");
 }
 
