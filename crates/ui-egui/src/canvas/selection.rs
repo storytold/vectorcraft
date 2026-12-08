@@ -1248,18 +1248,31 @@ pub(crate) struct SampledColor {
     color: Option<vectorcraft_color::Color>,
 }
 
-/// Whether the Shift sampling ring stays hidden. General › Show Sampling Ring turns it off. A click in these states
-/// does not sample into the active fill or stroke: Shift+Alt appends an appearance, Space pans or turns the view,
-/// Cmd lends a selection tool, Presentation Mode and a busy tool take the press, an armed Image Trace or Brush
-/// Key Color pick uses the click itself, and an armed stop pick whose stop is no longer selected only switches back.
+/// Whether the sampling ring stays hidden. General › Show Sampling Ring turns it off. It shows for a Shift-click of
+/// the Eyedropper, and for Alt+Shift on the Live Paint Bucket, which samples one colour into the bucket's paint.
+/// It stays hidden when that click would not sample one colour: Shift+Alt on the Eyedropper appends an appearance,
+/// Alt on the bucket copies a paint, Space pans or turns the view, Cmd lends a selection tool, Presentation Mode
+/// and a busy tool take the press, an armed Image Trace or Brush Key Color pick uses the click itself, and an
+/// armed stop pick whose stop is no longer selected only switches back.
 pub(super) fn sampling_ring_hidden(app: &VectorcraftApp, held: &Mods) -> bool {
-    if !app.session.prefs.show_sampling_ring || app.ui.presenting() || app.session.tool_busy() || app.session.tool_id() != "eyedropper" {
+    if !app.session.prefs.show_sampling_ring || app.ui.presenting() || app.session.tool_busy() {
+        return true;
+    }
+    if live_paint_color_sample(app, held) {
+        return held.space || held.cmd;
+    }
+    if app.session.tool_id() != "eyedropper" {
         return true;
     }
     if !held.shift || held.alt || held.space || held.cmd || eyedropper_pick_owns_the_click(app) || armed_stop_pick_only_switches_back(app) {
         return true;
     }
     false
+}
+
+/// Alt+Shift with the Live Paint Bucket samples one colour under the pointer into the bucket's paint.
+fn live_paint_color_sample(app: &VectorcraftApp, held: &Mods) -> bool {
+    app.session.tool_id() == "livePaintBucket" && held.alt && held.shift
 }
 
 /// An Eyedropper pick armed for a stop of a tool's gradient (the Live Paint Bucket, the Shape Builder's fill) whose

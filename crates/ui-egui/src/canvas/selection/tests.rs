@@ -1434,6 +1434,10 @@ fn sampling_ring_hides_when_the_click_would_not_sample() {
     assert!(!sampling_ring_hidden(&app, &shift), "Show Sampling Ring is on");
     app.select_tool("selection");
     assert!(sampling_ring_hidden(&app, &shift), "another tool");
+    app.select_tool("livePaintBucket");
+    assert!(!sampling_ring_hidden(&app, &held(true, true, false, false)), "Alt+Shift on the Live Paint Bucket samples one colour");
+    assert!(sampling_ring_hidden(&app, &shift), "Shift on the bucket paints an edge");
+    assert!(sampling_ring_hidden(&app, &held(false, true, false, false)), "Alt on the bucket copies a paint");
 }
 
 /// A Live Paint Bucket stop pick whose stop is still selected samples into it. Once that stop is cleared, the click
