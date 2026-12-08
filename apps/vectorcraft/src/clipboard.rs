@@ -417,7 +417,6 @@ fn copied_file(paths: Vec<PathBuf>, mimes: &[&'static str]) -> Option<Flavour> {
 }
 
 /// Whether a paste of one of `mimes` can take a copied file: one of them is not text.
-#[cfg_attr(windows, allow(dead_code))]
 fn takes_files(mimes: &[&'static str]) -> bool {
     mimes.iter().any(|&m| m != TEXT)
 }
@@ -477,6 +476,25 @@ fn copy_within(size: Option<usize>, limit: usize, copy: impl FnOnce() -> Option<
     copy().filter(|data| data.len() <= limit)
 }
 
+/// Copy a listed Windows format within [`MAX_BYTES`]. An unreadable size or copy is an error.
+#[cfg(any(windows, test))]
+fn copy_listed_within(
+    listed: bool,
+    size: impl FnOnce() -> Option<usize>,
+    copy: impl FnOnce() -> Option<Vec<u8>>,
+    unreadable: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if !listed {
+        return Ok(None);
+    }
+    let size = size().filter(|&n| n > 0).ok_or_else(|| unreadable.to_string())?;
+    if size > MAX_BYTES {
+        return Ok(None);
+    }
+    let data = copy().ok_or_else(|| unreadable.to_string())?;
+    Ok((data.len() <= MAX_BYTES).then_some(data))
+}
+
 /// What `read` gives for the first of `formats` it reads, trying each in turn: a format whose read
 /// fails does not stop the others, and its error comes back only when none of them reads.
 /// `Ok(None)` when none is there.
@@ -493,6 +511,37 @@ fn first_read<M, T, E>(formats: impl IntoIterator<Item = M>, mut read: impl FnMu
         }
     }
     first_error.map_or(Ok(None), Err)
+}
+
+/// Read copied files when requested, then try the clipboard formats. Report a failure to open
+/// the clipboard as `Busy`. When nothing can be read, report the first read error.
+#[cfg(any(windows, test))]
+fn read_windows_paste(
+    mimes: &[&'static str],
+    file_list: impl FnOnce() -> Result<Vec<PathBuf>, ClipboardError>,
+    read_formats: impl FnOnce() -> Result<Option<ClipboardRead>, ClipboardError>,
+) -> Result<Option<ClipboardRead>, ClipboardError> {
+    let mut file_error = None;
+    if takes_files(mimes) {
+        match file_list() {
+            Ok(paths) => {
+                if let Some(file) = copied_file(paths, mimes) {
+                    return Ok(Some(ClipboardRead::Now(file)));
+                }
+            }
+            Err(ClipboardError::Other(why)) => file_error = Some(why),
+            Err(error) => return Err(error),
+        }
+    }
+    match (read_formats(), file_error) {
+        (Err(ClipboardError::Busy), _) => Err(ClipboardError::Busy),
+        (Ok(Some(ClipboardRead::Later(work))), Some(why)) => Ok(Some(ClipboardRead::Later(Box::new(move || match work() {
+            Ok(Some(file)) => Ok(Some(file)),
+            _ => Err(why),
+        })))),
+        (Ok(None) | Err(_), Some(why)) => Err(ClipboardError::Other(why)),
+        (read, _) => read,
+    }
 }
 
 /// The records of an enhanced metafile, which the Windows clipboard holds as a handle
@@ -519,19 +568,22 @@ fn utf8_most(utf16: usize) -> usize {
     utf16.div_ceil(2).saturating_mul(3)
 }
 
+/// Read listed Windows text whose UTF-8 would fit within [`MAX_BYTES`]. Empty text yields `None`.
+#[cfg(any(windows, test))]
+fn read_windows_text(listed: bool, size: impl FnOnce() -> Option<usize>, copy: impl FnOnce() -> Option<Vec<u8>>) -> Result<Option<Vec<u8>>, String> {
+    copy_listed_within(listed, || size().map(utf8_most), copy, "the copied text can't be read").map(|text| text.filter(|data| !data.is_empty()))
+}
+
 /// Whether a Windows file list (`CF_HDROP`: a `DROPFILES` header, then file names each ended by a
 /// NUL and the list by one more, in UTF-16 when the header's `fWide` is set) names at most `limit`
-/// files. Counting stops at the first name past `limit`. A block too short for its header, or
-/// whose names would start past its end, is not within.
+/// files. Counting stops at the first name past `limit`. Return `None` if the header is too short
+/// or the offset to the names is outside the block.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn drop_files_within(block: &[u8], limit: usize) -> bool {
+fn drop_files_within(block: &[u8], limit: usize) -> Option<bool> {
     let field = |at: usize| Some(u32::from_le_bytes(block.get(at..at.checked_add(4)?)?.try_into().ok()?));
-    let (Some(start), Some(wide)) = (field(0), field(16)) else {
-        return false;
-    };
-    let Some(names) = usize::try_from(start).ok().and_then(|start| block.get(start..)) else {
-        return false;
-    };
+    let start = usize::try_from(field(0)?).ok()?;
+    let wide = field(16)?;
+    let names = block.get(start..)?;
     let (mut count, mut in_name) = (0usize, false);
     for unit in names.chunks_exact(if wide != 0 { 2 } else { 1 }) {
         if unit.iter().all(|&b| b == 0) {
@@ -543,11 +595,29 @@ fn drop_files_within(block: &[u8], limit: usize) -> bool {
             in_name = true;
             count += 1;
             if count > limit {
-                return false;
+                return Some(false);
             }
         }
     }
-    true
+    Some(true)
+}
+
+/// Read the paths from a listed Windows file list within the byte and file count limits.
+/// A failed copy, an invalid header, or a failed path read is an error.
+#[cfg(any(windows, test))]
+fn read_windows_file_list(
+    listed: bool,
+    size: impl FnOnce() -> Option<usize>,
+    copy: impl FnOnce() -> Option<Vec<u8>>,
+    paths: impl FnOnce() -> Option<Vec<PathBuf>>,
+) -> Result<Vec<PathBuf>, String> {
+    let unreadable = "the copied file list can't be read";
+    let Some(block) = copy_listed_within(listed, size, copy, unreadable)? else { return Ok(vec![]) };
+    match drop_files_within(&block, MAX_URIS) {
+        Some(true) => paths().ok_or_else(|| unreadable.to_string()),
+        Some(false) => Ok(vec![]),
+        None => Err(unreadable.to_string()),
+    }
 }
 
 /// The most URIs a copied file list may hold, VectorCraft's own limit: a longer list (untrusted
@@ -646,9 +716,9 @@ mod win {
     use windows::Win32::System::DataExchange::SetClipboardData;
 
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
-        SVG, TEXT, TryLaterFlavor, copied_file, copy_dibs, copy_within, decode_png, dib_image, drop_files_within, engine_mimes, enhmetafile_bits,
-        first_read, png_flavour, read_flavor, read_image_flavor, read_later_flavor, try_read_later_flavor, utf8_most, windows_formats,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, PNG, SVG,
+        TEXT, TryLaterFlavor, copy_dibs, copy_within, decode_png, dib_image, engine_mimes, enhmetafile_bits, first_read, png_flavour, read_flavor,
+        read_image_flavor, read_later_flavor, read_windows_file_list, read_windows_paste, read_windows_text, try_read_later_flavor, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -695,15 +765,13 @@ mod win {
         /// A device-independent bitmap is copied off the clipboard here and decoded and encoded
         /// as PNG by the work that comes back. `Busy` when the clipboard can't be opened: another
         /// app holds it open (one that waits for the app that copied to render its data, for
-        /// example). The first failed read ([`read_one`]) when no flavour is read.
+        /// example). When neither a copied file nor a requested format can be read, return the
+        /// first read error.
         fn read_deferred(&mut self, mimes: &[&'static str]) -> Result<Option<ClipboardRead>, ClipboardError> {
-            let files = file_paths().map_err(|_| ClipboardError::Busy)?;
-            // The files are read with the clipboard closed again, not keeping other apps waiting.
-            if let Some(file) = copied_file(files, mimes) {
-                return Ok(Some(ClipboardRead::Now(file)));
-            }
-            let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
-            first_read(mimes.iter().copied(), read_one).map_err(ClipboardError::Other)
+            read_windows_paste(mimes, file_paths, || {
+                let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
+                first_read(mimes.iter().copied(), read_one).map_err(ClipboardError::Other)
+            })
         }
     }
 
@@ -765,8 +833,9 @@ mod win {
             read_image_flavor(limit, |_| Ok(read))
         }
 
+        /// Read the paths copied in a file manager, reporting clipboard and file-list errors.
         fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
-            let files = file_paths().map_err(|_| ClipboardError::Busy)?;
+            let files = file_paths()?;
             Ok(Some(files).filter(|files| !files.is_empty()))
         }
 
@@ -775,16 +844,22 @@ mod win {
         }
     }
 
-    /// The files copied in a file manager, listed with the clipboard open only that long; an error
-    /// when it can't be opened. Empty when it holds no file list, or one of more than MAX_BYTES or
-    /// MAX_URIS files: the list is counted before its names are copied.
-    fn file_paths() -> Result<Vec<PathBuf>, String> {
-        let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| format!("the clipboard can't be opened: {e}"))?;
-        let mut files = vec![];
-        if copy_registered(formats::CF_HDROP, MAX_BYTES).is_some_and(|block| drop_files_within(&block, MAX_URIS)) {
-            let _ = raw::get_file_list_path(&mut files);
-        }
-        Ok(files)
+    /// Open the clipboard long enough to read the file list. Return `Busy` if the clipboard
+    /// can't be opened or `Other` if the list can't be read.
+    fn file_paths() -> Result<Vec<PathBuf>, ClipboardError> {
+        let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|_| ClipboardError::Busy)?;
+        let id = formats::CF_HDROP;
+        read_windows_file_list(
+            raw::is_format_avail(id),
+            || size_of(id),
+            || copy_bytes(id),
+            || {
+                let mut files = vec![];
+                raw::get_file_list_path(&mut files).ok()?;
+                Some(files)
+            },
+        )
+        .map_err(ClipboardError::Other)
     }
 
     /// Why a bitmap the clipboard holds is not read when it is over `limit` bytes.
@@ -805,11 +880,14 @@ mod win {
     /// The data of format `id`, while the clipboard is open, copied only when its size is at most
     /// `limit` bytes ([`copy_within`]).
     fn copy_registered(id: u32, limit: usize) -> Option<Vec<u8>> {
-        copy_within(size_of(id), limit, || {
-            let mut data = vec![];
-            raw::get_vec(id, &mut data).ok()?;
-            Some(data)
-        })
+        copy_within(size_of(id), limit, || copy_bytes(id))
+    }
+
+    /// Copy the bytes of format `id` while the clipboard is open.
+    fn copy_bytes(id: u32) -> Option<Vec<u8>> {
+        let mut data = vec![];
+        raw::get_vec(id, &mut data).ok()?;
+        Some(data)
     }
 
     /// The first registered format of `mime` the clipboard holds that is not empty and at most
@@ -896,10 +974,8 @@ mod win {
 
     /// One flavour, while the clipboard is open. A device-independent bitmap is copied here, and
     /// the work that comes back decodes each captured format in preference order ([`read_dibs`]).
-    /// Text whose UTF-16 block could come to more than [`MAX_BYTES`] as UTF-8 ([`utf8_most`]) is
-    /// not read. An error when the clipboard lists a picture format (a bitmap, SVG, PDF or EMF)
-    /// whose data can't be read or comes empty; `Ok(None)` when the format is not there, and for
-    /// text that can't be read or is empty.
+    /// Return an error when a listed format can't be read or a listed picture is empty. Return
+    /// `Ok(None)` for an absent format, empty text, or text whose UTF-8 could exceed [`MAX_BYTES`].
     fn read_one(mime: &'static str) -> Result<Option<ClipboardRead>, String> {
         let read = match mime {
             BITMAP => match read_registered(PNG) {
@@ -921,18 +997,24 @@ mod win {
                     };
                 }
             },
-            TEXT => copy_within(size_of(formats::CF_UNICODETEXT).map(utf8_most), MAX_BYTES, || {
-                let mut text = vec![];
-                raw::get_string(&mut text).ok()?;
-                Some(text)
-            })
-            .map(|text| (TEXT, text)),
+            TEXT => {
+                return read_windows_text(
+                    format_listed(TEXT),
+                    || size_of(formats::CF_UNICODETEXT),
+                    || {
+                        let mut text = vec![];
+                        raw::get_string(&mut text).ok()?;
+                        Some(text)
+                    },
+                )
+                .map(|text| text.map(|data| ClipboardRead::Now(Flavour { mime: TEXT, data })));
+            }
             EMF => read_enhmetafile().map(|emf| (EMF, emf)),
             m => read_registered(m).map(|data| (m, data)),
         };
         match read {
             Some((mime, data)) => Ok((!data.is_empty()).then_some(ClipboardRead::Now(Flavour { mime, data }))),
-            None if mime != TEXT && format_listed(mime) => Err(format!("the copied {mime} data can't be read")),
+            None if format_listed(mime) => Err(format!("the copied {mime} data can't be read")),
             None => Ok(None),
         }
     }
@@ -1688,9 +1770,14 @@ mod portable {
     /// ([`Reader::targets_answered`](super::x11::Reader::targets_answered)): not when nobody owns
     /// it, the owner refuses to say or its list is too long. An owner that doesn't answer may
     /// offer it, so then this is `owned`, whether the clipboard has an owner at all.
+    /// Text targets match the ones arboard requests on X11.
     #[cfg(target_os = "linux")]
     fn listed_or_unanswered(mime: &'static str, types: Result<Option<Vec<String>>, super::x11::Unanswered>, owned: impl FnOnce() -> bool) -> bool {
         match types {
+            Ok(types) if mime == TEXT => types.is_some_and(|types| {
+                let targets = ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain;charset=UTF-8", "STRING", "TEXT", "text/plain"];
+                targets.into_iter().any(|wanted| types.iter().any(|ty| ty == wanted))
+            }),
             Ok(types) => types.is_some_and(|types| arboard_offers_type(mime, &types)),
             Err(super::x11::Unanswered) => owned(),
         }
@@ -2904,6 +2991,19 @@ mod portable {
             assert!(!listed_or_unanswered(BITMAP, Ok(None), || panic!("the owner answered")), "a refusal offers nothing");
             assert!(listed_or_unanswered(BITMAP, Ok(Some(vec![PNG.to_string()])), || panic!("the list answers")));
             assert!(!listed_or_unanswered(BITMAP, Ok(Some(vec!["UTF8_STRING".to_string()])), || panic!("the list answers")));
+        }
+
+        /// The X11 probe accepts legacy text targets that the Wayland reader does not request.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_x11_probe_checks_legacy_text_targets() {
+            for target in ["STRING", "TEXT", "text/plain;charset=UTF-8"] {
+                assert!(listed_or_unanswered(TEXT, Ok(Some(vec![target.into()])), || panic!("the list answers")));
+            }
+            for target in ["string", "text"] {
+                assert!(!listed_or_unanswered(TEXT, Ok(Some(vec![target.into()])), || panic!("the list answers")));
+            }
+            assert_eq!(super::super::wayland::wire_type(TEXT, &["STRING".into()]), None);
         }
 
         #[cfg(target_os = "linux")]
@@ -5133,6 +5233,19 @@ mod tests {
         assert_eq!(utf8_most(usize::MAX), usize::MAX);
     }
 
+    /// A listed Windows text format can fail to render. A later format can still be read.
+    #[test]
+    fn unreadable_windows_text_reports_an_error_and_allows_later_formats() {
+        let unreadable = || read_windows_text(true, || Some(2), || None);
+        assert!(unreadable().is_err());
+        assert!(read_windows_text(true, || None, || panic!("the size is unknown")).is_err());
+        assert_eq!(read_windows_text(false, || panic!("text is absent"), || panic!("text is absent")), Ok(None));
+        assert_eq!(read_windows_text(true, || Some(2), || Some(vec![])), Ok(None));
+        assert_eq!(read_windows_text(true, || Some(MAX_BYTES), || panic!("UTF-8 would exceed the limit")), Ok(None));
+        assert_eq!(first_read([TEXT, PNG], |mime| if mime == TEXT { unreadable() } else { Ok(Some(vec![1])) }), Ok(Some(vec![1])));
+        assert!(first_read([TEXT, PNG], |mime| if mime == TEXT { unreadable() } else { Ok(None) }).is_err());
+    }
+
     /// A Windows file list (CF_HDROP) of `names`: a DROPFILES header, the names in UTF-16 or one
     /// byte a character, each ended by a NUL, and one more NUL.
     fn drop_files(names: &[&str], wide: bool) -> Vec<u8> {
@@ -5152,26 +5265,69 @@ mod tests {
         block
     }
 
+    /// Count both encodings before extracting any paths, with a separate result for a bad header.
     #[test]
     fn a_windows_file_list_is_counted_before_its_names_are_read() {
         let names = |n: usize| (0..n).map(|i| format!("C:\\art\\{i}.svg")).collect::<Vec<_>>();
         for wide in [true, false] {
             let list = |n: usize| drop_files(&names(n).iter().map(String::as_str).collect::<Vec<_>>(), wide);
-            assert!(drop_files_within(&list(MAX_URIS), MAX_URIS), "{wide}");
-            assert!(!drop_files_within(&list(MAX_URIS + 1), MAX_URIS), "{wide}");
-            assert!(drop_files_within(&list(0), MAX_URIS), "{wide}");
+            assert_eq!(drop_files_within(&list(MAX_URIS), MAX_URIS), Some(true), "{wide}");
+            assert_eq!(drop_files_within(&list(MAX_URIS + 1), MAX_URIS), Some(false), "{wide}");
+            assert_eq!(drop_files_within(&list(0), MAX_URIS), Some(true), "{wide}");
             // Names past the list's closing NUL are not counted.
             let mut ended = list(2);
             ended.extend(list(MAX_URIS + 1).get(20..).unwrap());
-            assert!(drop_files_within(&ended, 2), "{wide}");
+            assert_eq!(drop_files_within(&ended, 2), Some(true), "{wide}");
             // A list cut short counts the names it holds.
-            assert!(!drop_files_within(&list(3)[..list(3).len() - 4], 2), "{wide}");
+            assert_eq!(drop_files_within(&list(3)[..list(3).len() - 4], 2), Some(false), "{wide}");
         }
         // A header cut short, or names that would start past the block's end.
-        assert!(!drop_files_within(&drop_files(&["a"], true)[..19], MAX_URIS));
+        assert_eq!(drop_files_within(&drop_files(&["a"], true)[..19], MAX_URIS), None);
         let mut past = drop_files(&["a"], true);
         past[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(!drop_files_within(&past, MAX_URIS));
+        assert_eq!(drop_files_within(&past, MAX_URIS), None);
+    }
+
+    /// Read errors on a listed Windows file list are distinct from absent or oversized lists.
+    #[test]
+    fn an_unreadable_windows_file_list_reports_an_error() {
+        let block = drop_files(&["a.svg"], true);
+        let size = || Some(block.len());
+        let copy = || Some(block.clone());
+        let no_paths = || panic!("the file names should not be read");
+        assert!(read_windows_file_list(true, || None, || panic!("the size is unknown"), no_paths).is_err());
+        assert!(read_windows_file_list(true, size, || None, no_paths).is_err());
+        assert!(read_windows_file_list(true, size, copy, || None).is_err());
+        assert!(read_windows_file_list(true, || Some(1), || Some(vec![0]), no_paths).is_err());
+        assert!(read_windows_file_list(false, || panic!("no list"), || panic!("no list"), no_paths).unwrap().is_empty());
+        let large = || panic!("the block exceeds the limit");
+        assert!(read_windows_file_list(true, || Some(MAX_BYTES + 1), large, no_paths).unwrap().is_empty());
+        let over = drop_files(&["a.svg"; MAX_URIS + 1], true);
+        assert!(read_windows_file_list(true, || Some(over.len()), || Some(over.clone()), no_paths).unwrap().is_empty());
+        assert_eq!(read_windows_file_list(true, size, copy, || Some(vec!["a.svg".into()])).unwrap(), [PathBuf::from("a.svg")]);
+    }
+
+    /// A failed Windows file list takes precedence only if the clipboard opens and no format reads.
+    #[test]
+    fn windows_paste_tries_other_formats_after_a_file_list_error() {
+        let files = || Err(ClipboardError::Other("file list error".into()));
+        assert!(matches!(read_windows_paste(&[SVG], files, || Ok(None)), Err(ClipboardError::Other(why)) if why == "file list error"));
+        assert!(matches!(
+            read_windows_paste(&[SVG], files, || Err(ClipboardError::Other("format error".into()))),
+            Err(ClipboardError::Other(why)) if why == "file list error"
+        ));
+        let bitmap = || Ok(Some(ClipboardRead::Later(Box::new(|| Err("decode error".into())))));
+        let read = read_windows_paste(&[BITMAP], files, bitmap).unwrap().unwrap();
+        assert_eq!(read.flavour().err().as_deref(), Some("file list error"));
+        let text = || Ok(Some(ClipboardRead::Now(Flavour { mime: TEXT, data: b"text".to_vec() })));
+        let no_files = || panic!("only text was requested");
+        assert!(matches!(read_windows_paste(&[SVG, TEXT], files, text), Ok(Some(ClipboardRead::Now(f))) if f.mime == TEXT));
+        assert!(matches!(read_windows_paste(&[TEXT], no_files, text), Ok(Some(ClipboardRead::Now(f))) if f.mime == TEXT));
+        assert!(matches!(read_windows_paste(&[SVG], files, || Err(ClipboardError::Busy)), Err(ClipboardError::Busy)));
+        assert!(matches!(
+            read_windows_paste(&[SVG], || Err(ClipboardError::Busy), || panic!("the clipboard did not open")),
+            Err(ClipboardError::Busy)
+        ));
     }
 
     #[test]
