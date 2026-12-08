@@ -8,6 +8,22 @@ fn one(address: &str) -> SocketAddr {
 }
 
 #[test]
+fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
+    let alpha = crate::machine("silhouette-cameo-5-alpha").and_then(|m| m.usb).map(|(vendor, _)| vendor);
+    assert_eq!(alpha, Some(0x3844));
+    assert!(is_usb_cutter(0x3844));
+    assert!(is_usb_cutter(USB_VENDOR));
+    assert!(!is_usb_cutter(0x1234));
+}
+
+#[test]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
+fn usb_listing_and_sending_fail_with_unsupported_where_nusb_has_no_backend() {
+    assert_eq!(usb_cutters().map_err(|e| e.kind()), Err(io::ErrorKind::Unsupported));
+    assert_eq!(Connection::Usb { location: None }.open().err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+}
+
+#[test]
 fn a_network_address_takes_the_raw_port_when_it_gives_none() {
     assert_eq!(socket_addresses("127.0.0.1").unwrap(), [one("127.0.0.1:9100")]);
     assert_eq!(socket_addresses(" 127.0.0.1:4000 ").unwrap(), [one("127.0.0.1:4000")]);

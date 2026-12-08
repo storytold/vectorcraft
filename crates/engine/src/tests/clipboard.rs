@@ -1777,6 +1777,72 @@ fn clipboard_svg_carries_its_own_patterns() {
     assert!(svg.contains("<pattern"), "{svg}");
 }
 
+/// The number in `attr="…"` of the first `<tag …>` of `svg`, and its unit suffix.
+fn svg_length<'a>(svg: &'a str, tag: &str, attr: &str) -> (f64, &'a str) {
+    let el = &svg[svg.find(&format!("<{tag} ")).unwrap_or_else(|| panic!("no <{tag}> in {svg}"))..];
+    let el = &el[..el.find('>').unwrap()];
+    let v = &el[el.find(&format!(" {attr}=\"")).unwrap_or_else(|| panic!("no {attr} on {el}")) + attr.len() + 3..];
+    let v = &v[..v.find('"').unwrap()];
+    let end = v.find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).unwrap_or(v.len());
+    (v[..end].parse().unwrap(), &v[end..])
+}
+
+/// Millimeters per user unit of the root, as SVG readers that treat unitless lengths as CSS
+/// pixels (96 per inch) scale the `viewBox` to the root `width`, and the `viewBox` width.
+fn mm_per_user_unit(svg: &str) -> (f64, f64) {
+    let (w, unit) = svg_length(svg, "svg", "width");
+    let mm = match unit {
+        "" | "px" => w * 25.4 / 96.0,
+        "pt" => w * 25.4 / 72.0,
+        "pc" => w * 25.4 / 6.0,
+        "in" => w * 25.4,
+        "cm" => w * 10.0,
+        "mm" => w,
+        u => panic!("unit {u}"),
+    };
+    let vb = &svg[svg.find("viewBox=\"").unwrap() + 9..];
+    let vb_w: f64 = vb[..vb.find('"').unwrap()].split(' ').nth(2).unwrap().parse().unwrap();
+    (mm / vb_w, vb_w)
+}
+
+#[test]
+fn clipboard_svg_keeps_a_millimeter_documents_size() {
+    let mut s = session();
+    s.execute("document.setUnits", &json!({"units": "millimeters"})).unwrap();
+    let dot = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[dot]);
+    s.execute("object.pattern.make", &json!({"name": "Dots", "width": 20, "height": 20})).unwrap();
+    s.execute("object.pattern.done", &json!({})).unwrap();
+    // 20 mm square, its tile 20 pt.
+    let side = 20.0 * 72.0 / 25.4;
+    let r = rect(&mut s, 20.0, 20.0, side, side);
+    s.execute("paint.setFill", &json!({"ids": [r.0], "swatch": "Dots"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [r.0], "none": true})).unwrap();
+    copy(&mut s, &[r]);
+    new_doc(&mut s);
+    let svg = s.clipboard_svg().unwrap();
+    let (scale, art_w) = mm_per_user_unit(&svg);
+    assert!((art_w * scale - 20.0).abs() < 1e-3, "the square reads as {} mm: {svg}", art_w * scale);
+    let (tile, _) = svg_length(&svg, "pattern", "width");
+    assert!((tile * scale - 20.0 * 25.4 / 72.0).abs() < 1e-3, "the tile reads as {} mm: {svg}", tile * scale);
+
+    // VectorCraft reads it back at the same size.
+    let mut t = session();
+    t.execute("clipboard.importSvg", &json!({"svg": svg, "center": [200, 150]})).unwrap();
+    t.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let st = t.doc().unwrap();
+    let b = st.doc.bounds_of(&st.selection.in_paint_order(&st.doc), false).unwrap();
+    assert!((b.width() - side).abs() < 1e-3 && (b.height() - side).abs() < 1e-3, "{b:?}");
+}
+
+#[test]
+fn clipboard_svg_of_a_points_document_stays_one_pixel_per_point() {
+    let mut s = session();
+    let r = rect(&mut s, 20.0, 20.0, 100.0, 80.0);
+    copy(&mut s, &[r]);
+    assert_eq!(svg_length(&s.clipboard_svg().unwrap(), "svg", "width").1, "");
+}
+
 #[test]
 fn a_failed_batch_puts_the_clipboard_back() {
     let mut s = session();
