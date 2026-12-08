@@ -650,6 +650,15 @@ fn zoom_to_selection_centres_the_selection_from_the_keyboard() {
     assert_eq!(app.view().unwrap().center, selected, "Ctrl+= brings the selection to the middle");
 }
 
+/// Keyboard Shortcuts shows Superscript's fixed Cmd+Shift+= default even with a shape selected.
+#[test]
+fn keyboard_shortcuts_shows_superscript_with_a_shape_selected() {
+    let mut app = app_with_a_selected_rectangle();
+    ready(&mut app);
+    let row = listed(&mut app, "type.superscript").into_iter().find(|(id, _)| id == "type.superscript");
+    assert_eq!(row.expect("Superscript is listed").1, json!("Cmd+Shift+="));
+}
+
 /// Cmd+= still zooms while a dialog holds the canvas open, and no text field has the keys.
 #[test]
 fn zoom_keys_work_while_a_dialog_holds_the_canvas_open() {
