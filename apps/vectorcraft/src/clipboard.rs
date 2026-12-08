@@ -1431,15 +1431,33 @@ mod portable {
     }
 
     /// Whether the clipboard offers `mime` (text, or a bitmap as PNG), its types read as
-    /// [`Offered::read`] reads them; false where they can't be read, and on other systems than
-    /// Linux, whose arboard reads tell an absent type from one that couldn't be read.
+    /// [`Offered::read`] reads them ([`listed_or_unanswered`] on X11); false where they can't be
+    /// read, and on other systems than Linux.
     fn offers(mime: &'static str) -> bool {
         #[cfg(target_os = "linux")]
-        return Offered::read(super::loads::LOAD_WAIT).is_some_and(|o| super::wayland::wire_type(mime, &o.types).is_some());
+        {
+            if on_data_control() {
+                return super::data_control::offered().is_some_and(|types| super::wayland::wire_type(mime, &types).is_some());
+            }
+            let Some(x11) = super::x11::Reader::connect() else { return false };
+            listed_or_unanswered(mime, x11.targets_answered(super::loads::LOAD_WAIT), || x11.owned())
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = mime;
             false
+        }
+    }
+
+    /// Whether an X11 clipboard offers `mime`, `types` being what its owner says it offers
+    /// ([`Reader::targets_answered`](super::x11::Reader::targets_answered)): not when nobody owns
+    /// it, the owner refuses to say or its list is too long. An owner that doesn't answer may
+    /// offer it, so then this is `owned`, whether the clipboard has an owner at all.
+    #[cfg(target_os = "linux")]
+    fn listed_or_unanswered(mime: &'static str, types: Result<Option<Vec<String>>, super::x11::Unanswered>, owned: impl FnOnce() -> bool) -> bool {
+        match types {
+            Ok(types) => types.is_some_and(|types| super::wayland::wire_type(mime, &types).is_some()),
+            Err(super::x11::Unanswered) => owned(),
         }
     }
 
@@ -2597,6 +2615,20 @@ mod portable {
             assert!(bitmap_work(Box::new(not_available), |mime| mime == BITMAP)().is_err(), "a bitmap offered and not sent can't be read");
             let img = arboard::ImageData { width: 2, height: 1, bytes: Cow::Owned(vec![0; 8]) };
             assert_eq!(bitmap_work(Box::new(move || Ok(img)), |_| false)().map(|f| f.map(|f| f.mime)), Ok(Some(PNG)));
+        }
+
+        /// An X11 owner that doesn't answer when asked what it offers may hold a bitmap; one that
+        /// refuses to say, or no owner, offers none.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_x11_owner_that_doesnt_answer_may_offer_a_bitmap() {
+            use super::super::x11::Unanswered;
+
+            assert!(listed_or_unanswered(BITMAP, Err(Unanswered), || true), "an owner that doesn't answer may offer it");
+            assert!(!listed_or_unanswered(BITMAP, Err(Unanswered), || false), "no owner offers nothing");
+            assert!(!listed_or_unanswered(BITMAP, Ok(None), || panic!("the owner answered")), "a refusal offers nothing");
+            assert!(listed_or_unanswered(BITMAP, Ok(Some(vec![PNG.to_string()])), || panic!("the list answers")));
+            assert!(!listed_or_unanswered(BITMAP, Ok(Some(vec!["UTF8_STRING".to_string()])), || panic!("the list answers")));
         }
 
         /// A bitmap that `image_later` reads and can't read is the paste's error; where it only

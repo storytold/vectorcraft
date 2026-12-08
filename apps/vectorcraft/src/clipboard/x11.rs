@@ -545,6 +545,10 @@ impl Drop for Conversion<'_> {
     }
 }
 
+/// A conversion that got no answer in its wait, or that couldn't be asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Unanswered;
+
 /// A connection that reads the CLIPBOARD selection, each conversion into a property of a hidden
 /// window of its own.
 pub(super) struct Reader {
@@ -568,27 +572,35 @@ impl Reader {
     /// the conversion does not come within `wait`, or it is more than `cap` bytes. Data sent in pieces
     /// is read as [`Self::pieces`] says.
     fn convert(&self, target: Atom, cap: usize, wait: Duration) -> Option<(Atom, Vec<u8>)> {
-        let conversion = self.conversion()?;
+        self.convert_answered(target, cap, wait).ok().flatten()
+    }
+
+    /// [`Self::convert`], which tells apart a conversion that gets no answer within `wait` (or
+    /// can't be asked for), `Err`, from one the server or the owner answers: `Ok(None)` when the
+    /// owner refuses or nobody owns the selection, the data is more than `cap` bytes, or its
+    /// pieces don't all come.
+    fn convert_answered(&self, target: Atom, cap: usize, wait: Duration) -> Result<Option<(Atom, Vec<u8>)>, Unanswered> {
+        let conversion = self.conversion().ok_or(Unanswered)?;
         let window = conversion.window;
-        self.conn.convert_selection(window, self.atoms.clipboard, target, self.atoms.property, CURRENT_TIME).ok()?;
-        self.conn.flush().ok()?;
+        self.conn.convert_selection(window, self.atoms.clipboard, target, self.atoms.property, CURRENT_TIME).map_err(|_| Unanswered)?;
+        self.conn.flush().map_err(|_| Unanswered)?;
         let until = Instant::now() + wait;
         loop {
-            match next_event(&self.conn, until)? {
+            match next_event(&self.conn, until).ok_or(Unanswered)? {
                 Event::SelectionNotify(e) if e.requestor == window && e.selection == self.atoms.clipboard && e.target == target => {
                     if e.property == NONE {
-                        return None;
+                        return Ok(None);
                     }
                     break;
                 }
                 _ => {}
             }
         }
-        let reply = self.read_property(window, cap)?;
+        let Some(reply) = self.read_property(window, cap) else { return Ok(None) };
         if reply.0 == self.atoms.incr {
-            return Some((target, self.pieces(window, cap, until)?));
+            return Ok(self.pieces(window, cap, until).map(|data| (target, data)));
         }
-        Some(reply)
+        Ok(Some(reply))
     }
 
     /// The property's type and bytes on `window`, deleting it; `None` when it holds more than `cap`
@@ -619,15 +631,28 @@ impl Reader {
         }
     }
 
+    /// Whether some window owns the CLIPBOARD selection, asked of the server; true when the server
+    /// doesn't answer, since an owner may then hold it.
+    pub(super) fn owned(&self) -> bool {
+        let owner = self.conn.get_selection_owner(self.atoms.clipboard).ok().and_then(|c| c.reply().ok());
+        owner.is_none_or(|o| o.owner != NONE)
+    }
+
     /// The names of the targets the selection's owner offers, waiting `wait` at most; `None` when
     /// nobody owns it or the owner does not answer.
     pub(super) fn targets(&self, wait: Duration) -> Option<Vec<String>> {
-        let (_, value) = self.convert(self.atoms.targets, MAX_TARGETS as usize * 4, wait)?;
+        self.targets_answered(wait).ok().flatten()
+    }
+
+    /// [`Self::targets`], which tells apart an owner that doesn't answer within `wait`, `Err`,
+    /// from no owner, an owner that refuses, and a list of more than [`MAX_TARGETS`], `Ok(None)`.
+    pub(super) fn targets_answered(&self, wait: Duration) -> Result<Option<Vec<String>>, Unanswered> {
+        let Some((_, value)) = self.convert_answered(self.atoms.targets, MAX_TARGETS as usize * 4, wait)? else { return Ok(None) };
         // A 32-bit property arrives in this client's byte order.
         let atoms: Vec<Atom> = value.as_chunks::<4>().0.iter().map(|b| u32::from_ne_bytes(*b)).take(MAX_TARGETS as usize).collect();
         // The name requests go out together; their answers are collected after.
         let cookies: Vec<_> = atoms.into_iter().filter(|&a| a != NONE).filter_map(|a| self.conn.get_atom_name(a).ok()).collect();
-        Some(cookies.into_iter().filter_map(|c| c.reply().ok()).filter_map(|n| String::from_utf8(n.name).ok()).collect())
+        Ok(Some(cookies.into_iter().filter_map(|c| c.reply().ok()).filter_map(|n| String::from_utf8(n.name).ok()).collect()))
     }
 
     /// The selection as the target named `name`, at most `cap` bytes, waiting `wait` at most for the
