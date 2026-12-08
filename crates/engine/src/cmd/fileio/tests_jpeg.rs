@@ -91,7 +91,8 @@ fn image_maps_list_the_objects_with_a_url() {
 
 /// JPEG files named `.jpe`, `.jfif`, `.jfi` or `.jif` open and place as JPEG, in any case; the
 /// dialogs and a drop on the window take them by their extension, the desktop packaging doesn't
-/// associate them, and exports still write `.jpg`.
+/// associate them, and an export picks JPEG by extension only for `.jpg` and `.jpeg` (an explicit
+/// `format: "jpg"` writes JPEG to any name).
 #[test]
 fn jpe_and_jfif_files_open_and_place() {
     let mut s = session();
@@ -113,6 +114,7 @@ fn jpe_and_jfif_files_open_and_place() {
         assert!(!export_extensions().contains(&ext), "{ext}");
         let path = format!("x.{ext}");
         assert!(format_for_name(&path).is_none() && writable_format(None, Some(&path)).is_err(), "{ext}");
+        assert_eq!(writable_format(Some("jpg"), Some(&path)).map(|f| f.id), Ok("jpg"), "{ext}");
         assert!(s.execute("document.export", &json!({"path": path})).is_err(), "{ext}");
     }
 }
