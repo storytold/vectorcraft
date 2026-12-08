@@ -797,6 +797,35 @@ mod tests {
         }
     }
 
+    const CONTROL_ADD_NEW: &str = r#"ui.dialog.set {field: "choice", value: "alternate"}"#;
+
+    /// The requests docs/control-protocol.md gives for the `effectExists` question, sent as an agent sends them:
+    /// confirm alone edits the applied effect, and the Add New choice opens a fresh dialog.
+    #[test]
+    fn the_documented_effect_exists_answers_edit_or_add_new() {
+        crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_ADD_NEW]);
+        for (requests, editing) in [
+            (vec![("ui.dialog.confirm", json!({}))], true),
+            (vec![("ui.dialog.set", json!({"field": "choice", "value": "alternate"})), ("ui.dialog.confirm", json!({}))], false),
+        ] {
+            let mut app = app();
+            let node = rect(&mut app, 10);
+            app.run("effect.apply", json!({"ids": [node], "effect": "distort.roughen", "item": null, "params": {"size": 19, "detail": 8}})).unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            assert_eq!(app.run("effect.dialog", json!({"effect": "distort.roughen"})).unwrap(), json!({"pending": "effectExists"}));
+            let ctx = app.ui_ctx.clone().unwrap();
+            let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+            assert_eq!((listed["key"].clone(), listed["fields"].clone()), (json!(null), json!({"choice": "proceed"})), "{listed}");
+            for (method, params) in requests {
+                let r = crate::testing::control_reply(&mut app, method, params.clone());
+                assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+            }
+            let open = app.effect_dialogs.effect.as_ref().expect("the answer opens the effect options");
+            assert!(!open.asking);
+            assert_eq!(open.cx.editing, editing, "edits the applied effect: {editing}");
+        }
+    }
+
     /// An applied effect's dialog opened on a shared row of a mixed selection (`aligned`) edits
     /// each object's own copy on OK: the row changed is sent, every other value stays as stored.
     #[test]

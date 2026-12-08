@@ -57,6 +57,7 @@ impl Session {
             clipboard: Clipboard::default(),
             copies: 0,
             clipboard_copied: false,
+            clipboard_metafile: false,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,

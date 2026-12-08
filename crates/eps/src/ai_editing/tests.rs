@@ -3459,6 +3459,162 @@ fn a_pattern_fill_in_a_pattern_tile_is_written_as_its_tiles() {
     assert!(all.iter().any(|p| paint(p.appearance.items[0].paint()) == paint(&solid(Color::rgb(1.0, 0.0, 0.0)))));
 }
 
+/// A 300 × 200 document with a rectangle filled with each pattern of `names` in turn, a pattern
+/// swatch of each named after it, the None swatch and `more` swatches before them.
+fn named_patterns(names: &[&str], more: Vec<Swatch>) -> Document {
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().chain(more).collect();
+    doc.swatch_groups = Default::default();
+    for (i, name) in names.iter().enumerate() {
+        let dot = square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut def = vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]);
+        def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        doc.patterns.push(def);
+        let pattern = Paint::Pattern { pattern: (*name).into(), xf: Affine::IDENTITY };
+        swatches.push(Swatch { name: (*name).into(), paint: pattern.clone(), global: false, spot: false });
+        let x = 10.0 + 30.0 * i as f64;
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 40.0)), vec![AppearanceItem::Fill(FillLayer::new(pattern))]);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    doc.swatches = swatches.into();
+    doc
+}
+
+/// The names in `text`'s pattern definitions, the pattern names its art's fills are set to, and
+/// the pattern names its swatches' paints are set to, each in order.
+fn written_pattern_names(text: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let unquote = |s: &str| s.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(s).to_string();
+    let defined = text.lines().filter_map(|l| l.strip_prefix("%AI3_BeginPattern: ")).map(unquote).collect();
+    let palette = text.split("%AI5_BeginPalette").nth(1).and_then(|p| p.split("%AI5_EndPalette").next()).unwrap_or_default();
+    let painted = |part: &str| -> Vec<String> {
+        part.lines().filter(|l| l.ends_with(" p")).filter_map(|l| l.split(" 0 0 1 1 0 0 0 0 0 [").next()).map(unquote).collect()
+    };
+    let art = text.split("%AI5_BeginLayer").skip(1).collect::<Vec<_>>().join("\n");
+    (defined, painted(&art), painted(palette))
+}
+
+/// Pattern names longer than 31 bytes are written cut to 31 bytes, and the definition, the art's
+/// fills and the pattern swatches all use the cut name; shorter names are written as they are. The
+/// art reads back filled with the patterns it was written with.
+#[test]
+fn long_pattern_names_are_written_cut_to_31_bytes() {
+    let names = ["p", "abcdefghijabcdefghijabcdefghija", "abcdefghijabcdefghijabcdefghijab", "ian_symbols_648e0e624a074074cd57a71a629a9338"];
+    let long64 = "x".repeat(64);
+    let names: Vec<&str> = names.into_iter().chain([long64.as_str()]).collect();
+    let doc = named_patterns(&names, vec![]);
+    let (defined, art, palette) = written_pattern_names(&program(&doc));
+    let want = ["p", "abcdefghijabcdefghijabcdefghija", "abcdefghijabcdefghijabcdefghi 2", "ian_symbols_648e0e624a074074cd5", &"x".repeat(31)];
+    assert_eq!(defined, want);
+    assert_eq!(art, want);
+    assert_eq!(palette, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the five names
+    assert!(defined.iter().all(|n| n.len() <= writer::MAX_NAME), "{defined:?}");
+    let back = read_back(&doc);
+    let fills: Vec<String> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match n.appearance.items[0].paint() {
+            Paint::Pattern { pattern, .. } => pattern.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(fills, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the five fills
+    assert!(fills.iter().all(|f| back.pattern(f).is_some_and(|p| !p.art.is_empty())), "{fills:?}");
+}
+
+/// A cut name is numbered past the names the document gives other patterns and swatches (a
+/// gradient swatch's among them), and past the names other long patterns are written under.
+#[test]
+fn cut_pattern_names_are_numbered_past_names_in_use() {
+    let stem = "abcdefghijabcdefghijabcdefghija";
+    let (a, b, c) = (format!("{stem}_first"), format!("{stem}_second"), format!("{stem}_third"));
+    let glow = ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 1.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 1.0, 0.5)]);
+    let swatch = |name: &str, paint: Paint| Swatch { name: name.into(), paint, global: false, spot: false };
+    // The cut of `a` is a solid swatch's name, and `a` cut and numbered 2 a gradient swatch's.
+    let taken_2 = format!("{} 2", &stem[..29]);
+    let more = vec![swatch(stem, solid(Color::rgb(0.0, 1.0, 0.0))), swatch(&taken_2, gradient_paint(glow, None, None))];
+    let doc = named_patterns(&[a.as_str(), b.as_str(), "Short", c.as_str()], more);
+    let (defined, art, palette) = written_pattern_names(&program(&doc));
+    let want = [format!("{} 3", &stem[..29]), format!("{} 4", &stem[..29]), "Short".into(), format!("{} 5", &stem[..29])];
+    assert_eq!(defined, want);
+    assert_eq!(art, want);
+    assert_eq!(palette, want);
+    // test-lint: allow all-unguarded the assert_eq! with `want` above fixes the four names
+    assert!(defined.iter().all(|n| n.len() <= writer::MAX_NAME), "{defined:?}");
+}
+
+/// A long pattern written before a short one whose name is its cut name, with no swatches, is
+/// numbered: the short one keeps its name.
+#[test]
+fn a_cut_pattern_name_is_numbered_past_a_later_patterns_name() {
+    let stem = "abcdefghijabcdefghijabcdefghija";
+    let long = format!("{stem}_long");
+    let mut doc = named_patterns(&[long.as_str(), stem], vec![]);
+    doc.swatches = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().collect::<Vec<_>>().into();
+    let (defined, art, _) = written_pattern_names(&program(&doc));
+    let want = [format!("{} 2", &stem[..29]), stem.to_string()];
+    assert_eq!(defined, want);
+    assert_eq!(art, want);
+}
+
+/// A 300 × 200 document with the None swatch, `more` swatches, a gradient swatch of its own ramp
+/// for each of `names` and a rectangle filled with each swatch's gradient, linked to it.
+fn named_gradients(names: &[&str], more: Vec<Swatch>) -> Document {
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().chain(more).collect();
+    doc.swatch_groups = Default::default();
+    for (i, name) in names.iter().enumerate() {
+        let g = ramp(GradientKind::Linear, &[(0.0, Color::gray(0.25 * i as f32), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+        swatches.push(Swatch { name: (*name).into(), paint: gradient_paint(g.clone(), None, None), global: false, spot: false });
+        let x = 10.0 + 30.0 * i as f64;
+        let fill = AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, Some(*name))));
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 40.0)), vec![fill]);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    doc.swatches = swatches.into();
+    doc
+}
+
+/// Gradient swatches with names longer than 31 bytes keep them: the definition is written under
+/// the swatch's name, and the art reads back linked to the swatch.
+#[test]
+fn long_gradient_swatch_names_are_written_unchanged() {
+    let long = "gradient_swatch_648e0e624a074074cd57a71a629a9338";
+    let doc = named_gradients(&[long], vec![]);
+    let text = program(&doc);
+    let defined: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("%AI5_BeginGradient: ")).collect();
+    assert_eq!(defined, [format!("({long})")]);
+    let back = read_back(&doc);
+    let linked: Vec<Option<String>> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| match n.appearance.items[0].paint() {
+            Paint::Gradient(g) => g.swatch.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(linked, [Some(long.to_string())]);
+    assert!(back.swatch(long).is_some_and(|s| matches!(s.paint, Paint::Gradient(_))));
+}
+
+/// A name is cut at a character boundary, and short names keep theirs.
+#[test]
+fn pattern_names_are_cut_at_a_character_boundary() {
+    let never = |_: &str| false;
+    // 20 two-byte characters: 31 bytes would split the 16th.
+    let accents = "é".repeat(20);
+    assert_eq!(writer::written_name(&accents, never), "é".repeat(15));
+    // Numbered: 29 bytes leave room for " 2", and 14 characters fit in them.
+    assert_eq!(writer::written_name(&accents, |n| n == "é".repeat(15)), format!("{} 2", "é".repeat(14)));
+    assert_eq!(writer::written_name("Dots", |_| true), "Dots");
+    assert_eq!(writer::written_name(&"y".repeat(31), |_| true), "y".repeat(31));
+}
+
 /// A 200 × 100 document with one object of `items` on `path`, and only the None swatch.
 fn one_object(path: PathData, items: Vec<AppearanceItem>) -> Document {
     let mut doc = Document::new(200.0, 100.0);
@@ -5073,6 +5229,39 @@ fn an_unstroked_run_with_a_stroke_style_loses_nothing() {
     }
 }
 
+/// Overprint Stroke on type comes back from the editing data alone, run by run: on for a stroked
+/// run that overprints, off for a stroked run that knocks out. A run without a stroke draws no
+/// stroke to overprint, so its flag is not written and nothing is reported as left out.
+#[test]
+fn type_keeps_stroke_overprint_in_the_ai_editing_copy() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let stroked = CharStyle { stroke: solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), stroke_width: 2.0, ..style(24.0, Color::BLACK) };
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "", stroked.clone());
+    text.runs = vec![
+        TextRun::new("A", CharStyle { overprint_stroke: true, ..stroked.clone() }),
+        TextRun::new("B", stroked),
+        TextRun::new("C", CharStyle { overprint_stroke: true, ..style(24.0, Color::BLACK) }),
+    ];
+    let node = text_node(&mut doc, text);
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let mut nodes = vec![];
+    paths(&read_back(&doc).layers, &mut nodes);
+    let flags: Vec<(char, bool, bool)> = nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        })
+        .flat_map(|t| t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.has_stroke(), r.style.overprint_stroke))))
+        .collect();
+    assert_eq!(flags, [('A', true, true), ('B', true, false), ('C', false, false)]);
+}
+
 /// The text document has no Korean Line Break Anywhere: a paragraph with it on and Hangul in it
 /// is reported as left out, and comes back off; with it off, or with no Hangul, nothing is
 /// reported.
@@ -5450,6 +5639,56 @@ fn insert_aki_comes_back() {
         t.runs[0].style.underline = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+}
+
+/// Superscript and Subscript come back on each run at the document's proportions, with Small Caps
+/// at the document's size: a run writes its position as key 13 (1 Superscript, 2 Subscript, 0
+/// Normal) and the text settings hold Document Setup's proportions, so nothing is reported. A
+/// position at other proportions than the document's is reported.
+#[test]
+fn superscript_and_subscript_come_back_at_the_documents_proportions() {
+    use vectorcraft_doc::{CharPosition, CharStyle, ScriptMetrics, TextObject, TextRun};
+    let mut doc = Document::new(200.0, 100.0);
+    let up = ScriptMetrics { size: 50.0, position: 25.0 };
+    let down = ScriptMetrics { size: 40.0, position: 12.5 };
+    doc.setup.superscript = up;
+    doc.setup.subscript = down;
+    doc.setup.small_caps_size = 80.0;
+    let layer = doc.layers[0].id;
+    let plain = style(14.0, Color::BLACK);
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", plain.clone());
+    t.runs = vec![
+        TextRun::new("x", plain.clone()),
+        TextRun::new("2", CharStyle { position: CharPosition::Superscript(up), ..plain.clone() }),
+        TextRun::new("H", plain.clone()),
+        TextRun::new("2", CharStyle { position: CharPosition::Subscript(down), ..plain.clone() }),
+        TextRun::new("small", CharStyle { small_caps: Some(80.0), ..plain.clone() }),
+    ];
+    let n = text_node(&mut doc, t);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!((back.setup.superscript, back.setup.subscript, back.setup.small_caps_size), (up, down, 80.0));
+    let NodeKind::Text(read) = &back.layers[0].children().unwrap()[0].kind else { panic!("not type") };
+    let runs: Vec<(String, CharPosition, Option<f64>)> = read.runs.iter().map(|r| (r.text.clone(), r.style.position, r.style.small_caps)).collect();
+    assert_eq!(
+        runs,
+        [
+            ("x".to_string(), CharPosition::Normal, None),
+            ("2".to_string(), CharPosition::Superscript(up), None),
+            ("H".to_string(), CharPosition::Normal, None),
+            ("2".to_string(), CharPosition::Subscript(down), None),
+            ("small".to_string(), CharPosition::Normal, Some(80.0)),
+        ]
+    );
+    // A superscript at other proportions than the document's comes back at the document's, and is reported.
+    let mut other = doc.clone();
+    let id = other.layers[0].children().unwrap()[0].id;
+    if let Some(NodeKind::Text(t)) = other.node_mut(id).map(|n| &mut n.kind) {
+        t.runs[1].style.position = CharPosition::Superscript(ScriptMetrics { size: 70.0, position: 30.0 });
+    }
+    assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
 /// The text document of program `text` (LF line ends), decoded, with its UTF-16 strings' zero

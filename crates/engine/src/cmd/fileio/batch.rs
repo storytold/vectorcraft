@@ -120,7 +120,6 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
-    let appearance_item = s.active_appearance_item.clone();
     let mut grouped = Vec::with_capacity(cmds.len());
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");

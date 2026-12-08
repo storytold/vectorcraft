@@ -519,6 +519,16 @@ impl Renderer {
                 return;
             }
         }
+        // In Outline view, the glyph outlines that effects or live objects made of live type (a
+        // group marked as type's outlines with the type's id) draw filled, as the type does. Type
+        // converted to outlines is a group with an id of its own, or one marked as converted type
+        // where it shares an id with live type ([`crate::fx::outline_type_art`]), and stays hollow.
+        if f.opts.outline && !self.outline_type && n.extras().type_outlines && !n.extras().converted_type && self.outline_type_ids.contains(&n.id) {
+            self.outline_type = true;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = false;
+            return;
+        }
         self.draw_layer_node(ctx, f, n);
     }
 
@@ -596,12 +606,34 @@ impl Renderer {
                 self.draw_children(ctx, f, children, knockout)
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if f.opts.outline => {
+                // Inside live type (a color glyph's clip box), the clipping path draws hollow and
+                // clips the filled layers, as it does in Preview.
+                if self.outline_type
+                    && let Some((clip, rest)) = children.split_first()
+                    && let Some(region) = self.clip_of(clip)
+                {
+                    self.outline_type = false;
+                    self.draw_outline_member(ctx, f, clip);
+                    self.outline_type = true;
+                    let comp = Composite { clip: Some((&region.0, region.1)), ..Default::default() };
+                    self.group(ctx, f, comp, &mut |r, c, fr| {
+                        for m in rest {
+                            r.draw_outline_member(c, fr, m);
+                        }
+                    });
+                    return;
+                }
                 // A piece of a mesh-warped image: the copy of the image it clips is not crossed.
                 let piece = n.warp_piece_image();
                 for c in children {
                     let outer = self.in_warp_piece;
                     self.in_warp_piece = piece.is_some_and(|image| std::ptr::eq(image, &**c));
+                    // A clipping path only bounds what the type draws (a color glyph's clip box),
+                    // so it stays hollow inside live type.
+                    let type_outer = self.outline_type;
+                    self.outline_type &= !matches!(c.kind, NodeKind::Path { clipping: true, .. });
                     self.draw_outline_member(ctx, f, c);
+                    self.outline_type = type_outer;
                     self.in_warp_piece = outer;
                 }
             }
