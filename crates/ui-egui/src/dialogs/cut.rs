@@ -375,22 +375,32 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
 /// The rows that say where Send sends the job, each shown for its kind of connection.
 #[cfg(not(target_arch = "wasm32"))]
 fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
-    let kind = fields.text("connection").unwrap_or("usb");
+    let kind = connection_kind(fields);
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("First Cutter Found").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
+    let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
+    let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
     vec![
         Param::section(tl!("Connection")),
         choice_param(
             "connection",
             tl!("Connection:"),
-            [("usb", "USB"), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")],
+            kinds.into_iter().filter(|(id, _)| vectorcraft_cut::device::USB || kind == "usb" || *id != "usb"),
         ),
-        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string()))).shown(kind == "usb"),
+        Param::new("usbDevice", tl!("Cutter:"), ParamKind::choice(cutters, Some(FIRST_CUTTER.to_string())))
+            .shown(kind == "usb" && vectorcraft_cut::device::USB),
         Param::new("serialPort", tl!("Serial Port:"), ParamKind::text(catalog.serial.clone().unwrap_or_default())).shown(kind == "serial"),
         Param::new("baud", tl!("Speed (bits per second):"), ParamKind::int(Some(300), Some(921_600), DEFAULT_BAUD)).shown(kind == "serial"),
         Param::new("address", tl!("Address:"), ParamKind::text("")).shown(kind == "network"),
         Param::new("devicePath", tl!("File or Device:"), ParamKind::text("")).shown(kind == "file"),
     ]
+}
+
+/// The kind of connection `fields` choose. When they choose none, it is `usb`, or `serial` in a build
+/// without USB support ([`vectorcraft_cut::device::USB`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_kind(fields: &DialogFields) -> &str {
+    fields.text("connection").unwrap_or(if vectorcraft_cut::device::USB { "usb" } else { "serial" })
 }
 
 /// The web build sends nothing, so it has no Connection rows.
@@ -404,7 +414,9 @@ fn connection_rows(_: &Catalog, _: &DialogFields) -> Vec<Param> {
 fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connection, String> {
     use vectorcraft_cut::device::{BAUDS, Connection};
     let text = |key: &str| fields.text(key).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
-    match fields.text("connection").unwrap_or("usb") {
+    match connection_kind(fields) {
+        // A saved choice of USB, in a build without it, until another connection is chosen.
+        "usb" if !vectorcraft_cut::device::USB => Err("USB cutters are not available on this system: choose another connection".to_string()),
         "usb" => Ok(Connection::Usb { location: text("usbDevice").filter(|at| at != FIRST_CUTTER) }),
         "serial" => {
             let path = text("serialPort").ok_or("enter the serial port the cutter is on")?;

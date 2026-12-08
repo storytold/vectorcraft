@@ -485,6 +485,43 @@ fn a_file_or_device_name_is_sent_to_as_typed() {
     assert_eq!(connection(&f), Err("enter the file or device to send the job to".to_string()));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn usb_is_offered_and_taken_by_default_only_where_the_build_sends_to_usb() {
+    let usb = vectorcraft_cut::device::USB;
+    assert_eq!(usb, cfg!(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")));
+    let default = if usb { "usb" } else { "serial" };
+    let none = DialogFields::from_pairs([("devicePath", "job.plt")]);
+    assert_eq!(connection_kind(&none), default);
+    // A saved choice of USB is kept, and refused by a build without USB until another is chosen.
+    let saved = DialogFields::from_pairs([("connection", "usb")]);
+    assert_eq!(connection_kind(&saved), "usb");
+    let sent = if usb {
+        Ok(vectorcraft_cut::device::Connection::Usb { location: None })
+    } else {
+        Err("USB cutters are not available on this system: choose another connection".to_string())
+    };
+    assert_eq!(connection(&saved), sent);
+    let network = DialogFields::from_pairs([("connection", "network")]);
+    assert_eq!(connection_kind(&network), "network");
+    let rows = connection_rows(&Catalog::default(), &none);
+    let kinds = rows.iter().find(|r| r.key == "connection").map(|r| match &r.kind {
+        ParamKind::Choice { options, .. } => options.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        other => panic!("the connection row is not a choice: {other:?}"),
+    });
+    let expected: &[&str] = if usb { &["usb", "serial", "network", "file"] } else { &["serial", "network", "file"] };
+    assert_eq!(kinds.as_deref(), Some(expected));
+    let rows = connection_rows(&Catalog::default(), &saved);
+    let choice = rows.iter().find(|r| r.key == "connection").unwrap();
+    let ParamKind::Choice { options, .. } = &choice.kind else { panic!("the connection row is not a choice") };
+    let label = options.iter().find(|(id, _)| id == "usb").map(|(_, label)| label.as_str());
+    assert_eq!(label, Some(if usb { "USB" } else { "USB (unavailable)" }));
+    let rows = connection_rows(&Catalog::default(), &network);
+    let choice = rows.iter().find(|r| r.key == "connection").unwrap();
+    let ParamKind::Choice { options, .. } = &choice.kind else { panic!("the connection row is not a choice") };
+    assert_eq!(options.iter().any(|(id, _)| id == "usb"), usb);
+}
+
 #[test]
 fn ok_does_not_write_over_a_lossy_source_picked_in_the_save_panel() {
     let mut app = opened();

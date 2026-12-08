@@ -17,6 +17,13 @@ fn a_usb_device_of_any_vendor_in_the_machine_table_is_taken_as_a_cutter() {
 }
 
 #[test]
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")))]
+fn usb_listing_and_sending_fail_with_unsupported_where_nusb_has_no_backend() {
+    assert_eq!(usb_cutters().map_err(|e| e.kind()), Err(io::ErrorKind::Unsupported));
+    assert_eq!(Connection::Usb { location: None }.open().err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+}
+
+#[test]
 fn a_network_address_takes_the_raw_port_when_it_gives_none() {
     assert_eq!(socket_addresses("127.0.0.1").unwrap(), [one("127.0.0.1:9100")]);
     assert_eq!(socket_addresses(" 127.0.0.1:4000 ").unwrap(), [one("127.0.0.1:4000")]);
@@ -46,14 +53,6 @@ fn a_serial_port_has_time_to_send_a_whole_piece_at_its_speed() {
     assert!(slow >= WRITE_TIMEOUT + Duration::from_millis(33_334), "{slow:?}");
     assert_eq!(drain_limit(0, 300), WRITE_TIMEOUT);
     assert!(drain_limit(crate::send::CHUNK_BYTES, 115_200) < WRITE_TIMEOUT + Duration::from_millis(200));
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")))]
-#[test]
-fn a_system_without_usb_support_lists_no_usb_cutter() {
-    assert_eq!(usb_cutters().unwrap(), []);
-    let usb = Connection::Usb { location: None }.open().map(drop).map_err(|e| e.kind());
-    assert_eq!(usb, Err(io::ErrorKind::Unsupported));
 }
 
 #[test]
