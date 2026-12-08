@@ -199,13 +199,22 @@ fn ids_json(ids: &[NodeId]) -> Value {
 }
 
 /// Rewrite every run of the given text objects with `f(run text, its byte offset in the text
-/// object, state)`. When no run changes, the document and its undo history stay as they are.
+/// object, state)`. The state starts afresh for each object, except that a frame given right after
+/// the frame before it in a threaded story goes on with that frame's state, so the frames of a story
+/// in thread order read as one text (#8521). When no run changes, the document and its undo history
+/// stay as they are.
 fn edit_runs<S: Default>(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn(&str, usize, &mut S) -> String) -> Result<usize> {
     super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
+        let mut st = S::default();
+        let mut last: Option<NodeId> = None;
         for id in ids {
+            let follows = last.is_some_and(|l| d.story_of(*id).windows(2).any(|w| w == [l, *id]));
+            last = Some(*id);
+            if !follows {
+                st = S::default();
+            }
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            let mut st = S::default();
             let mut any = false;
             let mut at = 0;
             for r in t.runs.iter_mut() {

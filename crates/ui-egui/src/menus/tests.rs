@@ -1455,6 +1455,31 @@ fn change_case_from_the_menu_changes_the_characters_the_type_tool_selects() {
     assert_eq!(plain(&app), "HELLO WORLD");
 }
 
+/// #8521: after Select All in a frame of threaded text, Type > Change Case changes every frame of
+/// the story, not only the frame the Type tool edits.
+#[test]
+fn change_case_from_the_menu_after_select_all_changes_every_frame_of_a_threaded_story() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    app.run("text.thread.create", json!({})).unwrap();
+    let plain = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.plain_text(),
+        _ => String::new(),
+    };
+    assert!(!plain(&app, b).trim().is_empty(), "the story runs on into the second frame");
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 0}));
+    app.run("select.all", json!({})).unwrap();
+    invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
+    assert_eq!(plain(&app, a) + &plain(&app, b), story.to_uppercase());
+}
+
 #[test]
 fn select_same_link_block_series_selects_a_thread_from_the_menu() {
     let mut app = app_with_a_rectangle();

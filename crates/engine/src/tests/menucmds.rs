@@ -4076,6 +4076,27 @@ fn change_case_changes_only_the_selected_characters() {
     assert_eq!(plain(&s, u), "other");
 }
 
+/// #8521: the frames of a threaded story, given in thread order, change case as one text: sentence
+/// case leaves the first word of a frame that starts mid-sentence in lower case.
+#[test]
+fn change_case_reads_the_frames_of_a_threaded_story_as_one_text() {
+    let mut s = session();
+    let story = "the quick brown fox jumps over the lazy dog and keeps running far beyond the first frame ".repeat(4);
+    let area = json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = id_of(&s.execute("text.create", &area).unwrap());
+    let b = rect(&mut s, 200.0, 10.0, 150.0, 200.0);
+    sel(&mut s, &[a, b]);
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert!(!plain(&s, b).trim().is_empty(), "the story runs on into the second frame");
+    s.execute("type.changeCase", &json!({"case": "sentence", "ids": [a.0, b.0]})).unwrap();
+    let mut expected = story.clone();
+    expected[..1].make_ascii_uppercase();
+    assert_eq!(plain(&s, a) + &plain(&s, b), expected);
+    s.execute("type.changeCase", &json!({"case": "title", "ids": [a.0, b.0]})).unwrap();
+    let words: Vec<String> = story.split(' ').map(|w| w.chars().take(1).flat_map(char::to_uppercase).chain(w.chars().skip(1)).collect()).collect();
+    assert_eq!(plain(&s, a) + &plain(&s, b), words.join(" "));
+}
+
 /// Georgian has no word capitals: title and sentence case leave Mkhedruli lower case (and bring
 /// Mtavruli back to it) instead of capitalizing it; upper case still gives Mtavruli.
 #[test]

@@ -136,6 +136,11 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
     // Change Case changes the characters the Type tool selects, not its whole object (#8521).
     if id == "type.changeCase" && p.is_object() && ["id", "ids", "start", "end"].iter().all(|k| p.get(k).is_none()) {
         match crate::panels::character::text_editing_kept(app) {
+            // After Select All in threaded text the Type tool selects the whole story: every frame
+            // changes, in thread order (#8521).
+            Ok(Some(_)) if let Some(frames) = crate::panels::character::text_story(app) => {
+                p["ids"] = json!(frames.iter().map(|f| f.0).collect::<Vec<_>>());
+            }
             Ok(Some((text, a, b))) if a != b => {
                 p["id"] = json!(text.0);
                 p["start"] = json!(a.min(b));
