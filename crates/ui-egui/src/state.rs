@@ -7,9 +7,9 @@ use craft::behavior::selection::Selection;
 use craft::ui::canvas::ViewRequest;
 use craft::ui::dialog::DialogId;
 use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
+use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vectorcraft_geom::Point;
 
 use crate::theme::Brightness;
 
@@ -100,7 +100,7 @@ pub struct View {
     /// A view command or placement the canvas runs on its next pass, with the document area it
     /// fits when the command fits one.
     #[serde(skip)]
-    pub request: Option<(ViewRequest, Option<vectorcraft_geom::Rect>)>,
+    pub request: Option<(ViewRequest, Option<craft_geom::Rect>)>,
     /// How the canvas reaches the view the app last set ([`Self::set_canvas`] callers).
     #[serde(skip)]
     pub moved: Option<ViewMove>,
@@ -254,7 +254,7 @@ pub fn zoom_from_display_percent(pct: f64, print: Option<f64>) -> f64 {
 /// the document's size does not enter. The stops count from [`zoom_baseline`]`(print)`; past the
 /// last stop in that direction, the zoom stays where it is.
 pub fn next_zoom(z: f64, up: bool, print: Option<f64>) -> f64 {
-    let stop = zoom_stops(print).step(z, if up { 1 } else { -1 }, vectorcraft_geom::Size::ZERO).clamp(0.0313, 640.0);
+    let stop = zoom_stops(print).step(z, if up { 1 } else { -1 }, craft_geom::Size::ZERO).clamp(0.0313, 640.0);
     if up { stop.max(z) } else { stop.min(z) }
 }
 
@@ -673,7 +673,7 @@ pub struct UiState {
     /// lists Bring to Front, Bring Forward, Send Backward and Send to Back for that object while it
     /// is open. Not saved.
     #[serde(skip)]
-    pub context_intertwine: Option<(u64, vectorcraft_doc::NodeId, vectorcraft_geom::Point, vectorcraft_doc::NodeId)>,
+    pub context_intertwine: Option<(u64, vectorcraft_doc::NodeId, craft_geom::Point, vectorcraft_doc::NodeId)>,
     /// What the last right-click on the canvas with the Artboard tool measured, for the context menu
     /// while it is open ([`crate::panels::artboards::MenuFacts`]). Not saved.
     #[serde(skip)]
@@ -919,6 +919,10 @@ pub struct UiState {
     /// ([`crate::panels::library_panel`], `ui.libraryPanel`).
     #[serde(default)]
     pub library_panels: Vec<crate::panels::library_panel::LibraryPanel>,
+    /// What each open plug-in panel shows, by plug-in id: its plug-in's last answer and its fields'
+    /// values ([`crate::panels::plugin_panel`]). Not saved: a panel asks its plug-in again.
+    #[serde(skip)]
+    pub plugin_panels: std::collections::BTreeMap<String, crate::panels::plugin_panel::PluginPanel>,
     /// Flattener Preview panel: highlight, overprints, preset and options (`ui.flattenerPreview`).
     #[serde(default)]
     pub flattener_preview: crate::panels::flattener_preview::Settings,
@@ -1032,6 +1036,10 @@ pub struct UiState {
     /// The HP-GL Options chosen last (`document.export` HP-GL options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub hpgl_options: Value,
+    /// The Cut dialog's settings from its last Export Cut File or Dry Run (null: never used):
+    /// `machine`, the layout fields, and `presets`, each machine's tool settings by machine id.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub cut: Value,
     /// The Recolor Artwork Preserve checkboxes confirmed last (`preserveWhite`, `preserveBlack`,
     /// `preserveGrays`; null: never used): its dialog opens with them (#2960).
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -1619,6 +1627,7 @@ impl Default for UiState {
             original_editor: Default::default(),
             color_guide: Default::default(),
             library_panels: vec![],
+            plugin_panels: Default::default(),
             flattener_preview: Default::default(),
             fold_preview: Default::default(),
             color_guide_limit: String::new(),
@@ -1649,6 +1658,7 @@ impl Default for UiState {
             dxf_options: Value::Null,
             eps_options: Value::Null,
             hpgl_options: Value::Null,
+            cut: Value::Null,
             recolor_preserve: Value::Null,
             rearrange_artboards_spacing: Value::Null,
             dxf_import: Value::Null,
@@ -1764,7 +1774,7 @@ mod tests {
         let first = doc.artboards[0].clone();
         for id in [2, 3] {
             let x0 = f64::from(id - 1) * 150.0;
-            doc.artboards.push(vectorcraft_doc::Artboard { id, rect: vectorcraft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
+            doc.artboards.push(vectorcraft_doc::Artboard { id, rect: craft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
         }
         let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
         for (opened, active) in [(Some(3), 2), (None, 0), (Some(9), 0)] {

@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::kurbo::common::solve_cubic;
-use vectorcraft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, SubPath};
+use craft_geom::kurbo::common::solve_cubic;
+use craft_geom::{Affine, Anchor, CubicBez, ParamCurve, PathData, Point, SubPath};
 use vectorcraft_trace as tr;
 
 use super::{Capabilities, MAX_ANCHORS, MAX_PATHS, Output, Parts, ProviderError, Request, Steps, Style, Variation, VectorPath};

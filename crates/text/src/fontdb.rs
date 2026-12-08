@@ -27,6 +27,7 @@ mod dirs;
 mod face;
 mod glyph_pen;
 mod gsub;
+mod host;
 mod installed;
 mod lookup;
 mod names;
@@ -46,13 +47,12 @@ use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
 use craft::font_catalog::Catalog;
-pub use db::FontWatch;
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
-pub(crate) use dirs::{REGISTERED_IN_TESTS, sfnt_of, uses_font_service};
+pub(crate) use dirs::{sfnt_of, uses_font_service};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
@@ -60,6 +60,7 @@ pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
 pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
 use names::SysFallback;
@@ -104,9 +105,6 @@ pub struct FontDb {
     /// never depends on what ran before them. It also holds the bundled faces, added when the
     /// database is made and read from the binary in place.
     catalog: Arc<Catalog>,
-    /// The registry's fonts as the catalog's last scan saw them, when the catalog does not compare
-    /// them itself ([`FontDb::installed_fonts_changed`]).
-    registered: Option<Arc<dirs::RegisteredFonts>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -136,6 +134,11 @@ pub struct FontDb {
     /// The lookups of the custom character sets of the composite fonts held or lent, each built
     /// when first used.
     custom_classes: Mutex<composite::CustomClasses>,
+    /// The font indexes a host gave and the faces of them type asked for (RFC-0034, [`host`]).
+    host: Mutex<host::HostFonts>,
+    /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
+    /// lock for it, until one does.
+    host_families_given: std::sync::atomic::AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);

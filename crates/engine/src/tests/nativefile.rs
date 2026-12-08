@@ -100,8 +100,8 @@ fn saves_for_older_versions() {
 fn an_older_version_is_pretty_only_when_its_own_json_fits() {
     // One path whose anchors fit the pretty size limit in the current version but not as
     // version 1 writes them (both handles of every anchor as `{x, y}` maps).
-    use vectorcraft_geom::Point;
-    use vectorcraft_geom::path::{PathData, SubPath};
+    use craft_geom::Point;
+    use craft_geom::path::{PathData, SubPath};
     let path_doc = |anchors: usize| {
         let mut b = vectorcraft_testkit::fixtures::DocBuilder::new(1000.0, 1000.0);
         let points: Vec<Point> = (0..anchors).map(|j| Point::new(j as f64, (j % 2) as f64)).collect();
@@ -241,8 +241,8 @@ fn newer_keys_and_legacy_profiles_survive_open_and_save() {
 /// again it is a document of the current version, and saved for an older file version it is version 1 again.
 #[test]
 fn a_version_1_documents_twist_turns_as_it_was_saved() {
+    use craft_geom::{PathData, Point, Rect, SubPath};
     use vectorcraft_doc::{Appearance, Document, Effect, Node};
-    use vectorcraft_geom::{PathData, Point, Rect, SubPath};
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
     let id = d.alloc_id();

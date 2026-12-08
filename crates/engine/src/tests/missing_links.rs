@@ -49,7 +49,7 @@ fn missing_link_markers_follow_files_relink_update_and_embed() {
     let selection = s.doc().unwrap().selection.clone();
     let undo = s.doc().unwrap().history.undo.len();
     let saved = vectorcraft_format::save_file(&doc);
-    let pixels = vectorcraft_render::Renderer::new().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
+    let pixels = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels;
     s.execute("view.showMissingLinks", &json!({"on": false})).unwrap();
     assert!(marked(&mut s).is_empty());
     s.execute("view.showMissingLinks", &json!({"on": true})).unwrap();
@@ -58,10 +58,7 @@ fn missing_link_markers_follow_files_relink_update_and_embed() {
     assert_eq!(st.selection, selection);
     assert_eq!(st.history.undo.len(), undo);
     assert_eq!(vectorcraft_format::save_file(&st.doc), saved);
-    assert_eq!(
-        vectorcraft_render::Renderer::new().render_region(&st.doc, vectorcraft_geom::Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels,
-        pixels
-    );
+    assert_eq!(vectorcraft_render::Renderer::new().render_region(&st.doc, craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels, pixels);
     s.execute("links.relink", &json!({"ids": [id.0], "path": replacement})).unwrap();
     assert!(s.doc().unwrap().marked_missing_links().is_empty());
     assert!(marked(&mut s).is_empty());

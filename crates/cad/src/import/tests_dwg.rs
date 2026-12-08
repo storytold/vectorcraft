@@ -3,9 +3,9 @@
 //! on aarch64.
 #![cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, Unit};
-use vectorcraft_geom::{Rect, shapes};
 
 use super::*;
 use crate::{DxfOptions, DxfVersion};

@@ -603,8 +603,8 @@ fn map_trees(v: &mut [Arc<Node>], f: &mut PaintFn) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{Rect, shapes};
     use vectorcraft_color::SwatchGroup;
-    use vectorcraft_geom::{Rect, shapes};
 
     use super::*;
     use crate::Appearance;
@@ -989,15 +989,14 @@ mod tests {
             g.stops.truncate(stops);
             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g)))
         };
-        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
         let area = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mesh = crate::GradientMesh::for_path_with(&area, 2, 2, &|_| (Color::BLACK, 1.0)).unwrap();
         let mut empty_mesh = mesh.clone();
         empty_mesh.points.clear();
         let text = |fill: Paint| {
             let style = crate::CharStyle { fill, stroke: Paint::None, ..Default::default() };
-            let mut n =
-                Node::new(NodeId(20), NodeKind::Text(Box::new(crate::TextObject::point(vectorcraft_geom::Point::new(0.0, 0.0), "Hi", style))));
+            let mut n = Node::new(NodeId(20), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::new(0.0, 0.0), "Hi", style))));
             n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
             n
         };
@@ -1006,7 +1005,7 @@ mod tests {
                 key: "k".into(),
                 width: 2,
                 height: 2,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link: None,
                 placement: Default::default(),
                 pixels: None,

@@ -3,10 +3,10 @@
 
 use craft::behavior::CanvasView;
 use craft::ui::canvas::{ViewCommands, ViewRequest};
+use craft_geom::SubPath;
 use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, TouchPhase, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::SubPath;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::taskbar::{Rig, on_canvas};

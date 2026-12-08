@@ -2,6 +2,7 @@
 //! every check box and picker shows its name.
 
 use egui::{Pos2, Rect};
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
@@ -134,6 +135,27 @@ fn print_range_stands_under_its_choice() {
     let ranges = all(&shown, "Range");
     assert_eq!(ranges.len(), 2, "the choice and the field");
     assert!(ranges.iter().all(|r| r.bottom() <= ignore.top()), "the Range field before Ignore Artboards");
+}
+
+/// Export As's artboard range field is named Range for assistive technology, and the Range choice stays the only Range
+/// drawn.
+#[test]
+fn export_as_names_its_range_field() {
+    let mut h = window();
+    crate::menus::invoke(h.state_mut(), "file.exportAs", json!({}));
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let fields: Vec<String> = h
+        .query_all_by_role(egui::accesskit::Role::TextInput)
+        .filter_map(|n| n.accesskit_node().label().map(|l| l.trim_end_matches(':').to_owned()))
+        .collect();
+    assert!(fields.iter().any(|l| l == "Range"), "no text field named Range in {fields:?}");
+    let shown: Vec<(String, Rect)> = crate::tests_labels::text_shapes(h.output())
+        .into_iter()
+        .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
+        .collect();
+    one(&shown, "Range");
 }
 
 /// The texts painted wholly inside their clip and the screen, each with where it was drawn.

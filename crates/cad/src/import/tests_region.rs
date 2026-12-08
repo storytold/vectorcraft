@@ -3,9 +3,9 @@
 //! circles, ellipses and spline edges keep their shape, coedge and edge senses are followed, a
 //! body's transform is applied, and damaged data is left out without hanging.
 
+use craft_geom::{FillRule, Point, Rect};
 use kurbo::{BezPath, Shape};
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
-use vectorcraft_geom::{FillRule, Point, Rect};
 
 use super::*;
 
@@ -305,6 +305,11 @@ fn acds(bytes: &[u8]) -> Vec<(i32, String)> {
         a.push((310, c.iter().map(|b| format!("{b:02X}")).collect()));
     }
     a
+}
+
+/// Binary data for a synthetic square REGION with handle 2A.
+pub(super) fn square_acds(lo: f64, hi: f64) -> Vec<(i32, String)> {
+    acds(&sab(&sat(&[square(lo, hi)], None)))
 }
 
 #[test]

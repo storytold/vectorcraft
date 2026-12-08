@@ -290,9 +290,8 @@ fn a_plot_of_the_arts_bounds_leaves_out_images_in_dynamic_symbol_art() {
     let mut s = two_boards();
     let plot = |s: &mut Session| s.execute("document.export", &json!({"format": "hpgl", "useArtboards": false})).map(|v| bytes(&v));
     let bounds = |s: &Session| super::export_art_bounds(&s.doc().unwrap().doc, "hpgl").unwrap();
-    let same = |a: vectorcraft_geom::Rect, b: vectorcraft_geom::Rect| {
-        [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6)
-    };
+    let same =
+        |a: craft_geom::Rect, b: craft_geom::Rect| [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(a, b)| (a - b).abs() < 1e-6);
     let printing = s.doc().unwrap().doc.layers[0].id;
     s.execute("layer.new", &json!({})).unwrap();
     let mut png = vec![];
@@ -367,15 +366,15 @@ fn a_plot_of_the_arts_bounds_leaves_out_images_in_dynamic_symbol_art() {
 }
 
 /// A rectangle filled black, or one that paints nothing.
-fn plot_rect(d: &mut vectorcraft_doc::Document, r: vectorcraft_geom::Rect, painted: bool) -> std::sync::Arc<vectorcraft_doc::Node> {
+fn plot_rect(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect, painted: bool) -> std::sync::Arc<vectorcraft_doc::Node> {
     use vectorcraft_color::{Color, Paint};
     let fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
     let appearance = vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0);
-    std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), appearance))
+    std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), appearance))
 }
 
 /// An instance of symbol `symbol` placed by `xf`.
-fn plot_instance(d: &mut vectorcraft_doc::Document, symbol: &str, xf: vectorcraft_geom::Affine) -> vectorcraft_doc::Node {
+fn plot_instance(d: &mut vectorcraft_doc::Document, symbol: &str, xf: craft_geom::Affine) -> vectorcraft_doc::Node {
     vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
 }
 
@@ -395,7 +394,7 @@ fn plot_on_layer(d: &mut vectorcraft_doc::Document, n: vectorcraft_doc::Node) {
 /// painted art inside it, and is not measured itself.
 #[test]
 fn a_plot_of_the_arts_bounds_places_9_slice_symbol_art_by_all_of_it() {
-    use vectorcraft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect};
     // Static and dynamic, and with the instance's fill staining the art.
     for (dynamic, stained) in [(false, false), (true, false), (false, true)] {
         let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
@@ -421,7 +420,7 @@ fn a_plot_of_the_arts_bounds_places_9_slice_symbol_art_by_all_of_it() {
 /// which paints nothing by itself.
 #[test]
 fn a_plot_of_the_arts_bounds_keeps_what_a_group_paints_in_9_slice_symbol_art() {
-    use vectorcraft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect};
     let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
     let frame = plot_rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), false);
     let bare = plot_rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), false);
@@ -441,7 +440,7 @@ fn a_plot_of_the_arts_bounds_keeps_what_a_group_paints_in_9_slice_symbol_art() {
 /// plot leaves out, in the placed art and in an instance of its own.
 #[test]
 fn a_plot_of_the_arts_bounds_leaves_out_unplotted_art_of_symbols_in_9_slice_art() {
-    use vectorcraft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect};
     let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
     let far = plot_rect(&mut d, Rect::new(45.0, -500.0, 55.0, -480.0), false);
     let dot = plot_rect(&mut d, Rect::new(45.0, 45.0, 55.0, 55.0), true);
@@ -466,7 +465,7 @@ fn a_plot_of_the_arts_bounds_leaves_out_unplotted_art_of_symbols_in_9_slice_art(
 /// 9-slice guides.
 #[test]
 fn a_plot_of_the_arts_bounds_measures_changed_9_slice_instances_by_their_guides() {
-    use vectorcraft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect};
     let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
     let bar = plot_rect(&mut d, Rect::new(10.0, 40.0, 70.0, 60.0), true);
     plot_symbol(&mut d, "Bar", vec![bar], false);
@@ -496,7 +495,7 @@ fn a_plot_of_the_arts_bounds_measures_changed_9_slice_instances_by_their_guides(
 /// brings back to full opacity, is measured with the paint it gives its own symbol's art.
 #[test]
 fn a_plot_of_the_arts_bounds_measures_instances_that_an_instance_brings_back() {
-    use vectorcraft_geom::{Affine, Rect};
+    use craft_geom::{Affine, Rect};
     let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
     let bare = plot_rect(&mut d, Rect::new(300.0, 300.0, 320.0, 320.0), false);
     plot_symbol(&mut d, "Inner", vec![bare], true);
@@ -585,7 +584,7 @@ fn export_options_are_checked() {
     }
     // An artboard with no width is refused before the writer refuses it.
     let mut flat = vectorcraft_doc::Document::clone(&doc);
-    flat.artboards[1].rect = vectorcraft_geom::Rect::new(200.0, 0.0, 200.0, 100.0);
+    flat.artboards[1].rect = craft_geom::Rect::new(200.0, 0.0, 200.0, 100.0);
     assert_eq!(hpgl::check(&flat, &json!({"artboard": 1})).unwrap_err(), hpgl::check(&flat, &json!({"useArtboards": true})).unwrap_err());
     assert!(hpgl::check(&flat, &json!({"artboard": 1})).unwrap_err().contains("the export region is empty"));
     assert_eq!(hpgl::check(&flat, &json!({})), Ok(()));
@@ -644,7 +643,7 @@ fn a_placed_document_s_pens_are_those_of_its_file_s_art() {
     let id = d.alloc_id();
     let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
     let look = vectorcraft_doc::Appearance::basic(red, vectorcraft_color::Paint::None, 0.0);
-    let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
     d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, rect, look)).unwrap();
     write(&src, &vectorcraft_format::save_file(&d));
     let mut s = session();

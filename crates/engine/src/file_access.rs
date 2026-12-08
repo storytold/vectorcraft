@@ -338,6 +338,23 @@ impl ScopeHandle {
         self.2 == other.2 && self.covers(other) && other.covers(self)
     }
 
+    /// Whether this scope and `other` let the same files be read: the same script gates, reads
+    /// exempt from them in both or in neither, and read roots that each lie inside the other's
+    /// ([`AutomationRoots::same_reads`]). Write roots are not compared.
+    pub fn same_reads(&self, other: &Self) -> bool {
+        let gates = match (&self.1, &other.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let roots = match (self.roots(), other.roots()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.same_reads(&b),
+            _ => false,
+        };
+        gates && self.2 == other.2 && roots
+    }
+
     /// Run `f` in the captured scope.
     pub fn run<T>(self, f: impl FnOnce() -> T) -> T {
         let Self(scope, gate, exempt) = self;
@@ -616,6 +633,7 @@ pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
 
 /// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
 /// is in force ([`with_write_guard`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn writes_checked() -> bool {
     current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
@@ -1486,6 +1504,27 @@ mod tests {
         let read_only = AutomationRoots::new(&[&base.join("in")], &[]).unwrap().unwrap();
         let e = read_only.check(&s(base.join("in/x.svg")), Access::Write).unwrap_err();
         assert!(e.contains("write authority is absent"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn no_roots_refuse_every_path() {
+        let (base, roots) = folders("no-roots");
+        let file = s(base.join("in/a.svg"));
+        let none = AutomationRoots::none();
+        assert_eq!(none.describe(), "read none; write none");
+        confine(Some(&none), || {
+            assert!(check_read(&file).unwrap_err().contains("read authority is absent"));
+            assert!(check_write(&s(base.join("out/x.png"))).unwrap_err().contains("write authority is absent"));
+            assert_eq!(unconfined(|| check_read(&file)), Ok(()), "the app's own folders");
+        });
+        // Inside roots in force, a path in them is refused too.
+        confine(Some(&roots), || {
+            assert_eq!(check_read(&file), Ok(()));
+            assert!(confine(Some(&none), || check_read(&file)).is_err());
+            assert_eq!(check_read(&file), Ok(()), "restored after the inner scope");
+        });
+        assert_eq!(check_read(&file), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 

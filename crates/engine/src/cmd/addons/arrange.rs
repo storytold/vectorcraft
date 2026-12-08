@@ -21,10 +21,10 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_render::effects;
 
 use super::super::appearance::series_children_in_paint_order;
@@ -535,7 +535,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let mut checked: HashMap<NodeId, Point> = HashMap::new();
     let symbols = if rotate { aligned_symbols(&s.doc()?.doc) } else { HashMap::new() };
     for &id in &targets {
-        let turn = if rotate { vectorcraft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&[id])) } else { 0.0 };
+        let turn = if rotate { craft_geom::normalize_deg(angle - s.doc()?.doc.bbox_angle(&[id])) } else { 0.0 };
         let Some(b) = s.transform_box(&[id]) else {
             if wanted.is_some() {
                 return Err(bad(C, format!("object {} has no bounds to size", id.0)));
@@ -555,7 +555,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             xf = object_bounds_transform_keeping(s, &q, id, 0.0)?;
         }
         // Rotation and the fit below keep the reference point in place.
-        let at = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
+        let at = b.to_doc() * craft_geom::reference_point(b.rect, reference as usize);
         let turned = Affine::rotate_about(-turn.to_radians(), at);
         if turn.abs() > 1e-9 {
             xf = turned * xf;
@@ -641,7 +641,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(at) = pinned.get(id)
                 && let Some(b) = effects::preview::oriented_bounds_with(d, &[*id], measure)
             {
-                let now = b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize);
+                let now = b.to_doc() * craft_geom::reference_point(b.rect, reference as usize);
                 let off = *at - now;
                 if off.hypot() > 1e-9
                     && let Some(n) = d.node_mut(*id)
@@ -663,7 +663,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             for (id, _) in &xfs {
                 let Some(at) = checked.get(id) else { continue };
                 let ob = effects::preview::oriented_bounds_with(&snapped, &[*id], measure);
-                let kept = ob.is_some_and(|b| (*at - b.to_doc() * vectorcraft_geom::reference_point(b.rect, reference as usize)).hypot() <= 1e-6);
+                let kept = ob.is_some_and(|b| (*at - b.to_doc() * craft_geom::reference_point(b.rect, reference as usize)).hypot() <= 1e-6);
                 let misses = !kept
                     || ob.is_none_or(|b| match size {
                         "none" => false,
@@ -733,7 +733,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     let measure = |xf: Affine| effects::preview::bounds_in_with(&symbols, &moved(xf), to_local, how);
     let tolerances = goal.map(|side| 1e-9 * side.max(1.0));
     let fits = |r: Rect| [r.width(), r.height()].into_iter().zip(goal).zip(tolerances).all(|((v, g), t)| (v - g).abs() <= t);
-    let keeps_angle = |xf: Affine| vectorcraft_geom::normalize_deg(angle_after(xf) - frame.angle).abs() <= 1e-6;
+    let keeps_angle = |xf: Affine| craft_geom::normalize_deg(angle_after(xf) - frame.angle).abs() <= 1e-6;
     let rp = frame.to_local(at);
     // The object turned by `turned`, then scaled by `sx` and `sy` in the frame about the reference point.
     let scaled = |sx: f64, sy: f64| {
@@ -743,7 +743,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     // or an effect that does not turn with the art moves it.
     let placed = |xf: Affine| -> Option<(Affine, Rect)> {
         let b = measure(xf)?;
-        let correction = rp - vectorcraft_geom::reference_point(b, refi);
+        let correction = rp - craft_geom::reference_point(b, refi);
         if correction.x.abs() <= 1e-12 && correction.y.abs() <= 1e-12 {
             return Some((xf, b));
         }

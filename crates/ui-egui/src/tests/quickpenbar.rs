@@ -2,10 +2,10 @@
 //! action and flip the last sharp-corner arc, it follows the drawing beside the path's last point,
 //! and its More Options menu's commands hide it, pin it and reset its place.
 
+use craft_geom::{Point, SubPath};
 use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Point, SubPath};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use super::taskbar::{Rig, on_canvas};

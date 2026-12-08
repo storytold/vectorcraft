@@ -13,11 +13,11 @@ pub mod numbers;
 #[cfg(test)]
 mod tests;
 
+use craft_geom::{Affine, ArcPath, Point};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, ArcPath, Point};
 use vectorcraft_text::edit;
 
 use super::super::menucmds::whole_or;

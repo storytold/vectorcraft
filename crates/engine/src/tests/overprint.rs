@@ -1,9 +1,9 @@
 //! Overprint per fill and stroke (`object.setOverprint`, `attributes.info`), its preview, the
 //! legacy Overprint Black list, and Edit → Edit Colors → Overprint Black.
 
+use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind};
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;

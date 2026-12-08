@@ -42,6 +42,13 @@ pub(super) struct Builder {
     /// of the use it was worked out from (`None`: the file stores no color for it).
     spots: Vec<(String, Color, Option<f32>)>,
     spot_index: HashMap<String, usize>,
+    /// The bitmaps already stored in the document.
+    pub(super) bitmaps: super::bitmaps::Stored,
+    /// How many bitmaps were left out because they lay past the document's range or could not be
+    /// stored.
+    pub(super) bitmaps_left_out: usize,
+    /// A container was left clipping nothing because the bitmaps it clips were left out.
+    pub(super) frames_emptied: bool,
 }
 
 impl Builder {
@@ -59,6 +66,9 @@ impl Builder {
             rgb: 0,
             spots: Vec::new(),
             spot_index: HashMap::new(),
+            bitmaps: HashMap::new(),
+            bitmaps_left_out: 0,
+            frames_emptied: false,
         }
     }
 
@@ -74,8 +84,10 @@ impl Builder {
                         self.learn_spot(c);
                     }
                 }
-                // Bitmaps and text are not placed, so their colors add no swatch.
-                cd::Object::Image(_) | cd::Object::Text(_) => {}
+                // A bitmap's colors become its pixels, so they add no swatch.
+                cd::Object::Image(_) => {}
+                // Text is not placed, so its colors add no swatch.
+                cd::Object::Text(_) => {}
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     for c in container.fill.iter().chain(container.outline.iter().map(|o| &o.color)) {
@@ -125,8 +137,9 @@ impl Builder {
         for o in objects.iter().rev() {
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
-                // Bitmaps and text are left out, and the warnings name them with the other objects not read.
-                cd::Object::Image(_) | cd::Object::Text(_) => self.note(Warning::UnsupportedObjects),
+                cd::Object::Image(img) => out.extend(self.image(img, to_doc).map(|n| with_flags(n, img.flags))),
+                // Text is left out, and the warnings name it with the other objects not read.
+                cd::Object::Text(_) => self.note(Warning::UnsupportedObjects),
                 cd::Object::Group { objects: kids, flags } => {
                     let children = self.objects_at(kids, to_doc, depth + 1);
                     if !children.is_empty() {
@@ -149,7 +162,11 @@ impl Builder {
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
+                    let dropped = self.bitmaps_left_out;
                     children.extend(self.objects_at(objects, to_doc, depth + 1));
+                    if children.len() == 1 && self.bitmaps_left_out > dropped {
+                        self.frames_emptied = true;
+                    }
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
                     // A see-through container's fill knocks out the outline behind it, so the two
                     // parts do not add up their transparency where they overlap; the clipped
@@ -341,11 +358,11 @@ fn chord(at: Point, dir: kurbo::Vec2, rect: Rect) -> Option<(f64, f64)> {
     (lo.is_finite() && hi.is_finite() && hi - lo > 1e-9).then_some((lo, hi))
 }
 
-fn affine(m: &cd::Matrix) -> Affine {
+pub(super) fn affine(m: &cd::Matrix) -> Affine {
     Affine::new(m.0)
 }
 
-fn blend(b: cd::Blend) -> BlendMode {
+pub(super) fn blend(b: cd::Blend) -> BlendMode {
     match b {
         cd::Blend::Normal => BlendMode::Normal,
         cd::Blend::Multiply => BlendMode::Multiply,
