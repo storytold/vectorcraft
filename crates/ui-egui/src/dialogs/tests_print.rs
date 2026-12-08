@@ -765,16 +765,23 @@ fn automation_lists_sends_checks_and_keeps_printer_options() {
     assert_eq!(r["ignoredPrinterOptions"], json!(["InputSlot"]));
     assert_eq!(jobs.borrow()[1].1, [("MediaType".to_string(), "Matte".to_string())]);
     assert!(app.ui.status.contains("InputSlot"), "{}", app.ui.status);
+    // An empty choice leaves the option to the printer: one it doesn't offer isn't named as left out.
+    let r = app.run("file.print", json!({"printer": "Proofer", "printerOptions": {"InputSlot": "", "MediaType": "Matte"}})).unwrap();
+    assert!(r.get("ignoredPrinterOptions").is_none(), "{r}");
+    assert_eq!(jobs.borrow()[2].1, [("MediaType".to_string(), "Matte".to_string())]);
+    // Settings given as null are absent, as a missing settings object is.
+    app.run("file.print", json!({"printer": "Office", "settings": null, "printerOptions": {"InputSlot": "Tray2"}})).unwrap();
+    assert_eq!(jobs.borrow()[3].1, [("InputSlot".to_string(), "Tray2".to_string())]);
     // A preset keeps them.
     app.run("print.presets.save", json!({"name": "Labels", "settings": {"printerOptions": {"InputSlot": "Tray2"}}})).unwrap();
     app.run("file.print", json!({"printer": "Office", "preset": "Labels"})).unwrap();
-    assert_eq!(jobs.borrow()[2].1, [("InputSlot".to_string(), "Tray2".to_string())]);
+    assert_eq!(jobs.borrow()[4].1, [("InputSlot".to_string(), "Tray2".to_string())]);
     // Settings whose printerOptions isn't an object are refused, not replaced or crashed on.
     for settings in [json!({"printerOptions": "invalid"}), json!("invalid")] {
         let e = app.run("file.print", json!({"printer": "Office", "settings": settings, "printerOptions": {"InputSlot": "Tray2"}})).unwrap_err();
         assert!(e.contains("must be an object"), "{e}");
     }
-    assert_eq!(jobs.borrow().len(), 3, "nothing more was sent");
+    assert_eq!(jobs.borrow().len(), 5, "nothing more was sent");
     // A keyword the spooler would read as more than one option is refused.
     assert!(app.run("print.setup", json!({"settings": {"printerOptions": {"InputSlot=Tray2 -o x": "y"}}})).is_err());
 }

@@ -112,13 +112,14 @@ pub fn checked_options(printer: &str, offered: &[PrinterOption], chosen: &serde_
     let (mut send, mut ignored) = (Vec::new(), Vec::new());
     for (key, value) in chosen {
         let value = value.as_str().ok_or_else(|| format!("printerOptions.{key}: a choice's keyword is text"))?;
+        // An empty choice leaves the option to the printer, whether it offers the option or not.
+        if value.is_empty() {
+            continue;
+        }
         let Some(option) = offered.iter().find(|o| o.key == *key) else {
             ignored.push(key.clone());
             continue;
         };
-        if value.is_empty() {
-            continue;
-        }
         if !option.choices.iter().any(|(c, _)| c == value) {
             let choices: Vec<&str> = option.choices.iter().map(|(c, _)| c.as_str()).filter(|c| !c.is_empty()).collect();
             return Err(format!("{printer} has no choice `{value}` for {key} ({}): {}", option.label, choices.join(", ")));
