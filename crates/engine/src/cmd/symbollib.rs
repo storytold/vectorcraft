@@ -10,17 +10,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use craft_geom::{shapes, Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath};
-use serde_json::{json, Value};
+use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Rect, SubPath, shapes};
+use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, SymbolNineSlice};
 
-use super::brushsym::{natural_size, normalize, place_xf, set_natural_size, Placement, CURRENT_SYMBOL};
-use super::clipboard::resources::SwatchChoices;
+use super::brushsym::{CURRENT_SYMBOL, Placement, natural_size, normalize, place_xf, set_natural_size};
 use super::clipboard::Clipboard;
+use super::clipboard::resources::SwatchChoices;
 use super::swatch::str_list;
-use super::swatchlib::{concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem, FileData, LibraryFile, LibraryInfo};
-use super::{always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req, CommandSpec, Result, Session};
+use super::swatchlib::{FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, shown_id, shown_library_id, stem};
+use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, number_or, str_param, u64_req};
 
 /// The extension of saved symbol libraries: native documents.
 pub const SYMBOLS_EXT: &str = vectorcraft_format::EXTENSION;
@@ -757,12 +757,12 @@ fn element_icons() -> SymbolLibrary {
     let air: Vec<Point> = air.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let dark: Vec<Point> = dark.iter().map(|&(x, y)| Point::new(x, y)).collect();
     let icons = [
-        ("Fire", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&fire, true)), "#e67e22"),
-        ("Water", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&water, true)), "#3498db"),
-        ("Earth", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&earth, true)), "#27ae60"),
-        ("Air", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&air, true)), "#85c1e9"),
+        ("Fire", PathData::single(SubPath::polyline(&fire, true)), "#e67e22"),
+        ("Water", PathData::single(SubPath::polyline(&water, true)), "#3498db"),
+        ("Earth", PathData::single(SubPath::polyline(&earth, true)), "#27ae60"),
+        ("Air", PathData::single(SubPath::polyline(&air, true)), "#85c1e9"),
         ("Light", shapes::star(c, 18.0, 7.0, 6, 0.0), "#f7dc6f"),
-        ("Dark", vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&dark, true)), "#5d6d7e"),
+        ("Dark", PathData::single(SubPath::polyline(&dark, true)), "#5d6d7e"),
     ];
     let mut doc = Document::new(100.0, 100.0);
     for (name, path, hex) in icons {
