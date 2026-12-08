@@ -410,6 +410,60 @@ fn a_paste_while_another_app_holds_the_clipboard_open_says_so() {
     }
 }
 
+/// Another app's bitmap on the system clipboard, which another app opens as soon as a paste has
+/// asked for the bitmap: every read after that one is `Busy`.
+struct OpenedAfterTheBitmap {
+    bitmap: Flavour,
+    opened: bool,
+}
+
+impl ClipboardBackend for OpenedAfterTheBitmap {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        Ok(None)
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        Ok(None)
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&BITMAP)
+    }
+    fn read_later(&mut self, mimes: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if self.opened {
+            return Err(ClipboardError::Busy);
+        }
+        if !mimes.contains(&BITMAP) {
+            return Ok(None);
+        }
+        self.opened = true;
+        let bitmap = self.bitmap.clone();
+        Ok(Some(Box::new(move || Some(platform(bitmap))) as Later))
+    }
+}
+
+/// A Paste the user gives that has asked for another app's bitmap pastes it when another app
+/// opens the clipboard before the paste checks the text beside the bitmap, as when the
+/// clipboard stays free.
+#[test]
+fn a_bitmap_asked_for_before_another_app_opens_the_clipboard_is_pasted() {
+    let png = Flavour { mime: PNG, data: picture(Png, 300, 200) };
+    let (mut free, _) = pasting_app(true, Some(png.clone()), None, false);
+    crate::menus::invoke(&mut free, "edit.paste", json!({}));
+    placed(&mut free);
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.clipboard = Clipboard::new(OpenedAfterTheBitmap { bitmap: png, opened: false });
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert!(state(&app) == state(&free), "the bitmap is pasted");
+}
+
 /// A pasted bitmap whose header asks for more than the decoder allows, and a PNG cut short, are
 /// refused off the UI thread with a message, as at once, and leave the document as it was.
 #[test]

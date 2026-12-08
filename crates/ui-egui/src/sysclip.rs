@@ -635,13 +635,16 @@ impl VectorcraftApp {
 
     /// [`Self::read_system_flavour`] as the work that finishes the read off the UI thread. Only this
     /// thread may ask the clipboard, so the picture that text standing in for it gives way to is asked
-    /// for now, and the work picks between the two. An error when the clipboard is busy ([`unless_busy`]).
+    /// for now, and the work picks between the two. An error when the clipboard is busy for the first
+    /// read, or for the picture that text standing in for it needs ([`unless_busy`]).
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
         let Some(first) = unless_busy(self.clipboard.read_later(&PASTE_ORDER))? else { return Ok(None) };
-        // The text only tells whether the first read may give way to a picture: when the text read
-        // is busy, ask for the picture too, and keep the first read unless it stands in for a picture.
+        // The text only tells whether the first read may give way to a picture. When the text read is
+        // busy, the picture is asked for too, and when that read is busy as well, the first read is kept
+        // as a picture that can't be read leaves it.
         let picture = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
-            Ok(Some(_)) | Err(ClipboardError::Busy) => unless_busy(self.clipboard.read_later(&[BITMAP]))?,
+            Ok(Some(_)) => unless_busy(self.clipboard.read_later(&[BITMAP]))?,
+            Err(ClipboardError::Busy) => self.clipboard.read_later(&[BITMAP]).ok().flatten(),
             _ => None,
         };
         Ok(Some(Box::new(move || {
