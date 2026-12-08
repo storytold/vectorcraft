@@ -4,7 +4,7 @@
 //!   one grows out of a point), resampled to equal anchor counts, closed ones turned to the same
 //!   winding and to the start points that keep them from twisting, or to the anchors the Blend
 //!   tool clicked. An open subpath paired with a closed one runs along itself and back as a
-//!   closed one.
+//!   closed one; a key that is a single point takes the other key's open or closed state.
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
