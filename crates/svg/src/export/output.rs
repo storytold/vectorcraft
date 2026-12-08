@@ -351,8 +351,12 @@ impl Writer<'_> {
             Styling::InlineStyle => format!(" style=\"{}\"", xml_escape(&css::declarations(props))),
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
+                // `fill` also as a presentation attribute, which any style rule overrides: a reader
+                // that skips `<style>` otherwise paints the shape in the initial black fill, an unfilled
+                // shape included (#10564).
+                let fill = props.iter().find(|(k, _)| *k == "fill").map(|(_, v)| format!(" fill=\"{}\"", xml_escape(v))).unwrap_or_default();
                 let i = self.class(css::declarations(props));
-                format!(" class=\"{}cls-{i}\"", self.id_prefix)
+                format!("{fill} class=\"{}cls-{i}\"", self.id_prefix)
             }
         }
     }
