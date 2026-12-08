@@ -9,8 +9,8 @@
 //! dictionary it is in (`Leading` is 5 in a character style and 11 in a line), so the names are
 //! read with the dictionary each one sits in, from the root down.
 //!
-//! A public reader of the format lists the names and numbers of the document's resources and
-//! objects, the character and paragraph features, a story's model and view, a frame's data, the
+//! A public reader of the format lists the names and numbers of the document's resources,
+//! objects and settings, the character and paragraph features, a story's model and view, a frame's data, the
 //! line and glyph strikes, a font record's name, type and axes, and a color's type and values:
 //! <https://github.com/Zignixx/firepixel/blob/60e3d5517df3106674b3208eb71e65471b4daec4/crates/fp-fwpng/src/ate_keys.rs>.
 //! The other names here (the sets' lists, a resource and its kind, a font record's version, the
@@ -33,6 +33,7 @@ enum Kind {
     Root,
     Resources,
     Objects,
+    Settings,
     FontSet,
     FontEntry,
     Font,
@@ -98,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 20] = [
+const CHAR_FEATURES: [Key; 21] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -108,6 +109,7 @@ const CHAR_FEATURES: [Key; 20] = [
     ("Tracking", "8", Kind::Other),
     ("BaselineShift", "9", Kind::Other),
     ("FontCaps", "12", Kind::Other),
+    ("FontBaseline", "13", Kind::Other),
     ("BaselineDirection", "35", Kind::Other),
     ("LeftAki", "49", Kind::Other),
     ("RightAki", "50", Kind::Other),
@@ -179,10 +181,17 @@ impl Kind {
                 ("TextFrameSet", "8", K::FrameSet),
             ],
             K::Objects => &[
-                ("DocumentSettings", "0", K::Other),
+                ("DocumentSettings", "0", K::Settings),
                 ("TextObjects", "1", K::TextObject),
                 ("OriginalNormalStyleFeatures", "2", K::CharFeatures),
                 ("OriginalNormalParagraphFeatures", "3", K::ParaFeatures),
+            ],
+            K::Settings => &[
+                ("SuperscriptSize", "3", K::Other),
+                ("SuperscriptPosition", "4", K::Other),
+                ("SubscriptSize", "5", K::Other),
+                ("SubscriptPosition", "6", K::Other),
+                ("SmallCapSize", "7", K::Other),
             ],
             K::FontSet => &FONT_SET,
             K::FontEntry => &[("Resource", "0", K::Font)],
@@ -350,6 +359,15 @@ mod tests {
              /DocumentObjects << /OriginalNormalParagraphFeatures << /MojiKumiTable 0 /Kinsoku /nil >> >>",
         );
         assert_eq!(numbered(named), parse("/0 << /3 << /0 [ << /0 << /0 (YakumonoHankaku) >> >> ] >> >> /1 << /3 << /28 0 /27 /nil >> >>"));
+    }
+
+    #[test]
+    fn the_settings_proportions_and_a_characters_position_take_their_numbers() {
+        let doc = numbered(parse(
+            "/DocumentObjects << /DocumentSettings << /SuperscriptSize 0.5 /SuperscriptPosition 0.25 /SubscriptSize 0.4 \
+             /SubscriptPosition 0.125 /SmallCapSize 0.8 >> /OriginalNormalStyleFeatures << /FontBaseline 2 >> >>",
+        ));
+        assert_eq!(doc, parse("/1 << /0 << /3 0.5 /4 0.25 /5 0.4 /6 0.125 /7 0.8 >> /2 << /13 2 >> >>"));
     }
 
     #[test]

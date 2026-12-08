@@ -30,8 +30,9 @@ use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    Burasagari, CharStyle, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId,
-    NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun, TextStyleDef,
+    Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
+    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TabAlign, TabStop, TextKind, TextObject, TextRun,
+    TextStyleDef,
 };
 
 mod names;
@@ -642,6 +643,12 @@ struct Style {
     stroke_miter_limit: f64,
     /// Key 12, the case: 1 Small Caps, 2 All Caps.
     caps: u8,
+    /// The size of Small Caps, in percent of the font size: the document's ([`Scripts`]).
+    small_caps_size: f64,
+    /// Key 13, the position: 1 Superscript, 2 Subscript, each at the document's proportions
+    /// ([`Scripts`]). Any other value, or no key in the run, its character style or the defaults,
+    /// is Normal.
+    position: CharPosition,
     /// Key 35 at 3: Tate-chu-yoko, the characters set across the column as one block.
     tate_chu_yoko: bool,
     /// Key 35 at 1 (Standard): Standard Vertical Roman Alignment, half-width characters upright in
@@ -730,9 +737,62 @@ pub(super) struct Texts {
     /// The document's Mojikumi sets (key 3 of its resources), in order, each by its name (key 0):
     /// a set VectorCraft has, `None` for any other set.
     mojikumi_sets: Vec<Option<Mojikumi>>,
+    /// The document's Superscript, Subscript and Small Caps proportions (its settings' keys 3 to 7).
+    scripts: Scripts,
+}
+
+/// The type proportions of a text document's settings (key 0 of its objects): Superscript size
+/// and position (keys 3 and 4), Subscript size and position (5 and 6) and Small Caps size (7), each
+/// a fraction of the font size. Held in percent, in the ranges Document Setup takes
+/// ([`DocSetup::keep_in_range`]). A key that is missing or not a finite number keeps Document
+/// Setup's default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Scripts {
+    superscript: vectorcraft_doc::ScriptMetrics,
+    subscript: vectorcraft_doc::ScriptMetrics,
+    small_caps: f64,
+}
+
+impl Default for Scripts {
+    fn default() -> Self {
+        let d = DocSetup::default();
+        Scripts { superscript: d.superscript, subscript: d.subscript, small_caps: d.small_caps_size }
+    }
+}
+
+impl Scripts {
+    /// The proportions of the text document's settings `settings`.
+    fn read(settings: Option<&Val>) -> Scripts {
+        let mut s = DocSetup::default();
+        let pct = |k: &str, v: &mut f64| {
+            // To six decimals of a percent, the eight decimals of a fraction a file writes.
+            if let Some(n) = settings.and_then(|d| d.get(k)).and_then(Val::num).filter(|n| n.is_finite() && n.abs() < 1e6) {
+                *v = (n * 1e8).round() / 1e6;
+            }
+        };
+        pct("3", &mut s.superscript.size);
+        pct("4", &mut s.superscript.position);
+        pct("5", &mut s.subscript.size);
+        pct("6", &mut s.subscript.position);
+        pct("7", &mut s.small_caps_size);
+        s.keep_in_range();
+        Scripts { superscript: s.superscript, subscript: s.subscript, small_caps: s.small_caps_size }
+    }
+
+    /// Sets the Superscript, Subscript and Small Caps proportions of Document Setup `setup` to these.
+    pub(super) fn apply(&self, setup: &mut DocSetup) {
+        setup.superscript = self.superscript;
+        setup.subscript = self.subscript;
+        setup.small_caps_size = self.small_caps;
+    }
 }
 
 impl Texts {
+    /// The document's Superscript, Subscript and Small Caps proportions.
+    pub(super) fn scripts(&self) -> Scripts {
+        self.scripts
+    }
+
     /// The text document with its characters painted by `paints`: the paints of the editing data's
     /// art styles that are one paint, a pattern placed in the document or a colour linked to its
     /// swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint whose key 0
@@ -851,6 +911,7 @@ impl Texts {
         // document without a copy.
         let mut doc = doc;
         let mut main = doc.take("1")?;
+        let scripts = Scripts::read(main.get("0"));
         let mut texts = Texts {
             stories: main.take("1")?.into_list(),
             fonts,
@@ -863,6 +924,7 @@ impl Texts {
             paints: HashMap::new(),
             kinsoku_sets,
             mojikumi_sets,
+            scripts,
         };
         texts.bound_named_paragraph_tabs(MAX_PARA_STYLE_TABS);
         Some(texts)
@@ -1153,6 +1215,12 @@ impl Texts {
             },
             stroke_miter_limit: num("64").filter(|v| v.is_finite() && *v >= 1.0).map_or(10.0, |v| v.min(500.0)),
             caps: num("12").filter(|v| *v == 1.0 || *v == 2.0).map_or(0, |v| v as u8),
+            small_caps_size: self.scripts.small_caps,
+            position: match num("13") {
+                Some(1.0) => CharPosition::Superscript(self.scripts.superscript),
+                Some(2.0) => CharPosition::Subscript(self.scripts.subscript),
+                _ => CharPosition::Normal,
+            },
             tate_chu_yoko: num("35") == Some(3.0),
             standard_vertical_roman: num("35") == Some(1.0),
             aki_left: aki(pick("49")),
@@ -1825,8 +1893,8 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         stroke_join,
         stroke_miter_limit,
         all_caps: s.caps == 2,
-        // At the default Small Caps size of Document Setup: the file's own isn't read.
-        small_caps: (s.caps == 1).then(|| vectorcraft_doc::DocSetup::default().small_caps_size),
+        small_caps: (s.caps == 1).then_some(s.small_caps_size),
+        position: s.position,
         tate_chu_yoko: s.tate_chu_yoko,
         standard_vertical_roman: s.standard_vertical_roman,
         // In ems of the type's own size, so the art's scale does not apply.
@@ -1925,6 +1993,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let justify = |own: &[u8]| para_style(&texts.para(Some(&read(&[b"/5 << ", own, b" >>"].concat()).unwrap())), 1.0).justify;
         // Right to left from the document's defaults, or the paragraph's own.
@@ -1952,6 +2021,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let auto = |own: &[u8]| para_style(&texts.para(Some(&read(&[b"/5 << ", own, b" >>"].concat()).unwrap())), 1.0).justification.auto_leading;
         assert_eq!(auto(b""), JustificationOptions::default().auto_leading);
@@ -1978,6 +2048,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let options = |own: &[u8], scale: f64| para_style(&texts.para(Some(&read(&[b"/5 << ", own, b" >>"].concat()).unwrap())), scale).hyphenation;
         let want = HyphenationOptions { words_longer_than: 6, after_first: 2, before_last: 2, hyphen_limit: 0, zone: 36.0, capitalized: true };
@@ -1999,6 +2070,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let own = |own: &[u8]| para_style(&bare.para(Some(&read(&[b"/5 << ", own, b" >>"].concat()).unwrap())), 1.0).hyphenation;
         assert_eq!(own(b""), d);
@@ -2069,6 +2141,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![Some(Mojikumi::YakumonoHankaku), Some(Mojikumi::GyomatsuYakumonoHankaku), Some(Mojikumi::YakumonoZenkaku), None],
+            scripts: Scripts::default(),
         };
         let para = |run: &[u8]| texts.para(Some(&read(run).unwrap()));
         let set = |run: &[u8]| para_style(&para(run), 1.0).mojikumi;
@@ -2091,6 +2164,22 @@ mod tests {
         assert_eq!(para_style(&bare.para(Some(&read(b"/5 << >>").unwrap())), 1.0).mojikumi, ParaStyle::default().mojikumi);
     }
 
+    /// The text settings' proportions are read in percent, kept to the ranges Document Setup takes;
+    /// a key that is missing or not a number keeps Document Setup's default.
+    #[test]
+    fn the_documents_type_proportions_are_kept_in_range() {
+        let scripts = |s: &[u8]| Scripts::read(Some(&read(s).unwrap()));
+        let d = Scripts::default();
+        assert_eq!(Scripts::read(None), d);
+        let got = scripts(b"/3 0.583 /4 9.0 /5 (x) /6 -9.0 /7 0.0");
+        assert_eq!((got.superscript.size, got.superscript.position), (58.3, 500.0));
+        assert_eq!((got.subscript.size, got.subscript.position), (d.subscript.size, -500.0));
+        assert_eq!(got.small_caps, 1.0);
+        let mut setup = DocSetup::default();
+        got.apply(&mut setup);
+        assert_eq!((setup.superscript, setup.subscript, setup.small_caps_size), (got.superscript, got.subscript, got.small_caps));
+    }
+
     /// Keys 23 to 27 are the paragraph's East Asian settings: Bunri-Kinshi (23), Burasagari (24:
     /// 0 None, 1 Regular, 2 Force), Kinsoku Shori Type (25: 0 Push In First, 1 Push Out First, 2
     /// Push Out Only) and the Kinsoku set (27: `/nil` for None, else the index of one of the
@@ -2111,6 +2200,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![Some(Kinsoku::Hard), Some(Kinsoku::Soft), None],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let para = |run: &[u8]| texts.para(Some(&read(run).unwrap()));
         let settings = |run: &[u8]| {
@@ -2172,6 +2262,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let tabs = |own: &[u8], scale: f64| {
             para_style(&texts.para(Some(&read(&[b"/5 << ", own, b" >>"].concat()).unwrap())), scale)
@@ -2225,6 +2316,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let style = |run: &[u8]| para_style(&texts.para(Some(&read(run).unwrap())), 1.0);
         let effective = style(b"/5 << /2 19 >> /6 1");
@@ -2301,6 +2393,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         }
         .para(None);
         let mut s = story(" 80 mm ", &[0.0], &para);
@@ -2352,6 +2445,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let vertical: Vec<bool> = (0..cases.len() + 1).map(|i| texts.frame_vertical(i)).collect();
         assert_eq!(vertical, [true, false, false, false, false, false, false, false, false, false, false]);
@@ -2373,6 +2467,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let tcy = |run: &[u8]| texts.style(Some(&read(run).unwrap())).tate_chu_yoko;
         assert!(tcy(b"/6 << /35 3 >>"), "the run's own");
@@ -2400,6 +2495,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let roman = |defaults: &[u8], run: &[u8]| texts(defaults).style(Some(&read(run).unwrap())).standard_vertical_roman;
         assert!(roman(b"/35 1", b"/6 << >>"), "the document's defaults");
@@ -2438,6 +2534,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let aki = |defaults: &[u8], normal: &[u8], run: &[u8]| {
             let s = texts(defaults, normal).style(Some(&read(run).unwrap()));
@@ -2478,6 +2575,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let stroke = |run: &[u8]| {
             let s = char_style(&texts.style(Some(&read(run).unwrap())), 1.0, Affine::IDENTITY);
@@ -2523,6 +2621,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         }
         .with_paints(patterns)
     }
@@ -2628,6 +2727,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let text = |kerns: &[u8]| -> TextObject {
             let node = texts(kerns).story(0).unwrap().node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
@@ -2698,6 +2798,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         let direction = |own: &[u8]| para_style(&texts.para(Some(&read(&[b"/5 << ", own, b" >>"].concat()).unwrap())), 1.0).direction;
         assert_eq!(direction(b"/0 2"), Some(ParaDirection::RightToLeft), "from the document's defaults");
@@ -2755,6 +2856,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         texts.frame(0)
     }
@@ -2968,6 +3070,8 @@ mod tests {
                     stroke_join: LineJoin::Miter,
                     stroke_miter_limit: 10.0,
                     caps: 0,
+                    small_caps_size: DocSetup::default().small_caps_size,
+                    position: CharPosition::Normal,
                     tate_chu_yoko: false,
                     standard_vertical_roman: false,
                     aki_left: 0.0,
@@ -3444,6 +3548,7 @@ mod tests {
             paints: HashMap::new(),
             kinsoku_sets: vec![],
             mojikumi_sets: vec![],
+            scripts: Scripts::default(),
         };
         texts.frame(0).unwrap()
     }
