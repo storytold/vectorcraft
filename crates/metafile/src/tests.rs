@@ -819,6 +819,28 @@ fn pattern_tiles_written_again_charge_their_gradients_once() {
     assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels")), "{warnings:?}");
 }
 
+/// The discarded pass also charges tiles whose art lies off the page. When the second pass leaves
+/// those out and keeps every visible gradient as an image, the warnings from the discarded pass go too.
+#[test]
+fn pattern_tiles_written_again_drop_the_warnings_of_the_discarded_pass() {
+    let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut def = PatternDef::new("grads", vec![Arc::new(path(shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)), grad, Paint::None, 0.0))]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    // The page ends half a point into the last column of tiles, whose art starts a point in.
+    let area = Rect::new(0.0, 0.0, 100.5, 100.0);
+    let mut d = doc_with(100.5, 100.0, vec![path(shapes::rectangle(area), pattern("grads"), Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let tiles = d.pattern("grads").unwrap().instances_in(Affine::IDENTITY, area).len();
+    let images = |ops: &[crate::scene::Op]| ops.iter().filter(|o| matches!(o, crate::scene::Op::Image { .. })).count();
+    let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+    let visible = images(&ops);
+    assert!(visible > 0 && tiles > visible, "{tiles} tiles, {visible} visible");
+    // Room for every visible tile's 8 × 8 image, and none for the off-page tiles as well.
+    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_gradient_pixels(visible * 64).run();
+    assert_eq!(images(&ops), visible, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels") || w.contains("average of their stops")), "{warnings:?}");
+}
+
 /// Hex tilings overlap their tiles' boxes, and a stroke may reach past a clip: both keep each
 /// tile apart.
 #[test]
