@@ -1646,12 +1646,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     (set, _) => set.map(wrap),
                 }
             });
-            let set = held_set.is_some() || matches!(&reply, Some(Reply::Done(r)) if r["ok"] == true);
             app.held_set = held_set;
-            // Cut keeps a tool setting written with a machine, even one equal to the value before.
-            if method == "ui.dialog.set" && set {
-                crate::dialogs::cut::note_set(app, &params);
-            }
             reply.unwrap_or_else(|| err(format!("unknown method `{method}`")))
         }
         "ui.resize" => {

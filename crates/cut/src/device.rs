@@ -46,6 +46,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The USB transfer size.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))]
 const USB_BUFFER: usize = 4096;
+/// The most bits a serial port sends per byte: a start bit, 8 data bits, a parity bit and 2 stop
+/// bits.
+const SERIAL_BITS_PER_BYTE: u64 = 12;
 /// The most unread input dropped before a status query.
 const DISCARD_BYTES: usize = 64 * 1024;
 
@@ -80,11 +83,11 @@ impl Connection {
             Self::Usb { .. } => Err(no_usb()),
             Self::Serial { path, baud } => {
                 check_baud(*baud)?;
-                // Held until the port and a drain still running on it have ended, as a file send's
-                // claim is: a send to the same device as a file waits for it, and the other way round.
+                // Held until the port and every drain it started have ended: a drain that timed
+                // out keeps the port sending, so a second send to it is refused until it ends.
                 let busy = Arc::new(InUse::claim(Path::new(path))?);
                 let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
-                Ok(Box::new(SerialPort { port: Some(port), busy: Some(busy) }))
+                Ok(Box::new(SerialPort { port: Some(port), baud: *baud, busy: Some(busy) }))
             }
             Self::Network { address } => {
                 let addresses = socket_addresses(address)?;
@@ -272,7 +275,7 @@ impl Drop for InUse {
 
 /// Runs `io` on a thread of its own and waits at most `limit` for it: a file or device that does
 /// not take a job fails the send with [`io::ErrorKind::TimedOut`]. The thread is left to finish on
-/// its own, holding its copy of the file, and the file's [`InUse`] claim, until the system returns.
+/// its own and retains the resources passed to `io` until the system returns.
 fn bounded<T: Send + 'static>(limit: Duration, io: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
     let (tell, done) = mpsc::channel();
     std::thread::Builder::new().name("vectorcraft-cut-file".into()).spawn(move || {
@@ -323,7 +326,7 @@ fn bracketed(host: &str) -> String {
 }
 
 /// Whether a USB device of `vendor` is listed as a cutter: [`USB_VENDOR`], or the vendor id of a
-/// machine in [`crate::MACHINES`] (the CAMEO 5 Alpha line has its own).
+/// machine in [`crate::MACHINES`] (the CAMEO 5 Alpha line and Roland DG have their own).
 pub fn is_usb_cutter(vendor: u16) -> bool {
     vendor == USB_VENDOR || crate::MACHINES.iter().any(|m| m.usb.is_some_and(|(v, _)| v == vendor))
 }
@@ -337,10 +340,22 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
         .filter(|d| is_usb_cutter(d.vendor_id()))
         .map(|d| {
             let location = location(&d);
-            let product = d.product_string().map_or_else(|| format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), str::to_string);
+            let product = usb_name(d.vendor_id(), d.product_id(), d.product_string());
             Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location) } }
         })
         .collect())
+}
+
+/// The name a USB cutter is listed by: the product name it reports, else the name of the machine
+/// with its vendor and product ids, else the ids in hexadecimal.
+pub fn usb_name(vendor: u16, product: u16, reported: Option<&str>) -> String {
+    if let Some(name) = reported.map(str::trim).filter(|n| !n.is_empty()) {
+        return name.to_string();
+    }
+    match crate::MACHINES.iter().find(|m| m.usb == Some((vendor, product))) {
+        Some(machine) => machine.name.to_string(),
+        None => format!("{vendor:04x}:{product:04x}"),
+    }
 }
 
 /// The USB cutters connected: an [`io::ErrorKind::Unsupported`] error, since nusb has no backend
@@ -465,20 +480,20 @@ impl Port for UsbPort {
 
 struct SerialPort {
     port: Option<Box<dyn serialport::SerialPort>>,
-    /// The device's claim, shared with a drain still running on it; `None` once closed.
+    /// The speed, bits per second.
+    baud: u32,
+    /// The port's claim, shared with a drain still running on it; `None` once closed.
     busy: Option<Arc<InUse>>,
 }
 
 impl SerialPort {
-    /// Waits, at most [`WRITE_TIMEOUT`], for what the port holds queued to go out: a port that
-    /// stopped sending fails the send instead of holding it, and Cancel Send, for good. The port
-    /// itself goes to the wait and comes back, as dropping a copy of it would end its exclusive use
-    /// on Linux. A port that fails or is still held up is closed here; a drain still running keeps
-    /// it, and the device's claim, until the system returns.
-    fn drain(&mut self) -> io::Result<()> {
+    /// Waits up to `limit` for the port to send its queued bytes. The drain takes the port and
+    /// returns it on success. Dropping a cloned port would release exclusive access on Linux.
+    /// After a timeout, the drain keeps the port and its claim until the system returns.
+    fn drain(&mut self, limit: Duration) -> io::Result<()> {
         let mut port = self.port.take().ok_or_else(closed)?;
         let held = self.busy.clone();
-        let drained = bounded(WRITE_TIMEOUT, move || {
+        let drained = bounded(limit, move || {
             let flushed = port.flush();
             Ok((port, flushed, held))
         });
@@ -487,7 +502,12 @@ impl SerialPort {
                 self.port = Some(port);
                 Ok(())
             }
-            Ok((_, Err(e), _)) | Err(e) => {
+            Ok((port, Err(e), _held)) => {
+                drop(port);
+                self.busy = None;
+                Err(e)
+            }
+            Err(e) => {
                 self.busy = None;
                 Err(e)
             }
@@ -499,7 +519,7 @@ impl Port for SerialPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let port = self.port.as_mut().ok_or_else(closed)?;
         port.write_all(bytes)?;
-        self.drain()
+        self.drain(drain_limit(bytes.len(), self.baud))
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let port = self.port.as_mut().ok_or_else(closed)?;
@@ -512,12 +532,21 @@ impl Port for SerialPort {
         if self.port.is_none() {
             return Ok(());
         }
-        let drained = self.drain();
+        let drained = self.drain(WRITE_TIMEOUT);
         // The port is closed before its claim is let go.
         self.port = None;
         self.busy = None;
         drained
     }
+}
+
+/// How long a serial port at `baud` may take to send `bytes` it holds queued: [`WRITE_TIMEOUT`]
+/// beyond the time the bytes take on the line, so that a slow speed does not fail a port that is
+/// still sending.
+fn drain_limit(bytes: usize, baud: u32) -> Duration {
+    let bits = u64::try_from(bytes).unwrap_or(u64::MAX).saturating_mul(SERIAL_BITS_PER_BYTE);
+    let on_line = Duration::from_millis(bits.saturating_mul(1000).div_ceil(u64::from(baud.max(1))));
+    WRITE_TIMEOUT.saturating_add(on_line)
 }
 
 struct NetworkPort {

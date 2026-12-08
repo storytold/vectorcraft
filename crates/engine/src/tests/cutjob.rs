@@ -242,6 +242,32 @@ fn silhouette_previews_and_times_its_closing_move_in_every_command() {
 }
 
 #[test]
+fn a_roland_gx_job_is_written_in_camm_gl_iii_with_crlf_lines() {
+    let mut s = session();
+    // 25.4 mm right, then 25.4 mm down.
+    let l = line(&mut s, &[(10.0, 10.0), (82.0, 10.0), (82.0, 82.0)]);
+    let p = json!({"ids": [l], "machine": "roland-gx-24"});
+    let dry = s.execute("cut.dryRun", &p).unwrap();
+    assert_eq!(dry["language"], "cammGx24");
+    // The transcript shows each command without its CR LF; the program carries both bytes.
+    assert_eq!(dry["transcript"], json!(["IN;", "PA;", "PU0,1016;", "PD1016,1016;", "PD1016,0;", "PU;", "!PG;"]));
+    let exported = s.execute("cut.export", &p).unwrap();
+    let bytes = vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes, b"IN;\r\nPA;\r\nPU0,1016;\r\nPD1016,1016;\r\nPD1016,0;\r\nPU;\r\n!PG;\r\n".to_vec());
+    assert_eq!(dry["bytes"], json!(bytes.len()));
+    let machines = s.execute("cut.machines", &json!({})).unwrap();
+    let gx = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "roland-gx-24").unwrap().clone();
+    assert_eq!(gx["usb"], json!([0x0b75, 0x017d]));
+    assert_eq!(gx["languages"], json!(["cammGx24"]));
+    // It cuts 584 mm across and loads media up to 700 mm wide; a job may give that width.
+    assert_eq!((gx["mediaWidth"].as_f64(), gx["mediaLoad"].as_f64()), (Some(584.0), Some(700.0)));
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 700})).is_ok());
+    assert!(s.execute("cut.preview", &json!({"ids": [l], "machine": "roland-gx-24", "mediaWidth": 701})).is_err());
+    let generic = machines["machines"].as_array().unwrap().iter().find(|m| m["id"] == "generic-hpgl").unwrap();
+    assert!(generic.get("mediaLoad").is_none(), "{generic}");
+}
+
+#[test]
 fn export_appends_encoding_warnings_after_plan_warnings() {
     let mut s = session();
     let l = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);

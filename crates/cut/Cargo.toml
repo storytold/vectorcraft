@@ -26,8 +26,9 @@ serialport = { version = "4", default-features = false, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))'.dependencies]
 nusb = { version = "0.2.9", optional = true }
 
+# The volume and file index of an open file, which tell two hard links to one file from two files;
+# Unlicense OR MIT.
 [target.'cfg(windows)'.dependencies]
-# The volume and index of a file, so two hard links to one file are known as one; Unlicense OR MIT.
 winapi-util = { version = "0.1.11", optional = true }
 
 [features]

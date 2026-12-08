@@ -293,12 +293,6 @@ pub(crate) struct Open {
     machine: Option<String>,
     /// The tool settings the fields held when `machine` was last checked ([`sync_machine`]).
     tools: DialogFields,
-    /// The fields a `ui.dialog.set` request wrote since `machine` was last checked ([`note_set`]).
-    written: Vec<String>,
-    /// The machine the last `ui.dialog.set` request that chose one chose since `machine` was last
-    /// checked ([`note_set`]).
-    written_machine: Option<String>,
-    machine_changed: bool,
     /// The send that runs, if one does.
     sending: Option<Sending>,
 }
@@ -381,6 +375,8 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         number("positionX", tl!("X (mm):"), 0.0, (-100_000.0, 100_000.0), 2),
         number("positionY", tl!("Y (mm):"), 0.0, (-100_000.0, 100_000.0), 2).tooltip(if language.id == "hpgl" {
             tl!("Y places the cut down from the media's top edge. HP-GL writes Y up from the media's bottom edge when Media Length is set, else from the cut's bottom edge, so without Media Length Y does not move the cut in the file.")
+        } else if language.id.starts_with("camm") {
+            tl!("Y places the cut down from the media's top edge. CAMM-GL III writes Y up from the cut's bottom edge, so Y does not move the cut in the file: the cut starts at the origin set on the machine.")
         } else {
             tl!("Distance from the media's top edge.")
         }),
@@ -560,6 +556,11 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("no document".into());
     }
+    // Cut is open with a send running: it stays open as it is, so the send keeps its progress and
+    // its result.
+    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
+        return Ok(Value::Null);
+    }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
     let catalog = Catalog::read(&reply);
     #[cfg(not(target_arch = "wasm32"))]
@@ -583,17 +584,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open {
-        catalog,
-        shown: None,
-        transcript: None,
-        machine,
-        tools,
-        written: Vec::new(),
-        written_machine: None,
-        machine_changed: false,
-        sending: None,
-    });
+    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None });
     Ok(Value::Null)
 }
 
@@ -878,22 +869,23 @@ fn tools_of(fields: &DialogFields) -> DialogFields {
     out
 }
 
-/// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
-/// open dialog, and whether one was. A tool setting changed since the last call, or written by a
-/// `ui.dialog.set` request since then even with the value it had, in the same request as the
-/// machine, is kept.
+/// Loads the selected machine's tool settings when the machine changes and returns the updated
+/// fields and whether the machine changed. It keeps tool settings whose values changed or that
+/// the request named alongside the machine, including settings given their current values.
 fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
+    let named = app.dialogs().and_then(|d| d.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_named())));
+    let named = named.unwrap_or_default();
     let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
     let mut out = fields;
-    let chosen = machine != open.machine || open.machine_changed;
+    let chosen = machine != open.machine;
     if chosen && let Some(id) = &machine {
         let json = preset(app, &catalog, id);
         let probe = DialogFields::from_pairs([("machine", id.as_str())]);
         let loaded = form::fields_of(&rows(&catalog, &probe), &json);
         for key in TOOL_KEYS {
-            if out.get(key) != open.tools.get(key) || open.written.iter().any(|w| w == key) {
+            if out.get(key) != open.tools.get(key) || named.iter().any(|n| n == key) {
                 continue;
             }
             let value = loaded.get(key).cloned();
@@ -909,46 +901,8 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
     if let Some(open) = app.cut_dialog.as_mut() {
         open.machine = machine;
         open.tools = tools_of(&out);
-        open.written.clear();
-        open.written_machine = None;
-        open.machine_changed = false;
     }
     (out, chosen)
-}
-
-/// Notes the fields a `ui.dialog.set` request (`params`) wrote, when it wrote to the open Cut
-/// dialog, so that a tool setting given with a machine is kept even when it equals the value the
-/// field held ([`synced`]).
-pub(crate) fn note_set(app: &mut VectorcraftApp, params: &Value) {
-    let Some(dialogs) = app.dialogs() else { return };
-    if !dialogs.with(|host| craft::automation::dialogs::dialog_id(host, params)).is_ok_and(|id| id == dialog_id(KIND)) {
-        return;
-    }
-    let now = fields_of(app);
-    let Some(open) = app.cut_dialog.as_mut() else { return };
-    let pairs = params["fields"].as_array().map_or_else(|| vec![params], |list| list.iter().collect());
-    let named: Vec<String> = pairs.iter().filter_map(|f| f["field"].as_str()).map(str::to_string).collect();
-    // A request that chooses another machine keeps only its own settings: those an earlier request
-    // wrote since the last check, changed or not, give way to the machine's preset. Choosing the
-    // same machine again keeps them.
-    let chosen = pairs.iter().rev().find(|f| f["field"] == "machine").and_then(|f| f["value"].as_str()).map(str::to_string);
-    if let Some(chosen) = chosen {
-        if Some(&chosen) != open.written_machine.as_ref().or(open.machine.as_ref()) {
-            open.machine_changed = true;
-            for key in std::mem::take(&mut open.written) {
-                if TOOL_KEYS.contains(&key.as_str()) && !named.contains(&key) {
-                    match now.as_ref().and_then(|f| f.get(&key)) {
-                        Some(v) => open.tools.set(&key, v.clone()),
-                        None => {
-                            open.tools.remove(&key);
-                        }
-                    }
-                }
-            }
-        }
-        open.written_machine = Some(chosen);
-    }
-    open.written.extend(named);
 }
 
 /// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
@@ -957,6 +911,16 @@ fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields 
     match synced(app, fields) {
         (fields, true) => fields_of(app).unwrap_or(fields),
         (fields, false) => fields,
+    }
+}
+
+/// Before each `ui.dialog.set`: loads the tool settings of a machine that earlier requests chose, so the fields the
+/// next request names are judged against that request alone.
+pub(crate) fn sync(app: &mut VectorcraftApp) {
+    if app.cut_dialog.is_some()
+        && let Some(fields) = fields_of(app)
+    {
+        sync_machine(app, fields);
     }
 }
 

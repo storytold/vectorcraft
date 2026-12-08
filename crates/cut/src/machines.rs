@@ -11,14 +11,16 @@
 //! condition. The GCC rows take their cutting widths from GCC's product pages ([`crate::gcc`]). The
 //! speed and force ranges of the CAMEO 5 line and the Portrait 3 and 4 follow the machine profiles
 //! of OpenCutter (<https://github.com/MortyNiners/opencutter>, `src/opencutter/machines/`), and the
-//! CAMEO 5 Alpha rows Silhouette America's specifications of each machine. No row has been checked
-//! on the machine itself ([`Machine::verified`]).
+//! CAMEO 5 Alpha rows Silhouette America's specifications of each machine. The Roland GX rows take
+//! their cutting areas from Roland's GX-24 Reference Guide ("Cutting Area") and the GX-640/500/400/300
+//! User's Manual specifications, and the GX-24's widest media from its specification sheet. No row
+//! has been checked on the machine itself ([`Machine::verified`]).
 
 use std::ops::RangeInclusive;
 
 use craft_plotter::gpgl::silhouette::Generation;
 
-use crate::Language;
+use crate::{Camm, Language};
 
 /// A tool a machine holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +121,7 @@ pub struct Machine {
     pub holders: u8,
     /// The tools a job in tool holder 1 can use; the first is the one a job uses when none is given.
     pub tools: &'static [Tool],
-    /// The USB vendor and product ids, where published.
+    /// The USB vendor and product ids, where known.
     pub usb: Option<(u16, u16)>,
     /// The tool conditions a GP-GL program sets on the machine; `None`: set on its panel.
     pub conditions: Option<&'static Conditions>,
@@ -310,13 +312,43 @@ const fn silhouette(
     }
 }
 
+const GX24: &[Language] = &[Language::Camm(Camm::Gx24)];
+const GX_PRO: &[Language] = &[Language::Camm(Camm::GxPro)];
+const BLADE: &[Tool] = &[Tool::Blade];
+
+/// The USB vendor id of Roland DG.
+pub const ROLAND_USB_VENDOR: u16 = 0x0b75;
+
+const ROLAND_GX_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Set the origin on the machine: the cut's lowest point lands level with it. Registration marks are not supported for this machine.";
+
+/// A Roland GX cutter that cuts at most `width` mm across and loads media up to `loads` mm wide,
+/// with USB product id `product`.
+const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [Language], width: f64, loads: f64, product: u16) -> Machine {
+    Machine {
+        id,
+        name,
+        languages,
+        media_width_mm: Some(width),
+        media_load_mm: Some(loads),
+        media_length_mm: Some(24_998.0),
+        speed: None,
+        force: None,
+        holders: 1,
+        tools: BLADE,
+        usb: Some((ROLAND_USB_VENDOR, product)),
+        conditions: None,
+        verified: false,
+        notes: ROLAND_GX_NOTES,
+    }
+}
+
 /// The USB vendor id of the CAMEO 5 Alpha line, which differs from the other Silhouette machines'.
 const ALPHA_VENDOR: u16 = 0x3844;
 
 const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 60] = [
+pub static MACHINES: [Machine; 65] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
@@ -446,4 +478,9 @@ pub static MACHINES: [Machine; 60] = [
     gcc("gcc-rx-ii-101s", "GCC RX II 101S", 1010.0),
     gcc("gcc-rx-ii-132s", "GCC RX II 132S", 1320.0),
     gcc("gcc-rx-ii-183s", "GCC RX II 183S", 1830.0),
+    roland_gx("roland-gx-24", "Roland GX-24", GX24, 584.0, 700.0, 0x017d),
+    roland_gx("roland-gx-300", "Roland GX-300", GX_PRO, 737.0, 915.0, 0x015e),
+    roland_gx("roland-gx-400", "Roland GX-400", GX_PRO, 1000.0, 1178.0, 0x015f),
+    roland_gx("roland-gx-500", "Roland GX-500", GX_PRO, 1195.0, 1372.0, 0x0160),
+    roland_gx("roland-gx-640", "Roland GX-640", GX_PRO, 1575.0, 1842.0, 0x0163),
 ];
