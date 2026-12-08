@@ -80,8 +80,11 @@ impl Connection {
             Self::Usb { .. } => Err(io::Error::new(io::ErrorKind::Unsupported, "USB cutters are not supported on this system")),
             Self::Serial { path, baud } => {
                 check_baud(*baud)?;
+                // Held until the port and every drain it started have ended: a drain that timed
+                // out keeps the port sending, so a second send to it is refused until it ends.
+                let busy = Arc::new(InUse::claim(Path::new(path))?);
                 let port = serialport::new(path, *baud).timeout(READ_TIMEOUT).open().map_err(io::Error::from)?;
-                Ok(Box::new(SerialPort { port: Some(port), baud: *baud }))
+                Ok(Box::new(SerialPort { port: Some(port), baud: *baud, busy: Some(busy) }))
             }
             Self::Network { address } => {
                 let addresses = socket_addresses(address)?;
@@ -450,13 +453,15 @@ struct SerialPort {
     port: Option<Box<dyn serialport::SerialPort>>,
     /// The speed, bits per second.
     baud: u32,
+    /// The port's claim, shared with every drain still running on it; `None` once closed.
+    busy: Option<Arc<InUse>>,
 }
 
 impl Port for SerialPort {
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let port = self.port.as_mut().ok_or_else(closed)?;
         port.write_all(bytes)?;
-        let drained = drain_output(port.as_ref(), drain_limit(bytes.len(), self.baud));
+        let drained = drain_output(port.as_ref(), drain_limit(bytes.len(), self.baud), self.busy.clone());
         if drained.is_err() {
             // A drain still held up keeps its own copy of the port; this one is closed now.
             self.port = None;
@@ -471,8 +476,9 @@ impl Port for SerialPort {
         self.port.as_mut().ok_or_else(closed)?.clear(serialport::ClearBuffer::Input).map_err(io::Error::from)
     }
     fn close(&mut self) -> io::Result<()> {
+        let held = self.busy.take();
         let Some(port) = self.port.take() else { return Ok(()) };
-        drain_output(port.as_ref(), WRITE_TIMEOUT)
+        drain_output(port.as_ref(), WRITE_TIMEOUT, held)
     }
 }
 
@@ -486,10 +492,14 @@ fn drain_limit(bytes: usize, baud: u32) -> Duration {
 }
 
 /// Waits, at most `limit`, for what `port` holds queued to go out: a port that stopped sending
-/// fails the send instead of holding it, and Cancel Send, for good.
-fn drain_output(port: &dyn serialport::SerialPort, limit: Duration) -> io::Result<()> {
+/// fails the send instead of holding it, and Cancel Send, for good. The drain holds `held`, the
+/// port's claim, until it ends.
+fn drain_output(port: &dyn serialport::SerialPort, limit: Duration, held: Option<Arc<InUse>>) -> io::Result<()> {
     let mut copy = port.try_clone().map_err(io::Error::from)?;
-    bounded(limit, move || copy.flush())
+    bounded(limit, move || {
+        let _held = held;
+        copy.flush()
+    })
 }
 
 struct NetworkPort {

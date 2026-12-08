@@ -14103,7 +14103,7 @@ preferences, the tool settings and media size under the machine.
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
 `first`, or one of the USB cutters with vendor id 0B4D or 0B75 connected when the dialog opened, each named by the
-product name it reports, else by the machine in `cut.machines` with its USB ids; on Linux, macOS and Windows only, and
+product name it reports, else by the machine in `cut.machines` with its USB ids; on Linux, Android, macOS and Windows only, and
 on other systems, such as FreeBSD, no USB cutter is listed), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). The job goes out in the background while the dialog shows its

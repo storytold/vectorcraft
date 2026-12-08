@@ -791,9 +791,11 @@ fn tools_of(fields: &DialogFields) -> DialogFields {
 }
 
 /// `fields` with the tool settings of a machine chosen in them since the last call loaded into the
-/// open dialog, and whether one was. A tool setting changed since the last call, in the same
-/// request as the machine, is kept.
+/// open dialog, and whether one was. A tool setting changed since the last call, or set by a
+/// request since then to the value it already had, in the same request as the machine, is kept.
 fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool) {
+    let named = app.dialogs().and_then(|d| d.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_named())));
+    let named = named.unwrap_or_default();
     let Some(open) = app.cut_dialog.as_ref() else { return (fields, false) };
     let catalog = Arc::clone(&open.catalog);
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
@@ -804,7 +806,7 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
         let probe = DialogFields::from_pairs([("machine", id.as_str())]);
         let loaded = form::fields_of(&rows(&catalog, &probe), &json);
         for key in TOOL_KEYS {
-            if out.get(key) != open.tools.get(key) {
+            if out.get(key) != open.tools.get(key) || named.iter().any(|n| n == key) {
                 continue;
             }
             let value = loaded.get(key).cloned();

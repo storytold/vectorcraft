@@ -201,6 +201,26 @@ fn a_machine_chosen_before_the_first_frame_loads_its_tool_settings() {
 }
 
 #[test]
+fn a_tool_setting_given_with_a_machine_is_kept_at_the_value_it_had() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"passes": 2}, "generic-gpgl": {"passes": 3}}});
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(2));
+    // The machine and the passes the dialog already holds, in one request: the passes given win.
+    put(&mut app, "machine", json!("generic-gpgl"));
+    put(&mut app, "passes", json!(2));
+    frame(&mut app);
+    assert_eq!(fields(&app).int("passes"), Some(2));
+    // The machine alone, in a later request, brings its own passes.
+    set(&mut app, "machine", json!("generic-hpgl"));
+    set(&mut app, "machine", json!("generic-gpgl"));
+    assert_eq!(fields(&app).int("passes"), Some(3));
+}
+
+#[test]
 fn ok_with_a_machine_chosen_in_the_same_request_uses_that_machine_s_tool_settings() {
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-machine-ok");
     for (speed, want) in [(None, &b"!4\x03"[..]), (Some(6), &b"!6\x03"[..])] {

@@ -102,6 +102,17 @@ fn a_file_or_device_that_does_not_take_the_job_fails_instead_of_holding_the_send
 }
 
 #[test]
+fn a_serial_port_stays_taken_while_a_send_or_its_drain_holds_it() {
+    let path = std::env::temp_dir().join(format!("vectorcraft-cut-serial-taken-{}", std::process::id()));
+    let serial = || Connection::Serial { path: path.to_string_lossy().into_owned(), baud: 9600 }.open().map(drop).map_err(|e| e.kind());
+    // A drain that timed out holds the claim, so the port is refused before it is opened again.
+    let busy = Arc::new(InUse::claim(&path).unwrap());
+    assert_eq!(serial(), Err(io::ErrorKind::ResourceBusy));
+    drop(busy);
+    assert_ne!(serial(), Err(io::ErrorKind::ResourceBusy), "the claim ended with the drain");
+}
+
+#[test]
 fn a_file_stays_taken_while_its_port_or_a_timed_out_write_holds_it() {
     let dir = std::env::temp_dir().join(format!("vectorcraft-cut-file-taken-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

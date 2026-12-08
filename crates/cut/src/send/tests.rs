@@ -273,6 +273,8 @@ fn a_silhouette_without_media_or_that_never_gets_ready_sends_no_program() {
     let busy = send(|| Ok(&mut port), Language::Silhouette(Generation::Cameo3), &program, &control);
     assert!(matches!(busy, Err(SendError::NotReady)), "{busy:?}");
     assert_eq!(port.count(&Event::Read), READY_POLLS as usize);
+    assert!(!port.writes().is_empty(), "the busy port must receive INIT");
+    assert_eq!(port.writes()[0], INIT);
     assert!(port.writes().iter().all(|w| *w == INIT || *w == STATUS));
 }
 
