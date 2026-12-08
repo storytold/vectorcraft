@@ -26,8 +26,8 @@ use crate::background::{self, Writer};
 /// or could not be: a later copy in another app changes it.
 type Held = Option<Vec<u8>>;
 
-/// Makes a flavour off the UI thread; `None` when it can't be made.
-pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Option<Flavour> + Send>;
+/// Makes a flavor off the UI thread and returns `Ok(None)` when it can't be made or `Err` when the paste fails.
+pub(crate) type MakeFlavour = Box<dyn FnOnce() -> Result<Option<Flavour>, String> + Send>;
 
 /// The text on `cb`; nothing when it holds none or can't be read.
 fn held_text(cb: &mut Clipboard) -> Held {
@@ -584,7 +584,7 @@ impl VectorcraftApp {
         let pasted = self.clipboard_in.take();
         let center = self.view().map(|v| [v.center.x, v.center.y]);
         let (cmd, params) = match pasted {
-            Some(f) if defer && imports_as_image(f.mime) => return Ok(Some(Box::new(move || Some(f)))),
+            Some(f) if defer && imports_as_image(f.mime) => return Ok(Some(Box::new(move || Ok(Some(f))))),
             // A picture or file the host read from the paste.
             Some(f) if f.mime != TEXT => import_command(&f, center),
             _ if self.clipboard.readable_any_time() => {
@@ -633,29 +633,37 @@ impl VectorcraftApp {
         Ok(Some(unless_busy(self.clipboard.read(&[BITMAP]))?.and_then(engine_flavour).unwrap_or(f)))
     }
 
-    /// [`Self::read_system_flavour`] as the work that finishes the read off the UI thread. Only this
-    /// thread may ask the clipboard, so the picture that text standing in for it gives way to is asked
-    /// for now, and the work picks between the two. An error when the clipboard is busy for the first
-    /// read, or for the picture that text standing in for it needs ([`unless_busy`]).
+    /// Returns work that finishes [`Self::read_system_flavour`] off the UI thread. The UI thread asks
+    /// for both the first flavor and any picture that replaces text standing in for it. A busy first
+    /// request returns an error at once. A busy picture request fails the paste when the text read
+    /// identifies a picture stand-in, or when the deferred first flavor is a picture stand-in.
+    /// A deferred bitmap is kept even when the text and picture requests are busy.
     fn read_system_flavour_later(&mut self) -> Result<Option<MakeFlavour>, String> {
         let Some(first) = unless_busy(self.clipboard.read_later(&PASTE_ORDER))? else { return Ok(None) };
-        // The text only tells whether the first read may give way to a picture. When the text read is
-        // busy, the picture is asked for too, and when that read is busy as well, the first read is kept
-        // as a picture that can't be read leaves it.
-        let picture = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
-            Ok(Some(_)) => unless_busy(self.clipboard.read_later(&[BITMAP]))?,
-            Err(ClipboardError::Busy) => self.clipboard.read_later(&[BITMAP]).ok().flatten(),
-            _ => None,
+        // The text read identifies a possible picture stand-in. When it is busy, the UI thread asks
+        // for the picture too and records whether that request is busy. The deferred work reports
+        // that error only when the first flavor is a picture stand-in; a bitmap is still pasted.
+        let (picture, picture_busy) = match self.clipboard.read_text().map(|text| text.filter(|t| stands_in_for_a_picture(t))) {
+            Ok(Some(_)) => (unless_busy(self.clipboard.read_later(&[BITMAP]))?, false),
+            Err(ClipboardError::Busy) => match self.clipboard.read_later(&[BITMAP]) {
+                Ok(picture) => (picture, false),
+                Err(ClipboardError::Busy) => (None, true),
+                Err(_) => (None, false),
+            },
+            _ => (None, false),
         };
         Ok(Some(Box::new(move || {
-            let f = deferred_flavour(first()?)?;
-            match picture {
+            let Some(f) = first().and_then(deferred_flavour) else { return Ok(None) };
+            if picture_busy && is_picture_stand_in(&f) {
+                return Err(ClipboardError::Busy.to_string());
+            }
+            Ok(match picture {
                 // A raw bitmap cut short gives way to the text, as a picture that can't be read does.
                 Some(picture) if is_picture_stand_in(&f) => {
                     picture().and_then(deferred_flavour).filter(|p| p.mime != RGBA8 || rgba8_fits(&p.data)).or(Some(f))
                 }
                 _ => Some(f),
-            }
+            })
         })))
     }
 

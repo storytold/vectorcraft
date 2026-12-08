@@ -1063,7 +1063,7 @@ fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
     copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (PNG, png)]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
     let before = vectorcraft_doc::decode::decodes();
-    let (mime, read) = crate::sysclip::read_bitmap(make().expect("a picture"));
+    let (mime, read) = crate::sysclip::read_bitmap(make().unwrap().expect("a picture"));
     app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
     // The paste the read was for, of the internal clipboard the read loaded.
     app.session.execute("edit.paste", &json!({})).unwrap();
@@ -1093,12 +1093,12 @@ fn a_cut_short_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
     raw.extend_from_slice(&[255; 20]);
     copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw.clone())]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-    let f = make().expect("the text");
+    let f = make().unwrap().expect("the text");
     assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]));
     // With no text beside it, the bitmap is read and its error reported, not dropped.
     copy_elsewhere(&board, vec![(RGBA8, raw)]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-    let (_, read) = crate::sysclip::read_bitmap(make().expect("the bitmap"));
+    let (_, read) = crate::sysclip::read_bitmap(make().unwrap().expect("the bitmap"));
     assert_eq!(read.err().as_deref(), Some("the copied bitmap is cut short"));
 }
 
@@ -1111,7 +1111,7 @@ fn an_empty_bitmap_read_off_the_ui_thread_gives_way_to_its_text() {
         let raw = [w.to_le_bytes(), h.to_le_bytes()].concat();
         copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw)]);
         let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-        let f = make().expect("the text");
+        let f = make().unwrap().expect("the text");
         assert_eq!((f.mime, f.data.as_slice()), (TEXT, &b"https://example.com/images/cat.png"[..]), "{w} by {h}");
     }
 }
@@ -1125,7 +1125,7 @@ fn a_padded_bitmap_read_off_the_ui_thread_pastes_its_pixels() {
     raw.extend_from_slice(&[255; 28]);
     copy_elsewhere(&board, vec![(TEXT, b"https://example.com/images/cat.png".to_vec()), (RGBA8, raw)]);
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("the picture is read later");
-    let (mime, read) = crate::sysclip::read_bitmap(make().expect("the bitmap"));
+    let (mime, read) = crate::sysclip::read_bitmap(make().unwrap().expect("the bitmap"));
     app.adopt_image_read(mime, Some([250.0, 180.0]), read).unwrap();
     app.session.execute("edit.paste", &json!({})).unwrap();
     let NodeKind::Image(im) = &pasted(&app)[0].kind else { panic!("not an image: {:?}", pasted(&app)[0].kind) };

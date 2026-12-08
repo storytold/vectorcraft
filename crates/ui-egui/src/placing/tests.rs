@@ -464,6 +464,51 @@ fn a_bitmap_asked_for_before_another_app_opens_the_clipboard_is_pasted() {
     assert!(state(&app) == state(&free), "the bitmap is pasted");
 }
 
+/// Another app opens the clipboard after the first deferred read returns text that names a picture.
+struct OpenedAfterThePictureName {
+    opened: bool,
+}
+
+impl ClipboardBackend for OpenedAfterThePictureName {
+    fn write(&mut self, _: &[Flavor]) -> Result<usize, ClipboardError> {
+        Ok(0)
+    }
+    fn read(&mut self, _: &[&str], _: u64) -> Result<Option<Flavor>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn read_image(&mut self, _: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn read_files(&mut self, _: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+        if self.opened { Err(ClipboardError::Busy) } else { Ok(None) }
+    }
+    fn has(&mut self, mimes: &[&str]) -> bool {
+        mimes.contains(&TEXT) || mimes.contains(&BITMAP)
+    }
+    fn read_later(&mut self, _: &[&str], _: u64) -> Result<Option<Later>, ClipboardError> {
+        if self.opened {
+            return Err(ClipboardError::Busy);
+        }
+        self.opened = true;
+        let text = Flavour { mime: TEXT, data: b"https://example.com/picture.png".to_vec() };
+        Ok(Some(Box::new(move || Some(platform(text))) as Later))
+    }
+}
+
+/// A Paste the user gives fails with a busy message and leaves the document unchanged when the
+/// first deferred read returns a picture name and another app prevents the bitmap request.
+#[test]
+fn a_picture_name_read_before_another_app_opens_the_clipboard_is_not_pasted_as_text() {
+    let (mut app, _) = pasting_app(true, None, None, false);
+    app.clipboard = Clipboard::new(OpenedAfterThePictureName { opened: false });
+    let before = state(&app);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert!(state(&app) == before, "nothing is pasted");
+}
+
 /// A pasted bitmap whose header asks for more than the decoder allows, and a PNG cut short, are
 /// refused off the UI thread with a message, as at once, and leave the document as it was.
 #[test]
