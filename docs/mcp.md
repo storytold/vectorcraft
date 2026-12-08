@@ -18763,9 +18763,10 @@ Tools:
   keeps the first segment picked.
 - **Trim at Crossings Tool** (`trimAtCrossings`): removes stretches of paths between the places where they are crossed,
   on any path that can be edited, selected or not. A click runs `addon.pathtools.trim` with `at`, for the path within 4
-  screen pixels of the pointer. A drag draws a rectangle and runs it with `rect` on release; once the pointer has
-  gone 3 screen pixels from the press, the gesture stays a drag even when it ends near the press. An Alt-drag draws a
-  freehand line and runs it with `points` on release; a line of more than 65,536 points is dropped. Nothing changes
+  screen pixels of the pointer. A drag draws a freehand line, as the Knife does, and runs it with `points` on release;
+  a line of more than 65,536 points is dropped. An Alt-drag draws a rectangle and runs it with `rect` on release.
+  Alt at the press decides which. Once the pointer has gone 3 screen pixels from the press, the gesture stays a drag
+  even when it ends near the press. Nothing changes
   while dragging, and Escape during a drag removes nothing. Hovering draws in red the stretch a click there would
   remove. It draws nothing when a click would remove nothing, or when finding the path's crossings takes more than a
   twentieth of the work a click may do. A drag draws in red every stretch its release would remove while it reaches at
