@@ -527,6 +527,89 @@ fn marquee_preserves_artboard_for_pasteboard_art_and_document_switch() {
     assert_eq!(app.view().unwrap().artboard, 1, "press snapshot from another document must be ignored");
 }
 
+/// After a selection gesture the active artboard stays when any selected object lies on it, else the
+/// artboard of the topmost selected object becomes active, not the one under the selection's center
+/// (#10842 review). A Shift-click that keeps the selection and a draw with a tool that isn't a
+/// selection tool leave the active artboard.
+#[test]
+fn a_selection_gesture_activates_an_artboard_that_holds_selected_art() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 3})).unwrap();
+    let b: Vec<_> = app.session.active().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let rect = |app: &mut VectorcraftApp, x: f64, y: f64, w: f64| {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": y, "width": w, "height": 10})).unwrap()["id"].clone()
+    };
+    // Top strip: art on boards 0 and 2. Bottom strip: art on boards 0 and 1. Middle strip: one rectangle
+    // spanning all three boards.
+    let on_0 = rect(&mut app, b[0].x0 + 10.0, b[0].y0 + 10.0, 20.0);
+    rect(&mut app, b[2].x1 - 30.0, b[2].y0 + 10.0, 20.0);
+    rect(&mut app, b[0].x0 + 10.0, b[0].y0 + 70.0, 20.0);
+    rect(&mut app, b[1].x1 - 30.0, b[1].y0 + 70.0, 20.0);
+    rect(&mut app, b[0].x0 + 50.0, b[0].y0 + 40.0, b[2].x1 - b[0].x0 - 100.0);
+    app.session.execute("select.none", &json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    app.select_tool("selection");
+    let view = app.view_info();
+    let event = |kind, pos| PointerEvent { kind, pos, mods: Default::default(), backquote: false, pressure: 1.0, pen: None };
+    let drag = |app: &mut VectorcraftApp, from: Point, to: Point| {
+        dispatch(app, &event(PointerKind::Down, from), view);
+        dispatch(app, &event(PointerKind::Drag, to), view);
+        dispatch(app, &event(PointerKind::Up, to), view);
+    };
+    let selected = |app: &VectorcraftApp| app.session.active().unwrap().selection.objects.len();
+    let top = (Point::new(b[0].x0 - 5.0, b[0].y0 - 5.0), Point::new(b[2].x1 + 5.0, b[0].y0 + 30.0));
+    let bottom = (Point::new(b[0].x0 - 5.0, b[0].y0 + 60.0), Point::new(b[1].x1 + 1.0, b[0].y1 + 5.0));
+
+    // Art on boards 0 and 2, whose center falls on board 1: the topmost object's board 2.
+    app.views[0].artboard = 1;
+    drag(&mut app, top.0, top.1);
+    assert_eq!(selected(&app), 2);
+    assert_eq!(app.view().unwrap().artboard, 2, "not the empty board under the selection's center");
+
+    // Art on boards 0 and 1, whose center falls between them: the topmost object's board 1.
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.views[0].artboard = 2;
+    drag(&mut app, bottom.0, bottom.1);
+    assert_eq!(selected(&app), 2);
+    assert_eq!(app.view().unwrap().artboard, 1, "the topmost selected object's board");
+
+    // The same selection while board 0, which holds some of it, is active: board 0 stays.
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.views[0].artboard = 0;
+    drag(&mut app, bottom.0, bottom.1);
+    assert_eq!(app.view().unwrap().artboard, 0, "the active board holds selected art");
+
+    // A click inside board 2 on art that spans boards 0 to 2 keeps board 2, which the press made active.
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.views[0].artboard = 0;
+    let on_wide = Point::new(b[2].center().x, b[2].y0 + 45.0);
+    dispatch(&mut app, &event(PointerKind::Down, on_wide), view);
+    dispatch(&mut app, &event(PointerKind::Up, on_wide), view);
+    assert_eq!(selected(&app), 1);
+    assert_eq!(app.view().unwrap().artboard, 2, "the clicked board");
+
+    // A Shift-click on empty space inside board 2 keeps the selection on board 0 and the board it pressed.
+    app.session.execute("select.set", &json!({"ids": [on_0]})).unwrap();
+    app.views[0].artboard = 0;
+    let empty = Point::new(b[2].x0 + 10.0, b[2].y0 + 75.0);
+    let shift = |kind| PointerEvent { mods: Mods { shift: true, ..Default::default() }, ..event(kind, empty) };
+    dispatch(&mut app, &shift(PointerKind::Down), view);
+    dispatch(&mut app, &shift(PointerKind::Up), view);
+    assert_eq!(selected(&app), 1, "the Shift-click keeps the selection");
+    assert_eq!(app.view().unwrap().artboard, 2, "an unchanged selection leaves the pressed board");
+
+    // The Rectangle tool draws and selects art on board 1; the active board 0 stays.
+    app.views[0].artboard = 0;
+    app.select_tool("rectangle");
+    let view = app.view_info();
+    let (from, to) = (Point::new(b[1].x0 + 10.0, b[1].y0 + 60.0), Point::new(b[1].x0 + 30.0, b[1].y0 + 80.0));
+    let before = app.session.active().unwrap().doc.node_count();
+    drag(&mut app, from, to);
+    assert!(app.session.active().unwrap().doc.node_count() > before, "the Rectangle tool drew");
+    assert_eq!(app.view().unwrap().artboard, 0, "only selection tools move the active board");
+}
+
 /// Copy uses the active board as its origin even when selected art lies on a different board.
 #[test]
 fn copy_and_paste_use_the_active_source_and_destination_artboards() {

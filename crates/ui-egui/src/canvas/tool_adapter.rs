@@ -874,27 +874,31 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
 }
 
 /// The release of a selection tool's gesture that changed the selection, a marquee from off the artboards included,
-/// makes the artboard the selected art lies on the active one, as a press on the art does: Copy then measures Paste
-/// in Place from the art's artboard, not the one active before (#10842). A selection cleared, in another document, or
-/// whose art lies wholly on the pasteboard leaves the active artboard.
+/// makes the artboard of the selected art the active one, as a press on the art does: Copy then measures Paste in
+/// Place from the art's artboard, not the one active before (#10842). The active artboard stays when any selected
+/// object lies on it (a click on art that spans artboards keeps the one clicked); otherwise the artboard of the
+/// topmost selected object that has one becomes active. A selection cleared, unchanged, in another document, or whose
+/// art lies wholly on the pasteboard leaves the active artboard.
 fn released_with(app: &mut VectorcraftApp) {
     let Some((uid, before)) = app.canvas.press_selection.take() else { return };
+    app.sync_views();
+    let active = app.view().map(|v| v.artboard);
     let Some(d) = app.session.active() else { return };
     if d.uid != uid || d.selection.objects.is_empty() || d.selection.objects == before {
         return;
     }
     let symbols = d.doc.symbol_boxes();
-    let mut combined = None;
-    let mut boards = vec![];
-    for id in &d.selection.objects {
-        let Some(b) = d.doc.node(*id).and_then(|n| n.geometric_bounds_with(&symbols)) else { continue };
-        combined = vectorcraft_geom::union_opt(combined, Some(b));
-        boards.extend(d.doc.artboard_for_bounds(b));
+    let bounds: Vec<_> = d
+        .doc
+        .paint_order(d.selection.objects.iter().copied())
+        .into_iter()
+        .filter_map(|id| d.doc.node(id).and_then(|n| n.geometric_bounds_with(&symbols)))
+        .collect();
+    let lies_on = |r: vectorcraft_geom::Rect, b: &vectorcraft_geom::Rect| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1;
+    if active.and_then(|i| d.doc.artboards.get(i)).is_some_and(|a| bounds.iter().any(|b| lies_on(a.rect, b))) {
+        return;
     }
-    // Only an artboard that holds selected art: the one at the selection's center, else the first selected
-    // object's.
-    let Some(&first) = boards.first() else { return };
-    let board = combined.and_then(|b| d.doc.artboard_at(b.center())).filter(|b| boards.contains(b)).unwrap_or(first);
+    let Some(board) = bounds.iter().rev().find_map(|b| d.doc.artboard_for_bounds(*b)) else { return };
     if let Some(v) = app.view_mut() {
         v.artboard = board;
     }
