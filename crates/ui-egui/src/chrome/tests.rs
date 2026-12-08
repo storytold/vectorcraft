@@ -1538,6 +1538,27 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
     }
 }
 
+/// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
+/// unchecks it, and a second click turns it on again.
+#[test]
+fn the_trim_tool_s_join_checkbox_sets_the_option() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool(vectorcraft_tools::addons::trim::ID);
+    let mut bar = control_shown(app);
+    let join = |bar: &Shown| bar.app().session.tool_options()["join"].clone();
+    assert_eq!(join(&bar), json!(true));
+    let target = bar.named("Join");
+    assert!(bar.checked(&target), "Join starts checked");
+    for want in [false, true] {
+        bar.click("Join").settle();
+        assert_eq!(join(&bar), json!(want));
+        let target = bar.named("Join");
+        assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
+    }
+}
+
 /// The Control bar's isolation button, if it shows: Isolate Selected Object, Exit Isolation Mode or Exit Symbol
 /// Editing Mode.
 fn isolation_button(bar: &mut Shown) -> Option<Target> {
