@@ -2,10 +2,15 @@
 """Local regression checks for VectorCraft nightly workflow and signing-policy contracts."""
 import copy
 from decimal import Decimal
+import io
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
+import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLED_POLICY = ROOT / ".github/nightly-signing-policy.json"
@@ -906,6 +911,93 @@ class NightlyDispatchTransport(unittest.TestCase):
     def test_the_request_names_the_signer_workflow_and_branch(self):
         self.assertIn("repos/storytold/" + APP_NAME + "/actions/workflows/nightly-sign.yml/dispatches", self.source)
         self.assertNotIn("'ref': 'release'", self.source)
+
+
+SONAR_SOURCE = "c" * 40
+
+
+def dispatch_script():
+    """The dispatch job's inline Python, as the runner's `shell: python` step receives it."""
+    source = (ROOT / ".github/workflows/nightly-dispatch.yml").read_text()
+    block = source.split("        run: |\n", 1)[1]
+    return textwrap.dedent(block)
+
+
+class FakeGitHub:
+    """Answers the dispatch script's API reads from scripted poll results and records every request."""
+
+    def __init__(self, polls, run=None):
+        self.polls = list(polls)
+        self.run = run
+        self.requests = []
+        self.now = 0.0
+
+    def open(self, request, timeout):
+        self.requests.append((request.get_method(), request.full_url))
+        if request.get_method() == "POST":
+            payload = b""
+            status = 204
+        elif "/check-runs?" in request.full_url:
+            done = self.polls.pop(0) if self.polls else False
+            rows = [{"head_sha": SONAR_SOURCE, "status": "completed" if done else "in_progress"}]
+            payload, status = json.dumps({"check_runs": rows}).encode(), 200
+        else:
+            runs = [self.run] if self.run else []
+            payload, status = json.dumps({"workflow_runs": runs}).encode(), 200
+        response = io.BytesIO(payload)
+        response.status = status
+        return response
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def run_dispatch(github):
+    producer = {"head_repository": {"full_name": "storytold/vectorcraft"}, "path": ".github/workflows/nightly.yml",
+                "head_branch": "main", "status": "completed", "conclusion": "success", "event": "schedule",
+                "id": 7, "run_attempt": 1, "head_sha": SONAR_SOURCE}
+    event = {"action": "completed", "repository": {"full_name": "storytold/vectorcraft"}, "workflow_run": producer}
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "event.json"
+        path.write_text(json.dumps(event))
+        env = {"GITHUB_REPOSITORY": "storytold/vectorcraft", "GITHUB_EVENT_NAME": "workflow_run",
+               "GITHUB_EVENT_PATH": str(path), "GH_TOKEN": "token"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch("urllib.request.build_opener", return_value=github), \
+                mock.patch("time.monotonic", side_effect=lambda: github.now), \
+                mock.patch("time.sleep", side_effect=github.sleep), \
+                mock.patch("builtins.print"):
+            exec(compile(dispatch_script(), "nightly-dispatch.yml", "exec"), {})
+
+
+class NightlyDispatchWaitsForSonar(unittest.TestCase):
+    """The signer is dispatched only after the producer commit's SonarCloud check completes."""
+
+    def posts(self, github):
+        return [url for method, url in github.requests if method == "POST"]
+
+    def test_dispatch_waits_for_the_completed_check_of_the_producer_commit(self):
+        github = FakeGitHub([False, False, True])
+        run_dispatch(github)
+        checks = [url for method, url in github.requests if "/check-runs?" in url]
+        self.assertEqual(len(checks), 3)
+        self.assertTrue(all("/commits/" + SONAR_SOURCE + "/" in url and "app_id=12526" in url for url in checks))
+        self.assertEqual(len(self.posts(github)), 1)
+        self.assertEqual(github.requests[-1][0], "POST", "the dispatch comes after the last check read")
+
+    def test_a_sonar_run_that_ended_without_a_check_stops_the_dispatch(self):
+        github = FakeGitHub([], run={"id": 9, "status": "completed", "conclusion": "failure"})
+        with self.assertRaisesRegex(RuntimeError, "ended without an analysis check"):
+            run_dispatch(github)
+        self.assertEqual(self.posts(github), [])
+        self.assertLessEqual(github.now, 21 * 60, "a finished run does not wait for the whole deadline")
+
+    def test_no_analysis_by_the_deadline_stops_the_dispatch(self):
+        github = FakeGitHub([])
+        with self.assertRaisesRegex(RuntimeError, "in time"):
+            run_dispatch(github)
+        self.assertEqual(self.posts(github), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

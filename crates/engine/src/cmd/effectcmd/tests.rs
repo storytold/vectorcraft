@@ -176,13 +176,13 @@ fn extrude_is_refused_when_its_solids_together_are_too_complex() {
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem};
     let (mut s, id) = session_with_rect();
-    let points: Vec<vectorcraft_geom::Point> = (0..16_384)
+    let points: Vec<craft_geom::Point> = (0..16_384)
         .map(|k| {
             let (sin, cos) = (k as f64 * std::f64::consts::TAU / 16_384.0).sin_cos();
-            vectorcraft_geom::Point::new(20_000.0 + 10_000.0 * cos, 20_000.0 + 10_000.0 * sin)
+            craft_geom::Point::new(20_000.0 + 10_000.0 * cos, 20_000.0 + 10_000.0 * sin)
         })
         .collect();
-    let polygon = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let polygon = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
     let painted = |strokes: usize| {
         let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
         let stroke = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::WHITE), 20.0));
@@ -230,7 +230,7 @@ fn group_with_an_image() -> (Session, NodeId, NodeId) {
                 key: "k".into(),
                 width: 4,
                 height: 4,
-                xf: vectorcraft_geom::Affine::translate((250.0, 250.0)),
+                xf: craft_geom::Affine::translate((250.0, 250.0)),
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -799,7 +799,7 @@ fn pathfinder_effect_on_a_group_with_type_cuts_the_glyphs_out() {
     s.execute("effect.apply", &json!({"effect": "pathfinder.subtract"})).unwrap();
     // Live: the renderer leaves the glyph's place in the square empty.
     let doc = s.doc().unwrap().doc.clone();
-    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     let empty = (105..195).flat_map(|y| (105..195).map(move |x| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] == 0).count();
     assert!(empty as f64 > glyph_area / 2.0, "{empty} empty pixels for a glyph area of {glyph_area}");
     // Expanded: the group holds the square minus the glyph.
@@ -818,7 +818,7 @@ fn pathfinder_effect_on_a_group_renders_live_and_expands() {
     s.execute("effect.apply", &json!({"effect": "pathfinder.subtract"})).unwrap();
     // Live: the renderer shows only the back square minus the front one.
     let doc = s.doc().unwrap().doc.clone();
-    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let img = vectorcraft_render::Renderer::new().render(&doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
     assert!(img.pixel(125, 150)[3] > 0);
     assert_eq!(img.pixel(200, 150)[3], 0);
     s.execute("effect.expandAppearance", &json!({})).unwrap();
@@ -1028,7 +1028,7 @@ fn a_soft_3d_shadow_is_drawn_measured_exported_and_expanded_blurred() {
         s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap();
     };
     let draw = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     let bounds = |s: &Session| {
         let doc = &s.doc().unwrap().doc;
@@ -1066,7 +1066,7 @@ fn a_soft_3d_shadow_is_drawn_measured_exported_and_expanded_blurred() {
 fn radial_blur_center_is_stored_drawn_and_checked() {
     let (mut s, id) = session_with_rect();
     let draw = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 40}})).unwrap();
     assert_eq!(node(&s, id).appearance.effects[0].params["centerX"], json!(0.5), "the default center is stored");
@@ -1117,7 +1117,7 @@ fn radial_blur_center_stays_in_the_object_when_the_stack_splits() {
         for (effect, params) in stack {
             s.execute("effect.apply", &json!({"effect": effect, "params": params})).unwrap();
         }
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     let (plain, split) = (draw(false), draw(true));
     let alpha = |px: &[u8]| px.iter().skip(3).step_by(4).map(|a| u64::from(*a)).sum::<u64>();
@@ -1170,7 +1170,7 @@ fn copies_the_raster_budget_leaves_keep_their_random_moves() {
     s.execute("effect.apply", &json!({"ids": [g.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
     s.execute("effect.apply", &json!({"ids": [g.0], "effect": "distort.transform", "params": {"moveV": 150, "copies": 1}})).unwrap();
     let draw = |d: &vectorcraft_doc::Document| {
-        vectorcraft_render::Renderer::new().render(d, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(d, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     for images in [0, 1] {
         let mut d = s.doc().unwrap().doc.as_ref().clone();
@@ -1210,7 +1210,7 @@ fn a_member_the_raster_budget_leaves_keeps_its_random_move() {
     let g = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("effect.apply", &json!({"ids": [g.0], "effect": "distort.transform", "params": {"moveV": 150, "copies": 1}})).unwrap();
     let draw = |d: &vectorcraft_doc::Document| {
-        vectorcraft_render::Renderer::new().render(d, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(d, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     for images in [0, 1, 1_024] {
         let mut d = s.doc().unwrap().doc.as_ref().clone();
@@ -1259,7 +1259,7 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": random})).unwrap();
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "cropMarks", "params": {}})).unwrap();
     let draw = |d: &vectorcraft_doc::Document| {
-        vectorcraft_render::Renderer::new().render(d, 400, 400, vectorcraft_geom::Affine::IDENTITY, &Default::default()).pixels
+        vectorcraft_render::Renderer::new().render(d, 400, 400, craft_geom::Affine::IDENTITY, &Default::default()).pixels
     };
     let mut d = s.doc().unwrap().doc.as_ref().clone();
     let before = d.node(id).cloned().unwrap();
