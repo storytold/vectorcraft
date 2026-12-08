@@ -536,12 +536,8 @@ impl VectorcraftApp {
         }
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
-<<<<<<< HEAD
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi());
-=======
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
         let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
->>>>>>> ea1599f76dd8c4c0be5b0b20edd32f04de301e0f
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
