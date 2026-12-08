@@ -1640,7 +1640,11 @@ fn conflicts(app: &VectorcraftApp) -> Result<Value, String> {
     let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The framework's Select All and Delete run the app's own (`shortcuts::engine_id`): one command, no clash.
     let same = |a: &str, b: &str| crate::shortcuts::engine_id(a) == Some(b) || crate::shortcuts::engine_id(b) == Some(a);
-    for c in keymap.conflicts().into_iter().filter(|c| c.kind == ConflictKind::Clash && !same(&c.a.0.id, &c.b.0.id)) {
+    // Cmd+Shift+= is deliberately shared: Superscript runs it with type selected, Zoom In otherwise.
+    let shared_zoom = |a: &str, b: &str| matches!((a, b), ("type.superscript", "view.zoomIn") | ("view.zoomIn", "type.superscript"));
+    for c in
+        keymap.conflicts().into_iter().filter(|c| c.kind == ConflictKind::Clash && !same(&c.a.0.id, &c.b.0.id) && !shared_zoom(&c.a.0.id, &c.b.0.id))
+    {
         let ids = by.entry(c.chord.to_string()).or_default();
         for k in [entry_key(&c.a.0), entry_key(&c.b.0)] {
             if !ids.contains(&k) {
