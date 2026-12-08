@@ -106,6 +106,9 @@ pub(crate) struct Saves {
     flows: HashMap<u64, SaveFlow<u64>>,
     /// The version of each document's file the app last read or wrote, with the digest of its bytes.
     pub(crate) watch: FileWatch<u64>,
+    /// The documents whose file has a version recorded with `watch`.
+    #[cfg(not(target_arch = "wasm32"))]
+    recorded: std::collections::HashSet<u64>,
     /// What the watcher wakes when a save's comparison answers.
     #[cfg(not(target_arch = "wasm32"))]
     waker: Arc<Waker>,
@@ -163,6 +166,8 @@ impl Saves {
             answers: 0,
             watch: Self::watcher(&waker),
             #[cfg(not(target_arch = "wasm32"))]
+            recorded: std::collections::HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             waker,
             written_beside: HashMap::new(),
             replace_files_ok: Vec::new(),
@@ -191,12 +196,22 @@ impl Saves {
     /// The app just read document `uid`'s file at `path`: that version is not a change on disk.
     pub(crate) fn known_now(&mut self, uid: u64, path: &Path) {
         self.watch.known_now(uid, path);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.recorded.insert(uid);
+    }
+
+    /// Whether a version of document `uid`'s file is recorded: without one the watcher has nothing
+    /// to compare a change with, and counts none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_version(&self, uid: u64) -> bool {
+        self.recorded.contains(&uid)
     }
 
     /// Stops tracking document `uid`'s file (the document closed).
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
         self.watch.forget(&uid);
+        self.recorded.remove(&uid);
         self.drop_check(uid);
     }
 
@@ -389,6 +404,7 @@ fn finish(
                 },
                 None => app.saves.watch.known_stamp_only_as(uid, path, stamp),
             }
+            app.saves.recorded.insert(uid);
             // A version of the file found before this one is older than the document.
             app.doc_watch.saved(uid);
         }

@@ -189,6 +189,19 @@ impl VectorcraftApp {
             self.doc_watch.ask.remove(&uid);
             self.doc_watch.held.remove(&uid);
         }
+        // Opened by a command that doesn't go through `io::open::opened` (Edit Original of a
+        // placed document, a script): the version it was read from is recorded here, or no change
+        // to its file would count as one.
+        let unrecorded: Vec<(u64, String)> = self
+            .session
+            .documents()
+            .iter()
+            .filter(|d| !d.recovered && !self.saves.has_version(d.uid))
+            .filter_map(|d| Some((d.uid, d.path.clone()?)))
+            .collect();
+        for (uid, path) in unrecorded {
+            self.saves.known_now(uid, Path::new(&path));
+        }
         let docs = self.session.documents();
         self.doc_watch.reverts = docs.iter().map(|d| (d.uid, d.reverts)).collect();
         let open = |uid: &u64| docs.iter().any(|d| d.uid == *uid);

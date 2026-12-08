@@ -140,6 +140,26 @@ fn versions_found_while_busy_keep_only_the_newest() {
     assert!(!asking(&app) && app.doc_watch.held() == 0);
 }
 
+// A document opened by a command that doesn't go through File › Open (Edit Original of a placed
+// document, a script) is watched as any other.
+#[test]
+fn a_document_opened_by_a_command_reloads_too() {
+    let d = dir("command");
+    let first = d.join("first.svg").to_string_lossy().into_owned();
+    let file = d.join("art.svg").to_string_lossy().into_owned();
+    std::fs::write(&first, svg(1)).unwrap();
+    std::fs::write(&file, svg(1)).unwrap();
+    let mut app = app_with(&first);
+    app.run("document.open", json!({ "path": file })).unwrap();
+    frames(&mut app);
+    let one = objects(&app);
+    assert_eq!(app.session.doc().unwrap().path.as_deref(), Some(file.as_str()));
+    write_elsewhere(&file, svg(3));
+    frames(&mut app);
+    assert!(objects(&app) > one, "the new version is shown");
+    assert!(app.ui.status.contains("changed on disk"), "{}", app.ui.status);
+}
+
 #[test]
 fn own_saves_and_the_same_bytes_rewritten_are_not_changes() {
     let d = dir("own");
