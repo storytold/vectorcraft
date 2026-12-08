@@ -3143,32 +3143,51 @@ fn sample_branch_at_radius(s: PathSeg, u: f64, forward: bool, p: Point, r_safe: 
     }
 }
 
+struct IncidentNeighborhood {
+    incident: Vec<(PathSeg, f64, f64)>,
+    d_min: f64,
+    r_safe: f64,
+}
+
+/// Collect segments incident to `p` and clamp `r_safe` below half the distance to any separate
+/// nearby contour so local samples never step across an adjacent gap.
+fn nearby_incident_segments(segs: &[PathSeg], p: Point, max_step: f64) -> Option<IncidentNeighborhood> {
+    let mut nearby: Vec<(PathSeg, f64, f64)> = Vec::new();
+    let mut d_min = f64::INFINITY;
+    for &s in segs {
+        if !s.bounding_box().inflate(2.0 * max_step + 1e-6, 2.0 * max_step + 1e-6).contains(p) {
+            continue;
+        }
+        let nr = s.nearest(p, 1e-12);
+        let d = nr.distance_sq.sqrt();
+        d_min = d_min.min(d);
+        nearby.push((s, nr.t.clamp(0.0, 1.0), d));
+    }
+    if d_min > 1e-6 {
+        return None;
+    }
+    let incident_tol = (4.0 * d_min).max(1e-15);
+    let mut r_safe = max_step;
+    let mut incident: Vec<(PathSeg, f64, f64)> = Vec::new();
+    for (s, u, d) in nearby {
+        if d <= incident_tol {
+            incident.push((s, u, d));
+        } else if d > 0.0 {
+            r_safe = r_safe.min(0.5 * d);
+        }
+    }
+    (!incident.is_empty() && r_safe > 0.0).then_some(IncidentNeighborhood { incident, d_min, r_safe })
+}
+
 /// Returns `true` when `p` lies on a contour of `segs` and at least one immediately adjacent angular
 /// sector around `p` is filled under `rule` (without stepping across any other contour).
 fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bool {
     const MAX_STEP: f64 = 1e-2;
-    // Shrink the local sampling disc so no non-incident contour lies within `2 * r_safe` of `p`.
-    let mut r_safe = MAX_STEP;
-    let mut incident: Vec<(PathSeg, f64)> = Vec::new();
-    for &s in segs {
-        if !s.bounding_box().inflate(2.0 * r_safe + 1e-6, 2.0 * r_safe + 1e-6).contains(p) {
-            continue;
-        }
-        let nr = s.nearest(p, 1e-9);
-        if nr.distance_sq <= 1e-12 {
-            incident.push((s, nr.t.clamp(0.0, 1.0)));
-        } else {
-            let d = nr.distance_sq.sqrt();
-            if d > 0.0 {
-                r_safe = r_safe.min(0.5 * d);
-            }
-        }
-    }
-    if incident.is_empty() || r_safe <= 1e-15 {
+    let Some(IncidentNeighborhood { incident, d_min, r_safe }) = nearby_incident_segments(segs, p, MAX_STEP) else {
         return false;
-    }
+    };
     let mut branches: Vec<(f64, Point)> = Vec::new();
-    for &(s, u) in &incident {
+    for &(s, u, _) in &incident {
         if u < 1.0 - 1e-9
             && let Some(b) = sample_branch_at_radius(s, u, true, p, r_safe)
         {
@@ -3204,15 +3223,17 @@ fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bo
         let ray_end = p + dir * r_safe;
         let ray = Line::new(p, ray_end);
         let mut min_t: Option<f64> = None;
-        for &(s, _) in &incident {
+        for &(s, _, d_s) in &incident {
+            let min_t_eps = if d_min == 0.0 && d_s > 0.0 { 0.0 } else { (2.0 * d_min / r_safe).max(1e-15) };
             for x in s.intersect_line(ray) {
-                if x.line_t > 1e-9 && x.line_t <= 1.0 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
+                if x.line_t > min_t_eps && x.line_t <= 1.0 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
                     min_t = Some(min_t.map_or(x.line_t, |m| m.min(x.line_t)));
                 }
             }
         }
         let sample_t = min_t.map_or(0.5, |mt| 0.5 * mt);
-        if exact_fill_contains(segs, rule, p + dir * (r_safe * sample_t)) {
+        let sample_pt = p + dir * (r_safe * sample_t);
+        if sample_pt != p && exact_fill_contains(segs, rule, sample_pt) {
             return true;
         }
     }
@@ -3229,7 +3250,7 @@ fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bo
             continue;
         }
         let chord = Line::new(q0, q1);
-        let clear = !incident.iter().any(|&(s, _)| {
+        let clear = !incident.iter().any(|&(s, _, _)| {
             s.intersect_line(chord).iter().any(|x| x.line_t > 1e-3 && x.line_t < 1.0 - 1e-3 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t))
         });
         if clear && exact_fill_contains(segs, rule, q0.lerp(q1, 0.5)) {

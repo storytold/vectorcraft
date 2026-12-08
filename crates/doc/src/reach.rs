@@ -783,14 +783,14 @@ impl StrokeLayer {
                         return true;
                     }
                 }
-                // Check actual step discontinuities in `[f_lo, f_hi]` using exact step positions
-                // (never snapping a nearby point that stopped short of the step).
+                // Check actual step discontinuities in `[f_lo, f_hi]` using the same `1e-9` step
+                // grouping as `WidthProfile::around` (keeping distinct nearby knots separate).
                 let pts = &pr.points;
                 let mut k = 0;
                 while k < pts.len() {
                     let t_step = pts[k].0.clamp(0.0, 1.0);
                     let mut end_k = k;
-                    while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-7 {
+                    while end_k + 1 < pts.len() && (pts[end_k + 1].0 - pts[k].0).abs() <= 1e-9 {
                         end_k += 1;
                     }
                     if end_k > k && t_step >= f_lo && t_step <= f_hi {

@@ -3902,9 +3902,9 @@ fn touched_by_path_handles_collinear_strokes_painted_items_and_nonrect_clips() {
         "empty space inside enlarged stroke rectangle must not select image"
     );
     assert_eq!(
-        touched_by_path_in_view(&d, &[Point::new(-105.0, 50.0), Point::new(-95.0, 50.0)], None, false, false),
+        touched_by_path_in_view(&d, &[Point::new(-101.0, 40.0), Point::new(-101.0, 60.0)], None, false, false),
         [img_id],
-        "crossing the enlarged stroke edge selects image"
+        "dragging inside the 4-point painted stroke selects image without crossing centerline or frame"
     );
 
     // 4. Non-rectangular triangular clip restricts path segments to the actual triangle, not its bounding box.
@@ -4230,6 +4230,25 @@ fn touched_by_path_handles_curved_and_line_curve_cusps_without_disconnected_fill
         !touched_by_path_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false).contains(&hidden_id),
         "disconnected fill past canceled zero-derivative cusps must not select hidden child at origin"
     );
+
+    // 4. Separate filled rectangle starting 2^-38 pts from a canceled EvenOdd edge must not leak.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let gap = 2.0_f64.powi(-38);
+    let r1 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, 0.0, 0.0, 100.0)), Appearance::default());
+    let r2 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, 0.0, 0.0, 100.0)), Appearance::default());
+    let near_sep = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(gap, 0.0, 10.0, 100.0)), Appearance::default());
+    let gap_mask =
+        Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(r1), Arc::new(r2), Arc::new(near_sep)], rule: FillRule::EvenOdd });
+    let gap_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, 10.0, 0.5 * gap, 90.0)), Appearance::default_art());
+    let gap_child_id = gap_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(gap_mask), Arc::new(gap_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_by_path_in_view(&d, &[Point::new(0.0, 20.0), Point::new(0.0, 80.0)], None, false, false).contains(&gap_child_id),
+        "drag along canceled EvenOdd edge must not sample across 2^-38 gap into separate fill"
+    );
 }
 
 #[test]
@@ -4262,5 +4281,27 @@ fn touched_by_path_handles_width_profile_step_boundaries_precisely() {
         touched_by_path_in_view(&d, &[Point::new(64.0 - 2.0_f64.powi(-17), 6.0), Point::new(64.0 - 2.0_f64.powi(-18), 9.0)], None, false, false)
             .is_empty(),
         "drag stopping just short of step on zero-width side must not snap to wide side"
+    );
+
+    // Distinct nearby knots (0.5 and 0.5 + 2^-24) must not be collapsed into a step at 0.5.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut ramp_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    ramp_st.profile =
+        Some(crate::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5 + 2.0_f64.powi(-24), 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let ramp_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            ramp_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(128.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(ramp_st)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert!(
+        touched_by_path_in_view(&d, &[Point::new(64.0, 6.0), Point::new(64.0 + 2.0_f64.powi(-19), 9.0)], None, false, false).is_empty(),
+        "distinct nearby width-profile knots must stay at their own positions instead of snapping width to 0.5"
     );
 }
