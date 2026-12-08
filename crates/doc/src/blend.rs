@@ -1101,19 +1101,19 @@ impl PathPair {
             // where the two match best. That path has no area, so the winding check is skipped. The
             // open key's strokes run out and back with it. Unless the Blend tool clicked it, the open
             // one first runs from its end nearer the closed one's start, so its direction does not
-            // change the steps.
-            let folded = sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1;
+            // change the steps. A key that is a single point is not folded: it takes the other key's
+            // segments below.
+            let folded = sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1 && points.0.is_none() && points.1.is_none();
             if folded {
-                let clicked = |s: Option<usize>| i == 0 && s.is_some();
                 if !sa.closed {
-                    if !clicked(starts.0) {
+                    if ka.is_none() {
                         face_start(&mut sa, &mut oa, &sb);
                     }
                     out_and_back(&mut sa);
                     oa.fold = Some(0.0);
                 }
                 if !sb.closed {
-                    if !clicked(starts.1) {
+                    if kb.is_none() {
                         face_start(&mut sb, &mut ob, &sa);
                     }
                     out_and_back(&mut sb);
@@ -2776,6 +2776,29 @@ mod tests {
         let sp = &step.subpaths[0];
         assert!(sp.closed);
         assert_eq!(sp.anchors.len(), 2 * n - 2, "every anchor of the line out and back is in the step");
+    }
+
+    /// A Blend tool click on a line that is a later subpath starts the line there, though the
+    /// other end lies nearer the closed shape's start.
+    #[test]
+    fn a_clicked_line_in_a_later_subpath_runs_from_the_click() {
+        let square = |x0: f64, y0: f64| shapes::rectangle(Rect::new(x0, y0, x0 + 10.0, y0 + 10.0));
+        let line = SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false);
+        let a = PathData::new(square(0.0, 0.0).subpaths.into_iter().chain([line]).collect());
+        let b = PathData::new(square(200.0, 0.0).subpaths.into_iter().chain(square(80.0, 20.0).subpaths).collect());
+        // Anchor 5 is the line's second anchor, its end at x = 110.
+        let first = PathPair::new(&a, &b, (Some(5), None)).at(0.0).subpaths[1].anchors[0].p;
+        assert_eq!(first, Point::new(110.0, 0.0));
+    }
+
+    /// A closed path that is a single point, blended to an open line, takes the line's open ends:
+    /// the line is not run out and back.
+    #[test]
+    fn a_closed_point_blended_to_a_line_stays_open() {
+        let point = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(0.0, 0.0)], true));
+        let line = PathData::single(SubPath::polyline(&[Point::new(100.0, 0.0), Point::new(110.0, 0.0)], false));
+        let sp = &PathPair::new(&point, &line, (None, None)).at(0.5).subpaths[0];
+        assert!(!sp.closed && sp.anchors.len() == 2, "{sp:?}");
     }
 
     /// A start past the first subpath's anchors starts a later subpath, of a path, of a compound
