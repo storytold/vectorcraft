@@ -618,11 +618,12 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded before sync");
 
     let saved = |app: &VectorcraftApp| vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count() == objects(app);
-    // File › Save, once the file has been compared: did it ask?
-    let save = |app: &mut VectorcraftApp| {
+    // File › Save, once the file has been compared (on a thread when `on_thread`): did it ask?
+    let save = |app: &mut VectorcraftApp, on_thread: bool| {
         rect(app);
         // The comparison stays pending until the test waits for it.
         app.saves.hold_answers = true;
+        app.saves.held_from_thread = on_thread;
         assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
         io::save::wait_for_checks(app);
         crate::background::wait_all(app);
@@ -633,17 +634,17 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     };
 
     // The unchanged stamp answers without a comparison thread.
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, false));
     assert!(saved(&app));
 
     // Read from the file: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, true));
     assert!(saved(&app));
 
     // Written by that save: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, true));
     assert!(saved(&app));
 
     // Other bytes of the same length.
@@ -651,7 +652,7 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     let last = other.last_mut().unwrap();
     *last ^= 0xff;
     put_back(&path, &other);
-    assert!(save(&mut app), "asks whether to replace the file");
+    assert!(save(&mut app, true), "asks whether to replace the file");
     assert_eq!(std::fs::read(&path).unwrap(), other, "nothing is written before the answer");
     let _ = std::fs::remove_dir_all(d);
 }
@@ -678,6 +679,9 @@ fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, V
     put_back(&path, &other);
     rect(&mut app);
     app.saves.hold_answers = true;
+    // A new stamp at the same length, with the baseline digest taken: the comparison runs on a
+    // thread, which may answer before the save's start returns.
+    app.saves.held_from_thread = true;
     (d, path, app)
 }
 
