@@ -168,8 +168,8 @@ Checked 2026-10-10 from the code, tests and open issues; no workflow fails, so V
 | Exchange files with Illustrator users: open their `.ai`/EPS/PDF, hand back a file they can open | partial (doesn't block alpha) | `.ai`, EPS and PDF open as editable art, but real files can get the wrong layer structure (#951); Save As `.ai` is PDF-compatible with an editing copy of the art (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks, clipping, type as text and symbols, with live effects kept only on paths, compound paths and groups that qualify (at most a fill and a stroke, a non-zero fill rule when filled, no large canvas) and whose appearance and effects the art-style writer supports ([file-format-parity.md](file-format-parity.md)), other objects' effects other than geometry effects left out, and live objects written as their art; #868), or legacy version 7, which keeps layers, groups and type as text, one artboard per file, and waits for users' testing. EPS legacy mesh corners, vector opacity masks and raster print-page comparison now preserve editable art under synthetic regressions. This is the beta main-format gap ([gaps.md](gaps.md) G9) | 10–20 (for beta) |
 
 Tamil interface (2026-11-12): complete catalog, one/other plurals and Tamil fonts (desktop fallback,
-craft-fonts face, and on the web Noto Sans Tamil fetched when the interface needs it); native review
-of the 13 rows added on 2026-12-08 remains. [Notes](localization-ta.md).
+craft-fonts face, and on the web Noto Sans Tamil fetched when the interface needs it), reviewed by
+native speakers (2026-12-08). [Notes](localization-ta.md).
 
 Hindi interface follow-up (2026-11-06): the catalog and zero/one plural rule are implemented;
 native wording review, layout checks and a web Devanagari font remain. [Notes](localization-hi.md).
@@ -259,7 +259,7 @@ not take the artwork yet. Overflow-menu drag remains separate. Scores and hours 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-08 | minor | Tamil (`ta`): 10,907-row catalog (5,194 rows from the craft-i18n Tamil catalogs, the rest AI-assisted), reviewed in the running app by native speakers, with the 13 rows added on 2026-12-08 awaiting review; Tamil font names in the desktop font list; the web fetches Noto Sans Tamil when the interface needs it; scores and estimates unchanged |
+| 2026-12-08 | minor | Tamil (`ta`): 11,074-row catalog (5,194 rows from the craft-i18n Tamil catalogs, the rest AI-assisted), reviewed in the running app by native speakers, with the 167 rows the European catalogs gained and the 13 rows main's tests asked for reviewed by a native speaker on 2026-12-08; Tamil font names in the desktop font list; the web fetches Noto Sans Tamil when the interface needs it; scores and estimates unchanged |
 | 2026-12-02 | minor | Gujarati (`gu`): Web: Gujarati can be selected as the interface language; the web fetches Noto Sans Gujarati when the interface needs it (`crates/text/web-fonts.txt`, `demand`), as it does Noto Sans Devanagari for Hindi. Status/error messages remain partial. Scores and estimates unchanged. |
 | 2026-11-26 | minor | #8744: native-canvas sampler-owned release/Zoom regression source, retaining ordinary navigation, dock rejection, accepted sampling, document/selection/paint/history controls and no idle replay. Runtime pending; scores, gaps and hours unchanged. |
 | 2026-11-24 | minor | G12: History row context menus use shared Craft List and Menu controls after rebasing onto the panel migration. App-specific actions retain the chosen snapshot across pending edits and dismiss on document switches; keyboard context requests and focus restoration use the shared runtime. Regression cases retained (#8845); scores and estimates unchanged. |

@@ -1,8 +1,10 @@
 # Tamil interface terminology and verification
 
-The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 10,894 rows:
-3,946 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-11-22). It has every row that the German,
-French, Spanish and Italian catalogs all have.
+The `ta` catalog (`crates/ui-egui/src/i18n/ta.tsv`, interface name **தமிழ்**) has 11,074 rows:
+4,075 `@msg`, 56 `@msgplural` and 49 `@plural` (2026-12-08). It has every row that the German,
+French, Spanish and Italian catalogs all have (2026-12-08), and the rows `main`'s translation
+tests ask for. The 167 rows the European catalogs gained were reviewed by a native speaker on
+2026-12-08, and so were the 13 rows `main`'s tests asked for.
 
 ## Provenance
 
@@ -28,42 +30,52 @@ French, Spanish and Italian catalogs all have.
 - Hint-bar fragments keep the English leading and trailing spaces, since the hint bar assembles
   sentences from separately translated pieces.
 - The built-in workspace and perspective preset names stay in English, as in the other catalogs.
-- Tamil counts use `one` for 1 and `other` for everything else (`plural_one_other`); `@plural`
+- Tamil counts use `one` for 1 and `other` for everything else (craft-i18n's plural rule for `ta`); `@plural`
   and `@msgplural` rows have two forms.
 
 ## Terminology
 
 | English | Tamil |
 |---|---|
-| Artboard / Artboards | ஆர்ட்போர்டு / ஆர்ட்போர்டுகள் |
+| Artboard / Artboards | கலைப்பலகை / கலைப்பலகைகள் |
+| Canvas | வரைபரப்பு |
 | Path / Anchor point | பாதை / நங்கூரப் புள்ளி |
-| Fill / Stroke | நிரப்பு / கோடு |
+| Fill / Stroke | நிரப்பு / தீற்று (கோடு is Line) |
 | Gradient | சாய்வு |
 | Symbol (reusable art) / symbol (character) | சின்னம் / குறியீடு |
 | Layer / Layers | அடுக்கு / அடுக்குகள் |
 | Selection | தேர்வு |
 | Preview | முன்காட்சி |
-| Toolbar | கருவிப் பட்டை |
+| Toolbar / Toolbars | கருவிப்பட்டி / கருவிப்பட்டிகள் |
+| Attributes (panel) / Properties | பண்புக்கூறுகள் / பண்புகள் |
+| Revolve… / Rotate… | சுழற்றி உருவாக்கு… / சுழற்று… |
+| Arch / Bow (text presets) | வில்வளைவு / வில் |
+| Leading / Tracking / Kerning | வரியிடைவெளி / எழுத்துவரிசை இடைவெளி / எழுத்திடைவெளி |
+| Dash (bullet, length) / dash lengths / dashes | இடைக்கோடு / துண்டு நீளங்கள் / துண்டுகள் |
+| Scale | அளவுகோல் (tool, drawing scale), அளவிடு (command), அளவிடல் (messages) |
 | Spot colour | புள்ளி நிறம் |
 | Mask | முகமூடி |
-| Pattern / Patterns | வடிவமாதிரி / வடிவமாதிரிகள் (வடிவம் is Shape); Dash Pattern கீற்று வடிவமாதிரி |
+| Pattern / Patterns | வடிவமாதிரி / வடிவமாதிரிகள் (வடிவம் is Shape); Dash Pattern துண்டு வடிவமாதிரி |
+| Trace / Image Trace / Tracing Presets | தடமறி / படத் தடமறிதல் / தடமறிதல் முன்னமைவுகள் |
+| Find / Locate / Detect | கண்டுபிடி / இருப்பிடத்தைக் கண்டறி / கண்டறி ("not found" is கிடைக்கவில்லை) |
 
 ## Fonts
 
 - Desktop: Tamil falls back to an installed Tamil face, trying Nirmala UI, Tamil Sangam MN,
   Tamil MN, Noto Sans Tamil, Noto Sans Tamil UI, Lohit Tamil and Latha first
   (`crates/text/src/fontdb/names.rs`).
-- Builds whose craft-fonts checkout has Noto Sans Tamil (craft-fonts#21; the revision the
-  workflows pin predates it) add its `Taml` face at the end of every UI family.
-- Web: Noto Sans Tamil is a `startup` face in `crates/text/web-fonts.txt`, fetched before the app
-  starts; a craft-fonts checkout without it leaves it out with a warning. The revision the workflows
-  pin predates it, so until the pin moves (a separate pull request) the web build has no Tamil font
-  and Tamil text shows missing-glyph boxes there.
+- Builds with craft-fonts (the revision the workflows pin has Noto Sans Tamil, craft-fonts#21)
+  hand its `Taml` face to the interface font stack (`ui_fonts()`).
+- Web: Noto Sans Tamil is a `demand` face in `crates/text/web-fonts.txt`, like the Devanagari and
+  Gujarati faces: the interface font stack fetches it when the interface language or the
+  interface's own text needs Tamil.
 
 ## Verification
 
-- `tamil_resolves_locales_and_uses_one_other_plurals`: `ta`, `ta-IN`, `ta_IN.UTF-8`, `ta-LK`,
-  `ta-SG` and `ta-Taml-IN` resolve to Tamil; 1 is singular, 0 and 2+ plural; every `@plural` and
-  `@msgplural` row has two forms.
-- `bundled_fonts_cover_the_catalogs` checks Tamil glyphs when craft-fonts has a `Taml` face.
+- `strings_the_ui_shows_are_in_every_complete_catalog` and `messages_translate_in_every_complete_language`
+  check that the catalog has every string and message the interface shows;
+  `embedded_names_are_each_catalogs_language_name_row` checks that it names itself தமிழ்.
+- `menu_items_side_by_side_have_different_labels` checks that no two items of one menu share a word.
+- `bundled_catalogs_are_consistent` checks escapes and placeholders.
+- `web_serves_a_face_for_every_offered_language` checks that the web build serves Noto Sans Tamil.
 - `tamil_prefers_fonts_made_for_it` checks the desktop Tamil font order.
