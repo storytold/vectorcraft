@@ -848,9 +848,16 @@ impl Cms {
     /// A cached 3-D lookup table implementing [`Cms::proof_srgb`] for 8-bit pixels.
     pub fn proof_lut(&self, proof: &ProofSetup) -> Arc<ProofLut> {
         let working = self.working.as_ref().map(|w| &w.settings);
+        // A device profile that can't be read now leaves the colors unproofed: that table is kept
+        // apart, and the next call that reads the profile makes the proofed one.
+        let resolved = match &proof.target {
+            ProofTarget::Cmyk(name) => cmyk_space(name).is_ok(),
+            ProofTarget::Rgb(name) => rgb_space(canonical_name(name)).is_ok(),
+            _ => true,
+        };
         // The profiles generation: an installed profile whose file changed gives another table.
         let key = format!(
-            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}|{}",
+            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}|{}|{resolved}",
             self.settings,
             proof.target,
             proof.intent,

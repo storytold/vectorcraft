@@ -1983,6 +1983,7 @@ fn installed_profiles_are_listed_and_used_by_name() {
     assert_eq!(listed, [(INSTALLED_RGB, "rgb"), (INSTALLED_CMYK, "cmyk")]);
     assert_eq!(r["profiles"][1]["path"], folder.dir.join("press.icc").to_string_lossy().as_ref());
     assert_eq!(r["folders"], json!([folder.dir.to_string_lossy()]));
+    assert_eq!(r["warnings"], json!([]));
     let cmyk_only = exec(&mut s, "color.installedProfiles", json!({"kind": "cmyk", "rescan": true}));
     assert_eq!(cmyk_only["profiles"].as_array().unwrap().len(), 1);
     assert_eq!(cmyk_only["profiles"][0]["name"], INSTALLED_CMYK);
@@ -2018,6 +2019,18 @@ fn saved_settings_naming_a_removed_installed_profile_leave_the_defaults_with_a_m
     s.attach_color_settings(file.clone());
     assert_eq!(cms::active_settings(), chosen);
     assert!(s.take_toasts().is_empty());
+
+    // An RGB working space named like the installed CMYK profile is gone too, and named.
+    let other = folder.root.join("Other Settings.json");
+    let wrong_kind = cms::ColorSettings { rgb: INSTALLED_CMYK.into(), ..cms::ColorSettings::default() };
+    std::fs::write(&other, serde_json::to_vec(&wrong_kind).unwrap()).unwrap();
+    cms::set_active(&cms::ColorSettings::default()).unwrap();
+    let mut s = Session::new();
+    s.attach_color_settings(other);
+    assert_eq!(cms::active_settings(), cms::ColorSettings::default());
+    let toasts = s.take_toasts();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].message.contains(INSTALLED_CMYK), "{}", toasts[0].message);
 
     // The next start lists the folder again, without the removed file.
     std::fs::remove_file(folder.dir.join("press.icc")).unwrap();

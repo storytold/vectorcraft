@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Installed Color Profiles",
             [],
             None,
-            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: the folders are read at most every few seconds)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 1000 `.icc`/`.icm` files of at most 32 MB each; other sessions, the web build and a confined `mcp --automation-*-root` server list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start",
+            "{kind?: \"rgb\"|\"cmyk\" (default both), rescan?: bool (default false: VectorCraft reads the folders at most every 5 seconds)} list the RGB and CMYK ICC profiles installed in the operating system that the profile lists offer, by name → {profiles: [{name, kind, path}], folders: [path], warnings: [text: a folder or file the last reading could not read, with the error; it is left out, and a file is read again at the next reading]}. The desktop app and vectorcraft-cli read the system's color profile folders (Windows: `System32\\spool\\drivers\\color`; macOS: the ColorSync `Profiles` folders of the system, the computer and the user; Linux: `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc`) and their subfolders 3 levels down, at most 1000 `.icc`/`.icm` files of at most 32 MB each; other sessions, the web build and a confined `mcp --automation-*-root` server list none. A profile is named by its description (the file name without its extension when it has none) and listed when it is an input, display, output or color space profile in RGB or CMYK that converts to and from sRGB; gray, device link, abstract and named color profiles are not, nor one with the name of a built-in profile, a loaded profile or an installed profile listed before it. Edit › Color Settings, Assign Profile, Document Setup, Proof Setup, Print and Save PDF list them with the others, and a setting names one by its name; the file is read from its folder and not copied, and a profile a setting has used stays as first read, and listed, until the next start. A later use of a profile that failed to load can trigger another reading once the listing is 5 seconds old, even if the last reading left the profile out.",
             always,
             installed_profiles
         ),
@@ -360,16 +360,17 @@ fn installed_profiles(_: &mut Session, p: &Value) -> Result<Value> {
         Some("cmyk") => Some(cms::ProfileKind::Cmyk),
         Some(k) => return Err(bad(C, format!("`kind` must be \"rgb\" or \"cmyk\", not `{k}`"))),
     };
-    let installed = if switch_or(p, "rescan", false, C)? { cms::installed::rescan() } else { cms::installed::list() };
-    let offered = cms::profiles();
+    // The profiles and warnings of one reading; a loaded profile keeps its name over an installed one.
+    let (installed, warnings) = cms::installed::listing_and_warnings(switch_or(p, "rescan", false, C)?);
+    let loaded: Vec<String> = cms::profiles().into_iter().filter(|o| !o.builtin && !o.system).map(|o| o.name).collect();
     let profiles: Vec<Value> = installed
         .iter()
         .filter(|i| kind.is_none_or(|k| i.kind == k))
-        .filter(|i| offered.iter().any(|o| o.system && o.name == i.name))
+        .filter(|i| !loaded.contains(&i.name))
         .map(|i| json!({"name": i.name, "kind": i.kind, "path": i.path.to_string_lossy()}))
         .collect();
     let folders: Vec<String> = cms::installed::folders().iter().map(|f| f.to_string_lossy().into_owned()).collect();
-    Ok(json!({"profiles": profiles, "folders": folders}))
+    Ok(json!({"profiles": profiles, "folders": folders, "warnings": warnings}))
 }
 
 /// Redraw the open documents assigned the profile `name`.

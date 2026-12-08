@@ -1504,20 +1504,27 @@ styles and brushes.
 `"bpc": "no"`, `"on": 1`, `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps
 its default.
 The desktop app and vectorcraft-cli also list the RGB and CMYK ICC profiles installed in the operating system (#11164):
-`color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders}`. The folders
-read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders on
-macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
-with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. A profile is named by
-its description, or by its file name when it has none. Input, display, output and color space profiles that convert
-to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a profile
-with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color Settings,
-Assign Profile, Document Setup, Proof Setup, Print and Save PDF offer them by kind with the other profiles
-(`edit.colorSettings` lists them with `system: true`), and a setting names one by its name. The file is read in place
-and not copied, `color.removeProfile` leaves it, and the folders are read again at most every 5 seconds
-(`rescan: true` reads them now). A profile a setting has used stays as it was first read, and listed, until the next
-start, also when its file changes or is removed. Saved Color Settings that name an installed profile whose file was removed leave
-the defaults, and the desktop app shows a message naming the profile. The web build and a confined
-`mcp --automation-*-root` server list none.
+`color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders, warnings}`. The
+folders read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders
+on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
+with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. `warnings` names each
+folder or file the last reading could not read, with the error; a folder that does not exist is not named. Such a
+file is left out and read again at the next reading. A profile is named by its description, or by its file name
+without the extension when it has none. Input, display, output and color space profiles in RGB or CMYK that convert
+both to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a
+profile with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color
+Settings, Assign Profile, Document Setup and Proof Setup offer them with the other profiles of their kind, and Print
+and Save PDF list them with the other profiles (`edit.colorSettings` lists them with `system: true`). A setting names
+one by its name. The file is read in place and not copied, and `color.removeProfile` leaves it. VectorCraft reads
+the folders at most every 5 seconds unless `rescan: true` requests an immediate reading. If a setting cannot load a
+listed profile, the next reading tries the file again and leaves the profile out if it still cannot read it. A later
+use of the name starts another reading once the listing is 5 seconds old, even if the last reading left the profile
+out. These retries continue until the profile loads or the app restarts. `rescan: true` also opens the file of each
+listed profile to check that it can still be read. A profile a setting has used stays as it was
+first read, and listed, until the next start, also when its file changes or is removed. Saved Color Settings that
+name an installed profile whose file was removed leave the defaults, and the desktop app shows a message naming the
+profile, also when a profile of the other kind has that name. The web build and a confined `mcp --automation-*-root`
+server list none.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
 simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
