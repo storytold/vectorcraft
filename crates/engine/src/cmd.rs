@@ -890,6 +890,8 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop};
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
+/// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
+pub use layer::locked_within;
 pub(crate) use object::bounds_rewrite;
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
