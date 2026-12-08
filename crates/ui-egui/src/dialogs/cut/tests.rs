@@ -489,7 +489,7 @@ fn a_file_or_device_name_is_sent_to_as_typed() {
 #[test]
 fn usb_is_offered_and_taken_by_default_only_where_the_build_sends_to_usb() {
     let usb = vectorcraft_cut::device::USB;
-    assert_eq!(usb, cfg!(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos")));
+    assert_eq!(usb, cfg!(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows", target_os = "freebsd")));
     let default = if usb { "usb" } else { "serial" };
     let none = DialogFields::from_pairs([("devicePath", "job.plt")]);
     assert_eq!(connection_kind(&none), default);
