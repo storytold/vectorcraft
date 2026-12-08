@@ -14,9 +14,10 @@ pub const START_RECORDING: &str = "ui.action.record";
 /// The command that ends a recording ([`stop`]).
 pub const STOP_RECORDING: &str = "ui.action.stop";
 
-/// `ui.action.record {set?, action?, after?}`: begins recording an automatically named Action N in
-/// `set`, or in the current set (the first if none is current). With no sets, makes Set 1. Stop
-/// adds the action after the set's existing actions. With `action`, it records into the action at
+/// `ui.action.record {set?, action?, after?}`: adds an automatically named Action N with no steps
+/// after the existing actions of `set`, or of the current set (the first if none is current), and
+/// begins recording into it. With no sets, makes Set 1. Stop puts the recorded steps in that
+/// action, and keeps it with no steps when none were recorded. With `action`, it records into the action at
 /// that index of set `set` instead: Stop puts the recorded steps after step `after` of that action,
 /// else after its last step, and the steps after them keep whether they are excluded. The Begin
 /// Recording button passes the selected action and step. `action` without `set`, `after` without
@@ -56,13 +57,16 @@ pub fn record(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         number += 1;
     };
-    // Stop Playing/Recording adds the action even with no steps.
+    // The action is added now, with no steps, and records like an action New Action made, so the
+    // panel shows the recording and its Stop button.
+    let action = Action { set: Some(set_name.clone()), ..Action::new(name.clone(), vec![]) };
     let mut edited = members.clone();
-    edited.push(Action { set: Some(set_name.clone()), ..Action::new(name.clone(), vec![]) });
+    edited.push(action.clone());
     model::edit_keeps_set_loadable(app, &set_name, &members, &edited)?;
+    app.ui.actions.push(action).map_err(|e| e.to_string())?;
     app.ui.action_set = Some(set_name);
     app.ui.actions_panel.selected_sets.clear();
-    start_recording(app, set, name.clone(), None);
+    start_recording(app, set, name.clone(), Some(name.clone()));
     Ok(json!({ "set": set, "name": name }))
 }
 
@@ -90,9 +94,8 @@ fn record_into(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 }
 
 /// `ui.action.stop {}`: ends the recording in progress and keeps its steps, in the action New
-/// Action made for it or the action [`record`] named, at the place it named, else in a new action
-/// after the last action of its set, as the bottom bar's
-/// Stop Playing/Recording does. It also ends a playback at Step by Step or Pause For, or one that
+/// Action or [`record`] made for it, or the action [`record`] named, at the place it named, as the
+/// bottom bar's Stop Playing/Recording does. It also ends a playback at Step by Step or Pause For, or one that
 /// waits at a stop, whose message box closes: the steps already played stay, and the rest do not
 /// run. With nothing recording or playing it changes nothing. Recorded steps past the limits of an
 /// action set file are left out ([`stop_recording`]). → {stopped}
