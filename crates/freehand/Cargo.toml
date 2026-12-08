@@ -18,3 +18,5 @@ flate2 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Match the engine tests when the reader runs in its own CI shard.
+vectorcraft-freehand = { path = ".", features = ["synth"] }

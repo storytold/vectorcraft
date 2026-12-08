@@ -1,5 +1,11 @@
 use super::*;
 
+// Exercise the same entry points with ordinary tests and cargo-fuzz.
+#[path = "../fuzz/fuzz_targets/read.rs"]
+mod fuzz_read;
+#[path = "../fuzz/fuzz_targets/synth.rs"]
+mod fuzz_synth;
+
 fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-4
 }
@@ -86,8 +92,7 @@ proptest::proptest! {
 
     #[test]
     fn random_bytes_never_panic(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..2048)) {
-        let _ = is_freehand(&bytes);
-        let _ = read(&bytes, Limits::default());
+        fuzz_read::exercise(&bytes);
     }
 
     #[test]

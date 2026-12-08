@@ -8572,6 +8572,7 @@ version = "0.25.3"
 dependencies = [
  "flate2",
  "proptest",
+ "vectorcraft-freehand",
 ]
 
 [[package]]

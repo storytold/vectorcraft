@@ -1,5 +1,8 @@
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
+#[cfg(test)]
+use crate as vectorcraft_freehand;
+#[cfg(not(test))]
 use libfuzzer_sys::fuzz_target;
 
 // The fuzzer picks a synthetic FreeHand 8–11 file, then changes counts, ids, matrices and
@@ -7,6 +10,7 @@ use libfuzzer_sys::fuzz_target;
 // Every input also reads three shapes under a tightened budget, so expansion cannot run away:
 // the 63-level shared-record chain (group A_k names the list [A_{k-1}, A_{k-1}]), many modest
 // paths whose combined geometry is large, and one compound path whose child list repeats a path.
+#[cfg(not(test))]
 fuzz_target!(|bytes: &[u8]| {
     let tight = vectorcraft_freehand::Limits { max_items: 4_096, max_geometry: 4_096, ..vectorcraft_freehand::Limits::default() };
     let shared = vectorcraft_freehand::synth::shared_groups(63);
@@ -22,7 +26,19 @@ fuzz_target!(|bytes: &[u8]| {
     let repeated = vectorcraft_freehand::synth::repeated_compound(3_000, 8, 2);
     let _ = vectorcraft_freehand::is_freehand(&repeated);
     let _ = vectorcraft_freehand::read(&repeated, tight);
+    let _ = exercise(bytes);
+});
+
+fn exercise(bytes: &[u8]) -> Result<vectorcraft_freehand::Document, vectorcraft_freehand::Error> {
     let file = vectorcraft_freehand::synth::fuzz_file(bytes);
     let _ = vectorcraft_freehand::is_freehand(&file);
-    let _ = vectorcraft_freehand::read(&file, vectorcraft_freehand::Limits::default());
-});
+    vectorcraft_freehand::read(&file, vectorcraft_freehand::Limits::default())
+}
+
+#[test]
+fn structured_inputs_reach_the_drawing_in_each_version() {
+    for selector in 0..4 {
+        let doc = exercise(&[selector, 0, 0, 5, 6, 12, 34, 56]).expect("structured drawing");
+        assert!(doc.layers.iter().any(|layer| !layer.items.is_empty()));
+    }
+}
