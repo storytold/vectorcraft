@@ -571,6 +571,13 @@ pub(crate) fn selection_length(d: &Document, ids: &[NodeId]) -> f64 {
 
 pub(super) fn set_length(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
+    // With anchors direct-selected and no copy, `apply_transform` below moves those anchors alone
+    // (see its doc comment), while `selection_length` sums whole paths: the scale factor computed
+    // from the whole length would then move only part of the path, missing the requested `length`.
+    // Refuse rather than silently fall short of it; select the whole path(s) instead.
+    if !bool_or(p, "copy", false) && transforms_objects(p) && !s.doc()?.selection.anchors.is_empty() {
+        return Err(bad("object.setLength", "select whole paths to set a length: direct-selected anchors would scale only part of the path"));
+    }
     let o = origin_of(s, p, &ids)?;
     let cur = selection_length(&s.doc()?.doc, &ids);
     if cur <= 1e-9 {

@@ -594,6 +594,25 @@ fn set_length_scales_selection_uniformly() {
     assert_eq!(s.selection_length(&[a]), Some(80.0));
 }
 
+/// With some anchors direct-selected on the path, `apply_transform` would move only those anchors
+/// while the length used for the scale factor is the whole path's — the result would not reach the
+/// requested length. `object.setLength` refuses this instead of silently missing it (#1277 review).
+#[test]
+fn set_length_refuses_a_partial_anchor_selection() {
+    let mut s = session();
+    let square = json!({"anchors": [{"x": 0, "y": 0}, {"x": 10, "y": 0}, {"x": 10, "y": 10}, {"x": 0, "y": 10}], "closed": true});
+    let id = NodeId(s.execute("path.create", &square).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.selection_length(&[id]), Some(40.0));
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]]})).unwrap();
+    assert!(s.execute("object.setLength", &json!({"length": 80})).is_err());
+    // Unchanged: the refusal left the document as it was.
+    assert_eq!(s.selection_length(&[id]), Some(40.0));
+    // Selecting the whole path again (no direct-selected anchors) allows it.
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.setLength", &json!({"length": 80})).unwrap();
+    assert_eq!(s.selection_length(&[id]), Some(80.0));
+}
+
 #[test]
 fn copy_paste_front_back() {
     let mut s = session();
