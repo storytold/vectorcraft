@@ -13,10 +13,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
-use vectorcraft_geom::{Point, Rect};
 
 use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Profile Defaults",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
             has_doc,
             apply_defaults
         ),
@@ -202,7 +202,7 @@ pub struct DocSettings {
     pub preview_mode: PreviewMode,
     /// Align New Objects to Pixel Grid ([`vectorcraft_doc::DocSetup::align_new_objects_to_pixel_grid`]):
     /// on in the Mobile and Web presets, off in the others and in a saved or Recent preset from
-    /// before it.
+    /// before it. Changing the units from pixels to other units turns it off ([`Self::set_units`]).
     pub align_new_objects_to_pixel_grid: bool,
     /// The New Document profile the document starts from (a built-in category's name): the
     /// category of a built-in preset, kept by the saved and Recent presets made from it; `None`:
@@ -241,6 +241,16 @@ pub const MAX_ARTBOARDS: u32 = 1000;
 pub const RASTER_PPI: [(f64, &str); 3] = [(72.0, "Screen (72 ppi)"), (150.0, "Medium (150 ppi)"), (300.0, "High (300 ppi)")];
 
 impl DocSettings {
+    /// Set the document's units. Changing from pixels to other units turns Align New Objects to
+    /// Pixel Grid off: a pixel preset made into an inch or millimeter document does not move what is
+    /// drawn in it to whole and half points.
+    pub fn set_units(&mut self, units: Unit) {
+        if self.units == Unit::Pixels && units != Unit::Pixels {
+            self.align_new_objects_to_pixel_grid = false;
+        }
+        self.units = units;
+    }
+
     /// The rows a grid by column with `rows` uses, at most one for each artboard.
     fn grid_rows(&self) -> Option<usize> {
         (self.layout == ArtboardLayout::GridByColumn && self.rows > 0).then(|| (self.rows as usize).min(self.artboards.max(1) as usize))
@@ -306,7 +316,7 @@ impl DocSettings {
     fn with_params_inner(mut self, p: &Value, cmd: &str, replaying: bool) -> Result<Self> {
         if let Some(u) = p.get("units").filter(|v| !v.is_null()) {
             let u = u.as_str().unwrap_or("");
-            self.units = Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?;
+            self.set_units(Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?);
         }
         // Numbers are points; strings may carry their unit ("210 mm"), else the document's.
         let length = |k: &str, units: Unit| -> Result<Option<f64>> {

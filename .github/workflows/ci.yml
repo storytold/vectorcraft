@@ -43,8 +43,10 @@ jobs:
       dev-strip: true
       # The workspace crates also build without line tables. A panic still names its file and line.
       dev-debug: "0"
-      # The `build (<os>)` job builds the tests once and writes one nextest archive per shard with
-      # that shard's test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
+      # The `build (<os>)` job builds every shard's tests with one cargo command, which compiles
+      # vectorcraft-engine's and vectorcraft-ui-egui's library test harnesses one at a time and
+      # alone (xtask/src/rustc_lock.rs), and writes one nextest archive per shard with that shard's
+      # test binaries (`cargo xtask ci archive`), then runs the doctests and the tests
       # built without the bundled fonts (`cargo xtask ci after-archive`), whose second build of the
       # workspace crates the build job's cache entry keeps. Five test legs download their own archive and
       # run it without building: shards 1 and 2 each run half of vectorcraft-ui-egui's tests, and
@@ -68,7 +70,7 @@ jobs:
         vectorcraft-ui-egui
         vectorcraft-ui-egui
         vectorcraft-engine
-        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask
+        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
         (rest)
       # The dependency cache also keeps the compiled workspace crates and their library and binary
       # test executables (not the integration tests' executables), so a pull request's build

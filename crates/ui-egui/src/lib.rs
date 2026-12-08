@@ -24,7 +24,8 @@ macro_rules! tl {
 }
 
 pub mod addons;
-/// Agents in the open window through the ArtCraft Launcher's switch (desktop).
+/// Agents in the open window, through “Let AI agents use this window” or, with the `AI-MCP` flag,
+/// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
 pub mod background;
@@ -210,7 +211,7 @@ pub struct VectorcraftApp {
     /// The status bar's frame rate ([`frame_rate`]).
     frame_rate: frame_rate::FrameRate,
     /// Hover position in document coordinates.
-    pub hover_doc: Option<vectorcraft_geom::Point>,
+    pub hover_doc: Option<craft_geom::Point>,
     /// Text to copy to the system clipboard next (`flush_clipboard_out`) and what came with a
     /// paste (a Paste event's text, a picture or file the host read: [`Self::paste_from_host`]).
     clipboard_out: Option<String>,
@@ -371,7 +372,8 @@ pub struct VectorcraftApp {
     /// until the session lets them go, the one that delivers them included, is confined to the automation roots as well
     /// ([`Self::ui`]).
     confined_drop: Option<Arc<craft::ui::runtime::drag::OsFiles>>,
-    /// The agents link while the ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
+    /// The agents link while “Let AI agents use this window” or, with the `AI-MCP` flag, the
+    /// ArtCraft Launcher's switch may let agents in ([`Self::with_agents`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents: Option<Box<agents::Agents>>,
     /// The plug-in install the approval dialog asks about, kept out of the dialog's fields, which
@@ -414,15 +416,23 @@ impl VectorcraftApp {
         self.dialog_open(OpenFilter::Modal)
     }
 
-    /// Whether a question or popup is open. Applying a job's result can close its progress window.
+    /// Whether a question or popup is open. Applying a job's result can close its progress window. An icon column's
+    /// flyout is not counted: it shows a panel, which asks nothing, and a job its panel started (the Image Trace panel's
+    /// Trace) is applied while it stays open (#11147).
     pub(crate) fn asking_dialog_open(&self) -> bool {
         self.dialog_open(OpenFilter::Asks)
     }
 
-    /// Whether a layer matching the filter, a popup or a pending app modal is open.
+    /// Whether a layer matching the filter, a popup or a pending app modal is open. With `OpenFilter::Asks` a popup that
+    /// a panel body shows in (an icon column's flyout) is left out.
     fn dialog_open(&self, filter: OpenFilter) -> bool {
+        let asks = filter == OpenFilter::Asks;
         // A modeless layer with a focus scope (the canvas's task bar) takes keys too, and blocks nothing.
-        let popup = |ctx: &egui::Context| overlay::top(ctx).and_then(|id| overlay::entry(ctx, id)).is_some_and(|e| e.rank == overlay::Rank::Popup);
+        let popup = |ctx: &egui::Context| {
+            overlay::top(ctx)
+                .and_then(|id| overlay::entry(ctx, id))
+                .is_some_and(|e| e.rank == overlay::Rank::Popup && !(asks && panel_docking::panel_layer(self, e.id)))
+        };
         self.ui_ctx.as_ref().is_some_and(|ctx| overlay::any_open(ctx, filter) || popup(ctx))
             || self.dialogs().is_some_and(|d| d.with(|h| h.shows_modal()))
     }

@@ -1424,13 +1424,13 @@ fn direct_selected_corners_show_their_kind_and_radius() {
     let depth = undo_depth(&panel.app());
     panel.type_into("Corner Radius", "6");
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step");
-    let round = vectorcraft_geom::shapes::CornerKind::Round;
+    let round = craft_geom::shapes::CornerKind::Round;
     assert_eq!(corners(&panel), (0.0, 6.0, round, round));
     // The kind, from its list.
     panel.click("Corner");
     panel.click("Chamfer");
     assert_eq!(undo_depth(&panel.app()), depth + 2, "one undo step");
-    assert_eq!(corners(&panel), (0.0, 6.0, round, vectorcraft_geom::shapes::CornerKind::Chamfer));
+    assert_eq!(corners(&panel), (0.0, 6.0, round, craft_geom::shapes::CornerKind::Chamfer));
     // The whole path selected.
     panel.app().run("select.set", json!({"ids": [star]})).unwrap();
     panel.frame();
@@ -1502,7 +1502,7 @@ fn square_path(app: &mut VectorcraftApp, x: f64) -> u64 {
 }
 
 /// The radius and kind of each corner of path `id`, from the top-left clockwise.
-fn path_corners(app: &VectorcraftApp, id: u64) -> Vec<(f64, vectorcraft_geom::shapes::CornerKind)> {
+fn path_corners(app: &VectorcraftApp, id: u64) -> Vec<(f64, craft_geom::shapes::CornerKind)> {
     let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
     let lc = vectorcraft_doc::LiveCorners::of(&n).unwrap();
     (0..4).map(|k| (lc.radius(k), lc.kind(k))).collect()
@@ -1526,7 +1526,7 @@ fn the_corners_link_opens_the_settings_of_the_picked_corners() {
     let depth = undo_depth(&panel.app());
     panel.type_into("Radius", "18");
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step");
-    let (round, chamfer) = (vectorcraft_geom::shapes::CornerKind::Round, vectorcraft_geom::shapes::CornerKind::Chamfer);
+    let (round, chamfer) = (craft_geom::shapes::CornerKind::Round, craft_geom::shapes::CornerKind::Chamfer);
     assert_eq!(path_corners(&panel.app(), id), vec![(18.0, round), (18.0, round), (18.0, round), (0.0, round)]);
     // A kind, picked in the pop-up.
     panel.click("Chamfer");
@@ -1555,7 +1555,7 @@ fn the_corners_pop_up_sets_picked_corners_across_paths() {
     let depth = undo_depth(&panel.app());
     panel.type_into("Radius", "7");
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step");
-    let round = vectorcraft_geom::shapes::CornerKind::Round;
+    let round = craft_geom::shapes::CornerKind::Round;
     assert_eq!(path_corners(&panel.app(), a), vec![(7.0, round), (0.0, round), (0.0, round), (0.0, round)]);
     assert_eq!(path_corners(&panel.app(), b), vec![(0.0, round), (7.0, round), (0.0, round), (0.0, round)]);
 }
@@ -1583,7 +1583,7 @@ fn the_corners_pop_up_takes_every_corner_of_a_whole_path_and_mixed_rounding() {
     assert_eq!(crate::panels::picked_corners(&panel.app()).unwrap().relative, Some(false), "both Absolute");
     panel.type_into("Radius", "7");
     assert_eq!(undo_depth(&panel.app()), depth + 2, "one undo step");
-    let round = vectorcraft_geom::shapes::CornerKind::Round;
+    let round = craft_geom::shapes::CornerKind::Round;
     assert_eq!(path_corners(&panel.app(), a), vec![(7.0, round), (0.0, round), (0.0, round), (0.0, round)]);
     assert_eq!(path_corners(&panel.app(), b), vec![(7.0, round); 4], "every corner of the path selected whole");
 }
@@ -2152,7 +2152,7 @@ fn properties_and_transform(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// A panel (or panels) drawn in a test frame.
 type Draw = fn(&mut VectorcraftApp, &mut Ui);
 
-fn near(a: vectorcraft_geom::Point, b: vectorcraft_geom::Point) -> bool {
+fn near(a: craft_geom::Point, b: craft_geom::Point) -> bool {
     (a - b).hypot() < 1e-6
 }
 
@@ -2207,7 +2207,7 @@ fn a_symbol_instance_turns_about_its_registration_point() {
     let mut app = panel.app();
     let bx = app.selection_box().unwrap();
     assert!((bx.angle - 45.0).abs() < 1e-6, "turned to {}", bx.angle);
-    assert!(near(bx.reference_point(8), vectorcraft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
+    assert!(near(bx.reference_point(8), craft_geom::Point::new(200.0, 160.0)), "the registration point moved to {:?}", bx.reference_point(8));
 }
 
 /// With nothing selected the panel's heading is No Selection and "Document" appears once, as the
@@ -3004,8 +3004,8 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
 #[test]
 fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
     use vectorcraft_doc::{LiveCorners, NodeId};
-    use vectorcraft_geom::shapes::CornerKind;
 
     let mut app = new_app();
     let id = app.run("shape.star", json!({"cx": 200, "cy": 150, "radius1": 80, "radius2": 40})).unwrap()["id"].as_u64().unwrap();

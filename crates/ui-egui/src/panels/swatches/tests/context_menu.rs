@@ -1,14 +1,78 @@
-//! The row menu's items on swatch rows: which are enabled, and what the chosen one runs.
+//! The row menu's items on swatch and color group rows: which are enabled, and what the chosen one runs.
 
 use super::*;
 
 /// The row menu's item actions: Swatch Options…, Duplicate Swatch and Delete Swatch.
 const ITEMS: [&str; 3] = ["options", "duplicate", "delete"];
 
+/// The row menu's item actions on a color group: Edit or Apply Color Group…, Color Group Options…, Ungroup Color
+/// Group and Delete Swatch.
+const GROUP_ITEMS: [&str; 4] = ["editGroup", "groupOptions", "ungroup", "deleteGroup"];
+
 /// The row menu's item actions on swatch `name`, each with whether it is enabled.
 fn enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
-    let items = row_items(app, &key_of(app, name));
+    let items = row_items(app, &index_of(app), &key_of(app, name));
     items.iter().filter_map(|e| e.value().filter(|id| ITEMS.contains(&id.as_str())).map(|id| (id.clone(), e.is_enabled()))).collect()
+}
+
+/// The row menu's item actions on color group `name`, each with whether it is enabled.
+fn group_enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
+    let items = row_items(app, &index_of(app), &SwatchKey::Group(name.into()));
+    items.iter().filter_map(|e| e.value().filter(|id| GROUP_ITEMS.contains(&id.as_str())).map(|id| (id.clone(), e.is_enabled()))).collect()
+}
+
+/// Whether the document has a color group named `name`.
+fn has_group(app: &VectorcraftApp, name: &str) -> bool {
+    doc(app).swatch_groups.iter().any(|g| g.name == name)
+}
+
+#[test]
+fn group_row_items_run_on_the_clicked_group() {
+    let confirm_key = crate::dialogs::confirm::KIND;
+    let mut app = app();
+    select_rows(&mut app, &["Grays"]);
+    let (before, undo) = (doc(&app), undo_steps(&app));
+    let want: Vec<(String, bool)> = GROUP_ITEMS.iter().map(|id| (id.to_string(), true)).collect();
+    assert_eq!(group_enabled(&app, "Brights"), want, "a color group row lists its group actions, enabled");
+    // The dialogs open on the clicked group, not the selected one, and change nothing.
+    menu(&mut app, "Brights", "editGroup");
+    let recolor = crate::dialogs::recolor::KIND;
+    assert_eq!(dialog_field(&app, recolor, "group"), json!("Brights"));
+    cancel(&mut app, recolor);
+    menu(&mut app, "Brights", "groupOptions");
+    let options = crate::dialogs::color_group_options::KIND;
+    assert_eq!(dialog_field(&app, options, "name"), json!("Brights"));
+    cancel(&mut app, options);
+    assert_eq!((doc(&app), undo_steps(&app)), (before.clone(), undo), "opening a dialog changes nothing");
+    // Ungroup keeps the group's swatches and takes one undo step.
+    menu(&mut app, "Brights", "ungroup");
+    assert!(!has_group(&app, "Brights") && has_group(&app, "Grays"));
+    assert!(doc(&app).swatch("Bright Red").is_some(), "the swatches stay");
+    assert_eq!(undo_steps(&app), undo + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(doc(&app), before);
+    // Delete asks first and then removes only the clicked group in one undo step.
+    menu(&mut app, "Brights", "deleteGroup");
+    let (message, _, command) = crate::dialogs::confirm::open_question(&app).expect("Delete asks first");
+    assert!(command == "swatch.delete" && message.contains("Brights") && !message.contains("Grays"), "{command}: {message}");
+    assert_eq!(doc(&app), before);
+    confirm(&mut app, confirm_key);
+    assert!(!has_group(&app, "Brights") && has_group(&app, "Grays"));
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// The items are rebuilt each pass, so a group removed while its menu is open disables them, and a swatch's items
+/// do nothing on a group row.
+#[test]
+fn a_group_removed_while_its_menu_is_open_disables_actions() {
+    let mut app = app();
+    let before = doc(&app);
+    menu(&mut app, "Brights", "duplicate");
+    assert_eq!(doc(&app), before, "a swatch item does nothing on a group row");
+    app.run("swatch.ungroup", json!({"name": "Brights"})).unwrap();
+    let items = group_enabled(&app, "Brights");
+    assert_eq!(items.len(), GROUP_ITEMS.len());
+    assert!(items.iter().all(|(_, on)| !*on), "{items:?}");
 }
 
 /// Item `item` of swatch `name`'s row menu chosen.
@@ -64,8 +128,7 @@ fn reserved_swatches_have_disabled_item_actions() {
 #[test]
 fn a_swatch_deleted_while_its_menu_is_open_disables_actions() {
     let mut app = app();
-    let key = key_of(&app, "Red");
-    assert!(row_items(&app, &key).iter().all(|e| e.is_enabled()));
+    assert_eq!(enabled(&app, "Red"), ITEMS.map(|id| (id.to_string(), true)).to_vec());
     app.run("swatch.delete", json!({"name": "Red"})).unwrap();
     let items = enabled(&app, "Red");
     assert_eq!(items.len(), ITEMS.len());

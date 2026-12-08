@@ -3,8 +3,8 @@
 //! Escape keep the command's edit, and the release still draws what the drag drew, with Real-time
 //! Drawing on and off.
 
+use craft_geom::Rect;
 use serde_json::json;
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;

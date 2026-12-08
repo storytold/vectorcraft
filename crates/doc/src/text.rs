@@ -1,8 +1,8 @@
 //! Text objects (model only; layout and glyph outlines live in `vectorcraft-text`).
 
+use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Vec2};
 
 use crate::appearance::{Appearance, AppearanceItem, Dash, FillLayer, LineCap, LineJoin, StrokeAlign, StrokeLayer};
 

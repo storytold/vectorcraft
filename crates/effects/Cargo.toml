@@ -9,7 +9,7 @@ description = "VectorCraft live effects evaluated to geometry"
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-three-d = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-pathops = { workspace = true }

@@ -307,6 +307,15 @@ impl Panel {
         self.after();
     }
 
+    /// A screen reader's `ScrollIntoView` on the control named `name`: the scroll areas that hold it scroll it into view.
+    pub(crate) fn reveal(&mut self, name: &str) {
+        self.frame();
+        let target = self.look(name);
+        self.take_input();
+        self.fixture.access(craft::ui::testing::focus::AccessActionKind::ScrollIntoView, &target);
+        self.after();
+    }
+
     /// Whether the control named `name` offers a screen reader its context menu (AccessKit `ShowContextMenu`).
     pub(crate) fn offers_context_menu(&mut self, name: &str) -> bool {
         let target = self.find(name);
@@ -454,6 +463,12 @@ impl Panel {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
     }
 
+    /// Whether the control of `role` named `name` takes input, where nodes of other roles share the name (a field's
+    /// caption).
+    pub(crate) fn enabled_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+        !self.fixture.tree().is_disabled_key(self.look_role(name, role).node)
+    }
+
     /// Where the control named `name` is.
     pub(crate) fn rect(&self, name: &str) -> Rect {
         self.look(name).rect
@@ -492,6 +507,12 @@ impl Panel {
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
     pub(crate) fn rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Rect {
         self.look_role(name, role).rect
+    }
+
+    /// The bounds the platform tree gives the control of `role` named `name` in the latest frame, cut by every clip above
+    /// it, or `None` when the tree has no bounds for it.
+    pub(crate) fn seen_rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<Rect> {
+        self.fixture.platform_tree().bounds_of(self.look_role(name, role).node)
     }
 
     /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.

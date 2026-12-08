@@ -798,7 +798,7 @@ pub(super) fn arrow_doc(mut a: Option<Arrowhead>, start: bool, w: f64, h: f64) -
         inset = -b.x0.min(0.0) * weight;
         if weight < LEAST {
             let shrink = weight / LEAST;
-            let path = c.path.transformed(vectorcraft_geom::Affine::scale(shrink));
+            let path = c.path.transformed(craft_geom::Affine::scale(shrink));
             let mut head = vectorcraft_doc::CustomArrowhead::new(c.name.clone(), path);
             if let Some(stop) = c.stop {
                 head = head.with_stop(stop * shrink);
@@ -818,11 +818,11 @@ pub(super) fn arrow_doc(mut a: Option<Arrowhead>, start: bool, w: f64, h: f64) -
         st.end_arrow = a
     }
     let (x0, x1) = if start { (3.0 + inset, w - 3.0) } else { (3.0, w - 3.0 - inset) };
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((x0, h / 2.0));
     bp.line_to((x1, h / 2.0));
     let (id, l) = (doc.alloc_id(), doc.layers[0].id);
-    doc.insert(Some(l), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
+    doc.insert(Some(l), 0, Node::path(id, craft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
     Some(doc)
 }
 
@@ -843,7 +843,7 @@ impl ThumbSource<(String, bool)> for ArrowSource<'_> {
         let Some(doc) = arrow_doc(self.0.cloned(), key.1, w, h) else { return ThumbRender::Blank };
         let scale = f64::from(request.side.max(1)) / w;
         let (px, py) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
-        let img = vectorcraft_render::Renderer::new().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, w, h), scale, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(0.0, 0.0, w, h), scale, false);
         let rgba: Vec<u8> = (0..py).flat_map(|y| (0..px).map(move |x| (x, y))).flat_map(|(x, y)| img.pixel(x, y)).collect();
         ThumbRender::Ready(egui::ColorImage::from_rgba_unmultiplied([px as usize, py as usize], &rgba))
     }
@@ -1082,8 +1082,6 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     let brush_tip = tl!("The stroke's brush keeps its own size, so a width profile does not change it. Remove the brush to use a profile.");
-    // While a brush keeps the size of a profiled stroke the select stays on, to its Uniform row, and still says why.
-    let tip = TooltipSpec::new(if brushed == Some(true) { brush_tip } else { tl!("Variable Width Profile") }).disabled_text(brush_tip);
     // A profile no row shows (an unsaved one, or a listed one the brushed list leaves out) is drawn and named on the
     // face without a row of its own.
     let unlisted = match cur {
@@ -1093,6 +1091,16 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         _ => None,
     };
+    // The tooltip names the shown profile, which the Control bar's face draws without its name.
+    let shown_name =
+        entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str()).or(unlisted.as_ref().map(|u| u.0.as_str()));
+    let named = shown_name.map_or_else(
+        || tl!("Variable Width Profile").to_owned(),
+        |name| crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", name)]),
+    );
+    // The enabled and disabled tooltips for brushed strokes show the brush explanation below the profile name.
+    let brushed_tip = format!("{named}\n{brush_tip}");
+    let tip = TooltipSpec::new(if brushed == Some(true) { brushed_tip.clone() } else { named }).disabled_text(brushed_tip);
     let actions = ProfileActions {
         can_add: cur.is_some() && brushed != Some(true) && crate::menus::enabled(app, "stroke.widthProfile.add"),
         can_delete: cur.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in)
@@ -1270,8 +1278,8 @@ mod tests {
     #[test]
     fn stroke_selects_name_a_current_value_outside_their_choices() {
         use craft::ui::contract::Role;
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -1353,8 +1361,8 @@ mod tests {
     /// them back, a head the list does not hold included.
     #[test]
     fn escape_after_a_keyboard_preview_keeps_the_new_art_defaults() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let (mut app, _) = profiled_line(None);
         app.run("select.none", json!({})).unwrap();
@@ -1439,8 +1447,8 @@ mod tests {
     /// brought), with no undo step left behind.
     #[test]
     fn escape_after_a_keyboard_preview_keeps_an_arrowhead_outside_the_list() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let (mut app, _) = profiled_line(None);
         let outline = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
@@ -1498,8 +1506,8 @@ mod tests {
 
     #[test]
     fn custom_arrowhead_thumbnails_preserve_where_the_stroke_ends() {
+        use craft_geom::{PathData, Point, SubPath};
         use vectorcraft_doc::CustomArrowhead;
-        use vectorcraft_geom::{PathData, Point, SubPath};
 
         let outline = PathData::single(SubPath::polyline(&[Point::new(0.0, -60.0), Point::new(4.0, 60.0), Point::new(4.0, -60.0)], true));
         let custom = CustomArrowhead::new("Wide Flag".into(), outline);

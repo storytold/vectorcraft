@@ -1252,7 +1252,7 @@ fn held_cmd_click(then: &str) {
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     app.view_mut().unwrap().artboard = 0;
     let view = app.view_info();
-    let at = |kind, x, mods| PointerEvent { kind, pos: vectorcraft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
+    let at = |kind, x, mods| PointerEvent { kind, pos: craft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move, 15.0, Mods::default()), view);
     app.session.tool_poll(view, true).unwrap();
     crate::canvas::dispatch(&mut app, &at(PointerKind::Down, 15.0, Mods::default()), view);
@@ -1299,14 +1299,8 @@ fn menu_dialogs_open_after_a_merge_on_another_thread() {
         app.run("select.all", json!({})).unwrap();
         app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1351,14 +1345,8 @@ fn panels_that_redraw_apply_a_merge_on_another_thread_first() {
         app.run("select.all", json!({})).unwrap();
         app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1392,14 +1380,8 @@ fn save_and_close_apply_a_merge_on_another_thread_first() {
         // As if just saved: only the merge modifies it.
         app.session.doc_mut().unwrap().mark_saved();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);

@@ -1,9 +1,9 @@
 //! The paths a cut traces: every visible path's line among the objects, flattened.
 
+use craft_geom::BezPath;
 use kurbo::common::solve_quadratic;
 use kurbo::{CubicBez, ParamCurve, PathEl, Point, QuadBez};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::BezPath;
 
 use crate::Error;
 
@@ -196,15 +196,27 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
         PathEl::QuadTo(p1, p2) => QuadBez::new(from, p1, p2).eval(t),
         PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => end,
     };
-    // The line through `from` and the control point farthest from it.
-    let far = points.iter().fold(from, |far, &p| if p.distance(from) > far.distance(from) { p } else { far });
-    let length = far.distance(from);
+    // The line through `from` and the control point farthest from it. `f64::hypot` keeps the
+    // distances from overflowing or underflowing where the squares of the coordinates would.
+    let distance = |p: Point| (p.x - from.x).hypot(p.y - from.y);
+    let far = points.iter().fold(from, |far, &p| if distance(p) > distance(far) { p } else { far });
+    let length = distance(far);
     if length.is_nan() || length <= 0.0 {
         return Some(vec![end]);
     }
     let along = (far - from) / length;
+    // Each point's distance from the line is measured against `far - from` itself, not the rounded
+    // `along`, so a point on the line is not put off it by rounding. Both are scaled by a power of
+    // two near `length`, which loses no digits, and the cross product is taken as a difference of
+    // products with fused multiply-adds.
+    let e = length.log2().round();
+    let scale = 2.0_f64.powi(if e.is_finite() { -(e as i32) } else { 0 });
+    let v = (far - from) * scale;
     let off_line = |p: Point| {
-        let off = (p - from).cross(along).abs();
+        let u = (p - from) * scale;
+        let w = u.y * v.x;
+        let cross = u.x.mul_add(v.y, -w) + (-u.y).mul_add(v.x, w);
+        let off = cross.abs() / (length * scale) / scale;
         off.is_nan() || off > tolerance / 2.0
     };
     if points.iter().any(|&p| off_line(p)) {
@@ -226,7 +238,87 @@ fn straight_curve(from: Point, el: PathEl, tolerance: f64) -> Option<Vec<Point>>
     };
     turns.retain(|t| *t > 0.0 && *t < 1.0);
     turns.sort_by(f64::total_cmp);
-    Some(turns.into_iter().map(curve).chain([end]).collect())
+    let mut trace: Vec<Point> = turns.into_iter().map(curve).collect();
+    // Rounding can split a pause into two roots a hair apart. Such a pair is left out when it
+    // lies between the ends or when the steps show the curve never turns back (b² ≤ ac).
+    // A curve that never turns back also loses a lone root within a few rounding steps of an end.
+    let end_slack = 4.0 * f64::EPSILON * end.x.abs().max(end.y.abs());
+    let from_slack = 4.0 * f64::EPSILON * from.x.abs().max(from.y.abs());
+    let threshold = (length * 1e-9).min(tolerance / 2.0);
+    let forward = if s[s.len() - 1] < 0.0 { -1.0 } else { 1.0 };
+    let between = |p: Point| {
+        let past_end = (p - end).dot(along) * forward;
+        let before_from = (p - from).dot(along) * forward;
+        past_end <= tolerance / 2.0 && before_from >= -tolerance / 2.0
+    };
+    let turns_back = match el {
+        PathEl::CurveTo(p1, p2, p3) => {
+            // Each step along the line, with the size of the rounding error in it: the exact
+            // errors of the subtraction, the two products and their sum, taken with error-free
+            // transformations, so a step computed exactly carries none.
+            let two_sum = |x: f64, y: f64| {
+                let s = x + y;
+                let t = s - x;
+                (s, (x - (s - t)) + (y - t))
+            };
+            let step = |p: Point, q: Point| {
+                let (dx, ex) = two_sum(q.x, -p.x);
+                let (dy, ey) = two_sum(q.y, -p.y);
+                let (px, py) = (dx * along.x, dy * along.y);
+                let (s, es) = two_sum(px, py);
+                let error = dx.mul_add(along.x, -px) + dy.mul_add(along.y, -py) + es + ex * along.x + ey * along.y;
+                (s, error.abs() * (1.0 + 8.0 * f64::EPSILON))
+            };
+            let ((a, da), (b, db), (c, dc)) = (step(from, p1), step(p1, p2), step(p2, p3));
+            // Scaled by a power of two near the largest step, which loses no digits, so the
+            // squares neither overflow nor underflow. Two factors keep each one in range.
+            let e = a.abs().max(b.abs()).max(c.abs()).log2().round();
+            let e = if e.is_finite() { e as i32 } else { 0 };
+            let (f, g) = (2.0_f64.powi(-e / 2), 2.0_f64.powi(-e - -e / 2));
+            let (a, b, c) = (a * f * g, b * f * g, c * f * g);
+            let (da, db, dc) = (da * f * g, db * f * g, dc * f * g);
+            // b² - ac with fused multiply-adds, so products that round to the same value are
+            // still told apart. A curve counts as never turning back only when b² - ac lies below
+            // zero by more than the errors in the steps could make up. Steps computed exactly
+            // leave no such margin, and b² - ac = 0 is then a pause.
+            let ac = a * c;
+            let bound = (2.0 * b.abs() + db) * db + a.abs() * dc + c.abs() * da + da * dc;
+            b.mul_add(b, -ac) - a.mul_add(c, -ac) > -bound
+        }
+        PathEl::QuadTo(..) | PathEl::MoveTo(_) | PathEl::LineTo(_) | PathEl::ClosePath => true,
+    };
+    let paused = |trace: &[Point]| match trace[..] {
+        [p, q] => {
+            end != from && {
+                let apart = (p - q).dot(along).abs();
+                (!turns_back && apart <= threshold.max(end_slack).max(from_slack)) || (apart <= threshold && between(p) && between(q))
+            }
+        }
+        _ => false,
+    };
+    if paused(&trace) {
+        trace.clear();
+    }
+    if !turns_back {
+        trace.retain(|&p| {
+            let past_end = (p - end).dot(along) * forward;
+            let before_from = (p - from).dot(along) * forward;
+            !((past_end > 0.0 && past_end <= end_slack) || (before_from < 0.0 && before_from >= -from_slack))
+        });
+    }
+    // A point the curve passes through without turning back is not a turn.
+    let mut out: Vec<Point> = Vec::with_capacity(trace.len() + 1);
+    for (i, &p) in trace.iter().enumerate() {
+        let before = out.last().copied().unwrap_or(from);
+        let after = trace.get(i + 1).copied().unwrap_or(end);
+        let incoming = (p - before).dot(along);
+        let outgoing = (after - p).dot(along);
+        if (incoming < 0.0 && outgoing > 0.0) || (incoming > 0.0 && outgoing < 0.0) {
+            out.push(p);
+        }
+    }
+    out.push(end);
+    Some(out)
 }
 
 /// The share of the tolerance kurbo's flatten spends splitting a cubic into quadratics.
@@ -264,6 +356,9 @@ fn steps(val: f64, sqrt_tol: f64) -> f64 {
 
 /// kurbo's measure of how many moves a quadratic needs, from its map onto the parabola `y = x²`:
 /// 0 for a quadratic whose points lie on one line, however unevenly its parameter runs along it.
+///
+/// Adapted from `QuadBez::estimate_subdiv` in kurbo 0.13 (crate-private there), Copyright 2018 the
+/// Kurbo Authors, licensed under Apache-2.0 OR MIT (https://github.com/linebender/kurbo).
 fn subdivisions(q: QuadBez, sqrt_tol: f64) -> f64 {
     let d01 = q.p1 - q.p0;
     let d12 = q.p2 - q.p1;
@@ -287,7 +382,8 @@ fn subdivisions(q: QuadBez, sqrt_tol: f64) -> f64 {
     }
 }
 
-/// kurbo's approximation of the integral of `(1 + 4x²)^-¼`.
+/// kurbo's approximation of the integral of `(1 + 4x²)^-¼`, adapted from
+/// `approx_parabola_integral` in kurbo 0.13 under the same notice as [`subdivisions`].
 fn parabola_integral(x: f64) -> f64 {
     const D: f64 = 0.67;
     x / (1.0 - D + (D.powi(4) + 0.25 * x * x).sqrt().sqrt())

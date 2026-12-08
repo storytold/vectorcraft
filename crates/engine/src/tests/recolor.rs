@@ -1745,7 +1745,7 @@ fn global_adjust_refuses_params_of_the_wrong_form() {
 
 /// A placed `w` × `h` px image whose left half is `left` and right half `right` (RGBA), and its
 /// bounds on the page.
-fn halves_image(s: &mut Session, w: u32, h: u32, left: [u8; 4], right: [u8; 4]) -> (NodeId, vectorcraft_geom::Rect) {
+fn halves_image(s: &mut Session, w: u32, h: u32, left: [u8; 4], right: [u8; 4]) -> (NodeId, craft_geom::Rect) {
     let img = image::RgbaImage::from_fn(w, h, |x, _| image::Rgba(if x < w / 2 { left } else { right }));
     let mut png = Vec::new();
     {

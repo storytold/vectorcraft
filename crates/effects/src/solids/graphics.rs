@@ -26,11 +26,11 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol};
-use vectorcraft_geom::kurbo::{CubicBez, ParamCurve, PathEl, Shape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_three_d::{DepthPlane, FaceMap, Facet, PlanarFace};
 
 /// The effect parameter that holds the graphics.
@@ -392,7 +392,7 @@ fn map_path(path: &PathData, map: &FaceMap, affine: Option<Affine>, room: usize)
                 at = p;
             }
             PathEl::QuadTo(c, p) => {
-                cubic_to(&mut out, vectorcraft_geom::kurbo::QuadBez::new(at, c, p).raise(), map).ok_or(NotMapped::Behind)?;
+                cubic_to(&mut out, craft_geom::kurbo::QuadBez::new(at, c, p).raise(), map).ok_or(NotMapped::Behind)?;
                 at = p;
             }
             PathEl::CurveTo(c1, c2, p) => {
@@ -717,7 +717,7 @@ fn straight_pieces(path: &BezPath, points: &mut usize) -> Option<Vec<Vec<Point>>
                 if ![last, first, a, p].iter().all(near) {
                     return None;
                 }
-                vectorcraft_geom::kurbo::flatten([PathEl::MoveTo(last), *el], SURFACE_TOLERANCE, |cut| {
+                craft_geom::kurbo::flatten([PathEl::MoveTo(last), *el], SURFACE_TOLERANCE, |cut| {
                     if let PathEl::LineTo(q) = cut {
                         current.push(q);
                         *points += 1;
@@ -1002,8 +1002,8 @@ fn surface_piece<F: SurfaceFace>(
         };
         let mut group = clipped(&path, rule);
         if takes_seam(piece) {
-            let style = vectorcraft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(vectorcraft_geom::kurbo::Join::Round);
-            let band = vectorcraft_geom::kurbo::stroke(path.iter(), &style, &vectorcraft_geom::kurbo::StrokeOpts::default(), SURFACE_TOLERANCE);
+            let style = craft_geom::kurbo::Stroke::new(SURFACE_SEAM).with_join(craft_geom::kurbo::Join::Round);
+            let band = craft_geom::kurbo::stroke(path.iter(), &style, &craft_geom::kurbo::StrokeOpts::default(), SURFACE_TOLERANCE);
             group = Node::group(id, vec![Arc::new(group), Arc::new(clipped(&band, FillRule::NonZero))]);
         }
         group.opacity = piece.opacity;

@@ -168,8 +168,8 @@ fn half_arrows_barb_on_their_own_side() {
 
 #[test]
 fn custom_heads_draw_their_own_art_at_the_tip() {
+    use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::CustomArrowhead;
-    use vectorcraft_geom::{PathData, SubPath};
     // From the tip back 3 units, 2 to the right of the line and 1 to the left.
     let wedge = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(3.0, 2.0), Point::new(3.0, -1.0)], true));
     let kind = Arrowhead::Custom(std::sync::Arc::new(CustomArrowhead::new("Wedge".into(), wedge)));
