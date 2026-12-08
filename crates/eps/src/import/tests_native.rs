@@ -4033,6 +4033,35 @@ fn stroked_type_keeps_its_cap_join_and_miter_limit() {
 }
 
 #[test]
+fn stroked_type_keeps_its_stroke_overprint() {
+    // GUARDS: type the file strokes with Overprint Stroke on (key 60) came in knocking out. Four
+    // runs over "abcdefgh": "ab" stroked with key 60 true, "cd" stroked with it false, "ef"
+    // stroked without it, and "gh" with it but no stroke.
+    let doc = text_document(&[("abcdefgh\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    let run = |n: u32, own: &str| {
+        format!(
+            "<< /0 << /0 << /0 () /5 0 /6 << /0 0 /1 14.0 {own}/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> >> >> >> /1 {n} >>"
+        )
+    };
+    let one = run(9, "");
+    assert!(doc.contains(&one));
+    let stroke = "/54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /63 3.0 ";
+    let runs = [run(2, &format!("{stroke}/60 true ")), run(2, &format!("{stroke}/60 false ")), run(2, stroke), run(3, "/60 true ")];
+    let doc = doc.replacen(&one, &runs.join(" "), 1);
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let flags: String = texts[0]
+        .runs
+        .iter()
+        .flat_map(|r| r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, r.style.overprint_stroke)))
+        .map(|(c, on)| if on { c.to_ascii_uppercase() } else { c })
+        .collect();
+    assert_eq!(flags, "ABcdefgh");
+}
+
+#[test]
 fn type_painted_with_a_pattern_takes_it_from_the_art_style_its_paint_names() {
     // GUARDS: type filled or stroked with a pattern swatch came in black: the text document keeps
     // black as the paint's colour, and the pattern is in the art style that key 5 of the paint
