@@ -1234,6 +1234,7 @@ impl Clipboard {
             brushes,
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
+            units: src.units,
             nodes,
             ..Default::default()
         }
