@@ -1626,6 +1626,7 @@ fn settle_blank_stories(
             for (left_out, note) in [
                 (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
                 (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
+                (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
             ] {
                 if left_out && !notes.iter().any(|n| n == note) {
                     notes.push(note.into());
