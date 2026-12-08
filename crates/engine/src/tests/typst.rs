@@ -256,3 +256,21 @@ fn confined_automation_keeps_typst_out_of_folders_it_may_not_read() {
     assert!(r.is_err(), "{r:?}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn edit_and_info_take_an_unselected_objects_id() {
+    if !have_typst() {
+        return;
+    }
+    let mut s = session();
+    let id = id_of(&s.execute("type.typst.insert", &json!({"source": "a"})).unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    let info = s.execute("type.typst.info", &json!({"id": id})).unwrap();
+    assert_eq!(info["source"], "a");
+    let edited = s.execute("type.typst.edit", &json!({"id": id, "source": "b"})).unwrap();
+    let info = s.execute("type.typst.info", &json!({"id": id_of(&edited)})).unwrap();
+    assert_eq!(info["source"], "b");
+    // Without an id, nothing selected still names no object.
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.execute("type.typst.info", &json!({})).is_err());
+}

@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{id?: the Typst object (default: the selected one), source?, preamble?, fontSize?} typeset a Typst object again (what is not given stays as it was), keeping its centre, scale and rotation → {id, width, height}",
-            has_typst,
+            has_doc,
             edit
         ),
         cmd!(
@@ -61,14 +61,10 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{id?: the Typst object (default: the selected one)} → {id, source, preamble, fontSize}",
-            has_typst,
+            has_doc,
             info
         ),
     ]
-}
-
-fn has_typst(s: &Session) -> std::result::Result<(), String> {
-    target(s, &Value::Null, INFO).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// The Typst objects the selection is in: each selected object, or the nearest group around it
