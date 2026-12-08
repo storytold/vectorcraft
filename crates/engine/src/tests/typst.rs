@@ -1,9 +1,9 @@
 //! Type › Typst… (`type.typst.insert`, `type.typst.edit`, `type.typst.info`) with the `typst`
 //! program: each test is skipped when it isn't installed.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use craft_geom::Rect;
 
 use crate::*;
 

@@ -18,10 +18,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::typst::{MAX_TYPST_SOURCE, TypstSpec};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use craft_geom::{Affine, Point, Rect};
 
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_id, cmd, finite_numbers, has_doc};
 use crate::MAX_COORD;

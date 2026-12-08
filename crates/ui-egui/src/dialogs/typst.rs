@@ -42,7 +42,12 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         [id] => {
             let i = app.session.execute("type.typst.info", &json!({ "id": id.0 })).map_err(|e| e.to_string())?;
             let text = |k: &str| i[k].as_str().unwrap_or_default().to_string();
-            (Some(i["id"].clone()), text("source"), text("preamble"), i["fontSize"].as_f64().unwrap_or(vectorcraft_engine::cmd::typst::DEFAULT_FONT_SIZE))
+            (
+                Some(i["id"].clone()),
+                text("source"),
+                text("preamble"),
+                i["fontSize"].as_f64().unwrap_or(vectorcraft_engine::cmd::typst::DEFAULT_FONT_SIZE),
+            )
         }
         // Not a new object either: which one to edit is unclear.
         _ => return Err("select one Typst object".into()),
