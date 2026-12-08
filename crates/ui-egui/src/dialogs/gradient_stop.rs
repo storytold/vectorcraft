@@ -829,8 +829,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         });
     }
     for output in &filed.panels {
-        // PLAN: assumed `panels::color::apply_output(app, &ColorPanelOutput)` (color-w9's decision).
-        crate::panels::color::apply_output(app, output);
+        match &target {
+            Target::Point(_, point, index) => crate::panels::color::apply_point_output(app, *index, point.color, output),
+            Target::Stop(..) => crate::panels::color::apply_output(app, output),
+        }
     }
     if let Some(mode) = filed.mode {
         let target = crate::panels::color::target_now(app);
@@ -1766,6 +1768,86 @@ mod tests {
         let (p, _) = point(&app);
         assert_eq!((p.color.to_hex(), p.opacity, p.spread), ("#ff0000".to_string(), 0.4, 0.25));
         assert!(!is_open(&app));
+    }
+
+    #[test]
+    fn a_freeform_point_popover_recolors_the_point_across_mixed_fills() {
+        let mut app = app();
+        let first = app.session.active().unwrap().selection.objects[0];
+        let second = app.run("shape.rectangle", json!({"x": 210, "y": 100, "width": 80, "height": 90})).unwrap();
+        let second = NodeId(second["id"].as_u64().unwrap());
+        let ids = [first, second];
+        for (id, x, neighbor) in [(first, 100.0, "#ffdf90"), (second, 210.0, "#f08030")] {
+            let points = json!([
+                {"at": [x + 10.0, 112.0], "color": neighbor},
+                {"at": [x + 40.0, 145.0], "color": "#006633", "opacity": 0.7, "spread": 0.25},
+                {"at": [x + 70.0, 170.0], "color": "#663399"}
+            ]);
+            app.run("paint.setFill", json!({"id": id.0, "keepModel": true, "gradient": {"kind": "freeform", "freeform": {"points": points}}}))
+                .unwrap();
+        }
+        app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+        let index = 1;
+        app.run("paint.freeform.selectPoint", json!({"index": index})).unwrap();
+        let before = ids.map(|id| node_fill(&app, id));
+        assert_ne!(before[0], before[1], "the two gradients differ in color and placement");
+        assert!(matches!(crate::panels::color::target_now(&app), crate::panels::color::Target::Paint(None, None)));
+        let undo = app.session.active().unwrap().history.undo.len();
+        open_at(&mut app, index, opener());
+        assert!(is_open(&app));
+
+        let ctx = ctx(&app);
+        let dialogs = app.dialogs().unwrap();
+        let gesture = GestureId::new(1);
+        let pick = |hex| PickedColor::rgb(Srgba::from_hex(hex).unwrap());
+        let original = pick("#006633");
+        let output = |event| {
+            let mut event = Some(event);
+            let mut output = None;
+            ctx.run_ui(Default::default(), |ui| {
+                let Some(event) = event.take() else { return };
+                let mut state = ColorPanelState::default();
+                let mut panel = ColorPanel::new(Bind::bound(&mut state), [original.color; 2]).show(ui);
+                panel.edits.push((PanelTarget::Foreground, event));
+                output = Some(panel);
+            })
+            .textures_delta
+            .clear();
+            output.unwrap()
+        };
+        for (edit, color) in [
+            (EditEvent::update(gesture, pick("#ff0000")), Color::rgb8(255, 0, 0)),
+            (EditEvent::commit(gesture, Mixed::Same(original), pick("#0000ff")), Color::rgb8(0, 0, 255)),
+        ] {
+            let panel = output(edit);
+            dialogs.with(|host| {
+                host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)).unwrap().filed.panels.push(panel);
+            });
+            host::pump(&mut app, &ctx);
+            let expected = before.clone().map(|mut paint| {
+                let Paint::Gradient(gradient) = &mut paint else { panic!("the original fill must be a gradient") };
+                let mut freeform = gradient.freeform.clone().unwrap();
+                assert_eq!(freeform.points.len(), 3);
+                freeform.points[index].color = color;
+                gradient.set_freeform(freeform);
+                paint
+            });
+            assert_eq!(ids.map(|id| node_fill(&app, id)), expected, "only the same point's color changes on each gradient");
+            assert!(is_open(&app));
+            assert_eq!(app.session.selected_freeform_point(), Some(index));
+        }
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        host::pump(&mut app, &ctx);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), before);
+        assert_eq!(app.session.selected_freeform_point(), Some(index));
+        assert!(is_open(&app));
+
+        // The standalone Color panel's mixed target still sets whole fills.
+        dialogs.with(|host| host.cancel_by_id(&ctx, dialog_id(KIND)));
+        let edit = output(EditEvent::commit(GestureId::new(2), Mixed::Mixed, pick("#ff0000")));
+        crate::panels::color::apply_output(&mut app, &edit);
+        assert_eq!(ids.map(|id| node_fill(&app, id)), [Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(255, 0, 0))]);
     }
 
     fn point_sampling_panel() -> (crate::tests::panel_harness::Panel, NodeId, NodeId, usize) {
