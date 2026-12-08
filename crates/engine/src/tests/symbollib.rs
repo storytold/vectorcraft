@@ -3,7 +3,7 @@
 //! patterns and Symbol Options along, one undo step, deduped, renamed on a clash, placed), other
 //! documents' symbols, and files that can't be read.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use vectorcraft_doc::{NodeId, NodeKind, SymbolRegistration};
 
 use crate::*;

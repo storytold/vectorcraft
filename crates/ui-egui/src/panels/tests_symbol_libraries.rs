@@ -3,15 +3,15 @@
 //! open libraries, Save Symbols writes User Defined libraries that reopen, and Other Library… turns
 //! down files it can't read.
 
-use egui::{Event, Modifiers, Pos2, Rect, vec2};
+use egui::{vec2, Event, Modifiers, Pos2, Rect};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
 use super::library_panel::tests::{click, confirm_save, context, menu_library_ids};
-use super::library_panel::{self, LibraryKind, LibraryPanel, last_open};
+use super::library_panel::{self, last_open, LibraryKind, LibraryPanel};
 use super::symbols::SymbolLibraries;
-use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
+use crate::VectorcraftApp;
 
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
