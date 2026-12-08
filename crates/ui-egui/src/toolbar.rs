@@ -552,7 +552,10 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
 /// on Path tools' are their Tool Options, as are the Line Segment, Arc, Rectangular Grid and Polar Grid tools'
 /// ([`crate::dialogs::shapes::open_options`]), the Circle tool's ([`crate::dialogs::circle_options::open`]) and the
 /// Curvature Circle tool's ([`crate::dialogs::curvature_circle_options::open`]). The Type on a Path and Vertical Type on a Path
-/// tools' are Type on a Path Options for the selected type on a path.
+/// tools' are Type on a Path Options for the selected type on a path. Of the add-ons' tools, the
+/// Anchor Eraser Brush, Extend Path and Tangent Circle tools' are their options dialogs; the Corner
+/// and Shared Edge Merge tools' are the Anchor Inspector, the Parametric Shape tool's the
+/// Parametric Shape panel and the Smart Pen tool's the Smart Pen panel.
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
     match tool {
         "dimension" => crate::dialogs::dimension::open(app),
@@ -627,6 +630,14 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         // The add-ons' tools.
         _ if crate::addons::pathtools::has_options(tool) => crate::addons::pathtools::open_options(app, tool),
+        // The add-on tools whose options are in a panel: the Corner and Shared Edge Merge tools' in
+        // the Anchor Inspector, the Parametric Shape tool's in the Parametric Shape panel and the
+        // Smart Pen tool's in the Smart Pen panel, the panels their menu items show.
+        vectorcraft_tools::addons::corner_tool::ID | vectorcraft_tools::addons::shared_edge::ID => {
+            crate::panel_docking::reveal_panel(app, crate::addons::pathtools::ID)
+        }
+        vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
+        vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),
         _ => Err(format!("the {tool} tool has no options")),
     }
