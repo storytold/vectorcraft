@@ -5073,6 +5073,39 @@ fn an_unstroked_run_with_a_stroke_style_loses_nothing() {
     }
 }
 
+/// Overprint Stroke on type comes back from the editing data alone, run by run: on for a stroked
+/// run that overprints, off for a stroked run that knocks out. A run without a stroke draws no
+/// stroke to overprint, so its flag is not written and nothing is reported as left out.
+#[test]
+fn type_keeps_stroke_overprint_in_the_ai_editing_copy() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let stroked = CharStyle { stroke: solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), stroke_width: 2.0, ..style(24.0, Color::BLACK) };
+    let mut doc = Document::new(300.0, 200.0);
+    let layer = doc.layers[0].id;
+    let mut text = TextObject::point(craft_geom::Point::new(20.0, 60.0), "", stroked.clone());
+    text.runs = vec![
+        TextRun::new("A", CharStyle { overprint_stroke: true, ..stroked.clone() }),
+        TextRun::new("B", stroked),
+        TextRun::new("C", CharStyle { overprint_stroke: true, ..style(24.0, Color::BLACK) }),
+    ];
+    let node = text_node(&mut doc, text);
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let mut nodes = vec![];
+    paths(&read_back(&doc).layers, &mut nodes);
+    let flags: Vec<(char, bool, bool)> = nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Text(t) => Some(t),
+            _ => None,
+        })
+        .flat_map(|t| t.runs.iter().flat_map(|r| r.text.chars().map(|c| (c, r.style.has_stroke(), r.style.overprint_stroke))))
+        .collect();
+    assert_eq!(flags, [('A', true, true), ('B', true, false), ('C', false, false)]);
+}
+
 /// The text document has no Korean Line Break Anywhere: a paragraph with it on and Hangul in it
 /// is reported as left out, and comes back off; with it off, or with no Hangul, nothing is
 /// reported.

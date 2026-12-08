@@ -616,6 +616,8 @@ struct Style {
     stroke_join: LineJoin,
     /// Key 64, the stroke's miter limit (a multiple of the stroke weight).
     stroke_miter_limit: f64,
+    /// Key 60 true: the stroke overprints (Overprint Stroke).
+    overprint_stroke: bool,
     /// Key 12, the case: 1 Small Caps, 2 All Caps.
     caps: u8,
     /// Key 35 at 3: Tate-chu-yoko, the characters set across the column as one block.
@@ -1113,6 +1115,7 @@ impl Texts {
                 _ => LineJoin::Miter,
             },
             stroke_miter_limit: num("64").filter(|v| v.is_finite() && *v >= 1.0).map_or(10.0, |v| v.min(500.0)),
+            overprint_stroke: matches!(pick("60"), Some(Val::Bool(true))),
             caps: num("12").filter(|v| *v == 1.0 || *v == 2.0).map_or(0, |v| v as u8),
             tate_chu_yoko: num("35") == Some(3.0),
             standard_vertical_roman: num("35") == Some(1.0),
@@ -1779,6 +1782,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         stroke_cap,
         stroke_join,
         stroke_miter_limit,
+        overprint_stroke: s.stroke.is_some() && s.overprint_stroke,
         all_caps: s.caps == 2,
         // At the default Small Caps size of Document Setup: the file's own isn't read.
         small_caps: (s.caps == 1).then(|| vectorcraft_doc::DocSetup::default().small_caps_size),
@@ -2837,6 +2841,7 @@ mod tests {
                     stroke_cap: LineCap::Butt,
                     stroke_join: LineJoin::Miter,
                     stroke_miter_limit: 10.0,
+                    overprint_stroke: false,
                     caps: 0,
                     tate_chu_yoko: false,
                     standard_vertical_roman: false,

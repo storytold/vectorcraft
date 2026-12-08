@@ -494,6 +494,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             stroke_cap: if stroked { s.stroke_cap } else { CharStyle::default().stroke_cap },
             stroke_join: if stroked { s.stroke_join } else { CharStyle::default().stroke_join },
             stroke_miter_limit: if stroked { miter_limit(s.stroke_miter_limit) } else { CharStyle::default().stroke_miter_limit },
+            overprint_stroke: stroked && s.overprint_stroke,
             all_caps: s.all_caps,
             small_caps: s.small_caps.filter(|v| *v == default_small_caps),
             tate_chu_yoko: s.tate_chu_yoko,
@@ -506,7 +507,8 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
     };
     let mut run_lost = |s: &CharStyle| {
         let stroked = !s.stroke.is_none();
-        // Without a stroke, its weight, cap, join and miter limit draw nothing: nothing is lost.
+        // Without a stroke, its weight, cap, join, miter limit and overprint draw nothing: nothing
+        // is lost.
         let unstroked = CharStyle::default();
         let s = if stroked {
             s.clone()
@@ -516,6 +518,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
                 stroke_cap: unstroked.stroke_cap,
                 stroke_join: unstroked.stroke_join,
                 stroke_miter_limit: unstroked.stroke_miter_limit,
+                overprint_stroke: unstroked.overprint_stroke,
                 ..s.clone()
             }
         };
@@ -988,6 +991,10 @@ impl TextDoc {
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {
+            // Overprint Stroke, as the reader reads key 60.
+            if st.overprint_stroke {
+                d.push((60, V::Bool(true)));
+            }
             d.extend([
                 (61, V::Int(cap_code(st.stroke_cap))),
                 (62, V::Int(join_code(st.stroke_join))),
