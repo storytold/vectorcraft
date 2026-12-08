@@ -51,7 +51,7 @@ mod tests;
 pub use collect::{Design, collect, ignored_appearance};
 pub use craft_plotter::gpgl::silhouette::Generation;
 pub use layout::{Layout, Origin};
-pub use machines::{MACHINES, Machine, Tool, machine};
+pub use machines::{MACHINES, Machine, ROLAND_USB_VENDOR, Tool, machine};
 pub use marks::{MarkSystem, Marks};
 pub use order::order;
 
@@ -210,16 +210,30 @@ pub enum Language {
     Gpgl,
     /// The GP-GL dialect of Silhouette cutters, 0.05 mm steps, with its setup preamble.
     Silhouette(Generation),
+    /// CAMM-GL III for Roland's GX cutters (`IN`, `PA`, `PU`, `PD`, `!PG`), 40 units to the
+    /// millimeter, y up, one command per CR LF line.
+    Camm(Camm),
+}
+
+/// The Roland GX cutters a CAMM-GL III program is framed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Camm {
+    /// The GX-24.
+    Gx24,
+    /// The GX-300, GX-400, GX-500 and GX-640: the program starts with 64 semicolons.
+    GxPro,
 }
 
 impl Language {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Hpgl,
         Self::Dmpl,
         Self::Gpgl,
         Self::Silhouette(Generation::Legacy),
         Self::Silhouette(Generation::Cameo3),
         Self::Silhouette(Generation::Cameo4),
+        Self::Camm(Camm::Gx24),
+        Self::Camm(Camm::GxPro),
     ];
 
     /// The `language` param value.
@@ -231,6 +245,8 @@ impl Language {
             Self::Silhouette(Generation::Legacy) => "silhouetteLegacy",
             Self::Silhouette(Generation::Cameo3) => "silhouetteCameo3",
             Self::Silhouette(Generation::Cameo4) => "silhouetteCameo4",
+            Self::Camm(Camm::Gx24) => "cammGx24",
+            Self::Camm(Camm::GxPro) => "cammGxPro",
         }
     }
 
@@ -248,13 +264,15 @@ impl Language {
             Self::Silhouette(Generation::Legacy) => "GP-GL, Silhouette",
             Self::Silhouette(Generation::Cameo3) => "GP-GL, Silhouette CAMEO 3",
             Self::Silhouette(Generation::Cameo4) => "GP-GL, Silhouette CAMEO 4 and later",
+            Self::Camm(Camm::Gx24) => "CAMM-GL III, Roland GX-24",
+            Self::Camm(Camm::GxPro) => "CAMM-GL III, Roland GX-300 to GX-640",
         }
     }
 
     /// The file extension a program in this language is saved with.
     pub fn extension(self) -> &'static str {
         match self {
-            Self::Hpgl => "plt",
+            Self::Hpgl | Self::Camm(_) => "plt",
             Self::Dmpl => "dmpl",
             Self::Gpgl | Self::Silhouette(_) => "gpgl",
         }
@@ -268,7 +286,7 @@ impl Language {
     /// The program's coordinate steps to the millimeter.
     fn units_per_mm(self) -> f64 {
         match self {
-            Self::Hpgl => craft_plotter::hpgl::UNITS_PER_MM,
+            Self::Hpgl | Self::Camm(_) => craft_plotter::hpgl::UNITS_PER_MM,
             Self::Dmpl => craft_plotter::dmpl::UNITS_PER_MM,
             Self::Gpgl => craft_plotter::gpgl::UNITS_PER_MM,
             Self::Silhouette(_) => silhouette::SU_PER_MM,
@@ -340,12 +358,14 @@ impl Plan {
     /// [`encode`] measures `y` up from; GP-GL's, and the Silhouette dialect's, is the media's
     /// top-left corner, less the job's origin offsets, which craft-plotter adds to every point. In a
     /// print-and-cut job the Silhouette dialect's origin is the first registration mark, which the
-    /// machine measures from once it has found the marks.
+    /// machine measures from once it has found the marks. CAMM-GL III's origin is the point on the
+    /// media's left edge level with the lowest point the cut reaches.
     pub fn opening_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let first = *self.toolpaths.iter().find_map(|p| p.first())?;
         let job = &self.job;
         let origin = match language {
             Language::Hpgl | Language::Dmpl => (0.0, self.y_up_bottom_mm()),
+            Language::Camm(_) => (0.0, self.bounds_mm[3]),
             Language::Gpgl | Language::Silhouette(_) => (-job.origin_right_mm, -job.origin_down_mm),
         };
         Some([origin, first])
@@ -353,15 +373,15 @@ impl Plan {
 
     /// The head-up move `language` ends the job with, media mm: DMPL returns the head to its
     /// bottom-left origin, and GP-GL and the Silhouette dialect park the head below the cut at the
-    /// media's left edge, as craft-plotter writes them. HP-GL lifts the head where the last path
-    /// ends, so it has none.
+    /// media's left edge, as craft-plotter writes them. HP-GL and CAMM-GL III lift the head where
+    /// the last path ends, so they have none.
     pub fn closing_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let end = *self.toolpaths.iter().rev().find_map(|p| p.last())?;
         let job = &self.job;
         // craft-plotter adds the job's origin offsets to every media point, and parks at `right` 0
         // and the box's bottom plus the offset and the end feed, which GP-GL keeps from going negative.
         let end_feed_mm = match language {
-            Language::Hpgl => return None,
+            Language::Hpgl | Language::Camm(_) => return None,
             Language::Dmpl => return Some([end, (0.0, self.y_up_bottom_mm())]),
             Language::Gpgl => job.end_feed_mm.max(0.0),
             Language::Silhouette(_) => job.end_feed_mm,
@@ -553,6 +573,7 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     check_rounded(plan)?;
     match plan.language {
         Language::Hpgl => hpgl(plan),
+        Language::Camm(camm) => Ok((camm_gl3(plan, camm), Vec::new())),
         Language::Dmpl => {
             // DMPL measures `x` from the media's left edge, as HP-GL does: the job's offset across is
             // not written.
@@ -632,7 +653,7 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
     let (right, down) = match plan.language {
-        Language::Hpgl | Language::Dmpl => (0.0, 0.0),
+        Language::Hpgl | Language::Dmpl | Language::Camm(_) => (0.0, 0.0),
         Language::Gpgl | Language::Silhouette(_) => (plan.job.origin_right_mm, plan.job.origin_down_mm),
     };
     let [x0, y0, x1, y1] = plan.bounds_mm;
@@ -646,6 +667,8 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
             Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
             None => (y0, y1),
         },
+        // CAMM-GL III always measures up from the cut's own bottom edge.
+        Language::Camm(_) => (y1 - q(y1 - y0), y1),
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
     let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm());
@@ -677,6 +700,34 @@ fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
     });
     let warnings = if past_classic_range { vec![PAST_CLASSIC_RANGE.to_string()] } else { Vec::new() };
     Ok((program, warnings))
+}
+
+/// The plan's toolpaths as CAMM-GL III for a Roland GX cutter: `IN;` and `PA;`, then `PUx,y;` to
+/// each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each command on
+/// its own CR LF line, 40 units to the millimeter. A program for the GX-300 to GX-640 starts with
+/// 64 semicolons. `x` is measured from the media's left edge and `y` up from the lowest point the
+/// cut reaches, so the cut starts at the origin set on the machine. No speed, force or blade offset
+/// is written: they are set on the machine's panel.
+fn camm_gl3(plan: &Plan, camm: Camm) -> Program {
+    use craft_plotter::{Command, Framing};
+    // Framing::Newline ends each command with LF; the CR makes each line end in CR LF.
+    let line = |command: String| Command::Raw(format!("{command}\r"));
+    let bottom = plan.bounds_mm[3];
+    let unit = |mm: f64| (mm * craft_plotter::hpgl::UNITS_PER_MM).round() as i64;
+    let at = |&(x, y): &(f64, f64)| format!("{},{}", unit(x), unit(bottom - y));
+    let start = match camm {
+        Camm::Gx24 => "IN;".to_string(),
+        Camm::GxPro => format!("{}IN;", ";".repeat(64)),
+    };
+    let mut commands = vec![line(start), line("PA;".into())];
+    for path in &plan.toolpaths {
+        let Some((first, rest)) = path.split_first() else { continue };
+        commands.push(line(format!("PU{};", at(first))));
+        commands.extend(rest.iter().map(|p| line(format!("PD{};", at(p)))));
+    }
+    commands.push(line("PU;".into()));
+    commands.push(line("!PG;".into()));
+    Program { commands, framing: Framing::Newline, ..Program::default() }
 }
 
 fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
