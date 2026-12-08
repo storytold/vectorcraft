@@ -47,6 +47,7 @@ impl Serialize for Node {
             is_default(&self.bbox_angle),
             e.perspective.is_none(),
             e.dimension.is_none(),
+            e.connector.is_none(),
             e.flare.is_none(),
             e.intertwine.is_none(),
             e.intertwine_tiers.is_empty(),
@@ -100,6 +101,7 @@ impl Serialize for Node {
         field!("bbox_angle", &self.bbox_angle);
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
+        field!("connector", &e.connector);
         field!("flare", &e.flare);
         field!("intertwine", &e.intertwine);
         field!("intertwine_tiers", &e.intertwine_tiers);
@@ -242,6 +244,8 @@ pub(super) struct NodeWire {
     perspective: Option<Box<crate::PerspectiveAttachment>>,
     #[serde(default)]
     dimension: Option<Box<crate::dimension::Dimension>>,
+    #[serde(default)]
+    connector: Option<crate::connector::Connector>,
     #[serde(default)]
     flare: Option<Box<crate::flare::FlareSpec>>,
     #[serde(default)]
@@ -493,6 +497,7 @@ impl From<NodeWire> for Node {
             slice: w.slice,
             perspective: w.perspective,
             dimension: w.dimension,
+            connector: w.connector,
             flare: w.flare,
             intertwine: w.intertwine,
             intertwine_tiers: w.intertwine_tiers,

@@ -19,6 +19,7 @@ pub mod corners;
 pub mod decode;
 pub mod depth;
 pub mod dimension;
+pub mod connector;
 pub mod flare;
 pub mod generated;
 pub mod graph;
@@ -384,6 +385,9 @@ pub struct Document {
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dimensions: bool,
+    /// Some object is a connector. Ordinary edits skip connector refresh while this is false.
+    #[serde(skip)]
+    pub connectors: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,

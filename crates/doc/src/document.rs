@@ -74,6 +74,7 @@ impl Document {
             puppet,
             new_art,
             dimensions,
+            connectors,
             retired_artboard_id: _,
             opened_artboard: _,
             units_from_file: _,
@@ -151,6 +152,7 @@ impl Document {
             }
             && *new_art == other.new_art
             && *dimensions == other.dimensions
+            && *connectors == other.connectors
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -262,6 +264,7 @@ impl Document {
             puppet: None,
             new_art: Default::default(),
             dimensions: false,
+            connectors: false,
             retired_artboard_id: Default::default(),
             opened_artboard: None,
             units_from_file: false,
@@ -602,13 +605,18 @@ impl Document {
         fn holds_dimension(n: &Node) -> bool {
             n.extras().dimension.is_some() || n.children().into_iter().flatten().any(|c| holds_dimension(c))
         }
+        fn holds_connector(n: &Node) -> bool {
+            n.extras().connector.is_some() || n.children().into_iter().flatten().any(|c| holds_connector(c))
+        }
         let id = node.id;
         self.check_ruler_guide_place(&node, parent)?;
         let dimension = !self.dimensions && holds_dimension(&node);
+        let connector = !self.connectors && holds_connector(&node);
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &node);
         ch.insert(i, Arc::new(node));
         self.dimensions |= dimension;
+        self.connectors |= connector;
         Ok(id)
     }
 

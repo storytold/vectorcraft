@@ -1,0 +1,146 @@
+use craft_geom::{PathData, Point, Vec2};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::connector::{Binding, Connector, Route};
+use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId};
+
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
+
+const CREATE: &str = "connector.create";
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            "connector.create",
+            "Smart Connector",
+            ["Object"],
+            None,
+            "{start: [x, y] | {object, port}, end: [x, y] | {object, port}, route?: straight|curved|elbow, arrow?: bool} draws a connector between free points or ports (top, right, bottom, left, center) on editable shapes and symbols. The path follows the bound objects until an endpoint is moved directly or its object is removed → {id}",
+            has_doc,
+            create
+        ),
+        cmd!(
+            query "connector.get",
+            "Smart Connector Info",
+            [],
+            None,
+            "{id} reports a connector's route, endpoints and attached ports → {id, route, start, end, points}",
+            has_doc,
+            get
+        ),
+    ]
+}
+
+fn ends(path: &PathData) -> Option<[Point; 2]> {
+    let [part] = path.subpaths.as_slice() else { return None };
+    if part.closed || part.anchors.len() < 2 {
+        return None;
+    }
+    Some([part.anchors.first()?.p, part.anchors.last()?.p])
+}
+
+fn endpoint(doc: &Document, p: &Value, key: &str) -> Result<(Option<Binding>, Point, Vec2)> {
+    let value = p.get(key).ok_or_else(|| bad(CREATE, format!("Missing `{key}` endpoint")))?;
+    if let Some(coords) = value.as_array() {
+        let [x, y] = coords.as_slice() else { return Err(bad(CREATE, "A free endpoint takes two coordinates")) };
+        let point = x.as_f64().zip(y.as_f64()).map(|(x, y)| Point::new(x, y)).filter(|p| p.is_finite());
+        return point.map(|point| (None, point, Vec2::ZERO)).ok_or_else(|| bad(CREATE, "Endpoint coordinates must be finite numbers"));
+    }
+    let bind: Binding = serde_json::from_value(value.clone()).map_err(|e| bad(CREATE, format!("Invalid `{key}` endpoint: {e}")))?;
+    if !doc.is_editable(bind.object) {
+        return Err(bad(CREATE, "An endpoint needs an editable shape or symbol"));
+    }
+    let (point, direction) = bind.resolve(doc, &doc.symbol_boxes()).ok_or_else(|| bad(CREATE, "The selected artwork has no connector ports"))?;
+    Ok((Some(bind), point, direction))
+}
+
+fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    let st = s.doc()?;
+    let (start, a, a_dir) = endpoint(&st.doc, p, "start")?;
+    let (end, b, b_dir) = endpoint(&st.doc, p, "end")?;
+    if a == b {
+        return Err(bad(CREATE, "The endpoints must be at different positions"));
+    }
+    let route = match p.get("route") {
+        Some(route) => serde_json::from_value(route.clone()).map_err(|_| bad(CREATE, "Route must be straight, curved or elbow"))?,
+        None => Route::Straight,
+    };
+    let parent = st.target_parent_for_path()?;
+    let stroke = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
+    let mut appearance = Appearance::basic(Paint::None, stroke, s.paint.stroke_width.max(1.0));
+    if switch_or(p, "arrow", false, CREATE)?
+        && let Some(stroke) = appearance.stroke_mut()
+    {
+        stroke.end_arrow = Some(Arrowhead::Triangle);
+    }
+    let id = s.edit("Smart Connector", |doc, selection| {
+        let id = doc.alloc_id();
+        let mut node = Node::path(id, route.path(a, b, a_dir, b_dir), appearance);
+        node.extras_mut().connector = Some(Connector { route, start, end });
+        doc.insert(parent, usize::MAX, node)?;
+        selection.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({"id": id}))
+}
+
+fn get(s: &mut Session, p: &Value) -> Result<Value> {
+    const GET: &str = "connector.get";
+    let id = p.get("id").and_then(Value::as_u64).map(NodeId).ok_or_else(|| bad(GET, "Missing connector id"))?;
+    let node = s.doc()?.doc.node(id).ok_or_else(|| bad(GET, "Unknown connector"))?;
+    let c = node.extras().connector.ok_or_else(|| bad(GET, "The object is not a smart connector"))?;
+    let points = node.path_data().and_then(ends).ok_or_else(|| bad(GET, "The connector has no endpoints"))?.map(|p| [p.x, p.y]);
+    Ok(json!({"id":id,"route":c.route,"start":c.start,"end":c.end,"points":points}))
+}
+
+/// Keep updates in the same history step as the edit that moved a bound object. An ordinary
+/// anchor edit can detach one end; unrelated edits leave the connector's geometry alone.
+pub(crate) fn refresh(before: &Document, doc: &mut Document) {
+    if !doc.connectors {
+        return;
+    }
+    let mut pending = Vec::new();
+    let mut any = false;
+    let boxes = doc.symbol_boxes();
+    doc.walk(|node| {
+        let Some(mut connector) = node.extras().connector else { return };
+        let Some(path) = node.path_data() else {
+            pending.push((node.id, None));
+            return;
+        };
+        let Some([a, b]) = ends(path) else {
+            pending.push((node.id, None));
+            return;
+        };
+        any = true;
+        if let Some([old_a, old_b]) = before.node(node.id).and_then(Node::path_data).and_then(ends) {
+            if a != old_a {
+                connector.start = None;
+            }
+            if b != old_b {
+                connector.end = None;
+            }
+        }
+        let start = connector.start.and_then(|b| b.resolve(doc, &boxes));
+        let end = connector.end.and_then(|b| b.resolve(doc, &boxes));
+        connector.start = connector.start.filter(|_| start.is_some());
+        connector.end = connector.end.filter(|_| end.is_some());
+        let (new_a, a_dir) = start.unwrap_or((a, Vec2::ZERO));
+        let (new_b, b_dir) = end.unwrap_or((b, Vec2::ZERO));
+        let route = (start.is_some() || end.is_some()).then(|| connector.route.path(new_a, new_b, a_dir, b_dir));
+        if node.extras().connector != Some(connector) || route.as_ref().is_some_and(|p| p != path) {
+            pending.push((node.id, Some((connector, route))));
+        }
+    });
+    drop(boxes);
+    doc.connectors = any;
+    for (id, edit) in pending {
+        let Some(node) = doc.node_mut(id) else { continue };
+        node.extras_mut().connector = edit.as_ref().map(|(c, _)| *c);
+        if let Some((_, Some(new))) = edit
+            && let Some(path) = node.path_data_mut()
+        {
+            *path = new;
+        }
+    }
+}
