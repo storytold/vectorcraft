@@ -4,9 +4,9 @@
 //! their options, slices outside the canvas, damaged or unknown slice data, placing scaled and
 //! moved in one undo step, linked files, and `document.psdInfo`'s count.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{SliceKind, SliceOptions};
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 

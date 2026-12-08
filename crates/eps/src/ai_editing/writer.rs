@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
 use vectorcraft_effects::stroke;
-use vectorcraft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
 use vectorcraft_pathops::BoolOp;
 
 use crate::ai_ops::{self, unit};
@@ -45,8 +45,8 @@ pub(super) use images::PAYLOAD;
 pub(super) use images::{IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
 #[cfg(test)]
 pub(super) use paints::{
-    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, SCANNED_DEFINITIONS, STOP_LINKS,
-    SWATCH_PLACEMENT, free_gradient_name,
+    GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
+    SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
@@ -337,7 +337,7 @@ pub(super) struct Writer<'a> {
     whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
-    shown: Vec<vectorcraft_geom::BezPath>,
+    shown: Vec<craft_geom::BezPath>,
     /// The copy of an image that the last [`Self::image`] wrote as a window, when it did.
     windowed: Option<images::Windowed>,
     /// Writing a graph's art with its records ([`Self::graph_records`]): a graph inside it is written
@@ -381,7 +381,7 @@ impl<'a> Writer<'a> {
             styled_copy: false,
             typed: false,
             bound: vec![],
-            texts: texts::TextDoc::default(),
+            texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
@@ -1960,7 +1960,7 @@ impl<'a> Writer<'a> {
 }
 
 /// `n`'s geometric bounds, when they are finite.
-fn finite_bounds(n: &Node) -> Option<vectorcraft_geom::Rect> {
+fn finite_bounds(n: &Node) -> Option<craft_geom::Rect> {
     n.geometric_bounds().filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
 }
 

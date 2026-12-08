@@ -2,8 +2,9 @@
 //! gate workflow): which workspace crates each shard tests, and the checks that keep the split
 //! complete.
 //!
-//! In CI the gate's `build` job builds every shard's tests once and writes one nextest archive per
-//! shard (`cargo xtask ci archive`), and each shard runs its tests from its archive. Without an archive a shard builds and runs the tests of its own crates and what they
+//! In CI the gate's `build` job builds every shard's tests with one cargo command and writes one
+//! nextest archive per shard (`cargo xtask ci archive`), and each shard runs its tests from its
+//! archive. Without an archive a shard builds and runs the tests of its own crates and what they
 //! depend on. The `cargo xtask ci` steps that are not tests run in the gate's `lint` leg
 //! (`cargo xtask ci checks`). [`GROUPS`] names the crates of the first shards; every other
 //! workspace member goes to the [`Group::Rest`] shard, so a new crate is tested without a change
@@ -91,7 +92,7 @@ impl Split {
 }
 
 /// vectorcraft-ui-egui's tests, on two shards. The pinned tests took 18 to 44 s each in CI
-/// run 46267439238.
+/// run 46267439238; the last five of part 2 took 13 to 22 s each on part 1 in CI run 47726053201.
 pub static UI_EGUI: Split = Split {
     crates: &["vectorcraft-ui-egui"],
     pinned: &[
@@ -104,18 +105,35 @@ pub static UI_EGUI: Split = Split {
         &[
             "palette::tests::the_palette_leaves_out_the_commands_a_pick_cannot_run",
             "chrome::tests::the_control_bar_leaves_members_out_in_its_priority_order",
+            "dialogs::tests::menu_dialog_params_text_lists_every_command_whose_dialog_it_opens",
+            "canvas::tests::a_pan_over_art_the_frame_size_decides_renders_whole",
+            "tests::dialog_layout::dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach",
+            "dock::tests::an_empty_state_that_fits_its_group_does_not_scroll",
+            "dialogs::justification::tests::justification_minimum_input_updates_validation_and_paragraphs",
         ],
     ],
 };
 
 /// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
 /// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
-/// writes a shard's archive with the run's package and target selection.
+/// writes a shard's archive with the run's [`filterset`].
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
     Group::Targets(&[(Targets::All, &["vectorcraft-engine"])]),
-    Group::Targets(&[(Targets::All, &["vectorcraft", "vectorcraft-web", "vectorcraft-cli", "vectorcraft-mcp", "xtask"])]),
+    Group::Targets(&[(
+        Targets::All,
+        &[
+            "vectorcraft",
+            "vectorcraft-web",
+            "vectorcraft-cli",
+            "vectorcraft-mcp",
+            "xtask",
+            "vectorcraft-eps",
+            "vectorcraft-render",
+            "vectorcraft-three-d",
+        ],
+    )]),
     Group::Rest,
 ];
 
@@ -401,6 +419,17 @@ fn tree(select: &[String]) -> Result<String, String> {
 /// `-p <id>` for each crate.
 pub fn select(crates: &[Member]) -> Vec<String> {
     crates.iter().flat_map(|m| ["-p".to_owned(), m.id.clone()]).collect()
+}
+
+/// The nextest filterset that keeps the test binaries of `r`: its targets of its crates. The kind
+/// `test` is an integration test; a library's or binary's tests have the kind of that target.
+pub fn filterset(r: &Run) -> String {
+    let packages = r.crates.iter().map(|m| format!("package(={})", m.name)).collect::<Vec<_>>().join(" | ");
+    match r.targets {
+        Targets::All => format!("({packages})"),
+        Targets::Units => format!("({packages}) & !kind(test)"),
+        Targets::Integration => format!("({packages}) & kind(test)"),
+    }
 }
 
 /// The package names of `crates`, for messages.
@@ -725,7 +754,7 @@ mod tests {
         let ws = members(&crate::metadata().unwrap()).unwrap();
         let doctests = |name: &str| ws.iter().find(|m| m.name == name).map(|m| m.doctests);
         assert_eq!(doctests("vectorcraft-thumbnail-handler"), Some(false));
-        assert_eq!(doctests("vectorcraft-geom"), Some(true));
+        assert_eq!(doctests("vectorcraft-color"), Some(true));
         assert_eq!(doctests("vectorcraft-cli"), Some(true));
     }
 

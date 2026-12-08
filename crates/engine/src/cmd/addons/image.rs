@@ -15,11 +15,11 @@ pub(crate) use mask::refresh as refresh_color_masks;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
+use craft_geom::Affine;
 use image::{ImageBuffer, Rgba};
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::{ImageBlob, ImageObject, NodeId, NodeKind};
-use vectorcraft_geom::Affine;
 
 use super::super::fileio::{MAX_RASTER_ALLOC, ppi};
 use super::super::menucmds::has_image;

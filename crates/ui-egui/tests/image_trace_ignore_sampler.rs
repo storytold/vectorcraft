@@ -4,11 +4,11 @@
 
 use std::time::{Duration, Instant};
 
+use craft_geom::Point;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 use vectorcraft_ui_egui::{CacheKey, VectorcraftApp, canvas, trace_runs};
 

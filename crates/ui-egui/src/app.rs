@@ -153,6 +153,7 @@ impl VectorcraftApp {
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
+                rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
                 selection_marks: None,
@@ -484,6 +485,13 @@ impl VectorcraftApp {
         prefs_dialog::draft_language(self).unwrap_or_else(|| i18n::Lang::from_pref(&self.session.prefs.interface_language))
     }
 
+    /// The direction the UI is laid out in: User Interface › Direction (the Preferences window's choice while it is
+    /// open), where `language` takes the direction of [`Self::ui_language`].
+    pub fn ui_direction(&self) -> craft::i18n::Direction {
+        let choice = prefs_dialog::draft_direction(self);
+        interface_direction(choice.as_deref().unwrap_or(&self.session.prefs.ui_direction), self.ui_language())
+    }
+
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
@@ -526,10 +534,10 @@ impl VectorcraftApp {
                 crate::ui_fonts::follow_language(ctx, lang);
             }
         }
-        let dir = craft::i18n::direction(lang.code());
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(dir);
+        // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
+        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -582,10 +590,6 @@ impl VectorcraftApp {
         }
         let lang = self.ui_language();
         i18n::set_current(lang);
-        let rtl = craft::i18n::direction(lang.code()) == craft::i18n::Direction::Rtl;
-        if ctx.global_style().right_to_left != rtl {
-            ctx.all_styles_mut(|s| s.right_to_left = rtl);
-        }
         // The engine gives new type the Japanese defaults while the UI is in Japanese.
         if self.session.ui_language.as_deref() != Some(lang.code()) {
             self.session.ui_language = Some(lang.code().to_string());
@@ -940,6 +944,16 @@ impl VectorcraftApp {
 /// Use the same supported scale for the interface and the canvas. Invalid saved values fall back to 100%.
 fn applied_ui_scaling(saved: f64) -> f32 {
     if saved.is_finite() && saved > 0.0 { saved.clamp(0.75, 2.0) as f32 } else { 1.0 }
+}
+
+/// The interface direction for User Interface › Direction's `choice` with the interface in `lang`: `ltr` and `rtl`
+/// choose it, and `language` or any other value takes `lang`'s.
+pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n::Direction {
+    match choice {
+        "ltr" => craft::i18n::Direction::Ltr,
+        "rtl" => craft::i18n::Direction::Rtl,
+        _ => craft::i18n::direction(lang.code()),
+    }
 }
 
 /// The root values the preferences give every frame: the theme, the interface scale (UI Scaling

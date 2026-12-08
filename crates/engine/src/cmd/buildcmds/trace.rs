@@ -498,8 +498,8 @@ pub const MAX_TRACE_ANCHORS: usize = 8_000_000;
 pub const MAX_TRACE_ANCHORS: usize = 2_000_000;
 
 /// The live shape for a shape the tracer found (in the image's pixels), placed in the document by `xf`.
-fn traced_shape(shape: tr::TracedShape, xf: vectorcraft_geom::Affine) -> LiveShape {
-    use vectorcraft_geom::Affine;
+fn traced_shape(shape: tr::TracedShape, xf: craft_geom::Affine) -> LiveShape {
+    use craft_geom::Affine;
     let about = |c: Point, deg: f64| Affine::translate(c.to_vec2()) * Affine::rotate(deg.to_radians());
     let mut live = match shape {
         tr::TracedShape::Rectangle { center, width, height, radius, rotation } => LiveShape::Rectangle {
@@ -524,7 +524,7 @@ fn traced_shape(shape: tr::TracedShape, xf: vectorcraft_geom::Affine) -> LiveSha
 
 /// The gradient fill for a linear gradient the tracer found (in the image's pixels), placed in the
 /// document by `xf`.
-fn traced_gradient(g: &tr::TracedGradient, xf: vectorcraft_geom::Affine) -> Paint {
+fn traced_gradient(g: &tr::TracedGradient, xf: craft_geom::Affine) -> Paint {
     use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
     let stops = g.stops.iter().map(|&(at, c)| GradientStop::new(at as f32, Color::rgb8(c[0], c[1], c[2]))).collect();
     let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
@@ -886,15 +886,15 @@ fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64
 }
 
 /// Pixel space of a `size` raster decoded from `img` → the image object's pixel space → document.
-fn raster_xf(img: &ImageObject, size: (u32, u32)) -> vectorcraft_geom::Affine {
+fn raster_xf(img: &ImageObject, size: (u32, u32)) -> craft_geom::Affine {
     let sx = img.width.max(1) as f64 / size.0.max(1) as f64;
     let sy = img.height.max(1) as f64 / size.1.max(1) as f64;
-    img.xf * vectorcraft_geom::Affine::scale_non_uniform(sx, sy)
+    img.xf * craft_geom::Affine::scale_non_uniform(sx, sy)
 }
 
 /// Whether `xf` scales every direction alike (turning and mirroring allowed): its axes keep equal
 /// lengths and stay at right angles.
-fn scales_alike(xf: vectorcraft_geom::Affine) -> bool {
+fn scales_alike(xf: craft_geom::Affine) -> bool {
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let (across, down) = (a * a + b * b, c * c + d * d);
     let t = across + down;
@@ -903,7 +903,7 @@ fn scales_alike(xf: vectorcraft_geom::Affine) -> bool {
 
 /// The smallest length that `xf` scales a unit vector to (its smaller singular value): the
 /// difference of the lengths of its turning part and its stretching part.
-fn least_scale(xf: vectorcraft_geom::Affine) -> f64 {
+fn least_scale(xf: craft_geom::Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let turning = ((a + d) / 2.0).hypot((b - c) / 2.0);
     let stretching = ((a - d) / 2.0).hypot((b + c) / 2.0);
@@ -917,7 +917,7 @@ fn least_scale(xf: vectorcraft_geom::Affine) -> f64 {
 /// down, as each side is rounded.) `None` when `img_xf` stretches one direction more than another
 /// or is degenerate, where a stroke of any one width would cover more pixels across some edges
 /// than across others.
-fn seam_unit(img_xf: vectorcraft_geom::Affine, xf: vectorcraft_geom::Affine) -> Option<f64> {
+fn seam_unit(img_xf: craft_geom::Affine, xf: craft_geom::Affine) -> Option<f64> {
     let least = least_scale(xf);
     (scales_alike(img_xf) && least.is_finite() && least > 0.0).then_some(least)
 }
@@ -1208,7 +1208,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
             let corners: Vec<Point> = f.clip.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| xf * a.p)).collect();
             let inside = within_box(&corners, art);
             if inside.len() >= 3 {
-                let mut clip = shape_node(d, vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&inside, true)), None);
+                let mut clip = shape_node(d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&inside, true)), None);
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                     *clipping = true;
                 }
@@ -1449,7 +1449,7 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod color_group_tests {
     use super::*;
-    use vectorcraft_geom::{PathData, SubPath};
+    use craft_geom::{PathData, SubPath};
 
     fn area(d: &mut Document, x0: f64, y0: f64, x1: f64, y1: f64, color: Color) -> Arc<Node> {
         let path = PathData::single(SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true));
@@ -1662,7 +1662,7 @@ mod trace_limit_tests {
 
     #[test]
     fn within_box_cuts_a_turned_box_to_a_box() {
-        use vectorcraft_geom::{Point, Rect};
+        use craft_geom::{Point, Rect};
         // A square turned by 45° in a smaller box: each side cuts a corner off, 8 corners.
         let diamond = [Point::new(0.0, -10.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0), Point::new(-10.0, 0.0)];
         let cut = super::within_box(&diamond, Rect::new(-6.0, -6.0, 6.0, 6.0));
@@ -1678,7 +1678,7 @@ mod trace_limit_tests {
     #[test]
     fn seams_are_strokes_only_where_the_image_is_scaled_alike_every_way() {
         use super::seam_unit;
-        use vectorcraft_geom::Affine;
+        use craft_geom::Affine;
         assert_eq!(seam_unit(Affine::scale(2.0), Affine::scale(2.0)), Some(2.0));
         assert_eq!(seam_unit(Affine::new([-2.0, 0.0, 0.0, 2.0, 5.0, 7.0]), Affine::new([-2.0, 0.0, 0.0, 2.0, 5.0, 7.0])), Some(2.0));
         // Turned and scaled alike at any angle, rounding included.

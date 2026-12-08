@@ -348,7 +348,7 @@ fn the_parametric_shape_panels_size_fields_keep_the_shared_reference_point() {
     panel.type_into("W", "160");
     let app = panel.app();
     let after = vectorcraft_tools::addons::parametric_shape::read(app.session.active().unwrap().doc.node(id).unwrap()).unwrap();
-    assert!((after.width - 160.0).abs() < 1e-6 && after.center.distance(vectorcraft_geom::Point::new(150.0, 150.0)) < 1e-6, "{after:?}");
+    assert!((after.width - 160.0).abs() < 1e-6 && after.center.distance(craft_geom::Point::new(150.0, 150.0)) < 1e-6, "{after:?}");
 }
 
 /// The Corner Tool and Shared Edge Merge Tool items leave a floating Anchor Inspector showing
@@ -367,6 +367,20 @@ fn the_tool_items_keep_a_floating_anchor_inspector_showing() {
     assert_eq!(app.session.tool_id(), "cornerTool");
     app.ui.screen_mode = 0;
     assert!(crate::panel_docking::visible(&app, ID), "the panel shows when Presentation Mode ends");
+}
+
+/// A double-click on the Corner, Shared Edge Merge, Parametric Shape or Smart Pen tool
+/// (`tool.options`) shows the panel that holds the tool's options.
+#[test]
+fn the_tools_with_panel_options_show_their_panel() {
+    for (tool, panel) in [("cornerTool", ID), ("sharedEdge", ID), ("parametricShape", super::shape::ID), ("smartPen", crate::addons::pen::ID)] {
+        let mut app = app();
+        assert!(!crate::panel_docking::visible(&app, panel), "{panel} starts hidden");
+        app.run("tool.options", json!({ "tool": tool })).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        assert!(crate::panel_docking::visible(&app, panel), "{tool} shows {panel}");
+    }
+    let err = app().run("tool.options", json!({"tool": "slideAnchor"})).unwrap_err();
+    assert_eq!(err, "the slideAnchor tool has no options");
 }
 
 #[test]

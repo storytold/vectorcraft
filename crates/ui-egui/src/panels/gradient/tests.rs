@@ -237,14 +237,57 @@ fn a_selected_diamond_shows_and_sets_its_midpoint_in_location() {
     assert_eq!(rig.number("Location"), Some(100.0), "the stop's location");
     rig.click("Midpoint 1");
     assert_eq!(rig.app().session.selected_stop(), None, "the diamond replaces the stop selection");
-    assert_eq!(rig.app().ui.gradient_panel.mid_selected.map(|(i, _)| i), Some(0));
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0));
     assert_eq!(rig.number("Location"), Some(30.0), "the midpoint");
     rig.type_into("Location", "60");
     let stops = fill(&rig.app()).gradient.stops;
     assert!((stops[0].midpoint - 0.6).abs() < 1e-6, "{stops:?}");
     rig.click("Color stop 1 of 2");
     assert_eq!(rig.app().session.selected_stop(), Some(0));
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), None);
     assert_eq!(rig.number("Location"), Some(0.0), "the stop's location again");
+}
+
+/// With a part of a symbol instance's art picked, `gradient.selectMidpoint` refuses, so the ramp shows no diamond to
+/// click or focus and no error reaches the status bar; a painting tool's default ramp keeps its diamonds selectable.
+#[test]
+fn a_diamond_click_selects_nothing_while_a_symbol_part_is_picked() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app.session.active().unwrap().selection.objects[0];
+    let other = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    let symbol = app.run("symbol.new", json!({"name": "Pair", "type": "dynamic", "ids": [id.0, other]})).unwrap()["id"].clone();
+    app.run("symbol.instance.selectPart", json!({"id": symbol, "path": [0]})).unwrap();
+    app.ui.status.clear();
+    let mut rig = Rig::new(app);
+    assert!(rig.fixture.by_label("Midpoint 1").is_none(), "no diamond shows");
+    assert_eq!(rig.app().ui.status, "", "no refusal reaches the status bar");
+    {
+        let mut app = rig.app();
+        app.select_tool("livePaintBucket");
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    }
+    rig.fixture.settle();
+    rig.click("Midpoint 1");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the bucket's default ramp keeps its diamonds");
+}
+
+/// Clicking a stop in another document leaves the first document's midpoint selected.
+#[test]
+fn clicking_a_stop_in_another_document_keeps_the_first_documents_midpoint() {
+    let mut rig = Rig::new(app(json!({"gradient": {}})));
+    rig.click("Midpoint 1");
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0));
+    {
+        let mut app = rig.app();
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    }
+    rig.fixture.settle();
+    rig.click("Color stop 1 of 2");
+    assert_eq!(rig.app().session.selected_stop(), Some(0));
+    rig.app().run("document.activate", json!({"index": 0})).unwrap();
+    assert_eq!(rig.app().session.selected_gradient_midpoint(), Some(0), "the first document's diamond stays selected");
 }
 
 /// A diamond picked on the selected object's gradient is not selected on another gradient the
@@ -339,8 +382,7 @@ fn an_unfinished_stop_value_does_not_reach_another_stop() {
     // Two midpoints, both at 50%.
     let pick_mid = |rig: &Rig, i: usize| {
         let mut app = rig.app();
-        app.run("gradient.selectStop", json!({"index": null})).unwrap();
-        app.ui.gradient_panel.mid_selected = Some((i, app.session.gradient_owner()));
+        app.run("gradient.selectMidpoint", json!({"index": i})).unwrap();
     };
     pick_mid(&rig, 0);
     rig.fixture.settle();
@@ -592,12 +634,86 @@ fn scrubbing_location_past_neighbors_moves_only_the_selected_stop() {
         assert_eq!(stops_and_selection(&rig.app()), expected, "a scrub of stop {from} by {by}");
         assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "the scrub of stop {from} is one undo step");
         rig.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(stops_and_selection(&rig.app()).0, before.0, "undo puts the stops of stop {from}'s scrub back");
+        assert_eq!(stops_and_selection(&rig.app()), before, "undo puts the stops of stop {from}'s scrub back, that stop selected");
+        rig.app().run("edit.redo", json!({})).unwrap();
+        assert_eq!(stops_and_selection(&rig.app()), expected, "redo moves stop {from} again, still selected");
 
         let mut typing = rig_with_stop(&stops, from);
         typing.type_into("Location", typed);
         assert_eq!(stops_and_selection(&typing.app()), expected, "typing {typed} for stop {from}");
     }
+}
+
+/// The fill's stops as (percent, hex, opacity percent) after `edit`, run once Undo has put back a Location scrub that
+/// moved the selected 40 % stop past its 60 % neighbor.
+fn edited_after_undoing_a_scrub(edit: impl FnOnce(&mut Rig)) -> Vec<(f64, String, f64)> {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let field = rig.at("Location");
+    rig.drag(field, field + vec2(40.0, 0.0));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    rig.fixture.settle();
+    edit(&mut rig);
+    let stops = fill(&rig.app()).gradient.stops;
+    stops.iter().map(|s| (percent(s.offset), s.color.to_hex(), percent(s.opacity))).collect()
+}
+
+fn stop_row(at: f64, hex: &str, opacity: f64) -> (f64, String, f64) {
+    (at, hex.to_owned(), opacity)
+}
+
+/// Undo of a Location scrub selects the scrubbed stop again in place of a diamond picked after the scrub, and Redo
+/// selects that diamond again, after the same stop; a Location typed then sets that stop's midpoint.
+#[test]
+fn undo_and_redo_of_a_location_scrub_keep_a_picked_diamond_on_its_stop() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    let field = rig.at("Location");
+    rig.drag(field, field + vec2(40.0, 0.0));
+    // The 60 % stop is second now: its diamond runs to the scrubbed stop at 80 %.
+    rig.click("Midpoint 2");
+    let selection = |rig: &Rig| {
+        let app = rig.app();
+        (app.session.selected_stop(), app.session.selected_gradient_midpoint())
+    };
+    assert_eq!(selection(&rig), (None, Some(1)));
+    rig.app().run("edit.undo", json!({})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(selection(&rig), (Some(1), None), "undo selects the 40 % stop as before the scrub");
+    rig.app().run("edit.redo", json!({})).unwrap();
+    rig.fixture.settle();
+    assert_eq!(selection(&rig), (None, Some(1)), "redo selects the 60 % stop's diamond again");
+    rig.type_into("Location", "30");
+    let midpoints: Vec<f64> = fill(&rig.app()).gradient.stops.iter().map(|s| percent(s.midpoint)).collect();
+    assert_eq!(midpoints, [50.0, 30.0, 50.0, 50.0], "the 60 % stop's midpoint is set");
+}
+
+/// After Undo of a Location scrub past a neighbor, Opacity changes the scrubbed stop.
+#[test]
+fn opacity_after_undoing_a_location_scrub_changes_the_scrubbed_stop() {
+    assert_eq!(
+        edited_after_undoing_a_scrub(|rig| rig.type_into("Opacity", "50")),
+        [stop_row(0.0, "#ffffff", 100.0), stop_row(40.0, "#808080", 50.0), stop_row(60.0, "#404040", 100.0), stop_row(100.0, "#000000", 100.0)],
+        "Opacity changes the 40 % stop"
+    );
+}
+
+/// After Undo of a Location scrub past a neighbor, a typed Location moves the scrubbed stop.
+#[test]
+fn location_after_undoing_a_location_scrub_moves_the_scrubbed_stop() {
+    assert_eq!(
+        edited_after_undoing_a_scrub(|rig| rig.type_into("Location", "30")),
+        [stop_row(0.0, "#ffffff", 100.0), stop_row(30.0, "#808080", 100.0), stop_row(60.0, "#404040", 100.0), stop_row(100.0, "#000000", 100.0)],
+        "Location moves the 40 % stop"
+    );
+}
+
+/// After Undo of a Location scrub past a neighbor, Delete Stop removes the scrubbed stop.
+#[test]
+fn delete_stop_after_undoing_a_location_scrub_removes_the_scrubbed_stop() {
+    assert_eq!(
+        edited_after_undoing_a_scrub(|rig| rig.click("Delete Stop")),
+        [stop_row(0.0, "#ffffff", 100.0), stop_row(60.0, "#404040", 100.0), stop_row(100.0, "#000000", 100.0)],
+        "Delete Stop removes the 40 % stop"
+    );
 }
 
 /// A Location value outside a gesture (an arrow step) moves the stop from the stops shown, even when a gesture on the
@@ -2043,7 +2159,7 @@ fn a_canceled_joined_preview_restores_the_stop_two_location_scrubs_moved() {
 #[test]
 fn a_canceled_joined_preview_keeps_a_midpoint_picked_after_the_loss() {
     let mut app = lost_in_a_joined_preview(four_stops(), 1, moved_and_recolored());
-    app.ui.gradient_panel.mid_selected = Some((0, app.session.gradient_owner()));
+    app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
     app.session.cancel_interaction().unwrap();
     end_lost_location_scrub(&mut app);
     assert_eq!(app.session.selected_stop(), None, "no stop replaces the midpoint selection");
@@ -2417,6 +2533,21 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
     assert_eq!(hexes(&rig.app())[0], "#0066cc");
 }
 
+/// A color linked to a spot swatch, dragged onto the slider in its own document, links the stop to that swatch. In
+/// another document it links no stop, even where a swatch there has the same name and another color.
+#[test]
+fn a_linked_color_from_another_document_links_no_stop() {
+    let mut app = app(json!({"gradient": {}}));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
+    let source = Some(app.session.active().unwrap().uid);
+    let red = Color::from_hex("#ff0000").unwrap();
+    let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
+    assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "spot": true})).unwrap();
+    assert_eq!(drag_link(&app, &drag), None, "another document's Ink is another color");
+}
+
 /// In a CMYK document a colour dropped on the slider of an RGB gradient keeps its model, as the
 /// gradient's other stops do.
 #[test]
@@ -2701,7 +2832,7 @@ fn an_eyedropper_canvas_press_samples_into_the_stop_shown_by_a_location_preview(
         assert_eq!(rig.app().session.selected_stop(), Some(1), "the preview keeps the starting selection");
         assert_eq!(hexes(&rig.app())[2], "#808080");
         assert!(rig.app().session.active().unwrap().interaction.as_ref().unwrap().keep_on_switch);
-        let at = rig.app().canvas_view().unwrap().to_screen(vectorcraft_geom::Point::new(30.0, 30.0));
+        let at = rig.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(30.0, 30.0));
         rig.fx.frame(vec![egui::Event::PointerMoved(at)]);
         rig.fx.frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
         assert!(rig.app().canvas.committed_preview, "the canvas press commits the field preview");

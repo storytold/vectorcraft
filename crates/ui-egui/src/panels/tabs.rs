@@ -23,10 +23,10 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
 use craft::ui::text::{NumberField, TextField};
+use craft_geom::{Point, Vec2};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TabAlign, TabStop, TextKind, TextObject};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};

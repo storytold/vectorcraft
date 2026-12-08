@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Point;
 
 use super::picks::{self, answer_dialog, answer_replace, cancel_dialog, open_dialogs, scripted};
 use crate::dialogs::confirm;
@@ -618,11 +618,12 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded before sync");
 
     let saved = |app: &VectorcraftApp| vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count() == objects(app);
-    // File › Save, once the file has been compared: did it ask?
-    let save = |app: &mut VectorcraftApp| {
+    // File › Save, once the file has been compared (on a thread when `on_thread`): did it ask?
+    let save = |app: &mut VectorcraftApp, on_thread: bool| {
         rect(app);
         // The comparison stays pending until the test waits for it.
         app.saves.hold_answers = true;
+        app.saves.held_from_thread = on_thread;
         assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
         io::save::wait_for_checks(app);
         crate::background::wait_all(app);
@@ -632,14 +633,18 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
         app.any_dialog_open()
     };
 
+    // The unchanged stamp answers without a comparison thread.
+    assert!(!save(&mut app, false));
+    assert!(saved(&app));
+
     // Read from the file: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, true));
     assert!(saved(&app));
 
     // Written by that save: the same bytes put back.
     put_back(&path, &std::fs::read(&path).unwrap());
-    assert!(!save(&mut app));
+    assert!(!save(&mut app, true));
     assert!(saved(&app));
 
     // Other bytes of the same length.
@@ -647,7 +652,7 @@ fn save_asks_about_a_changed_file_only_when_its_bytes_changed() {
     let last = other.last_mut().unwrap();
     *last ^= 0xff;
     put_back(&path, &other);
-    assert!(save(&mut app), "asks whether to replace the file");
+    assert!(save(&mut app, true), "asks whether to replace the file");
     assert_eq!(std::fs::read(&path).unwrap(), other, "nothing is written before the answer");
     let _ = std::fs::remove_dir_all(d);
 }
@@ -674,6 +679,9 @@ fn opened_then_put_back(tag: &str, same: bool) -> (std::path::PathBuf, String, V
     put_back(&path, &other);
     rect(&mut app);
     app.saves.hold_answers = true;
+    // A new stamp at the same length, with the baseline digest taken: the comparison runs on a
+    // thread, which may answer before the save's start returns.
+    app.saves.held_from_thread = true;
     (d, path, app)
 }
 
@@ -711,10 +719,203 @@ fn a_save_whose_scope_may_not_read_the_file_takes_no_digest_of_it() {
     crate::background::wait_all(&mut app);
     let written = std::path::Path::new(&path).exists();
     let digest = io::save::wait_for_contents(&app);
+    // Its stamp is recorded: another app's change is asked about by the next save in place.
+    std::fs::write(&path, b"another app wrote this").unwrap();
+    rect(&mut app);
+    let next = vectorcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.save", json!({})));
+    let after = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_dir_all(d);
     assert!(out.is_ok(), "the save starts: {out:?}");
     assert!(written, "the file is written");
     assert!(digest.is_none(), "no digest is taken of a file the save's scope may not read");
+    assert_eq!(next.unwrap()["pending"], "changedOnDisk", "the next save asks about the changed file");
+    assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
+}
+
+/// File › Save a Copy written over the document's own file records that file's new version: the
+/// next File › Save writes without asking whether the file changed on disk.
+#[test]
+fn a_copy_over_the_documents_own_file_is_not_a_change_on_disk() {
+    let d = dir("copy-own-file");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut writer = app();
+    writer.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut writer);
+    writer.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut writer);
+    let mut app = app();
+    io::open_path(&mut app, &path).unwrap();
+    assert!(io::save::wait_for_contents(&app).is_some(), "the opened file's baseline is recorded");
+    rect(&mut app);
+    let copy = app.run("file.saveCopy", json!({"path": path, "format": "vectorcraft"}));
+    crate::background::wait_all(&mut app);
+    assert!(copy.is_ok(), "the copy is written: {copy:?}");
+    rect(&mut app);
+    let copy_path = format!("{}/./a.vectorcraft", d.display());
+    let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
+    crate::background::wait_all(&mut app);
+    assert!(copy.is_ok(), "the copy is written: {copy:?}");
+    // A path through `..`, which path equality does not resolve.
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    rect(&mut app);
+    let copy_path = format!("{}/sub/../a.vectorcraft", d.display());
+    let copy = app.run("file.saveCopy", json!({"path": copy_path, "format": "vectorcraft"}));
+    crate::background::wait_all(&mut app);
+    let copied = objects(&app);
+    rect(&mut app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap().node_count();
+    let saved = objects(&app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(copy.is_ok(), "the copy is written: {copy:?}");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(!asked, "no changed-on-disk question about the app's own copy");
+    assert_ne!(written, copied, "the save replaced the copy");
+    assert_eq!(written, saved, "the save wrote the document");
+}
+
+/// An app that reads and writes real files and writes each save as a background job that runs in
+/// line: the job has written its file when the save's command returns, and the app takes the job's
+/// result at the next wait.
+fn app_writing_in_line() -> VectorcraftApp {
+    let mut app = app();
+    app.services.write_shared = Some(std::sync::Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    super::background::with_jobs(&mut app, std::sync::Arc::new(craft::host::InlineJobs));
+    app
+}
+
+/// A background Save As records the version it wrote: another app's change made after the write
+/// and before the app takes the save's result is asked about by the next File › Save.
+#[test]
+fn a_change_after_a_background_save_as_wrote_the_file_is_asked_about() {
+    let d = dir("changed-after-save-as");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    let out = app.run("file.saveAs", json!({"path": path}));
+    let wrote = std::path::Path::new(&path).exists();
+    std::fs::write(&path, b"another app wrote this").unwrap();
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(out.unwrap()["background"], true, "the save runs as a background job");
+    assert!(wrote, "the job wrote the file before the app took its result");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(asked, "the changed-on-disk question is open");
+    assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
+}
+
+/// The same for a File › Save of the document's own file, which the save flow runs and which is
+/// reported to the flow by its write's id.
+#[test]
+fn a_change_after_a_background_save_wrote_the_file_is_asked_about() {
+    let d = dir("changed-after-save");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app_writing_in_line();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(io::save::wait_for_contents(&app).is_some(), "the saved file's baseline is recorded");
+    rect(&mut app);
+    let saving = objects(&app);
+    let first = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    let wrote = objects_in(&path);
+    std::fs::write(&path, b"another app wrote this").unwrap();
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let after = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first.is_ok(), "the first save starts: {first:?}");
+    assert_eq!(wrote, Some(saving), "the job wrote the file before the app took its result");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(asked, "the changed-on-disk question is open");
+    assert_eq!(after, b"another app wrote this", "nothing is written before the answer");
+}
+
+/// Another app that puts back the same bytes a File › Save wrote, after the write and before the
+/// app takes the save's result, does not make the next File › Save ask: the save records the digest
+/// of the bytes it wrote.
+#[test]
+fn the_same_bytes_put_back_after_a_background_save_are_not_asked_about() {
+    same_bytes_put_back("same-after-save", app_writing_in_line());
+}
+
+/// The same when the save streams the file as it encodes it, as the desktop's native saves do.
+#[test]
+fn the_same_bytes_put_back_after_a_streamed_save_are_not_asked_about() {
+    let mut app = app_writing_in_line();
+    app.services.save_stream = Some(std::sync::Arc::new(|p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
+        let mut file = std::fs::File::create(p).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))?;
+        fill(&mut file).map_err(|e| vectorcraft_engine::EngineError::Other(e.to_string()))
+    }));
+    same_bytes_put_back("same-after-streamed-save", app);
+}
+
+/// Saves the document in place, puts the bytes it wrote back as a new file with a later
+/// modification time before the app takes the save's result, and saves again.
+fn same_bytes_put_back(name: &str, mut app: VectorcraftApp) {
+    let d = dir(name);
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    rect(&mut app);
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let first = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    let wrote = std::fs::read(&path).unwrap();
+    let stamp = craft::platform::watch::FileStamp::at(std::path::Path::new(&path));
+    // Another app writes the same bytes as a new file.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, &wrote).unwrap();
+    let later = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
+    let restamped = craft::platform::watch::FileStamp::at(std::path::Path::new(&path));
+    crate::background::wait_all(&mut app);
+    rect(&mut app);
+    let saving = objects(&app);
+    let save = app.run("file.save", json!({}));
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let asked = app.any_dialog_open();
+    let after = objects_in(&path);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(first.is_ok(), "the first save starts: {first:?}");
+    assert_ne!(restamped, stamp, "the file put back has another stamp");
+    assert!(save.is_ok(), "the save starts: {save:?}");
+    assert!(!asked, "no changed-on-disk question for the same bytes");
+    assert_eq!(after, Some(saving), "the save writes the file");
+}
+
+/// The number of objects in the document file at `path`; `None` when it can't be read.
+fn objects_in(path: &str) -> Option<usize> {
+    vectorcraft_format::load(&std::fs::read(path).ok()?).ok().map(|d| d.node_count())
+}
+
+/// The test waits for a comparison's own wake: wakes from the test's thread or another watcher
+/// thread are not counted, so they cannot end the wait before the comparison's thread wakes.
+#[test]
+fn only_a_comparisons_thread_counts_as_its_wake() {
+    let app = app();
+    let start = io::save::wake_from(&app, "craft-file-compare");
+    assert_eq!(io::save::wake_from(&app, "craft-file-watch"), start, "a watcher thread's wake is not a comparison's");
+    assert_eq!(io::save::wake_from(&app, "test"), start, "another thread's wake is not a comparison's");
+    assert_eq!(io::save::wake_from(&app, io::save::COMPARE_THREAD), start + 1, "a comparison's thread wake counts");
 }
 
 /// A comparison that answers after the document took another file does not ask about the old one.
@@ -848,8 +1049,12 @@ fn a_comparison_asks_for_a_frame_once_it_answers() {
     let (d, _path, mut app) = opened_then_put_back("compare-answer-wake", true);
     let ctx = settled();
     app.ui_ctx = Some(ctx.clone());
+    // The same bytes at the same length under a new stamp: the comparison runs on its own thread,
+    // which may answer before the save's start returns. The test waits for that thread's wake.
+    let before = io::save::wake_from(&app, "test");
     assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
     io::save::wait_for_answers(&mut app);
+    io::save::wait_for_compare_wakes(&app, before + 1);
     let woke = ctx.has_requested_repaint();
     io::save::wait_for_checks(&mut app);
     crate::background::wait_all(&mut app);
@@ -902,6 +1107,23 @@ fn a_save_that_ends_first_drops_the_pending_comparison() {
     assert!(!asked, "no changed-on-disk question without a save to answer it");
     assert!(!pending, "the comparison is dropped");
     assert!(next.is_ok(), "the next save starts: {next:?}");
+}
+
+/// A comparison dropped by a save with an explicit path still wakes the window from its thread:
+/// that wake is awaited too, so it cannot stand in for the wake of a later save's comparison.
+#[test]
+fn a_dropped_comparisons_wake_is_awaited() {
+    let (d, path, mut app) = opened_then_put_back("compare-dropped-wake", true);
+    let start = io::save::awaited_wakes(&app);
+    assert_eq!(app.run("file.save", json!({})).unwrap()["pending"], "checkingFile");
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    let awaited = io::save::awaited_wakes(&app);
+    io::save::wait_for_answers(&mut app);
+    let woke = io::save::wake_from(&app, "test");
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(awaited, start + 1, "the dropped comparison's wake is awaited");
+    assert!(woke >= awaited, "its thread woke the window");
 }
 
 /// A comparison that answers while a script runs waits for the script to end, since writing

@@ -5,11 +5,11 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, EventClipboard, Flavor, RGBA8};
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::clipboard::{BITMAP, Flavour, PDF, PNG, SVG, TEXT};
-use vectorcraft_geom::Point;
+use vectorcraft_engine::cmd::clipboard::{BITMAP, EMF, Flavour, PDF, PNG, SVG, TEXT};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::sysclip::engine_flavour;
@@ -548,6 +548,31 @@ fn a_copy_while_the_worker_saves_writes_the_formats_at_once() {
     assert_eq!(board.lock().unwrap().writes, 1);
 }
 
+/// Where the system clipboard carries enhanced metafiles (Windows), Copy writes an EMF of the
+/// copied art after the SVG and before the PNG, and that EMF alone pastes back as the path.
+#[test]
+fn copy_writes_a_metafile_where_the_system_clipboard_carries_one() {
+    let (mut app, board, hold) = app_with_busy_worker("");
+    app.session.clipboard_metafile = true;
+    copy_rect(&mut app);
+    drop(hold);
+    background::wait_all(&mut app);
+    assert_eq!(written(&board), [TEXT, SVG, EMF, PNG]);
+    let emf = board.lock().unwrap().flavours.iter().find(|f| f.mime == EMF).map(|f| f.data.clone()).expect("an EMF");
+    copy_elsewhere(&board, vec![(EMF, emf)]);
+    run(&mut app, "edit.paste", json!({}));
+    let pasted = pasted(&app);
+    let (mut paths, mut images) = (0, 0);
+    for n in &pasted {
+        n.walk(&mut |c| match c.kind {
+            NodeKind::Path { .. } => paths += 1,
+            NodeKind::Image(_) => images += 1,
+            _ => {}
+        });
+    }
+    assert!(paths > 0 && images == 0, "the rectangle as paths, not a picture: {paths} paths, {images} images");
+}
+
 /// A PNG whose header reads but whose pixel data is cut short, which the renderer can't decode.
 pub(super) fn cut_short_png() -> Vec<u8> {
     let mut png = Vec::new();
@@ -1077,7 +1102,7 @@ fn a_bitmap_read_off_the_ui_thread_is_not_decoded_again() {
     let decodes = vectorcraft_render::image_decodes();
     let doc = &app.session.active().unwrap().doc;
     let opts = vectorcraft_render::RenderOptions::default();
-    let r = vectorcraft_render::Renderer::new().render(doc, 800, 800, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let r = vectorcraft_render::Renderer::new().render(doc, 800, 800, craft_geom::Affine::IDENTITY, &opts);
     assert_eq!(vectorcraft_render::image_decodes(), decodes, "the first draw decoded the pasted image");
     assert!(r.pixel(center.x as u32, center.y as u32)[3] > 0, "the pasted image is drawn at {center:?}");
 }

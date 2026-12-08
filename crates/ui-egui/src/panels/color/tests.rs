@@ -74,6 +74,21 @@ fn a_gradient_stop_and_a_freeform_point_keep_the_panels_model_in_a_cmyk_document
     assert_eq!(g.freeform.map(|f| f.points[0].color), Some(orange));
 }
 
+/// With nothing selected, a freeform gradient fill is the default for new art: the panel edits its stops, since it
+/// lies on no object.
+#[test]
+fn a_freeform_default_paints_stop_is_the_target() {
+    let mut app = app();
+    app.session.fill_active = true;
+    app.run("select.set", json!({"ids": []})).unwrap();
+    app.run("paint.setFill", json!({"gradient": {"kind": "freeform"}})).unwrap();
+    let tgt = target_with(&app, false);
+    assert!(matches!(tgt, Target::Stop { index: 0, .. }), "a stop is the target");
+    apply(&mut app, &tgt, Color::rgb8(255, 128, 0), Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    assert_eq!(g.gradient.stops[0].color, Color::rgb8(255, 128, 0));
+}
+
 /// In a CMYK document the menu's Create New Swatch saves the color the panel shows in that color's
 /// model: an RGB object gives an RGB swatch, and CMYK, gray and spot colors give swatches of their
 /// own colors.
@@ -208,6 +223,36 @@ fn gamut_follows_a_profile_change() {
     assert_eq!(g.nearest(blue), None, "the same gamut follows the new settings");
     set(cms::GENERIC_CMYK);
     assert_eq!(g.nearest(blue), fix);
+}
+
+/// After Undo of a step that moved the selected gradient stop past its neighbor, a picked color
+/// recolors that stop, not the neighbor at the index the step left selected.
+#[test]
+fn a_color_picked_after_undoing_a_stop_move_recolors_the_moved_stop() {
+    let mut app = app();
+    let stops = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.4, "color": "#808080"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [10, 35], "end": [60, 35]}})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    // The 40 % stop moves to 80 %, past the 60 % stop, and stays selected at its new index.
+    let moved = json!([
+        {"offset": 0, "color": "#ffffff"},
+        {"offset": 0.6, "color": "#404040"},
+        {"offset": 0.8, "color": "#808080"},
+        {"offset": 1, "color": "#000000"},
+    ]);
+    app.run("paint.editGradient", json!({"stops": moved})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 2})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    let tgt = target_now(&app);
+    choose(&mut app, &tgt, Color::rgb8(255, 0, 0), Live::Released, false);
+    let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("still a gradient") };
+    let hexes: Vec<String> = g.gradient.stops.iter().map(|s| s.color.to_hex()).collect();
+    assert_eq!(hexes, ["#ffffff", "#ff0000", "#404040", "#000000"], "the 40 % stop takes the color");
 }
 
 /// What the panel reports runs the app's commands: a picked colour recolours the selected gradient

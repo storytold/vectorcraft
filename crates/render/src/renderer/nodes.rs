@@ -71,7 +71,7 @@ impl Renderer {
                 for c in children {
                     if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                         let _mode = enter_layer(c);
-                        acc = vectorcraft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                        acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
                         if patch.is_some_and(Frame::patch_rejected) {
                             return None;
                         }
@@ -395,7 +395,7 @@ impl Renderer {
         // leaves its colors: the frame's, or the ink's in a pattern's tile drawn for that proof.
         let preserving = crate::proof::preserving(f.opts).is_some() || crate::ink::proof_of(f.ink).is_some_and(|p| crate::proof::preserves(&p));
         let plates = if preserving { None } else { f.plates };
-        self.draw_kept_node(&mut mctx, &Frame { mt: false, ink: Ink::Display, plates, ..*f }, &m.art);
+        self.draw_kept_node(&mut mctx, &Frame { mt: false, exact_pans: true, ink: Ink::Display, plates, ..*f }, &m.art);
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);

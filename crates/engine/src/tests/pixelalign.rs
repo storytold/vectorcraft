@@ -65,7 +65,7 @@ fn turning_it_on_snaps_the_path_in_one_undo_step() {
     assert_eq!(points(&s, id), before);
     // An odd stroke weight centered on the path puts the edges on half points, and the stroke
     // weight becomes whole.
-    s.execute("stroke.set", &json!({"weight": 0.8})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1.2})).unwrap();
     s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
     assert_eq!(points(&s, id), [(10.5, 20.5), (40.5, 20.5), (40.5, 30.5), (10.5, 30.5)]);
     assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 1.0);
@@ -261,7 +261,7 @@ fn set_bounds_measures_the_snap_of_a_pixel_aligned_symbol_instance() {
     // The instance's position is the center of its art.
     assert!((left + 0.17 - e).abs() < 1e-9, "{left} {e}");
     // Its center at x = 12 + 2.52/1.9, at 1/1.9 of its natural width, inside the path's box.
-    let wanted = vectorcraft_geom::Affine::new([na / 1.9, 0.0, 0.0, nd, 12.0 + 2.52 / 1.9, f + 25.0 - top]);
+    let wanted = craft_geom::Affine::new([na / 1.9, 0.0, 0.0, nd, 12.0 + 2.52 / 1.9, f + 25.0 - top]);
     s.execute("select.set", &json!({"ids": [inst]})).unwrap();
     s.execute("object.transform", &json!({"matrix": (wanted * instance_xf(&s, inst).inverse()).as_coeffs()})).unwrap();
     let id = path(&mut s, "M10.5 20.5 L13.5 20.5 L13.5 40.5 L10.5 40.5 Z", 1.0);
@@ -348,9 +348,10 @@ fn compound_points(s: &Session, id: u64) -> Vec<(f64, f64)> {
     n.children().unwrap().iter().flat_map(|k| k.path_data().unwrap().anchors().map(|(_, _, a)| (a.p.x, a.p.y)).collect::<Vec<_>>()).collect()
 }
 
-/// A stroke edit on a pixel-aligned path rounds the new weight and snaps the path again: a 0.8 pt
-/// weight becomes 1 pt with the edges on half points, a centered 3 pt stroke keeps the edges on
-/// half points, and Stroke Weight Up keeps the weight whole; all in the stroke edit's one undo step.
+/// A stroke edit on a pixel-aligned path rounds a new weight of 1 pt or more and snaps the path
+/// again: a 1.2 pt weight becomes 1 pt with the edges on half points, a centered 3 pt stroke keeps
+/// the edges on half points, and Stroke Weight Up keeps the weight whole; all in the stroke edit's
+/// one undo step.
 #[test]
 fn stroke_edits_keep_it_aligned() {
     let mut s = new_doc();
@@ -358,7 +359,7 @@ fn stroke_edits_keep_it_aligned() {
     s.execute("object.setPixelAligned", &json!({})).unwrap();
     assert_eq!(points(&s, id), [(10.0, 21.0), (41.0, 21.0), (41.0, 30.0), (10.0, 30.0)]);
     let steps = undo_len(&s);
-    s.execute("stroke.set", &json!({"weight": 0.8})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1.2})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width(), 1.0);
     assert_eq!(points(&s, id), [(10.5, 21.5), (41.5, 21.5), (41.5, 30.5), (10.5, 30.5)]);
     assert_eq!(undo_len(&s), steps + 1);
@@ -371,7 +372,7 @@ fn stroke_edits_keep_it_aligned() {
     // Inside alignment puts the stroke within the path, so the anchors go back to whole points.
     s.execute("stroke.set", &json!({"align": "inside"})).unwrap();
     assert!(whole(&points(&s, id)), "{:?}", points(&s, id));
-    s.execute("stroke.set", &json!({"align": "center", "weight": 0.6})).unwrap();
+    s.execute("stroke.set", &json!({"align": "center", "weight": 1.4})).unwrap();
     s.execute("stroke.weightUp", &json!({})).unwrap();
     let w = s.doc().unwrap().doc.node(NodeId(id)).unwrap().appearance.stroke_width();
     assert_eq!(w, w.round(), "{w}");
@@ -611,7 +612,7 @@ fn a_linked_opacity_mask_follows_a_snap() {
     s.execute("object.setPixelAligned", &json!({"ids": [o]})).unwrap();
     let to = s.doc().unwrap().doc.node(NodeId(o)).unwrap().geometric_bounds().unwrap();
     assert_eq!(points(&s, o), [(10.0, 21.0), (41.0, 21.0), (41.0, 30.0), (10.0, 30.0)]);
-    let at = |r: vectorcraft_geom::Rect, x: f64, y: f64| ((x - r.x0) / r.width(), (y - r.y0) / r.height());
+    let at = |r: craft_geom::Rect, x: f64, y: f64| ((x - r.x0) / r.width(), (y - r.y0) / r.height());
     let after = mask_bounds(&s);
     assert!(close(at(to, after.x0, after.y0), at(from, mask.x0, mask.y0)), "{after:?} from {mask:?}");
     assert!(close(at(to, after.x1, after.y1), at(from, mask.x1, mask.y1)), "{after:?} from {mask:?}");
@@ -1101,6 +1102,55 @@ fn align_new_objects_reaches_grids_flares_and_add_on_shapes() {
     assert_ne!(points(&s, drawn), unaligned, "the box has segments to snap");
 }
 
+/// A stroke weight below 1 pt on a pixel-aligned path is kept as it was set, by `stroke.set`, by
+/// Stroke Weight Down from 1 pt and for art drawn with it, and the path still snaps, its horizontal
+/// and vertical segments on whole points (the painted edges of the thin stroke fall between grid
+/// lines); a weight of 1 pt or more still becomes whole. Covers the lines of a rectangular
+/// grid drawn while Align New Objects to Pixel Grid is on (#11244).
+#[test]
+fn a_stroke_weight_below_one_point_is_kept() {
+    let mut s = new_doc();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    let grid = s.execute("shape.rectangularGrid", &json!({"x": 10.3, "y": 20.6, "width": 100.4, "height": 50.7})).unwrap()["id"].as_u64().unwrap();
+    let lines: Vec<u64> = s.doc().unwrap().doc.node(NodeId(grid)).unwrap().children().unwrap().iter().map(|c| c.id.0).collect();
+    assert!(lines.len() > 1, "the grid has a frame and dividers: {lines:?}");
+    s.execute("select.set", &json!({"ids": [grid]})).unwrap();
+    let steps = undo_len(&s);
+    s.execute("stroke.set", &json!({"weight": 0.5})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    assert!(
+        lines.iter().all(|id| aligned(&s, *id) && !strokes(&s, *id).is_empty() && strokes(&s, *id).iter().all(|(_, w)| *w == 0.5)),
+        "{:?}",
+        lines.iter().map(|id| strokes(&s, *id)).collect::<Vec<_>>()
+    );
+    // A weight that is not odd puts a divider on a whole point across its length, and the frame
+    // has every corner on whole points.
+    let on_whole = |p: &[(f64, f64)]| {
+        whole(p) || (p.iter().all(|q| q.1 == p[0].1) && p[0].1 == p[0].1.round()) || (p.iter().all(|q| q.0 == p[0].0) && p[0].0 == p[0].0.round())
+    };
+    assert!(lines.iter().all(|id| on_whole(&points(&s, *id))), "{:?}", lines.iter().map(|id| points(&s, *id)).collect::<Vec<_>>());
+    // A rectangle drawn with the 0.5 pt stroke keeps it.
+    let rect = s.execute("shape.rectangle", &json!({"x": 10.3, "y": 200.6, "width": 30.4, "height": 9.7})).unwrap()["id"].as_u64().unwrap();
+    assert!(aligned(&s, rect));
+    assert_eq!(strokes(&s, rect).iter().map(|(_, w)| *w).collect::<Vec<_>>(), [0.5]);
+    assert_eq!(points(&s, rect), [(10.0, 201.0), (41.0, 201.0), (41.0, 210.0), (10.0, 210.0)]);
+    // Stroke Weight Down from 1 pt goes below it.
+    s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+    s.execute("stroke.weightDown", &json!({})).unwrap();
+    let w = s.doc().unwrap().doc.node(NodeId(rect)).unwrap().appearance.stroke_width();
+    assert!(w > 0.0 && w < 1.0, "{w}");
+    // 1 pt or more still becomes whole.
+    s.execute("stroke.set", &json!({"weight": 1.4})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(rect)).unwrap().appearance.stroke_width(), 1.0);
+    // Turning the property on keeps a weight below 1 pt too.
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": false})).unwrap();
+    let plain = path(&mut s, "M110.3 20.6 L140.7 20.6 L140.7 30.3 L110.3 30.3 Z", 0.3);
+    assert!(!aligned(&s, plain));
+    s.execute("object.setPixelAligned", &json!({"ids": [plain]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(NodeId(plain)).unwrap().appearance.stroke_width(), 0.3);
+    assert_eq!(points(&s, plain), [(110.0, 21.0), (141.0, 21.0), (141.0, 30.0), (110.0, 30.0)]);
+}
+
 /// The document's Align New Objects to Pixel Grid is saved in the native file only when on and
 /// read back; a file from before it opens with it off.
 #[test]
@@ -1350,7 +1400,7 @@ fn not_aligned_to_pixel_grid_leaves_out_meshes_placed_documents_and_guides_but_t
     let mut d = vectorcraft_doc::Document::new(50.0, 50.0);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
-    let rect = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.5, 0.5, 40.0, 40.0));
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.5, 0.5, 40.0, 40.0));
     let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(20, 20, 230));
     let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0);
     d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, rect, look)).unwrap();
@@ -1405,7 +1455,7 @@ fn placed_points(s: &Session, inst: u64) -> Vec<(f64, f64)> {
 }
 
 /// The transform of symbol instance `inst`.
-fn instance_xf(s: &Session, inst: u64) -> vectorcraft_geom::Affine {
+fn instance_xf(s: &Session, inst: u64) -> craft_geom::Affine {
     match &s.doc().unwrap().doc.node(NodeId(inst)).unwrap().kind {
         NodeKind::SymbolInstance { xf, .. } => *xf,
         _ => panic!("{inst} is not a symbol instance"),
@@ -1577,7 +1627,7 @@ fn unlinked_mask_art_in_a_pixel_aligned_symbol_snaps_at_natural_size() {
     }
     s.execute("select.set", &json!({"ids": [r]})).unwrap();
     let inst = s.execute("symbol.new", &json!({"name": "Px"})).unwrap()["id"].as_u64().unwrap();
-    assert_ne!(s.doc().unwrap().doc.symbol_natural_xf("Px"), vectorcraft_geom::Affine::IDENTITY);
+    assert_ne!(s.doc().unwrap().doc.symbol_natural_xf("Px"), craft_geom::Affine::IDENTITY);
     {
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let sym = d.symbols.iter_mut().find(|x| x.name == "Px").unwrap();
