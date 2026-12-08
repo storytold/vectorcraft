@@ -2441,6 +2441,25 @@ pub fn colr_font(v1: bool) -> Option<Vec<u8>> {
     colr_font_with(colr_family(v1), &colr)
 }
 
+/// The family of [`colr_clipped_font`].
+pub const COLR_CLIPPED_FAMILY: &str = "Colrtest Clipped";
+
+/// [`colr_font`] (v1) as family [`COLR_CLIPPED_FAMILY`], with [`COLOUR_CHAR`] as `O` in red inside
+/// a clip box that ends at x = 300 font units, so the box cuts the `O` in two. `None` when it
+/// can't be built.
+pub fn colr_clipped_font() -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Clip, ClipBox, ClipList, Colr, Paint};
+    use write_fonts::types::{FWord, GlyphId16};
+    let [base, o] = source_sans_gids([COLOUR_CHAR, 'O'])?;
+    let (base, o) = (GlyphId16::new(base), GlyphId16::new(o));
+    let mut colr = Colr::new(0, None, None, 0);
+    let glyphs = vec![BaseGlyphPaint::new(base, Paint::glyph(Paint::solid(0, F2Dot14::from_f32(1.0)), o))];
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, glyphs)).into();
+    let clip = ClipBox::format_1(FWord::new(-50), FWord::new(-250), FWord::new(300), FWord::new(800));
+    colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(base, base, clip)])).into();
+    colr_font_with(COLR_CLIPPED_FAMILY, &colr)
+}
+
 /// The bundled Source Sans 3 Regular as `family` with `colr` and [`colr_font`]'s palette.
 pub fn colr_font_with(family: &str, colr: &write_fonts::tables::colr::Colr) -> Option<Vec<u8>> {
     with_colr(SOURCE_SANS, family_names(family, &[])?, colr)
