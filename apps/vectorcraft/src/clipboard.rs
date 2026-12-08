@@ -5,7 +5,9 @@
 //!   Paste reads each of them and EPS, the enhanced metafile that CAD and office apps copy as
 //!   vector art (`CF_ENHMETAFILE`; the system makes one of a `CF_METAFILEPICT`), a bitmap as PNG,
 //!   else as the device-independent bitmap that screenshots and most apps copy (`CF_DIBV5`,
-//!   `CF_DIB`; the system makes them of a `CF_BITMAP`).
+//!   `CF_DIB`; the system makes them of a `CF_BITMAP`). A paste the user gives reads a picture on
+//!   the thread that runs its work, so an app that renders its data only when asked for it
+//!   (delayed rendering) keeps that thread waiting, not the window.
 //! - macOS: text, SVG, PDF and PNG in one go: arboard writes the text, else the PNG as TIFF, and
 //!   the other formats are added to the same pasteboard item ([`pasteboard_additions`]); Paste
 //!   reads text and bitmaps, the pasteboard's SVG, PDF and EPS as vector art (#1499) and its PNG
@@ -107,6 +109,24 @@ fn read_later_flavor(
     read: impl FnOnce(&[&'static str]) -> Option<ClipboardRead>,
 ) -> Result<Option<LaterFlavor>, ClipboardError> {
     Ok(read(&engine_mimes(mimes)).map(|read| -> LaterFlavor { Box::new(move || read.flavour().and_then(|f| bounded(f, limit).ok())) }))
+}
+
+/// [`read_later_flavor`] for a clipboard any thread may open (Windows): only `holds` asks the
+/// clipboard now, and the whole read, which waits for an app that renders its data only when asked
+/// for it (delayed rendering), runs in the work that comes back. `None` when `holds` says the
+/// clipboard has none of `mimes`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_on_any_thread_later(
+    mimes: &[&str],
+    limit: u64,
+    holds: impl FnOnce(&[&'static str]) -> bool,
+    read: impl FnOnce(&[&'static str]) -> Option<ClipboardRead> + Send + 'static,
+) -> Result<Option<LaterFlavor>, ClipboardError> {
+    let mimes = engine_mimes(mimes);
+    if !holds(&mimes) {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(move || read(&mimes).and_then(ClipboardRead::flavour).and_then(|f| bounded(f, limit).ok()))))
 }
 
 /// The clipboard's bitmap as RGBA8, at most `limit` bytes of it before it is decoded. Only a PNG is
@@ -447,6 +467,8 @@ fn file_uri_path(uri: &str) -> Option<PathBuf> {
 #[cfg(windows)]
 mod win {
     use std::num::{NonZeroU32, NonZeroUsize};
+    use std::sync::{Mutex, MutexGuard, TryLockError};
+    use std::time::Duration;
 
     use clipboard_win::{formats, options::NoClear, raw};
 
@@ -457,12 +479,66 @@ mod win {
     use super::{
         BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, MAX_URIS, PNG,
         SVG, TEXT, copied_file, copy_within, decode_png, dib_image, drop_files_within, enhmetafile_bits, png_flavour, read_flavor, read_image_flavor,
-        read_later_flavor, utf8_most, windows_formats,
+        read_on_any_thread_later, utf8_most, windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
     /// other or a `CF_BITMAP` is: the system converts between them.
     const DIBS: [u32; 2] = [formats::CF_DIBV5, formats::CF_DIB];
+
+    /// Serializes opens because a second thread's open and close end the first thread's open.
+    static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+    /// How an open takes [`CLIPBOARD_LOCK`].
+    #[derive(Clone, Copy)]
+    enum OpenMode {
+        /// Waits for it: the work of a paste, off the UI thread.
+        Wait,
+        /// Gives up after about 50 ms, as a failed open does: the UI thread.
+        Try,
+    }
+
+    /// Keeps the lock held until the clipboard closes, with fields dropped in declaration order.
+    struct OpenClipboard {
+        _clipboard: clipboard_win::Clipboard,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl OpenClipboard {
+        /// Waits for the lock with `Wait`, or tries it 10 times, 5 ms apart, with `Try`.
+        /// Opens the clipboard with the lock held and releases both when the guard is dropped.
+        fn new(mode: OpenMode) -> Result<Self, ClipboardError> {
+            let lock = match mode {
+                OpenMode::Wait => match CLIPBOARD_LOCK.lock() {
+                    Ok(lock) => lock,
+                    Err(poisoned) => poisoned.into_inner(),
+                },
+                OpenMode::Try => {
+                    let mut lock = None;
+                    for attempt in 0..10 {
+                        match CLIPBOARD_LOCK.try_lock() {
+                            Ok(guard) => {
+                                lock = Some(guard);
+                                break;
+                            }
+                            Err(TryLockError::Poisoned(poisoned)) => {
+                                lock = Some(poisoned.into_inner());
+                                break;
+                            }
+                            Err(TryLockError::WouldBlock) => {
+                                if attempt < 9 {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                        }
+                    }
+                    lock.ok_or(ClipboardError::Busy)?
+                }
+            };
+            let clipboard = clipboard_win::Clipboard::new_attempts(10).map_err(err)?;
+            Ok(Self { _clipboard: clipboard, _lock: lock })
+        }
+    }
 
     fn formats_of(mime: &str) -> impl Iterator<Item = u32> {
         windows_formats(mime).iter().filter_map(|n| raw::register_format(n)).map(NonZeroU32::get)
@@ -493,15 +569,24 @@ mod win {
 
     impl Clipboard {
         /// A device-independent bitmap is copied off the clipboard here and decoded and encoded
-        /// as PNG by the work that comes back.
-        fn read_deferred(&mut self, mimes: &[&'static str]) -> Option<ClipboardRead> {
-            let files = file_paths()?;
+        /// as PNG by the work that comes back. With `copied`, the clipboard's sequence number when
+        /// the read was asked for, nothing is read once something else has been copied since.
+        fn read_deferred(&mut self, mimes: &[&'static str], copied: Option<NonZeroU32>, mode: OpenMode) -> Option<ClipboardRead> {
+            let files = file_paths(copied, mode)?;
             // The files are read with the clipboard closed again, not keeping other apps waiting.
             copied_file(files, mimes).map(ClipboardRead::Now).or_else(|| {
-                let _open = clipboard_win::Clipboard::new_attempts(10).ok()?;
+                let _open = open_unchanged(copied, mode)?;
                 mimes.iter().find_map(|m| read_one(m))
             })
         }
+    }
+
+    /// The clipboard, opened; `None` when it can't be opened, or when `copied` is the sequence
+    /// number it had before something else was copied. The number does not change while an app
+    /// renders data it offered with delayed rendering.
+    fn open_unchanged(copied: Option<NonZeroU32>, mode: OpenMode) -> Option<OpenClipboard> {
+        let open = OpenClipboard::new(mode).ok()?;
+        (copied.is_none() || raw::seq_num() == copied).then_some(open)
     }
 
     impl ClipboardBackend for Clipboard {
@@ -511,7 +596,7 @@ mod win {
             let mut result = Ok(());
             let mut first = None;
             {
-                let _open = clipboard_win::Clipboard::new_attempts(10).map_err(err)?;
+                let _open = OpenClipboard::new(OpenMode::Try)?;
                 raw::empty().map_err(err)?;
                 for (i, f) in flavors.iter().enumerate() {
                     let mut set = |r: clipboard_win::SysResult<()>| match r {
@@ -539,19 +624,24 @@ mod win {
         }
 
         fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
-            read_flavor(mimes, limit, |m| self.read_deferred(m))
+            read_flavor(mimes, limit, |m| self.read_deferred(m, None, OpenMode::Try))
         }
 
+        /// The clipboard's sequence number and whether it holds one of `mimes` are read here.
+        /// The work that comes back opens and reads the clipboard on the thread that runs it.
+        /// Nothing comes back when `has` says the clipboard has none of `mimes`. The work reads
+        /// nothing when the sequence number changed after this call.
         fn read_later(&mut self, mimes: &[&str], limit: u64) -> Result<Option<LaterFlavor>, ClipboardError> {
-            read_later_flavor(mimes, limit, |m| self.read_deferred(m))
+            let copied = raw::seq_num();
+            read_on_any_thread_later(mimes, limit, |m| self.has(m), move |m| Clipboard.read_deferred(m, copied, OpenMode::Wait))
         }
 
         fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
-            read_image_flavor(limit, |m| self.read_deferred(m))
+            read_image_flavor(limit, |m| self.read_deferred(m, None, OpenMode::Try))
         }
 
         fn read_files(&mut self, _limit: usize) -> Result<Option<Vec<PathBuf>>, ClipboardError> {
-            Ok(file_paths().filter(|files| !files.is_empty()))
+            Ok(file_paths(None, OpenMode::Try).filter(|files| !files.is_empty()))
         }
 
         fn has(&mut self, mimes: &[&str]) -> bool {
@@ -567,9 +657,10 @@ mod win {
 
     /// The files copied in a file manager, listed with the clipboard open only that long; `None`
     /// when it can't be opened. Empty when it holds no file list, or one of more than MAX_BYTES or
-    /// MAX_URIS files: the list is counted before its names are copied.
-    fn file_paths() -> Option<Vec<PathBuf>> {
-        let _open = clipboard_win::Clipboard::new_attempts(10).ok()?;
+    /// MAX_URIS files: the list is counted before its names are copied. `None` too when `copied`
+    /// is the sequence number the clipboard had before something else was copied ([`open_unchanged`]).
+    fn file_paths(copied: Option<NonZeroU32>, mode: OpenMode) -> Option<Vec<PathBuf>> {
+        let _open = open_unchanged(copied, mode)?;
         let mut files = vec![];
         if copy_registered(formats::CF_HDROP, MAX_BYTES).is_some_and(|block| drop_files_within(&block, MAX_URIS)) {
             let _ = raw::get_file_list_path(&mut files);
@@ -4422,5 +4513,42 @@ mod tests {
         assert!(dib_file(&d).is_none());
         assert!(dib_image(&dib(40, 1, 1, 32, 0, &[], &[])).is_none());
         assert!(dib_image(&dib(40, 0, 0, 32, 0, &[], &[])).is_none());
+    }
+
+    /// On Windows an app that renders its data only when asked for it (delayed rendering) keeps
+    /// the reader waiting until it has: a paste's read asks only whether the clipboard holds the
+    /// format at once, and reads it on the thread that runs the work.
+    #[test]
+    fn a_read_on_any_thread_waits_for_the_owner_in_its_work() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let read_ran = Arc::new(AtomicBool::new(false));
+        let ran = read_ran.clone();
+        let later = read_on_any_thread_later(
+            &[BITMAP, "text/html"],
+            u64::MAX,
+            |m| {
+                assert_eq!(m, [BITMAP]);
+                true
+            },
+            move |m| {
+                assert_eq!(m, [BITMAP]);
+                ran.store(true, Ordering::SeqCst);
+                Some(ClipboardRead::Now(Flavour { mime: PNG, data: png(3, 2) }))
+            },
+        )
+        .unwrap()
+        .expect("the clipboard holds a bitmap");
+        assert!(!read_ran.load(Ordering::SeqCst), "the clipboard is read in the work, not before it comes back");
+        let flavor = std::thread::spawn(later).join().unwrap().expect("the work reads the bitmap");
+        assert!(read_ran.load(Ordering::SeqCst));
+        assert_eq!((&*flavor.mime, flavor.data), (PNG, png(3, 2)));
+
+        // Nothing to read: no work, and the clipboard is not read.
+        let none = read_on_any_thread_later(&[BITMAP], u64::MAX, |_| false, |_| -> Option<ClipboardRead> { panic!("nothing is held to read") });
+        assert!(none.unwrap().is_none());
+        // A flavour over the limit, found only by the work, is nothing.
+        let large = read_on_any_thread_later(&[TEXT], 2, |_| true, |_| Some(ClipboardRead::Now(Flavour { mime: TEXT, data: b"abc".to_vec() })));
+        assert!(large.unwrap().expect("text is held")().is_none());
     }
 }
