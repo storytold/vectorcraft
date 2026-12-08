@@ -495,6 +495,61 @@ fn the_artboard_tool_shows_the_active_artboard() {
     assert!(!p.shows("Rotate"));
 }
 
+/// #11163: in the Control bar's Transform popover each field's label stands beside its field and every field shows
+/// whole inside the popover, with the Artboard tool (one artboard and two), with ruler guides selected, and with art
+/// selected.
+#[test]
+fn the_transform_popover_shows_its_fields_whole_beside_their_labels() {
+    use craft::ui::contract::Role;
+    fn artboards(n: usize) -> VectorcraftApp {
+        let mut app = new_app();
+        for i in 1..n {
+            app.run("artboard.new", json!({"x": 400.0 * i as f64, "y": 0, "width": 200, "height": 100})).unwrap();
+        }
+        app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+        app
+    }
+    fn guides() -> VectorcraftApp {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
+        app.run("guide.add", json!({"vertical": false, "pos": 45})).unwrap();
+        app.run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        app
+    }
+    fn art() -> VectorcraftApp {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
+        app
+    }
+    /// A view's name, the document that shows it, and its two fields by name with the label painted beside each.
+    type Case = (&'static str, fn() -> VectorcraftApp, [(&'static str, &'static str); 2]);
+    let cases: [Case; 4] = [
+        ("one artboard", || artboards(1), [("Width", "W"), ("Height", "H")]),
+        ("two artboards", || artboards(2), [("Width", "W"), ("Height", "H")]),
+        ("guides", guides, [("X", "X"), ("Y", "Y")]),
+        ("art", art, [("Width", "W"), ("Height", "H")]),
+    ];
+    for (view, make, fields) in cases {
+        let mut p = Panel::new(make(), link);
+        p.click("Transform");
+        assert!(p.app().ui.transform_panel.popover, "{view}: the link opens the popover");
+        let popover = p.rect_role("Transform", Role::DIALOG);
+        let rects = fields.map(|(name, _)| p.rect_role(name, Role::SPIN_BUTTON));
+        for ((name, label), field) in fields.into_iter().zip(rects) {
+            assert!(popover.contains_rect(field), "{view}: {name} {field:?} shows whole inside the popover {popover:?}");
+            let seen = p.seen_rect_role(name, Role::SPIN_BUTTON);
+            assert_eq!(seen, Some(field), "{view}: no clip cuts {name} {field:?}");
+            let labels: Vec<_> =
+                p.painted(label).into_iter().zip(p.painted_clips(label)).filter(|(l, clip)| clip.contains_rect(*l)).map(|(l, _)| l).collect();
+            assert!(
+                labels.iter().any(|l| popover.contains_rect(*l) && field.y_range().contains(l.center().y) && l.right() <= field.left()),
+                "{view}: the label {label} {labels:?} stands beside {name} {field:?}"
+            );
+        }
+        assert!(!rects[0].intersects(rects[1]), "{view}: {} and {} do not overlap", fields[0].0, fields[1].0);
+    }
+}
+
 /// #1597: with only ruler guides selected the panel shows their X or Y, and nothing of the art.
 #[test]
 fn selected_guides_show_their_position() {

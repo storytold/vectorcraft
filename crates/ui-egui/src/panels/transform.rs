@@ -15,10 +15,10 @@ use craft::draw::ui::transform::{
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, GlyphLabel, LabelKind, LabelPress, Props, Show, ShowContainer, SideLabel, Sizing};
+use craft::ui::contract::{Bind, Entry, GlyphLabel, LabelKind, LabelPress, LeastWidth, Props, Show, ShowContainer, SideLabel, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
@@ -714,14 +714,17 @@ pub(crate) fn link(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Transform panel in a popover under `opener`, which a click on it toggles: the Control bar's Transform [`link`],
-/// and its X:, Y:, W: and H: labels.
+/// and its X:, Y:, W: and H: labels. Its body fills a column at least a dock column wide, so the fields fill that width
+/// with their labels beside them when nothing below them sets the width, as with the Artboard tool (#11163).
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response) {
     // The popover's body edits the app, so the open flag is held apart from it for the pass.
     let mut open = app.ui.transform_panel.popover;
     if opener.clicked() {
         open = !open;
     }
-    let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| show(app, ui));
+    let shown = Popover::new(tl!("Transform"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| {
+        Stack::new().fill_width().least_width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+    });
     let clicking = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let panel = &mut app.ui.transform_panel;
     panel.closed_by_press = shown.output.closed == Some(CloseReason::Outside) || (panel.closed_by_press && clicking);
