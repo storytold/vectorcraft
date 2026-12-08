@@ -101,6 +101,11 @@ pub struct GradientUi {
     /// `paint.editGradient` sorts the stops, so the gradient shown mid-gesture is the last preview
     /// re-sorted: the editor's tags name stops of this one.
     pub(crate) begun: Option<Vec<GradientStop>>,
+    /// The editor's stops the open gesture last previewed, tagged against `begun`. The slider gives
+    /// them back to the editor while the gradient still shows that preview: stops tagged afresh
+    /// from the previewed gradient differ from them after an Alt copy (two stops with one tag), and
+    /// the editor would take the difference for a change by the app and cancel the gesture.
+    pub(crate) previewed: Option<GradientStops>,
     /// The Location field's open gesture on the selected stop (a scrub or steps), from its `Begin` until its
     /// `Commit` or `Cancel`, or until the end of another edit's preview it joined. When its recorded interaction is
     /// no longer open, the record stays retired to discard the gesture's remaining events.
@@ -1394,6 +1399,17 @@ fn editor_stops(g: &GradientPaint) -> GradientStops {
     GradientStops::new(stops.map(|(s, tag)| ColorStop::new(s.offset, srgba(&s.color, s.opacity)).with_midpoint(s.midpoint).with_tag(tag)).collect())
 }
 
+/// The stops the slider gives the editor: `previewed`, the open gesture's last preview with the
+/// tags the editor gave it, while `g` still shows that preview; else `g`'s stops tagged afresh.
+fn given_stops(g: &GradientPaint, previewed: Option<&GradientStops>) -> GradientStops {
+    let untagged = |s: &GradientStops| s.color.iter().map(|c| c.with_tag(0)).collect::<Vec<_>>();
+    let now = editor_stops(g);
+    match previewed {
+        Some(p) if p.opacity == now.opacity && untagged(p) == untagged(&now) => p.clone(),
+        _ => now,
+    }
+}
+
 /// The app's stops for the editor's `s`, read by the tags [`editor_stops`] gave `base` (a stop of
 /// gradient `g`'s stops when the gesture began, else of its stops now). A tagged stop keeps its
 /// source's colour, model, swatch link and tint, and takes the editor's location, opacity and
@@ -1441,9 +1457,10 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     };
     let mut shared = selected;
     let midpoints = midpoint_selectable(app);
+    let given = given_stops(g, app.ui.gradient_panel.previewed.as_ref());
     let out = ui
         .push_id(app.ui.gradient_panel.slider_generation, |ui| {
-            GradientEditor::new(tl!("Gradient"), Bind::given(editor_stops(g)))
+            GradientEditor::new(tl!("Gradient"), Bind::given(given))
                 .rules(StopRules::new(StopRows::Combined).alt_drop(AltDrop::Swap))
                 .fields(false)
                 .midpoints(midpoints)
@@ -1467,9 +1484,11 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
         let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
         set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s), None, phase);
+        app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
     if matches!(events.last(), Some(EditEvent::Commit { .. } | EditEvent::Cancel { .. } | EditEvent::Set { .. })) {
         app.ui.gradient_panel.begun = None;
+        app.ui.gradient_panel.previewed = None;
     }
     // A selection made mid-gesture lands with the gesture's commit, as the stops do.
     if out.selected != selected && (events.is_empty() || events.committed().is_some()) {

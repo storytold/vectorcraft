@@ -335,8 +335,8 @@ impl VectorcraftApp {
         self
     }
 
-    /// Lets agents into this window while the ArtCraft Launcher's switch names VectorCraft
-    /// ([`crate::agents`]): their requests, the input they inject and the saves they start read and
+    /// Lets agents into this window while the person lets them use it (“Let AI agents use this
+    /// window”, or with the `AI-MCP` flag the ArtCraft Launcher's switch; [`crate::agents`]): their requests, the input they inject and the saves they start read and
     /// write only inside the agent folders, as with [`Self::with_automation_roots`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
@@ -926,6 +926,7 @@ impl VectorcraftApp {
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
         self.flush_clipboard_out();
         crate::cursors::request_busy(self, &ctx);
+        crate::cursors::trim_window_images(&ctx);
         // A pass egui will discard and rerun is not a presented frame: it must not become the
         // frame-time sample, and it must not issue a capture of what it drew.
         if !ctx.will_discard() {

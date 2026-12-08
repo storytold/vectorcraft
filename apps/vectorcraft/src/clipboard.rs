@@ -338,21 +338,36 @@ fn dib_limits() -> image::Limits {
 #[cfg_attr(not(windows), allow(dead_code))]
 const MAX_DIB_BYTES: usize = 4 * 8192 * 8192 + 4096;
 
-/// Copy device-independent bitmaps in `ids` order when `size` fits in the remaining [`MAX_DIB_BYTES`].
-/// Kept uncompressed bitmaps subtract from that shared budget. Each compressed bitmap is limited
-/// to [`MAX_BYTES`] after copying and does not subtract from the budget. Failed header checks and
-/// oversized compressed copies are discarded before trying the next format. Compressed pixels
-/// are decoded by the deferred work.
+/// The first bytes of a device-independent bitmap that tell whether it is compressed: the size of
+/// its header and, in a BITMAPINFOHEADER or later one, its compression ([`dib_compressed`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+const DIB_HEAD: usize = 20;
+
+/// Copy device-independent bitmaps in `ids` order. `size` gives the size the clipboard reports for
+/// a format, and `get` copies at most the given number of its first bytes. A format whose size is
+/// more than the remaining [`MAX_DIB_BYTES`] is not asked for. Otherwise the header read requests
+/// the smaller of [`DIB_HEAD`] bytes and the reported size. A format that returns fewer bytes
+/// than requested is skipped. The whole bitmap is copied only when its size fits the limit
+/// indicated by the header: each compressed bitmap has [`MAX_BYTES`] to itself (and no more than
+/// the remaining budget), and kept uncompressed bitmaps subtract from that shared budget. Failed header checks and oversized
+/// compressed bitmaps are discarded before trying the next format. Compressed pixels are decoded
+/// by the deferred work.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn copy_dibs(
     ids: impl IntoIterator<Item = u32>,
     mut size: impl FnMut(u32) -> Option<usize>,
-    mut get: impl FnMut(u32) -> Option<Vec<u8>>,
+    mut get: impl FnMut(u32, usize) -> Option<Vec<u8>>,
 ) -> Vec<Vec<u8>> {
     let mut left = MAX_DIB_BYTES;
     ids.into_iter()
         .filter_map(|id| {
-            let dib = copy_within(size(id), left, || get(id)).filter(|dib| dib_decodes(dib))?;
+            let n = size(id).filter(|&n| n > 0 && n <= left)?;
+            // The header read must return the requested byte count before the full copy.
+            let head = get(id, n.min(DIB_HEAD)).filter(|head| head.len() == n.min(DIB_HEAD))?;
+            let limit = if dib_compressed(&head) { MAX_BYTES.min(left) } else { left };
+            // A bitmap no longer than the header bytes was copied whole with them.
+            let dib = if n <= DIB_HEAD { Some(head) } else { copy_within(Some(n), limit, || get(id, n)) };
+            let dib = dib.filter(|dib| dib_decodes(dib))?;
             if dib_compressed(&dib) {
                 if dib.len() > MAX_BYTES {
                     return None;
@@ -716,9 +731,10 @@ mod win {
     use windows::Win32::System::DataExchange::SetClipboardData;
 
     use super::{
-        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, PNG, SVG,
-        TEXT, TryLaterFlavor, copy_dibs, copy_within, decode_png, dib_image, engine_mimes, enhmetafile_bits, first_read, png_flavour, read_flavor,
-        read_image_flavor, read_later_flavor, read_windows_file_list, read_windows_paste, read_windows_text, try_read_later_flavor, windows_formats,
+        BITMAP, ClipboardBackend, ClipboardError, ClipboardImage, ClipboardRead, Cursor, DIB_HEAD, EMF, Flavor, Flavour, LaterFlavor, MAX_BYTES, PNG,
+        SVG, TEXT, TryLaterFlavor, copy_dibs, copy_within, decode_png, dib_image, engine_mimes, enhmetafile_bits, first_read, png_flavour,
+        read_flavor, read_image_flavor, read_later_flavor, read_windows_file_list, read_windows_paste, read_windows_text, try_read_later_flavor,
+        windows_formats,
     };
 
     /// The device-independent bitmaps, the one that carries alpha first. Each is there whenever the
@@ -947,14 +963,16 @@ mod win {
     /// Copy both bitmap formats while the clipboard is open, then decode them in preference order.
     /// Each copy must fit in the remaining shared [`MAX_DIB_BYTES`](super::MAX_DIB_BYTES) budget.
     /// Kept uncompressed bitmaps subtract from it; each compressed bitmap has a separate [`MAX_BYTES`]
-    /// cap checked after copying. Compressed pixels are decoded after the clipboard is closed.
-    /// If decoding fails, the next kept format is tried. Each copy is discarded after it is tried,
-    /// before the image is encoded as PNG. An error when the clipboard holds a bitmap and none of
-    /// its formats is kept: one is over the budget, or each fails to copy or to pass the decoder's
-    /// header checks. The work that comes back gives one when none decodes.
+    /// cap, checked on its header before the bitmap is copied ([`copy_dibs`]). `get` copies at most
+    /// the given number of a format's first bytes. Compressed pixels are decoded after the
+    /// clipboard is closed. If decoding fails, the next kept format is tried. Each copy is
+    /// discarded after it is tried, before the image is encoded as PNG. An error when the clipboard
+    /// holds a bitmap and none of its formats is kept: one is over the budget, or each fails to
+    /// copy, to pass the decoder's header checks or to fit its cap. The work that comes back gives
+    /// one when none decodes.
     pub(super) fn read_dibs(
         mut size: impl FnMut(u32) -> Option<usize>,
-        get: impl FnMut(u32) -> Option<Vec<u8>>,
+        get: impl FnMut(u32, usize) -> Option<Vec<u8>>,
     ) -> Result<Option<ClipboardRead>, String> {
         let sizes: Vec<_> = DIBS.into_iter().map(|id| (id, size(id))).collect();
         let sized = |id| sizes.iter().find(|&&(i, _)| i == id).and_then(|&(_, n)| n);
@@ -985,10 +1003,18 @@ mod win {
                     // A format the clipboard lists can still give no size or data: its owner
                     // renders it only when asked, and can fail to.
                     let listed = formats_of(PNG).chain(DIBS).any(raw::is_format_avail);
-                    let dibs = read_dibs(size_of, |id| {
-                        let mut dib = vec![];
+                    let dibs = read_dibs(size_of, |id, n| {
+                        if n <= DIB_HEAD {
+                            let mut head = [0; DIB_HEAD];
+                            let copied = raw::get(id, &mut head[..n]).ok()?;
+                            return head.get(..copied).map(<[u8]>::to_vec);
+                        }
+                        // The block the clipboard holds keeps its size while it is open: the
+                        // copy is of the `n` bytes that size was checked as, and a different
+                        // size is refused.
+                        let mut dib = Vec::with_capacity(n);
                         raw::get_vec(id, &mut dib).ok()?;
-                        Some(dib)
+                        (dib.len() == n).then_some(dib)
                     })?;
                     return match dibs {
                         None if png_over => Err(too_large(MAX_BYTES)),
@@ -5064,11 +5090,13 @@ mod tests {
             let dibs = copy_dibs(
                 [1, 2],
                 |id| Some(formats[id as usize - 1].0),
-                |id| {
-                    asked.push(id);
+                |id, n| {
                     let (size, header, w, h) = formats[id as usize - 1];
+                    if n == size {
+                        asked.push(id);
+                    }
                     let mut d = if id == bad { vec![] } else { dib(header, w, h, 32, 0, &[], &[]) };
-                    d.resize(size, 0);
+                    d.resize(size.min(n), 0);
                     Some(d)
                 },
             );
@@ -5095,6 +5123,18 @@ mod tests {
         assert_eq!(copy([(v5 - 4, 124, 8192, -8192), full]), (vec![v5], vec![1, 2]));
     }
 
+    /// A `get` for [`copy_dibs`] over the bitmaps in `held` (format `id` at `id - 1`): the first
+    /// bytes of one are copied, and the whole of it is taken out of `held`.
+    fn held_dibs<const N: usize>(mut held: [Option<Vec<u8>>; N]) -> impl FnMut(u32, usize) -> Option<Vec<u8>> {
+        move |id, n| {
+            let slot = &mut held[id as usize - 1];
+            match slot {
+                Some(d) if n < d.len() => Some(d[..n].to_vec()),
+                _ => slot.take(),
+            }
+        }
+    }
+
     /// A first format that the decoder's allocation limit refuses leaves the room to the second:
     /// an 8-bit 16384 × 16384 bitmap fits in [`MAX_DIB_BYTES`], but it decodes to 768 MiB of RGB.
     #[test]
@@ -5106,8 +5146,8 @@ mod tests {
         let small = dib(40, 100, -100, 32, 0, &[], &[0; 4 * 100 * 100]);
         assert!(small.len() > MAX_DIB_BYTES - large.len());
         let (large_len, small_len) = (large.len(), small.len());
-        let mut formats = [Some(large), Some(small)];
-        let dibs = copy_dibs([1, 2], |id| Some([large_len, small_len][id as usize - 1]), |id| formats[id as usize - 1].take());
+        let formats = [Some(large), Some(small)];
+        let dibs = copy_dibs([1, 2], |id| Some([large_len, small_len][id as usize - 1]), held_dibs(formats));
         assert_eq!(dibs.iter().map(Vec::len).collect::<Vec<_>>(), [small_len]);
         assert_eq!(dib_image(&dibs[0]).unwrap().dimensions(), (100, 100));
     }
@@ -5121,21 +5161,20 @@ mod tests {
         let small = dib(40, 1, 1, 32, 0, &[], &bgra(&[RED]));
         let expected = dib_image(&small).unwrap();
         let (bad_len, small_len) = (bad.len(), small.len());
-        let mut formats = [Some(bad), Some(small)];
-        let dibs = copy_dibs([1, 2], |id| Some([bad_len, small_len][id as usize - 1]), |id| formats[id as usize - 1].take());
+        let formats = [Some(bad), Some(small)];
+        let dibs = copy_dibs([1, 2], |id| Some([bad_len, small_len][id as usize - 1]), held_dibs(formats));
         assert_eq!(dibs.iter().map(Vec::len).collect::<Vec<_>>(), [bad_len, small_len]);
         assert_eq!(dibs.into_iter().find_map(|d| dib_image(&d)), Some(expected));
 
         let valid = dib(40, 2, 1, 8, 1, &[0; 1024], &[2, 0, 0x00, 0x01]);
         let valid_len = valid.len();
-        let mut format = Some(valid);
-        let dibs = copy_dibs([1], |_| Some(valid_len), |_| format.take());
+        let dibs = copy_dibs([1], |_| Some(valid_len), held_dibs([Some(valid)]));
         assert_eq!(dibs.len(), 1);
         assert_eq!(dib_image(&dibs[0]).unwrap().dimensions(), (2, 1));
     }
 
     /// A compressed first format that will not decode does not take the room of an uncompressed
-    /// second one, and a compressed one of more than [`MAX_BYTES`] is let go.
+    /// second one, and a compressed one of more than [`MAX_BYTES`] is let go without being copied.
     #[test]
     fn compressed_dibs_leave_the_shared_budget_for_an_uncompressed_fallback() {
         let fallback_len = 4 * 8192 * 8192 + 124;
@@ -5146,30 +5185,71 @@ mod tests {
             assert!(dib_decodes(&bad));
             assert!(dib_image(&bad).is_none());
             assert!(compressed_len + fallback_len > MAX_DIB_BYTES);
-            let mut compressed = Some(bad);
+            let mut compressed = held_dibs([Some(bad)]);
             let mut asked = vec![];
             let dibs = copy_dibs(
                 [1, 2],
                 |id| Some(if id == 1 { compressed_len } else { fallback_len }),
-                |id| {
-                    asked.push(id);
+                |id, n| {
+                    if n > DIB_HEAD {
+                        asked.push(id);
+                    }
                     if id == 1 {
-                        compressed.take()
+                        compressed(1, n)
                     } else {
                         let mut fallback = dib(124, 8192, -8192, 32, 0, &[], &[]);
-                        fallback.resize(fallback_len, 0);
+                        fallback.resize(fallback_len.min(n), 0);
                         Some(fallback)
                     }
                 },
             );
-            assert_eq!(asked, [1, 2]);
             let kept = dibs.iter().map(Vec::len).collect::<Vec<_>>();
             if compressed_len <= MAX_BYTES {
+                assert_eq!(asked, [1, 2]);
                 assert_eq!(kept, [compressed_len, fallback_len]);
             } else {
+                assert_eq!(asked, [2]);
                 assert_eq!(kept, [fallback_len]);
             }
         }
+    }
+
+    /// A compressed bitmap whose size is more than [`MAX_BYTES`] is refused on its header: only its
+    /// first [`DIB_HEAD`] bytes are copied, even when the size fits in [`MAX_DIB_BYTES`].
+    #[test]
+    fn an_oversize_compressed_dib_is_refused_before_it_is_copied() {
+        let header = dib(40, 2, 1, 8, 1, &[0; 1024], &[]);
+        assert!(dib_compressed(&header));
+        for size in [MAX_BYTES + 1, MAX_DIB_BYTES] {
+            let mut asked = vec![];
+            let dibs = copy_dibs(
+                [1],
+                |_| Some(size),
+                |id, n| {
+                    asked.push((id, n));
+                    Some(header[..n.min(header.len())].to_vec())
+                },
+            );
+            assert!(dibs.is_empty(), "{size}");
+            assert_eq!(asked, [(1, DIB_HEAD)], "{size}");
+        }
+    }
+
+    /// A bitmap that gives fewer header bytes than its size claims is refused before the rest of
+    /// it is copied.
+    #[test]
+    fn a_dib_with_a_short_header_is_refused_before_it_is_copied() {
+        let mut asked = vec![];
+        let dibs = copy_dibs(
+            [1],
+            |_| Some(4096),
+            |id, n| {
+                asked.push((id, n));
+                Some(vec![40, 0, 0])
+            },
+        );
+        assert!(dibs.is_empty());
+        assert_eq!(asked, [(1, DIB_HEAD)]);
     }
 
     /// A bitmap whose pixel data exceeds [`MAX_BYTES`] is copied and decoded on every platform.
@@ -5179,8 +5259,7 @@ mod tests {
         d.resize(40 + 4 * 4097 * 4097, 0);
         assert!(d.len() - 40 > MAX_BYTES);
         let size = d.len();
-        let mut data = Some(d);
-        let dibs = copy_dibs([1], |_| Some(size), |_| data.take());
+        let dibs = copy_dibs([1], |_| Some(size), held_dibs([Some(d)]));
         assert_eq!(dibs.len(), 1);
         let img = dib_image(&dibs[0]).unwrap();
         assert_eq!(img.dimensions(), (4097, 4097));
@@ -5382,22 +5461,31 @@ mod tests {
         use clipboard_win::formats::{CF_DIB, CF_DIBV5};
 
         let valid = dib(40, 1, 1, 32, 0, &[], &bgra(&[RED]));
+        let valid_len = valid.len();
         let mut captured = Vec::new();
         let get = |id: u32| match id {
             CF_DIBV5 => Some(vec![40, 0, 0]),
             CF_DIB => Some(valid.clone()),
             _ => None,
         };
+        // A copy of the first `n` bytes at most.
+        let first = |id: u32, n: usize| {
+            get(id).map(|mut d| {
+                d.truncate(n);
+                d
+            })
+        };
         let read = win::read_dibs(
             |id| get(id).map(|d| d.len()),
-            |id| {
-                captured.push(id);
-                get(id)
+            |id, n| {
+                captured.push((id, n));
+                first(id, n)
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(captured, [CF_DIBV5, CF_DIB]);
+        // The 3-byte first format is copied whole with its header bytes, the second after them.
+        assert_eq!(captured, [(CF_DIBV5, 3), (CF_DIB, DIB_HEAD), (CF_DIB, valid_len)]);
         let flavour = read.flavour().unwrap().unwrap();
         assert_eq!(flavour.mime, PNG);
         assert_eq!(pixels(&decode_png(&flavour.data).unwrap()), [RED]);
@@ -5405,28 +5493,28 @@ mod tests {
         captured.clear();
         let read = win::read_dibs(
             |id| if id == CF_DIBV5 { Some(MAX_DIB_BYTES + 1) } else { get(id).map(|d| d.len()) },
-            |id| {
-                captured.push(id);
-                get(id)
+            |id, n| {
+                captured.push((id, n));
+                first(id, n)
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(captured, [CF_DIB]);
+        assert_eq!(captured, [(CF_DIB, DIB_HEAD), (CF_DIB, valid_len)]);
         assert_eq!(read.flavour().unwrap().map(|f| f.mime), Some(PNG));
-        // The limit counts the bytes copied: a short first one that claims the whole limit and
-        // doesn't decode leaves room for the second, which pastes.
+        // A first one that claims the whole limit but gives fewer header bytes is refused before
+        // it is copied, and leaves room for the second, which pastes.
         captured.clear();
         let read = win::read_dibs(
             |id| if id == CF_DIBV5 { Some(MAX_DIB_BYTES) } else { get(id).map(|d| d.len()) },
-            |id| {
-                captured.push(id);
-                get(id)
+            |id, n| {
+                captured.push((id, n));
+                first(id, n)
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(captured, [CF_DIBV5, CF_DIB]);
+        assert_eq!(captured, [(CF_DIBV5, DIB_HEAD), (CF_DIB, DIB_HEAD), (CF_DIB, valid_len)]);
         assert_eq!(read.flavour().unwrap().map(|f| f.mime), Some(PNG));
     }
 
@@ -5439,18 +5527,24 @@ mod tests {
         use clipboard_win::formats::CF_DIBV5;
 
         let broken = |id: u32| (id == CF_DIBV5).then(|| vec![40, 0, 0]);
-        let unread = win::read_dibs(|id| broken(id).map(|d| d.len()), broken);
+        let unread = win::read_dibs(|id| broken(id).map(|d| d.len()), |id, _| broken(id));
         assert!(unread.is_err(), "a bitmap whose header doesn't read is an error");
         // A compressed bitmap is kept on its header; its pixels that don't decode are an error.
         let compressed = |id: u32| (id == CF_DIBV5).then(|| dib(40, 2, 1, 8, 1, &[0; 1024], &[1, 0]));
-        let read = win::read_dibs(|id| compressed(id).map(|d| d.len()), compressed).unwrap().unwrap();
+        let first = |id: u32, n: usize| {
+            compressed(id).map(|mut d| {
+                d.truncate(n);
+                d
+            })
+        };
+        let read = win::read_dibs(|id| compressed(id).map(|d| d.len()), first).unwrap().unwrap();
         assert!(read.flavour().is_err(), "a bitmap that doesn't decode is an error");
-        let over = win::read_dibs(|id| (id == CF_DIBV5).then_some(MAX_DIB_BYTES + 1), |_| panic!("not copied"));
+        let over = win::read_dibs(|id| (id == CF_DIBV5).then_some(MAX_DIB_BYTES + 1), |_, _| panic!("not copied"));
         assert!(over.is_err(), "a bitmap over the limit is an error");
-        let none = win::read_dibs(|_| None, |_| panic!("not copied"));
+        let none = win::read_dibs(|_| None, |_, _| panic!("not copied"));
         assert!(matches!(none, Ok(None)), "no bitmap reads nothing");
         // A bitmap the clipboard reports a size for but gives no data for can't be read either.
-        let lost = win::read_dibs(|id| (id == CF_DIBV5).then_some(3), |_| None);
+        let lost = win::read_dibs(|id| (id == CF_DIBV5).then_some(3), |_, _| None);
         assert!(lost.is_err(), "a bitmap that can't be copied is an error");
     }
 
