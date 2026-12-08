@@ -63,6 +63,16 @@ fn document(away: usize, clip: bool) -> Document {
     in_group(d, members, clip)
 }
 
+/// A document of [`squares`] on its layer, in no group.
+fn layer(away: usize) -> Document {
+    let mut d = Document::new(100.0, 100.0);
+    let (id, members) = (d.layers[0].id, squares(&mut d, away));
+    if let NodeKind::Layer { children, .. } = &mut d.node_mut(id).unwrap().kind {
+        *children = members;
+    }
+    d
+}
+
 /// The members of the group of `d`.
 fn members(d: &Document) -> &[Arc<Node>] {
     d.layers[0].children().and_then(|c| c[0].children()).unwrap()
@@ -71,14 +81,15 @@ fn members(d: &Document) -> &[Arc<Node>] {
 #[test]
 fn a_still_frame_looks_at_as_many_objects_however_many_are_out_of_view() {
     let outline = RenderOptions { outline: true, ..Default::default() };
-    for (what, clip, opts) in [
-        ("group", false, RenderOptions::default()),
-        ("clip group", true, RenderOptions::default()),
-        ("group in Outline view", false, outline.clone()),
-        ("clip group in Outline view", true, outline),
+    for (what, make, opts) in [
+        ("group", (|away| document(away, false)) as fn(usize) -> Document, RenderOptions::default()),
+        ("clip group", |away| document(away, true), RenderOptions::default()),
+        ("group in Outline view", |away| document(away, false), outline.clone()),
+        ("clip group in Outline view", |away| document(away, true), outline),
+        ("layer", layer, RenderOptions::default()),
     ] {
         let looked_at = |away: usize| {
-            let d = document(away, clip);
+            let d = make(away);
             let mut r = Renderer::new();
             // The first frames find where the members are.
             for _ in 0..3 {
