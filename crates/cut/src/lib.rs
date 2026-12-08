@@ -139,11 +139,15 @@ pub struct Tooling {
     /// Blade swivel offset, mm ([`BLADE_OFFSET_MM`]); `None` is craft-plotter's 0.9 mm. Only the
     /// Silhouette dialect sets it ([`Language::sets_blade_offset`]), and a pen has none.
     pub blade_offset_mm: Option<f64>,
+    /// Blade depth in the machine's own steps, within the tool's range ([`Tool::depth`]); `None`
+    /// leaves it to the machine. Only the Silhouette dialect of the CAMEO 3 and later sets it
+    /// ([`Language::sets_depth`]).
+    pub depth: Option<u8>,
 }
 
 impl Default for Tooling {
     fn default() -> Self {
-        Self { tool: Tool::Blade, speed: None, force: None, blade_offset_mm: None }
+        Self { tool: Tool::Blade, speed: None, force: None, blade_offset_mm: None, depth: None }
     }
 }
 
@@ -285,6 +289,11 @@ impl Language {
     pub fn sets_blade_offset(self) -> bool {
         matches!(self, Self::Silhouette(_))
     }
+
+    /// Whether the program sets the depth of a blade the machine adjusts ([`Tool::depth`]).
+    pub fn sets_depth(self) -> bool {
+        matches!(self, Self::Silhouette(Generation::Cameo3 | Generation::Cameo4))
+    }
 }
 
 /// A planned cut job.
@@ -425,6 +434,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
                 speed: tooling.speed,
                 force: tooling.force,
                 blade_offset_mm: tooling.blade_offset_mm.unwrap_or(craft_plotter::ToolSettings::default().blade_offset_mm),
+                depth: tooling.depth,
                 ..craft_plotter::ToolSettings::default()
             },
         }],
@@ -715,6 +725,9 @@ fn check_tooling(o: &Options) -> Result<(), Error> {
     let (t, language) = (&o.tooling, o.language);
     let name = language.name();
     if let Some(m) = o.machine {
+        if m.languages.is_empty() {
+            return Err(Error::Invalid(format!("no program is written for the {} yet: {}", m.name, m.notes)));
+        }
         if !m.languages.contains(&language) {
             return Err(Error::Invalid(format!("the {} does not read {name}", m.name)));
         }
@@ -748,6 +761,18 @@ fn check_tooling(o: &Options) -> Result<(), Error> {
         }
         if !BLADE_OFFSET_MM.contains(&offset) {
             return Err(Error::Invalid("the blade offset must be from 0 to 2 mm".to_string()));
+        }
+    }
+    if let Some(depth) = t.depth {
+        if !language.sets_depth() {
+            return Err(Error::Invalid(format!("{name} sets no blade depth")));
+        }
+        let tool = t.tool.name().to_lowercase();
+        let Some(range) = t.tool.depth() else {
+            return Err(Error::Invalid(format!("the machine does not set the depth of the {tool}")));
+        };
+        if !range.contains(&depth) {
+            return Err(Error::Invalid(format!("the depth of the {tool} must be from {} to {}", range.start(), range.end())));
         }
     }
     Ok(())
