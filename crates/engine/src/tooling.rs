@@ -2071,8 +2071,9 @@ impl Session {
                 Action::Exec(cmd, p) if cmd == "file.place" && self.place_cursor_requests => ui.push(UiRequest::Place(p)),
                 // The place cursor's file, read within the roots of whoever loaded the cursor.
                 Action::Exec(cmd, mut p) if cmd == "file.place" => {
+                    crate::cmd::place::hpgl_cursor_click_at_full_size(&mut p);
                     if let Some(params) = p.as_object_mut() {
-                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK] {
+                        for key in [vectorcraft_tools::place::SOURCE_INDEX, vectorcraft_tools::place::CLICK, vectorcraft_tools::place::FORMAT] {
                             params.remove(key);
                         }
                     }

@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Place Cursor",
             [],
             None,
-            "{paths?: [path…], files?: [{name, dataBase64}…], link?, template?, page?, crop?, text?, dxf?, layers?, hiddenLayers?, importSlices?, thumbnail?: px} load the place cursor (the `place` tool) with up to 100 files (as file.place reads them): a click places the current file at 100% with its top-left corner there, a drag places it at the dragged size (aspect kept), ←/→ and ↑/↓ cycle the files, Esc discards the current one; each placement is a file.place, and the previous tool returns after the last; an encrypted PDF, .ai or .ait file stays in the cursor at 612 × 792 pt (VectorCraft's own size) with needsPassword: true and no thumbnail, and a click on it in the app asks for its password (headless, its file.place fails for want of the password) → {count, files: [{name, format, width, height, thumbnailBase64?, needsPassword?}], skipped: [{name, error}]}",
+            "{paths?: [path…], files?: [{name, dataBase64}…], link?, template?, page?, crop?, text?, dxf?, layers?, hiddenLayers?, importSlices?, thumbnail?: px} load the place cursor (the `place` tool) with up to 100 files (as file.place reads them): a click places the current file at 100% with its top-left corner there, except an HP-GL plot is centered where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning; a drag places it at the dragged size (aspect kept), ←/→ and ↑/↓ cycle the files, Esc discards the current one; each placement is a file.place, and the previous tool returns after the last; an encrypted PDF, .ai or .ait file stays in the cursor at 612 × 792 pt (VectorCraft's own size) with needsPassword: true and no thumbnail, and a click on it in the app asks for its password (headless, its file.place fails for want of the password) → {count, files: [{name, format, width, height, thumbnailBase64?, needsPassword?}], skipped: [{name, error}]}",
             has_doc,
             queue
         ),
@@ -204,6 +204,35 @@ fn hpgl_placed(p: &Value, board: Option<Rect>) -> Result<Option<Affine>> {
     }
     let c = at_param(p)?.or_else(|| board.map(|b| b.center())).unwrap_or_default();
     Ok(Some(Affine::translate(c.to_vec2())))
+}
+
+/// Convert an HP-GL cursor click's native-size rectangle to placement at its center.
+/// Drags, other formats and malformed rectangles keep their parameters.
+pub fn hpgl_cursor_click_at_full_size(p: &mut Value) {
+    if p.get(vectorcraft_tools::place::CLICK) != Some(&Value::Bool(true)) {
+        return;
+    }
+    let hpgl = match p.get(vectorcraft_tools::place::FORMAT) {
+        Some(format) => format == "hpgl",
+        None => p
+            .get("path")
+            .or_else(|| p.get("name"))
+            .and_then(Value::as_str)
+            .and_then(|name| fileio::readable_format(&fileio::extension(name)))
+            .is_some_and(|f| f.id == "hpgl"),
+    };
+    if !hpgl {
+        return;
+    }
+    let Some([x, y, w, h]) = p.get("rect").and_then(finite_numbers) else { return };
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    if w <= 0.0 || h <= 0.0 || !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+    if let Some(params) = p.as_object_mut() {
+        params.remove("rect");
+        params.insert("at".into(), json!([cx, cy]));
+    }
 }
 
 /// The story of the text, RTF or Word file `name` holding `bytes`, with its format and warnings; a
@@ -1332,7 +1361,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
             Ok(l) => {
                 let (w, h) = (l.natural.width(), l.natural.height());
                 let mut f = json!({ "name": l.name, "format": l.format.id, "width": w, "height": h });
-                entries.push(json!({ "params": q, "name": l.name, "width": w, "height": h }));
+                entries.push(json!({ "params": q, "name": l.name, "width": w, "height": h, "format": l.format.id }));
                 if let Some(px) = thumbnail {
                     f["thumbnailBase64"] = json!(thumbnail_png(l, px)?);
                 }
@@ -1345,7 +1374,7 @@ fn read_queue(doc: u64, p: Value, queued: Vec<Value>) -> Result<QueueRead> {
                 if let Some(format) = locked_pdf(&q, &e) {
                     let (w, h) = (LOCKED_PAGE.width(), LOCKED_PAGE.height());
                     files.push(json!({ "name": name, "format": format, "width": w, "height": h, "needsPassword": true }));
-                    entries.push(json!({ "params": q, "name": name, "width": w, "height": h }));
+                    entries.push(json!({ "params": q, "name": name, "width": w, "height": h, "format": format }));
                     continue;
                 }
                 skipped.push(json!({ "name": name, "error": e.to_string() }));

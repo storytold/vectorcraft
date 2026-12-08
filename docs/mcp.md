@@ -12247,7 +12247,9 @@ Placement does not trim composite font or character set names as `type.composite
 
 `file.place.info` describes a file without placing it and `image.info` reports a placed image's link, colour mode and
 effective ppi. `file.place.queue` loads the place cursor (the `place` tool) with several files: headless, drive it
-with `pointer_gesture` (a click places at 100% with the top-left corner there, a drag at the dragged size) and
+with `pointer_gesture` (a click places at 100% with the top-left corner there, except an HP-GL plot is centered
+where its queued box would be, with pages left out from the first that would pass the canvas edge and a warning;
+a drag places at the dragged size) and
 `press_key` (Left/Right/Up/Down cycle, Escape discards the current file). The place tool's state includes a
 read-only `sourceIndex`: the current file's zero-based position in the original load, or null when empty, and a
 read-only `total`: how many files the load held (0 when empty), which the app's cursor shows as `count/total`.
@@ -13864,12 +13866,14 @@ without a picture with "the CGM file holds no picture". CGM can't be written: `d
 ## HP-GL import
 
 `document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer. With
-`document.open`, each page (ended by a `PG` or `FR` page advance) gets its own artboard round its art, and the
-artboards stand in rows from left to right, 20 pt apart, their tops aligned; `file.place` places the art of every page
+`document.open`, each page with art gets its own artboard round its art; `PG` or `FR` with no art since the previous
+advance makes no page or artboard. The artboards stand in rows from left to right, 20 pt apart, their tops aligned;
+the first page that doesn't fit and every page after it are left out, with a warning. `file.place` places the art of every page
 as one group, each page in its own place in the same rows, past the 1,000th page too. Placed at its size, the pages that would
 pass the canvas's edge (±4,000,000 pt) where the group goes (centered on `at`, else on the first artboard's center as
 it is when the group is placed, or where `replace` puts it) are left out from the first such page on, with a warning; placed into a `rect`, which scales the group
-to fit, it keeps them all. A file whose extension no other format reads opens as HP-GL when it starts with plotter
+to fit, it keeps them all. A click of the place cursor places a plot at its size (as `at`), and a drag scales it into the
+dragged box. A file whose extension no other format reads opens as HP-GL when it starts with plotter
 instructions. Older HP-GL files are read by the HP-GL/2 rules for the instructions the two share. The reader follows
 the [HP-GL/2 and HP RTL Reference Guide](https://support.hp.com/sg-en/document/c01121263).
 
