@@ -25,10 +25,10 @@ pub mod units;
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::Value;
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Document, NodeId, NodeKind, Selection};
-use vectorcraft_geom::Affine;
 use vectorcraft_tools::{PaintDefaults, Tool};
 
 pub use cmd::clipboard::{Clipboard, SourceLayer};
@@ -108,6 +108,8 @@ pub struct Session {
     /// ([`Session::painting_tool`]); None for a stop of the selection's paint. A pick armed for
     /// such a stop samples only into a stop selected on that gradient, and otherwise ends.
     pub(crate) stop_pick: Option<cmd::gradient::StopOwner>,
+    /// The point and document revision the Eyedropper was armed for.
+    freeform_point_pick: Option<tooling::FreeformPointPick>,
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
@@ -185,6 +187,9 @@ pub struct Session {
     /// shared by the Gradient tool's annotator, the Gradient and Color panels and agents: read it
     /// with [`Session::selected_stop`].
     pub(crate) gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    /// The Gradient panel's selected midpoint diamond (the one after that stop) and whose gradient it was selected
+    /// on: read it with [`Session::selected_gradient_midpoint`].
+    pub(crate) gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
@@ -273,6 +278,11 @@ pub struct Session {
     /// A filter's output that a run made in the background handed in for `plugin.run` to apply
     /// ([`cmd::plugin::FilterRun::hand_in`]); the next `plugin.run` takes it.
     plugin_output: Option<cmd::plugin::HandedIn>,
+    /// What each panel plug-in keeps between its events, by plug-in id (`plugin.panelEvent`): the
+    /// `state` it last returned, handed back with its next event, with the plug-in's
+    /// [`vectorcraft_plugins::registry::removed_at`] when it was given the state it answered: a
+    /// removal in any session since ends it. Not saved.
+    panel_states: std::collections::BTreeMap<String, (u64, serde_json::Value)>,
     /// The modules a load in another place checked, with the manifest it read
     /// ([`Session::hand_in_checked_plugin`]), the newest last.
     plugin_checked: Vec<cmd::plugin::Checked>,

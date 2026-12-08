@@ -184,13 +184,47 @@ pub struct Pending {
     pub(crate) started: f64,
     /// What stays alive until this entry is removed ([`Placing::keep_next`]).
     _keep: Option<Box<dyn std::any::Any + Send>>,
+    /// The selection its document gets back when the file is not placed ([`Placing::select_on_failure`]).
+    select_on_failure: Option<Reselect>,
+}
+
+/// The user's selection, which a Replace swapped for the object it replaces ([`Placing::select_on_failure`]).
+#[derive(Clone)]
+pub(crate) struct Reselect {
+    /// The document whose selection Replace changed.
+    pub(crate) doc: u64,
+    /// The selection Replace made: the object it swaps.
+    pub(crate) swapped: vectorcraft_doc::Selection,
+    /// The document's selection count ([`vectorcraft_engine::DocState::selections`]) after it.
+    /// The user's selection comes back only while neither changed, whatever else was edited.
+    pub(crate) selections: u64,
+    /// The art then: the user's selection comes back only while each object it holds is as it
+    /// was, so that its selected anchors and segments still name the same points.
+    pub(crate) art: std::sync::Arc<vectorcraft_doc::Document>,
+    /// The group or layer isolated then: the user's selection comes back only in the same isolation.
+    pub(crate) isolation: Option<vectorcraft_doc::NodeId>,
+    /// The user's selection before it.
+    pub(crate) user: vectorcraft_doc::Selection,
+}
+
+/// Drawing and reference conversions kept until a pending Place read finishes.
+pub(crate) struct ConversionHolds {
+    pub(crate) _drawing: Option<vectorcraft_cad::dwg::Held>,
+    pub(crate) _references: Vec<vectorcraft_cad::dwg::Held>,
 }
 
 #[cfg(test)]
 impl Pending {
     /// Does this entry keep a DWG drawing's conversion?
     pub(crate) fn holds_conversion(&self) -> bool {
-        self._keep.as_ref().is_some_and(|keep| keep.is::<vectorcraft_cad::dwg::Held>())
+        self._keep.as_ref().is_some_and(|keep| {
+            keep.is::<vectorcraft_cad::dwg::Held>()
+                || keep.downcast_ref::<ConversionHolds>().is_some_and(|holds| holds._drawing.is_some() || !holds._references.is_empty())
+        })
+    }
+
+    pub(crate) fn held_reference_count(&self) -> usize {
+        self._keep.as_ref().and_then(|keep| keep.downcast_ref::<ConversionHolds>()).map_or(0, |holds| holds._references.len())
     }
 }
 
@@ -202,6 +236,10 @@ pub struct Placing {
     /// dropped: the conversion of a DWG drawing placed through its import options, which the read
     /// then finds without converting the drawing again.
     pub(crate) keep_next: Option<Box<dyn std::any::Any + Send>>,
+    /// The selection the next read started ([`spawn_labeled`]) gives its document back when its
+    /// file is not placed: the user's selection before a DWG drawing's Replace selected the object
+    /// it swaps again.
+    pub(crate) select_on_failure: Option<Reselect>,
     /// The path and the bytes of a drawing placed through its import options: the next place of
     /// that path ([`crate::place::run_for_user`]) places these bytes, the ones the dialog showed,
     /// instead of reading the file again.
@@ -447,6 +485,7 @@ fn spawn_labeled(
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
     let started = crate::export_progress::now(app);
     let keep = app.placing.keep_next.take();
+    let select_on_failure = app.placing.select_on_failure.take();
     app.placing.pending.push(Pending {
         name,
         label: label.clone(),
@@ -461,6 +500,7 @@ fn spawn_labeled(
         hidden: false,
         started,
         _keep: keep,
+        select_on_failure,
     });
     let status = format!("{label}…");
     app.status(status.clone());
@@ -562,24 +602,75 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             let current = Insertion::of(app);
             let insertion = insertion.or_now(current.as_ref(), app, false);
             insertion.clone().set(app);
-            let r = app.session.place_read(*read).map(|_| ()).map_err(|e| e.to_string());
+            let r = app.session.place_read(*read).map(|r| warnings(&r)).map_err(|e| e.to_string());
             if let Some(current) = current {
                 current.restore_changed(&insertion, app);
             }
             r
         }
-        Ok(Read::Queue(read, asks)) => {
-            app.session.place_queue_read(read).map(|r| crate::place::show_thumbnails(app, &r, asks)).map_err(|e| e.to_string())
-        }
+        Ok(Read::Queue(read, asks)) => app
+            .session
+            .place_queue_read(read)
+            .map(|r| {
+                crate::place::show_thumbnails(app, &r, asks);
+                vec![]
+            })
+            .map_err(|e| e.to_string()),
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Err(e) => Err(e),
     };
+    if r.is_err()
+        && let Some(back) = &p.select_on_failure
+    {
+        reselect(app, back);
+    }
     app.sync_views();
     let name = &p.name;
     match r {
         Err(e) if p.dropped => app.status(format!("Couldn't place {name}: {e}")),
         Err(e) => app.status(e),
-        Ok(()) => {}
+        // What didn't come in (a referenced drawing that went missing after its preview).
+        Ok(warnings) => report_warnings(app, warnings),
+    }
+}
+
+/// Show the `warnings` of a place in the status bar: the first, with how many there are, and all
+/// of them in the status bar's hover ([`crate::io::show_with_notes`]). A place without warnings
+/// shows nothing.
+pub(crate) fn report_warnings(app: &mut VectorcraftApp, warnings: Vec<String>) {
+    let Some(first) = warnings.first() else { return };
+    let status = crate::i18n::msg_n(warnings.len() as u64, "Placed with {n} note: {first}", "Placed with {n} notes: {first}", &[("first", first)]);
+    crate::io::show_with_notes(app, status, warnings);
+}
+
+/// The `warnings` of a `file.place` result.
+pub(crate) fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Restore the user's selection while the selection Replace made is unchanged and the user's objects
+/// are still there as they were. The whole selection, guides, slices and new art included, goes through the selection filters as
+/// they are now, and the current layer and active document stay current.
+pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
+    let Some(st) = app.session.documents().iter().find(|st| st.uid == back.doc) else { return };
+    let kept = |id: &vectorcraft_doc::NodeId| st.doc.node(*id).is_some_and(|n| back.art.node(*id) == Some(n));
+    // A symbol part names a child of the symbol's art, which an edit to the symbol can change.
+    let part_kept = back.user.symbol_part.is_none() || std::sync::Arc::ptr_eq(&st.doc, &back.art);
+    if st.selections != back.selections
+        || st.selection != back.swapped
+        || st.isolation != back.isolation
+        || !part_kept
+        || !back.user.objects.iter().all(kept)
+    {
+        return;
+    }
+    let layer = st.active_layer;
+    if let Err(e) = app.session.restore_selection(back.doc, back.user.clone()) {
+        app.status(e.to_string());
+        return;
+    }
+    if let Some(st) = app.session.document_mut(back.doc) {
+        st.active_layer = layer;
     }
 }
 
@@ -861,6 +952,11 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         if !app.placing.pending[i].paste {
             let p = app.placing.pending.remove(i);
             p.token.cancel();
+            if let Some(back) = &p.select_on_failure
+                && app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts)
+            {
+                reselect(app, back);
+            }
             if app.ui.status == format!("{}…", p.label) {
                 app.ui.status.clear();
             }

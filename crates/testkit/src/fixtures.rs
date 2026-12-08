@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{PathData, Rect, shapes};
 
 /// Execute a command and panic with context on error.
 #[track_caller]

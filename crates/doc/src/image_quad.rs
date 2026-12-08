@@ -13,8 +13,8 @@
 
 use std::sync::Arc;
 
-use vectorcraft_geom::kurbo::BezPath;
-use vectorcraft_geom::{Affine, Homography, PathData, Point, Rect, SubPath};
+use craft_geom::kurbo::BezPath;
+use craft_geom::{Affine, Homography, PathData, Point, Rect, SubPath};
 
 use crate::{Appearance, ImageObject, Node, NodeKind};
 

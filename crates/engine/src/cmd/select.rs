@@ -510,7 +510,7 @@ fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Is `n` on the artboard at `r`, as All on Active Artboard takes it: its geometric bounds (a
 /// symbol instance's measured by its art) overlap the artboard, or its center is on it.
-pub(crate) fn on_artboard(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, r: vectorcraft_geom::Rect) -> bool {
+pub(crate) fn on_artboard(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, r: craft_geom::Rect) -> bool {
     n.geometric_bounds_with(symbols).is_some_and(|b| b.intersect(r).area() > 0.0 || vectorcraft_doc::artboard_holds(r, b.center()))
 }
 

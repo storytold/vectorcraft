@@ -11,10 +11,10 @@
 use craft::ui::contract::ShowContainer as _;
 use craft::ui::dialog::{DialogId, HeldOk, StackDialog as _};
 use craft::ui::layout_components::Row;
+use craft_geom::{BezPath, Point};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::GapSize;
-use vectorcraft_geom::{BezPath, Point};
 use vectorcraft_tools::Overlay;
 
 use super::option_form::{self, OptionForm, OptionSpec, Rows, is_on};

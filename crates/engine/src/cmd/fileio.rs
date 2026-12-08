@@ -44,7 +44,7 @@ pub mod jxlread;
 mod legacy_ai;
 mod load;
 mod mesh3d;
-pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, pixels_png, preview_with_clip, size_note};
+pub(crate) use load::{MAX_RASTER_ALLOC, file_clipped, image_clip, pixels_png, preview_dcs_clip, preview_with_clip, size_note};
 mod heifread;
 pub mod hpgl;
 mod jp2read;
@@ -247,13 +247,14 @@ mod tests_svgimport;
 #[cfg(test)]
 mod tests_eps;
 
-// The CGM reader waits on craft-libs#5410 (the `cgm` feature).
-#[cfg(all(test, feature = "cgm"))]
+#[cfg(test)]
 mod tests_cgm;
 #[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]
 mod tests_dxfimport;
+#[cfg(test)]
+mod tests_dxfxref;
 #[cfg(test)]
 mod tests_hpgl;
 #[cfg(test)]

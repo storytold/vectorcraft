@@ -121,10 +121,15 @@ impl Followup {
     }
 }
 
+/// What OK does: writes bytes taken when the question was asked, for one.
+pub(crate) type Then = Box<dyn FnOnce(&mut VectorcraftApp) -> Result<Value, String> + Send>;
+
 /// The tag of a confirmation ([`ask`]): what OK runs, and the access it runs under.
 struct Asked {
     command: Followup,
     params: Value,
+    /// Run on OK instead of `command` ([`ask_then`]).
+    then: Option<Then>,
     /// The document that must still be active for a document-specific confirmation.
     document: Option<DocumentOwner>,
     /// The automation roots in force when asked: the command runs under them.
@@ -190,7 +195,24 @@ pub(crate) fn ask_in_document_contents(app: &mut VectorcraftApp, message: &str, 
     }
 }
 
+/// Ask `message` (with an optional `detail` line); OK runs `then`.
+pub(crate) fn ask_then(app: &mut VectorcraftApp, message: &str, detail: &str, then: Then) {
+    ask_with(app, None, message, detail, Followup::Command(String::new()), Value::Null, Some(then));
+}
+
 fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &str, detail: &str, command: impl Into<Followup>, params: Value) {
+    ask_with(app, document, message, detail, command.into(), params, None);
+}
+
+fn ask_with(
+    app: &mut VectorcraftApp,
+    document: Option<DocumentOwner>,
+    message: &str,
+    detail: &str,
+    command: Followup,
+    params: Value,
+    then: Option<Then>,
+) {
     let Some(dialogs) = app.dialogs() else {
         app.status(format!("{message} (no window to ask in)"));
         return;
@@ -199,7 +221,7 @@ fn ask_for(app: &mut VectorcraftApp, document: Option<DocumentOwner>, message: &
     if !detail.is_empty() {
         prompt = prompt.paragraph(detail.to_string());
     }
-    let asked = Asked { command: command.into(), params, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
+    let asked = Asked { command, params, then, document, scope: ScopeHandle::capture(), automated: app.automation_asked() };
     let prompt = prompt.button(PromptChoice::Proceed, tl!("OK")).button(PromptChoice::Cancel, tl!("Cancel")).tag(asked);
     dialogs.with(|host| host.open(Question(prompt)));
 }
@@ -332,7 +354,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
     };
     if let Some(DialogResult::Ok(mut answer)) = dialogs.with(|host| host.take::<Question>())
         && answer.choice == PromptChoice::Proceed
-        && let Some(Asked { command, params, document, scope, automated }) = answer.take_tag::<Asked>()
+        && let Some(Asked { command, params, then, document, scope, automated }) = answer.take_tag::<Asked>()
     {
         let refusal = document.and_then(|owner| match app.session.active() {
             Some(st) if st.uid == owner.uid => {
@@ -342,7 +364,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         });
         if let Some(reason) = refusal {
             app.status(reason);
-        } else if let Err(e) = scope.run(|| crate::file_asks::as_automated(app, automated, |app| command.run(app, params))) {
+        } else if let Err(e) = scope.run(|| {
+            crate::file_asks::as_automated(app, automated, |app| match then {
+                Some(then) => then(app),
+                None => command.run(app, params),
+            })
+        }) {
             app.status(e);
         }
     }

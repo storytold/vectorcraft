@@ -270,7 +270,7 @@ fn every_arrowhead_preview_draws_its_head() {
     // Rendered on transparent: the head adds ink to its half of the preview.
     let ink = |a: Option<Arrowhead>, start: bool| {
         let d = stroke::arrow_doc(a, start, 56.0, 22.0).unwrap();
-        let img = vectorcraft_render::Renderer::new().render_region(&d, vectorcraft_geom::Rect::new(0.0, 0.0, 56.0, 22.0), 2.0, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&d, craft_geom::Rect::new(0.0, 0.0, 56.0, 22.0), 2.0, false);
         let xs = if start { 0..56 } else { 56..112 };
         xs.flat_map(|x| (0..44).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 64).count()
     };
@@ -280,8 +280,8 @@ fn every_arrowhead_preview_draws_its_head() {
         assert!(ink(Some(a.clone()), true) > plain.1 + 20, "{a:?} at the start");
     }
     // So does a custom head: a 4 × 4 square behind its tip.
-    let pts = [(0.0, -2.0), (4.0, -2.0), (4.0, 2.0), (0.0, 2.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let square = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(0.0, -2.0), (4.0, -2.0), (4.0, 2.0), (0.0, 2.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let square = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let custom = Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new("Square".into(), square)));
     assert!(ink(Some(custom.clone()), false) > plain.0 + 20);
     assert!(ink(Some(custom), true) > plain.1 + 20);
@@ -291,16 +291,16 @@ fn every_arrowhead_preview_draws_its_head() {
 fn a_long_custom_arrowhead_preview_fits_in_its_box() {
     use vectorcraft_doc::Arrowhead;
     // 40 units long and 4 wide, reaching 4 units past its tip.
-    let pts = [(-4.0, -2.0), (36.0, -2.0), (36.0, 2.0), (-4.0, 2.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let bar = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(-4.0, -2.0), (36.0, -2.0), (36.0, 2.0), (-4.0, 2.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let bar = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     // 120 units across: smaller than the smallest head weight can draw it.
-    let pts = [(0.0, -60.0), (4.0, -60.0), (4.0, 60.0), (0.0, 60.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let wall = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(0.0, -60.0), (4.0, -60.0), (4.0, 60.0), (0.0, 60.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let wall = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let heads = [bar, wall].map(|p| Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new("Bar".into(), p))));
     for (head, start) in heads.iter().flat_map(|h| [(h, false), (h, true)]) {
         let d = stroke::arrow_doc(Some(head.clone()), start, 56.0, 22.0).unwrap();
         // Rendered well beyond the 56 × 22 pt box, at 1 pixel a point: all the ink is inside it.
-        let img = vectorcraft_render::Renderer::new().render_region(&d, vectorcraft_geom::Rect::new(-100.0, -50.0, 156.0, 72.0), 1.0, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&d, craft_geom::Rect::new(-100.0, -50.0, 156.0, 72.0), 1.0, false);
         let ink: Vec<(u32, u32)> = (0..256).flat_map(|x| (0..122).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 64).collect();
         assert!(ink.len() > 40, "start {start}: the line and head draw");
         let outside: Vec<&(u32, u32)> = ink.iter().filter(|&&(x, y)| !(100..156).contains(&x) || !(50..72).contains(&y)).collect();
@@ -441,6 +441,98 @@ fn dropdown_row_menu_deletes_saved_profiles_only() {
     panel.click_menu_item("Delete Profile");
     assert!(!panel.app().session.profile_entries().any(|e| e.id == "Mine"), "the saved profile is deleted");
     assert!(panel.app().session.profile_entries().any(|e| e.id == "wave"), "the built-ins stay");
+}
+
+/// A saved row's menu offers Rename…, which opens a field over the row; Enter renames the profile in the library. A
+/// built-in row offers no Rename…, and a name the library refuses leaves the profile as it was.
+#[test]
+fn dropdown_row_menu_renames_saved_profiles_only() {
+    use craft::ui::contract::Role;
+
+    let mut session = vectorcraft_engine::Session::new();
+    session.execute("file.new", &serde_json::json!({"width": 400, "height": 400})).unwrap();
+    let id = session.execute("shape.rectangle", &serde_json::json!({"x": 20, "y": 20, "width": 100, "height": 80})).unwrap()["id"].as_u64().unwrap();
+    session.execute("stroke.set", &serde_json::json!({"weight": 6.0})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Other"})).unwrap();
+    session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 2.0, "right": 9.0})).unwrap();
+    session.execute("stroke.widthProfile.add", &serde_json::json!({"name": "Mine"})).unwrap();
+
+    let app = crate::VectorcraftApp::new(session, Default::default());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, super::stroke::profile_select);
+    let saved = |panel: &crate::tests::panel_harness::Panel| -> Vec<String> {
+        panel.app().session.prefs.width_profiles.iter().map(|p| p.name.clone()).collect()
+    };
+    panel.click_role("Profile", Role::COMBO_BOX);
+
+    panel.secondary_click("Wave");
+    assert!(!panel.shows_role("Rename…", Role::MENU_ITEM), "a built-in can't be renamed");
+    panel.key(Key::Escape, Modifiers::NONE);
+
+    // A taken name is refused, and the profile keeps its name.
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Mine");
+    panel.click_menu_item("Rename…");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Other");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Other", "Mine"], "a taken name is refused");
+    let status = panel.app().ui.status.clone();
+    assert!(status.contains("already called Other"), "the status bar says why: {status}");
+    // The arrow keys preview the row with that name as before.
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Other"), "a refused rename leaves the keys alone");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Mine"));
+
+    if !panel.shows("Mine") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Mine");
+    assert!(panel.shows_role("Rename…", Role::MENU_ITEM), "a saved profile offers Rename…");
+    panel.click_menu_item("Rename…");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Ribbon");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Other", "Ribbon"], "Enter renames the saved profile");
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "the stroke's profile shows its new name");
+
+    // Renaming a profile the stroke doesn't use leaves the stroke and the document alone.
+    let undo_depth = panel.app().session.doc().unwrap().history.undo.len();
+    if !panel.shows("Other") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Other");
+    panel.click_menu_item("Rename…");
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "opening the field previews nothing");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("Lace");
+    panel.key(Key::Space, Modifiers::NONE);
+    panel.type_text(" Edge");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Lace Edge", "Ribbon"]);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "the Enter that renames applies nothing");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "leaving the list applies nothing");
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo_depth, "renaming records no undo step");
+
+    // Enter on an unchanged name ends the rename and applies nothing; the arrow keys then step the list again.
+    if !panel.shows("Lace Edge") {
+        panel.click_role("Profile", Role::COMBO_BOX);
+    }
+    panel.secondary_click("Lace Edge");
+    panel.click_menu_item("Rename…");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), ["Lace Edge", "Ribbon"]);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Ribbon"), "an unchanged name applies nothing");
+    assert!(panel.shows("Lace Edge"), "the list stays open");
+    panel.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Wave"), "the arrow keys preview rows again");
 }
 
 #[test]

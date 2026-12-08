@@ -1,7 +1,7 @@
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
-use vectorcraft_geom::Rect;
 
 use super::{COMMAND, LAYER_NAME};
 use crate::Session;
