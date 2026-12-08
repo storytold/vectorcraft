@@ -525,15 +525,7 @@ impl VectorcraftApp {
         }
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
-        let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi());
-        // A Color Picker samples the screen while it is open. Pin the modal scrim transparent for as long as one is
-        // open: otherwise the capture (and the eyedropper's live samples) read the dimmed composite, not the true
-        // colour under the pointer. Modal input blocking is unchanged (#11062).
-        if !self.color_dialogs.pickers.is_empty()
-            && let Some(no_scrim) = theme::without_scrim(root.theme_id())
-        {
-            root = root.library_theme(no_scrim);
-        }
+        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi());
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
