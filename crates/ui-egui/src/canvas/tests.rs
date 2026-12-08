@@ -460,8 +460,9 @@ fn a_marquee_activates_the_artboard_of_the_art_it_selects() {
     // A marquee over the empty pasteboard clears the selection and leaves the active artboard.
     let below = Point::new(boards[2].x0, boards[2].y1 + 30.0);
     dispatch(&mut app, &event(PointerKind::Down, below), view);
-    dispatch(&mut app, &event(PointerKind::Drag, below + vectorcraft_geom::Vec2::new(20.0, 10.0)), view);
-    dispatch(&mut app, &event(PointerKind::Up, below + vectorcraft_geom::Vec2::new(20.0, 10.0)), view);
+    let past = Point::new(below.x + 20.0, below.y + 10.0);
+    dispatch(&mut app, &event(PointerKind::Drag, past), view);
+    dispatch(&mut app, &event(PointerKind::Up, past), view);
     assert!(app.session.active().unwrap().selection.objects.is_empty());
     assert_eq!(app.view().unwrap().artboard, 0, "clearing the selection keeps the active artboard");
     click(&mut app, boards[1].center());
@@ -602,7 +603,6 @@ fn a_selection_gesture_activates_an_artboard_that_holds_selected_art() {
     // The Rectangle tool draws and selects art on board 1; the active board 0 stays.
     app.views[0].artboard = 0;
     app.select_tool("rectangle");
-    let view = app.view_info();
     let (from, to) = (Point::new(b[1].x0 + 10.0, b[1].y0 + 60.0), Point::new(b[1].x0 + 30.0, b[1].y0 + 80.0));
     let before = app.session.active().unwrap().doc.node_count();
     drag(&mut app, from, to);

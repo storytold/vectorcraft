@@ -894,8 +894,11 @@ fn released_with(app: &mut VectorcraftApp) {
         .into_iter()
         .filter_map(|id| d.doc.node(id).and_then(|n| n.geometric_bounds_with(&symbols)))
         .collect();
-    let lies_on = |r: vectorcraft_geom::Rect, b: &vectorcraft_geom::Rect| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1;
-    if active.and_then(|i| d.doc.artboards.get(i)).is_some_and(|a| bounds.iter().any(|b| lies_on(a.rect, b))) {
+    let lies_on_active = active.and_then(|i| d.doc.artboards.get(i)).is_some_and(|a| {
+        let r = a.rect;
+        bounds.iter().any(|b| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1)
+    });
+    if lies_on_active {
         return;
     }
     let Some(board) = bounds.iter().rev().find_map(|b| d.doc.artboard_for_bounds(*b)) else { return };
