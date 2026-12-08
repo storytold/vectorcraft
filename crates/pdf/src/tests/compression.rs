@@ -6,10 +6,10 @@
 use std::io::Cursor;
 
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft_geom::{Affine, Point};
 use image::{DynamicImage, ImageFormat};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Point};
 
 use crate::*;
 

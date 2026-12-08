@@ -1,10 +1,10 @@
 //! Live blends, envelopes and gradient meshes, driven through `Session::execute`.
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{self, BlendOrientation, BlendSpacing, EnvelopeKind, PreserveShape};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
 use crate::*;
 
@@ -386,6 +386,58 @@ fn blend_expand_makes_group_with_unique_ids() {
     assert_eq!(ids.len(), len);
     assert!(!ids.contains(&NodeId(0)));
     assert!(s.execute("object.blend.release", &json!({})).is_err(), "no longer a blend");
+}
+
+/// Expand Blend of keys `a` and `b` with 3 steps, as one undo step: the kind labels of the
+/// expanded group's objects, and each object's compound path member count (0 for others).
+fn expanded_kinds(s: &mut Session, a: NodeId, b: NodeId) -> Vec<(&'static str, usize)> {
+    sel(s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    let n = undo_len(s);
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(undo_len(s), n + 1, "Expand Blend is one undo step");
+    let members = |c: &Node| if let NodeKind::Compound { children, .. } = &c.kind { children.len() } else { 0 };
+    node(s, g).children().unwrap().iter().map(|c| (c.kind_label(), members(c))).collect()
+}
+
+/// `id`, alone, made a compound path; its new id.
+fn one_member_compound(s: &mut Session, id: NodeId) -> NodeId {
+    sel(s, &[id]);
+    id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+}
+
+#[test]
+fn blend_expand_makes_plain_path_steps_between_compound_paths_of_one_path() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let a = one_member_compound(&mut s, a);
+    let b = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap());
+    let b = one_member_compound(&mut s, b);
+    let kinds = expanded_kinds(&mut s, a, b);
+    // The keys stay as they were drawn; the steps between them are plain paths.
+    assert_eq!(kinds, [("Compound Path", 1), ("Path", 0), ("Path", 0), ("Path", 0), ("Compound Path", 1)]);
+}
+
+#[test]
+fn blend_expand_keeps_compound_steps_between_compound_paths_of_several_paths() {
+    let mut s = session();
+    let ring = |s: &mut Session, x: f64| {
+        let (outer, inner) = (rect(s, x, 0.0, 20.0, 20.0), rect(s, x + 5.0, 5.0, 10.0, 10.0));
+        sel(s, &[outer, inner]);
+        id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap())
+    };
+    let (a, b) = (ring(&mut s, 0.0), ring(&mut s, 100.0));
+    assert_eq!(expanded_kinds(&mut s, a, b), [("Compound Path", 2); 5]);
+}
+
+#[test]
+fn blend_expand_of_plain_paths_gives_no_compound_paths() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    let b = id_of(&s.execute("shape.ellipse", &json!({"x": 100, "y": 0, "width": 20, "height": 20})).unwrap());
+    let kinds = expanded_kinds(&mut s, a, b);
+    assert_eq!(kinds.len(), 5);
+    assert!(kinds.iter().all(|(_, members)| *members == 0), "{kinds:?}");
 }
 
 #[test]
@@ -973,7 +1025,7 @@ fn envelope_transform_moves_mesh_points() {
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
     s.edit("move", |d, _| {
-        d.node_mut(e).unwrap().transform(vectorcraft_geom::Affine::translate((10.0, 20.0)), false);
+        d.node_mut(e).unwrap().transform(craft_geom::Affine::translate((10.0, 20.0)), false);
         Ok(())
     })
     .unwrap();
@@ -1051,7 +1103,7 @@ fn mesh_point_colour_move_and_undo() {
     s.execute("object.mesh.movePoint", &json!({"id": a.0, "index": 3, "x": 120, "y": 130})).unwrap();
     assert_eq!(mesh_of(&s, a).points[3].p, Point::new(120.0, 130.0));
     s.execute("object.mesh.movePoint", &json!({"id": a.0, "index": 3, "x": 125, "y": 130, "handle": 1})).unwrap();
-    assert_eq!(mesh_of(&s, a).points[3].handles[1], vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(mesh_of(&s, a).points[3].handles[1], craft_geom::Vec2::new(5.0, 0.0));
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(mesh_of(&s, a).points[3].p, Point::new(100.0, 100.0));
@@ -1079,7 +1131,7 @@ fn a_mesh_tool_click_keeps_a_stars_points() {
         let border = m.outline().to_bezpath();
         for anchor in &star.subpaths[0].anchors {
             assert!(m.points.iter().any(|q| q.p.distance(anchor.p) < 1e-6), "{:?} is not a mesh point", anchor.p);
-            assert!(vectorcraft_geom::Shape::bounding_box(&border).inflate(1e-6, 1e-6).contains(anchor.p));
+            assert!(craft_geom::Shape::bounding_box(&border).inflate(1e-6, 1e-6).contains(anchor.p));
         }
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(node(&s, a).path_data(), Some(&star));
@@ -1563,7 +1615,7 @@ fn two_colour_image(s: &mut Session, clear_right: bool, linked: bool) -> NodeId 
     s.edit("Place", |d, sel| {
         d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(png));
         let id = d.alloc_id();
-        let xf = vectorcraft_geom::Affine::translate((100.0, 50.0)) * vectorcraft_geom::Affine::scale(2.0);
+        let xf = craft_geom::Affine::translate((100.0, 50.0)) * craft_geom::Affine::scale(2.0);
         let link = linked.then(|| vectorcraft_doc::LinkInfo { path: "/tmp/pic.png".into(), ..Default::default() });
         let im = vectorcraft_doc::ImageObject { key: "pic".into(), width: 8, height: 4, xf, link, placement: Default::default(), pixels: None };
         d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(im))))?;

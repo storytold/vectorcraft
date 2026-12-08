@@ -77,14 +77,7 @@ fn undos(app: &VectorcraftApp) -> usize {
 fn progress(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> String {
     let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| export_progress::show(app, ui));
     out.textures_delta.clear();
-    let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
-    }
-    texts
+    crate::tests_labels::shapes_text(&out)
 }
 
 /// Object › Image Trace › Make traces in the background, the status bar saying so, and its result is
@@ -109,6 +102,60 @@ fn make_traces_off_the_ui_thread_as_one_undo_step() {
     assert_eq!(app.trace_runs.running.len(), 1);
     wait(&mut app);
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Image Trace (Make and Expand)");
+}
+
+/// The app with the Image Trace panel docked with the Gradient panel in the icon column and open in its flyout, drawn in
+/// a window: the frames it takes run it.
+fn in_flyout() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let mut app = crate::testing::windowed(app());
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    (app, frame)
+}
+
+/// A trace the Image Trace panel starts while it shows in its icon column's flyout is applied while the flyout stays
+/// open: the flyout asks nothing, so the result does not wait for it to close (#11147).
+#[test]
+fn a_trace_from_the_panel_in_a_flyout_is_applied_while_the_flyout_shows() {
+    let (mut app, mut frame) = in_flyout();
+    let before = undos(&app);
+    trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
+    trace_runs::wait_until_done(&mut app);
+    frame(&mut app);
+    assert!(app.trace_runs.running.is_empty(), "the trace was applied");
+    assert_eq!(undos(&app), before + 1, "one undo step");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
+/// A dialog opened over the flyout still holds a finished trace until it closes: its OK acts on the document the
+/// trace changes.
+#[test]
+fn a_dialog_over_the_flyout_still_holds_the_trace() {
+    let (mut app, mut frame) = in_flyout();
+    let before = undos(&app);
+    trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
+    crate::menus::invoke(&mut app, "view.rotate", json!({}));
+    trace_runs::wait_until_done(&mut app);
+    frame(&mut app);
+    assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the Rotate View dialog asks");
+    let dialog = super::picks::open_dialogs(&app).pop().expect("the Rotate View dialog").id;
+    super::picks::answer_dialog(&mut app, dialog, &[("angle", json!(0))], true);
+    assert!(super::picks::open_dialogs(&app).is_empty(), "OK closed the dialog");
+    // The first frame after it still reads the pass the dialog showed in.
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.trace_runs.running.is_empty(), "applied once the dialog closed");
+    assert_eq!(undos(&app), before + 1);
 }
 
 /// Starting a trace asks for a frame, so its result is picked up without input: the frame that

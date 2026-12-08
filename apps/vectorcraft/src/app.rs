@@ -10,6 +10,8 @@ use super::{mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
 use vectorcraft_ui_egui::dialogs::safe_mode;
+#[cfg(feature = "wgpu")]
+use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::hang_beacon::{self, BEACON, FrameTime, Stage};
 
 impl eframe::App for App {
@@ -42,11 +44,11 @@ impl eframe::App for App {
         // winit gives the window its caption back when it changes the window's flags (maximize,
         // restore, …): take it off again before the frame is laid out (#1758).
         if let Some(window_frame) = self.window_frame.as_mut() {
-            window_frame();
+            window_frame(super::window_frame::main_window_fullscreen(raw));
         }
-        // The characters Alt + keypad codes typed (#5108).
+        // The keypad digits of Alt + keypad codes leave the frame (#5108).
         #[cfg(windows)]
-        super::windows_alt_codes::raw_input_hook(raw);
+        super::windows_alt_codes::raw_input_hook(ctx, raw);
         // Symbol-font characters a keyboard tool typed (NHM Writer legacy Tamil).
         #[cfg(windows)]
         super::windows_symbol_chars::raw_input_hook(raw);
@@ -65,7 +67,9 @@ impl eframe::App for App {
         }
         // macOS converts the frame from sRGB to the display's profile (#2249).
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
-        super::mac_color_space::tag(ui);
+        if self.metal_layers {
+            super::mac_color_space::tag(ui);
+        }
         file_access::unconfined(|| self.app.ui(ui));
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
@@ -87,7 +91,20 @@ impl eframe::App for App {
         }
         self.end_frame(ui.ctx(), frame);
     }
+    // eframe passes the OpenGL context when its OpenGL renderer is built in (macOS, #11042).
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
+        self.exit();
+    }
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exit();
+    }
+}
+
+impl App {
+    /// The window is closing ([`eframe::App::on_exit`]).
+    fn exit(&mut self) {
         // The window is closing: saving and teardown are not timed for the hang report, and a report
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
@@ -212,6 +229,50 @@ fn end_before_teardown(frames: u64) {
         log::info!("quitting");
         log::logger().flush();
         std::process::exit(0);
+    }
+}
+
+/// Report a loss of the window's graphics device to `loss`. The callback goes through `rs`, so
+/// egui-wgpu also knows of the loss and keeps the lost device's surfaces when the window closes,
+/// where releasing them panics in wgpu's Vulkan backend (gfx-rs/wgpu#9277, #6374).
+#[cfg(feature = "wgpu")]
+pub(crate) fn watch_device_loss(rs: &eframe::egui_wgpu::RenderState, loss: GraphicsLoss, ctx: egui::Context) {
+    rs.set_device_lost_callback(move |reason, msg| loss.report(&ctx, format!("{reason:?}: {msg}")));
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+mod tests {
+    use eframe::egui_wgpu::{RenderState, RendererOptions, WgpuConfiguration, WgpuSetupCreateNew};
+    use eframe::wgpu;
+
+    use super::*;
+
+    /// A render state on wgpu's noop backend, which needs no graphics hardware.
+    fn noop_render_state() -> Result<RenderState, String> {
+        let instance_descriptor = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions { noop: wgpu::NoopBackendOptions::enabled(), ..Default::default() },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        let config = WgpuConfiguration {
+            wgpu_setup: WgpuSetupCreateNew { instance_descriptor, ..WgpuSetupCreateNew::without_display_handle() }.into(),
+            ..Default::default()
+        };
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        pollster::block_on(RenderState::create(&config, &instance, None, RendererOptions::default())).map_err(|e| e.to_string())
+    }
+
+    /// A lost device reaches the app's report and egui-wgpu's own flag, which keeps the window's
+    /// surfaces from being released as it closes.
+    #[test]
+    fn a_lost_graphics_device_is_known_to_the_app_and_the_painter() {
+        let (rs, loss) = (noop_render_state().unwrap(), GraphicsLoss::default());
+        watch_device_loss(&rs, loss.clone(), egui::Context::default());
+        assert!(!rs.is_device_lost() && loss.take().is_none(), "nothing lost yet");
+        rs.device.destroy();
+        let _ = rs.device.poll(wgpu::PollType::Poll);
+        assert!(loss.take().is_some(), "the app hears of the loss");
+        assert!(rs.is_device_lost(), "egui-wgpu hears of the loss");
     }
 }
 

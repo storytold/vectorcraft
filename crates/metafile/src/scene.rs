@@ -7,12 +7,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::stroke;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 
 use craft_metafile::write::Image;
 
@@ -483,6 +483,9 @@ impl<'a> Scene<'a> {
     }
 
     fn stroke(&mut self, bp: &BezPath, rule: FillRule, st: &StrokeLayer, bounds: Rect) {
+        if st.blend != BlendMode::Normal {
+            self.warn(BLENDING);
+        }
         if st.brush.is_some()
             && self.nest < MAX_NEST
             && let Some(art) = self.brush_art(bp, st)
@@ -494,9 +497,6 @@ impl<'a> Scene<'a> {
             self.nest -= 1;
             self.opacity = opacity;
             return;
-        }
-        if st.blend != BlendMode::Normal {
-            self.warn(BLENDING);
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
         // filled.

@@ -18,13 +18,15 @@ vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif"] }
 vectorcraft-format = { workspace = true }
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 vectorcraft-svg = { workspace = true }
 vectorcraft-mcp = { workspace = true }
 vectorcraft-render = { workspace = true }
 vectorcraft-text = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
+# The agent settings and the desktop app to start for plain `mcp` (the shared `src/agent_settings.rs`).
+craft = { workspace = true, features = ["automation-agents"] }
 
 # `perf` on Windows (src/perf.rs) reads how busy the processors are (GetSystemTimes) and this
 # process's working set (GetProcessMemoryInfo) through winsafe's safe wrappers over Win32 (MIT),
@@ -47,4 +49,18 @@ objc2-core-text = { version = "0.3", default-features = false, features = ["std"
 [dev-dependencies]
 tempfile = "3"
 vectorcraft-testkit = { workspace = true }
+# DWG files for the `info` test, written from DXF by craft-dwg.
+craft-dwg = { workspace = true }
 serde_json = { workspace = true }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = [
+    "apps/vectorcraft/src/agent_settings.rs",
+    "apps/vectorcraft/src/mac_fonts.rs",
+    "apps/vectorcraft/src/prefs_dir.rs",
+    "apps/vectorcraft/src/profile.rs",
+    "apps/vectorcraft/src/system_fonts.rs",
+    "apps/vectorcraft/src/windows_cores.rs",
+    "crates/plugins/tests/fixtures/desaturate.wasm",
+]

@@ -180,16 +180,24 @@ pub const UNMATCHED_GLYPHS_NOTE: &str = "text whose glyphs differ from the insta
 pub const RESHAPED_TEXT_NOTE: &str =
     "text that would not look as it does in the file if set as type (a script whose letters join) was kept as outlines";
 
+/// Warning: type in a font the file carries that draws a character with a different glyph than
+/// the rest of the file does in that font (an alternate letter) was kept as outlines: the font kept
+/// with the document has one glyph per character ([`crate::import_fonts`]).
+pub const CONFLICTING_GLYPHS_NOTE: &str =
+    "text that uses a different glyph for a character than the rest of its font (such as an alternate letter) was kept as outlines";
+
 /// The end of the warning that glyphs whose characters the file doesn't name were kept as
 /// outlines, after "text in" and the font's name.
 pub const UNNAMED_CHARACTERS_NOTE: &str = "whose characters the file doesn't name (U+FFFD) was kept as outlines";
 
 /// Is `note` one of the warnings that glyphs were kept as outlines ([`OUTLINED_TEXT_NOTE`],
-/// [`UNMATCHED_GLYPHS_NOTE`], [`RESHAPED_TEXT_NOTE`], [`UNNAMED_CHARACTERS_NOTE`])?
+/// [`UNMATCHED_GLYPHS_NOTE`], [`RESHAPED_TEXT_NOTE`], [`CONFLICTING_GLYPHS_NOTE`],
+/// [`UNNAMED_CHARACTERS_NOTE`])?
 pub fn is_outlines_note(note: &str) -> bool {
     note == OUTLINED_TEXT_NOTE
         || note == UNMATCHED_GLYPHS_NOTE
         || note == RESHAPED_TEXT_NOTE
+        || note == CONFLICTING_GLYPHS_NOTE
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 

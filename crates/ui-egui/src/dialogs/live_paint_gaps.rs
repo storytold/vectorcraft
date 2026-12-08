@@ -11,10 +11,10 @@
 use craft::ui::contract::ShowContainer as _;
 use craft::ui::dialog::{DialogId, HeldOk, StackDialog as _};
 use craft::ui::layout_components::Row;
+use craft_geom::{BezPath, Point};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
 use vectorcraft_doc::GapSize;
-use vectorcraft_geom::{BezPath, Point};
 use vectorcraft_tools::Overlay;
 
 use super::option_form::{self, OptionForm, OptionSpec, Rows, is_on};
@@ -198,7 +198,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         Some(Ok(done)) => Some(done["gaps"].clone()),
         Some(Err(e)) => {
             app.status(e);
-            None
+            // The failed preview rolled the groups back, so the gaps an earlier one found are gone too.
+            Some(Value::Null)
         }
         None => None,
     };
@@ -517,6 +518,23 @@ mod tests {
         set(&app, "preview", json!(false)).unwrap();
         pump_all(&mut app);
         assert!(!drawn(&mut app), "no preview, no gap");
+    }
+
+    /// A preview that fails after one that found gaps leaves no gaps drawn from the earlier one.
+    #[test]
+    fn a_failed_preview_draws_no_earlier_gaps() {
+        let mut app = app();
+        gapped_group(&mut app);
+        app.run("ui.livePaintGapOptions", json!({})).unwrap();
+        set(&app, "detect", json!(true)).unwrap();
+        set(&app, "preview", json!(true)).unwrap();
+        pump_all(&mut app);
+        assert_eq!(overlays(&app).len(), 1, "the gap is previewed");
+        // A custom size past 72 pt is refused, and the preview with it fails.
+        set(&app, "size", json!("custom")).unwrap();
+        set(&app, "custom", json!(100.0)).unwrap();
+        pump_all(&mut app);
+        assert!(overlays(&app).is_empty(), "{:?}", overlays(&app));
     }
 
     /// With Preview on, a Gap Preview Color with an alpha part is not previewed: the group keeps

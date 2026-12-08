@@ -5,10 +5,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::FillRule;
 use serde_json::{Value, json};
 use vectorcraft_doc::overprint::OverprintBlack;
 use vectorcraft_doc::{Document, ImageMap, Node, NodeId, NodeKind};
-use vectorcraft_geom::FillRule;
 
 use super::appearance::{ItemTarget, item_target};
 use super::edit::selected_roots;
@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Attributes",
             [],
             None,
-            "{ids?|id?, item?, target?: \"object\"|\"contents\"} → {ids, overprintFill, overprintStroke, showCenter, imageMap: \"none\"|\"rectangle\"|\"polygon\", url, note, fillRule: \"nonZero\"|\"evenOdd\" (of the paths and compound paths in them), reversed (their subpaths run counter-clockwise on screen: Reverse Path Direction On), recentUrls: [newest first, at most 30]} the Attributes panel's values for `ids` or the selection, overprint aimed as object.setOverprint aims; a value is null where they differ (or nothing has a fill, stroke or path)",
+            "{ids?|id?, item?, target?: \"object\"|\"contents\"} → {ids, overprintFill, overprintStroke, showCenter, imageMap: \"none\"|\"rectangle\"|\"polygon\", url, note, fillRule: \"nonZero\"|\"evenOdd\" (of the paths and compound paths in them), reversed (their subpaths run counter-clockwise on screen: Reverse Path Direction On), recentUrls: [newest first, at most 30], symbolPart: bool} the Attributes panel's values for `ids` or the selection, overprint aimed as object.setOverprint aims; a value is null where they differ (or nothing has a fill, stroke or path). While an object of a dynamic symbol instance's art is selected, without ids or id, symbolPart is true, ids is the instance, imageMap, url and note are the instance's (attributes.set changes them), and overprintFill, overprintStroke, showCenter, fillRule and reversed are null",
             has_doc,
             |s, p| Ok(attributes(s, p)?.to_json())
         ),
@@ -57,6 +57,10 @@ pub struct AttributesInfo {
     pub reversed: Option<bool>,
     /// [`Session::recent_urls`].
     pub recent_urls: Vec<String>,
+    /// An object of a dynamic symbol instance's art is selected ([`super::brushsym::selected_part`]): the targets
+    /// are its instance, whose image map, URL and note these are, and the values that belong to the selected
+    /// object itself (overprint, Show Center, the fill rule and the path direction) are `None`.
+    pub symbol_part: bool,
 }
 
 impl AttributesInfo {
@@ -72,6 +76,7 @@ impl AttributesInfo {
             "fillRule": self.fill_rule.map(super::attributes::rule_name),
             "reversed": self.reversed,
             "recentUrls": self.recent_urls,
+            "symbolPart": self.symbol_part,
         })
     }
 }
@@ -213,6 +218,12 @@ fn set_overprint(s: &mut Session, p: &Value) -> Result<Value> {
 fn attributes(s: &Session, p: &Value) -> Result<AttributesInfo> {
     const C: &str = "attributes.info";
     let d = &s.doc()?.doc;
+    if let Some(instance) = super::attributes::picked_instance(s, p, C)? {
+        let mut info = AttributesInfo { ids: vec![instance], recent_urls: s.recent_urls.clone(), symbol_part: true, ..Default::default() };
+        super::attributes::fill_info(d, &mut info);
+        (info.show_center, info.fill_rule, info.reversed) = (None, None, None);
+        return Ok(info);
+    }
     let mut info = AttributesInfo { ids: targets(s, p)?, recent_urls: s.recent_urls.clone(), ..Default::default() };
     super::attributes::fill_info(d, &mut info);
     for (fill, item, ids) in aims(s, p, C, [true, false], false)? {

@@ -54,8 +54,8 @@ fn fills(s: &Session, id: NodeId, x: f64, y: f64) -> bool {
     let (path, rule) = node_path(&node(s, id)).unwrap();
     let w = path.to_bezpath().winding(kurbo::Point::new(x, y));
     match rule {
-        vectorcraft_geom::FillRule::EvenOdd => w % 2 != 0,
-        vectorcraft_geom::FillRule::NonZero => w != 0,
+        craft_geom::FillRule::EvenOdd => w % 2 != 0,
+        craft_geom::FillRule::NonZero => w != 0,
     }
 }
 
@@ -290,7 +290,7 @@ fn art_too_detailed_to_bridge_is_refused_with_a_message_that_says_so() {
                 zigzag.line_to((100.0 + i as f64 * 0.001, if i % 2 == 0 { 100.0 } else { 101.0 }));
             }
             zigzag.close_path();
-            let huge = vectorcraft_geom::PathData::from_bezpath(&zigzag);
+            let huge = craft_geom::PathData::from_bezpath(&zigzag);
             let n = vectorcraft_doc::Node::path(d.alloc_id(), huge, vectorcraft_doc::Appearance::default());
             let id = n.id;
             d.insert(parent, usize::MAX, n)?;

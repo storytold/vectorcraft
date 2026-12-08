@@ -24,11 +24,11 @@ use std::{
     sync::Arc,
 };
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, roots_of, selected_roots};
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Appearance Item",
             [],
             None,
-            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it → {index}",
+            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
             has_selection,
             set_active_item
         ),
@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The Appearance panel's active row, remembered for the selection it was chosen in.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveItem {
     doc: u64,
     objects: Vec<NodeId>,
@@ -216,6 +216,16 @@ impl Session {
         }
         let n = st.doc.node(*a.objects.first()?)?;
         (a.index < n.appearance.items.len()).then_some(a.index)
+    }
+
+    /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
+    /// restored gradient mark was selected on. Nothing changes when the object has no such item.
+    pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
+        let Some(st) = self.active() else { return };
+        let objects = st.selection.subjects().to_vec();
+        if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
+        }
     }
 
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
@@ -956,6 +966,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let index = match p.get("index") {
         Some(Value::Null) => {
             s.active_appearance_item = None;
+            clear_preview_item(s);
             return Ok(json!({ "index": Value::Null }));
         }
         Some(_) => index_param(p, "index", C)?,
@@ -968,7 +979,19 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = st.uid;
     s.fill_active = fill;
     s.active_appearance_item = Some(ActiveItem { doc, objects, index });
+    clear_preview_item(s);
     Ok(json!({ "index": index }))
+}
+
+fn clear_preview_item(s: &mut Session) {
+    if !s.previewing {
+        if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.active_appearance_item = None;
+        }
+        if let Some(held) = &mut s.held_interaction {
+            held.interaction.active_appearance_item = None;
+        }
+    }
 }
 
 fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {

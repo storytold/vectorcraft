@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::shapes;
+use craft_geom::shapes;
 
 mod lookups;
 mod slices;
@@ -820,6 +820,28 @@ fn reid_gives_fresh_ids() {
     assert_ne!(copy.id, g);
     let ids: Vec<NodeId> = copy.children().unwrap().iter().map(|c| c.id).collect();
     assert!(!ids.contains(&a) && !ids.contains(&b));
+}
+
+/// A copy of an Image Trace object records the copies of the objects its trace made, nested ones
+/// included, and not the copy of an object added to it later.
+#[test]
+fn reid_remaps_what_a_tracing_records_it_made() {
+    let (mut d, a, b) = doc_with_rects();
+    let na = (*d.remove(a).unwrap()).clone();
+    let nb = (*d.remove(b).unwrap()).clone();
+    let inner = d.alloc_id();
+    let inner = Node::group(inner, vec![Arc::new(na)]);
+    let mut tracing = Node::group(d.alloc_id(), vec![Arc::new(inner.clone()), Arc::new(nb)]);
+    tracing.extras_mut().trace = Some(Box::new(serde_json::json!({"preset": "Default"})));
+    tracing.set_trace_made(&crate::TraceMade::of([inner.id, a]));
+    let copy = d.reid(&tracing);
+    let made = copy.trace_made().unwrap();
+    let ch = copy.children().unwrap();
+    let (inner_copy, added_copy) = (&ch[0], &ch[1]);
+    let a_copy = inner_copy.children().unwrap()[0].id;
+    assert!(made.contains(inner_copy.id) && made.contains(a_copy));
+    assert!(!made.contains(added_copy.id) && !made.contains(inner.id) && !made.contains(a) && !made.contains(b));
+    assert_eq!(made, crate::TraceMade::of([inner_copy.id, a_copy]));
 }
 
 /// A copy of a node in the document takes the Symbol Set Density recorded for it; a node from

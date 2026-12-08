@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::Affine;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -291,7 +291,7 @@ fn a_colorized_warped_image_is_written_once_for_all_its_pieces() {
         let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
         n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
         // 0.5 to 1.5 times as wide from left to right.
-        let stretch = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(p.x * (0.5 + p.x / 144.0), p.y);
+        let stretch = |p: craft_geom::Point| craft_geom::Point::new(p.x * (0.5 + p.x / 144.0), p.y);
         let warped = vectorcraft_doc::live::mesh_warp_image(&n, &im, &stretch, 4, false, false);
         d.insert(d.default_layer(), 0, warped).unwrap();
         let settings: PdfSettings = serde_json::from_value(serde_json::json!({ "compression": compression })).unwrap();

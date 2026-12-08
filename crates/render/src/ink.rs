@@ -783,9 +783,9 @@ mod tests {
 
     #[test]
     fn cmyk_images_show_through_the_profile_and_paint_their_own_inks() {
+        use craft_geom::{Affine, Rect, shapes};
         use vectorcraft_color::Paint;
         use vectorcraft_doc::{Appearance, ImageObject, Node, NodeKind};
-        use vectorcraft_geom::{Affine, Rect, shapes};
 
         use crate::Renderer;
 
@@ -807,10 +807,15 @@ mod tests {
         let shown = r.render_region(&d, region, 1.0, true).pixels;
         let at = |px: &[u8], x: usize| px[(5 * 20 + x) * 4..][..4].to_vec();
         let (image, fill) = (at(&shown, 5), at(&shown, 15));
-        assert!(image.iter().zip(&fill).all(|(a, b)| a.abs_diff(*b) <= 2), "{image:?} vs {fill:?}");
+        let diffs: Vec<u8> = image.iter().zip(&fill).map(|(a, b)| a.abs_diff(*b)).collect();
+        assert_eq!(diffs.len(), 4, "{image:?} vs {fill:?}");
+        assert!(diffs.iter().all(|&g| g <= 2), "{image:?} vs {fill:?}");
         // CMYK exports draw ink amounts: the image's own.
         let inks = r.render_region_inks(&d, region, 1.0, &RenderOptions::default());
-        assert!(at(&inks, 5).iter().zip(ink).all(|(a, b)| a.abs_diff(b) <= 1), "{:?}", at(&inks, 5));
+        let drawn = at(&inks, 5);
+        let diffs: Vec<u8> = drawn.iter().zip(ink).map(|(a, b)| a.abs_diff(b)).collect();
+        assert_eq!(diffs.len(), 4, "{drawn:?}");
+        assert!(diffs.iter().all(|&g| g <= 1), "{drawn:?}");
     }
 
     #[test]
