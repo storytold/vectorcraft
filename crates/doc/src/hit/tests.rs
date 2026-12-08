@@ -3933,3 +3933,104 @@ fn touched_by_path_handles_collinear_strokes_painted_items_and_nonrect_clips() {
     assert_eq!(hit, [mask_id, visible_id], "crosses mask hypotenuse and visible child, never hidden clipped-away child");
     assert!(!hit.contains(&hidden_id));
 }
+
+#[test]
+fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and_reversal_bevel() {
+    // 1. Two identical contours in an EvenOdd clipping mask cancel: hidden child is never selected,
+    //    while dragging along/across the mask's own contour still selects the mask.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let c1 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let c2 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let cancel_mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(c1), Arc::new(c2)], rule: FillRule::EvenOdd });
+    let mask_id = cancel_mask.id;
+    let hidden_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 110.0, 110.0)), Appearance::default_art());
+    let hidden_id = hidden_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(cancel_mask), Arc::new(hidden_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    let edge_drag = [Point::new(10.0, 0.0), Point::new(90.0, 0.0)];
+    assert_eq!(touched_by_path_in_view(&d, &edge_drag, None, false, false), [mask_id]);
+    assert!(!touched_by_path_in_view(&d, &[Point::new(-20.0, 50.0), Point::new(120.0, 50.0)], None, false, false).contains(&hidden_id));
+
+    // 2. Distorted image is tested against its actual quadrilateral frame, not its AABB.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "Plain".into(),
+        width: 100,
+        height: 100,
+        xf: vectorcraft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut img_node = Node::new(img_id, NodeKind::Image(Box::new(im)));
+    img_node.set_image_corners([Point::new(40.0, 0.0), Point::new(60.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)]).unwrap();
+    d.insert(Some(l), 0, img_node).unwrap();
+    assert!(touched_by_path_in_view(&d, &[Point::new(10.0, 10.0), Point::new(20.0, 10.0)], None, false, false).is_empty());
+    assert_eq!(touched_by_path_in_view(&d, &[Point::new(45.0, 10.0), Point::new(55.0, 10.0)], None, false, false), [img_id]);
+
+    // 3. Butt-capped stroke entered through its end face with both drag endpoints outside.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut butt = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    butt.cap = crate::LineCap::Butt;
+    let butt_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            butt_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(butt)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(touched_by_path_in_view(&d, &[Point::new(-20.0, 1.0), Point::new(5.0, 11.0)], None, false, false), [butt_id]);
+
+    // 4. Width profile bulge between quarter-point samples hits; uniform narrow profile misses.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut profiled = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    profiled.profile =
+        Some(crate::WidthProfile { points: vec![(0.0, 0.1, 0.1), (0.08, 0.1, 0.1), (0.10, 2.0, 2.0), (0.12, 0.1, 0.1), (1.0, 0.1, 0.1)] });
+    let prof_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            prof_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(profiled)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    let bulge_drag = [Point::new(5.0, 8.0), Point::new(15.0, 8.0)];
+    assert_eq!(touched_by_path_in_view(&d, &bulge_drag, None, false, false), [prof_id]);
+    let mut narrow = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    narrow.profile = Some(crate::WidthProfile { points: vec![(0.0, 0.1, 0.1), (1.0, 0.1, 0.1)] });
+    d.node_mut(prof_id).unwrap().appearance = Appearance { items: vec![AppearanceItem::Stroke(narrow)], ..Appearance::default() }.into();
+    assert!(touched_by_path_in_view(&d, &bulge_drag, None, false, false).is_empty());
+
+    // 5. Zero-area 180° reversal bevel does not create an unbounded hit strip.
+    let mut d = Document::new(1200.0, 1200.0);
+    let l = d.layers[0].id;
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    bp.line_to((100.0, 0.0));
+    bp.line_to((0.0, 0.0));
+    bp.move_to((0.0, 1000.0));
+    bp.line_to((10.0, 1000.0));
+    let mut bevel_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    bevel_st.join = crate::LineJoin::Bevel;
+    let rev_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(rev_id, PathData::from_bezpath(&bp), Appearance { items: vec![AppearanceItem::Stroke(bevel_st)], ..Appearance::default() }),
+    )
+    .unwrap();
+    assert!(touched_by_path_in_view(&d, &[Point::new(90.0, 1000.0), Point::new(110.0, 1000.0)], None, false, false).is_empty());
+}

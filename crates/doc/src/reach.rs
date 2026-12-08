@@ -550,8 +550,41 @@ impl StrokeLayer {
                         return true;
                     }
                 }
-                if self.profile.is_some() && [0.25, 0.5, 0.75].into_iter().any(|u| self.hits(bp, rule, proj(seg.eval(u)), 0.0)) {
-                    return true;
+                // Test entry through either perpendicular end-slice (butt caps, corner-stopped ends).
+                if full > 0.0 {
+                    for (at, tn) in [(seg.start(), tangent(&seg, 0.0)), (seg.end(), tangent(&seg, 1.0))] {
+                        let n = Vec2::new(-tn.y, tn.x) * full;
+                        if let Some(pt) = segment_intersects_segment(a, b, at - n, at + n)
+                            && self.hits(bp, rule, pt, 0.0)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if let Some(pr) = &self.profile
+                && !pr.points.is_empty()
+            {
+                let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+                let total = lens.iter().sum::<f64>().max(1e-12);
+                let mut fracs: Vec<f64> = pr.points.iter().map(|&(t, _, _)| t.clamp(0.0, 1.0)).collect();
+                fracs.sort_by(f64::total_cmp);
+                fracs.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
+                let mids: Vec<f64> = fracs.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
+                for frac in fracs.into_iter().chain(mids) {
+                    let Some((at, tn)) = point_and_tangent_at_frac(&segs, &lens, total, frac) else { continue };
+                    if self.hits(bp, rule, proj(at), 0.0) {
+                        return true;
+                    }
+                    let (lf, rf) = pr.at(frac);
+                    let ln = Vec2::new(tn.y, -tn.x);
+                    let c0 = at - ln * (half * rf.max(0.0));
+                    let c1 = at + ln * (half * lf.max(0.0));
+                    if let Some(pt) = segment_intersects_segment(a, b, c0, c1)
+                        && self.hits(bp, rule, pt, 0.0)
+                    {
+                        return true;
+                    }
                 }
             }
             if full <= 0.0 {
@@ -797,23 +830,32 @@ fn curve_tangent_extrema(seg: PathSeg, normal: Vec2) -> [Option<f64>; 2] {
 }
 
 /// If segment `a..b` intersects the closed convex polygon `poly` (at least 3 vertices), returns a
-/// point on the segment inside or on `poly`.
+/// point on the segment inside or on `poly`. Zero-area (collinear) polygons are tested against the
+/// finite span of their edges instead of unbounded half-planes.
 fn segment_in_convex(poly: &[Point], a: Point, b: Point) -> Option<Point> {
     let n = poly.len();
     if n < 3 {
         return None;
     }
-    let center = poly.iter().fold(Vec2::ZERO, |acc, p| acc + p.to_vec2()) / n as f64;
-    let center = center.to_point();
+    let area2: f64 = (0..n)
+        .map(|i| {
+            let (p, q) = (poly[i], poly[(i + 1) % n]);
+            (p.x - poly[0].x) * (q.y - poly[0].y) - (p.y - poly[0].y) * (q.x - poly[0].x)
+        })
+        .sum();
+    if area2.abs() <= 1e-9 {
+        return (0..n).find_map(|i| segment_intersects_segment(a, b, poly[i], poly[(i + 1) % n]));
+    }
+    let ccw = area2 > 0.0;
     let d = b - a;
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
     for i in 0..n {
         let p = poly[i];
         let e = poly[(i + 1) % n] - p;
-        let mut inward = Vec2::new(-e.y, e.x);
-        if (center - p).dot(inward) < 0.0 {
-            inward = -inward;
+        if e.hypot2() <= 1e-18 {
+            continue;
         }
+        let inward = if ccw { Vec2::new(-e.y, e.x) } else { Vec2::new(e.y, -e.x) };
         let num = (a - p).dot(inward);
         let den = d.dot(inward);
         if den.abs() <= 1e-12 {
@@ -834,6 +876,36 @@ fn segment_in_convex(poly: &[Point], a: Point, b: Point) -> Option<Point> {
     }
     let tm = 0.5 * (t0.clamp(0.0, 1.0) + t1.clamp(0.0, 1.0));
     Some(a + d * tm)
+}
+
+fn segment_intersects_segment(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+    let ab = Line::new(a, b);
+    let cd = Line::new(c, d);
+    if let Some(x) = PathSeg::Line(cd)
+        .intersect_line(ab)
+        .into_iter()
+        .find(|x| (-1e-9..=1.0 + 1e-9).contains(&x.line_t) && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t))
+    {
+        return Some(ab.eval(x.line_t.clamp(0.0, 1.0)));
+    }
+    [a, b]
+        .into_iter()
+        .find(|&pt| cd.nearest(pt, 1e-9).distance_sq <= 1e-12)
+        .or_else(|| [c, d].into_iter().find(|&pt| ab.nearest(pt, 1e-9).distance_sq <= 1e-12))
+}
+
+fn point_and_tangent_at_frac(segs: &[PathSeg], lens: &[f64], total: f64, frac: f64) -> Option<(Point, Vec2)> {
+    let target = frac.clamp(0.0, 1.0) * total;
+    let mut acc = 0.0;
+    for (seg, &len) in segs.iter().zip(lens.iter()) {
+        if target <= acc + len || len == 0.0 {
+            let local = (target - acc).clamp(0.0, len);
+            let u = if len <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
+            return Some((seg.eval(u), tangent(seg, u)));
+        }
+        acc += len;
+    }
+    segs.last().map(|s| (s.end(), tangent(s, 1.0)))
 }
 
 fn clip_segment_to_rect(a: Point, b: Point, r: Rect) -> Option<(Point, Point)> {

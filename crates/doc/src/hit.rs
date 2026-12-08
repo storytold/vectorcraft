@@ -2934,58 +2934,52 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
     let mut clipped: Vec<(Point, Point)> = Vec::new();
     for &(sa, sb) in probe_segs {
         if sa == sb {
-            let inside = prepared.iter().any(|(bp, rule, bb, segs)| {
-                bb.inflate(1e-6, 1e-6).contains(sa) && (fill_contains(bp, *rule, sa) || segs.iter().any(|s| s.nearest(sa, 1e-9).distance_sq <= 1e-12))
-            });
+            let inside = prepared.iter().any(|(bp, rule, bb, _)| bb.inflate(1e-6, 1e-6).contains(sa) && fill_contains(bp, *rule, sa));
             if inside {
                 clipped.push((sa, sa));
             }
             continue;
         }
         let line = Line::new(sa, sb);
+        let d = sb - sa;
+        let len = d.hypot();
+        let n_eps = if len > 1e-12 { vectorcraft_geom::Vec2::new(-d.y, d.x) * (1e-5 / len) } else { vectorcraft_geom::Vec2::ZERO };
         let mut intervals: Vec<(f64, f64)> = Vec::new();
         for (bp, rule, bb, segs) in &prepared {
             if cut_segment(sa, sb, bb.inflate(1e-6, 1e-6)).is_none() {
                 continue;
             }
             let mut ts: Vec<f64> = vec![0.0, 1.0];
-            let mut touch_ts: Vec<f64> = Vec::new();
             for &seg in segs {
                 if cut_segment(sa, sb, seg.bounding_box().inflate(1e-6, 1e-6)).is_none() {
                     continue;
                 }
                 for x in seg.intersect_line(line) {
                     if (-1e-9..=1.0 + 1e-9).contains(&x.line_t) && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
-                        let t = x.line_t.clamp(0.0, 1.0);
-                        ts.push(t);
-                        touch_ts.push(t);
+                        ts.push(x.line_t.clamp(0.0, 1.0));
                     }
                 }
                 for end_pt in [seg.start(), seg.end()] {
                     let nr = line.nearest(end_pt, 1e-9);
                     if nr.distance_sq <= 1e-12 {
-                        let t = nr.t.clamp(0.0, 1.0);
-                        ts.push(t);
-                        touch_ts.push(t);
+                        ts.push(nr.t.clamp(0.0, 1.0));
                     }
                 }
             }
             ts.sort_by(f64::total_cmp);
             ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-            let before = intervals.len();
             for w in ts.windows(2) {
                 let (t0, t1) = (w[0], w[1]);
                 if t1 - t0 <= 1e-9 {
                     continue;
                 }
                 let mid = line.eval(0.5 * (t0 + t1));
-                if fill_contains(bp, *rule, mid) || segs.iter().any(|s| s.nearest(mid, 1e-9).distance_sq <= 1e-12) {
+                // Keep sub-segments inside the filled region or running along an effective fill
+                // boundary (not along canceled contours where both sides are unfilled).
+                let on_effective_boundary = segs.iter().any(|s| s.nearest(mid, 1e-9).distance_sq <= 1e-12)
+                    && (fill_contains(bp, *rule, mid + n_eps) || fill_contains(bp, *rule, mid - n_eps));
+                if fill_contains(bp, *rule, mid) || on_effective_boundary {
                     intervals.push((t0, t1));
-                }
-            }
-            for t in touch_ts {
-                if !intervals[before..].iter().any(|&(a, b)| t >= a - 1e-9 && t <= b + 1e-9) {
-                    intervals.push((t, t));
                 }
             }
         }
@@ -3157,8 +3151,13 @@ fn marquee_with(
     /// The part of `probe` in which it can touch the clipping path of `parent` by its own
     /// geometry: within the bounds of its plain shapes ([`marquee_in`]), where clicks find its
     /// outline too ([`clip_outline_hit`]), whatever its live effects do to the region it clips to.
+    /// Path probes test the mask's own outline directly so canceled `EvenOdd` masks stay selectable
+    /// while clipped children stay restricted to the effective filled region.
     fn mask_marquee(parent: &Node, probe: &Probe) -> Option<Probe> {
-        probe_in_parent(parent, probe, true)
+        match probe {
+            Probe::Rect(_) => probe_in_parent(parent, probe, true),
+            Probe::Path { .. } => Some(probe.clone()),
+        }
     }
     /// Does `probe` touch `clip`, the clipping path of a clip group or of a layer with a
     /// clipping mask, on the edge of the region its live effects give it ([`clip_region`]), where
@@ -3253,8 +3252,21 @@ fn marquee_with(
             NodeKind::SymbolInstance { .. } => {
                 !ArtOnly::on() && box_touches(n, s, probe) || !outline && (instance_art_touches(n, s, probe, rules) || painted_touches(n, s, probe))
             }
-            // An image is touched by its box, and outside it where its own fills and strokes paint.
-            NodeKind::Image(_) => box_touches(n, s, probe) || !outline && painted_touches(n, s, probe),
+            // An image is touched by its frame (exact quad on path probes), and outside it where
+            // its own fills and strokes paint.
+            NodeKind::Image(_) => {
+                let frame_hit = match probe {
+                    Probe::Rect(_) => box_touches(n, s, probe),
+                    Probe::Path { segs, bounds } => {
+                        if let Some(frame) = n.image_frame() {
+                            path_touches_bezpath(&frame, Some(FillRule::NonZero), StrokeTest::None, segs, *bounds)
+                        } else {
+                            box_touches(n, s, probe)
+                        }
+                    }
+                };
+                frame_hit || !outline && painted_touches(n, s, probe)
+            }
             _ => box_touches(n, s, probe),
         }
     }
