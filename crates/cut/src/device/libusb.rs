@@ -38,7 +38,8 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
 /// Bulk out and in on interface 0 of a USB cutter.
 pub(super) struct UsbPort {
     /// The open device with interface 0 claimed; `None` once closed. Dropping it releases the
-    /// interface and gives it back to the system's driver.
+    /// interface. On FreeBSD releases whose libusb cannot reattach a driver, a printer driver that
+    /// `open` detached stays detached until the cutter is reconnected.
     handle: Option<rusb::DeviceHandle<GlobalContext>>,
     out: u8,
     inward: u8,
