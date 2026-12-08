@@ -137,6 +137,34 @@ pub(crate) fn settled_reply(
     sent.unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "no reply after the frame that pumps the dialogs"}))
 }
 
+/// The reply to control request `method` with `params`, as the control channel answers it: at once, or for a confirm
+/// that filed a dialog's held OK, once the app answered it ([`settled_reply`]) and the next pass closed the dialog
+/// whose OK it accepted. The dialogs' pump runs after it.
+pub(crate) fn control_reply(app: &mut crate::VectorcraftApp, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let ctx = app.ui_ctx.clone().expect("an app with a window");
+    let (req, answer) = craft::automation::ControlRequest::new(method, params.clone());
+    let reply = match crate::control::handle(app, &ctx, &req) {
+        craft::automation::Reply::Done(reply) => reply,
+        held @ craft::automation::Reply::AfterHeldOk { .. } => {
+            let reply = settled_reply(app, &ctx, req, &answer, held);
+            app_frame(app, &ctx, egui::RawInput::default());
+            reply
+        }
+        _ => panic!("{method} {params} is answered at once or after the app's answer to a held OK"),
+    };
+    crate::dialogs::host::pump(app, &ctx);
+    reply
+}
+
+/// Panics unless `doc` (the text of the file `name`, with runs of whitespace read as one space) contains each of
+/// `texts`: the requests a test sends as the docs give them.
+pub(crate) fn assert_documented(name: &str, doc: &str, texts: &[&str]) {
+    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    for &text in texts {
+        assert!(doc.contains(text), "{name}: missing {text}; the test's requests must be updated with the docs");
+    }
+}
+
 /// Held by a test that changes the custom dictionary, which the whole process shares, or that needs it to hold still:
 /// every change moves the dictionary's generation, and a Check Spelling walk that sees it move checks its scope again
 /// from the start.

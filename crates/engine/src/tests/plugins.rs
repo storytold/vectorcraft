@@ -2,9 +2,9 @@
 //! transactional), live-effect plug-ins in appearance stacks, and the `plugin.*` management
 //! commands.
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_geom::{PathData, Point, SubPath};
 use vectorcraft_plugins::wat as tpl;
 
 use crate::*;
@@ -187,9 +187,9 @@ fn filters_make_guides_and_locked_objects_left_unselected() {
 /// a guide or not a path, as is turning it into a plain path.
 #[test]
 fn a_filter_keeps_or_replaces_a_compound_path_s_members_whole() {
+    use craft_geom::FillRule;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeKind};
-    use vectorcraft_geom::FillRule;
     let mut s = session();
     let compound_of = |s: &mut Session, members: Vec<Node>| {
         let mut id = NodeId(0);
@@ -510,7 +510,7 @@ fn expanding_a_fill_gives_its_plug_in_effect_the_fill_it_sits_on() {
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "plugin.test.engine.onfill", "item": fill}));
     // Drawn, the gradient fills the triangle: a point of it outside the rectangle is painted.
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let drawn = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 40, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let drawn = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 40, 40, craft_geom::Affine::IDENTITY, &opts);
     assert_ne!(drawn.pixel(15, 1), [255, 255, 255, 255], "drawn as a triangle");
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "object.expand", json!({"steps": 2}));
@@ -562,7 +562,7 @@ fn solid(hex: &str) -> Value {
 /// The 200 × 200 top left of the document, drawn on white.
 fn drawn(s: &Session) -> vectorcraft_render::Rendered {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -652,7 +652,7 @@ fn a_painted_piece_s_look_is_exported_and_expanded() {
     assert!(pdf.windows(9).any(|w| w == b"/Multiply"), "the PDF sets the blending mode");
     let back = vectorcraft_pdf::import(&pdf).unwrap();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let read = vectorcraft_render::Renderer::new().render(&back, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let read = vectorcraft_render::Renderer::new().render(&back, 200, 200, craft_geom::Affine::IDENTITY, &opts);
     let (got_inside, got_grown) = (read.pixel(50, 50), read.pixel(37, 50));
     assert!(
         near(got_inside, [128, 255, 128]) && near(got_grown, [128, 255, 128]),
@@ -938,7 +938,7 @@ fn a_retained_renderer_shows_a_piece_once_its_swatch_exists() {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut r = vectorcraft_render::Renderer::new();
     let at_piece = |r: &mut vectorcraft_render::Renderer, s: &Session| {
-        r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(50, 50)
+        r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(50, 50)
     };
     assert_eq!(at_piece(&mut r, &s), WHITE, "the piece is refused");
     run(&mut s, "select.none", json!({}));
@@ -1034,7 +1034,7 @@ fn expanding_a_pattern_fill_keeps_each_piece_s_own_paint() {
 }
 
 /// A path's bounds and the paints of its fills and strokes, each stroke with its weight.
-type PaintedPath = (Option<vectorcraft_geom::Rect>, Vec<(Paint, Option<f64>)>);
+type PaintedPath = (Option<craft_geom::Rect>, Vec<(Paint, Option<f64>)>);
 
 /// The paths of `id`'s reshaped art that paint, in paint order, each with the fills and strokes of
 /// it that paint.
@@ -1247,7 +1247,7 @@ fn tall_curves(curves: u32) -> PathData {
     let anchors = (0..=curves)
         .map(|i| {
             let x = 40.0 + f64::from(i);
-            vectorcraft_geom::Anchor::with_handles(Point::new(x, 0.0), Point::new(x, -h), Point::new(x, h))
+            craft_geom::Anchor::with_handles(Point::new(x, 0.0), Point::new(x, -h), Point::new(x, h))
         })
         .collect();
     PathData::single(SubPath::new(anchors, false))
@@ -1487,7 +1487,7 @@ fn kept_art_follows_the_swatches_painted_pieces_name() {
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut draw = |s: &Session| {
-        let img = r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+        let img = r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
         (img.pixel(50, 50), img.pixel(15, 15))
     };
     assert_eq!(draw(&s), (GREEN, WHITE), "the piece, green");
@@ -1513,7 +1513,7 @@ fn a_piece_linked_to_a_global_swatch_takes_its_edited_color() {
         run(&mut s, "swatch.new", json!({"name": "Leaf", "color": "#00ff00", "global": true}));
         let mut r = vectorcraft_render::Renderer::new();
         let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-        let mut at_piece = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
+        let mut at_piece = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
         assert!(near(at_piece(&s), GREEN), "the piece, in the swatch's color (blur {blur})");
         run(&mut s, "swatch.edit", json!({"name": "Leaf", "color": "#0000ff"}));
         let px = at_piece(&s);
@@ -1535,7 +1535,7 @@ fn kept_art_follows_the_swatches_once_a_replaced_plugin_paints() {
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let mut draw = |s: &Session| {
-        let img = r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+        let img = r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
         (img.pixel(50, 50), img.pixel(15, 15))
     };
     assert_eq!(draw(&s), (RED, WHITE), "the square in the object's paint");
@@ -1564,7 +1564,7 @@ fn a_kept_raster_follows_the_swatches_painted_pieces_name() {
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 1}}));
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts);
+    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts);
     let img = draw(&s);
     assert!(near(img.pixel(50, 50), GREEN) && near(img.pixel(15, 15), WHITE), "the piece, green and blurred");
     run(&mut s, "swatch.delete", json!({"name": "Leaf"}));
@@ -1584,19 +1584,19 @@ fn a_kept_raster_follows_the_tiles_of_patterns_painted_pieces_name() {
     let green = rect(&mut s, 300.0, "#00ff00");
     let blue = rect(&mut s, 320.0, "#0000ff");
     let tile = |r: f64, art: vectorcraft_doc::Node| vectorcraft_doc::pattern::PatternDef {
-        tile: vectorcraft_geom::Rect::new(r, 10.0, r + 10.0, 20.0),
+        tile: craft_geom::Rect::new(r, 10.0, r + 10.0, 20.0),
         ..vectorcraft_doc::pattern::PatternDef::new("Tiles", vec![std::sync::Arc::new(art)])
     };
     let (first, second) = (tile(300.0, node(&s, green)), tile(320.0, node(&s, blue)));
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns.push(first);
-    let paint = serde_json::to_value(Paint::Pattern { pattern: "Tiles".into(), xf: vectorcraft_geom::Affine::IDENTITY }).unwrap();
+    let paint = serde_json::to_value(Paint::Pattern { pattern: "Tiles".into(), xf: craft_geom::Affine::IDENTITY }).unwrap();
     let out = json!({"objects": [{"path": square_at(40.0), "fills": [paint]}]}).to_string();
     install_wat(&mut s, &tpl::returning(&painting("test.engine.tilepaint", true), &out));
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "plugin.test.engine.tilepaint"}));
     run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 1}}));
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
+    let mut draw = |s: &Session| r.render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &opts).pixel(50, 50);
     assert!(near(draw(&s), GREEN), "the piece in the green tile");
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns[0] = second;
     let px = draw(&s);
@@ -5141,9 +5141,9 @@ fn read_only_kind_field_and_omission_refuse_without_undo() {
 /// lists the kinds in `inputs` alone, leave the document and the history as they were.
 #[test]
 fn a_filter_that_writes_type_images_and_instances_is_one_undo_step() {
+    use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeKind, Symbol};
-    use vectorcraft_geom::Affine;
     let mut s = session();
     let r = rect(&mut s, 10.0, "#ff0000");
     let t = NodeId(run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Hi"}))["id"].as_u64().unwrap());
@@ -5482,9 +5482,9 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
 /// report that the plug-in ran out of memory instead.
 #[test]
 fn a_run_past_the_memory_budget_fails_before_the_plugin_starts() {
+    use craft_geom::FillRule;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Node, NodeKind};
-    use vectorcraft_geom::FillRule;
     use vectorcraft_plugins::{Limits, Plugin, registry};
     let id = "test.engine.inputs.budget";
     let params: Vec<String> = (0..9).map(|i| format!(r#""p{i}":{{"type":"string","maxLength":4096}}"#)).collect();

@@ -81,7 +81,7 @@ fn releasing_a_user_slice_leaves_an_unpainted_rectangle() {
     let d = &s.doc().unwrap().doc;
     assert!(d.slices.is_empty());
     let n = d.node(NodeId(rid)).unwrap();
-    assert_eq!(n.geometric_bounds().unwrap(), vectorcraft_geom::Rect::new(10.0, 20.0, 40.0, 60.0));
+    assert_eq!(n.geometric_bounds().unwrap(), craft_geom::Rect::new(10.0, 20.0, 40.0, 60.0));
     assert!(matches!(n.appearance.fill_paint(), vectorcraft_color::Paint::None));
     assert_eq!(s.doc().unwrap().selection.objects, vec![NodeId(rid)]);
 }

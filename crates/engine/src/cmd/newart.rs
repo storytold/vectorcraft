@@ -112,8 +112,7 @@ pub(crate) fn stored_color(s: &Session, c: vectorcraft_color::Color) -> vectorcr
 /// `c` as a paint command without `keepModel` stores it in `d`: an RGB color in a CMYK document
 /// becomes CMYK through the document's own color settings ([`super::colormgmt::doc_cms`]).
 pub(crate) fn stored_color_in(d: &vectorcraft_doc::Document, c: vectorcraft_color::Color) -> vectorcraft_color::Color {
-    let model = (d.color_mode != vectorcraft_doc::ColorMode::Rgb).then(|| d.color_mode.model());
-    vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(d), || super::paint::stored_color(model, c))
+    super::paint::stored_color(super::paint::StoreIn::document(d).as_ref(), c)
 }
 
 /// `appearance.setNewArt`: new art's fill, stroke and stroke options, every value checked before

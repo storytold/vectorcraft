@@ -2,10 +2,10 @@
 //! shared by the canvas and every exporter. Like Revolve, the source path stays editable and the effect draws its 3D faces.
 use std::sync::Arc;
 
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect, Vec2};
 use vectorcraft_pathops::BoolOp;
 use vectorcraft_three_d::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, Facet, Inflate, MAX_OBJECT_FACES, Mesh, MeshedSolid, PlanarFace, SolidFaces, View,
@@ -913,7 +913,7 @@ fn surface_with_parts(
     group.blend = blend;
     if let Some(mask) = mask {
         let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
-        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
     group
@@ -2095,7 +2095,7 @@ fn art_for(
     // Rendered, the solids' image, with the shadows of every light on the solids and on the shadow
     // plane; the shaded faces when it can't be made, and for vector measurements.
     if build != Build::Vector
-        && let Some(settings) = wireframe::render_settings(&fx.id, &p)
+        && let Some(settings) = wireframe::render_settings(&fx.id, &p).map(|s| build.settings(s))
     {
         let image = if rendered::reshapes_paths_only(later) {
             Err(rendered::PATHS_ONLY.into())
@@ -2111,7 +2111,7 @@ fn art_for(
                 };
                 match build {
                     Build::Bounds => rendered::bounds_art(doc, n.id, &lighting, &meshes, settings, apart).map(|art| art.map(|art| (vec![], art))),
-                    Build::Draw => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
+                    Build::Draw | Build::Draft => rendered::art_apart(doc, n.id, &lighting, &meshes, settings, apart).map(Some),
                     _ => rendered::art(doc, n.id, &lighting, &meshes, settings, apart, true).map(|art| art.map(|art| (vec![], art))),
                 }
             })
@@ -2911,6 +2911,12 @@ pub fn solid_art_drawn_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
     solid_art_reporting(doc, n, Build::Draw, &mut None)
 }
 
+/// [`solid_art_drawn_in`] as the canvas draws it while a 3D and Materials panel control is
+/// dragged: a rendered image is made at Low quality, whatever quality the effect holds.
+pub fn solid_art_draft_in(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    solid_art_reporting(doc, n, Build::Draft, &mut None)
+}
+
 /// What a 3D effect's art is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Build {
@@ -2924,6 +2930,17 @@ pub(crate) enum Build {
     Check,
     /// The art drawn and exported: the rendered image where it can be made.
     Draw,
+    /// The art drawn while a 3D and Materials panel control is dragged: as [`Build::Draw`], with
+    /// the rendered image made at Low quality (one sample a pixel and draft shadow maps).
+    Draft,
+}
+
+impl Build {
+    /// `settings` as the rendered image is made for this build: Low quality for a draft, the
+    /// effect's own settings otherwise.
+    pub(crate) fn settings(self, settings: RenderSettings) -> RenderSettings {
+        if self == Build::Draft { RenderSettings { quality: 0, ..settings } } else { settings }
+    }
 }
 
 /// Build the object's 3D art or report its rendered fallback. Object and group effects combine

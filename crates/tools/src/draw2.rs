@@ -8,9 +8,9 @@ mod curvature;
 mod family;
 mod gesture;
 
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
 use vectorcraft_pathops as po;
 use vectorcraft_pathops::{Cap, Join};
 
@@ -120,7 +120,7 @@ pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
     let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + vectorcraft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
     let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
     [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
@@ -531,7 +531,7 @@ pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
 
     /// A segment is straight only when its handles lie on its line between its ends; a bend of 50 pt
     /// on a segment 100,000,000 pt long is a curve.

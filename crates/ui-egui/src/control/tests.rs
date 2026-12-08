@@ -672,6 +672,72 @@ fn dialog_set_with_an_action_answers_the_same_dialog() {
     assert_eq!(r["ok"], false, "no dialog open: {r}");
 }
 
+/// While a dialog whose held OK the app accepted waits for the next pass to close it, `ui.dialog.set {action}` treats
+/// it as automation does: `"top"` names the dialog under it, Preferences takes a request for the top dialog when no
+/// other hosted dialog is open, and an answer to its parent is refused before any field of the parent is set.
+#[test]
+fn dialog_set_with_an_action_skips_a_dialog_whose_ok_was_accepted() {
+    use craft::ui::dialog::{DialogId, DialogResult};
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    let note = |key: &'static str, held: bool| {
+        let dialog = HostedParamDialog::new(&ctx, key, DialogFields::from_pairs([("text", "a")]), move |_| {
+            ParamDialog::new(key, "Note", vec![Param::new("text", "Text:", ParamKind::text(""))])
+        });
+        if held { dialog.held_ok() } else { dialog }
+    };
+    let text = |app: &VectorcraftApp, id: DialogId| {
+        app.dialogs().expect("a window").with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().text("text").map(str::to_owned)))
+    };
+    let request = |app: &mut VectorcraftApp, params: Value| {
+        let (req, _) = ControlRequest::new("ui.dialog.set", params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The app accepts the held OK of `over`; the host closes it at its next run.
+    let accept = |app: &mut VectorcraftApp, over: DialogId| {
+        app.dialogs().expect("a window").with(|h| {
+            assert!(craft::automation::dialogs::dialog_method(h, &ctx, "ui.dialog.confirm", &json!({"dialog": over.value()})).is_some());
+            let held = h.get_dyn_mut(over).and_then(|d| d.downcast_mut::<HostedParamDialog>()).expect("the held dialog is open");
+            assert!(held.take_ok().is_some(), "OK filed the answer for the app");
+            held.answer_ok(Ok(()));
+        });
+    };
+
+    let under = app.dialogs().expect("a window").with(|h| h.open(note("under", false)));
+    let over = app.dialogs().expect("a window").with(|h| h.open(note("over", true)));
+    accept(&mut app, over);
+    for dialog in [json!(over.value()), json!(over.value().to_string())] {
+        let r = request(&mut app, json!({"dialog": dialog, "field": "text", "value": "b"}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(text(&app, over).as_deref(), Some("a"), "the unreachable dialog keeps its fields");
+    }
+    let r = request(&mut app, json!({"dialog": "top", "fields": [{"field": "text", "value": "b"}], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["id"], under.value().to_string(), "`top` is the dialog under the accepted one: {r}");
+    assert!(app.dialogs().expect("a window").with(|h| matches!(h.take_by_id::<HostedParamDialog>(under), Some(DialogResult::Cancel))));
+    assert_eq!(text(&app, over).as_deref(), Some("a"), "the accepted dialog keeps its fields");
+    // With only the accepted dialog left, Preferences takes a request for the top dialog.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, json!({"field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(crate::prefs_dialog::fields(&app).map(|f| f["__search"].clone()), Some(json!("grid")), "{r}");
+    let r = request(&mut app, json!({"dialog": "preferences", "fields": [], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    let parent = app.dialogs().expect("a window").with(|h| h.open(note("parent", false)));
+    let child = app.dialogs().expect("a window").with(|h| h.open_child(note("child", true), parent));
+    accept(&mut app, child);
+    for action in ["cancel", "confirm"] {
+        let r = request(&mut app, json!({"dialog": parent.value(), "fields": [{"field": "text", "value": "c"}], "action": action}));
+        assert_eq!(r["ok"], false, "{action}: {r}");
+        assert_eq!(text(&app, parent).as_deref(), Some("a"), "{action}: the refused answer sets no field");
+    }
+}
+
 /// A confirm of a dialog that holds its OK replies with the app's answer, through both ways of confirming:
 /// `ui.dialog.confirm` gets the refusal of a color adjustment confirmed in another document than the one it
 /// opened in, and `ui.dialog.set {action: "confirm"}` in its own document gets the acceptance. While the
@@ -1186,7 +1252,7 @@ fn held_cmd_click(then: &str) {
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     app.view_mut().unwrap().artboard = 0;
     let view = app.view_info();
-    let at = |kind, x, mods| PointerEvent { kind, pos: vectorcraft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
+    let at = |kind, x, mods| PointerEvent { kind, pos: craft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move, 15.0, Mods::default()), view);
     app.session.tool_poll(view, true).unwrap();
     crate::canvas::dispatch(&mut app, &at(PointerKind::Down, 15.0, Mods::default()), view);
@@ -1233,14 +1299,8 @@ fn menu_dialogs_open_after_a_merge_on_another_thread() {
         app.run("select.all", json!({})).unwrap();
         app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1285,14 +1345,8 @@ fn panels_that_redraw_apply_a_merge_on_another_thread_first() {
         app.run("select.all", json!({})).unwrap();
         app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1326,14 +1380,8 @@ fn save_and_close_apply_a_merge_on_another_thread_first() {
         // As if just saved: only the merge modifies it.
         app.session.doc_mut().unwrap().mark_saved();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);

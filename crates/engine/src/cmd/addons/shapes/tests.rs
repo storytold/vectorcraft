@@ -1,6 +1,6 @@
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use crate::Session;
