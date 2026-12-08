@@ -281,14 +281,21 @@ impl std::io::Seek for BmpFile<'_> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn dib_image(dib: &[u8]) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::with_format(dib_file(dib)?, image::ImageFormat::Bmp);
-    let mut limits = image::Limits::default();
-    (limits.max_image_width, limits.max_image_height) = (Some(MAX_SIDE), Some(MAX_SIDE));
-    reader.limits(limits);
+    reader.limits(dib_limits());
     let mut img = reader.decode().ok()?.into_rgba8();
     if img.pixels().all(|p| p.0[3] == 0) {
         img.pixels_mut().for_each(|p| p.0[3] = u8::MAX);
     }
     Some(img)
+}
+
+/// The limits the BMP decoder reads a device-independent bitmap under: at most [`MAX_SIDE`]
+/// pixels a side, and the decoder's default allocation limit for the decoded pixels.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dib_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height) = (Some(MAX_SIDE), Some(MAX_SIDE));
+    limits
 }
 
 /// The most bytes of a device-independent bitmap a paste takes from another app (untrusted data),
@@ -300,10 +307,8 @@ const MAX_DIB_BYTES: usize = 4 * 8192 * 8192 + 4096;
 
 /// The device-independent bitmaps of formats `ids`, in order. `size` gives each one's size before
 /// `get` copies it, and one is copied only when it fits in what the ones kept before it leave of
-/// [`MAX_DIB_BYTES`] ([`copy_within`]). One whose header does not read as a bitmap of at most
-/// [`MAX_SIDE`] pixels a side, or whose uncompressed rows are truncated ([`dib_header_reads`]),
-/// is let go at once and leaves the room to the next one; one that does not fit is skipped and
-/// the next one tried.
+/// [`MAX_DIB_BYTES`] ([`copy_within`]). One that [`dib_decodes`] does not pass is let go at once
+/// and leaves the room to the next one; one that does not fit is skipped and the next one tried.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn copy_dibs(
     ids: impl IntoIterator<Item = u32>,
@@ -313,27 +318,35 @@ fn copy_dibs(
     let mut left = MAX_DIB_BYTES;
     ids.into_iter()
         .filter_map(|id| {
-            let dib = copy_within(size(id), left, || get(id)).filter(|dib| dib_header_reads(dib))?;
+            let dib = copy_within(size(id), left, || get(id)).filter(|dib| dib_decodes(dib))?;
             left -= dib.len();
             Some(dib)
         })
         .collect()
 }
 
-/// Whether the BMP decoder reads `dib`'s header as a bitmap of at most [`MAX_SIDE`] pixels a side:
-/// its compression is one the decoder takes, and all uncompressed rows fit in the block.
+/// Whether the BMP decoder ([`dib_image`]) decodes `dib`. For an uncompressed bitmap this is told
+/// from the header without decoding the pixels: the decoder reads the header under
+/// [`dib_limits`], the decoded pixels fit in its allocation limit, and all rows fit in the block.
+/// A compressed bitmap is decoded.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn dib_header_reads(dib: &[u8]) -> bool {
+fn dib_decodes(dib: &[u8]) -> bool {
+    use image::ImageDecoder as _;
+
     let Some(file) = dib_file(dib) else { return false };
     let offset = u32::from_le_bytes(file.header[10..14].try_into().unwrap_or_default());
-    let Ok((w, h)) = image::ImageReader::with_format(file, image::ImageFormat::Bmp).into_dimensions() else { return false };
-    if w > MAX_SIDE || h > MAX_SIDE {
+    let mut reader = image::ImageReader::with_format(file, image::ImageFormat::Bmp);
+    let mut limits = dib_limits();
+    reader.limits(limits.clone());
+    let Ok(decoder) = reader.into_decoder() else { return false };
+    let (w, h) = decoder.dimensions();
+    if limits.reserve(decoder.total_bytes()).is_err() {
         return false;
     }
     let core = dib.get(..4) == Some(&12u32.to_le_bytes());
     let compression = if core { 0 } else { u32::from_le_bytes(dib[16..20].try_into().unwrap_or_default()) };
     if !matches!(compression, 0 | 3 | 6) {
-        return true;
+        return dib_image(dib).is_some();
     }
     let bits_at = if core { 10 } else { 14 };
     let bits = u16::from_le_bytes(dib[bits_at..bits_at + 2].try_into().unwrap_or_default());
@@ -4361,6 +4374,23 @@ mod tests {
         assert_eq!(copy([(v5 - 4, 124, 8192, -8192), full]), (vec![v5], vec![1, 2]));
     }
 
+    /// A first format that the decoder's allocation limit refuses leaves the room to the second:
+    /// an 8-bit 16384 × 16384 bitmap fits in [`MAX_DIB_BYTES`], but it decodes to 768 MiB of RGB.
+    #[test]
+    fn a_dib_over_the_decoders_allocation_limit_leaves_room_for_the_next() {
+        let mut large = dib(40, 16384, -16384, 8, 0, &[0; 1024], &[]);
+        large.resize(40 + 1024 + 16384 * 16384, 0);
+        assert!(large.len() <= MAX_DIB_BYTES);
+        assert!(dib_image(&large).is_none());
+        let small = dib(40, 100, -100, 32, 0, &[], &[0; 4 * 100 * 100]);
+        assert!(small.len() > MAX_DIB_BYTES - large.len());
+        let (large_len, small_len) = (large.len(), small.len());
+        let mut formats = [Some(large), Some(small)];
+        let dibs = copy_dibs([1, 2], |id| Some([large_len, small_len][id as usize - 1]), |id| formats[id as usize - 1].take());
+        assert_eq!(dibs.iter().map(Vec::len).collect::<Vec<_>>(), [small_len]);
+        assert_eq!(dib_image(&dibs[0]).unwrap().dimensions(), (100, 100));
+    }
+
     /// A bitmap whose pixel data exceeds [`MAX_BYTES`] is copied and decoded on every platform.
     #[test]
     fn a_dib_with_pixels_larger_than_other_formats_is_copied_and_decoded() {
@@ -4602,9 +4632,9 @@ mod tests {
         // Row padding, masks and color tables count toward the bytes required before copying.
         let masks: Vec<u8> = [0x00FF_0000u32, 0xFF00, 0xFF].iter().flat_map(|v| v.to_le_bytes()).collect();
         for mut d in [dib(40, 1, 1, 24, 0, &[], &[0; 4]), dib(40, 1, -1, 32, 3, &masks, &one), dib(40, 1, 1, 8, 0, &[0; 1024], &[0; 4])] {
-            assert!(dib_header_reads(&d));
+            assert!(dib_decodes(&d));
             d.pop();
-            assert!(!dib_header_reads(&d));
+            assert!(!dib_decodes(&d));
         }
         // Too large a side (the pixels aren't even there), cut short, a header or a colour count
         // out of range, no pixels.
