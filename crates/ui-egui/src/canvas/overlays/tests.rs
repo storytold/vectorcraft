@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::{Point, Rect};
+use craft_geom::{Point, Rect};
 
 fn view() -> CanvasView {
     CanvasView::new(ScreenRect::from_min_size(Pos2::ZERO, Vec2::new(160.0, 200.0)), Point::new(80.0, 100.0), 1.0)

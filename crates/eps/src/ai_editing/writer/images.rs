@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo};
-use vectorcraft_geom::{Affine, FillRule, PathData, Rect, Shape};
 
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
@@ -430,7 +430,7 @@ impl Writer<'_> {
 }
 
 /// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
-fn matrix(m: Affine) -> String {
+pub(super) fn matrix(m: Affine) -> String {
     let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
     format!("[{}]", n.join(" "))
 }

@@ -29,13 +29,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_doc::live::{
     EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LayerColor, Node, NodeId, NodeKind, PatternDef};
-use vectorcraft_geom::PathData;
 
 use super::obj::Obj;
 use crate::import::native::compare::{MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE, compare_scale, differ, differ_in_colour, differ_on_black};
@@ -172,13 +172,13 @@ fn half_stroked_box(content: &[Arc<Node>]) -> Option<Rect> {
                 let Some((_, ink)) = envelope_content_boxes_with(one, Affine::IDENTITY, blank) else { return acc };
                 // The characters' own strokes as the type's bounds with strokes measure them (they
                 // have no miter allowance there), and the strokes of its appearance along a side.
-                vectorcraft_geom::union_opt(acc, Some(grown(ink, t.char_stroke_outset().max(along(&n.appearance)))))
+                craft_geom::union_opt(acc, Some(grown(ink, t.char_stroke_outset().max(along(&n.appearance)))))
             }
             NodeKind::Group { children, clip: false } => {
                 let members = children.iter().fold(None, |acc, c| walk(c, acc, blank));
-                vectorcraft_geom::union_opt(acc, members.map(|b| grown(b, along(&n.appearance))))
+                craft_geom::union_opt(acc, members.map(|b| grown(b, along(&n.appearance))))
             }
-            _ => vectorcraft_geom::union_opt(acc, envelope_content_boxes_with(one, Affine::IDENTITY, blank).map(|(stroked, _)| stroked)),
+            _ => craft_geom::union_opt(acc, envelope_content_boxes_with(one, Affine::IDENTITY, blank).map(|(stroked, _)| stroked)),
         }
     }
     let blank = blank_type_box(content);
@@ -232,7 +232,7 @@ fn painted_outlines(outlines: &Node) -> Option<Rect> {
         let baked = vectorcraft_effects::bake_type_appearance(None, piece);
         let baked = baked.as_ref().unwrap_or(piece);
         let painted = without_zero_length_contours(baked);
-        vectorcraft_geom::union_opt(acc, painted.as_ref().unwrap_or(baked).visual_bounds())
+        craft_geom::union_opt(acc, painted.as_ref().unwrap_or(baked).visual_bounds())
     })
 }
 
@@ -241,7 +241,7 @@ fn painted_outlines(outlines: &Node) -> Option<Rect> {
 /// empty, with no bounds. `None` when nothing changes.
 fn without_zero_length_contours(n: &Node) -> Option<Node> {
     if let Some(path) = n.path_data() {
-        let lone = |s: &vectorcraft_geom::SubPath| s.segment_count() == 0;
+        let lone = |s: &craft_geom::SubPath| s.segment_count() == 0;
         if !path.subpaths.iter().any(lone) {
             return None;
         }
@@ -278,17 +278,16 @@ fn painted_box(content: &[Arc<Node>]) -> Option<Rect> {
     /// `n`'s box, with type that draws nothing given its laid-out box only with `blank`.
     fn walk(n: &Arc<Node>, acc: Option<Rect>, blank: bool) -> Option<Rect> {
         match &n.kind {
-            NodeKind::Text(_) => vectorcraft_geom::union_opt(acc, vectorcraft_effects::outline_text(n).as_ref().and_then(painted_outlines)),
+            NodeKind::Text(_) => craft_geom::union_opt(acc, vectorcraft_effects::outline_text(n).as_ref().and_then(painted_outlines)),
             NodeKind::Group { children, clip: false } => {
                 let along = n.appearance.painted_strokes().map(|s| s.side_reach(true)).fold(0.0, f64::max);
                 let members = children.iter().fold(None, |acc, c| walk(c, acc, blank));
                 let grown = |r: Rect| if along.is_finite() && along > 0.0 { r.inflate(along, along) } else { r };
-                vectorcraft_geom::union_opt(acc, members.map(grown))
+                craft_geom::union_opt(acc, members.map(grown))
             }
-            _ => vectorcraft_geom::union_opt(
-                acc,
-                envelope_content_boxes_with(std::slice::from_ref(n), Affine::IDENTITY, blank).map(|(stroked, _)| stroked),
-            ),
+            _ => {
+                craft_geom::union_opt(acc, envelope_content_boxes_with(std::slice::from_ref(n), Affine::IDENTITY, blank).map(|(stroked, _)| stroked))
+            }
         }
     }
     let blank = blank_type_box(content);
@@ -748,14 +747,12 @@ pub(crate) struct TypedSettled {
     /// id, with what takes its place again when the layers with it don't draw as the page: its
     /// hidden type, then its drawn art.
     pub(crate) put_back: Vec<(usize, NodeId, Vec<Node>)>,
-    /// Each hidden text object whose type a live envelope's contents took, with the id of that type
-    /// there: a variable bound to the hidden text object binds the type in the envelope instead.
-    pub(crate) moved: Vec<(NodeId, NodeId)>,
+    /// Each hidden text object a live envelope's type took the place of, with the id of that type.
+    pub(crate) retyped: Retyped,
 }
 
-/// A live envelope of type's id, what takes its place again (its hidden type, then its drawn art),
-/// and each hidden text object with the id of its type in the envelope.
-type LiveTyped = (NodeId, Vec<Node>, Vec<(NodeId, NodeId)>);
+/// Hidden text objects, each with the id of the type a live envelope holds in its place.
+type Retyped = Vec<(NodeId, NodeId)>;
 
 /// The text objects read with a Warp and the envelopes of type, and what the import has left of the
 /// budget for checks ([`drawn_alike`]). Type is laid out after the layers are read, so these wait
@@ -836,10 +833,10 @@ impl WarpedType {
         for (place, envelope) in envelopes.into_iter().enumerate() {
             waiting -= 1;
             match self.typed_live(doc, envelope, &type_of, &shown, waiting) {
-                Ok((id, put_back, moved)) => {
+                Ok((id, put_back, retyped)) => {
                     settled.live += 1;
+                    settled.retyped.extend(retyped);
                     settled.put_back.push((place, id, put_back));
-                    settled.moved.extend(moved);
                 }
                 Err(why) => settled.kept.push(why),
             }
@@ -860,9 +857,9 @@ impl WarpedType {
     }
 
     /// [`Self::settle_envelopes`] for `envelope`, the shown objects of `doc` being `shown` and
-    /// `waiting` envelopes of type still to come: the live envelope's id, what takes its place
-    /// again and each hidden text object with the id of its type in the envelope, or why its drawn
-    /// art stays.
+    /// `waiting` envelopes of type still to come: the live envelope's id and what takes its place
+    /// again, with each hidden text object's id and the id of the type the live envelope holds in
+    /// its place, or why its drawn art stays.
     fn typed_live(
         &mut self,
         doc: &mut Document,
@@ -870,7 +867,7 @@ impl WarpedType {
         type_of: &impl Fn(&Document, NodeId) -> Option<(NodeId, Node)>,
         shown: &BTreeSet<NodeId>,
         waiting: usize,
-    ) -> Result<LiveTyped, TypeKept> {
+    ) -> Result<(NodeId, Vec<Node>, Retyped), TypeKept> {
         let TypedEnvelope { obj, mut before, mut inner, drawn, scale } = envelope;
         let art = doc.node(drawn).cloned().ok_or(TypeKept::Read)?;
         // The text slots in the contents, in the order the reader put their hidden copies in.
@@ -1078,7 +1075,7 @@ pub(super) fn drawn_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Sha
 /// past its own box.
 pub(super) fn warped_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
     let reach = vectorcraft_render::effect_bounds(&alone(live, layer, shared).symbol_boxes(), live);
-    alike_within(live, drawn, vectorcraft_geom::union_opt(live.visual_bounds(), reach), layer, shared, pages, spent)
+    alike_within(live, drawn, craft_geom::union_opt(live.visual_bounds(), reach), layer, shared, pages, spent)
 }
 
 /// [`drawn_alike`], with `live` measured as `reach`.
@@ -1341,7 +1338,7 @@ mod tests {
             let outlines = vectorcraft_effects::outline_text(n).unwrap();
             for piece in outlines.children().unwrap() {
                 let bp = piece.stroke_path().unwrap();
-                out = vectorcraft_geom::union_opt(out, Some(bp.bounding_box()));
+                out = craft_geom::union_opt(out, Some(bp.bounding_box()));
                 for s in piece.appearance.painted_strokes() {
                     let join = match s.join {
                         LineJoin::Miter => kurbo::Join::Miter,
@@ -1350,7 +1347,7 @@ mod tests {
                     };
                     let stroke = kurbo::Stroke::new(s.width).with_join(join).with_miter_limit(s.miter_limit);
                     let outline = kurbo::stroke(bp.iter(), &stroke, &kurbo::StrokeOpts::default(), 1e-4);
-                    out = vectorcraft_geom::union_opt(out, Some(outline.bounding_box()));
+                    out = craft_geom::union_opt(out, Some(outline.bounding_box()));
                 }
             }
         }

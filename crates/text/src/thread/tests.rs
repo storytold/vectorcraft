@@ -1,10 +1,10 @@
 use super::*;
 use crate::edit::{slice_runs, style_at};
+use craft_geom::{Affine, PathData, Rect, shapes};
 use vectorcraft_doc::{Justify, TextKind};
-use vectorcraft_geom::{Affine, PathData, Rect, shapes};
 
 fn frame(x: f64) -> TextObject {
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", CharStyle::default());
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
     t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(x, 0.0, x + 120.0, 60.0)) };
     t.xf = Affine::IDENTITY;
     t
@@ -12,7 +12,7 @@ fn frame(x: f64) -> TextObject {
 
 /// Type on a straight path `length` long.
 fn path_frame(length: f64) -> TextObject {
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", CharStyle::default());
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
     let line = kurbo::Line::new((0.0, 0.0), (length, 0.0));
     t.kind = TextKind::OnPath { path: PathData::from_bezpath(&kurbo::Shape::to_path(&line, 0.1)), start: 0.0, end: None };
     t.xf = Affine::IDENTITY;
@@ -424,7 +424,7 @@ fn a_mixed_size_paragraph_continued_from_a_shaped_frame_is_composed_in_both() {
     let db = FontDb::global();
     let small = CharStyle { size: 12.0, ..CharStyle::default() };
     let big = CharStyle { size: 36.0, ..CharStyle::default() };
-    let probe = layout(db, &TextObject::point(vectorcraft_geom::Point::ZERO, "Destroy all creatures with toughness X or", small.clone()));
+    let probe = layout(db, &TextObject::point(craft_geom::Point::ZERO, "Destroy all creatures with toughness X or", small.clone()));
     let w = probe.lines[0].x1 - probe.lines[0].x0 + 2.0;
     let story = vec![
         TextRun { text: "Destroy all creatures with toughness ".into(), style: small.clone(), inline: None },

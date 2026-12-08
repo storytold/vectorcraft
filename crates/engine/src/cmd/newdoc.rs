@@ -13,12 +13,12 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, Background, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit};
-use vectorcraft_geom::{Point, Rect};
 
-use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or};
+use super::{CommandSpec, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Profile Defaults",
             [],
             None,
-            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
+            "{name: a built-in category of file.newPresets (not Recent or Saved)} give the active document the default fill and stroke and the default font of the category's New Document profile (VectorCraft's own command, File › Use Profile Defaults › <category>; a category without a profile file gives the shipped ones): the document's Default Graphic Style takes the fills, strokes, effects and transparency of the profile's, and its [Normal Character Style] the profile's attributes (a composite font of the profile they name replaces the document's of that name, as type.compositeFonts.import does), the profile's colors converted to the document's color mode, with the swatches, patterns, symbols and brushes they paint with, in one undo step (none when applying the profile leaves the document unchanged). As Redefine Graphic Style and Redefine Character Style do, objects still linked to the Default Graphic Style and type in [Normal Character Style] take the new definitions and keep their overrides. New art then starts as paint.default gives it (see appearance.newArt), and new type in the profile's [Normal Character Style]. An error when the profile's file can't be read, its [Normal Character Style] has attributes charStyle.new does not take, or the composite font it names can't join the document's (as type.compositeFonts.set checks them) → {name, changed: whether the document changed, warnings?: [text] (a color profile or font the profile's file carries that can't be used)}",
             has_doc,
             apply_defaults
         ),
@@ -202,7 +202,7 @@ pub struct DocSettings {
     pub preview_mode: PreviewMode,
     /// Align New Objects to Pixel Grid ([`vectorcraft_doc::DocSetup::align_new_objects_to_pixel_grid`]):
     /// on in the Mobile and Web presets, off in the others and in a saved or Recent preset from
-    /// before it.
+    /// before it. Changing the units from pixels to other units turns it off ([`Self::set_units`]).
     pub align_new_objects_to_pixel_grid: bool,
     /// The New Document profile the document starts from (a built-in category's name): the
     /// category of a built-in preset, kept by the saved and Recent presets made from it; `None`:
@@ -241,6 +241,16 @@ pub const MAX_ARTBOARDS: u32 = 1000;
 pub const RASTER_PPI: [(f64, &str); 3] = [(72.0, "Screen (72 ppi)"), (150.0, "Medium (150 ppi)"), (300.0, "High (300 ppi)")];
 
 impl DocSettings {
+    /// Set the document's units. Changing from pixels to other units turns Align New Objects to
+    /// Pixel Grid off: a pixel preset made into an inch or millimeter document does not move what is
+    /// drawn in it to whole and half points.
+    pub fn set_units(&mut self, units: Unit) {
+        if self.units == Unit::Pixels && units != Unit::Pixels {
+            self.align_new_objects_to_pixel_grid = false;
+        }
+        self.units = units;
+    }
+
     /// The rows a grid by column with `rows` uses, at most one for each artboard.
     fn grid_rows(&self) -> Option<usize> {
         (self.layout == ArtboardLayout::GridByColumn && self.rows > 0).then(|| (self.rows as usize).min(self.artboards.max(1) as usize))
@@ -306,7 +316,7 @@ impl DocSettings {
     fn with_params_inner(mut self, p: &Value, cmd: &str, replaying: bool) -> Result<Self> {
         if let Some(u) = p.get("units").filter(|v| !v.is_null()) {
             let u = u.as_str().unwrap_or("");
-            self.units = Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?;
+            self.set_units(Unit::named(u).ok_or_else(|| bad(cmd, format!("unknown units `{u}`")))?);
         }
         // Numbers are points; strings may carry their unit ("210 mm"), else the document's.
         let length = |k: &str, units: Unit| -> Result<Option<f64>> {
@@ -377,6 +387,11 @@ impl DocSettings {
     /// `artboardLayout: {layout?, columns?, rows?, spacing?, rightToLeft?}` or just a layout id.
     fn layout_params(&mut self, l: &Value, cmd: &str, replaying: bool) -> Result<()> {
         let bad_layout = || bad(cmd, "artboardLayout.layout must be gridByRow, gridByColumn, row or column");
+        // The columns that rows give the artboards as they are now, which a layout that replaces the
+        // rows without its own `columns` keeps.
+        if self.grid_rows().is_some() {
+            self.columns = u32::try_from(self.grid_columns()).unwrap_or(u32::MAX);
+        }
         if let Some(id) = l.as_str() {
             self.layout = ArtboardLayout::parse(id).ok_or_else(bad_layout)?;
             if self.layout != ArtboardLayout::GridByColumn {
@@ -395,7 +410,7 @@ impl DocSettings {
                 }
                 "rows" => {
                     self.rows = if replaying {
-                        v.as_f64().map(f64::round).filter(|n| (1.0..=f64::from(MAX_ARTBOARDS)).contains(n)).map(|n| n as u32)
+                        v.as_f64().map(f64::round).filter(|n| *n >= 1.0).map(|n| n.min(f64::from(MAX_ARTBOARDS)) as u32)
                     } else {
                         count(v)
                     }
@@ -605,10 +620,10 @@ fn de_artboards<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u
     Ok(f64::deserialize(d)?.round().clamp(1.0, MAX_ARTBOARDS as f64) as u32)
 }
 
-/// A saved or Recent preset's grid rows, kept to at most [`MAX_ARTBOARDS`]; 0 (columns in their
-/// place) stays 0.
+/// A saved or Recent preset's grid rows, rounded and kept to 0 (columns in their place) to
+/// [`MAX_ARTBOARDS`], the counts `file.new` takes.
 fn de_rows<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
-    Ok(u32::deserialize(d)?.min(MAX_ARTBOARDS))
+    Ok(f64::deserialize(d)?.round().clamp(0.0, MAX_ARTBOARDS as f64) as u32)
 }
 
 /// A count `file.new` takes (artboards, columns, rows): a whole number, written `4` or `4.0`, from 1
@@ -858,9 +873,45 @@ pub fn find(s: &Session, name: &str) -> Option<DocSettings> {
         .or_else(|| CATEGORIES.iter().flat_map(|c| builtin(c, s.default_units())).find(|p| p.name.eq_ignore_ascii_case(name)))
 }
 
+/// The preset the `preset` param of `cmd` names, looked up in the category `presetCategory` names
+/// when it is given ([`category`]) and with [`find`] otherwise; the starting settings without
+/// `preset`. A `preset` or `presetCategory` that is not a string, a `presetCategory` that names no
+/// category, and a `presetCategory` without a `preset` are errors, except in a replay, which reads
+/// a saved step as earlier versions did: such a value is left out, and an unknown category finds no
+/// preset.
+fn preset_param(s: &Session, p: &Value, cmd: &str) -> Result<DocSettings> {
+    if s.replaying() {
+        let Some(name) = str_param(p, "preset") else { return Ok(s.default_settings()) };
+        let found = match str_param(p, "presetCategory") {
+            Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+            None => find(s, name),
+        };
+        return found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")));
+    }
+    let name = text_param(p, "preset", cmd)?;
+    let wanted = text_param(p, "presetCategory", cmd)?
+        .map(|c| {
+            category_names()
+                .find(|n| n.eq_ignore_ascii_case(c))
+                .ok_or_else(|| bad(cmd, format!("unknown category `{c}` ({})", category_names().collect::<Vec<_>>().join(", "))))
+        })
+        .transpose()?;
+    let Some(name) = name else {
+        return match wanted {
+            Some(_) => Err(bad(cmd, "presetCategory needs a preset")),
+            None => Ok(s.default_settings()),
+        };
+    };
+    let found = match wanted {
+        Some(c) => category(s, c).and_then(|ps| ps.into_iter().find(|q| q.name.eq_ignore_ascii_case(name.trim()))),
+        None => find(s, name),
+    };
+    found.ok_or_else(|| bad(cmd, format!("no preset called `{name}` (see file.newPresets)")))
+}
+
 impl Session {
     /// New Document's starting settings: Letter in Preferences ▸ Units ▸ General.
-    fn default_settings(&self) -> DocSettings {
+    pub(crate) fn default_settings(&self) -> DocSettings {
         DocSettings { units: self.default_units(), ..DocSettings::default() }
     }
 }
@@ -871,10 +922,7 @@ const RECENT: usize = 12;
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.new";
-    let base = match str_param(p, "preset") {
-        Some(name) => find(s, name).ok_or_else(|| bad(C, format!("no preset called `{name}` (see file.newPresets)")))?,
-        None => s.default_settings(),
-    };
+    let base = preset_param(s, p, C)?;
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
     let size = str_param(p, "preset").map(|_| sorted(&base));
@@ -911,9 +959,14 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         super::newart::reset(s);
     }
     // Overprint Preview is the engine's (the UI turns Pixel Preview on from `previewMode`). Both
-    // are views of the whole app, so Default leaves them as they are.
+    // are views of the whole app, so Default leaves them as they are. A script's run turns it on
+    // when the run ends, and not at all when the run fails.
     if settings.preview_mode == PreviewMode::Overprint {
-        s.execute("view.overprintPreview", &json!({ "on": true }))?;
+        if s.script_in_run {
+            s.overprint_after_run = true;
+        } else {
+            s.execute("view.overprintPreview", &json!({ "on": true }))?;
+        }
     }
     remember(s, &settings);
     let mut out = json!({ "index": i, "previewMode": settings.preview_mode.id() });
@@ -959,10 +1012,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         .map(str::trim)
         .filter(|n| !n.is_empty() && n.chars().count() <= 64)
         .ok_or_else(|| bad(C, "give the preset a name (1–64 characters)"))?;
-    let base = match str_param(p, "preset") {
-        Some(from) => find(s, from).ok_or_else(|| bad(C, format!("no preset called `{from}` (see file.newPresets)")))?,
-        None => s.default_settings(),
-    };
+    let base = preset_param(s, p, C)?;
     let mut preset = base.with_params_inner(p, C, s.replaying())?;
     preset.name = name.to_string();
     let saved = &mut s.prefs.new_doc_presets;
@@ -1103,8 +1153,11 @@ impl Session {
         // them, so the new document's assigned profiles draw and are saved with it.
         let (mut doc, _, mut warnings) = super::fileio::decode_native_file(&bytes).map_err(|e| e.to_string())?;
         // Linked images in its symbols, patterns and brushes are read from their files, as placing
-        // a document reads them.
-        super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
+        // a document reads them. They are part of the profile, so a script's gate does not apply to
+        // them either; the automation roots in force still do.
+        crate::file_access::app_folder_read(|| {
+            super::links::resolve(&mut doc, super::links::LinkBase::file(Some(&file)), false, false);
+        });
         warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
         Ok(Some(ReadProfile { doc, file, warnings }))
     }

@@ -414,6 +414,97 @@ fn an_automated_place_queue_keeps_same_named_file_bytes_in_order() {
     }
 }
 
+/// The loaded place cursor shows its current file's thumbnail beside the pointer on the canvas and, for a load of
+/// several files, the files left of the load: `3/3`, `2/3` once one is placed, `1/3` once another is discarded. A load
+/// of one file shows no count, and nothing shows off the canvas or once the cursor is empty.
+#[test]
+fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer() {
+    let mut app = app();
+    let ctx = window(&app);
+    ctx.enable_accesskit();
+    let canvas = laid_out(&mut app, &ctx);
+    let pointer = canvas.center();
+    let load = |app: &mut VectorcraftApp, names: &[&str]| {
+        let data = vectorcraft_format::base64_encode(&png(8, 5, 72.0));
+        let files: Vec<Value> = names.iter().map(|name| json!({"name": name, "dataBase64": data})).collect();
+        app.run("file.place.queue", json!({"link": false, "files": files})).unwrap();
+    };
+    // The thumbnails named `name` and the counts (`n/m`) shown on the canvas in one frame with the pointer at `at`.
+    let shown = |app: &mut VectorcraftApp, at: Option<Pos2>, name: &str| -> (Vec<egui::Rect>, Vec<(String, egui::Rect)>) {
+        let event = at.map_or(egui::Event::PointerGone, egui::Event::PointerMoved);
+        let out = crate::testing::app_frame(app, &ctx, raw_input(vec![event], vec![], vec![]));
+        let nodes: Vec<(String, egui::accesskit::Role, egui::Rect)> = out
+            .platform_output
+            .accesskit_update
+            .iter()
+            .flat_map(|u| u.nodes.iter())
+            .filter_map(|(_, n)| {
+                let b = n.bounds()?;
+                let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
+                let label = n.label()?.to_string();
+                canvas.intersects(rect).then_some((label, n.role(), rect))
+            })
+            .collect();
+        let thumbs = nodes.iter().filter(|(l, role, _)| l == name && *role == egui::accesskit::Role::Image).map(|n| n.2).collect();
+        let is_count =
+            |l: &str| l.split_once('/').is_some_and(|(a, b)| [a, b].iter().all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())));
+        let counts = nodes.into_iter().filter(|(l, ..)| is_count(l)).map(|(l, _, r)| (l, r)).collect();
+        (thumbs, counts)
+    };
+    // Beside the pointer: below and to the right of it, inside the canvas, the count under the thumbnail.
+    let beside = |thumbs: &[egui::Rect], counts: &[(String, egui::Rect)], want: Option<&str>| {
+        assert_eq!(thumbs.len(), 1, "one thumbnail: {thumbs:?}");
+        let thumb = thumbs[0];
+        assert!(thumb.min.x >= pointer.x && thumb.min.y >= pointer.y && canvas.contains_rect(thumb), "{thumb:?} beside {pointer:?} in {canvas:?}");
+        match want {
+            Some(want) => {
+                assert_eq!(counts.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), [want]);
+                let count = counts[0].1;
+                assert!(count.min.y >= thumb.max.y && canvas.contains_rect(count), "{count:?} under {thumb:?}");
+            }
+            None => assert!(counts.is_empty(), "{counts:?}"),
+        }
+    };
+
+    load(&mut app, &["first.png", "second.png", "third.png"]);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "first.png");
+    beside(&thumbs, &counts, Some("3/3"));
+    // At the canvas's bottom-right corner they go above and to the left of the pointer, inside the canvas.
+    let corner = canvas.max - vec2(1.0, 1.0);
+    let (thumbs, counts) = shown(&mut app, Some(corner), "first.png");
+    assert_eq!((thumbs.len(), counts.len()), (1, 1), "{thumbs:?} {counts:?}");
+    let both = thumbs[0].union(counts[0].1);
+    assert!(canvas.contains_rect(both) && both.max.x < corner.x && both.max.y < corner.y, "{both:?} beside {corner:?} in {canvas:?}");
+    // Off the canvas the cursor shows nothing.
+    let (thumbs, counts) = shown(&mut app, None, "first.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "{thumbs:?} {counts:?}");
+    click(&mut app);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "second.png");
+    beside(&thumbs, &counts, Some("2/3"));
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Escape);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "third.png");
+    beside(&thumbs, &counts, Some("1/3"));
+    click(&mut app);
+    assert_ne!(app.session.tool_id(), "place", "the last file placed ends the cursor");
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "third.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "{thumbs:?} {counts:?}");
+
+    // One file: its thumbnail, no count.
+    load(&mut app, &["only.png"]);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
+    beside(&thumbs, &counts, None);
+
+    // A press on the canvas dragged across it keeps the thumbnail, and dragged off the canvas shows nothing.
+    let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
+    let (thumbs, _) = shown(&mut app, Some(pointer + vec2(10.0, 10.0)), "only.png");
+    assert_eq!(thumbs.len(), 1, "dragged on the canvas: {thumbs:?}");
+    let outside = egui::pos2(pointer.x, canvas.min.y - 4.0);
+    assert!(outside.y > 0.0, "{canvas:?} leaves room above it");
+    let (thumbs, counts) = shown(&mut app, Some(outside), "only.png");
+    assert!(thumbs.is_empty() && counts.is_empty(), "dragged off the canvas: {thumbs:?} {counts:?}");
+}
+
 /// A tiny SVG document.
 const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><path d="M5 5 L45 5 L30 30 Z"/></svg>"#;
 
@@ -524,7 +615,7 @@ fn a_dropped_file_of_each_library_kind_opens_in_its_destination() {
         "a.jsxinc",
         "a.jsxbin",
     ] {
-        for spot in [DropSpot::Unknown, DropSpot::Elsewhere, DropSpot::Canvas(vectorcraft_geom::Point::new(1.0, 1.0))] {
+        for spot in [DropSpot::Unknown, DropSpot::Elsewhere, DropSpot::Canvas(craft_geom::Point::new(1.0, 1.0))] {
             assert_eq!(app.drop_target(name, spot, true), DropTarget::Open, "{name}");
         }
     }
@@ -810,7 +901,7 @@ fn the_place_dialog_lists_the_files_and_loads_the_cursor_with_several() {
 fn one_file_places_centred_in_the_view_and_replace_swaps_the_selection() {
     let mut app = app();
     let ctx = window(&app);
-    app.view_mut().unwrap().center = vectorcraft_geom::Point::new(120.0, 80.0);
+    app.view_mut().unwrap().center = craft_geom::Point::new(120.0, 80.0);
     let dir = Folder::new("ui-place-replace");
     place_picked(&mut app, &ctx, &dir.file("one.png", &png(300, 150, 300.0)));
     assert!(flag(&app, "link") && !flag(&app, "__replace"), "Link on; Replace needs one selected object");
@@ -818,7 +909,7 @@ fn one_file_places_centred_in_the_view_and_replace_swaps_the_selection() {
     answer(&mut app, &[]);
     assert!(dialog_kind(&app).is_none());
     let first = selected_image(&app);
-    assert_eq!(first.geometric_bounds().unwrap().center(), vectorcraft_geom::Point::new(120.0, 80.0), "centred in the view");
+    assert_eq!(first.geometric_bounds().unwrap().center(), craft_geom::Point::new(120.0, 80.0), "centred in the view");
     // With one object selected, Replace applies.
     place_picked(&mut app, &ctx, &dir.file("two.png", &png(40, 40, 144.0)));
     assert!(flag(&app, "__replace"));
@@ -1342,8 +1433,34 @@ fn browser_place_same_named_pdfs_keep_each_click_at_full_size() {
         answer(&mut app, &[("page", json!(2))]);
         let st = app.session.active().unwrap();
         let bounds = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-        assert_eq!((bounds.width().round(), bounds.center()), (width, vectorcraft_geom::Point::new(center, 60.0)));
+        assert_eq!((bounds.width().round(), bounds.center()), (width, craft_geom::Point::new(center, 60.0)));
     }
+}
+
+/// A browser HP-GL cursor click keeps native size with import options turned off.
+#[test]
+fn browser_place_hpgl_click_keeps_native_size_without_import_options() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
+    app.run("file.place", json!({})).unwrap();
+    // Two files load the cursor (one file is placed at once).
+    picker.answer_contents(&[("pages.plt", pages.as_bytes()), ("line.plt", b"IN;SP1;PA0,0;PD1016,0;PU;")]);
+    poll(&mut app, &ctx);
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    assert_eq!(app.session.tool_options()["count"], 2);
+    click(&mut app);
+    let st = app.session.active().unwrap();
+    let group = st.doc.node(st.selection.objects[0]).unwrap();
+    let children = group.children().unwrap();
+    assert_eq!(children.len(), 25);
+    for child in children {
+        let b = child.visual_bounds().unwrap();
+        assert!((b.width() - 708_661.0).abs() < 2.0, "{b:?}");
+        assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD));
+    }
+    assert!(app.ui.status.contains("don't fit on the canvas"), "{}", app.ui.status);
 }
 
 /// A deliberate drag keeps its box even when it equals that source's queued dimensions.
@@ -1363,7 +1480,7 @@ fn browser_place_same_named_pdfs_keep_an_exact_size_drag_box() {
     answer(&mut app, &[("page", json!(2))]);
     let st = app.session.active().unwrap();
     let bounds = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-    assert_eq!((bounds.width().round(), bounds.center()), (100.0, vectorcraft_geom::Point::new(60.0, 60.0)));
+    assert_eq!((bounds.width().round(), bounds.center()), (100.0, craft_geom::Point::new(60.0, 60.0)));
 }
 
 /// A locked PDF must not make a same-named unlocked PDF discard its deliberate drag size.
@@ -1506,7 +1623,7 @@ fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options
     answer(&mut app, &[("page", json!(2))]);
     let st = app.session.active().unwrap();
     let b = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-    assert_eq!((b.width().round(), b.center()), (300.0, vectorcraft_geom::Point::new(60.0, 60.0)));
+    assert_eq!((b.width().round(), b.center()), (300.0, craft_geom::Point::new(60.0, 60.0)));
     app.run("file.place", json!({"paths": [two, a]})).unwrap();
     answer(&mut app, &[("link", json!(false))]);
     cursor_gesture(&mut app, vectorcraft_tools::Mods::default(), (60.0, 60.0));
@@ -1600,7 +1717,7 @@ fn an_encrypted_pdf_in_the_place_cursor_asks_for_its_password_when_clicked() {
     let pages = two_pages();
     let locked = dir.file("locked.pdf", &pdf(&pages, Some("pw")));
     // The click gives the box of the size the cursor holds it at, a letter page.
-    let center = vectorcraft_geom::Point::new(316.0, 406.0);
+    let center = craft_geom::Point::new(316.0, 406.0);
     let placed = |app: &VectorcraftApp| {
         let st = app.session.active().unwrap();
         let b = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();

@@ -15,6 +15,84 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// The `warnings` list of the reply `v` of a command whose list the status bar shows, joined by "; ": `cut.export`
+/// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
+/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. `None` for other
+/// commands and for an empty list.
+fn listed_warnings(id: &str, v: &Value) -> Option<String> {
+    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults") {
+        return None;
+    }
+    let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
+    (!listed.is_empty()).then_some(listed)
+}
+
+/// The reply's `warning` followed by its [`listed_warnings`].
+fn reply_warning(id: &str, v: &Value) -> Option<String> {
+    let warning = v.get("warning").and_then(Value::as_str);
+    match (warning, listed_warnings(id, v)) {
+        (Some(warning), Some(listed)) => Some(format!("{warning}; {listed}")),
+        (Some(warning), None) => Some(warning.to_string()),
+        (None, listed) => listed,
+    }
+}
+
+/// The status bar shows the first warning in a batch or panel event reply, looking at the reply before its steps.
+/// Batch results follow the order of the commands in `params`. The warning is returned with its command ID.
+fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &Value) -> Option<(String, &'a str)> {
+    match id {
+        "command.batch" => reply_warning(id, v).map(|warning| (warning, id)).or_else(|| {
+            let results = v.get("results")?.as_array()?;
+            let steps = params.get("commands")?.as_array()?;
+            results.iter().zip(steps).find_map(|(result, step)| {
+                let source_id = step["command"].as_str().unwrap_or_default();
+                reply_warning(source_id, result).map(|warning| (warning, source_id))
+            })
+        }),
+        "plugin.panelEvent" => panels::command_warning(v).map(|warning| (warning.to_string(), id)),
+        _ => reply_warning(id, v).map(|warning| (warning, id)),
+    }
+}
+
+/// A direct command reply can show both its preview warning and its list of warnings.
+#[cfg(test)]
+#[test]
+fn command_status_warning_keeps_preview_and_listed_warnings() {
+    let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
+    for id in ["cut.export", "file.newProfiles.applyDefaults"] {
+        assert_eq!(command_status_warning(id, &Value::Null, &reply), Some(("Preview warning; Profile warning; Font warning".to_string(), id)));
+    }
+}
+
+/// A batch joins the warnings from Use Profile Defaults or `cut.export` and skips the list from `cut.preview`.
+#[cfg(test)]
+#[test]
+fn command_status_warning_reads_listed_warnings_in_a_batch() {
+    use serde_json::json;
+
+    let preview = json!({"command": "cut.preview", "params": {}});
+    let preview_result = json!({"language": "hpgl", "pathCount": 1, "warnings": ["Preview list warning"]});
+    let cases = [
+        (
+            "file.newProfiles.applyDefaults",
+            json!({"name": "Print"}),
+            json!({"name": "Print", "changed": true, "warnings": ["Profile warning", "Font warning"]}),
+            "Profile warning; Font warning",
+        ),
+        (
+            "cut.export",
+            json!({}),
+            json!({"language": "hpgl", "pathCount": 1, "warnings": ["Cut warning", "Encoding warning"]}),
+            "Cut warning; Encoding warning",
+        ),
+    ];
+    for (id, step_params, result, expected) in cases {
+        let params = json!({"commands": [preview, {"command": id, "params": step_params}]});
+        let reply = json!({"results": [preview_result, result]});
+        assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_string(), id)));
+    }
+}
+
 fn substitute_style_description(font: &Value) -> Option<String> {
     if font["status"] != "substitute" {
         return None;
@@ -78,7 +156,11 @@ impl VectorcraftApp {
         // A plug-in run that holds the documents (the web's worker runs of a filter that calls
         // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
-            return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+            let e = vectorcraft_engine::EngineError::PluginBusy.to_string();
+            if id == "file.newProfiles.applyDefaults" {
+                self.set_profile_defaults_status(&e);
+            }
+            return Err(e);
         }
         // On the web a plug-in command runs in a worker ([`crate::plugin_runs`]).
         if crate::plugin_runs::routes(self, id) {
@@ -88,7 +170,10 @@ impl VectorcraftApp {
         let touch_workspace = self.session.prefs.touch_workspace;
         // A `prefs.reset` that ran straight on the session applies before this command can switch workspaces.
         crate::prefs_dialog::apply_prefs_resets(self);
+        let guard = crate::addons::dialogs::artboard_deletion_guard(self);
+        let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
         let result = self.run_now(id, params);
+        self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
@@ -97,6 +182,9 @@ impl VectorcraftApp {
             crate::plugin_runs::show_notice(self, id, r);
         }
         placing::settle_swatch_paste(self);
+        for (uid, from, to) in self.session.take_swatch_renames() {
+            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
+        }
         result
     }
 
@@ -121,16 +209,18 @@ impl VectorcraftApp {
         }
     }
 
-    /// Paste in place, in front and in back (#693), Select › All on Active Artboard (#1006), and Align,
-    /// Distribute Objects and Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols
-    /// panel act on the active artboard, the view's, which the app adds to command `id`'s `params` as
-    /// `artboard`. A batch passes it on to those steps. While the Artboard tool has several artboards
+    /// Add Artboard Guides (Object › Plug-ins › Arrange Tools), Paste in place, in front and in
+    /// back (#693), Select › All on Active Artboard (#1006), and Align, Distribute Objects and
+    /// Distribute Spacing with Align to Artboard, and Edit Symbol from the Symbols panel act on the
+    /// active artboard, the view's, which the app adds to command `id`'s `params` as `artboard`. A
+    /// batch passes it on to those steps, and so does a panel plug-in's event to the batch its
+    /// answer runs. While the Artboard tool has several artboards
     /// selected, the paste commands get those as `artboards` instead, and paste a copy on each; in a
     /// document without artboards they get neither.
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
         let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
-        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || id == "command.batch")
+        if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || matches!(id, "command.batch" | "plugin.panelEvent"))
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
@@ -152,13 +242,21 @@ impl VectorcraftApp {
         // In debug builds the app's own calls are held to the params descriptions too (#1442): a
         // panel passing a key its command doesn't read shows up in the tests. Saved steps aren't
         // checked ([`Self::replay`]).
-        if cfg!(debug_assertions) && !self.session.replaying() {
-            menus::check_params(&self.session, id, &params)?;
+        if cfg!(debug_assertions)
+            && !self.session.replaying()
+            && let Err(e) = menus::check_params(&self.session, id, &params)
+        {
+            if id == "file.newProfiles.applyDefaults" {
+                self.set_profile_defaults_status(&e);
+            }
+            return Err(e);
         }
         self.wait_for_tool_edit(id);
         // A `.ai` file a command writes (a save, an export, a timestamped copy, a batch's save) names
         // the view's active artboard.
-        io::remember_active_artboard(self);
+        if !self.addon_dialogs.using_opening_artboard {
+            io::remember_active_artboard(self);
+        }
         let artboards = self.artboard_tool_state();
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             self.ui.recording_base = None;
@@ -248,7 +346,7 @@ impl VectorcraftApp {
         // While an action records, a command that the recording would keep as a step runs only
         // when the step fits in the action.
         if let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
-            self.ui.status = e.clone();
+            self.set_command_error(id, &e);
             return Err(e);
         }
         let spot_base = panels::color_guide::before_command(self);
@@ -262,13 +360,13 @@ impl VectorcraftApp {
         }
         // A filter plug-in run becomes Object › Plug-ins › Apply Last Filter.
         dialogs::plugin::after_command(self, id, &params, &r, plugins_before);
-        let copied = r.is_ok() && self.publish_copy(id);
+        let copied = r.as_ref().is_ok_and(|v| self.publish_copy(id, v));
         self.sync_views();
         self.refresh_replace_font_warning(false);
         // File › Revert replaces the document in its tab, keeps the tab's view and starts the tool afresh.
         self.follow_artboard_tool(artboards);
         match &r {
-            Err(e) => self.ui.status = e.clone(),
+            Err(e) => self.set_command_error(id, e),
             Ok(v) => {
                 if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
                     self.show_trace_notes(v);
@@ -286,11 +384,7 @@ impl VectorcraftApp {
                         self.ui.view.pixel_preview = true;
                     }
                 }
-                // Choosing a data set, or stepping to one, clears the status bar. The reply's `warning`
-                // below then shows when no object is bound to a variable the data set has a value for.
-                if matches!(id, "dataset.select" | "dataset.next" | "dataset.prev") {
-                    self.status("");
-                }
+                self.clear_command_status(id);
                 // A font applied with Character's font menu or Find Font's Change becomes the newest recent font.
                 // Find Font's Change records the family the text now carries (any name of it is stored as its
                 // own name), and only when it changed some text.
@@ -315,9 +409,10 @@ impl VectorcraftApp {
                     self.update_replace_font_status(&params, v);
                 }
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
-                // status bar, as a tool preview's does.
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    self.set_command_warning(id, w);
+                // status bar, as a tool preview's does. Batches and panel events return their
+                // commands' warnings in the step results; show the first when the reply has none.
+                if let Some((warning, source_id)) = command_status_warning(id, &params, v) {
+                    self.set_command_warning(id, source_id, &warning);
                 }
             }
         }
@@ -328,10 +423,11 @@ impl VectorcraftApp {
         r
     }
 
-    /// After a Copy or Cut `id` that ran: offer what it copied to other apps
-    /// ([`Self::publish_clipboard`]) → whether `id` is one.
-    fn publish_copy(&mut self, id: &str) -> bool {
-        let copy = matches!(id, "edit.copy" | "edit.cut" | "artboard.copy" | "artboard.cut");
+    /// After a Copy or Cut `id` that ran, or a script run to its end (`reply` without `running`)
+    /// that reports `copied`: offer what it copied to other apps ([`Self::publish_clipboard`]) →
+    /// whether it did.
+    fn publish_copy(&mut self, id: &str, reply: &Value) -> bool {
+        let copy = matches!(id, "edit.copy" | "edit.cut" | "artboard.copy" | "artboard.cut") || (id == "script.run" && reply["copied"] == true);
         if copy {
             self.publish_clipboard(matches!(id, "edit.cut" | "artboard.cut"));
         }
@@ -357,8 +453,41 @@ impl VectorcraftApp {
         self.trace_runs.notes_status = Some((self.ui.status.clone(), self.ui.status_sets));
     }
 
-    fn set_command_warning(&mut self, id: &str, warning: &str) {
-        self.ui.status = warning.to_string();
+    /// Choosing or stepping to a data set clears the status bar before the reply's `warning` appears if no object is
+    /// bound to a variable the data set has a value for. A successful Use Profile Defaults run clears the previous
+    /// run's warning or error if the status bar still shows it.
+    fn clear_command_status(&mut self, id: &str) {
+        match id {
+            "dataset.select" | "dataset.next" | "dataset.prev" => self.status(""),
+            "file.newProfiles.applyDefaults" => {
+                let left = self.ui.profile_defaults_warning.take();
+                io::clear_notes_left(self, left);
+            }
+            _ => {}
+        }
+    }
+
+    fn set_profile_defaults_status(&mut self, message: &str) {
+        self.status(message);
+        self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
+    }
+
+    fn set_command_error(&mut self, id: &str, error: &str) {
+        if id == "file.newProfiles.applyDefaults" {
+            self.set_profile_defaults_status(error);
+        } else {
+            self.ui.status = error.to_string();
+            self.ui.profile_defaults_warning = None;
+        }
+    }
+
+    fn set_command_warning(&mut self, id: &str, source_id: &str, warning: &str) {
+        if source_id == "file.newProfiles.applyDefaults" {
+            self.set_profile_defaults_status(warning);
+        } else {
+            self.ui.status = warning.to_string();
+            self.ui.profile_defaults_warning = None;
+        }
         if id != "text.replaceFont" {
             self.ui.replace_font_warning = None;
         }
