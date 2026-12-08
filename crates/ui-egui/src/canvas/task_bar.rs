@@ -3,6 +3,7 @@ use craft::behavior::{IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::i18n::WordSet as _;
 use craft::theme::{Srgba, Variant};
+use craft::ui::bars::BarEdge;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{CanvasControlWords, TaskBar, TaskBarGrip, TaskBarHang};
@@ -12,8 +13,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
-use craft::ui::runtime::env::{Env, Label, WordRows, WordsOverride, with_env};
-use craft::ui::style::{UiTokens, rgba_color};
+use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
@@ -491,14 +491,13 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     let mut show_swatches = false;
-    let mut layer = None;
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
         .hang_gap(TaskBarHang::ClearOfHandles)
+        .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, space.view.rect, |ui, _| {
-            layer = Some((ui.layer_id(), ui.opacity()));
             for (label, icon, cmd, params) in &offer.actions {
                 if *cmd == TASK_BAR_FIDELITY {
                     // The Smooth tool's Fidelity, labeled, sets the tool's option once a typed or stepped value is
@@ -572,9 +571,6 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
             }
         });
     let (rect, hide) = (shown.output.rect, shown.output.hide);
-    if let Some((layer, opacity)) = layer {
-        accent_outline(ui, layer, opacity, rect);
-    }
     if local != before {
         app.ui.task_bar_place.set(key, local);
     }
@@ -605,23 +601,6 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         None => {}
     }
     Some(rect)
-}
-
-/// Outlines the Contextual Task Bar at `rect` on its `layer` in the accent border color, on the corners of the floating
-/// surface the bar paints and at its rect rounded to pixels, at the `opacity` the bar's members paint at while the bar
-/// fades in or out.
-///
-/// Temporary: craft-libs#4892 adds `TaskBar::edge(BarEdge::Accent)`, which draws this outline in place of the
-/// surface's own border. Delete this function and set that edge on the bar once the craft-libs pin includes it.
-fn accent_outline(ui: &Ui, layer: egui::LayerId, opacity: f32, rect: egui::Rect) {
-    let env = Env::of(ui);
-    let tokens = env.tokens.tokens();
-    let stroke = egui::Stroke::new(tokens.stroke.thin, rgba_color(tokens.color.accent.border));
-    let corners = UiTokens::corner(tokens.shape.radius.window);
-    let mut painter = ui.ctx().layer_painter(layer);
-    painter.set_opacity(opacity);
-    let rect = egui::emath::GuiRounding::round_to_pixels(rect, painter.pixels_per_point());
-    painter.rect_stroke(rect, corners, stroke, egui::StrokeKind::Inside);
 }
 
 /// The controls the Contextual Task Bar shows after its actions: the Fill and Stroke chips,
