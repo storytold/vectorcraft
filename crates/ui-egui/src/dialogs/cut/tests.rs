@@ -210,6 +210,38 @@ fn fractional_tool_conditions_and_accelerations_are_refused() {
 }
 
 #[test]
+fn the_blade_depth_goes_out_only_for_a_blade_the_machine_adjusts() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-cameo-4"));
+    set(&mut app, "toolDepth", json!(6));
+    let sends_depth = |app: &mut VectorcraftApp| {
+        let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+        dry["transcript"].as_array().unwrap().iter().any(|l| l.as_str().is_some_and(|l| l.starts_with("TF")))
+    };
+    let dry = app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(dry["transcript"].as_array().unwrap().iter().any(|l| l == "TF6,1"), "{dry}");
+    // A ratchet blade is set by hand: the depth the field still holds is not sent.
+    set(&mut app, "tool", json!("ratchet"));
+    assert!(!sends_depth(&mut app));
+    assert!(fields(&app).text(ERROR).is_none());
+    // The older dialect sets no depth either.
+    set(&mut app, "machine", json!("silhouette-cameo-2"));
+    assert!(!sends_depth(&mut app));
+}
+
+#[test]
+fn a_machine_with_no_program_shows_why() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("silhouette-curio-2"));
+    assert!(
+        fields(&app).text(ERROR).is_some_and(|e| e.contains("no program is written for the Silhouette Curio 2")),
+        "{:?}",
+        fields(&app).text(ERROR)
+    );
+    assert!(fields(&app).get(PREVIEW).is_none());
+}
+
+#[test]
 fn a_direct_dry_run_loads_a_newly_chosen_machine_first() {
     let mut app = opened();
     set(&mut app, "machine", json!("silhouette-cameo-4"));

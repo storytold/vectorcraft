@@ -2,8 +2,9 @@
 //! toolpaths on the media as the fields change.
 //!
 //! Fields: `machine` (a `cut.machines` id), `language`, `tool`, `toolCondition`, `toolSpeed`,
-//! `toolForce`, `toolAcceleration` and `bladeOffset` (each shown only where the machine's language
-//! sets it; unset, the machine's panel sets it), `passes`, `overcut` (mm), `origin` (`corner` | `center`), `positionX` and `positionY`
+//! `toolForce`, `toolAcceleration`, `bladeOffset` and `toolDepth` (each shown only where the
+//! machine's language sets it, the depth only for a tool with a depth range; unset, the machine
+//! sets it), `passes`, `overcut` (mm), `origin` (`corner` | `center`), `positionX` and `positionY`
 //! (mm from the media's top-left corner), `scale` (%), `rotation` (degrees), `mirrorHorizontal`,
 //! `mirrorVertical`, `copies`, `columns` (unset: one row), `spacing` (mm), `mediaWidth` and
 //! `mediaLength` (mm; unset: the machine's), and `path` (set by automation: the file OK writes
@@ -79,7 +80,7 @@ const TRANSCRIPT: &str = "__transcript";
 const PATH: &str = "path";
 
 /// The fields each machine keeps for itself in the preferences.
-const TOOL_KEYS: [&str; 11] = [
+const TOOL_KEYS: [&str; 12] = [
     "language",
     "tool",
     "toolCondition",
@@ -87,6 +88,7 @@ const TOOL_KEYS: [&str; 11] = [
     "toolForce",
     "toolAcceleration",
     "bladeOffset",
+    "toolDepth",
     "passes",
     "overcut",
     "mediaWidth",
@@ -144,6 +146,7 @@ struct LanguageRow {
     acceleration: bool,
     condition: bool,
     blade_offset: bool,
+    depth: bool,
 }
 
 /// What `cut.machines` lists, read once when the dialog opens.
@@ -153,6 +156,8 @@ struct Catalog {
     languages: Vec<LanguageRow>,
     /// Tool ids and names.
     tools: Vec<(String, String)>,
+    /// Tool ids and the blade depths each takes, for the tools whose depth the machine sets.
+    depths: Vec<(String, (f64, f64))>,
     /// The USB cutters connected when the dialog opened: location and name.
     #[cfg(not(target_arch = "wasm32"))]
     usb: Vec<(String, String)>,
@@ -195,11 +200,23 @@ impl Catalog {
                     acceleration: l["setsAcceleration"].as_bool().unwrap_or(false),
                     condition: l["setsCondition"].as_bool().unwrap_or(false),
                     blade_offset: l["setsBladeOffset"].as_bool().unwrap_or(false),
+                    depth: l["setsDepth"].as_bool().unwrap_or(false),
                 })
                 .collect(),
             tools: rows("tools").iter().map(|t| (text(t, "id"), text(t, "name"))).collect(),
+            depths: rows("tools").iter().filter_map(|t| Some((text(t, "id"), range(&t["depth"])?))).collect(),
             ..Self::default()
         }
+    }
+
+    /// The blade depths the tool `fields` choose takes in `language`; `None` when the program sets
+    /// no depth for it.
+    fn depth(&self, machine: &MachineRow, language: &LanguageRow, fields: &DialogFields) -> Option<(f64, f64)> {
+        let tool = chosen_tool(machine, fields)?;
+        if !language.depth {
+            return None;
+        }
+        self.depths.iter().find(|(id, _)| id == tool).map(|(_, r)| *r)
     }
 
     /// Adds the USB cutters and serial ports connected now. A listing the system refuses lists
@@ -235,6 +252,11 @@ impl Catalog {
     fn pen(&self, fields: &DialogFields) -> bool {
         fields.text("tool") == Some("pen")
     }
+}
+
+/// The tool `fields` choose when `machine` holds it, else the machine's first.
+fn chosen_tool<'a>(machine: &'a MachineRow, fields: &'a DialogFields) -> Option<&'a str> {
+    fields.text("tool").filter(|t| machine.tools.iter().any(|m| m == t)).or(machine.tools.first().map(String::as_str))
 }
 
 /// What a preview or a Dry Run is made from: the params, the document's identity and the selection.
@@ -334,6 +356,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
     let acceleration = machine.acceleration.filter(|_| language.acceleration);
     let conditions = machine.conditions.filter(|_| language.condition);
     let speed_label = if machine.conditions.is_some() { tl!("Speed (cm/s):") } else { tl!("Speed:") };
+    let depth = catalog.depth(&machine, &language, fields);
     let pen = catalog.pen(fields);
     let shown_preview = Arc::clone(catalog);
     let mut rows = vec![
@@ -350,6 +373,7 @@ fn rows(catalog: &Arc<Catalog>, fields: &DialogFields) -> Vec<Param> {
         optional("toolAcceleration", tl!("Acceleration:"), acceleration.unwrap_or((1.0, 255.0)), acceleration.map_or(1.0, |r| r.0), 0)
             .shown(acceleration.is_some()),
         optional("bladeOffset", tl!("Blade Offset (mm):"), (0.0, 2.0), 0.9, 2).shown(language.blade_offset && !pen),
+        optional("toolDepth", tl!("Blade Depth:"), depth.unwrap_or((1.0, 10.0)), depth.map_or(1.0, |r| r.0), 0).shown(depth.is_some()),
         Param::new("passes", tl!("Passes:"), ParamKind::int(Some(1), Some(10), 1)),
         number("overcut", tl!("Overcut (mm):"), 0.0, (0.0, 2.0), 2),
         Param::section(tl!("Layout")),
@@ -436,10 +460,14 @@ fn connection(fields: &DialogFields) -> Result<vectorcraft_cut::device::Connecti
 fn params(catalog: &Catalog, fields: &DialogFields) -> Value {
     let machine = catalog.machine(fields).cloned().unwrap_or_default();
     let language = catalog.language(&machine, fields).cloned().unwrap_or_default();
-    let tool = fields.text("tool").filter(|t| machine.tools.iter().any(|m| m == t)).or(machine.tools.first().map(String::as_str));
+    let tool = chosen_tool(&machine, fields);
+    let depth = catalog.depth(&machine, &language, fields);
     let mut p = Map::new();
     p.insert("machine".into(), json!(machine.id));
-    p.insert("language".into(), json!(language.id));
+    // A machine with no language: `cut.preview` refuses the job and says why.
+    if !language.id.is_empty() {
+        p.insert("language".into(), json!(language.id));
+    }
     if let Some(tool) = tool {
         p.insert("tool".into(), json!(tool));
     }
@@ -453,6 +481,7 @@ fn params(catalog: &Catalog, fields: &DialogFields) -> Value {
         ("toolSpeed", language.speed && machine.speed.is_some()),
         ("toolForce", language.force && machine.force.is_some()),
         ("toolAcceleration", language.acceleration && machine.acceleration.is_some()),
+        ("toolDepth", depth.is_some()),
         ("columns", true),
     ];
     for (key, on) in shown {

@@ -784,6 +784,77 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
 }
 
 #[test]
+fn the_cameo_5_line_takes_its_own_force_and_speed_ranges() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let lines = |id: &str, tooling: Tooling| -> Result<Vec<String>, Error> {
+        let m = machine(id).unwrap();
+        let p = plan(&[&sq], &Options { language: m.default_language(), tooling, machine: Some(m), ..Options::default() })?;
+        Ok(program(&p)?.0.transcript())
+    };
+    let auto = Tooling { tool: Tool::AutoBlade, ..Tooling::default() };
+    // A CAMEO 5 takes force 40, which a CAMEO 4 refuses, and the program sends it.
+    let cameo5 = lines("silhouette-cameo-5", Tooling { force: Some(40), speed: Some(30), ..auto }).unwrap();
+    assert!(cameo5.iter().any(|l| l == "FX40,1") && cameo5.iter().any(|l| l == "!30,1"), "{cameo5:?}");
+    assert!(matches!(lines("silhouette-cameo-5", Tooling { force: Some(41), ..auto }), Err(Error::Invalid(_))));
+    assert!(matches!(lines("silhouette-cameo-4", Tooling { force: Some(40), ..auto }), Err(Error::Invalid(_))));
+    // The Alpha machines read the same dialect and take the same ranges.
+    let alpha = lines("silhouette-cameo-5-alpha-plus", Tooling { force: Some(40), speed: Some(30), ..auto }).unwrap();
+    assert!(alpha.iter().any(|l| l == "FX40,1"), "{alpha:?}");
+    // A Portrait 4 is slower: speed 10 is its fastest.
+    assert!(lines("silhouette-portrait-4", Tooling { speed: Some(10), ..auto }).is_ok());
+    assert!(matches!(lines("silhouette-portrait-4", Tooling { speed: Some(11), ..auto }), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn a_machine_with_no_language_is_refused_by_name() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let curio = machine("silhouette-curio-2").unwrap();
+    assert!(curio.languages.is_empty());
+    for language in Language::ALL {
+        let options =
+            Options { language, tooling: Tooling { tool: curio.default_tool(), ..Tooling::default() }, machine: Some(curio), ..Options::default() };
+        match plan(&[&sq], &options) {
+            Err(Error::Invalid(m)) => assert!(m.starts_with("no program is written for the Silhouette Curio 2 yet"), "{m}"),
+            other => panic!("{language:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_blade_depth_goes_out_for_a_blade_the_machine_adjusts() {
+    let sq = square(1, 0.0, 0.0, 10.0);
+    let cameo = machine("silhouette-cameo-4").unwrap();
+    let with = |language: Language, tool: Tool, depth: Option<u8>| {
+        let tooling = Tooling { tool, depth, ..Tooling::default() };
+        plan(&[&sq], &Options { language, tooling, machine: Some(cameo), ..Options::default() })
+    };
+    let language = cameo.default_language();
+    let lines = program(&with(language, Tool::AutoBlade, Some(7)).unwrap()).unwrap().0.transcript();
+    assert!(lines.iter().any(|l| l == "TF7,1"), "{lines:?}");
+    // Left out, the machine keeps its own depth.
+    let lines = program(&with(language, Tool::AutoBlade, None).unwrap()).unwrap().0.transcript();
+    assert!(!lines.iter().any(|l| l.starts_with("TF")), "{lines:?}");
+    let refused = |r: Result<Plan, Error>| match r {
+        Err(Error::Invalid(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused(with(language, Tool::AutoBlade, Some(11))), "the depth of the autoblade must be from 1 to 10");
+    assert_eq!(refused(with(language, Tool::AutoBlade, Some(0))), "the depth of the autoblade must be from 1 to 10");
+    // A blade set by hand, or a pen, has no depth the machine sets: only the AutoBlade has one.
+    assert!(refused(with(language, Tool::Ratchet, Some(5))).contains("does not set the depth"));
+    assert!(refused(with(language, Tool::DeepCut, Some(5))).contains("does not set the depth"));
+    assert_eq!(Tool::ALL.into_iter().filter(|t| t.depth().is_some()).collect::<Vec<_>>(), [Tool::AutoBlade]);
+    assert!(refused(with(language, Tool::Pen, Some(5))).contains("does not set the depth"));
+    // Older Silhouette machines and other languages send no depth.
+    let legacy = Options {
+        language: Language::Silhouette(Generation::Legacy),
+        tooling: Tooling { tool: Tool::AutoBlade, depth: Some(5), ..Tooling::default() },
+        ..Options::default()
+    };
+    assert!(refused(plan(&[&sq], &legacy)).contains("sets no blade depth"));
+}
+
+#[test]
 fn settings_outside_their_ranges_are_refused() {
     let sq = square(1, 0.0, 0.0, 10.0);
     let refused = |o: Options| matches!(plan(&[&sq], &o), Err(Error::Invalid(_)));
@@ -1111,6 +1182,20 @@ fn a_gpgl_force_past_what_silhouette_takes_is_refused() {
     assert!(matches!(encode(48), Err(Error::Invalid(m)) if m.contains("force 48")));
     let lines = encode(20).unwrap();
     assert!(lines.iter().any(|l| l.starts_with("FX20")), "{lines:?}");
+}
+
+#[test]
+fn a_silhouette_force_without_a_machine_stays_within_what_every_machine_takes() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let encode = |force: u32, machine: Option<&'static Machine>| {
+        let tooling = Tooling { tool: Tool::AutoBlade, force: Some(force), ..Tooling::default() };
+        let options = Options { language: Language::Silhouette(Generation::Cameo4), tooling, machine, ..Options::default() };
+        program(&plan(&[&line], &options)?).map(|p| p.0.transcript())
+    };
+    // Without a machine, a force a CAMEO 4 refuses is refused; with a CAMEO 5, which takes it, it is sent.
+    assert!(matches!(encode(40, None), Err(Error::Invalid(m)) if m.contains("force 40")));
+    assert!(encode(33, None).unwrap().iter().any(|l| l == "FX33,1"));
+    assert!(encode(40, machine("silhouette-cameo-5")).unwrap().iter().any(|l| l == "FX40,1"));
 }
 
 #[test]
