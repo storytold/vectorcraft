@@ -647,7 +647,9 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// outside the media. HP-GL and DMPL round `y` measured up from the bottom edge [`hpgl`] and the
 /// DMPL job use. Each coordinate is multiplied by the units to the millimeter and rounded, as the
 /// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
-/// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. A print-and-cut plan's
+/// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. CAMM-GL III
+/// compares the cut's rounded height with the media's top edge, both measured up from the cut's
+/// bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
 /// coordinates are rounded from the first mark, then placed on the page.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
@@ -667,8 +669,10 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
             Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
             None => (y0, y1),
         },
-        // CAMM-GL III always measures up from the cut's own bottom edge.
-        Language::Camm(_) => (y1 - q(y1 - y0), y1),
+        // CAMM-GL III always measures up from the cut's own bottom edge: the top fits when its
+        // rounded height is no more than the media's top edge rounded the same way, and the rounded
+        // height is checked against the media's length too.
+        Language::Camm(_) => (q(y1) - q(y1 - y0), y1.max(q(y1 - y0))),
         Language::Gpgl | Language::Silhouette(_) => (q(y0), q(y1)),
     };
     let (ox, oy) = plan.marks.map_or((0.0, 0.0), |m| m.origin_mm());

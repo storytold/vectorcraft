@@ -294,6 +294,14 @@ pub struct Renderer {
     isolation: Option<(u64, usize, NodeId, Vec<NodeId>)>,
     /// Drawing inside the isolated container or a dimmed object: nothing further dims.
     isolation_settled: bool,
+    /// In Outline view, the ids of the live type in the objects whose effects' art or evaluated
+    /// art is being drawn ([`Self::draw_object_fx`], [`Self::draw_live_body`]): the glyph outlines
+    /// made of that type carry the type's id.
+    outline_type_ids: Vec<NodeId>,
+    /// Drawing, in Outline view, the glyphs of live type as paths (glyph outlines that effects or
+    /// live objects made of it, color glyph layers): their paths draw filled, as live type does
+    /// ([`Self::outline_shape`]), except clipping paths.
+    outline_type: bool,
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
