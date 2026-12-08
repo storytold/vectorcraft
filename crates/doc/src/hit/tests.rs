@@ -4146,4 +4146,57 @@ fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and
         [sharp_mask_id, tip_child_id],
         "sharp clip corner contact selects clipped child"
     );
+
+    // 10. Curved cusp with coincident tangents (y = x^2 and y = -x^2) selects clipped child at tip.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let cusp_mask = Node::path(
+        d.alloc_id(),
+        PathData::from_bezpath(&{
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, 0.0));
+            bp.quad_to((0.5, 0.0), (1.0, 1.0));
+            bp.line_to((1.0, -1.0));
+            bp.quad_to((0.5, 0.0), (0.0, 0.0));
+            bp.close_path();
+            bp
+        }),
+        Appearance::default(),
+    );
+    let cusp_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (cusp_mask_id, cusp_child_id) = (cusp_mask.id, cusp_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(cusp_mask), Arc::new(cusp_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(0.0, -10.0), Point::new(0.0, 10.0)], None, false, false),
+        [cusp_mask_id, cusp_child_id],
+        "curved cusp tip contact selects mask and clipped child"
+    );
+
+    // 11. Width-profile step tested on both sides (0 -> 1 at t = 0.5).
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut step_st = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    step_st.profile = Some(crate::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)] });
+    let step_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            step_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(128.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(step_st)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(56.0, 9.0), Point::new(72.0, 9.0)], None, false, false),
+        [step_id],
+        "drag crossing wide side of a width-profile step hits"
+    );
+    assert!(
+        touched_by_path_in_view(&d, &[Point::new(50.0, 9.0), Point::new(60.0, 9.0)], None, false, false).is_empty(),
+        "drag staying on zero-width side of step misses"
+    );
 }

@@ -537,6 +537,9 @@ impl StrokeLayer {
             }
             let (half, region) = self.body(closed);
             let full = half * self.profile_max() * dash_caps.unwrap_or(1.0);
+            let squared = self.profile.is_none() && self.stops_at_corners(closed);
+            let sub = SubpathCtx { bp, rule, segs: &segs, closed, half, full, region, squared, dash_caps };
+            let mut lengths: Option<(Vec<f64>, f64)> = None;
             let on_side = |pt: Point| region.is_none_or(|inside| fill_contains(bp, rule, pt) == inside);
             let mut reachable: Vec<usize> = Vec::new();
             for (i, &seg) in segs.iter().enumerate() {
@@ -544,11 +547,11 @@ impl StrokeLayer {
                     continue;
                 }
                 reachable.push(i);
-                if self.hits(bp, rule, proj(seg.start()), 0.0) || self.hits(bp, rule, proj(seg.end()), 0.0) {
+                if sub.hits_seg(self, i, proj(seg.start()), &mut lengths) || sub.hits_seg(self, i, proj(seg.end()), &mut lengths) {
                     return true;
                 }
                 for u in curve_tangent_extrema(seg, normal).into_iter().flatten() {
-                    if self.hits(bp, rule, proj(seg.eval(u)), 0.0) {
+                    if sub.hits_seg(self, i, proj(seg.eval(u)), &mut lengths) {
                         return true;
                     }
                 }
@@ -557,7 +560,7 @@ impl StrokeLayer {
                     for (at, tn) in [(seg.start(), tangent(&seg, 0.0)), (seg.end(), tangent(&seg, 1.0))] {
                         let n = Vec2::new(-tn.y, tn.x) * full;
                         if let Some(pt) = segment_intersects_segment(a, b, at - n, at + n)
-                            && self.hits(bp, rule, pt, 0.0)
+                            && sub.hits_seg(self, i, pt, &mut lengths)
                         {
                             return true;
                         }
@@ -567,7 +570,7 @@ impl StrokeLayer {
             if !reachable.is_empty()
                 && let Some(pr) = &self.profile
                 && !pr.points.is_empty()
-                && self.profile_hits_segment(bp, rule, ProfileSpan { segs: &segs, closed, half, full, reachable: &reachable, pr }, a, b)
+                && self.profile_hits_segment(&sub, &reachable, pr, &mut lengths, a, b)
             {
                 return true;
             }
@@ -639,14 +642,26 @@ impl StrokeLayer {
         }
     }
 
-    /// Tests whether `a..b` intersects the variable-width stroke along any segment in `span.reachable`.
-    /// Only inspects segments already known to be within `full` reach of `a..b`, checking knots on
-    /// each reachable segment and using monotone-bounded branch-and-bound along the clipped drag
-    /// span to catch interior bulges between profile knots.
-    fn profile_hits_segment(&self, bp: &BezPath, rule: FillRule, span: ProfileSpan<'_>, a: Point, b: Point) -> bool {
-        let ProfileSpan { segs, closed, half, full, reachable, pr } = span;
-        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-        let total = lens.iter().sum::<f64>().max(1e-12);
+    /// Tests whether `a..b` intersects the variable-width stroke along any segment in `reachable`.
+    /// Only inspects segments already known to be within `full` reach of `a..b`, using segment-local
+    /// hit checks, exact cubic-Hermite roots (plus one-sided step limits) on straight segments, and
+    /// side-aware golden-section branch-and-bound on curves.
+    fn profile_hits_segment(
+        &self,
+        sub: &SubpathCtx<'_>,
+        reachable: &[usize],
+        pr: &WidthProfile,
+        lengths: &mut Option<(Vec<f64>, f64)>,
+        a: Point,
+        b: Point,
+    ) -> bool {
+        let (segs, closed, half, full) = (sub.segs, sub.closed, sub.half, sub.full);
+        let (lens, total) = lengths.get_or_insert_with(|| {
+            let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+            let total = lens.iter().sum::<f64>().max(1e-12);
+            (lens, total)
+        });
+        let (lens, total) = (lens.clone(), *total);
         let mut prefix: Vec<f64> = Vec::with_capacity(segs.len() + 1);
         prefix.push(0.0);
         for &len in &lens {
@@ -678,7 +693,7 @@ impl StrokeLayer {
                     continue;
                 }
                 let p_near = sub_line.eval(sub_line.nearest(at, 1e-9).t);
-                if self.hits(bp, rule, p_near, 0.0) {
+                if sub.hits_seg(self, i, p_near, lengths) {
                     return true;
                 }
                 let tn = tangent(&seg, u);
@@ -687,161 +702,205 @@ impl StrokeLayer {
                 let c0 = at - ln * (half * rf.max(0.0));
                 let c1 = at + ln * (half * lf.max(0.0));
                 if let Some(pt) = segment_intersects_segment(ca, cb, c0, c1)
-                    && self.hits(bp, rule, pt, 0.0)
+                    && sub.hits_seg(self, i, pt, lengths)
                 {
                     return true;
                 }
             }
             if sub_len <= 1e-12 {
-                if self.hits(bp, rule, ca, 0.0) {
+                if sub.hits_seg(self, i, ca, lengths) {
                     return true;
                 }
                 continue;
             }
-            // Exact analytical solution for straight segments: on each side of `l`, the signed
-            // clearance `y(t) - half * h_k(t)` is piecewise cubic, so its extrema are closed-form
-            // quadratic roots of `dh_k/dt = (dy/dt) / half`.
+            // Exact analytical solution for straight segments; side-aware golden-section search for curves.
             if let PathSeg::Line(l) = seg {
-                let seg_vec = l.p1 - l.p0;
-                let seg_len = seg_vec.hypot();
-                if seg_len > 1e-12 && half > 0.0 {
-                    let dir = seg_vec / seg_len;
-                    let ln = Vec2::new(dir.y, -dir.x);
-                    let sa_side = (ca - l.p0).dot(ln);
-                    let sb_side = (cb - l.p0).dot(ln);
-                    let mut pieces: [(Point, Point); 2] = [(ca, cb), (ca, cb)];
-                    let piece_count = if sa_side * sb_side < 0.0 {
-                        let t_cross = sa_side / (sa_side - sb_side);
-                        let mid = ca.lerp(cb, t_cross);
-                        if self.hits(bp, rule, mid, 0.0) {
-                            return true;
-                        }
-                        pieces[0] = (ca, mid);
-                        pieces[1] = (mid, cb);
-                        2
-                    } else {
-                        1
-                    };
-                    for &(pa, pb) in &pieces[..piece_count] {
-                        let xa = (pa - l.p0).dot(dir) / seg_len;
-                        let xb = (pb - l.p0).dot(dir) / seg_len;
-                        let (l0, l1) = if (xb - xa).abs() <= 1e-12 {
-                            if (0.0..=1.0).contains(&xa) { (0.0, 1.0) } else { continue }
-                        } else {
-                            let t0 = (0.0 - xa) / (xb - xa);
-                            let t1 = (1.0 - xa) / (xb - xa);
-                            let (lo, hi) = (t0.min(t1).max(0.0), t0.max(t1).min(1.0));
-                            if lo > hi {
-                                continue;
-                            }
-                            (lo, hi)
-                        };
-                        let (qa, qb) = (pa.lerp(pb, l0), pa.lerp(pb, l1));
-                        if self.hits(bp, rule, qa, 0.0) || self.hits(bp, rule, qb, 0.0) {
-                            return true;
-                        }
-                        let is_left = (qa.lerp(qb, 0.5) - l.p0).dot(ln) >= 0.0;
-                        let sign = if is_left { 1.0 } else { -1.0 };
-                        let ya = sign * (qa - l.p0).dot(ln);
-                        let yb = sign * (qb - l.p0).dot(ln);
-                        let fa = (f0 + (f1 - f0) * ((qa - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        let fb = (f0 + (f1 - f0) * ((qb - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        if (fb - fa).abs() > 1e-12 {
-                            let target_slope = ((yb - ya) / (fb - fa)) / half;
-                            for t in pr.slope_roots(is_left, fa.min(fb), fa.max(fb), target_slope) {
-                                let lam = ((t - fa) / (fb - fa)).clamp(0.0, 1.0);
-                                if self.hits(bp, rule, qa.lerp(qb, lam), 0.0) {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            // Side-aware priority branch-and-bound on ca..cb for curved segments, with golden-section
-            // refinement whenever an interval still permits contact at the subdivision cutoff.
-            let side_clearance = |lam: f64| -> f64 {
-                let p = ca.lerp(cb, lam);
-                let n = seg.nearest(p, 1e-9);
-                let (lw, rw) = profile_at(pr, segs, &lens, total, closed, i, n.t);
-                let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
-                let tn = tangent(&seg, n.t);
-                let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
-                let factor = if at_end {
-                    lw.max(rw)
-                } else if left {
-                    lw
-                } else {
-                    rw
-                };
-                n.distance_sq.sqrt() - half * factor.max(0.0)
-            };
-            let refine_interval = |mut a_l: f64, mut b_l: f64| -> bool {
-                const INV_PHI: f64 = 0.618_033_988_749_894_9;
-                let mut c_l = b_l - (b_l - a_l) * INV_PHI;
-                let mut d_l = a_l + (b_l - a_l) * INV_PHI;
-                let mut fc = side_clearance(c_l);
-                let mut fd = side_clearance(d_l);
-                for _ in 0..32 {
-                    if fc <= 0.0 && self.hits(bp, rule, ca.lerp(cb, c_l), 0.0) {
-                        return true;
-                    }
-                    if fd <= 0.0 && self.hits(bp, rule, ca.lerp(cb, d_l), 0.0) {
-                        return true;
-                    }
-                    if fc < fd {
-                        b_l = d_l;
-                        d_l = c_l;
-                        fd = fc;
-                        c_l = b_l - (b_l - a_l) * INV_PHI;
-                        fc = side_clearance(c_l);
-                    } else {
-                        a_l = c_l;
-                        c_l = d_l;
-                        fc = fd;
-                        d_l = a_l + (b_l - a_l) * INV_PHI;
-                        fd = side_clearance(d_l);
-                    }
-                }
-                self.hits(bp, rule, ca.lerp(cb, 0.5 * (a_l + b_l)), 0.0)
-            };
-            let mut queue: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 1.0)];
-            let mut evals = 0usize;
-            while let Some((_, l0, l1)) = queue.pop() {
-                evals += 1;
-                let lm = 0.5 * (l0 + l1);
-                let pm = ca.lerp(cb, lm);
-                let nr = seg.nearest(pm, 1e-9);
-                let d = nr.distance_sq.sqrt();
-                if d <= full && self.hits(bp, rule, pm, 0.0) {
+                if self.profile_hits_line(sub, (i, l, f0, f1), pr, lengths, (ca, cb)) {
                     return true;
                 }
-                let half_len = 0.5 * (l1 - l0) * sub_len;
-                let max_w = half * seg_max_f;
-                if d - half_len > max_w {
+                continue;
+            }
+            if self.profile_hits_curve(sub, (i, seg, seg_max_f), (&lens, total), pr, lengths, (ca, cb)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Analytical clearance extrema (and one-sided step limits) for a profiled straight segment.
+    fn profile_hits_line(
+        &self,
+        sub: &SubpathCtx<'_>,
+        (i, l, f0, f1): (usize, Line, f64, f64),
+        pr: &WidthProfile,
+        lengths: &mut Option<(Vec<f64>, f64)>,
+        (ca, cb): (Point, Point),
+    ) -> bool {
+        let half = sub.half;
+        let seg_vec = l.p1 - l.p0;
+        let seg_len = seg_vec.hypot();
+        if seg_len <= 1e-12 || half <= 0.0 {
+            return false;
+        }
+        let dir = seg_vec / seg_len;
+        let ln = Vec2::new(dir.y, -dir.x);
+        let sa_side = (ca - l.p0).dot(ln);
+        let sb_side = (cb - l.p0).dot(ln);
+        let mut pieces: [(Point, Point); 2] = [(ca, cb), (ca, cb)];
+        let piece_count = if sa_side * sb_side < 0.0 {
+            let t_cross = sa_side / (sa_side - sb_side);
+            let mid = ca.lerp(cb, t_cross);
+            if sub.hits_seg(self, i, mid, lengths) {
+                return true;
+            }
+            pieces[0] = (ca, mid);
+            pieces[1] = (mid, cb);
+            2
+        } else {
+            1
+        };
+        for &(pa, pb) in &pieces[..piece_count] {
+            let xa = (pa - l.p0).dot(dir) / seg_len;
+            let xb = (pb - l.p0).dot(dir) / seg_len;
+            let (l0, l1) = if (xb - xa).abs() <= 1e-12 {
+                if (0.0..=1.0).contains(&xa) { (0.0, 1.0) } else { continue }
+            } else {
+                let t0 = (0.0 - xa) / (xb - xa);
+                let t1 = (1.0 - xa) / (xb - xa);
+                let (lo, hi) = (t0.min(t1).max(0.0), t0.max(t1).min(1.0));
+                if lo > hi {
                     continue;
                 }
-                if half_len <= 1e-4 || evals >= 64 {
-                    if refine_interval(l0, l1) {
+                (lo, hi)
+            };
+            let (qa, qb) = (pa.lerp(pb, l0), pa.lerp(pb, l1));
+            if sub.hits_seg(self, i, qa, lengths) || sub.hits_seg(self, i, qb, lengths) {
+                return true;
+            }
+            let is_left = (qa.lerp(qb, 0.5) - l.p0).dot(ln) >= 0.0;
+            let sign = if is_left { 1.0 } else { -1.0 };
+            let ya = sign * (qa - l.p0).dot(ln);
+            let yb = sign * (qb - l.p0).dot(ln);
+            let fa = (f0 + (f1 - f0) * ((qa - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let fb = (f0 + (f1 - f0) * ((qb - l.p0).dot(dir) / seg_len).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            if (fb - fa).abs() > 1e-12 {
+                let (f_lo, f_hi) = (fa.min(fb), fa.max(fb));
+                let target_slope = ((yb - ya) / (fb - fa)) / half;
+                for t in pr.slope_roots(is_left, f_lo, f_hi, target_slope) {
+                    let lam = ((t - fa) / (fb - fa)).clamp(0.0, 1.0);
+                    let pt = qa.lerp(qb, lam);
+                    if sub.hits_seg(self, i, pt, lengths) {
                         return true;
                     }
-                    if evals >= 64 {
-                        break;
+                    let ((bl, br), (al, ar)) = pr.around(t);
+                    if (bl, br) != (al, ar) {
+                        let y_at_t = ya + (yb - ya) * lam;
+                        let bf = if is_left { bl } else { br };
+                        let af = if is_left { al } else { ar };
+                        let hit_before = t > f_lo + 1e-12 && y_at_t <= half * bf.max(0.0);
+                        let hit_after = t < f_hi - 1e-12 && y_at_t <= half * af.max(0.0);
+                        if (hit_before || hit_after) && sub.on_side(pt, y_at_t) {
+                            return true;
+                        }
                     }
-                    continue;
                 }
-                let s_left = side_clearance(0.5 * (l0 + lm));
-                let s_right = side_clearance(0.5 * (lm + l1));
-                if s_left < s_right {
-                    queue.push((s_right, lm, l1));
-                    queue.push((s_left, l0, lm));
-                } else {
-                    queue.push((s_left, l0, lm));
-                    queue.push((s_right, lm, l1));
-                }
-                queue.sort_by(|x, y| y.0.total_cmp(&x.0));
             }
+        }
+        false
+    }
+
+    /// Side-aware priority branch-and-bound with golden-section refinement for a profiled curve.
+    fn profile_hits_curve(
+        &self,
+        sub: &SubpathCtx<'_>,
+        (i, seg, seg_max_f): (usize, PathSeg, f64),
+        (lens, total): (&[f64], f64),
+        pr: &WidthProfile,
+        lengths: &mut Option<(Vec<f64>, f64)>,
+        (ca, cb): (Point, Point),
+    ) -> bool {
+        let (half, full) = (sub.half, sub.full);
+        let sub_len = (cb - ca).hypot();
+        let side_clearance = |lam: f64| -> f64 {
+            let p = ca.lerp(cb, lam);
+            let n = seg.nearest(p, 1e-9);
+            let (lw, rw) = profile_at(pr, sub.segs, lens, total, sub.closed, i, n.t);
+            let at_end = n.t <= 1e-9 || n.t >= 1.0 - 1e-9;
+            let tn = tangent(&seg, n.t);
+            let left = (p - seg.eval(n.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+            let factor = if at_end {
+                lw.max(rw)
+            } else if left {
+                lw
+            } else {
+                rw
+            };
+            n.distance_sq.sqrt() - half * factor.max(0.0)
+        };
+        let refine_interval = |mut a_l: f64, mut b_l: f64, lengths: &mut Option<(Vec<f64>, f64)>| -> bool {
+            const INV_PHI: f64 = 0.618_033_988_749_894_9;
+            let mut c_l = b_l - (b_l - a_l) * INV_PHI;
+            let mut d_l = a_l + (b_l - a_l) * INV_PHI;
+            let mut fc = side_clearance(c_l);
+            let mut fd = side_clearance(d_l);
+            for _ in 0..32 {
+                if fc <= 0.0 && sub.hits_seg(self, i, ca.lerp(cb, c_l), lengths) {
+                    return true;
+                }
+                if fd <= 0.0 && sub.hits_seg(self, i, ca.lerp(cb, d_l), lengths) {
+                    return true;
+                }
+                if fc < fd {
+                    b_l = d_l;
+                    d_l = c_l;
+                    fd = fc;
+                    c_l = b_l - (b_l - a_l) * INV_PHI;
+                    fc = side_clearance(c_l);
+                } else {
+                    a_l = c_l;
+                    c_l = d_l;
+                    fc = fd;
+                    d_l = a_l + (b_l - a_l) * INV_PHI;
+                    fd = side_clearance(d_l);
+                }
+            }
+            sub.hits_seg(self, i, ca.lerp(cb, 0.5 * (a_l + b_l)), lengths)
+        };
+        let mut queue: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 1.0)];
+        let mut evals = 0usize;
+        while let Some((_, l0, l1)) = queue.pop() {
+            evals += 1;
+            let lm = 0.5 * (l0 + l1);
+            let pm = ca.lerp(cb, lm);
+            let nr = seg.nearest(pm, 1e-9);
+            let d = nr.distance_sq.sqrt();
+            if d <= full && sub.hits_seg(self, i, pm, lengths) {
+                return true;
+            }
+            let half_len = 0.5 * (l1 - l0) * sub_len;
+            let max_w = half * seg_max_f;
+            if d - half_len > max_w {
+                continue;
+            }
+            if half_len <= 1e-4 || evals >= 64 {
+                if refine_interval(l0, l1, lengths) {
+                    return true;
+                }
+                if evals >= 64 {
+                    break;
+                }
+                continue;
+            }
+            let s_left = side_clearance(0.5 * (l0 + lm));
+            let s_right = side_clearance(0.5 * (lm + l1));
+            if s_left < s_right {
+                queue.push((s_right, lm, l1));
+                queue.push((s_left, l0, lm));
+            } else {
+                queue.push((s_left, l0, lm));
+                queue.push((s_right, lm, l1));
+            }
+            queue.sort_by(|x, y| y.0.total_cmp(&x.0));
         }
         false
     }
@@ -1085,13 +1144,56 @@ fn segment_intersects_segment(a: Point, b: Point, c: Point, d: Point) -> Option<
         .or_else(|| [c, d].into_iter().find(|&pt| ab.nearest(pt, 1e-9).distance_sq <= 1e-12))
 }
 
-struct ProfileSpan<'a> {
+struct SubpathCtx<'a> {
+    bp: &'a BezPath,
+    rule: FillRule,
     segs: &'a [PathSeg],
     closed: bool,
     half: f64,
     full: f64,
-    reachable: &'a [usize],
-    pr: &'a WidthProfile,
+    region: Option<bool>,
+    squared: bool,
+    dash_caps: Option<f64>,
+}
+
+impl SubpathCtx<'_> {
+    fn on_side(&self, p: Point, d: f64) -> bool {
+        self.region.is_none_or(|inside| d <= 0.0 || fill_contains(self.bp, self.rule, p) == inside)
+    }
+
+    /// Segment-local hit check for `self.segs[i]` at `p` (O(1) instead of rescanning the whole stroke).
+    fn hits_seg(&self, stroke: &StrokeLayer, i: usize, p: Point, lengths: &mut Option<(Vec<f64>, f64)>) -> bool {
+        let nr = self.segs[i].nearest(p, 1e-9);
+        let d = nr.distance_sq.sqrt();
+        if d > self.full {
+            return false;
+        }
+        let factor = if self.dash_caps.is_some() {
+            self.full / self.half.max(1e-12)
+        } else {
+            stroke.profile.as_ref().map_or(1.0, |pr| {
+                let (lens, total) = lengths.get_or_insert_with(|| {
+                    let lens: Vec<f64> = self.segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+                    let total = lens.iter().sum::<f64>().max(1e-12);
+                    (lens, total)
+                });
+                let (l, rt) = profile_at(pr, self.segs, lens, *total, self.closed, i, nr.t);
+                let at_end = nr.t <= 1e-9 || nr.t >= 1.0 - 1e-9;
+                let tn = tangent(&self.segs[i], nr.t);
+                let left = (p - self.segs[i].eval(nr.t)).dot(Vec2::new(tn.y, -tn.x)) >= 0.0;
+                if at_end {
+                    l.max(rt)
+                } else if left {
+                    l
+                } else {
+                    rt
+                }
+            })
+        };
+        d <= self.half * factor.max(0.0)
+            && self.on_side(p, d)
+            && (!self.squared || stroke.paints_at_end(self.segs, self.closed, (i, nr.t), p, self.half, 0.0))
+    }
 }
 
 /// Exact upper bound on `left.max(right)` of `pr` over `[lo, hi]`, using the fact that

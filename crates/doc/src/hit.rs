@@ -3020,22 +3020,39 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
 /// Returns `true` when `p` lies on a contour of `bp` and at least one immediately adjacent angular
 /// sector around `p` is filled under `rule` (without stepping across another contour).
 fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p: Point) -> bool {
-    let seg_dir = |s: PathSeg, u: f64, forward: bool| -> vectorcraft_geom::Vec2 {
-        let exact = match s {
-            PathSeg::Line(l) => l.p1 - l.p0,
-            PathSeg::Quad(q) => (q.p1 - q.p0) * (2.0 * (1.0 - u)) + (q.p2 - q.p1) * (2.0 * u),
-            PathSeg::Cubic(c) => {
-                let om = 1.0 - u;
-                (c.p1 - c.p0) * (3.0 * om * om) + (c.p2 - c.p1) * (6.0 * om * u) + (c.p3 - c.p2) * (3.0 * u * u)
+    const MAX_STEP: f64 = 1e-5;
+    let mut branches: Vec<(f64, Option<Point>)> = Vec::new();
+    let push_branch = |s: PathSeg, u: f64, forward: bool, branches: &mut Vec<(f64, Option<Point>)>| match s {
+        PathSeg::Line(l) => {
+            let v = if forward { l.p1 - l.p0 } else { l.p0 - l.p1 };
+            if v.hypot2() > 1e-24 {
+                branches.push((v.y.atan2(v.x), None));
             }
-        };
-        if exact.hypot2() > 1e-24 {
-            return if forward { exact } else { -exact };
         }
-        let step = if forward { (u + 1e-5).min(1.0) } else { (u - 1e-5).max(0.0) };
-        s.eval(step) - s.eval(u)
+        PathSeg::Quad(q) => {
+            let d = (q.p1 - q.p0) * (2.0 * (1.0 - u)) + (q.p2 - q.p1) * (2.0 * u);
+            let dl = d.hypot();
+            let du = if dl > 1e-12 { (MAX_STEP / dl).clamp(1e-6, 0.25) } else { 1e-3 };
+            let u2 = if forward { (u + du).min(1.0) } else { (u - du).max(0.0) };
+            let pt = s.eval(u2);
+            let v = pt - p;
+            if v.hypot2() > 1e-24 {
+                branches.push((v.y.atan2(v.x), Some(pt)));
+            }
+        }
+        PathSeg::Cubic(c) => {
+            let om = 1.0 - u;
+            let d = (c.p1 - c.p0) * (3.0 * om * om) + (c.p2 - c.p1) * (6.0 * om * u) + (c.p3 - c.p2) * (3.0 * u * u);
+            let dl = d.hypot();
+            let du = if dl > 1e-12 { (MAX_STEP / dl).clamp(1e-6, 0.25) } else { 1e-3 };
+            let u2 = if forward { (u + du).min(1.0) } else { (u - du).max(0.0) };
+            let pt = s.eval(u2);
+            let v = pt - p;
+            if v.hypot2() > 1e-24 {
+                branches.push((v.y.atan2(v.x), Some(pt)));
+            }
+        }
     };
-    let mut angles: Vec<f64> = Vec::new();
     for &s in segs {
         if !s.bounding_box().inflate(1e-6, 1e-6).contains(p) {
             continue;
@@ -3046,38 +3063,31 @@ fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p
         }
         let u = nr.t.clamp(0.0, 1.0);
         if u < 1.0 - 1e-9 {
-            let v = seg_dir(s, u, true);
-            if v.hypot2() > 1e-24 {
-                angles.push(v.y.atan2(v.x));
-            }
+            push_branch(s, u, true, &mut branches);
         }
         if u > 1e-9 {
-            let v = seg_dir(s, u, false);
-            if v.hypot2() > 1e-24 {
-                angles.push(v.y.atan2(v.x));
-            }
+            push_branch(s, u, false, &mut branches);
         }
     }
-    if angles.is_empty() {
+    if branches.is_empty() {
         return false;
     }
-    angles.sort_by(f64::total_cmp);
-    angles.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
-    if angles.len() >= 2 && (angles[0] + std::f64::consts::TAU - *angles.last().unwrap_or(&0.0)).abs() <= 1e-12 {
-        angles.pop();
+    branches.sort_by(|a, b| a.0.total_cmp(&b.0));
+    branches.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12);
+    if branches.len() >= 2 && (branches[0].0 + std::f64::consts::TAU - branches.last().map_or(0.0, |b| b.0)).abs() <= 1e-12 {
+        branches.pop();
     }
-    let bisectors: Vec<f64> = if angles.len() == 1 {
-        let a = angles[0];
+    let bisectors: Vec<f64> = if branches.len() == 1 {
+        let a = branches[0].0;
         vec![a + std::f64::consts::FRAC_PI_2, a - std::f64::consts::FRAC_PI_2, a + std::f64::consts::PI]
     } else {
-        (0..angles.len())
+        (0..branches.len())
             .map(|k| {
-                let next = if k + 1 < angles.len() { angles[k + 1] } else { angles[0] + std::f64::consts::TAU };
-                angles[k] + 0.5 * (next - angles[k])
+                let next = if k + 1 < branches.len() { branches[k + 1].0 } else { branches[0].0 + std::f64::consts::TAU };
+                branches[k].0 + 0.5 * (next - branches[k].0)
             })
             .collect()
     };
-    const MAX_STEP: f64 = 1e-5;
     for ang in bisectors {
         let dir = vectorcraft_geom::Vec2::new(ang.cos(), ang.sin());
         let ray_end = p + dir * MAX_STEP;
@@ -3107,6 +3117,22 @@ fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p
         }
         let sample_t = min_t.map_or(1.0, |mt| 0.5 * mt);
         if fill_contains(bp, rule, p + dir * (MAX_STEP * sample_t)) {
+            return true;
+        }
+    }
+    // Check chord midpoints between adjacent curved branches for asymmetric cusps whose interior
+    // curves away from the straight ray out of `p`.
+    for k in 0..branches.len() {
+        let (Some(q0), Some(q1)) = (branches[k].1, branches[(k + 1) % branches.len()].1) else { continue };
+        if (q1 - q0).hypot2() <= 1e-24 {
+            continue;
+        }
+        let chord = Line::new(q0, q1);
+        let clear = !segs.iter().any(|&s| {
+            cut_segment(q0, q1, s.bounding_box().inflate(1e-9, 1e-9)).is_some()
+                && s.intersect_line(chord).iter().any(|x| x.line_t > 1e-6 && x.line_t < 1.0 - 1e-6 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t))
+        });
+        if clear && fill_contains(bp, rule, q0.lerp(q1, 0.5)) {
             return true;
         }
     }
