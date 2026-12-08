@@ -18169,7 +18169,8 @@ a recording counts as half pressure, half tilt, 0° and the wheel half way, as b
 profiles, recordings, arrowheads, dashes and gradient along or across the stroke turn with its path when the blend
 starts it at another anchor), while caps, joins, alignment, arrowheads and brushes switch halfway; gradients of one
 kind with different stop counts resample to a common set of stops, keeping each step (two stops at one offset). Groups pair their members in stacking order (members only
-one group has grow out of the other's centre), compound paths stay compound paths, and type, symbol instances and
+one group has grow out of the other's centre), compound paths stay compound paths (a step of one subpath is a plain
+path), and type, symbol instances and
 images interpolate their transforms (type also its colours, stroke weight and size run by run; the words and the
 symbol switch halfway). New blends are knockout groups (`object.setProps {knockout}` changes it), drawn on the
 canvas as they export. `object.blend.expand` and `object.blend.release` keep the blend's name, transparency,
