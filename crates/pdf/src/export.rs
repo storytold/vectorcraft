@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use craft::pdf::write::backend as krilla;
 use craft::pdf::write::{self, Metadata};
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use krilla::color::separation::{Color as SepColor, SeparationColorant, SeparationSpace};
 use krilla::color::{cmyk, luma, rgb};
 use krilla::configure::{Archival, PdfVersion};
@@ -19,7 +20,6 @@ use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{ListMarker, TextLayout};
 

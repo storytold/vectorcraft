@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::shapes;
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::shapes;
 
 mod adjust;
 mod alternate;
@@ -32,7 +32,7 @@ mod movedstroke;
 mod objectfx;
 mod paintedbrush;
 mod paintedlook;
-mod placed_document;
+pub(crate) mod placed_document;
 mod rasterize;
 mod setup;
 mod strokegradient;
@@ -625,7 +625,7 @@ fn outline_mode_draws_a_distorted_images_frame_through_its_corners() {
         pixels: None,
     };
     let mut n = Node::new(id, NodeKind::Image(Box::new(im)));
-    let q = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
+    let q = [(40.0, 0.0), (60.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| craft_geom::Point::new(x, y));
     n.set_image_corners(q).unwrap();
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
@@ -1015,8 +1015,8 @@ fn arrowheads_render() {
     assert!(r.pixel(85, 50)[0] > 200, "nothing past the tip");
 }
 
+use craft_geom::Point;
 use vectorcraft_doc::Arrowhead;
-use vectorcraft_geom::Point;
 
 /// A red 10..90 square masked by a white square covering only its left half (10..50),
 /// plus a mid-grey strip (50..70) — rendered both multi- and single-threaded.
@@ -1629,7 +1629,7 @@ fn invalid_dash_pattern_strokes_solid() {
         bp.move_to((10.0, 50.0));
         bp.line_to((90.0, 50.0));
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
         n.appearance.stroke_mut().unwrap().dash = dash.map(|pattern| vectorcraft_doc::Dash { pattern, ..Default::default() });
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();
@@ -1655,7 +1655,7 @@ fn solid_dashes_draw_dashed_strokes_as_solid_lines() {
         bp.move_to((10.0, 50.0));
         bp.line_to((90.0, 50.0));
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 6.0));
         let st = n.appearance.stroke_mut().unwrap();
         st.dash = dash.then(|| vectorcraft_doc::Dash { pattern: vec![8.0, 8.0], ..Default::default() });
         if shadow {
@@ -2197,13 +2197,13 @@ fn supersampled_art_leaves_no_seam_between_shapes_that_meet() {
     let layer = d.layers[0].id;
     // Two triangles sharing the diagonal of the square (10, 10)–(90, 90).
     for pts in [[(10.0, 10.0), (90.0, 10.0), (90.0, 90.0)], [(10.0, 10.0), (90.0, 90.0), (10.0, 90.0)]] {
-        let mut b = vectorcraft_geom::BezPath::new();
+        let mut b = craft_geom::BezPath::new();
         b.move_to(pts[0]);
         b.line_to(pts[1]);
         b.line_to(pts[2]);
         b.close_path();
         let id = d.alloc_id();
-        d.insert(Some(layer), 0, Node::path(id, vectorcraft_geom::PathData::from_bezpath(&b), Appearance::basic(red(), Paint::None, 0.0))).unwrap();
+        d.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&b), Appearance::basic(red(), Paint::None, 0.0))).unwrap();
     }
     let draw = |supersample: bool| {
         let opts = RenderOptions { background: Some([255, 255, 255, 255]), precise: true, supersample, ..Default::default() };
@@ -2234,7 +2234,7 @@ fn supersampled_outlines_stay_one_pixel_wide() {
     let _fonts = crate::tests_fontchange::fonts_steady();
     let mut d = Document::new(100.0, 100.0);
     let style = vectorcraft_doc::text::CharStyle { size: 30.0, ..Default::default() };
-    let text = vectorcraft_doc::text::TextObject::point(vectorcraft_geom::Point::new(60.0, 80.0), "H", style);
+    let text = vectorcraft_doc::text::TextObject::point(craft_geom::Point::new(60.0, 80.0), "H", style);
     let t = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
     d.insert(Some(d.layers[0].id), 0, t).unwrap();
     let n = rect_node(&mut d, Rect::new(20.0, 20.0, 50.5, 80.0), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -2302,7 +2302,7 @@ fn zero_length_subpaths_draw_dots_with_their_cap() {
             bp.line_to(at);
         }
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
+        let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&bp), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0));
         n.appearance.stroke_mut().unwrap().cap = cap;
         let l = d.layers[0].id;
         d.insert(Some(l), 0, n).unwrap();

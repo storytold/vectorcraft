@@ -441,17 +441,21 @@ fn apply(app: &mut VectorcraftApp, name: &str, alt: bool) {
     app.run(proxy_cmd(app, alt), params).ok();
 }
 
-/// The panel's body: the proxy, Recent Colors, the browser and the footer.
-fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// The swatches a row of the grid holds in a Fill/Stroke chip popover, which takes its width from its content.
+const POPOVER_COLUMNS: u16 = 8;
+
+/// The panel's body: the proxy, Recent Colors, the browser and the footer. `columns` is the grid's width in swatches
+/// where the body takes its width from its content (a popover); 0 where it is given its width (the panel).
+fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if app.session.active().is_none() {
         super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
     }
     super::proxy(app, ui);
     // A recent colour paints the active proxy (Alt: the inactive one), as a swatch does, and becomes the Color Guide's
-    // base color. The panel menu's Show Recent Colors hides the row.
+    // base color. The panel menu's Show Recent Colors hides the row, which wraps at the grid's width in a popover.
     if app.ui.swatches_show_recent_colors
-        && let Some(c) = super::recent_colors(app, ui)
+        && let Some(c) = super::recent_colors(app, ui, (columns > 0).then_some(usize::from(columns)))
     {
         super::color_guide::choose_base(app, c);
         apply_click(app, ui, json!({"color": color_json(&c)}));
@@ -516,13 +520,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                     SwatchKey::Swatch(name) => row_icons(shown_app, &index, name),
                     _ => vec![],
                 })
-                .row_items(|key| row_items(shown_app, key))
+                .row_items(|key| row_items(shown_app, &index, key))
                 .takes_drop::<PanelDrag>(DropPlace::Between, |drag, _| dnd::accepts(drag, document, reverts))
                 .takes_drop::<PanelDrag>(DropPlace::Onto, |drag, _| dnd::accepts(drag, document, reverts))
                 .host_version(host)
                 .select(SelectMode::Multi)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
+                .columns(columns)
                 .footer(None);
             ui.push_id(("swatch-rows", document, reverts), |ui| browser.show(ui)).inner
         })
@@ -592,27 +597,47 @@ fn activate(app: &mut VectorcraftApp, key: &SwatchKey) {
     }
 }
 
-/// The row menu's items for `key`: item actions target the clicked swatch, independently of the paint or other
-/// selected chips. A swatch can be deleted while its menu is open, so the document is asked each pass.
-fn row_items(app: &VectorcraftApp, key: &SwatchKey) -> Vec<Entry<String>> {
-    let SwatchKey::Swatch(name) = key else { return vec![] };
-    let enabled = app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved());
-    [("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch")), ("delete", tl!("Delete Swatch"))]
-        .into_iter()
-        .map(|(id, label)| Entry::new(id.to_string(), label).enabled(enabled))
-        .collect()
+/// The row menu's items for `key`: item actions target the clicked swatch or color group, independently of the paint
+/// or other selected rows. A swatch or group can be deleted while its menu is open, so the document is asked each pass.
+/// `index` holds the active document's names.
+fn row_items(app: &VectorcraftApp, index: &SwatchIndex, key: &SwatchKey) -> Vec<Entry<String>> {
+    let (items, enabled) = match key {
+        SwatchKey::Swatch(name) => (
+            vec![("options", tl!("Swatch Options…")), ("duplicate", tl!("Duplicate Swatch")), ("delete", tl!("Delete Swatch"))],
+            app.session.active().and_then(|st| st.doc.swatch(name)).is_some_and(|s| !s.is_reserved()),
+        ),
+        SwatchKey::Group(group) => (
+            vec![
+                ("editGroup", tl!("Edit or Apply Color Group…")),
+                ("groupOptions", tl!("Color Group Options…")),
+                ("ungroup", tl!("Ungroup Color Group")),
+                ("deleteGroup", tl!("Delete Swatch")),
+            ],
+            app.session.active().is_some_and(|st| index.is_group(&st.doc, group)),
+        ),
+        _ => return vec![],
+    };
+    items.into_iter().map(|(id, label)| Entry::new(id.to_string(), label).enabled(enabled)).collect()
 }
 
+/// Runs row menu item `command` on the clicked row `key`.
 fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
-    let name = name_of(key);
-    match command {
-        "options" => {
+    match (key, command) {
+        (SwatchKey::Swatch(name), "options") => {
             app.run("ui.swatchOptions", json!({"name": name})).ok();
         }
-        "duplicate" => {
+        (SwatchKey::Swatch(name), "duplicate") => {
             app.run("swatch.duplicate", json!({"name": name})).ok();
         }
-        "delete" => actions::delete(app, vec![name.to_string()], false),
+        (SwatchKey::Swatch(name), "delete") => actions::delete(app, vec![name.clone()], false),
+        (SwatchKey::Group(group), "editGroup") => actions::edit_group(app, group),
+        (SwatchKey::Group(group), "groupOptions") => {
+            app.run("ui.colorGroupOptions", json!({"group": group})).ok();
+        }
+        (SwatchKey::Group(group), "ungroup") => {
+            app.run("swatch.ungroup", json!({"name": group})).ok();
+        }
+        (SwatchKey::Group(group), "deleteGroup") => actions::delete(app, vec![group.clone()], false),
         _ => {}
     }
 }
@@ -978,7 +1003,7 @@ fn on_footer(app: &mut VectorcraftApp, ui: &mut Ui, footer: Footer, out: FooterO
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    body(app, ui);
+    body(app, ui, 0);
 }
 
 /// The color group selected alone in the panel (what Color Group Options opens on), if any.
@@ -1051,9 +1076,10 @@ const KEEPS_GROUPS: &[&str] = &[
 ];
 
 /// The panel in a Fill/Stroke chip popover (the Control bar's and Properties'): the same body, under the popover's own
-/// scope so it can be open beside the panel.
+/// scope so it can be open beside the panel. The grid is [`POPOVER_COLUMNS`] swatches wide, so the popover is as tall
+/// as its swatches at that width and scrolls only when they need more room than the window has.
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
-    body(app, ui);
+    body(app, ui, POPOVER_COLUMNS);
 }
 
 #[cfg(test)]

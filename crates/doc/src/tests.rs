@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::shapes;
+use craft_geom::shapes;
 
 mod lookups;
 mod slices;

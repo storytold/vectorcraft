@@ -162,7 +162,7 @@ fn tab_at_the_start_of_a_list_item_moves_it_a_level_down_in_one_undo_step() {
     let t = text(&s, id);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let l1 = &lay.lines[1];
-    let at = t.xf * vectorcraft_geom::Point::new((l1.x0 + l1.x1) / 2.0, l1.baseline - 3.0);
+    let at = t.xf * craft_geom::Point::new((l1.x0 + l1.x1) / 2.0, l1.baseline - 3.0);
     for k in [PointerKind::Down, PointerKind::Up] {
         s.pointer(&PointerEvent::new(k, at.x, at.y), v).unwrap();
     }

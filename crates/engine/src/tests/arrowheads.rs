@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, SubPath};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, StrokeLayer, Symbol, SymbolRegistration};
-use vectorcraft_geom::{PathData, Point, SubPath};
 
 use crate::cmd::arrowheads::{self, heads_of};
 use crate::*;
@@ -108,7 +108,7 @@ fn each_symbol_is_a_head_pointing_right_with_its_tip_at_the_registration_point()
     let band = Node::path(NodeId(0), PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false)), along);
     add_symbol(&mut d, "Gradient Band", band);
     // An 8 × 4 mesh of two patches whose right one is fully transparent: a 4 × 4 head.
-    let corners = vectorcraft_doc::live::grid_points(vectorcraft_geom::Rect::new(0.0, 0.0, 8.0, 4.0), 1, 2);
+    let corners = vectorcraft_doc::live::grid_points(craft_geom::Rect::new(0.0, 0.0, 8.0, 4.0), 1, 2);
     let points = corners
         .iter()
         .map(|&p| vectorcraft_doc::MeshPoint { p, color: Color::BLACK, opacity: if p.x > 1.0 { 0.0 } else { 1.0 }, handles: Default::default() })
@@ -132,9 +132,9 @@ fn each_symbol_is_a_head_pointing_right_with_its_tip_at_the_registration_point()
     let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
     assert!(near(g.x0, plain.x0) && near(g.x1, plain.x1) && near(g.y0, plain.y0) && near(g.y1, plain.y1), "the gradient stroke's outline: {g:?}");
     let framed = read.heads[6].path.to_bezpath();
-    let b = vectorcraft_geom::Shape::bounding_box(&framed);
+    let b = craft_geom::Shape::bounding_box(&framed);
     assert!((b.width() - 4.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "6 × 6 with the stroke: {b:?}");
-    assert_ne!(vectorcraft_geom::Shape::winding(&framed, Point::new(0.1, 0.1)), 0, "the clipped bar fills the middle");
+    assert_ne!(craft_geom::Shape::winding(&framed, Point::new(0.1, 0.1)), 0, "the clipped bar fills the middle");
     for h in &read.heads[3..6] {
         let b = h.path.bounds().unwrap();
         assert!((b.width() - 6.0).abs() < 1e-3 && (b.height() - 4.0).abs() < 1e-3, "{}: the effect's outline: {b:?}", h.name);
@@ -202,7 +202,7 @@ fn the_arrowheads_file_is_made_opened_and_reloaded_when_saved() {
         assert!(s.execute("stroke.set", &json!({"ids": [id.0], "endArrow": flat})).is_err(), "{pts:?}");
     }
     // A lone anchor draws no segment, whatever its handles.
-    let mut lone = vectorcraft_geom::Anchor::corner(Point::new(1.0, 0.0));
+    let mut lone = craft_geom::Anchor::corner(Point::new(1.0, 0.0));
     (lone.h_in, lone.h_out) = (Point::new(0.0, 1.0), Point::new(2.0, -1.0));
     let mut handles =
         serde_json::to_value(Arrowhead::Custom(Arc::new(vectorcraft_doc::CustomArrowhead::new("Lone".into(), PathData::default())))).unwrap();
@@ -242,9 +242,8 @@ fn a_document_keeps_its_custom_heads_without_the_arrowheads_file() {
     assert_eq!(stroke(&s, id).start_arrow, Some(head.clone()));
     let inspect = s.execute("document.inspect", &json!({})).unwrap().to_string();
     assert!(inspect.contains("\"Wedge\""), "inspect names the head");
-    let ink = |s: &Session| {
-        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &Default::default())
-    };
+    let ink =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 200, 200, craft_geom::Affine::IDENTITY, &Default::default());
     let with_head = ink(&s);
     // Saved and opened in a session that has no arrowheads file: the head is drawn the same.
     let saved = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].clone();
