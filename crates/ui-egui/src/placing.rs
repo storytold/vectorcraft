@@ -54,6 +54,7 @@ struct Paste {
     insertion: Insertion,
     /// The latest Copy or Cut when the paste started ([`crate::sysclip::Publishing::latest`]).
     copied: u64,
+    forget_unwritten: bool,
     /// The internal clipboard when the paste started, which it pastes when [`Self::pasted`] is
     /// `None`.
     clipboard: Clipboard,
@@ -419,7 +420,8 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let clipboard = app.session.clipboard.clone();
     let (id, params) = (id.to_string(), p.clone());
     let started = spawn_labeled(app, "clipboard".into(), "Pasting".into(), false, Some(chain), move || {
-        let pasted = make.and_then(|m| m()).map(|f| {
+        let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
+        let pasted = flavour.map_err(|_| "the system clipboard changed".to_string())?.map(|f| {
             if crate::sysclip::imports_as_image(f.mime) {
                 let (mime, read) = crate::sysclip::read_bitmap(f);
                 Pasted::Image(mime, read)
@@ -427,7 +429,7 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
                 Pasted::Flavour(f)
             }
         });
-        Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, clipboard })))
+        Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
     })?;
     if joins.is_none() {
         app.placing.next_chain += 1;
@@ -571,6 +573,11 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         return;
     }
     if p.paste {
+        if let Ok(Read::Paste(paste)) = &r
+            && paste.forget_unwritten
+        {
+            app.clipboard_publishing.forget_unwritten(paste.copied);
+        }
         let error = match &r {
             Ok(Read::Paste(paste)) => match &paste.pasted {
                 Some(Pasted::Image(_, Err(e))) => Some(e.as_str()),
