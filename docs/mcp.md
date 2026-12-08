@@ -6842,17 +6842,20 @@ already walks Image Trace. Short agent entry points:
   `format`, an export of the selection as `document.exportSelection`, and Save as PDF, Save for Office Documents, Text
   Export, Export Cut File and a print to a file as the command that made their bytes. A save or export whose panel or
   options dialog is canceled, that is refused, or whose write fails is not recorded, and neither is a download on the
-  web. A Save of the document's own file in its own format records no `path`, so the step saves the document it plays
-  on (a document converted from an older version or restored by Data Recovery keeps the `path`). A save that keeps its
-  `path` records the format it resolved when none was given, and an SVG export to a `.svgz` name records the `svgz`
-  format it wrote. The recorded step leaves out `acknowledgeLoss`.
-  Three kinds of write are written and not recorded, and the status bar says why: a save or export given a PDF password
-  (`openPassword` or `permissionsPassword`); an export whose bytes or artwork were made before its save panel opened,
-  when the journal changed while the panel was open; and an export of the selection that also writes an image map or
-  linked images. These writes do not check the recording's limits. While an action records, Background Save and
-  Background Export do not apply: the file is written before the command returns, so its step comes before the edits
-  that follow it. A save or export whose step would not fit in the action is an error with the reason and writes
-  nothing. Playing the action writes the file again. In `action.batch`, `overrideSave` points the Save and Save As
+  web. A Save to the document's own file in its own format records `document.save {}`. Playback uses the active
+  document's own path, format, and options. A document converted from an older version or restored by Data Recovery
+  keeps the `path` in its Save step. A save that keeps its `path` records the resolved format and effective options,
+  including remembered options. An export that resolves its format records the format it writes, including `svgz`
+  for an SVG export to a `.svgz` name. The recorded step leaves out `acknowledgeLoss`.
+  The status bar explains when a file is written and the action skips its step. This applies to a save or export
+  given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
+  settings. It also applies when the journal changes while the save panel is open for an export that already prepared
+  its bytes or artwork, and when Export Selection also writes an image map or linked files. These writes do not check the
+  recording's limits. An export prepared during one recording cannot add a step to a later recording.
+  While an action records, Background Save and Background Export do not apply. With the destination and options
+  chosen, the app writes the file and records the step before returning. A save or export whose step would not fit
+  in the action returns an error with the reason and writes nothing. Playing the action writes the file again.
+  In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
 - Actions: `ui.action.options {set, action, name?, key?, cmd?, shift?, color?, automaticAlignTo?}` changes the action at
   `action` in set `set` and keeps its steps: `name` renames it, `key` with `cmd` and `shift` sets its function key,

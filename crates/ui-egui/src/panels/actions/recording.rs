@@ -156,6 +156,37 @@ pub(crate) fn after_recorded_command(app: &mut VectorcraftApp, r: Result<Value, 
     r
 }
 
+/// The recording and journal when the artwork or bytes for an export were prepared.
+#[derive(Clone, Copy)]
+pub(crate) struct WriteSnapshot {
+    /// The recording in progress when the export was prepared, if any.
+    recording: Option<u64>,
+    /// The journal's rewrite count and length when the export was prepared.
+    journal: (u64, usize),
+}
+
+impl WriteSnapshot {
+    /// Captures the current recording and journal before a save panel can open.
+    pub(crate) fn capture(app: &VectorcraftApp) -> Self {
+        Self { recording: recording_id(app), journal: (app.session.journal.rewrites(), app.session.journal.len()) }
+    }
+
+    /// Whether the recording that prepared the export is still in progress.
+    pub(crate) fn is_recording(self, app: &VectorcraftApp) -> bool {
+        self.recording.is_some() && self.recording == recording_id(app)
+    }
+
+    /// Whether entries have been added to or rewritten in the journal since the export was prepared.
+    fn changed(self, app: &VectorcraftApp) -> bool {
+        self.journal != (app.session.journal.rewrites(), app.session.journal.len())
+    }
+}
+
+/// The identity of the recording in progress, if any.
+fn recording_id(app: &VectorcraftApp) -> Option<u64> {
+    app.ui.recording.as_ref().map(|_| app.ui.recording_id)
+}
+
 /// The step of a file the app writes itself for an engine command (Save, Save As, Save a Copy,
 /// Save as Template, Export As, Save as PDF, Export Selection and the other exports that write
 /// through a save panel or an options dialog), made once its path and options are known and
@@ -163,11 +194,10 @@ pub(crate) fn after_recorded_command(app: &mut VectorcraftApp, r: Result<Value, 
 pub(crate) struct WrittenStep {
     id: String,
     params: Value,
-    /// The journal entry the recording in progress started at when the step was made, if any.
-    recording: Option<usize>,
-    /// The journal's length when the bytes or artwork were prepared before the save panel opened
-    /// (`made_at` in [`WrittenStep::new`]).
-    made_at: Option<usize>,
+    /// The recording in progress when the step was prepared, if any.
+    recording: Option<u64>,
+    /// The snapshot of the journal for an export prepared before the save panel opened.
+    made_at: Option<WriteSnapshot>,
     /// Whether the write was given a PDF password, which an action does not keep.
     has_password: bool,
 }
@@ -188,7 +218,7 @@ fn remove_pdf_passwords(v: &mut Value) -> bool {
     match v {
         Value::Object(m) => {
             for key in PDF_PASSWORDS {
-                found |= m.remove(key).is_some_and(|p| p.as_str().is_none_or(|p| !p.is_empty()));
+                found |= m.remove(key).is_some_and(|p| p.as_str().is_some_and(|p| !p.is_empty()));
             }
             for v in m.values_mut() {
                 found |= remove_pdf_passwords(v);
@@ -207,11 +237,21 @@ fn remove_pdf_passwords(v: &mut Value) -> bool {
 impl WrittenStep {
     /// The step for engine command `id` with `params`, the file's `path` among them, before the
     /// file is written. `acknowledgeLoss` is left out, so a played step that would write over a file
-    /// whose reading left things out is refused, and so are PDF passwords. `made_at` is the journal's
-    /// length when the exported bytes or artwork were prepared, if before the save panel opened.
+    /// whose reading left things out is refused. PDF passwords are left out too. `made_at` holds
+    /// the recording and journal from when the exported bytes or artwork were prepared.
     /// Err, and the file is not to be written, when the recording in progress would keep a step
     /// that does not fit in its action ([`recording_room`]).
-    pub(crate) fn new(app: &mut VectorcraftApp, id: &str, mut params: Value, made_at: Option<usize>) -> Result<Self, String> {
+    pub(crate) fn new(app: &mut VectorcraftApp, id: &str, params: Value, made_at: WriteSnapshot) -> Result<Self, String> {
+        Self::prepare(app, id, params, Some(made_at), false)
+    }
+
+    /// Prepares a save step from its effective options. An in-place save plays as a plain Save.
+    pub(crate) fn save(app: &mut VectorcraftApp, id: &str, params: Value, in_place: bool) -> Result<Self, String> {
+        Self::prepare(app, id, params, None, in_place)
+    }
+
+    /// Removes passwords before preparing the params for playback and checking the action's space.
+    fn prepare(app: &mut VectorcraftApp, id: &str, mut params: Value, made_at: Option<WriteSnapshot>, in_place: bool) -> Result<Self, String> {
         if !params.is_object() {
             params = json!({});
         }
@@ -219,9 +259,12 @@ impl WrittenStep {
             o.remove("acknowledgeLoss");
         }
         let has_password = remove_pdf_passwords(&mut params);
-        let recording = app.ui.recording.as_ref().map(|(_, _, start)| *start);
-        let changed = made_at.is_some_and(|len| len != app.session.journal.len());
-        if recording.is_some() && !has_password && !changed {
+        if in_place {
+            params = json!({});
+        }
+        let recording = made_at.map_or_else(|| recording_id(app), |snapshot| snapshot.recording);
+        let changed = made_at.is_some_and(|snapshot| snapshot.changed(app));
+        if recording.is_some() && recording == recording_id(app) && !has_password && !changed {
             recording_room(app, id, &params)?;
         }
         Ok(Self { id: id.to_string(), params, recording, made_at, has_password })
@@ -236,10 +279,10 @@ impl WrittenStep {
     /// journaled, and while an action records the status bar says why. The recording's limits are
     /// checked as for a dialog's commit ([`after_journaled_edit`]).
     pub(crate) fn journal(self, app: &mut VectorcraftApp) {
-        if app.ui.recording.as_ref().map(|(_, _, start)| *start) != self.recording {
+        if recording_id(app) != self.recording {
             return;
         }
-        let changed = self.made_at.is_some_and(|len| len != app.session.journal.len());
+        let changed = self.made_at.is_some_and(|snapshot| snapshot.changed(app));
         if self.has_password || changed {
             if self.recording.is_some() {
                 app.status(if self.has_password { PASSWORD_NOT_RECORDED } else { CHANGED_NOT_RECORDED });
@@ -310,6 +353,7 @@ pub(super) fn start_recording(app: &mut VectorcraftApp, set: usize, name: String
     let start = app.session.journal.len();
     // Keep every step from here on until recording stops, however long it runs.
     app.session.journal.hold(Some(start));
+    app.ui.recording_id = app.ui.recording_id.wrapping_add(1);
     app.ui.recording = Some((set, name, start));
     app.ui.recording_into = into;
     app.ui.recording_at = None;

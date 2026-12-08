@@ -4,6 +4,7 @@ use super::save::{
     write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
 /// The status once an export was cancelled.
 pub const EXPORT_CANCELLED: &str = "Export cancelled";
@@ -93,7 +94,7 @@ pub fn export(app: &mut VectorcraftApp, format: Option<&str>, path: Option<Strin
     let own_title = fileio::has_own_title(&doc);
     let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
     let uid = st.uid;
-    let made_at = app.session.journal.len();
+    let made_at = WriteSnapshot::capture(app);
     let export = Export { f, selection, params: params.clone(), doc, own_title, uid, made_at };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
 }
@@ -106,7 +107,8 @@ struct Export {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     own_title: bool,
     uid: u64,
-    made_at: usize,
+    /// The recording and journal when the artwork was prepared.
+    made_at: WriteSnapshot,
 }
 
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
@@ -161,8 +163,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let rerun = with_path(&again, &path);
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
-    let recording = app.ui.recording.as_ref().map(|(_, _, start)| *start);
-    let encoded = if selection && recording.is_some() && !is_web(app) {
+    let encoded = if selection && made_at.is_recording(app) && !is_web(app) {
         Some(progress::scope(&reporting, || fileio::encode_all(&doc, f.id, &params)).map_err(|e| e.to_string())?)
     } else {
         None
@@ -209,7 +210,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             o.remove(EXPORT_SELECTION);
             o.insert("format".into(), json!(f.id));
         }
-        match crate::panels::actions::WrittenStep::new(app, cmd, step, Some(made_at)) {
+        match WrittenStep::new(app, cmd, step, made_at) {
             Ok(step) => Some(step),
             Err(e) => {
                 app.status(e.clone());
@@ -245,7 +246,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         // After the status: a recording whose steps no longer fit names its limit there.
         if let Some(step) = recorded {
             step.journal(app);
-        } else if sidecars && app.ui.recording.as_ref().map(|(_, _, start)| *start) == recording {
+        } else if sidecars && made_at.is_recording(app) {
             app.status(SIDECARS_NOT_RECORDED);
         }
         Ok(r)
@@ -323,21 +324,29 @@ pub(crate) const SIDECARS_NOT_RECORDED: &str =
 /// The step of command `id`, run from journal entry `at` on for bytes whose file is not known yet:
 /// its journal entry is taken back, to be journaled with that file once written
 /// ([`written_step`]), and not at all when the save panel is canceled or the write fails, nor for a
-/// download on the web → its id, params and the journal's length once taken back.
-pub(crate) fn take_back_step(app: &mut VectorcraftApp, at: usize, id: &str) -> Option<(String, Value, usize)> {
-    let params = app.session.take_back_journaled(at, id)?;
-    (!is_web(app)).then(|| (id.to_string(), params, app.session.journal.len()))
+/// download on the web. `format` is the format reported by commands that resolve one.
+pub(crate) fn take_back_step(app: &mut VectorcraftApp, at: usize, id: &str, format: Option<&str>) -> Option<(String, Value, WriteSnapshot)> {
+    let mut params = app.session.take_back_journaled(at, id)?;
+    if let Some(format) = format
+        && params.get("format").and_then(Value::as_str).is_none_or(str::is_empty)
+    {
+        if !params.is_object() {
+            params = json!({});
+        }
+        params["format"] = json!(format);
+    }
+    (!is_web(app)).then(|| (id.to_string(), params, WriteSnapshot::capture(app)))
 }
 
 /// The step that [`take_back_step`] took back, given the `path` its bytes are written to; Err, and
 /// the file is not to be written, when it does not fit in the action that records.
 pub(crate) fn written_step(
     app: &mut VectorcraftApp,
-    taken: Option<&(String, Value, usize)>,
+    taken: Option<&(String, Value, WriteSnapshot)>,
     path: &str,
-) -> Result<Option<crate::panels::actions::WrittenStep>, String> {
+) -> Result<Option<WrittenStep>, String> {
     match taken {
-        Some((id, step, len)) => Ok(Some(crate::panels::actions::WrittenStep::new(app, id, with_path(step, path), Some(*len))?)),
+        Some((id, step, made_at)) => Ok(Some(WrittenStep::new(app, id, with_path(step, path), *made_at)?)),
         None => Ok(None),
     }
 }
@@ -426,7 +435,7 @@ fn write_output(
         return Ok(v);
     }
     // The command was journaled without the file its bytes go to.
-    let recorded = take_back_step(app, at, id);
+    let recorded = take_back_step(app, at, id, v.get("format").and_then(Value::as_str));
     let bytes = take_output(&mut v)?;
     let write = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;
@@ -471,8 +480,8 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let given = params.as_object_mut().and_then(|o| o.remove("path")).and_then(|p| p.as_str().map(str::to_string));
     let at = app.session.journal.len();
     let mut v = app.session.execute("document.exportPdf", &params).map_err(|e| e.to_string())?;
-    // Journaled again with its file once written, as [`write_output`] does.
-    let recorded = take_back_step(app, at, "document.exportPdf");
+    // This command always writes PDF. The picked file's extension does not select a format.
+    let recorded = take_back_step(app, at, "document.exportPdf", None);
     let bytes = take_output(&mut v)?;
     let finish = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;

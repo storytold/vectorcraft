@@ -1584,40 +1584,6 @@ fn write_plan(
         (Arc::clone(&stamp), stamp)
     };
     let refused = plan.path.clone().unwrap_or_else(|| plan.name.clone());
-    // The step an action records once the file is written: the engine command the UI command stands
-    // for, with the params it ran with (the picked path and the chosen options among them). A Save of
-    // the document's own file, in its own format, records no path, so the step saves the document it
-    // plays on as a Save without a path does. A download on the web writes no file that a played
-    // step could write again.
-    let recorded = if is_web(app) {
-        None
-    } else {
-        let id = if again.0 == "file.save" { "document.save" } else { again.0 };
-        let mut params = again.1.clone();
-        // The file a Save without a path writes: the document's own, unless it was converted from an
-        // older version or restored by Data Recovery.
-        let own = app.session.active().filter(|st| !st.converted && !st.recovered).and_then(|st| st.path.clone().map(|p| (p, st.format)));
-        let in_place = own.is_some_and(|(path, format)| plan.path.as_deref() == Some(path.as_str()) && plan.format.id == format);
-        if id == "document.save"
-            && in_place
-            && let Some(o) = params.as_object_mut()
-        {
-            o.remove("path");
-        }
-        if let Some(o) = params.as_object_mut()
-            && o.contains_key("path")
-            && o.get("format").and_then(Value::as_str).is_none_or(str::is_empty)
-        {
-            o.insert("format".into(), json!(plan.format.id));
-        }
-        match crate::panels::actions::WrittenStep::new(app, id, params, None) {
-            Ok(step) => Some(step),
-            Err(e) => {
-                app.status(e.clone());
-                return Err(e);
-            }
-        }
-    };
     // Refused before writing (#4933): told as a failed write is, in the reason's own words.
     let job = fileio::save_job(&mut app.session, plan).map_err(|e| {
         let reason = match &e {
@@ -1629,6 +1595,26 @@ fn write_plan(
     })?;
     let (retargets, target) = (job.plan().retargets(), job.plan().path.clone());
     let (format, warnings) = (job.plan().format.id, job.known_warnings());
+    // Only writes to a file can be played again. Fixed destinations keep the resolved format and
+    // options. An in-place Save plays with the active document's own file, format and options.
+    let recorded = if let Some(path) = target.as_deref().filter(|_| !is_web(app)) {
+        let id = if again.0 == "file.save" { "document.save" } else { again.0 };
+        let in_place = id == "document.save"
+            && app.session.active().is_some_and(|st| !st.converted && !st.recovered && st.path.as_deref() == Some(path) && st.format == format);
+        let mut params = json!({"path": path, "format": format, "options": job.plan().options});
+        if let Some(modified) = again.1.get("modified") {
+            params["modified"] = modified.clone();
+        }
+        match crate::panels::actions::WrittenStep::save(app, id, params, in_place) {
+            Ok(step) => Some(step),
+            Err(e) => {
+                app.status(e.clone());
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
     let label = match &target {
         Some(path) => format!("Saving {}", fileio::file_name(path)),
         None => "Saving".into(),

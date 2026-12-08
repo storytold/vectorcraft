@@ -438,6 +438,14 @@ fn a_pdf_with_a_password_is_written_but_not_recorded() {
     assert_eq!(app.ui.status, recording::PASSWORD_NOT_RECORDED);
     app.run(STOP_RECORDING, json!({})).unwrap();
     assert!(recorded_steps(&app).is_empty(), "{:?}", recorded_steps(&app));
+
+    let unlocked = dir.join("Unlocked.pdf").to_string_lossy().into_owned();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.export.pdf", json!({"path": unlocked, "security": {"openPassword": null}})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.len(), 1, "a null password allows the export to be recorded");
+    assert_eq!(steps[0].params["path"], json!(unlocked));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -490,6 +498,101 @@ fn stale_exports(test: &str, full: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Save as PDF leaves a step out when canceling an undo group changes its artwork and preserves the journal length.
+#[test]
+fn a_pdf_export_is_not_recorded_after_a_same_length_journal_rewrite() {
+    stale_rewritten_export("rewritten-pdf", "Art.pdf", |app| app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})));
+}
+
+/// Export As leaves a step out when canceling an undo group changes its snapshot and preserves the journal length.
+#[test]
+fn an_export_as_is_not_recorded_after_a_same_length_journal_rewrite() {
+    stale_rewritten_export("rewritten-export-as", "Art.svg", |app| crate::io::export(app, Some("svg"), None, &json!({})));
+}
+
+/// Opens a save panel for an export, then replaces its source artwork without changing the journal length.
+fn stale_rewritten_export(test: &str, name: &str, export: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String>) {
+    let dir = scratch_folder(test);
+    let path = dir.join(name).to_string_lossy().into_owned();
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let mut app = with_disk(app);
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("edit.undoGroup.begin", json!({})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    assert_eq!(export(&mut app).unwrap(), json!({"pending": "fileDialog"}));
+    let (rewrites, len) = (app.session.journal.rewrites(), app.session.journal.len());
+    app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+    assert_ne!(app.session.journal.rewrites(), rewrites);
+    if app.session.journal.len() < len {
+        app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap();
+    }
+    assert_eq!(app.session.journal.len(), len, "the journal is back to the length it had when the panel opened");
+    picker.answer_saved(&path, None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(std::path::Path::new(&path).is_file(), "the export is written");
+    assert_eq!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+    assert_eq!(app.session.journal.len(), len, "the export is not journaled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PDF prepared in one recording is written without adding a step to a later recording.
+#[test]
+fn a_pending_pdf_export_does_not_join_the_next_recording() {
+    let dir = scratch_folder("next-recording");
+    let path = dir.join("Art.pdf").to_string_lossy().into_owned();
+    let mut app = crate::testing::windowed(app_with_sets());
+    let ctx = app.ui_ctx.clone().expect("a window context");
+    with_files(&mut app, "");
+    let mut app = with_disk(app);
+    let picker = crate::tests::picks::scripted(&mut app);
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let start = recording::recording_start(&app);
+    assert_eq!(app.run("file.export.pdf", json!({"preset": "VectorCraft Default"})).unwrap(), json!({"pending": "fileDialog"}));
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    assert_eq!(recording::recording_start(&app), start);
+    picker.answer_saved(&path, None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    assert!(std::path::Path::new(&path).is_file(), "the PDF is written");
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(recorded_steps(&app).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Both Export Selection routes record and replay the format written when the request gives null.
+#[test]
+fn a_selection_export_with_a_null_format_records_the_written_format() {
+    let dir = scratch_folder("selection-null-format");
+    let mut app = with_disk(app_with_sets());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    for (id, name, format) in [("file.exportAs", "Selection.svg", "svg"), ("document.exportSelection", "SelectionBytes.svg", "png")] {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let mut params = json!({"path": path, "format": null});
+        if id == "file.exportAs" {
+            params["exportSelection"] = json!(true);
+        }
+        app.run(START_RECORDING, json!({})).unwrap();
+        app.run(id, params).unwrap();
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        let steps = recorded_steps(&app);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].params["format"], json!(format));
+        let written = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let last = set_actions(&app, 0).len() - 1;
+        play(&mut app, 0, last).unwrap();
+        let played = std::fs::read(&path).unwrap();
+        assert_eq!(played.get(..4), written.get(..4), "playback writes the same format for {id}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An Export Selection that writes an image map beside its image writes both files and is not a
 /// step, since a played `document.exportSelection` writes one file; the status bar says why.
 #[test]
@@ -533,6 +636,62 @@ fn a_save_without_a_recognized_extension_records_its_resolved_format() {
     play(&mut app, 0, last).unwrap();
     let played = std::fs::read(&path).unwrap();
     assert_eq!(played.get(..4), written.get(..4), "playback writes the format the save wrote");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Save naming the document's own file and format plays as a plain Save on another saved document.
+#[test]
+fn an_in_place_save_plays_on_a_document_saved_in_another_format() {
+    let dir = scratch_folder("play-in-place");
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let original = file("Original.vectorcraft");
+    let playback = file("Playback.svg");
+    let mut app = with_disk(app_with_sets());
+    // The saves outside the recording make their files the documents' own before they return.
+    app.session.prefs.background_save = false;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": original})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.save", json!({"path": original, "format": "vectorcraft", "options": {"version": 3}})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let before = std::fs::read(&original).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": playback, "svg": {"decimals": 3}})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    std::fs::remove_file(&playback).unwrap();
+    let last = set_actions(&app, 0).len() - 1;
+    play(&mut app, 0, last).unwrap();
+    assert!(std::fs::read_to_string(&playback).unwrap().contains("<svg"));
+    assert_eq!(std::fs::read(&original).unwrap(), before);
+    assert_eq!(recorded_steps(&app)[0].params, json!({}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Fixed saves record remembered format options and leave out a step when those options contain a PDF password.
+#[test]
+fn saves_to_fixed_paths_use_remembered_options_for_recording() {
+    let dir = scratch_folder("remembered-save-options");
+    let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let mut app = with_disk(app_with_sets());
+    // The saves outside the recording remember their options before they return.
+    app.session.prefs.background_save = false;
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": file("Original.vectorcraft"), "options": {"version": 3}})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    app.run("file.saveAs", json!({"path": file("New.vectorcraft")})).unwrap();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let steps = recorded_steps(&app);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].params["options"]["version"], json!(3));
+
+    app.run("file.saveAs", json!({"path": file("Locked.pdf"), "security": {"openPassword": "secret"}})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    let copy = file("Copy.pdf");
+    app.run("file.saveCopy", json!({"path": copy})).unwrap();
+    assert!(std::fs::read(&copy).unwrap().starts_with(b"%PDF"));
+    assert_eq!(app.ui.status, recording::PASSWORD_NOT_RECORDED);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(recorded_steps(&app).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

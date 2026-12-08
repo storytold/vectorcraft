@@ -43,6 +43,7 @@ use vectorcraft_engine::cmd::fileio;
 use super::dxf_options::{check_param, choice_param};
 use super::form;
 use super::host::open_held;
+use crate::panels::actions::WriteSnapshot;
 use crate::{VectorcraftApp, io};
 
 /// The dialog kind of Cut.
@@ -629,11 +630,11 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         let uid = app.session.active().map(|st| st.uid).ok_or("no document")?;
         let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
-        // Journaled again with the picked file once written, as `io::run_to_file` does.
-        let recorded = io::export::take_back_step(app, at, "cut.export");
+        // The cutter language comes from the job settings. The picked file's extension does not select it.
+        let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
         io::save::target_path(app, None, &ext, move |app, picked| {
-            let write = move |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, usize)>| {
+            let write = |app: &mut VectorcraftApp, picked: String, bytes: &[u8], reply: Value, recorded: Option<(String, Value, WriteSnapshot)>| {
                 let step = io::export::written_step(app, recorded.as_ref(), &picked)?;
                 io::save::write_reporting(app, &picked, bytes)?;
                 let r = exported(app, picked, reply);
