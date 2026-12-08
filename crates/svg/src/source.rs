@@ -93,7 +93,7 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
             return Err("SVG Source supports up to 128 classes per object, each up to 256 bytes".into());
         }
         let path = different("d")
-            .map(|value| {
+            .map(|value| -> Result<PathData, String> {
                 let bezier = BezPath::from_svg(value).map_err(|e| format!("Invalid SVG path: {e}"))?;
                 let path = PathData::from_bezpath(&bezier);
                 if a.tag_name().name() != "path" || path.is_empty() {
@@ -110,4 +110,25 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
         return Err("Adding or removing SVG elements is unavailable in SVG Source".into());
     }
     Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><path data-vc-source-node="42" id="mark" d="M0 0 L10 10"/></svg>"#;
+
+    #[test]
+    fn only_supported_attributes_are_changed() {
+        let next = SOURCE.replace("id=\"mark\"", "id=\"icon\" class=\"brand primary\"").replace("L10 10", "L20 15");
+        let edits = changes(SOURCE, &next).unwrap();
+        let [edit] = edits.as_slice() else { panic!("expected exactly one edit") };
+        assert_eq!(edit.node, NodeId(42));
+        assert_eq!(edit.id.as_deref(), Some("icon"));
+        assert_eq!(edit.class.as_deref(), Some(["brand".to_owned(), "primary".to_owned()].as_slice()));
+        assert!(edit.path.is_some());
+        assert!(changes(SOURCE, &next.replace("node=\"42\"", "node=\"43\"")).is_err());
+        assert!(changes(SOURCE, &next.replace("L20 15", "Lbad")).is_err());
+        assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" opacity=\"0.5\"")).is_err());
+    }
 }
