@@ -320,11 +320,11 @@ const DIB_HEAD: usize = 20;
 
 /// Copy device-independent bitmaps in `ids` order. `size` gives the size the clipboard reports for
 /// a format, and `get` copies at most the given number of its first bytes. A format whose size is
-/// more than the remaining [`MAX_DIB_BYTES`] is not asked for. Otherwise its first [`DIB_HEAD`]
-/// bytes are copied (a format that gives fewer is skipped), and the whole bitmap only when its
-/// size fits the limit they give: each
-/// compressed bitmap has [`MAX_BYTES`] to itself (and no more than the remaining budget), and kept
-/// uncompressed bitmaps subtract from that shared budget. Failed header checks and oversized
+/// more than the remaining [`MAX_DIB_BYTES`] is not asked for. Otherwise the header read requests
+/// the smaller of [`DIB_HEAD`] bytes and the reported size. A format that returns fewer bytes
+/// than requested is skipped. The whole bitmap is copied only when its size fits the limit
+/// indicated by the header: each compressed bitmap has [`MAX_BYTES`] to itself (and no more than
+/// the remaining budget), and kept uncompressed bitmaps subtract from that shared budget. Failed header checks and oversized
 /// compressed bitmaps are discarded before trying the next format. Compressed pixels are decoded
 /// by the deferred work.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -337,7 +337,7 @@ fn copy_dibs(
     ids.into_iter()
         .filter_map(|id| {
             let n = size(id).filter(|&n| n > 0 && n <= left)?;
-            // A header shorter than the size reports is refused before the bitmap is copied.
+            // The header read must return the requested byte count before the full copy.
             let head = get(id, n.min(DIB_HEAD)).filter(|head| head.len() == n.min(DIB_HEAD))?;
             let limit = if dib_compressed(&head) { MAX_BYTES.min(left) } else { left };
             // A bitmap no longer than the header bytes was copied whole with them.
