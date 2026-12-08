@@ -64,6 +64,9 @@ pub struct PrefsWindow {
     /// General › Script File Access: the file access kept with Always, read when the window opens; `None` where the
     /// session keeps none (no settings folder, and the web).
     script_access: Option<script_access::Access>,
+    /// Automation drove the window: a pass that carried injected input showed it. OK then saves no agent setting
+    /// changed in it until the window closes ([`model::Live`]'s `apply`).
+    automated: bool,
 }
 
 impl PrefsWindow {
@@ -183,7 +186,7 @@ fn categories(app: &VectorcraftApp) -> impl Iterator<Item = &'static str> {
         let _ = app;
         None
     };
-    PREF_CATEGORIES.iter().copied().chain(agents)
+    PREF_CATEGORIES.iter().copied().chain([crate::language_packs::PAGE]).chain(agents)
 }
 
 /// The agent settings as the AI Integrations page edits them; `None` where the window has no such page.
@@ -248,6 +251,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         reset_asked: None,
         strings: Default::default(),
         script_access,
+        automated: false,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -257,6 +261,7 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 /// One pass of the window, while it is open. The window leaves `app` for the pass so its model can use the app.
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(mut w) = app.prefs.take() else { return };
+    w.automated |= app.automation_is_acting();
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
     let mut state = std::mem::take(&mut w.state);
@@ -308,6 +313,11 @@ pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
 pub(crate) fn draft_language(app: &VectorcraftApp) -> Option<crate::i18n::Lang> {
     let code = app.prefs.as_ref()?.draft.get::<String>("interfaceLanguage")?;
     Some(crate::i18n::Lang::from_pref(&code))
+}
+
+/// The Direction the draft chooses (`uiDirection`), so a change shows before OK; `None` while the window is closed.
+pub(crate) fn draft_direction(app: &VectorcraftApp) -> Option<String> {
+    app.prefs.as_ref()?.draft.get::<String>("uiDirection")
 }
 
 /// The draft as JSON, plus `__category`, `__search` and General › Script File Access's rows and error

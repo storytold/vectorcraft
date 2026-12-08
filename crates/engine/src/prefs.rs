@@ -242,6 +242,8 @@ pub struct Prefs {
     /// greys and a blue accent).
     pub ui_color_scheme: String,
     pub canvas_color: String,
+    /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
+    pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
@@ -256,6 +258,10 @@ pub struct Prefs {
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
+    /// User Interface › Direction: `language` (the default) lays the interface out in the direction of its
+    /// language, right to left for Arabic, Hebrew and Persian; `ltr` and `rtl` choose one direction for every
+    /// language. An unknown value reads as `language`.
+    pub ui_direction: String,
     /// Windows and Linux: use the system's title bar and window buttons instead of the app bar
     /// acting as the title bar (tiling window managers, desktops that draw their own decorations).
     /// Read when the app starts. macOS always uses the system's.
@@ -306,7 +312,16 @@ pub struct Prefs {
     /// machine lacks is drawn in the file's own glyphs (on by default); off, it is set in the
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
+    /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: smooths images
+    /// (except images marked pixelated, such as envelope images made with Anti-Alias off) while Pixel Preview draws its own pixel raster (the view zoomed above one screen pixel per
+    /// document pixel and the region within the largest texture side); otherwise
+    /// `smooth_bitmaps` applies, in Pixel Preview too.
     pub anti_aliased_bitmaps: bool,
+    /// File Handling › Display Bitmaps as Anti-aliased Images: placed and embedded bitmaps drawn
+    /// larger than their pixels are smoothed (on by default); off, each of their pixels shows as a
+    /// hard-edged square (#10712). It applies whenever Pixel Preview does not draw its own pixel
+    /// raster; while it does, `anti_aliased_bitmaps` applies.
+    pub smooth_bitmaps: bool,
     pub update_links: String,
     /// PDF Text: what the text of a PDF, `.ai` or `.ait` file opened or placed from the app
     /// becomes when the open or place does not say (`text`: editable type in the file's fonts;
@@ -364,6 +379,11 @@ pub struct Prefs {
     /// Preferences dialog field, so it has no [`cmd::prefscmds::PREF_SPECS`] row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub width_profiles: Vec<vectorcraft_doc::SavedProfile>,
+    /// The order of the Profile list's rows after Uniform (`stroke.widthProfile.move`): built-in ids and saved
+    /// profile names. Empty is the default order, the built-ins and then the saved profiles. Not a Preferences
+    /// dialog field, so resetting the preferences keeps it; Reset Profiles clears it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub width_profile_order: Vec<String>,
     /// General → Use Japanese Crop Marks: the style of Create Trim Marks and Effect → Crop Marks.
     pub japanese_crop_marks: bool,
     /// Appearance panel → New Art Has Basic Appearance (on): new art takes one fill and stroke;
@@ -669,6 +689,7 @@ impl Default for Prefs {
             ui_accent: s("coral"),
             ui_color_scheme: s("modern"),
             canvas_color: s("matchUi"),
+            show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             tool_group_labels: false,
             ui_tool_icons: s("classic"),
@@ -677,6 +698,7 @@ impl Default for Prefs {
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
+            ui_direction: s("language"),
             system_title_bar: false,
             app_title_bar: false,
             gpu_performance: true,
@@ -698,6 +720,7 @@ impl Default for Prefs {
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
             anti_aliased_bitmaps: false,
+            smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
             copy_as_svg: true,
@@ -722,6 +745,7 @@ impl Default for Prefs {
             trace_presets: vec![],
             gradient_presets: vec![],
             width_profiles: vec![],
+            width_profile_order: vec![],
             japanese_crop_marks: false,
             new_art_basic: true,
             color_themes: vec![],

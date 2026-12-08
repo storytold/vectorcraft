@@ -68,13 +68,20 @@ impl eframe::ViewportHooks for Hooks {
         {
             VIEWPORTS.with(|viewports| viewports.borrow_mut().register(id, win32.hwnd));
         }
+        // The frame guard may send window messages, so bind keyboard input first.
+        #[cfg(feature = "wgpu")]
+        eframe::ViewportHooks::window_created(&super::window_frame::Hooks, id, window);
     }
 
     fn window_destroyed(&self, id: ViewportId) {
         VIEWPORTS.with(|viewports| viewports.borrow_mut().remove(id));
+        #[cfg(feature = "wgpu")]
+        eframe::ViewportHooks::window_destroyed(&super::window_frame::Hooks, id);
     }
 
     fn raw_input(&self, ctx: &egui::Context, raw: &mut RawInput) {
+        #[cfg(feature = "wgpu")]
+        eframe::ViewportHooks::raw_input(&super::window_frame::Hooks, ctx, raw);
         VIEWPORTS.with(|viewports| viewports.borrow_mut().drain(ctx, raw));
     }
 }

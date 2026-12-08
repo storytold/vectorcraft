@@ -1092,7 +1092,7 @@ fn selected_paint(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Pai
         // Type's characters paint in its own space: a gradient there takes its placement in the
         // document, so that it keeps the direction it shows.
         match paint {
-            Paint::Gradient(g) if to_doc != vectorcraft_geom::Affine::IDENTITY => {
+            Paint::Gradient(g) if to_doc != craft_geom::Affine::IDENTITY => {
                 let mut geom = g.resolve(bounds);
                 geom.transform(to_doc, g.gradient.kind);
                 Some(Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..(**g).clone() })))
@@ -1148,9 +1148,9 @@ fn pattern_of(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Library
     };
     let def = d.pattern(&name).ok_or_else(|| bad(cmd, format!("no pattern swatch `{name}`")))?;
     let (w, h) = def.period();
-    let r = vectorcraft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
+    let r = craft_geom::Rect::from_origin_size((0.0, 0.0), (w, h));
     let paint = vectorcraft_doc::pattern::pattern_paint(&name);
-    let node = Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
+    let node = Node::path(NodeId(1), craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
     let mut doc = Clipboard::gather(d, vec![node]).to_document();
     doc.artboards.truncate(1);
     match doc.artboards.first_mut() {

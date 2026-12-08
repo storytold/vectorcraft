@@ -18,6 +18,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -284,7 +285,15 @@ impl LiveBackend {
     pub fn new(cfg: LiveConfig) -> Self {
         let LiveConfig { config_dir, read_settings, when_closed, read_roots, write_root, launch, launch_timeout, allowed, default_folder, headless } =
             cfg;
-        let consent = move |dir: &Path| Consent::new(allowed(), read_settings(dir));
+        // The router's own decision on the last lookup (it asks for consent, then makes the
+        // headless session, under one lock), so the session's file access follows that decision.
+        let agents_in = Arc::new(AtomicBool::new(false));
+        let decided = Arc::clone(&agents_in);
+        let consent = move |dir: &Path| {
+            let consent = Consent::new(allowed(), read_settings(dir));
+            decided.store(consent.allowed && consent.settings.allow_agent_control, Ordering::SeqCst);
+            consent
+        };
         let connect = |w: &shared::Window| -> Result<SharedWindow, String> {
             let mut window = Window::new(w.port, w.token.clone());
             window.connect()?;
@@ -292,7 +301,9 @@ impl LiveBackend {
         };
         let make_headless = move |wanted: &HeadlessFolders| -> Result<SharedHeadless, String> {
             let roots = if wanted.read.is_empty() && wanted.write.is_none() {
-                None
+                // Agents the person let in are confined to the agent folders: when none can be
+                // used (the default one can't be made), the session gets no file access.
+                if agents_in.load(Ordering::SeqCst) { Some(AutomationRoots::none()) } else { None }
             } else {
                 let read: Vec<&Path> = wanted.read.iter().map(PathBuf::as_path).collect();
                 let write: Vec<&Path> = wanted.write.as_deref().into_iter().collect();
@@ -310,7 +321,8 @@ impl LiveBackend {
         Self { live: shared::Live::new(shared_cfg), config_dir, read_settings, default_folder }
     }
 
-    /// The folders the open window lets agents use, as the window opens them.
+    /// The folders the open window lets agents use, read from the saved settings: the answer for a
+    /// window that doesn't report the folders it enforces itself.
     fn window_folders(&self) -> Value {
         folders_answer(&(self.read_settings)(&self.config_dir).folders_with(self.default_folder.as_deref()))
     }
@@ -319,7 +331,12 @@ impl LiveBackend {
 impl Backend for LiveBackend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match self.live.resolve()? {
-            Route::Window(_) if method == FOLDERS_METHOD => Ok(self.window_folders()),
+            // The window answers with the folders it enforces, which are none when a saved folder
+            // can't be used; a window without the method gets the saved settings.
+            Route::Window(w) if method == FOLDERS_METHOD => match w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params) {
+                Err(e) if e.contains(&format!("unknown method `{FOLDERS_METHOD}`")) => Ok(self.window_folders()),
+                answer => answer,
+            },
             Route::Window(w) => w.lock().unwrap_or_else(PoisonError::into_inner).call(method, params),
             Route::Headless(h) => h.borrow_mut().call(method, params),
         }
@@ -327,6 +344,10 @@ impl Backend for LiveBackend {
 
     fn has_ui(&self) -> bool {
         matches!(self.live.resolve(), Ok(Route::Window(_)))
+    }
+
+    fn ui(&self) -> Result<bool, String> {
+        Ok(matches!(self.live.resolve()?, Route::Window(_)))
     }
 
     fn describe(&self) -> String {

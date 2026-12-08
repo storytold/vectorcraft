@@ -4,8 +4,8 @@
 //! Minus Back, Intersect and Exclude on the same inputs are also checked point by point against the
 //! inputs' own coverage, so the pins do not rest on the sweep that computed them alone.
 
+use craft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
 use kurbo::{BezPath, Shape as _};
-use vectorcraft_geom::{FillRule, PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_pathops::{PathfinderOp, Shape, pathfinder};
 
 fn shapes_of(n: usize, seed: u64) -> Vec<Shape> {

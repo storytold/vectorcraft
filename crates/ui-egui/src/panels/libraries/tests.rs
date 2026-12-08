@@ -307,6 +307,7 @@ fn a_library_drop_of_a_swatch_row_held_across_file_revert_adds_nothing() {
             held: Default::default(),
         }),
         library: None,
+        source: None,
     };
     app.run("file.revert", json!({"confirmed": true})).unwrap();
     let state = app.session.active().unwrap();
@@ -334,7 +335,7 @@ fn gradients_and_patterns_come_from_swatches_and_paint_the_selection() {
     panel.frame();
     for name in ["Sunset", "Checks"] {
         let paint = panel.app().session.active().unwrap().doc.swatch(name).unwrap().paint.clone();
-        drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None }, BELOW);
+        drop_at(&mut panel, PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: None, library: None, source: None }, BELOW);
     }
     {
         let app = panel.app();
@@ -420,7 +421,7 @@ fn a_spot_swatch_dropped_on_the_list_stays_spot() {
     panel.frame();
     for tint in [1.0, 0.5] {
         let paint = panel.app().session.active().unwrap().doc.tint_paint("Kiss-cut", tint).unwrap();
-        let drag = PanelDrag::Paint { params: crate::panels::paint_params(&paint), paint, rows: None, library: None };
+        let drag = PanelDrag::Paint { params: crate::panels::paint_params(&paint), paint, rows: None, library: None, source: None };
         drop_at(&mut panel, drag, BELOW);
     }
     let app = panel.app();
@@ -676,6 +677,34 @@ fn a_shrunk_thumbnail_keeps_its_color_beside_clear_pixels() {
     let m = |c: u8, a: u8| (u16::from(c) * u16::from(a) / 255) as u8;
     for p in small.pixels() {
         assert!(p[3] > 0 && [200, 30, 30].iter().zip(p.0).all(|(&want, c)| m(c, p[3]).abs_diff(m(want, p[3])) <= 1), "{p:?}");
+    }
+}
+
+/// A library longer than the panel scrolls: the wheel over the items brings the last one into view, in the list view
+/// and in the thumbnail view, while the footer's New Group stays in view.
+#[test]
+fn a_long_library_scrolls_with_the_wheel() {
+    for list in [false, true] {
+        let mut app = app();
+        app.run("library.create", json!({"name": "Brand"})).unwrap();
+        for i in 0..400 {
+            app.run("library.add", json!({"kind": "fillColor", "color": format!("#{:06x}", i * 0x9731), "name": format!("Swatch {i}")})).unwrap();
+        }
+        app.ui.libraries_list_view = list;
+        let mut panel = Harness::new(app, show);
+        panel.room(egui::vec2(300.0, 400.0));
+        panel.frame();
+        panel.frame();
+        assert!(panel.in_view("Swatch 0"), "the first item shows (list view {list})");
+        assert!(!panel.in_view("Swatch 399"), "the last item starts out of view (list view {list})");
+        let at = panel.rect("Swatch 0").center();
+        for _ in 0..40 {
+            panel.scroll_at(at, -400.0);
+        }
+        panel.frame();
+        assert!(panel.in_view("Swatch 399"), "the wheel scrolls the last item into view (list view {list})");
+        assert!(!panel.in_view("Swatch 0"), "the first item scrolls out of view (list view {list})");
+        assert!(panel.in_view("New Group"), "the footer stays in view (list view {list})");
     }
 }
 

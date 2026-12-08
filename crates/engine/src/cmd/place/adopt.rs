@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, PatternDef, Symbol};
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, Node, NodeKind, PatternDef, Symbol};
 
 use super::super::Result;
 use super::super::clipboard::SymbolOptions;
@@ -545,17 +545,22 @@ fn remap_composite_families(src: &Document, nodes: &mut [Node], used: &Used, bru
 
 /// Discover the incoming resource frontier and its composite-font users before planning
 /// names or changing either document. Resource order and the no-composite fast path stay shared.
-fn collect_resources(src: &Document, nodes: &mut [Node]) -> (Used, Vec<Brush>, BTreeSet<String>) {
+fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool) -> (Used, Vec<Brush>, BTreeSet<String>, BTreeSet<String>) {
     let mut used = Used::default();
-    let composites = !src.composite_fonts.is_empty();
     let mut families = BTreeSet::new();
-    let mut note_family = |name: &mut String| {
-        families.insert(name.to_lowercase());
+    let mut dimension_families = BTreeSet::new();
+    let mut note_families = |node: &mut Node| {
+        if let Some(dimension) = &node.extras().dimension {
+            dimension_families.insert(dimension.options.font_family.to_lowercase());
+        }
+        node_families(node, &mut |name| {
+            families.insert(name.to_lowercase());
+        });
     };
     for n in nodes.iter_mut() {
         refs(n, &mut |r| used.note(r));
         if composites {
-            each_mut(n, &mut |node| node_families(node, &mut note_family));
+            each_mut(n, &mut note_families);
         }
     }
     let src_brushes = vectorcraft_brush::library(src);
@@ -586,20 +591,33 @@ fn collect_resources(src: &Document, nodes: &mut [Node]) -> (Used, Vec<Brush>, B
         for mut a in art {
             refs(&mut a, &mut |r| used.note(r));
             if composites {
-                each_mut(&mut a, &mut |node| node_families(node, &mut note_family));
+                each_mut(&mut a, &mut note_families);
             }
         }
     }
-    (used, src_brushes, families)
+    (used, src_brushes, families, dimension_families)
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
-    let (used, mut src_brushes, families) = collect_resources(src, nodes);
-    let fonts = src.composite_fonts.iter().filter(|font| families.contains(&font.name.to_lowercase())).cloned().collect::<Vec<_>>();
+    let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
+    let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites);
+    // The source's type was measured without its composite fonts that fail their checks or are
+    // named like an installed font (the font database does not lend them), so they don't come in.
+    let db = vectorcraft_text::FontDb::global();
+    let fonts = src
+        .composite_fonts
+        .iter()
+        .filter(|font| families.contains(&font.name.to_lowercase()) && font.check().is_ok() && !db.has_installed_family(&font.name))
+        .cloned()
+        .collect::<Vec<_>>();
+    // A family the source does not define as a composite font, which the destination defines as
+    // one, would draw in the destination's composite font after placement.
+    let undefined_clash =
+        families.iter().any(|family| CompositeFont::named(&fonts, family).is_none() && CompositeFont::named(&dst.composite_fonts, family).is_some());
     // All representability/validation errors precede incoming or destination mutation.
-    let plan = if fonts.is_empty() { None } else { Some(plan_import(fonts, families, dst, cmd)?) };
+    let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
     let staged;
     let mut aliased = false;
     let src = if let Some(plan) = &plan {

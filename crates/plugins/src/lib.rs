@@ -28,7 +28,9 @@
 //! document in a file format of its own; an **importer** ([`import`]) reads a file in a format of
 //! its own into a new document, and at `api` 4 may also return type, embedded images, layers and
 //! artboards ([`OutputKind`]); a **generator** ([`generate`]) draws art from its parameters alone,
-//! which the document keeps with them so the art can be drawn again. The process-wide [`registry`] holds the installed
+//! which the document keeps with them so the art can be drawn again; a **panel** ([`panel`]) has a
+//! panel of its own, whose events it answers with new contents and host commands to run. The
+//! process-wide [`registry`] holds the installed
 //! plug-ins; in [`safe_mode`] none of them loads or runs. A plug-in's parameters ([`manifest`]) come with what the host's dialogs need to show
 //! them well: labels, units, groups, help and conditions ([`dialog`]). What a plug-in may do is
 //! the set of [`permissions`] its manifest lists, which the user approves when it is installed. A
@@ -57,6 +59,7 @@ pub mod loader;
 pub mod manifest;
 pub mod objects;
 pub mod painted;
+pub mod panel;
 pub mod permissions;
 pub mod registry;
 mod runtime;
@@ -72,8 +75,8 @@ pub use dialog::ParamUi;
 pub use events::Event;
 pub use host::{LogLevel, LogLine, Report};
 pub use manifest::{
-    Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, Kind, Manifest, MenuPlace, OutputKind, Param, ParamSpec,
-    Runtime,
+    Budget, Command, ContextMenu, ContextPlace, ContextSection, ContextWhen, InputKind, Kind, Manifest, MenuPlace, OutputKind, PanelEvent, Param,
+    ParamSpec, Runtime,
 };
 pub use runtime::{ABI_VERSION, HEAVY_FUEL, HEAVY_WALL_TIME_MS, LARGE_FUEL, Limits, Plugin, RunJob, Step, heavy_terms, keep_modules};
 #[doc(hidden)]

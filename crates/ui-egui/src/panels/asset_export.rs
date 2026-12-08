@@ -143,17 +143,7 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
     let key = (nodes, px);
     let tex = CACHE.with(|c| c.borrow().get(&key).cloned()).or_else(|| {
         let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
-        // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
-        // the tile (Layers row thumbs stay cheap without it).
-        let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
-        let img = RENDERER.with(|rr| match art.as_slice() {
-            [one] => rr.borrow_mut().render_node_thumbnail_with(doc, one, px, None, &opts),
-            many => {
-                let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
-                rr.borrow_mut().render_node_thumbnail_with(doc, &group, px, None, &opts)
-            }
-        })?;
-        let color = crate::canvas::color_image(&img);
+        let color = RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px))?;
         let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
@@ -167,6 +157,22 @@ pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Doc
     if let Some(t) = tex {
         painter.image(t.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     }
+}
+
+/// The objects `art` of `doc` (back to front) fitted into `px` pixels square, transparent: the
+/// image of an asset's tile. `None` when they have no bounds.
+pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {
+    // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
+    // the tile (Layers row thumbs stay cheap without it).
+    let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
+    let img = match art {
+        [one] => r.render_node_thumbnail_words_with(doc, one, px, None, &opts),
+        many => {
+            let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
+            r.render_node_thumbnail_words_with(doc, &group, px, None, &opts)
+        }
+    }?;
+    Some(crate::canvas::color_image_owned(img))
 }
 
 /// The document's assets as the tile grid's items.

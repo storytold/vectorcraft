@@ -25,15 +25,15 @@ impl Document {
     /// across calls: measuring many instances one by one otherwise measures their art again for
     /// each.
     pub fn bounds_of_with(&self, ids: &[NodeId], visual: bool, symbols: &crate::SymbolBoxes) -> Option<Rect> {
-        ids.iter().filter_map(|id| self.node(*id)).fold(None, |acc, n| {
-            vectorcraft_geom::union_opt(acc, if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) })
-        })
+        ids.iter()
+            .filter_map(|id| self.node(*id))
+            .fold(None, |acc, n| craft_geom::union_opt(acc, if visual { n.visual_bounds_with(symbols) } else { n.geometric_bounds_with(symbols) }))
     }
 
     /// Visual bounds of all art, with symbol instances measured by their art.
     pub fn art_bounds(&self) -> Option<Rect> {
         let symbols = self.symbol_boxes();
-        self.layers.iter().fold(None, |acc, l| vectorcraft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
+        self.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, l.visual_bounds_with(&symbols)))
     }
 
     /// Artboard index containing point `p` (topmost = last), its edges included
@@ -208,7 +208,7 @@ impl Document {
                 NodeKind::Path { path, .. } => path.control_bounds()?,
                 NodeKind::Compound { children, .. } => children.iter().try_fold(None, |acc, m| {
                     let NodeKind::Path { path, .. } = &m.kind else { return None };
-                    Some(vectorcraft_geom::union_opt(acc, path.control_bounds()))
+                    Some(craft_geom::union_opt(acc, path.control_bounds()))
                 })??,
                 _ => return None,
             };
@@ -502,7 +502,7 @@ impl Document {
             let Some(layer) = self.parent_of(id) else { continue };
             let path = self.alloc_id();
             let look = crate::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
-            let mut n = Node::path(path, vectorcraft_geom::shapes::line(a, b), look);
+            let mut n = Node::path(path, craft_geom::shapes::line(a, b), look);
             if let NodeKind::Path { guide, .. } = &mut n.kind {
                 *guide = true;
             }
@@ -950,8 +950,8 @@ impl std::fmt::Debug for GuideCache {
 mod tests {
     use super::*;
     use crate::{Appearance, OpacityMask, Symbol};
+    use craft_geom::shapes;
     use std::cell::Cell;
-    use vectorcraft_geom::shapes;
 
     /// The sublayers in [`nested`]'s chain: with the top-level layer around them and the objects in
     /// the innermost, the deepest a document goes ([`crate::MAX_DEPTH`]).

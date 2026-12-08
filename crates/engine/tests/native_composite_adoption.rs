@@ -103,6 +103,27 @@ fn kept_text(session: &mut Session, font: &CompositeFont) -> (NodeId, Node) {
 }
 
 #[test]
+fn placing_a_document_whose_composite_font_names_an_installed_font_keeps_the_installed_font() {
+    let _context = FontContext::hold();
+    assert!(FontDb::global().has_installed_family("Source Sans 3"), "CONTROL: the bundled test face is installed");
+    let mut source = destination(&[]);
+    source.execute("text.create", &json!({"x": 4, "y": 16, "text": "Ab", "font": "Source Sans 3"})).unwrap();
+    let mut doc: Document = document(&source).clone();
+    *doc.composite_fonts = vec![CompositeFont::new("Source Sans 3", "NativeInstalledNamePart", "Regular")];
+    let dir = TempDir::new("native-composite-installed");
+    let path = dir.join("installed.vectorcraft");
+    let options = vectorcraft_format::SaveOptions { include_linked: true, precision: None, ..Default::default() };
+    std::fs::write(&path, vectorcraft_format::save_with(&doc, &options).unwrap()).unwrap();
+    for linked in [false, true] {
+        let mut session = destination(&[]);
+        let id = place(&mut session, &path, linked);
+        assert_eq!(placed_family(&session, id), "Source Sans 3", "the placed type keeps the installed family it was measured in");
+        let fonts = &document(&session).composite_fonts;
+        assert!(fonts.is_empty(), "no composite font comes in for a name the source could not use: {fonts:?}");
+    }
+}
+
+#[test]
 fn native_composite_meanings_survive_editable_and_embedded_placement() {
     let _context = FontContext::hold();
     let dir = TempDir::new("native-composite");
@@ -138,6 +159,144 @@ fn native_composite_meanings_survive_editable_and_embedded_placement() {
             }
         }
     }
+}
+
+#[test]
+fn native_dimension_label_font_follows_a_renamed_composite_font() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-dimension");
+    let path = dir.join("dimension.vectorcraft");
+    // The second name is 255 bytes, so an alias that only counted characters would pass the 256
+    // bytes a dimension's family keeps.
+    for name in ["NativeAdoptionDimension".to_string(), "\u{3042}".repeat(85)] {
+        assert_dimension_alias(&path, &name);
+    }
+}
+
+fn assert_dimension_alias(path: &Path, name: &str) {
+    let incoming = CompositeFont::new(name, "Source Sans 3", "Regular");
+    let mut source = destination(std::slice::from_ref(&incoming));
+    let options = json!({"fontFamily": incoming.name, "fontStyle": "Regular"});
+    source.execute("dimension.create", &json!({"a": [4, 20], "b": [60, 20], "options": options})).unwrap();
+    let source_doc = document(&source).clone();
+    source.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    write_native(path, &source_doc);
+    for linked in [false, true] {
+        let mut existing = incoming.clone();
+        existing.parts.roman.size = 125.0;
+        let mut session = destination(&[existing]);
+        let id = place(&mut session, path, linked);
+        let root = document(&session).node(id).unwrap();
+        let (mut stored, mut drawn) = (Vec::new(), Vec::new());
+        root.walk(&mut |node| {
+            if let Some(dimension) = &node.extras().dimension {
+                stored.push(dimension.options.font_family.clone());
+            }
+            if let NodeKind::Text(text) = &node.kind {
+                drawn.extend(text.runs.iter().map(|run| run.style.font_family.clone()));
+            }
+        });
+        assert_eq!(stored.len(), 1, "REGRESSION: the placed art keeps its one editable dimension");
+        assert!(stored[0].len() <= 256, "REGRESSION: the alias fits a dimension's family ({} bytes)", stored[0].len());
+        assert!(!drawn.is_empty(), "CONTROL: the dimension draws a label");
+        assert!(!CompositeFont::same_name(&drawn[0], &incoming.name), "CONTROL: the conflicting name is aliased");
+        assert!(
+            drawn.iter().all(|family| family == &stored[0]),
+            "REGRESSION: a redrawn dimension label must keep the aliased composite font ({stored:?} vs {drawn:?})"
+        );
+    }
+}
+
+#[test]
+fn native_dimension_reuses_an_equal_same_named_composite_font_with_a_longer_spelling() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-dimension-same-name");
+    let path = dir.join("dimension.vectorcraft");
+    // 86 ASCII letters are 86 bytes; 86 Kelvin signs are the same name in any case and 258 bytes.
+    let incoming = CompositeFont::new("k".repeat(86), "Source Sans 3", "Regular");
+    let mut source = destination(std::slice::from_ref(&incoming));
+    let options = json!({"fontFamily": incoming.name, "fontStyle": "Regular"});
+    source.execute("dimension.create", &json!({"a": [4, 20], "b": [60, 20], "options": options})).unwrap();
+    let source_doc = document(&source).clone();
+    source.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    write_native(&path, &source_doc);
+    let mut existing = incoming.clone();
+    existing.name = "\u{212A}".repeat(86);
+    assert!(existing.name.len() > 256, "CONTROL: the destination's spelling is longer than a dimension's family keeps");
+    assert!(CompositeFont::same_name(&existing.name, &incoming.name), "CONTROL: the two spellings are one name");
+    for linked in [false, true] {
+        let mut session = destination(std::slice::from_ref(&existing));
+        let id = place(&mut session, &path, linked);
+        assert_eq!(
+            document(&session).composite_fonts.len(),
+            1,
+            "REGRESSION: an equal composite font of the same name is reused, not copied under a new name"
+        );
+        let mut stored = Vec::new();
+        document(&session).node(id).unwrap().walk(&mut |node| {
+            stored.extend(node.extras().dimension.as_ref().map(|d| d.options.font_family.clone()));
+        });
+        assert_eq!(stored, vec![incoming.name.clone()], "REGRESSION: the dimension keeps its own spelling of the reused name");
+    }
+}
+
+#[test]
+fn native_composite_alias_skips_a_family_named_by_a_dimension_in_brush_art() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-composite-brush-dimension");
+    let path = dir.join("lettering.vectorcraft");
+    let incoming = CompositeFont::new("NativeAdoptionBrushDimension", "Source Sans 3", "Regular");
+    write_native(&path, &font_document(&incoming));
+    let taken = format!("{} 2", incoming.name);
+    // The destination's only use of the first free alias is a dimension inside an art brush.
+    let mut builder = destination(&[]);
+    let options = json!({"fontFamily": taken, "fontStyle": "Regular"});
+    let made = builder.execute("dimension.create", &json!({"a": [4, 20], "b": [60, 20], "options": options})).unwrap();
+    let dimension = NodeId(made["id"].as_u64().unwrap());
+    builder.execute("brush.new", &json!({"type": "art", "name": "NativeAdoptionDimensionBrush", "ids": [dimension.0]})).unwrap();
+    let mut doc = document(&builder).clone();
+    if doc.node(dimension).is_some() {
+        doc.remove(dimension).unwrap();
+    }
+    // Leave the dimension's options as the only place the family is named, as in a label drawn
+    // before its options changed, so the reservation cannot come from the label's own runs.
+    fn relabel(node: &mut Node) {
+        if let NodeKind::Text(text) = &mut node.kind {
+            for run in &mut text.runs {
+                run.style.font_family = "Source Sans 3".into();
+            }
+        }
+        for child in node.children_mut().into_iter().flatten() {
+            relabel(std::sync::Arc::make_mut(child));
+        }
+    }
+    let mut brushes = vectorcraft_brush::library(&doc);
+    for art in brushes.iter_mut().flat_map(|brush| brush.art_mut()) {
+        relabel(art);
+    }
+    vectorcraft_brush::store(&mut doc, &brushes);
+    let mut in_art = Vec::new();
+    doc.visit_stored(|node, _| in_art.extend(node.extras().dimension.as_ref().map(|d| d.options.font_family.clone())));
+    assert!(in_art.is_empty(), "CONTROL: no dimension is left in the document's art");
+    let mut in_brush = Vec::new();
+    for brush in vectorcraft_brush::library(&doc) {
+        if let vectorcraft_brush::BrushKind::Art(art) = &brush.kind {
+            art.art.walk(&mut |node| in_brush.extend(node.extras().dimension.as_ref().map(|d| d.options.font_family.clone())));
+        }
+    }
+    assert_eq!(in_brush, vec![taken.clone()], "CONTROL: the brush art holds the dimension");
+    let mut existing = incoming.clone();
+    existing.parts.roman.size = 125.0;
+    let mut session = Session::new();
+    session.add_document(doc, None);
+    session.execute("type.compositeFonts.set", &json!({"fonts": [existing]})).unwrap();
+    let id = place(&mut session, &path, false);
+    let family = placed_family(&session, id);
+    assert!(!CompositeFont::same_name(&family, &incoming.name), "CONTROL: the conflicting name is aliased");
+    assert!(
+        !CompositeFont::same_name(&family, &taken),
+        "REGRESSION: the alias must not take a family a brush-art dimension already names ({family})"
+    );
 }
 
 #[test]
@@ -274,7 +433,7 @@ fn native_composite_import_is_independent_of_unrelated_lent_font_names() {
     assert_eq!(*db.composite_font(part).unwrap(), foreign, "the caller's loan remains intact");
 }
 
-fn outline_paths(session: &Session, reply: &Value) -> Vec<vectorcraft_geom::PathData> {
+fn outline_paths(session: &Session, reply: &Value) -> Vec<craft_geom::PathData> {
     let mut paths = Vec::new();
     for id in reply["ids"].as_array().unwrap() {
         document(session).node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |node| {
@@ -635,7 +794,7 @@ fn nested_native_source(path: &std::path::Path, incoming: &CompositeFont, depend
             appearance.stroke_mut().unwrap().brush = Some(brush_name.into());
             appearance
         };
-        let rectangle = Node::path(id, vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
+        let rectangle = Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), appearance);
         std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(rectangle));
         doc.fix_next_id();
         builder = Session::new();
@@ -771,7 +930,7 @@ fn native_composite_nested_alias_copies_keep_outer_and_inner_options_and_reuse()
 
 #[test]
 fn native_composite_async_replace_is_independent_of_an_unrelated_live_tool_drag() {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
     let _context = FontContext::hold();
@@ -1057,10 +1216,37 @@ fn native_source_without_composites_ignores_front_font_meaning() {
     // The file's undefined family is not given a new alias or post-adoption policy by this query test.
 }
 
+#[test]
+fn placed_family_undefined_in_its_source_keeps_its_measured_size_beside_a_destination_composite() {
+    let _context = FontContext::hold();
+    let dir = TempDir::new("native-undefined-family-placed");
+    let path = dir.join("undefined-family.vectorcraft");
+    let font = CompositeFont::new("NativePlacedUndefinedFamily", "Source Sans 3", "Regular");
+    let mut source = font_document(&font);
+    source.composite_fonts = Vec::new().into();
+    write_native(&path, &source);
+    let mut larger = font.clone();
+    larger.parts.roman.size = 125.0;
+    let mut placed = Vec::new();
+    for front_fonts in [Vec::new(), vec![larger]] {
+        let mut session = destination(&front_fonts);
+        let reply = session.execute("file.place", &json!({"path": path, "link": false, "crop": "bounding", "at": [30, 25]})).unwrap();
+        let id = NodeId(reply["ids"][0].as_u64().unwrap());
+        let again = place(&mut session, &path, false);
+        assert_eq!(placed_family(&session, again), placed_family(&session, id), "placing the same art again gives its family the same name");
+        // Opening the saved result measures its type again in the fonts it draws with.
+        let bytes = vectorcraft_format::save_with(document(&session), &vectorcraft_format::SaveOptions::default()).unwrap();
+        session.add_document(vectorcraft_format::load(&bytes).unwrap(), None);
+        let doc = document(&session);
+        placed.push(doc.node(id).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap());
+    }
+    assert_eq!(placed[0], placed[1], "placed type keeps the size it was measured at, whatever composite the destination gives its family name");
+}
+
 fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize, classic: bool, mixed: bool) -> (Session, Document) {
+    use craft_geom::{Affine, Rect};
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Effect};
-    use vectorcraft_geom::{Affine, Rect};
 
     let (builder, mut source) = nested_native_source(path, incoming, 0);
     let outer = only_symbol_name(&source.layers[0]);
@@ -1087,7 +1273,7 @@ fn native_mapping_source(path: &Path, incoming: &CompositeFont, location: usize,
     };
     let mut carrier = Node::path(
         source.alloc_id(),
-        vectorcraft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
+        craft_geom::shapes::rectangle(Rect::new(2.0, 2.0, 22.0, 22.0)),
         Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0),
     );
     match location {
@@ -1302,9 +1488,9 @@ fn assert_override_native_roundtrip(source: &Document, path: &Path, incoming: &C
 
 #[test]
 fn native_symbol_override_patterns_keep_incoming_font_meaning() {
+    use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, SymbolOverride};
-    use vectorcraft_geom::Affine;
 
     let _context = FontContext::hold();
     let dir = TempDir::new("native-override-font");
