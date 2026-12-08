@@ -61,17 +61,17 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::{IconId, Mixed};
+use craft::behavior::{IconId, Mixed, Selection};
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
-use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, SwatchPalette, Well};
+use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
-use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing};
+use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing,
-    Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _,
+    Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -1301,21 +1301,33 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
     crate::i18n::label_or_name(crate::i18n::current(), s, built_in)
 }
 
-/// The Session's recent colors (which every paint command feeds) as a wrapping palette named
-/// "Recent Colors"; returns the one clicked, for the caller to apply. A cell drags its color as a
-/// solid paint, which the Swatches panel makes a swatch of.
-pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui) -> Option<Color> {
+/// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
+/// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
+/// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
+/// to apply. A cell drags its color as a solid paint, which the Swatches panel makes a swatch of.
+pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(c.to_hex()), srgba(c))).collect();
-    // A colour no cell holds, so no cell shows as picked and every click is a pick.
-    let mut picked = Srgba::BLACK.with_alpha(0.0);
     let dragged = stored.clone();
-    let out = SwatchPalette::new(tl!("Recent Colors"), Bind::bound(&mut picked), &cells)
+    // The row holds no selection between frames, so every click is a pick.
+    let mut current = Selection::default();
+    let mut table = SwatchTable::new(tl!("Recent Colors"), &cells)
         .spacing(SwatchSpacing::Spaced)
-        .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))))
-        .show(ui);
+        .tips(true)
+        .activate(ActivateOn::Click)
+        .space(SpaceAction::ActivateLead)
+        .selection(Bind::bound(&mut current))
+        .drag_payload(move |drag: &ListDrag<usize>| dragged.get(drag.grabbed).map(|c| PanelDrag::paint(Paint::solid(*c))));
+    if let Some(n) = per_row {
+        table = table.per_row(n);
+    }
+    let out = table.show_all(ui);
+    // A secondary click selects a cell without activating it, and picks it too.
+    let secondary =
+        || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
+    let picked = out.open.or_else(|| out.selected.filter(|_| secondary()));
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
-    out.picked_swatch.and_then(|i| stored.get(i).copied())
+    picked.and_then(|i| stored.get(i).copied())
 }
 
 /// A colour as command JSON, keeping its model.

@@ -15,7 +15,7 @@ use craft::draw::ui::{
 };
 use craft::theme::Srgba;
 use craft::ui::canvas::{CanvasSpace, canvas_space};
-use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, path_runs};
+use craft::ui::canvas_controls::{HoverOutline, HoverShape, SelectionOutline, line_run, path_runs};
 use craft::ui::contract::{Access, Common, Component, Cx, MeasureCx, PaintUi, Props as _, Role, Show as _, Styled as _};
 use craft::ui::style::{ComponentStyle, DataColor, StyleCx};
 use craft_geom::{AnchorKind, BezPath, PathData, PathEl, Point, Vec2};
@@ -297,6 +297,9 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
+    // `outlines` strokes each selected path once; the anchors layer adds no line of its own over it, only the selected
+    // segment's.
+    out.options.thickness = Some(0.0);
     if hidden(app) || too_many_to_mark(app, st) || (curvature && tool_points) {
         return out;
     }
@@ -1116,8 +1119,10 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     }
 }
 
-/// Strokes the run `points`, closed or open, on its centre line.
+/// Strokes the run `points`, closed or open, on its centre line. A closed run with a corner sharper than the miter
+/// limit is stroked open, as `BezierOverlay` strokes it ([`line_run`]), so the corner draws no spike.
 fn stroke_line(out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, stroke: Stroke) {
+    let (points, closed) = line_run(points, closed);
     if closed {
         if stroke.is_empty() {
             return;
