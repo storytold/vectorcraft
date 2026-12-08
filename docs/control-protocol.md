@@ -40,9 +40,9 @@ its request line is rejected first. At most 16 connections are served at once; f
 line and are closed. Clients that get an error reply should reconnect and authenticate again. Keep
 the control token private and enable the port only while you use it. Authenticate within 10 seconds
 of connecting. After authentication, each socket read or write has a 30-second timeout. A timeout
-closes the connection and frees its slot. Clients can send further requests on the same connection
-or reconnect and authenticate again after a timeout. The app has a separate 60-second wait for command
-processing.
+closes the connection and frees its slot. Clients can reuse a live connection. After a socket timeout,
+reconnect and authenticate again before sending another request. The app has a separate 60-second wait
+for command processing.
 Transport: the `craft-automation` server in Craft Libs.
 
 ## Agents in the open window
