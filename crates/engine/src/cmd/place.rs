@@ -1059,6 +1059,17 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     }
     let m = match (old_node, rect) {
         (Some(_), _) if let Some((_, (m, ..))) = distorted => m,
+        (Some(o), _)
+            if let (NodeKind::PlacedDocument(placed), Art::Image(_, None)) = (&o.kind, &loaded.art)
+                && placed.width.is_finite()
+                && placed.height.is_finite()
+                && placed.width > 0.0
+                && placed.height > 0.0
+                && Homography::affine_is_invertible(placed.xf) =>
+        {
+            // Both natural boxes are in points. The raster gets its pixel scale when built.
+            placed.xf * Affine::translate(placed.natural().center() - natural.center())
+        }
         (Some(o), _) => replace_xf(&st.doc, o, natural, !is_text, new_image),
         (None, Some(r)) => fit(natural, r),
         // Its artboard's bottom-left corner on the target's.

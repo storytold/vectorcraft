@@ -3,12 +3,12 @@
 //! relinked when the file changes, and turned into an editable copy (Break Link, Expand). A PDF
 //! or `.ai` page places the same way.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
 
-use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
+use crate::tests_links::{BLUE, Folder, RED, centre_colour, image, near, open, png, save, session, write};
 use crate::*;
 
 /// A VectorCraft document at `path`: one `w`×`h` artboard filled with `rgb` (and `extra` more
@@ -1136,6 +1136,72 @@ fn a_pdf_compatible_ai_file_places_linked_like_a_pdf() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
     let (images, _) = pdf_contents(&decode(&s.execute("document.serialize", &json!({"format": "pdf"})).unwrap()));
     assert_eq!(images, 0);
+}
+
+#[test]
+fn place_replace_keeps_the_transform_between_a_cropped_document_and_a_raster() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+    let dir = Folder::new("place-replace-cropped-document");
+    let ai = dir.file("cropped.ai");
+    let raster = dir.file("replacement.png");
+    let first_page = PdfPage::new(100.0, 50.0, "1 0 0 rg 0 0 100 50 re f");
+    let mut second_page = PdfPage::new(150.0, 110.0, "0 0 1 rg 20 30 80 40 re f");
+    second_page.crop = Some([20.0, 30.0, 100.0, 70.0]);
+    write(&ai, &pdf(&[first_page, second_page], None));
+    write(&raster, &cmd::fileio::ppi::with_png_resolution(&png(60, 30, RED), (144.0, 144.0)));
+
+    let siblings =
+        |s: &Session| -> Vec<NodeId> { s.doc().unwrap().doc.layers.last().unwrap().children().unwrap().iter().map(|node| node.id).collect() };
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-4;
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
+    let v = s.execute("file.place", &json!({"path": ai, "page": 2, "crop": "crop", "at": [180, 120]})).unwrap();
+    let original_id = NodeId(v["ids"][0].as_u64().unwrap());
+    s.execute("object.scale", &json!({"sx": 160, "sy": 75, "origin": [180, 120]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "origin": [180, 120]})).unwrap();
+    let original = placed(&s, original_id);
+    assert_eq!((original.page(), original.page_box.id(), original.width, original.height), (2, "crop", 80.0, 40.0));
+    let original_centre = original.xf * original.natural().center();
+    assert!(close(original_centre.x, 180.0) && close(original_centre.y, 120.0), "{original_centre:?}");
+    let [a, b, c, d, ..] = original.xf.as_coeffs();
+    assert!(close(a.hypot(b), 1.6) && close(c.hypot(d), 0.75) && close(b.atan2(a).to_degrees(), -30.0), "{:?}", original.xf);
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 10, "height": 10})).unwrap();
+    let [below, middle, above] = siblings(&s).try_into().expect("three sibling objects");
+    assert_eq!(middle, original_id);
+    s.execute("select.set", &json!({"ids": [original_id.0]})).unwrap();
+    let undo_steps = s.doc().unwrap().history.undo.len();
+
+    let v = s.execute("file.place", &json!({"path": raster, "replace": true})).unwrap();
+    let new_id = NodeId(v["ids"][0].as_u64().unwrap());
+    let new = image(&s, new_id);
+    assert_eq!((new.width, new.height), (60, 30));
+    // 144 ppi → half a point per pixel, within the PNG resolution field's rounding.
+    let [ra, rb, rc, rd, ..] = new.xf.as_coeffs();
+    assert!(close(ra, a / 2.0) && close(rb, b / 2.0) && close(rc, c / 2.0) && close(rd, d / 2.0), "{:?}", new.xf);
+    let centre = new.xf * Point::new(30.0, 15.0);
+    assert!(close(centre.x, original_centre.x) && close(centre.y, original_centre.y), "{centre:?} vs {original_centre:?}");
+    assert_eq!(siblings(&s), [below, new_id, above]);
+    assert_eq!(s.doc().unwrap().selection.objects, [new_id]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo_steps + 1);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(siblings(&s), [below, original_id, above]);
+    assert_eq!(s.doc().unwrap().selection.objects, [original_id]);
+    assert_eq!(placed(&s, original_id), original);
+
+    // Raster to placed document already keeps the physical transform, including the raster's DPI.
+    let mut s = session();
+    s.execute("file.place", &json!({"path": raster, "at": [180, 120]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 160, "sy": 75, "origin": [180, 120]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30, "origin": [180, 120]})).unwrap();
+    let v = s.execute("file.place", &json!({"path": ai, "page": 2, "crop": "crop", "replace": true})).unwrap();
+    let control = placed(&s, NodeId(v["ids"][0].as_u64().unwrap()));
+    assert_eq!((control.page(), control.page_box.id(), control.width, control.height), (2, "crop", 80.0, 40.0));
+    let [ca, cb, cc, cd, ..] = control.xf.as_coeffs();
+    assert!(close(ca, a) && close(cb, b) && close(cc, c) && close(cd, d), "{:?}", control.xf);
+    let centre = control.xf * control.natural().center();
+    assert!(close(centre.x, 180.0) && close(centre.y, 120.0), "{centre:?}");
 }
 
 /// An EPS file written by hand at `path`: a 100×50 bounding box holding a 40×20 rectangle of `rgb`
