@@ -2,9 +2,9 @@
 //! orders, removed objects, one undo step, and bad params refused without a change.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{NodeId, NodeKind, TextObject, TextRun};
 
-use super::{COMMAND as C, Options, number_spans, placeholder_spans, sequence};
+use super::{COMMAND as C, Options, apply, edits, number_spans, placeholder_spans, sequence, text_passes};
 use crate::Session;
 
 fn session() -> Session {
@@ -91,6 +91,51 @@ fn threaded_type_is_refused() {
     let n = steps(&s);
     assert!(s.execute(C, &json!({"ids": [a, b]})).is_err());
     assert_eq!((plain(&s, NodeId(a)), steps(&s)), ("1 2 3".to_string(), n));
+}
+
+/// Replacing numbers or placeholders skips threaded type that holds none, as it skips other type.
+#[test]
+fn threaded_type_with_nothing_to_replace_is_skipped() {
+    let mut s = session();
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a b c", "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let seat = text_at(&mut s, 40.0, 300.0, "Seat 0");
+    let scans = super::threads::thread_scans();
+    let builds = super::threads::story_builds();
+    let out = s.execute(C, &json!({"ids": [a, b, seat.0], "replace": "numbers", "start": 4})).unwrap();
+    assert_eq!(super::threads::thread_scans() - scans, 1, "one thread index");
+    assert_eq!(super::threads::story_builds() - builds, 1, "selected frames of one story share its match check");
+    assert_eq!(out["count"], json!(1));
+    assert_eq!((plain(&s, NodeId(a)), plain(&s, seat)), ("a b c".to_string(), "Seat 4".to_string()));
+    let n = steps(&s);
+    let scans = super::threads::thread_scans();
+    let builds = super::threads::story_builds();
+    assert!(s.execute(C, &json!({"ids": [a, b], "replace": "placeholder"})).is_ok(), "no placeholder in the story");
+    assert_eq!(super::threads::thread_scans() - scans, 1, "one thread index");
+    assert_eq!(super::threads::story_builds() - builds, 1, "selected frames of one story share its match check");
+    assert!(s.execute(C, &json!({"ids": [a, b]})).is_err(), "the whole text of threaded type is still refused");
+    assert_eq!(steps(&s), n);
+}
+
+/// A placeholder in a threaded story is refused even when no one frame holds all of it.
+#[test]
+fn threaded_type_whose_story_holds_a_placeholder_is_refused() {
+    let mut s = session();
+    let words = format!("{} {{%n}}", "word ".repeat(40));
+    let a = s.execute("text.create", &json!({"x": 10, "y": 10, "text": words, "area": {"width": 60, "height": 30}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 300, "height": 300})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let first = plain(&s, NodeId(a));
+    let second = plain(&s, NodeId(b));
+    assert!(!first.contains("{%n}"), "the selected frame alone has no placeholder");
+    assert!((first + &second).contains("{%n}"), "the story contains the placeholder in thread order");
+    let n = steps(&s);
+    assert!(s.execute(C, &json!({"ids": [a], "replace": "placeholder"})).is_err());
+    assert_eq!(steps(&s), n);
 }
 
 #[test]
@@ -334,4 +379,66 @@ fn a_run_that_changes_nothing_makes_no_step_and_bad_params_fail() {
         assert!(s.execute(C, &p).is_err(), "{p} fails");
     }
     assert_eq!((plain(&s, a), steps(&s)), ("1".to_string(), n));
+}
+
+#[test]
+fn a_long_text_is_numbered_in_a_few_passes() {
+    let mut s = session();
+    let a = text_at(&mut s, 40.0, 100.0, &"9 ".repeat(2_000));
+    let before = text_passes();
+    s.execute(C, &json!({"ids": [a.0], "replace": "numbers", "start": 1})).unwrap();
+    let passes = text_passes() - before;
+    assert_eq!(plain(&s, a), "1 ".repeat(2_000));
+    assert!(passes <= 4, "2,000 numbers in one object took {passes} passes over its text");
+}
+
+/// `t` with `changes` made one at a time, as the command made them before it made them in one pass.
+fn one_at_a_time(t: &TextObject, changes: &[(usize, usize, String)]) -> TextObject {
+    let mut t = t.clone();
+    for (a, b, n) in changes {
+        t.splice_paras(*a, *b, n);
+        vectorcraft_text::edit::replace_range(&mut t.runs, *a, *b, n);
+        t.ruby_after_replace(*a, *b, n.len());
+    }
+    t
+}
+
+#[test]
+fn numbers_made_in_one_pass_keep_the_styles_and_ruby_of_one_at_a_time() {
+    let mut s = session();
+    let id = text_at(&mut s, 40.0, 100.0, "x");
+    let NodeKind::Text(base) = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+    let base = base.clone();
+    let style = |size: f64, glyph: Option<char>| {
+        let mut st = base.first_style();
+        st.size = size;
+        st.glyph_alternate = glyph.map(|ch| serde_json::from_value(json!({"ch": ch.to_string(), "gid": 7, "font": "F"})).unwrap());
+        st
+    };
+    let ruby = |start: usize, end: usize| serde_json::from_value(json!({"start": start, "end": end, "text": "r"})).unwrap();
+    // Runs that split numbers, start at them and end inside them, with glyph choices and ruby
+    // over, across and between the numbers.
+    type Case<'a> = (Vec<(&'a str, f64, Option<char>)>, Vec<(usize, usize)>);
+    let cases: Vec<Case> = vec![
+        (vec![("a12 b", 10.0, None), ("34 c5", 12.0, Some('3')), ("6 -7.8 9", 14.0, None)], vec![(1, 3), (0, 6), (7, 12), (12, 14), (16, 18)]),
+        (vec![("1", 10.0, Some('1')), ("2", 11.0, Some('2')), (" x ", 12.0, None), ("333", 13.0, None)], vec![(0, 2), (2, 4), (5, 8)]),
+        (vec![("no 1, 2 or 3", 10.0, None), ("", 11.0, None), ("44", 12.0, Some('4'))], vec![(3, 4), (4, 9), (13, 14)]),
+        (vec![("a", 10.0, Some('a')), ("a", 10.0, Some('a')), (" 12 34", 10.0, None)], vec![(3, 5), (6, 8)]),
+    ];
+    for (runs, spans) in cases {
+        let mut t = base.clone();
+        t.runs = runs.iter().map(|(text, size, glyph)| TextRun { text: text.to_string(), style: style(*size, *glyph), inline: None }).collect();
+        let text = t.plain_text();
+        // Without ruby the runs are rebuilt in one pass; with it each change is made in turn.
+        for with_ruby in [false, true] {
+            t.ruby = if with_ruby { spans.iter().map(|(a, b)| ruby(*a, *b)).collect() } else { Vec::new() };
+            for number in ["0", "123456", "5", "123"] {
+                let changes = edits(&text, number_spans(&text), number);
+                let mut fast = t.clone();
+                apply(&mut fast, &changes);
+                let slow = one_at_a_time(&t, &changes);
+                assert_eq!((&fast.runs, &fast.ruby, &fast.paras), (&slow.runs, &slow.ruby, &slow.paras), "{text:?} numbered {number}");
+            }
+        }
+    }
 }

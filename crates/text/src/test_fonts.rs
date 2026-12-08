@@ -29,6 +29,20 @@ pub(crate) fn keeps_shape_plans() -> bool {
 std::thread_local! {
     /// How many layouts this thread has started ([`layouts_on_this_thread`]).
     static LAYOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static INK_OUTLINES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DECORATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn count_ink_outline() {
+    INK_OUTLINES.with(|n| n.set(n.get() + 1));
+}
+
+pub(crate) fn count_decorations() {
+    DECORATIONS.with(|n| n.set(n.get() + 1));
+}
+
+pub fn ink_work_on_this_thread() -> (u64, u64) {
+    (INK_OUTLINES.with(std::cell::Cell::get), DECORATIONS.with(std::cell::Cell::get))
 }
 
 pub(crate) fn count_layout() {
@@ -2425,6 +2439,25 @@ pub fn colr_font(v1: bool) -> Option<Vec<u8>> {
         Colr::new(1, Some(vec![BaseGlyph::new(base, 0, 2)]), Some(vec![Layer::new(o, 0), Layer::new(i, 0xFFFF)]), 2)
     };
     colr_font_with(colr_family(v1), &colr)
+}
+
+/// The family of [`colr_clipped_font`].
+pub const COLR_CLIPPED_FAMILY: &str = "Colrtest Clipped";
+
+/// [`colr_font`] (v1) as family [`COLR_CLIPPED_FAMILY`], with [`COLOUR_CHAR`] as `O` in red inside
+/// a clip box that ends at x = 300 font units, so the box cuts the `O` in two. `None` when it
+/// can't be built.
+pub fn colr_clipped_font() -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Clip, ClipBox, ClipList, Colr, Paint};
+    use write_fonts::types::{FWord, GlyphId16};
+    let [base, o] = source_sans_gids([COLOUR_CHAR, 'O'])?;
+    let (base, o) = (GlyphId16::new(base), GlyphId16::new(o));
+    let mut colr = Colr::new(0, None, None, 0);
+    let glyphs = vec![BaseGlyphPaint::new(base, Paint::glyph(Paint::solid(0, F2Dot14::from_f32(1.0)), o))];
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, glyphs)).into();
+    let clip = ClipBox::format_1(FWord::new(-50), FWord::new(-250), FWord::new(300), FWord::new(800));
+    colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(base, base, clip)])).into();
+    colr_font_with(COLR_CLIPPED_FAMILY, &colr)
 }
 
 /// The bundled Source Sans 3 Regular as `family` with `colr` and [`colr_font`]'s palette.

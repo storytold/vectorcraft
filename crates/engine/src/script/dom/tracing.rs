@@ -128,6 +128,10 @@ pub(super) struct State {
     prev: RefCell<HashMap<(u64, u64), u64>>,
     sources: RefCell<HashMap<(u64, u64), NodeId>>,
     descendants: RefCell<HashMap<(u64, u64), HashSet<NodeId>>>,
+    /// For each document uid, stores the last noted revert count ([`crate::DocState::reverts`])
+    /// and the lowest id the run could allocate after the first note or the latest revert
+    /// ([`note_document`]).
+    marks: RefCell<HashMap<u64, (u64, u64)>>,
     retraces: Cell<usize>,
 }
 
@@ -199,13 +203,51 @@ pub(super) fn remember_source(h: &Host, uid: u64, group: &Node) {
     }
     h.dom.tracing.descendants.borrow_mut().entry((uid, group.id.0)).or_insert_with(|| {
         let mut ids = HashSet::new();
-        group.walk(&mut |n| {
-            if n.id != group.id {
-                ids.insert(n.id);
-            }
-        });
+        // Only children are recorded: an opacity mask is refused whatever its art, so the art of
+        // one held now must not become an object the trace made if the mask is later undone.
+        let mut todo: Vec<&Node> = group.children().into_iter().flatten().map(|c| &**c).collect();
+        while let Some(n) = todo.pop() {
+            ids.insert(n.id);
+            todo.extend(n.children().into_iter().flatten().map(|c| &**c));
+        }
         ids
     });
+}
+
+/// The objects `n` holds: its children and the art of its opacity mask.
+fn members(n: &Node) -> impl Iterator<Item = &Node> {
+    n.children().into_iter().flatten().map(|c| &**c).chain(n.extras().mask.as_deref().map(|m| &*m.art))
+}
+
+/// Before each command a script runs: notes the active document ([`note_document`]).
+pub(super) fn before_command(h: &Host) {
+    let s = h.session.borrow();
+    if let Some(st) = s.active() {
+        note_document(h, st);
+    }
+}
+
+/// Records the next object id when the run first notes the document `st`. A revert resets
+/// the mark to the reloaded document's next object id and keeps the descendant snapshots.
+/// Loaded objects have ids below the mark; objects the run makes afterward have ids at or above it.
+fn note_document(h: &Host, st: &crate::DocState) {
+    let mut marks = h.dom.tracing.marks.borrow_mut();
+    match marks.get_mut(&st.uid) {
+        Some((reverts, _)) if *reverts == st.reverts => {}
+        Some((reverts, mark)) => {
+            *reverts = st.reverts;
+            *mark = st.doc.peek_next_id();
+        }
+        None => {
+            marks.insert(st.uid, (st.reverts, st.doc.peek_next_id()));
+        }
+    }
+}
+
+/// Returns the lowest id the run could allocate in document `uid` after its first note or latest
+/// revert ([`note_document`]).
+fn mark(h: &Host, uid: u64) -> Option<u64> {
+    h.dom.tracing.marks.borrow().get(&uid).map(|(_, mark)| *mark)
 }
 
 pub(super) fn same_source(h: &Host, uid: u64, original: NodeId, group: &Node) -> bool {
@@ -322,30 +364,46 @@ fn replace(h: &Host, item: Item, id: &str, params: &Value, key: &str) -> Result<
 }
 
 /// Throws `refusal` when the Image Trace object of `item` holds an object its trace did not make,
+/// or has an opacity mask on it or on one of its objects other than the source image, whatever its art,
 /// and "Cannot edit page item" when it holds a locked object other than its source image, which
 /// the replacement would discard. The objects looked at are charged to the run either way.
 fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
-    let (visited, result) = read_group(h, item, |_, group| {
+    let (visited, result) = read_group(h, item, |st, group| {
+        note_document(h, st);
         remember_source(h, item.doc.uid, group);
-        // The objects the trace made, as the tracing records them; a tracing saved without that
-        // record is checked against the objects it held when this run first saw it.
+        // A tracing with a record is checked against the objects its trace made. A tracing without
+        // a record is checked against its first descendant snapshot, which survives reverts.
+        // If the group id is below the document's mark, members at or above the mark are also added.
+        // A revert resets the mark to the reloaded document's next object id.
         let made = group.trace_made();
         let descendants = h.dom.tracing.descendants.borrow();
         let ids = match made {
             Some(_) => None,
-            None => Some(descendants.get(&(item.doc.uid, item.id.0)).ok_or_else(stale)?),
+            None => descendants.get(&(item.doc.uid, item.id.0)),
+        };
+        let newer = match made {
+            Some(_) => None,
+            None => mark(h, item.doc.uid).filter(|m| group.id.0 < *m),
         };
         let source = group.children().and_then(|c| c.first()).map(|n| n.id);
         let mut visited = 0u64;
         let mut locked = None;
-        let mut todo: Vec<&Arc<Node>> = group.children().map(|c| c.iter().collect()).unwrap_or_default();
+        // An opacity mask on the tracing or on an object other than the source image is added
+        // artwork whatever the ids of its art: a mask made from traced objects keeps their ids.
+        if group.extras().mask.is_some() {
+            return Ok((visited, Err(HostError::Error(refusal.into()))));
+        }
+        // The tracing's own opacity mask goes with it too; the source image is kept whole.
+        let mut todo: Vec<&Node> = members(group).collect();
         while let Some(n) = todo.pop() {
             visited += 1;
-            let added = match (&made, ids) {
-                (Some(m), _) => !m.contains(n.id),
-                (None, Some(ids)) => !ids.contains(&n.id),
-                (None, None) => false,
-            };
+            let added = (Some(n.id) != source && n.extras().mask.is_some())
+                || match (&made, ids) {
+                    (Some(m), _) => !m.contains(n.id),
+                    (None, Some(ids)) => !ids.contains(&n.id),
+                    (None, None) => false,
+                }
+                || newer.is_some_and(|m| n.id.0 >= m);
             // Added artwork is reported before a locked object, whichever comes first.
             if added {
                 return Ok((visited, Err(HostError::Error(refusal.into()))));
@@ -353,7 +411,9 @@ fn refuse_added(h: &Host, item: Item, refusal: &str) -> Result<(), HostError> {
             if n.locked && Some(n.id) != source && locked.is_none() {
                 locked = Some(n.id);
             }
-            todo.extend(n.children().into_iter().flatten());
+            if Some(n.id) != source {
+                todo.extend(members(n));
+            }
         }
         Ok((visited, locked.map_or(Ok(()), |id| Err(HostError::Error(format!("Cannot edit page item {}", id.0))))))
     })?;
@@ -838,7 +898,11 @@ fn options_load(h: &Host, a: &[Data]) -> Answer {
     let wanted = vectorcraft_trace::preset(name).or_else(|| h.session.borrow().trace_preset(name).map(|q| q.params.clone()));
     let wanted = wanted.ok_or_else(|| HostError::Error("TracingOptions.loadFromPreset: no built-in or saved preset has that name".into()))?;
     let same = serde_json::to_value(&wanted).ok().as_ref().and_then(Value::as_object) == Some(&params);
-    if !(same && preset.eq_ignore_ascii_case(name)) {
+    // A built-in preset answers to its name with or without brackets (`[Default]`).
+    let key = |n: &str| {
+        if vectorcraft_trace::preset(n).is_some() { n.trim().trim_start_matches('[').trim_end_matches(']').to_string() } else { n.to_string() }
+    };
+    if !(same && key(&preset).eq_ignore_ascii_case(&key(name))) {
         let mut p = Map::new();
         p.insert("preset".into(), json!(name));
         retrace(h, item, p)?;

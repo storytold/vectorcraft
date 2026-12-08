@@ -135,6 +135,8 @@
 @msg	{name}: `answers` has no answer left for this dialog	{name}: `answers` tidak memiliki jawaban tersisa untuk dialog ini
 @msg	`answers` must be a list of answers	`answers` harus berupa daftar jawaban
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` berisi lebih dari {MAX_ANSWERS} jawaban
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} peristiwa palet skrip sudah menunggu; yang ini tidak disimpan
+@msg	The list's items changed before the choice was taken	Item daftar berubah sebelum pilihan diterima
 @msg	`answers` is larger than 1 MiB	`answers` lebih besar dari 1 MiB
 @msg	must be an object with `kind` and `value`	harus berupa objek dengan `kind` dan `value`
 @msg	must have exactly `kind` and `value`	harus memiliki tepat `kind` dan `value`
@@ -1087,6 +1089,9 @@
 	As Multiple Assets	Sebagai beberapa aset
 	Plug-ins	Plug-in
 	No filter plug-ins installed	Tidak ada plug-in filter yang terinstal
+	No panel plug-ins installed	Tidak ada plug-in panel yang terinstal
+	This plug-in is no longer installed.	Plug-in ini tidak lagi terinstal.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	File lebih besar dari 4 MiB, batas terbesar yang diterima panel plug-in.
 	Install Plug-in…	Instal plug-in…
 	Open this setting's help page	Buka halaman bantuan pengaturan ini
 	Reload Plug-ins	Muat ulang plug-in
@@ -4671,6 +4676,8 @@ theme	Appearance	Tampilan
 	Install Plug-in	Pasang plug-in
 	List Plug-ins	Daftarkan plug-in
 	Plug-in Info	Info plug-in
+	Plug-in Panel	Panel plug-in
+	Plug-in Panel Event	Peristiwa panel plug-in
 	Remove Plug-in	Hapus plug-in
 	Run Plug-in	Jalankan plug-in
 	Smooth	Haluskan

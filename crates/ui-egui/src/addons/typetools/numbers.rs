@@ -19,7 +19,7 @@ const SEEDS: u64 = 1_000_000;
 const MAX_VALUE: f64 = 1e12;
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The command's parameters from the dialog's fields.
 pub(crate) fn params(fields: &DialogFields) -> Value {
@@ -84,7 +84,9 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             Param::section(tl!("Zeros")),
             Param::new("leadingZeros", tl!("Leading Zeros"), ParamKind::bool(true)),
             Param::new("fixedDigits", tl!("Fixed Number of Digits"), ParamKind::bool(false)).enabled_when("leadingZeros", FieldValue::Bool(true)),
-            Param::new("digits", tl!("Digits:"), ParamKind::int(Some(1), Some(30), 3)).enabled_when("fixedDigits", FieldValue::Bool(true)),
+            Param::new("digits", tl!("Digits:"), ParamKind::int(Some(1), Some(30), 3))
+                .enabled_when("fixedDigits", FieldValue::Bool(true))
+                .and_enabled_when_in("leadingZeros", [FieldValue::Bool(true)]),
             Param::new("trailingZeros", tl!("Trailing Zeros"), ParamKind::bool(false)),
             Param::new("order", tl!("Order:"), radio(&ORDERS)).enabled_when("shuffle", FieldValue::Bool(false)),
             Param::new("replace", tl!("Replace:"), radio(&REPLACES)),

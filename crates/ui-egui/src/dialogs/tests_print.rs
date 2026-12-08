@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use craft::print::ui::Printer;
+use egui::accesskit::Role;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
@@ -90,10 +91,11 @@ pub(super) fn confirm(app: &mut VectorcraftApp) {
 }
 
 /// One control request, answered as the control channel answers it: at once, or, for synthetic input (`ui.text`,
-/// `ui.key`), once the frames after it have processed the input.
+/// `ui.key`), once the frames after it have processed the input, or, for a confirm of Print's held OK, once the app
+/// answered it.
 pub(super) fn call_raw(app: &mut VectorcraftApp, method: &str, params: Value) -> Value {
     let ctx = ctx(app);
-    let (req, _reply) = craft::automation::ControlRequest::new(method, params);
+    let (req, answer) = craft::automation::ControlRequest::new(method, params);
     let reply = match crate::control::handle(app, &ctx, &req) {
         craft::automation::Reply::Done(reply) => reply,
         craft::automation::Reply::AfterInput => {
@@ -102,7 +104,8 @@ pub(super) fn call_raw(app: &mut VectorcraftApp, method: &str, params: Value) ->
             }
             json!({"ok": true, "result": null})
         }
-        _ => panic!("{method} is answered at once or after its input"),
+        held @ craft::automation::Reply::AfterHeldOk { .. } => crate::testing::settled_reply(app, &ctx, req, &answer, held),
+        _ => panic!("{method} is answered at once, after its input or after the app's answer"),
     };
     pump(app);
     reply
@@ -141,6 +144,65 @@ pub(super) fn press_control(app: &mut VectorcraftApp, control: Value) {
 
 fn pages(pdf: &[u8]) -> usize {
     vectorcraft_pdf::info(pdf, None).unwrap().pages.len()
+}
+
+/// The texts the whole window paints, with where each is drawn, once the open dialog has faded in (each frame is a
+/// quarter second on).
+fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
+    let ctx = ctx(app);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let mut texts = vec![];
+    for k in 0..4 {
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
+        let out = crate::testing::app_frame(app, &ctx, raw);
+        texts = crate::tests_labels::text_shapes(&out)
+            .into_iter()
+            .map(|(t, transform)| (t.galley.text().to_string(), transform * t.galley.rect.translate(t.pos.to_vec2())))
+            .collect();
+    }
+    texts
+}
+
+#[test]
+fn the_print_dialog_is_titled_print_and_the_preset_editor_keeps_its_title() {
+    let (mut printing, _) = app();
+    printing.run("file.print", json!({})).unwrap();
+    let texts = window_texts(&mut printing);
+    let painted = |texts: &[(String, egui::Rect)], text: &str| texts.iter().filter(|(t, _)| t == text).map(|(_, r)| *r).collect::<Vec<_>>();
+    assert!(painted(&texts, "Print Settings").is_empty(), "the Print dialog is not titled Print Settings: {texts:?}");
+    let preset_row = painted(&texts, "Print Preset");
+    let preset_row = preset_row.first().expect("the Print Preset row is shown");
+    // The title sits above the dialog's first row; the Print button sits below it.
+    assert!(painted(&texts, "Print").iter().any(|title| title.bottom() <= preset_row.top()), "the dialog is titled Print: {texts:?}");
+
+    // The preset editor keeps the framework's title.
+    let (mut editing, _) = app();
+    editing.run("ui.printPresetDialog", json!({"preset": vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET})).unwrap();
+    let texts = window_texts(&mut editing);
+    assert!(!painted(&texts, "Print Settings").is_empty(), "the preset editor is titled Print Settings: {texts:?}");
+}
+
+#[test]
+fn print_lengths_show_and_take_the_documents_general_unit() {
+    let (mut app, _) = app();
+    app.run("document.setUnits", json!({"units": "mm"})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    // A4's width, and 10 mm, both stored in points.
+    set(&mut app, "width", json!(595.2756));
+    set(&mut app, "placement.x", json!(28.346457));
+    let texts = window_texts(&mut app);
+    let shows = |text: &str| texts.iter().any(|(t, _)| t == text);
+    assert!(shows("210 mm"), "Width shows in millimeters: {texts:?}");
+    assert!(shows("10 mm"), "the placement X shows in millimeters: {texts:?}");
+    assert!(!shows("595.28 pt"), "Width is not shown in points: {texts:?}");
+    // A number typed into Width is read in millimeters and stored in points.
+    press_control(&mut app, json!({"name": "Width", "index": 0}));
+    call(&mut app, "ui.text", json!({"text": "100"}));
+    call(&mut app, "ui.key", json!({"key": "Tab"}));
+    let width = fields(&app)["width"].as_f64().unwrap();
+    assert!((width - 100.0 * 72.0 / 25.4).abs() < 1e-6, "100 mm is stored as {width} pt");
 }
 
 #[test]
@@ -651,6 +713,133 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
 }
 
 #[test]
+fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
+    let out = "ColorModel/Color Mode: Gray *RGB\n\
+        PageSize/Media Size: *Letter A4 Legal na_index-4x6_4x6in iso_a5_148x210mm B5 ISOB4 Custom.WIDTHxHEIGHT Unknown Letter\r\n\
+        media/Media: om_cr80_54x85.6mm tiny_1x1mm\n\
+        InputSlot/Source: *Auto Tray1\n";
+    let papers = crate::print::lpoptions_papers(out);
+    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
+    // The custom size, the keyword of unknown size, the repeated Letter and a size below 72 pt are left out.
+    assert_eq!(
+        got,
+        [
+            ("Letter", 612, 792),
+            ("A4", 595, 842),
+            ("Legal", 612, 1008),
+            ("na_index-4x6_4x6in", 288, 432),
+            ("iso_a5_148x210mm", 420, 595),
+            // CUPS names the JIS B sizes B4 and B5, and the ISO ones ISOB4 and ISOB5.
+            ("B5", 516, 729),
+            ("ISOB4", 709, 1001),
+            ("om_cr80_54x85.6mm", 153, 243)
+        ]
+    );
+    assert!(crate::print::lpoptions_papers("PageSize: \nbroken\nInputSlot: *A4\n").is_empty());
+}
+
+#[test]
+fn a_queue_without_any_ppd_lists_the_media_its_ipp_attributes_report() {
+    let out = "\"get-printer-attributes.test\":\n\
+        \x20       media-default (keyword) = na_letter_8.5x11in\n\
+        \x20       media-supported (1setOf keyword) = na_letter_8.5x11in,iso_a4_210x297mm,custom_min_1x1in,oe_photo-l_3.5x5in,na_letter_8.5x11in\r\n\
+        \x20       media-ready (1setOf keyword) = iso_a5_148x210mm\n";
+    let papers = crate::print::ipp_papers(out);
+    let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
+    // Only media-supported counts; the custom range and the repeated Letter are left out.
+    assert_eq!(got, [("na_letter_8.5x11in", 612, 792), ("iso_a4_210x297mm", 595, 842), ("oe_photo-l_3.5x5in", 252, 360)]);
+    assert!(crate::print::ipp_papers("media-supported (1setOf keyword) = \n").is_empty());
+}
+
+#[test]
+fn the_ipp_lookup_asks_the_scheduler_cups_uses_for_the_queue() {
+    use crate::print::ipp_queue_uri;
+    assert_eq!(ipp_queue_uri(None, None, "Office+Color").as_deref(), Some("ipp://localhost/printers/Office%2BColor"));
+    assert_eq!(ipp_queue_uri(Some(" "), None, "Lab").as_deref(), Some("ipp://localhost/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("print.example.com:631/version=1.1"), None, "Lab").as_deref(), Some("ipp://print.example.com:631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("/run/cups/cups.sock"), None, "Lab"), None, "a domain socket has no URI");
+    assert_eq!(ipp_queue_uri(None, None, ""), None);
+}
+
+#[test]
+fn the_ipp_lookup_uses_ipp_port_for_a_server_without_a_port() {
+    use crate::print::{ipp_port, ipp_queue_uri};
+    assert_eq!(ipp_queue_uri(Some("print.example.com"), Some(8631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
+    assert_eq!(
+        ipp_queue_uri(None, Some(8631), "Lab").as_deref(),
+        Some("ipp://localhost/printers/Lab"),
+        "with no server named, CUPS uses its domain socket, not IPP_PORT"
+    );
+    assert_eq!(
+        ipp_queue_uri(Some("print.example.com:631"), Some(8631), "Lab").as_deref(),
+        Some("ipp://print.example.com:631/printers/Lab"),
+        "a port in the server name wins"
+    );
+    assert_eq!(ipp_queue_uri(Some("[::1]"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("[::1]:632"), Some(8631), "Lab").as_deref(), Some("ipp://[::1]:632/printers/Lab"));
+    assert_eq!(ipp_port(Some("8631")), Some(8631));
+    for invalid in [None, Some(""), Some("0"), Some("70000"), Some("ipp")] {
+        assert_eq!(ipp_port(invalid), None, "{invalid:?}");
+    }
+    assert_eq!(ipp_queue_uri(Some("print.example.com"), ipp_port(Some("x")), "Lab").as_deref(), Some("ipp://print.example.com/printers/Lab"));
+}
+
+#[test]
+fn a_bare_ipv6_server_gets_brackets_in_the_queue_uri() {
+    use crate::print::ipp_queue_uri;
+    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), None, "Lab").as_deref(), Some("ipp://[2001:db8::beef]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("2001:db8::beef"), Some(8631), "Lab").as_deref(), Some("ipp://[2001:db8::beef]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe/version=1.1"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), None, "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fd00::cafe:8631"), Some(631), "Lab").as_deref(), Some("ipp://[fd00::cafe]:8631/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("fe80::abcd%eth0"), None, "Lab").as_deref(), Some("ipp://[fe80::abcd%25eth0]/printers/Lab"));
+    assert_eq!(ipp_queue_uri(Some("print.example.com:8631"), Some(631), "Lab").as_deref(), Some("ipp://print.example.com:8631/printers/Lab"));
+}
+
+#[test]
+fn ipp_port_completes_a_server_named_without_a_port() {
+    use crate::print::server_with_ipp_port;
+    assert_eq!(server_with_ipp_port("localhost", Some(8631)), "localhost:8631");
+    assert_eq!(server_with_ipp_port("localhost/version=1.1", Some(8631)), "localhost:8631/version=1.1");
+    assert_eq!(server_with_ipp_port("fd00::cafe", Some(8631)), "[fd00::cafe]:8631");
+    assert_eq!(server_with_ipp_port("2001:db8::1", Some(8631)), "2001:db8::1", "CUPS reads a last group of digits as the port");
+    assert_eq!(server_with_ipp_port("[::1]", Some(8631)), "[::1]:8631");
+    assert_eq!(server_with_ipp_port("localhost:631", Some(8631)), "localhost:631", "a port in the server name wins");
+    assert_eq!(server_with_ipp_port("[::1]:631", Some(8631)), "[::1]:631");
+    assert_eq!(server_with_ipp_port("/run/cups/cups.sock", Some(8631)), "/run/cups/cups.sock", "a domain socket has no port");
+    assert_eq!(server_with_ipp_port("localhost", None), "localhost");
+}
+
+/// What the paper-keyword service was asked to print on: each job's paper.
+type SentPapers = Rc<RefCell<Vec<Option<String>>>>;
+
+/// One printer, Card, whose driver lists US Letter and a CR80 card, and which keeps each job's paper keyword.
+struct KeywordPrint(SentPapers, bool);
+
+impl PrintService for KeywordPrint {
+    fn applies_paper(&self) -> bool {
+        self.1
+    }
+
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Card").is_default(true), Printer::new("Slow")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        self.0.borrow_mut().push(job.paper.map(str::to_string));
+        Ok("Sent".into())
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        if printer == "Slow" {
+            return Papers::Pending;
+        }
+        let paper = |key: &str, label: &str, width, height| crate::print::Paper { key: key.into(), label: label.into(), width, height };
+        Papers::Ready(vec![paper("Letter", "US Letter", 612.0, 792.0), paper("CR80", "CR80 Card", 153.0, 243.0)])
+    }
+}
+
+#[test]
 fn windows_paper_sizes_that_share_a_name_are_all_listed() {
     // A driver form whose name looks like a size suffix is a size of its own.
     let out = "256\tCustom\t400\t600\r\n256\tCustom\t500\t1181\r\n256\tCustom\t400\t600\r\n256\tCustom 500x1181\t520\t720\r\n\
@@ -685,6 +874,77 @@ impl PrintService for WindowsForms {
 }
 
 #[test]
+fn the_job_asks_the_queue_for_the_driver_paper_chosen() {
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(KeywordPrint(sent.clone(), true))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    for (media, keyword) in [("printer:CR80", Some("CR80")), ("letter", Some("Letter")), ("custom", None)] {
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!(media));
+        pump(&mut app);
+        confirm(&mut app);
+        assert!(!is_open(&app));
+        assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), keyword, "{media}");
+    }
+    assert_eq!(sent.borrow().len(), 3);
+    // Printing to Slow is refused while its paper sizes are still loading.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("letter"));
+    set(&mut app, "printer", json!("Slow"));
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(is_open(&app));
+    assert_eq!(sent.borrow().len(), 3);
+    call(&mut app, "ui.dialog.cancel", json!({}));
+    // Without the dialog, the keyword is given as `paper`, and anything else is refused before printing.
+    app.run("file.print", json!({"printer": "Card", "paper": "iso_a4_210x297mm"})).unwrap();
+    assert_eq!(sent.borrow().last().cloned().flatten().as_deref(), Some("iso_a4_210x297mm"));
+    for bad in [json!("US Letter"), json!(""), json!("a=b"), json!("Letter,Tray1"), json!("Let'ter"), json!("Let\\ter"), json!(4), json!(null)] {
+        assert!(app.run("file.print", json!({"printer": "Card", "paper": bad})).is_err(), "{bad}");
+    }
+    assert!(app.run("file.print", json!({"toFile": true, "paper": "Letter"})).is_err());
+    assert_eq!(sent.borrow().len(), 4, "no refused job was sent");
+}
+
+#[test]
+fn a_job_without_a_paper_keyword_prints_while_the_paper_lookup_is_pending() {
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(KeywordPrint(sent.clone(), false))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "printer", json!("Slow"));
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(*sent.borrow(), [None]);
+}
+
+struct PendingKeywordPrint(Rc<Cell<bool>>, SentPapers);
+
+impl PrintService for PendingKeywordPrint {
+    fn printers(&mut self) -> Vec<Printer> {
+        PendingTwin(self.0.clone()).printers()
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        KeywordPrint(self.1.clone(), true).print(job)
+    }
+
+    fn applies_paper(&self) -> bool {
+        true
+    }
+
+    fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
+        PendingTwin(self.0.clone()).papers(printer, fresh)
+    }
+}
+
+#[test]
 fn distinct_windows_sizes_matching_one_built_in_size_are_selectable() {
     let out = "11\tA5\t582\t827\n11\tA5\t583\t827\n";
     let papers = crate::print::windows_papers(out);
@@ -704,6 +964,41 @@ fn distinct_windows_sizes_matching_one_built_in_size_are_selectable() {
         assert_eq!(f["media"], media);
         assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
     }
+}
+
+#[test]
+fn a_held_print_keeps_the_paper_keyword_when_the_lookup_finishes() {
+    let ready = Rc::new(Cell::new(false));
+    let sent = SentPapers::default();
+    let services = Services { print: Some(Box::new(PendingKeywordPrint(ready.clone(), sent.clone()))), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:CR80"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Twin"));
+    pump(&mut app);
+    let ctx = ctx(&app);
+    let (id, _) = top(&app).expect("the print dialog is open");
+    let _ = app.dialogs().expect("a window host").with(|host| host.confirm_by_id(&ctx, id));
+    ready.set(true);
+    pump(&mut app);
+    pump(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(*sent.borrow(), [Some("CR80".to_string())]);
+}
+
+#[test]
+fn an_explicit_paper_is_refused_when_the_print_path_cannot_apply_it() {
+    let (mut app, jobs) = app();
+    assert!(app.run("file.print", json!({"paper": "Letter"})).is_err());
+    assert!(jobs.borrow().is_empty());
+
+    let sent = SentPapers::default();
+    app.services.print = Some(Box::new(KeywordPrint(sent.clone(), true)));
+    assert!(app.run("file.print", json!({"paper": "Letter", "directPdf": true})).is_err());
+    assert!(sent.borrow().is_empty());
 }
 
 #[test]
@@ -734,6 +1029,70 @@ fn windows_forms_stay_selected_when_queue_enumeration_order_changes() {
             assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(paper.width), Some(paper.height)), "{f}");
         }
     }
+}
+
+/// Single lists one paper named Custom; Double lists Custom at that size and at another.
+struct SharedNameForms;
+
+impl PrintService for SharedNameForms {
+    fn printers(&mut self) -> Vec<Printer> {
+        vec![Printer::new("Single").is_default(true), Printer::new("Double"), Printer::new("Sideways")]
+    }
+
+    fn print(&mut self, job: &PrintJob) -> Result<String, String> {
+        MockPrint(Jobs::default()).print(job)
+    }
+
+    fn papers(&mut self, printer: &str, _fresh: bool) -> Papers {
+        let out = if printer == "Double" {
+            "256\tCustom\t400\t600\n256\tCustom\t500\t700\n1\tLetter\t850\t1100\n1\tLetter\t1100\t850\n"
+        } else if printer == "Sideways" {
+            "1\tLetter\t1100\t850\n"
+        } else {
+            "256\tCustom\t400\t600\n1\tLetter\t850\t1100\n"
+        };
+        Papers::Ready(crate::print::windows_papers(out))
+    }
+}
+
+#[test]
+fn a_windows_paper_stays_chosen_when_another_printer_lists_its_name_at_more_sizes() {
+    let services = Services { print: Some(Box::new(SharedNameForms)), ..Default::default() };
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), services));
+    app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Custom"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom\t400x600", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "printer:Custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(288.0), Some(432.0)), "{f}");
+    // Double's upright Letter is Single's only Letter, which the Size list offers as the built-in Letter.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t850x1100"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Single"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "letter", "{f}");
+    // Sideways lists the same sideways Letter under a different key. It becomes custom at 792 x 612 points.
+    set(&mut app, "printer", json!("Double"));
+    pump(&mut app);
+    set(&mut app, "media", json!("printer:Letter\t1100x850"));
+    pump(&mut app);
+    set(&mut app, "printer", json!("Sideways"));
+    pump(&mut app);
+    let f = fields(&app);
+    assert_eq!(f["media"], "custom", "{f}");
+    assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(792.0), Some(612.0)), "{f}");
 }
 
 #[test]
@@ -1104,6 +1463,56 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
 }
 
+/// What the Advanced section shows, read from the window's access tree after the pump has run: whether
+/// the Resolution field takes input (`None` without the field), and whether the note on the raster
+/// effects resolution shows.
+fn bitmap_rows(app: &mut VectorcraftApp) -> (Option<bool>, bool) {
+    let ctx = ctx(app);
+    ctx.enable_accesskit();
+    pump(app);
+    let out = crate::testing::app_frame(app, &ctx, Default::default());
+    let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+    let field = nodes
+        .iter()
+        .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Resolution")) && matches!(n.role(), Role::TextInput | Role::SpinButton))
+        .map(|(_, n)| !n.is_disabled());
+    // A label's text is its node's value.
+    let note = nodes.iter().any(|(_, n)| n.label().or(n.value()).is_some_and(|t| t.starts_with("Each page prints as one image")));
+    (field, note)
+}
+
+/// Advanced › Resolution sets the resolution Print as Bitmap prints at: a field dimmed until Print as
+/// Bitmap is on for composite output, with the note on the raster effects resolution only while it is
+/// 0, printed and kept with the document by Print.
+#[test]
+fn the_advanced_section_sets_the_print_as_bitmap_resolution() {
+    let (mut app, jobs) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    press(&mut app, "Advanced");
+    assert_eq!(bitmap_rows(&mut app), (Some(false), true), "dimmed with Print as Bitmap off");
+    set(&mut app, "advanced.printAsBitmap", json!(true));
+    assert_eq!(bitmap_rows(&mut app), (Some(true), true));
+    set(&mut app, "output.mode", json!("separations"));
+    assert_eq!(bitmap_rows(&mut app).0, Some(false), "dimmed for separations");
+    set(&mut app, "output.mode", json!("composite"));
+    pump(&mut app);
+    set(&mut app, "advanced.bitmapResolution", json!(144));
+    assert_eq!(bitmap_rows(&mut app), (Some(true), false), "the note shows only at 0");
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog");
+    let back = vectorcraft_pdf::import(&jobs.borrow()[0].2).unwrap();
+    let mut sizes = vec![];
+    back.walk(|n| {
+        if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+            sizes.push((im.width, im.height));
+        }
+    });
+    assert_eq!(sizes, [(240, 180)], "the artboard with art, 120 × 90 pt at 144 ppi");
+    let saved = app.session.active().unwrap().doc.print_setup.as_ref().unwrap();
+    assert_eq!(saved["advanced"]["bitmapResolution"], json!(144.0));
+}
+
 /// The names screen readers give the number and text fields in `out`'s accessibility tree: a field's own
 /// name, else the text of a label it is labeled by, else "".
 pub(super) fn field_names(out: &egui::FullOutput) -> Vec<String> {
@@ -1364,6 +1773,77 @@ fn every_number_and_length_field_is_named() {
         for name in expected {
             assert!(names.iter().any(|n| n == name), "{section}: {name} in {names:?}");
         }
+    }
+}
+
+/// Opens the dialog of `command` and checks its params text against the last dialog `ui.inspect` lists: the text says
+/// the dialog's key is null, and names `fields`, each of which the dialog lists.
+fn assert_params_text_matches_ui_inspect(command: &str, fields: &[&str]) {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == command).expect("registered").3;
+    let (mut app, _) = app();
+    app.run(command, json!({})).unwrap();
+    pump(&mut app);
+    let ui = crate::control::inspect(&app, &ctx(&app));
+    let entry = ui["dialogs"].as_array().and_then(|d| d.last()).cloned().expect("a dialog");
+    assert_eq!(entry.get("key"), Some(&Value::Null), "{command}: {entry}");
+    assert!(doc.contains("with key null"), "{command} opens a dialog with key null, which its params text does not say");
+    for field in fields {
+        assert!(entry["fields"].get(field).is_some(), "{command}: ui.inspect does not list `{field}`");
+        assert!(doc.contains(&format!("`{field}`")), "{command}: its params text does not name `{field}`");
+    }
+}
+
+/// `file.print` opens the Print dialog, which `ui.inspect` lists with key null and the fields its params text names.
+#[test]
+fn print_params_text_matches_what_ui_inspect_lists() {
+    assert_params_text_matches_ui_inspect("file.print", &["preset", "printer", "section", "sheet"]);
+}
+
+/// `ui.printPresetDialog` opens the preset editor, which `ui.inspect` lists with key null and the fields its params
+/// text names.
+#[test]
+fn preset_editor_params_text_matches_what_ui_inspect_lists() {
+    assert_params_text_matches_ui_inspect("ui.printPresetDialog", &["name"]);
+}
+
+/// Leaving an ink's Frequency or Angle on text that is not a number cancels the typing, and the ink goes back to the
+/// value it had before it.
+#[test]
+fn a_canceled_ink_frequency_or_angle_restores_the_ink() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1600.0, 1200.0));
+    panel.app().run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
+    panel.app().run("file.print", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "section", json!("Output"));
+    set(&mut panel.app(), "output.mode", json!("separations"));
+    panel.frame();
+    let inks = |panel: &Panel| fields(&panel.app())["output"]["inks"].clone();
+    for (name, typed) in [("Frequency Gold", "60"), ("Angle Gold", "45")] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+    }
+    let before = inks(&panel);
+    assert_eq!((before[0]["frequency"].as_f64(), before[0]["angle"].as_f64()), (Some(60.0), Some(45.0)));
+    for name in ["Frequency Gold", "Angle Gold"] {
+        panel.click_role(name, Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(inks(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(inks(&panel), before, "leaving {name} on text that is not a number restores the ink");
     }
 }
 

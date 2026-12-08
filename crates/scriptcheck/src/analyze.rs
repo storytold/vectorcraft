@@ -27,7 +27,10 @@ use crate::catalog::{self, FeatureId};
 use crate::directives;
 use crate::lex::{Lexer, T, Token, expr_after};
 use crate::report::{self, Acc, OutsideId};
-use sig::{COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote, word};
+use sig::{
+    COMPOUND, LineBreaks, NEWER, Read, Sig, ends_value, exact_unquote, for_in, goes_on_after, goes_on_with, is, member_mark, newer_number, unquote,
+    word,
+};
 
 mod declared;
 mod features;
@@ -534,7 +537,9 @@ impl Chain {
 
     /// The index that ends the chain is of the member `name`, which a string literal in brackets
     /// named: `[]` becomes `.name` when one of [`catalog::DOM_DOCUMENTS`] reads that member as a
-    /// property (`app['activeDocument']`, `app['documents'][0]`). Any other name keeps the index.
+    /// property (`app['activeDocument']`, `app['documents'][0]`), and when `name` is a member every
+    /// collection inherits or one the collection lists (`app.documents['length']`), so the index is
+    /// not read as a lookup by name. Any other name keeps the index.
     fn name_index(&mut self, name: &str, cap: usize) {
         let Some(base) = self.path.strip_suffix("[]").filter(|_| !self.cut) else { return };
         let property = |d: &&str| {
@@ -543,8 +548,11 @@ impl Chain {
                 .and_then(|m| m.strip_prefix(name))
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.') || rest.starts_with('['))
         };
+        let collection = base.rsplit('.').next().unwrap_or(base);
+        let member = catalog::OBJECT_PROTOTYPE_MEMBERS.contains(&name)
+            || catalog::DOM_COLLECTIONS.iter().any(|(c, members)| collection == *c && members.contains(&name));
         let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$');
-        if !ident || !catalog::DOM_DOCUMENTS.iter().any(property) {
+        if !ident || !(member || catalog::DOM_DOCUMENTS.iter().any(property)) {
             return;
         }
         self.path.truncate(self.path.len() - 2);
@@ -691,6 +699,18 @@ struct Analyzer<'s, 'a, 'l> {
     /// document method that writes a file (`{saveAs: …}`), each with a bit per method it defines (bit
     /// `i` for `catalog::DOM_FILE_WRITES[i]`): a call of that method on them writes nothing.
     writers: HashMap<String, u8>,
+    /// The variables a function body read before any literal gave them methods, in a way that
+    /// changes or shares them ([`Analyzer::writer_use`]): the body may run after the literal (a
+    /// hoisted declaration), so the literal's methods are not the script's own. Each name has the
+    /// most function bodies that were open where it was read; a literal in a body with that many
+    /// open or more is unaffected, since it gives a variable of its own.
+    shared_early: HashMap<String, usize>,
+    /// [`Analyzer::shared_early`] had no room for a name: no literal gives methods that are the
+    /// script's own from then on.
+    shared_full: bool,
+    /// The function body that the token being read closed (its `}`): how many bodies were open
+    /// in it and the names it declared. A value read just before the `}` is read in that body.
+    closed_body: Option<(usize, Vec<String>)>,
     /// The object literals being assigned to a variable, the innermost last, up to
     /// [`crate::Limits::nesting`] of them.
     objects: Vec<ObjectValue>,
@@ -700,6 +720,29 @@ struct Analyzer<'s, 'a, 'l> {
     /// What the receiver before the last `[` read defines in [`Analyzer::writers`], 0 for a receiver
     /// that is not such a variable.
     index_receiver: u8,
+    /// Whether that receiver's own methods hold at this place ([`Analyzer::stable`]).
+    index_stable: bool,
+    /// The depths of the open `[` that index the global object (`$.global[`, `this[`,
+    /// `globalThis[`), the innermost last, up to [`crate::Limits::nesting`] of them.
+    global_indexes: Vec<usize>,
+    /// The last token was the `]` that closes an index of the global object.
+    global_index_closed: bool,
+    /// The offset of the last `]` that closes an index of the global object by a string literal
+    /// alone, with the variable name it reads (`$.global['local']`, `this['local']`), or `None` when
+    /// the literal does not decode to one exact name.
+    global_bracket: Option<(usize, Option<String>)>,
+    /// The offset of the last name read as a property of the global object (`local` in
+    /// `$.global.local`, `globalThis.local` or `this.local`).
+    global_member: Option<usize>,
+    /// The `with` statement whose head is being read: the bracket depth of its `with`, and whether
+    /// its `)` was read.
+    with_head: Option<(usize, bool)>,
+    /// The bracket depths the bodies of the open `with` statements hold at, the innermost last, up
+    /// to [`crate::Limits::nesting`] of them ([`Analyzer::with_step`]).
+    withs: Vec<usize>,
+    /// A `with` statement had no room in [`Analyzer::withs`]: no call of a literal's own method is
+    /// known from then on.
+    withs_full: bool,
     /// The script includes another file ([`Known::others`]): no variable joins [`Analyzer::writers`].
     others: bool,
     /// The variables that may get another value when code read elsewhere runs: assigned inside a
@@ -786,9 +829,20 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
             maybe_files: known.files.difference(&known.folders).chain(declared.rebound.iter()).cloned().collect(),
             maybe_files_full: false,
             writers: HashMap::new(),
+            shared_early: HashMap::new(),
+            shared_full: false,
+            closed_body: None,
             objects: vec![],
             closed: None,
             index_receiver: 0,
+            index_stable: false,
+            global_indexes: vec![],
+            global_index_closed: false,
+            global_bracket: None,
+            global_member: None,
+            with_head: None,
+            withs: vec![],
+            withs_full: false,
             others: known.others || declared.includes,
             later: HashSet::new(),
             later_full: false,
@@ -872,6 +926,7 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
 
     fn token(&mut self, mut t: Sig<'s>) {
         self.acc.steps = self.acc.steps.saturating_add(1);
+        self.closed_body = None;
         // The name of a grouped value whose last `)` was read, or of a value without parentheses that
         // `t` ends, holds the value, or nothing the check follows, before `t` starts a member chain or
         // closes a function body.
@@ -1195,7 +1250,11 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// in them gets back what it held outside them, and the `var` statement a body was in goes on.
     fn close_scopes(&mut self) {
         while self.scopes.last().is_some_and(|s| self.depth() < s.depth) {
+            let open = self.scopes.len();
             let Some(scope) = self.scopes.pop() else { return };
+            if self.closed_body.is_none() {
+                self.closed_body = Some((open, scope.saved.keys().cloned().collect()));
+            }
             self.var_depth = scope.var_depth;
             for (name, saved) in scope.saved {
                 self.restore(name, saved);
@@ -1491,6 +1550,9 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
         {
             let h1 = self.h[1];
             let declared = word(h1, "var") || (is(h1, ",") && self.var_depth.is_some());
+            if !declared && !member_mark(h1) && !is(h1, "@") {
+                self.share_early(name.text);
+            }
             if declared {
                 if self.in_catch(name.text) {
                     self.declare_in_catch(name.text);
@@ -1507,13 +1569,14 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
                 self.assign = Some(Assign { name: name.text.to_string(), after_new: false });
             }
         }
-        if let Some((name, _)) = self.updated(t)
-            && !self.scopes.is_empty()
-            && !self.declared_in_body(name)
-        {
-            self.reassigned_later(name);
+        let updated = self.updated(t);
+        if let Some((name, _)) = updated {
+            self.share_early(name);
+            if !self.scopes.is_empty() && !self.declared_in_body(name) {
+                self.reassigned_later(name);
+            }
         }
-        match self.updated(t) {
+        match updated {
             // The value on the right is read at this depth, and the name holds nothing the check
             // follows once that value ends ([`Analyzer::settle_groups`]).
             Some((name, true)) => self.start_value(name.to_string(), Operand::Other),
@@ -1527,19 +1590,18 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// closes a function body, so a literal given to the body's own variable stays inside the body.
     /// No variable joins when code the scan does not follow at that point may give it another value:
     /// a function body that assigns its name ([`Declared::body_assigned`], [`Analyzer::later`]), a
-    /// member assignment of a property of that name, which may be the global object's
-    /// ([`Declared::rebound`]), a function body that assigns a `saveAs` or `exportFile` property of
-    /// any object ([`Declared::body_writer_assigned`]), code given as text or a `with` statement
-    /// ([`Analyzer::unsure`]), and an included file ([`Analyzer::others`]). Calls inside a loop that
+    /// function body read before the literal that changes or shares the variable, or assigns a property
+    /// of that name, which may be the global object's ([`Analyzer::shared_early`]), code given as text
+    /// or a `with` statement ([`Analyzer::unsure`]), and an included file ([`Analyzer::others`]). Calls inside a loop that
     /// assigns the variable use [`Declared::looped`] to classify its methods.
     fn settle_literal(&mut self, t: &Sig<'s>) {
         if let Some((name, bits)) = self.closed.take()
             && (t.is(";") || t.is(",") || (t.nl && !goes_on_with(t)))
+            && !self.shared_full
+            && self.shared_early.get(&name).is_none_or(|&open| open <= self.scopes.len())
             && !self.unsure
             && !self.others
-            && !self.declared.rebound.contains(&name)
             && !self.declared.body_assigned.contains(name.as_str())
-            && !self.declared.body_writer_assigned
             && !self.later_full
             && !self.later.contains(&name)
             && !self.declared.looped_full
@@ -1586,8 +1648,19 @@ impl<'s, 'a, 'l> Analyzer<'s, 'a, 'l> {
     /// `{saveAs: function () {} && d.saveAs}`) takes it out again ([`ObjectValue::step`]). A closing
     /// brace ends the literals it closes. The variable joins [`Analyzer::writers`] only after the
     /// literal ([`Analyzer::settle_literal`]), so a call inside the literal, and a value that goes on
-    /// (`{…} && d`), see the variable as it was.
+    /// (`{…} && d`), see the variable as it was. A `this` or the variable's own name inside the body
+    /// of such a function expression takes the method out as well: running it may replace the
+    /// object's methods (`{saveAs: function () { this.saveAs = d.saveAs; }}`).
     fn object_key(&mut self, t: &Sig<'s>, before: usize) {
+        if t.kind == T::Ident {
+            for o in self.objects.iter_mut().filter(|o| o.depth < before) {
+                if let Some((bit, Value::Body)) = o.value
+                    && (t.text == "this" || t.text == o.name)
+                {
+                    o.value = Some((bit, Value::Other));
+                }
+            }
+        }
         if let Some(o) = self.objects.last_mut().filter(|o| o.depth == before) {
             o.step(t);
         }

@@ -220,7 +220,7 @@ fn a_dropped_file_only_an_importer_reads_opens() {
     let mut app = app();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-    let on_canvas = DropSpot::Canvas(vectorcraft_geom::Point::new(400.0, 300.0));
+    let on_canvas = DropSpot::Canvas(craft_geom::Point::new(400.0, 300.0));
     let placed = |app: &VectorcraftApp, name, spot| matches!(app.drop_target(name, spot, false), DropTarget::Place(_));
     assert!(placed(&app, "a.tud", on_canvas), "no importer lists the extension yet");
 
@@ -246,7 +246,7 @@ fn a_dropped_file_a_placing_importer_reads_is_placed_on_the_canvas() {
     let mut app = app();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-    let on_canvas = DropSpot::Canvas(vectorcraft_geom::Point::new(400.0, 300.0));
+    let on_canvas = DropSpot::Canvas(craft_geom::Point::new(400.0, 300.0));
     let manifest = tpl::importer("test.ui.dropplace", r#"["tdp"]"#, "{}").replace(r#""kind":"importer""#, r#""kind":"importer","place":true"#);
     assert!(manifest.contains(r#""place":true"#), "{manifest}");
     install(&mut app, &tpl::returning(&manifest, RECT));

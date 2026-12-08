@@ -38,7 +38,8 @@
 //! - After `documents[0]`, documents are listed from the one active most recently to the one
 //!   active longest ago. A change a script makes to a document in the back does not move it.
 //! - `pageItems` lists every object, with the objects inside groups and compound paths after the
-//!   group or compound path, and leaves out layers and ruler guides. An index out of range gives
+//!   group or compound path, and leaves out layers and ruler guides. The `layers` module gives the
+//!   order of a layer's, a group's and a compound path's lists. An index out of range gives
 //!   `undefined`; `index` and `getByName` throw `Not found` when nothing matches.
 //! - Script coordinates are points with Y up from the bottom of the first artboard
 //!   (`DOCUMENTCOORDINATESYSTEM`, the default) or points with Y down from the top-left corner of
@@ -54,7 +55,7 @@
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the anchors and direction points of
-//!   the paths in the object; a clipping group counts its clipping path only.
+//!   the shown paths in the object; a clip group or clipping layer takes in only its clipping path's.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
@@ -88,9 +89,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_js::{
     ArgInfo, Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref, host_ref_parts,
 };
@@ -99,11 +100,19 @@ use super::{HISTORY_LOST, Host, Link, Savepoint, command, command_kept, command_
 use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 
 mod clipboard;
+mod colors;
+mod defaults;
 mod images;
 pub(super) mod layers;
 mod matrix;
+mod paths;
+mod perspective;
 pub mod preferences;
 mod print;
+mod raster_capture;
+#[cfg(test)]
+pub(crate) use raster_capture::BEFORE_CAPTURE_EXPORT;
+mod resources;
 mod save_open;
 mod tags;
 mod text;
@@ -111,25 +120,45 @@ mod tracing;
 mod transform;
 mod variables;
 
+pub(super) use colors::of_color as color_data;
+#[cfg(test)]
+pub(crate) use paths::index_builds;
+#[cfg(test)]
+pub(crate) use paths::{PATH_LIST_BUILDS, POINT_LOOKS, REMOVE_ALL_VISITS};
+#[cfg(test)]
+pub(crate) use print::postscript_name;
+#[cfg(test)]
+pub(crate) use save_open::with_extension;
+
+pub(super) use resources::{Kind as ResourceKind, gone as resources_gone, held as holds_resources};
 pub use variables::{MAX_HANDLES, STALE_DATASET, STALE_VARIABLE};
 
+/// Resources a command's steps removed or renamed (a document's uid, the kind and the name), and
+/// the names the steps compared.
+type GoneResources = (HashSet<(u64, ResourceKind, String)>, u64);
+
 /// What [`after_command`] compares with, taken before each command a script runs
-/// ([`variables::before_command`]).
+/// ([`variables::before_command`]). The resources earlier commands removed stay noted until the
+/// run next looks up a resource object or [`forget_removed`] runs.
 pub(super) fn before_command(h: &Host, id: &str) -> Option<(u64, Vec<crate::doc::DataSet>)> {
+    tracing::before_command(h);
     variables::before_command(h, id)
+}
+
+/// Charges the run for the resource names the last command's steps compared, whether it was kept
+/// or not, and whether `vc.run` or the object model ran it.
+pub(super) fn charge_scanned(h: &Host) -> std::result::Result<(), HostError> {
+    let scanned = std::mem::take(&mut h.dom.resources_gone.borrow_mut().1);
+    if scanned > 0 {
+        h.charge_call(scanned)?;
+    }
+    Ok(())
 }
 
 /// After each command a script runs ([`variables::after_command`]).
 pub(super) fn after_command(h: &Host, before: Option<(u64, Vec<crate::doc::DataSet>)>) {
     variables::after_command(h, before);
 }
-
-mod colors;
-mod defaults;
-mod paths;
-
-#[cfg(test)]
-pub(crate) use paths::POINT_LOOKS;
 
 /// The error for a member read or called with no document open.
 pub const NO_ACTIVE_DOCUMENT: &str = "No active document";
@@ -139,6 +168,8 @@ pub const STALE_ITEM: &str = "Stale page item";
 const TRACING_NAME: &str = "The name of a tracing cannot be changed";
 /// The error for the tracing's name given to a group that holds an image first.
 const NOT_A_TRACING: &str = "Only Image Trace can make a tracing";
+/// The error of `move` and `remove()` for a tracing's source image.
+const SOURCE_STAYS: &str = "a tracing's source image cannot leave its tracing";
 /// The error for a document that was closed, or that came from an earlier run.
 pub const STALE_DOCUMENT: &str = "Stale document";
 /// The error of `index` and `getByName` when nothing matches.
@@ -196,19 +227,24 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, whether a call's own savepoint ([`atomically`]) is open, the settings of each
+/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
-/// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, and the tool
+/// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
+/// layers its layers and groups gave, the active artboard of each document, and the tool
 /// `app.selectTool` chose last.
 #[derive(Default)]
 pub(super) struct State {
     coords: Cell<Coords>,
     items: RefCell<Vec<ItemList>>,
-    /// The last list of each document's paths ([`paths`]), kept while that document is unchanged.
-    paths: RefCell<Vec<ItemList>>,
+    locked: RefCell<Vec<LockedList>>,
+    /// The last [`paths::PATH_LISTS`] lists of paths a document's, a layer's or a group's
+    /// `pathItems` gave ([`paths`]), least recently used first, each kept while its document is
+    /// unchanged.
+    paths: RefCell<Vec<paths::PathList>>,
     /// A path and its subpaths with the point changes the run has made to it and not written yet
     /// ([`flush`]).
-    pending: RefCell<Option<(Item, Vec<vectorcraft_geom::path::SubPath>)>>,
+    pending: RefCell<Option<(Item, Vec<craft_geom::path::SubPath>)>>,
     /// The index of the first point of each subpath of the path whose points the run read last,
     /// and what they were counted from ([`paths`]).
     point_starts: RefCell<Option<(paths::Counted, Rc<Vec<usize>>)>>,
@@ -218,26 +254,29 @@ pub(super) struct State {
     /// Each path whose points the run read, as the run last saw it, by document uid and then path
     /// id ([`paths`]).
     point_nodes: RefCell<std::collections::HashMap<u64, std::collections::HashMap<u64, Arc<crate::doc::Node>>>>,
-    /// The path whose points the object model is writing with `path.setAnchors`, the only path
-    /// that command changes ([`paths`]).
-    one_path: Cell<Option<Item>>,
     /// Each document, by uid, as it was when the run last looked at all the paths in it whose
     /// points it read ([`paths`]).
     point_docs: RefCell<std::collections::HashMap<u64, Arc<Document>>>,
     /// The item the object model is changing ([`edit_item`]), whose points stay valid through the
     /// change.
     editing: Cell<Option<Item>>,
-    locked: RefCell<Vec<LockedList>>,
+    /// The resources the steps of kept commands removed or renamed, which the next lookup of a
+    /// resource object or [`forget_removed`] marks stale, and how many names the last command's
+    /// steps compared, which [`charge_scanned`] charges when the command ends.
+    resources_gone: RefCell<GoneResources>,
+    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently
     /// used first, each kept while its document is unchanged.
     art: RefCell<Vec<layers::ArtList>>,
-    /// The last [`layers::ART_LISTS`] lists of layers `Layers` objects gave, least recently used
-    /// first, each kept while its document is unchanged.
-    layers: RefCell<Vec<layers::LayerList>>,
+    /// The last [`layers::LAYER_LISTS`] lists of layers `layers` gave, least recently used first,
+    /// each kept while its document is unchanged.
+    layer_lists: RefCell<Vec<layers::LayerList>>,
     /// The uids of the documents whose active artboard `setActiveArtboardIndex` changed.
     pub(super) active_artboards: RefCell<Vec<u64>>,
-    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose it.
+    /// Each document's uid and revert generation when `setActiveArtboardIndex` last chose its active
+    /// artboard, or the script last added or removed one of its artboards.
     pub(super) chosen_artboards: RefCell<Vec<(u64, u64)>>,
     /// Each open document's uid and the index of its active artboard when the run started.
     pub(super) boards_at_start: Vec<(u64, usize)>,
@@ -292,11 +331,16 @@ impl State {
 /// Runs `f`, whose commands are kept together or put back together: when `f` fails, every
 /// document, the selection and the undo histories are as they were before it, with no undo step
 /// and no change to the document's saved state, and the growth its commands were charged is not
-/// counted.
+/// counted. Point changes that wait in [`State`] are written first, so a failure in `f` does not
+/// put them back.
 fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     if h.dom.saving.get() {
         return f(h);
     }
+    flush(h)?;
+    // The removals noted before `f` are applied first, so that a failure drops only the ones its
+    // commands noted.
+    resources::settle_removed(h);
     let save = Savepoint::take(&mut h.session.borrow_mut(), "edit.duplicate");
     let styles = text::styles::mark(h);
     let mark = h.growth_mark();
@@ -314,31 +358,22 @@ fn atomically<T>(h: &Host, f: impl FnOnce(&Host) -> std::result::Result<T, HostE
             return Err(HostError::Abort(HISTORY_LOST.to_string()));
         }
     }
+    // The resources `f`'s commands removed are back with the documents.
+    h.dom.resources_gone.borrow_mut().0.clear();
     // Style objects are put back with the documents.
     text::styles::put_back(h, styles);
     r
 }
 
+/// Makes the run's swatch, symbol, style and brush objects whose resource a command removed or
+/// renamed stale, so a new resource that takes the name later is not theirs, and checks every
+/// object against the documents after a `vc.run` command. The check is charged to the run.
+pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
+    resources::forget_removed(h)
+}
+
 /// A document's uid, the document as it was, and the ids of its page items then.
 type ItemList = (u64, Arc<Document>, Rc<Vec<NodeId>>);
-
-/// The most documents whose lists [`State`] keeps at once, the least recently listed going first.
-const KEPT_LISTS: usize = 8;
-
-/// The list kept in `lists` for the document `st`, while that document is unchanged.
-fn kept_list(lists: &RefCell<Vec<ItemList>>, st: &DocState) -> Option<Rc<Vec<NodeId>>> {
-    lists.borrow().iter().find(|(uid, doc, _)| *uid == st.uid && Arc::ptr_eq(doc, &st.doc)).map(|(_, _, ids)| ids.clone())
-}
-
-/// Keeps `ids` in `lists` as the list of the document `st`, in place of the one it had.
-fn keep_list(lists: &RefCell<Vec<ItemList>>, st: &DocState, ids: &Rc<Vec<NodeId>>) {
-    let mut l = lists.borrow_mut();
-    l.retain(|(uid, ..)| *uid != st.uid);
-    if l.len() >= KEPT_LISTS {
-        l.remove(0);
-    }
-    l.push((st.uid, st.doc.clone(), ids.clone()));
-}
 
 /// A document's uid, the document and its new art ([`Document::new_art`]) as they were, and for
 /// each object of a layer or sublayer asked about then, whether it was on a locked artboard.
@@ -426,7 +461,7 @@ pub(super) fn flush(h: &Host) -> std::result::Result<(), HostError> {
 
 /// Notes the changes a command made to the points of the paths the run has read
 /// ([`paths::see_all_points`]).
-pub(super) fn see_points(h: &Host) {
+pub(super) fn see_points(h: &Host) -> std::result::Result<(), HostError> {
     paths::see_all_points(h)
 }
 
@@ -459,7 +494,7 @@ fn point_method(link: &Link, f: Member) -> HostMember {
 pub(super) type Described = (String, HostMember, MemberInfo);
 
 /// A property's or a method's result's type for `reflect`.
-fn typed(data_type: &str) -> MemberInfo {
+pub(super) fn typed(data_type: &str) -> MemberInfo {
     MemberInfo { data_type: data_type.into(), ..MemberInfo::default() }
 }
 
@@ -470,7 +505,8 @@ pub(super) fn returns(data_type: &str, arguments: &[(&str, &str)]) -> MemberInfo
 }
 
 /// A member the help pages list that is not available yet: reading or assigning it throws, after
-/// the check that a document, layer, page item, path point or text range `this` is still there.
+/// the check that a document, layer, page item, path point, text range or `GroupItems` collection
+/// `this` is still there.
 /// `hasOwnProperty` is false for it, so a script that checks for the member first skips it, and
 /// `reflect` leaves it out.
 pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Described {
@@ -494,6 +530,9 @@ pub(super) fn later(link: &Link, class: &'static str, name: &'static str) -> Des
             }
             "TextRange" => {
                 text::check_range(&h, arg(&a, 0))?;
+            }
+            "GroupItems" => {
+                layers::check_groups(&h, arg(&a, 0))?;
             }
             _ => {}
         }
@@ -617,6 +656,15 @@ fn node_handle(h: &Host, st: &DocState, id: NodeId) -> [f64; 5] {
     [float(h.run), float(st.uid), high, low, float(st.reverts)]
 }
 
+/// The handle of a collection that lists the art of the layer, group or compound path `id` in the
+/// document `uid`, with the document's revert count as [`node_handle`] gives it, so that a
+/// collection read before File > Revert is stale.
+fn scoped_handle(h: &Host, uid: u64, id: NodeId) -> [f64; 5] {
+    let [high, low] = id_parts(id);
+    let reverts = h.session.borrow().documents().iter().find(|d| d.uid == uid).map_or(0, |d| d.reverts);
+    [float(h.run), float(uid), high, low, float(reverts)]
+}
+
 fn node_of(h: &Host, handle: &[f64]) -> Option<(Doc, NodeId)> {
     let &[run, uid, high, low, reverts] = handle else { return None };
     let doc = find_doc(h, run, uid)?;
@@ -685,7 +733,7 @@ fn item_ref(h: &Host, st: &DocState, id: NodeId) -> Data {
                 host_ref("PluginItem", &node_handle(h, st, tracing::origin(h, st.uid, id)))
             }
             Some(t) => host_ref(t, &node_handle(h, st, id)),
-            None => host_ref("Layer", &node_handle(h, st, id)),
+            None => layers::layer_ref(h, st.uid, id),
         },
         None => Data::Null,
     }
@@ -848,7 +896,7 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
     }
     let partial = |id: &NodeId| before.anchors.contains_key(id) || before.segments.contains_key(id);
     // Anchors and segments the change removed (a path opened or given fewer points) are left out.
-    let left = |id: &NodeId, p: usize, test: &dyn Fn(&vectorcraft_geom::path::SubPath) -> bool| {
+    let left = |id: &NodeId, p: usize, test: &dyn Fn(&craft_geom::path::SubPath) -> bool| {
         doc.node(*id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.get(p).is_some_and(test))
     };
     let anchor_left = |id: &NodeId, p: usize, k: usize| left(id, p, &|sp| k < sp.anchors.len());
@@ -860,7 +908,9 @@ fn restore_selection(h: &Host, doc: &Document, before: &crate::doc::Selection) -
         command(h, "select.set", &json!({"ids": kept.iter().map(|i| i.0).collect::<Vec<_>>()}))?;
     } else {
         // One `select.anchorsMany` selects every object in its order: a partly selected path with
-        // its anchors, a whole path with all of them and any other object with none.
+        // its anchors, a whole path with all of them and any other object with none. A path with
+        // only segments selected gets no anchors here, so `select.segments` below selects it with
+        // just those segments.
         let items: Vec<Value> = kept
             .iter()
             .map(|i| {
@@ -1049,9 +1099,29 @@ fn ends_run(e: &HostError) -> bool {
     }
 }
 
-/// Marks stale the style objects whose styles a command the run ran removed or renamed.
+/// Marks stale the style objects whose styles a command the run ran removed or renamed, and notes
+/// the swatches, symbols, styles and brushes it removed or renamed with the ones earlier commands
+/// removed.
 pub(super) fn after_kept_command(h: &Host) {
+    let (taken, scanned) = {
+        let mut s = h.session.borrow_mut();
+        let trail = &mut s.script_style_trail;
+        (std::mem::take(&mut trail.resources_gone), std::mem::take(&mut trail.resources_scanned))
+    };
+    {
+        let mut gone = h.dom.resources_gone.borrow_mut();
+        gone.0.extend(taken);
+        gone.1 = gone.1.saturating_add(scanned);
+    }
     text::styles::after_command(h);
+}
+
+/// After a command that is not kept: the resource names its steps compared are charged
+/// ([`charge_scanned`]), and the resources they removed are not marked stale.
+pub(super) fn keep_scanned(h: &Host) {
+    let scanned = std::mem::take(&mut h.session.borrow_mut().script_style_trail.resources_scanned);
+    let mut gone = h.dom.resources_gone.borrow_mut();
+    gone.1 = gone.1.saturating_add(scanned);
 }
 
 /// Runs `id` with `params` on the item's document, its selection kept, as one change: when the
@@ -1065,7 +1135,7 @@ fn edit_item(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 /// is made active, so bounds it reads take in type that the switch measured again (in the
 /// document's own composite fonts, [`Session::set_active`]).
 fn edit_item_with<T>(h: &Host, item: Item, f: impl FnOnce(&Host) -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
-    paths::see_all_points(h);
+    paths::see_all_points(h)?;
     let kept = h.dom.editing.replace(Some(item));
     let r = atomically(h, |h| on_doc(h, item.doc.uid, true, f));
     h.dom.editing.set(kept);
@@ -1149,12 +1219,25 @@ fn app_set_coords(h: &Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
+/// `app.showColorPicker(color)`: the Color Picker on `color`, which must be an `RGBColor`,
+/// `CMYKColor`, `GrayColor` or `LabColor` ([`super::dialogs::show_color_picker`]).
+fn app_show_color_picker(h: &Host, a: &[Data]) -> Answer {
+    let color = colors::solid(arg(a, 1), "showColorPicker's color")?;
+    super::dialogs::show_color_picker(h, color)
+}
+
 /// A path as `getIsFileOpen` compares it. A Windows path (any path on Windows, or one that starts
 /// with a drive letter) takes `\` and `/` alike and letters in one case. On other systems `\` is a
 /// character of a file name, so `/work/a\b.ai` and `/work/a/b.ai` are different files.
 fn path_key(p: &str) -> String {
+    path_key_on(p, cfg!(windows))
+}
+
+/// [`path_key`] treating every path as a Windows path when `windows`, else only one that starts
+/// with a drive letter.
+pub(crate) fn path_key_on(p: &str, windows: bool) -> String {
     let b = p.as_bytes();
-    let windows = cfg!(windows) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+    let windows = windows || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
     if windows { p.replace('\\', "/").trim_end_matches('/').to_lowercase() } else { p.trim_end_matches('/').to_string() }
 }
 
@@ -1608,9 +1691,17 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
     // Letter) with `presetSettings` over it, given in full so that a saved preset of the same name
     // does not stand in for it. Settings the built-in preset refuses are an error.
     let first = profile.and_then(|n| crate::cmd::newdoc::category(&h.session.borrow(), n)?.into_iter().next());
+    let mut shadowed_by = None;
     if let Some(first) = first {
-        p.insert("preset".into(), json!(first.name));
-        let full = first.with_params(&Value::Object(p.clone()), "file.new").map_err(|e| HostError::Error(e.to_string()))?;
+        let full = first.clone().with_params(&Value::Object(p.clone()), "file.new").map_err(|e| HostError::Error(e.to_string()))?;
+        let shadowed = h.session.borrow().prefs.new_doc_presets.iter().any(|q| q.name.trim().eq_ignore_ascii_case(first.name.trim()));
+        if shadowed {
+            // `file.new` would find the saved preset of that name first, so the name is left out
+            // and the built-in preset's settings, with `presetSettings` over them, go as params.
+            shadowed_by = Some(first.clone());
+        } else {
+            p.insert("preset".into(), json!(first.name));
+        }
         if let Value::Object(settings) = full.to_json() {
             for key in BUILT_IN_SETTINGS {
                 if let Some(v) = settings.get(*key) {
@@ -1628,6 +1719,15 @@ fn docs_add_document(h: &Host, a: &[Data]) -> Answer {
             let profile = e["profile"].as_str().unwrap_or_default();
             let reason = e["reason"].as_str().unwrap_or_default();
             return Err(HostError::Error(format!("the New Document profile {profile} could not be read: {reason}")));
+        }
+        // The built-in preset's settings went as params: Recent keeps its name, as `file.new`
+        // keeps a preset's name, unless its size changed (turning it doesn't count).
+        if let Some(first) = &shadowed_by {
+            let sorted = |d: &crate::cmd::newdoc::DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
+            let mut s = h.session.borrow_mut();
+            if let Some(r) = s.prefs.recent_new_docs.first_mut().filter(|r| sorted(r) == sorted(first)) {
+                r.name.clone_from(&first.name);
+            }
         }
         // Each warning from reading the profile's file goes to the console.
         for w in value.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
@@ -1651,19 +1751,27 @@ fn docs_add_document_no_ui(h: &Host, a: &[Data]) -> Answer {
 /// left out. The settings stay with the run, which hands the script an object of the
 /// `DocumentPreset` class.
 fn new_preset(h: &Host) -> Answer {
+    let item = |k: &str, v: Data| (k.to_string(), v);
+    add_preset(
+        h,
+        vec![
+            item("artboardLayout", text("DocumentArtboardLayout.GridByRow")),
+            item("artboardRowsOrCols", num(1.0)),
+            item("artboardSpacing", num(20.0)),
+            item("height", num(792.0)),
+            item("numArtboards", num(1.0)),
+            item("width", num(612.0)),
+        ],
+    )
+}
+
+/// A new `DocumentPreset` of the run with the settings `fields`, which `new DocumentPreset()` and
+/// `app.getPresetSettings` both make.
+fn add_preset(h: &Host, fields: Vec<(String, Data)>) -> Answer {
     let mut presets = h.dom.presets.borrow_mut();
     if presets.len() >= MAX_PRESETS {
         return Err(HostError::Range(format!("a script can make at most {MAX_PRESETS} DocumentPresets")));
     }
-    let item = |k: &str, v: Data| (k.to_string(), v);
-    let fields = vec![
-        item("artboardLayout", text("DocumentArtboardLayout.GridByRow")),
-        item("artboardRowsOrCols", num(1.0)),
-        item("artboardSpacing", num(20.0)),
-        item("height", num(792.0)),
-        item("numArtboards", num(1.0)),
-        item("width", num(612.0)),
-    ];
     hold_preset_bytes(h, 0, fields.iter().map(|(_, v)| held_bytes(v)).sum())?;
     presets.push(fields);
     Ok(host_ref("DocumentPreset", &[float(h.run), float(presets.len() as u64 - 1)]))
@@ -2216,7 +2324,7 @@ fn items_doc(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
 }
 
 fn items_length(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_length(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2225,7 +2333,7 @@ fn items_length(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_typename(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_typename(h, a);
     }
     items_doc(h, a)?;
@@ -2233,7 +2341,7 @@ fn items_typename(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_to_string(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         layers::scoped_typename(h, a)?;
         return Ok(text("[PageItems]"));
     }
@@ -2242,7 +2350,7 @@ fn items_to_string(h: &Host, a: &[Data]) -> Answer {
 }
 
 fn items_parent(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_parent(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2255,30 +2363,55 @@ fn probing(a: &[Data]) -> bool {
     matches!(arg(a, 2), Data::Bool(true))
 }
 
+/// The answer of an indexer called with a name, from `found`, the collection's `getByName`: a
+/// name nothing has gives `undefined` for `name in collection` ([`probing`]) and throws otherwise.
+fn by_name_or_probe(a: &[Data], found: Answer) -> Answer {
+    match found {
+        Err(HostError::Error(e)) if e == NOT_FOUND && probing(a) => Ok(Data::Undefined),
+        r => r,
+    }
+}
+
 /// The position an indexer key names when it is an array index, 0 to 2^32 - 2.
 fn position(n: f64) -> Option<usize> {
     whole(n).filter(|i| *i < u64::from(u32::MAX)).and_then(|i| usize::try_from(i).ok())
+}
+
+/// The arguments of an indexer called with a number that is not an array index, such as `-1` or
+/// `1.5`, with that key given as the text of the number, the name it is looked up by: a key such
+/// as `"-1"` reaches an indexer as a number.
+fn number_named(a: &[Data]) -> Option<Vec<Data>> {
+    let Data::Number(n) = arg(a, 1) else { return None };
+    if position(*n).is_some() {
+        return None;
+    }
+    let mut named = a.to_vec();
+    named[1] = text(vectorcraft_js::number_to_string(*n));
+    Some(named)
+}
+
+/// The answer of an indexer for a number key looked up as a name ([`number_named`]), from `found`,
+/// the collection's `getByName`: `undefined` when nothing has the name.
+fn named_or_undefined(found: Answer) -> Answer {
+    match found {
+        Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
+        r => r,
+    }
 }
 
 /// `pageItems[i]`, and `pageItems["name"]` as `getByName` reads it. A key that is the text of a
 /// number but not an array index, such as `-1` or `1.5`, reaches the indexer as a number and is
 /// looked up as that name, giving `undefined` when no object has it.
 fn items_at(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_at(h, a);
     }
     let doc = items_doc(h, a)?;
     match arg(a, 1) {
-        Data::String(_) => match items_by_name(h, a) {
-            Err(HostError::Error(e)) if e == NOT_FOUND && probing(a) => Ok(Data::Undefined),
-            r => r,
-        },
+        Data::String(_) => by_name_or_probe(a, items_by_name(h, a)),
         Data::Number(n) => match position(*n) {
             Some(i) => item_at(h, doc, i),
-            None => match items_named(h, doc, &vectorcraft_js::number_to_string(*n)) {
-                Err(HostError::Error(e)) if e == NOT_FOUND => Ok(Data::Undefined),
-                r => r,
-            },
+            None => named_or_undefined(items_named(h, doc, &vectorcraft_js::number_to_string(*n))),
         },
         _ => Ok(Data::Undefined),
     }
@@ -2290,7 +2423,7 @@ fn item_at(h: &Host, doc: Doc, i: usize) -> Answer {
 }
 
 fn items_by_name(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_by_name(h, a);
     }
     let doc = items_doc(h, a)?;
@@ -2309,7 +2442,7 @@ fn items_named(h: &Host, doc: Doc, name: &str) -> Answer {
 }
 
 fn items_index(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_index(h, a);
     }
     match arg(a, 1) {
@@ -2329,17 +2462,21 @@ fn items_index(h: &Host, a: &[Data]) -> Answer {
 /// locked object, or one in a hidden or locked layer or group, stops it before anything is deleted,
 /// and so does an object on a locked artboard.
 fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
-    if layers::is_scoped(a, "PageItems") {
+    if layers::is_scoped(a) {
         return layers::scoped_remove_all(h, a);
     }
     let doc = items_doc(h, a)?;
-    let (ids, refused, on_locked) = with_doc(h, doc, |_, st| {
+    let (ids, refused, on_locked, released, tracing) = with_doc(h, doc, |_, st| {
         let ids = top_items(&st.doc);
         let whole = |id: &NodeId| editable(&st.doc, *id) && st.doc.node(*id).is_some_and(all_editable);
         let refused: Vec<u64> = ids.iter().filter(|i| !whole(i)).map(|i| i.0).take(20).collect();
         let locks = st.doc.locked_artboards();
         let on_locked: Vec<u64> = ids.iter().filter(|i| locks.holds_id(**i)).map(|i| i.0).take(20).collect();
-        (ids, refused, on_locked)
+        // A clipping layer emptied of its art releases its mask, so art added later is not made its
+        // clipping path.
+        let released = masks_cleared_by(&st.doc, &ids);
+        let tracing = release_makes_tracing(&st.doc, &released, &ids);
+        (ids, refused, on_locked, released, tracing)
     });
     if !refused.is_empty() {
         let list = refused.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
@@ -2349,8 +2486,11 @@ fn items_remove_all(h: &Host, a: &[Data]) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
+    if tracing {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     if !ids.is_empty() {
-        on_doc(h, doc.uid, true, |h| command(h, "edit.clear", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+        on_doc(h, doc.uid, true, |h| clear_releasing(h, &released, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
     }
     Ok(Data::Undefined)
 }
@@ -2638,26 +2778,39 @@ fn item_visible(h: &Host, a: &[Data]) -> Answer {
     bounds(h, a, true)
 }
 
-/// `controlBounds`: the visible bounds and the Bézier handles of the item's paths, zeros for an
-/// object with nothing in it.
+/// `controlBounds`: the visible bounds, taking in the anchors and direction handles of the paths
+/// in the item.
 fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
-    let (r, f) = item_rect(h, item, true)?;
-    let handles = with_doc(h, item.doc, |_, st| st.doc.node(item.id).and_then(handle_bounds));
-    match r.into_iter().chain(handles).reduce(|a, b| a.union(b)) {
-        Some(r) => Ok(f.bounds(h.dom.coords.get(), r)),
-        None => Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])),
-    }
+    // An object with nothing in it reads zeros, as its other bounds do.
+    let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
+    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // and again counts against the run.
+    let mut steps = 0u64;
+    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
+    h.charge_call(steps)?;
+    Ok(f.bounds(h.dom.coords.get(), r))
 }
 
-/// The bounds of the anchors and handles of `n`'s paths: a path's own, and those of the shown
-/// paths in its children (a clip group's from its clipping path).
-fn handle_bounds(n: &crate::doc::Node) -> Option<Rect> {
-    match &n.kind {
-        NodeKind::Path { path, .. } => path.control_bounds(),
-        NodeKind::Group { children, clip: true } => children.first().and_then(|c| handle_bounds(c)),
-        _ => n.children().and_then(|children| children.iter().filter(|c| c.visible).filter_map(|c| handle_bounds(c)).reduce(|a, b| a.union(b))),
+/// `r` with the anchors and direction handles of the shown paths in `n`, adding the objects and
+/// anchors it visits to `steps`. Hidden objects, the objects in them and guides are left out, as
+/// the visible bounds leave them out, a clip group or clipping layer gives only its clipping
+/// path's, and the source art a Shaper Group or a tracing keeps is left out.
+fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
+    *steps += 1;
+    if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return r;
     }
+    for a in n.path_data().iter().flat_map(|p| p.subpaths.iter()).flat_map(|s| s.anchors.iter()) {
+        *steps += 1;
+        r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
+    }
+    let children = n.editing_children();
+    let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    for c in children {
+        r = take_in_handles(c, r, steps);
+    }
+    r
 }
 
 fn item_position(h: &Host, a: &[Data]) -> Answer {
@@ -2814,7 +2967,8 @@ fn item_z_order_position(h: &Host, a: &[Data]) -> Answer {
 
 /// `remove()`: deletes the object. A hidden or locked object, one in a hidden or locked layer or
 /// group, a group holding one, or an object on a locked artboard is refused, as [`items_remove_all`]
-/// refuses it. A compound path whose last path this is stays, empty.
+/// refuses it. A tracing's source image is refused when it is shown as well. A compound path whose
+/// last path this is stays, empty.
 fn item_remove(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let (whole, on_locked) = with_doc(h, item.doc, |_, st| {
@@ -2826,13 +2980,61 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
     if on_locked {
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {}", item.id.0)));
     }
+    // A tracing keeps its source image when a script has shown it, as `move` keeps it there.
+    if with_doc(h, item.doc, |_, st| crate::cmd::is_trace_source(&st.doc, item.id)) {
+        return Err(HostError::Error(SOURCE_STAYS.into()));
+    }
     // An image left first in an ordinary group named as a tracing would make that group one.
     if with_doc(h, item.doc, |_, st| st.doc.parent_of(item.id).is_some_and(|p| makes_tracing(&st.doc, p, item.id, None))) {
         return Err(HostError::Error(NOT_A_TRACING.into()));
     }
+    let released = with_doc(h, item.doc, |_, st| masks_cleared_by(&st.doc, &[item.id]));
+    // A clip group named as a tracing, released with an image left first, would become one too.
+    if with_doc(h, item.doc, |_, st| release_makes_tracing(&st.doc, &released, &[item.id])) {
+        return Err(HostError::Error(NOT_A_TRACING.into()));
+    }
     // A compound path whose last path this is stays, empty, as it does after `move`.
-    edit_item(h, item, "edit.clear", &json!({"ids": [item.id.0], "keepEmpty": true}))?;
+    let params = json!({"ids": [item.id.0], "keepEmpty": true});
+    paths::see_all_points(h)?;
+    let kept = h.dom.editing.replace(Some(item));
+    let r = atomically(h, |h| on_doc(h, item.doc.uid, true, |h| clear_releasing(h, &released, &params)));
+    h.dom.editing.set(kept);
+    r?;
     Ok(Data::Undefined)
+}
+
+/// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
+/// path releases its mask, so the object above it does not become the clipping path.
+pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter()
+        .filter_map(|i| {
+            let p = d.parent_of(*i)?;
+            let n = d.node(p)?;
+            (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
+        })
+        .collect()
+}
+
+/// Whether releasing the masks of `released` and deleting `removed` would leave one of those groups
+/// an ordinary group named as a tracing with an image first in it, which would make it a tracing.
+pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: &[NodeId]) -> bool {
+    if released.is_empty() {
+        return false;
+    }
+    let removed: std::collections::HashSet<NodeId> = removed.iter().copied().collect();
+    released.iter().filter_map(|g| d.node(*g)).any(|g| {
+        matches!(g.kind, NodeKind::Group { .. })
+            && g.name.as_deref() == Some(crate::cmd::TRACE_NAME)
+            && g.children().and_then(|c| c.iter().find(|n| !removed.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_)))
+    })
+}
+
+/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
+    for g in released {
+        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    }
+    command(h, "edit.clear", params)
 }
 
 /// The error of `remove()` and `removeAll()` for an object on a locked artboard.
@@ -2983,6 +3185,19 @@ fn makes_tracing(d: &Document, parent: NodeId, id: NodeId, at: Option<usize>) ->
     }
 }
 
+/// Whether deleting every object in `removed` together would leave one of their parents, an
+/// ordinary group named as a tracing, with an image first in it, which would make it a tracing.
+pub(super) fn removal_makes_tracing(d: &Document, removed: &[NodeId]) -> bool {
+    let going: std::collections::HashSet<NodeId> = removed.iter().copied().collect();
+    let mut parents: Vec<NodeId> = removed.iter().filter_map(|i| d.parent_of(*i)).collect();
+    parents.sort_unstable_by_key(|p| p.0);
+    parents.dedup();
+    parents
+        .into_iter()
+        .filter(|p| named_as_tracing(d, *p))
+        .any(|p| d.children(Some(p)).and_then(|c| c.iter().find(|n| !going.contains(&n.id))).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))))
+}
+
 /// Moves the object `id` to `to` with `node.move`, its index worked out once it has left its place.
 fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Result<(), HostError> {
     let index = with_doc(h, doc, |_, st| {
@@ -2995,9 +3210,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
             if d.parent_of(id) == Some(to.parent) {
                 return Ok(0);
             }
-            return Err(HostError::Error("a tracing's source image cannot leave its tracing".into()));
+            return Err(HostError::Error(SOURCE_STAYS.into()));
         }
         let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
+        // The clipping path itself, put back where it is, stays the clipping path.
+        let mask_stays = from.is_some_and(|(p, j, _)| p == Some(to.parent) && j == 0);
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -3009,11 +3226,19 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
                 {
                     i -= 1;
                 }
-                if how == Placement::Above { i + 1 } else { i }
+                let at = if how == Placement::Above { i + 1 } else { i };
+                // A place behind a clipping path is refused; an object put into the clip group
+                // itself goes directly above the clipping path.
+                if clips && at == 0 && !mask_stays {
+                    return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+                }
+                at
             }
             (_, None) => count,
         };
-        let at = if clips { at.max(1) } else { at };
+        // Any other place for the clipping path is left to `node.move`, which refuses it.
+        let stays = mask_stays && at == 0;
+        let at = if clips && !stays { at.max(1) } else { at };
         // The index `node.move` puts the object at: art stays below the ruler guides.
         // This is `Node::insert_index` on the parent's children without the object, read in place
         // so that no list of them is copied.
@@ -3172,7 +3397,7 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `toString()` of an object with a name: `[Class name]`, `[PathItem ]` for an object with no name.
-fn named_text(class: &str, name: Answer) -> Answer {
+pub(super) fn named_text(class: &str, name: Answer) -> Answer {
     match name? {
         Data::String(n) => Ok(text(format!("[{class} {n}]"))),
         _ => Ok(text(format!("[{class} ]"))),
@@ -3188,7 +3413,7 @@ fn doc_to_string(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `toString()` of an object without a name: `[Class]`.
-fn class_text(name: &'static str) -> HostMember {
+pub(super) fn class_text(name: &'static str) -> HostMember {
     HostMember::Method(Rc::new(move |_| Ok(text(format!("[{name}]")))))
 }
 
@@ -3255,16 +3480,32 @@ const ENUMS: &[(&str, &[&str])] = &[
 /// holds.
 pub(super) fn install(realm: &mut Realm, link: &Link) -> std::result::Result<(), RunError> {
     text::install_enums(realm)?;
-    for (name, members) in ENUMS.iter().chain(save_open::ENUMS).chain(print::ENUMS).chain(images::ENUMS).chain(tracing::ENUMS) {
+    // An enumeration the save or rasterize options also define (`SVGFontType`, `AntiAliasingMethod`) is defined once,
+    // with every member.
+    let screens = save_open::screens::ENUMS.iter().filter(|(n, _)| !save_open::ENUMS.iter().chain(raster_capture::ENUMS).any(|(m, _)| m == n));
+    for (name, members) in ENUMS
+        .iter()
+        .chain(save_open::ENUMS)
+        .chain(screens)
+        .chain(print::ENUMS)
+        .chain(raster_capture::ENUMS)
+        .chain(images::ENUMS)
+        .chain(tracing::ENUMS)
+    {
         let mut items: Vec<_> = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         let aliases = save_open::ALIASES.iter().filter(|(e, _, _)| e == name);
         items.extend(aliases.map(|(_, alias, m)| (alias.to_string(), HostItem::Value(text(format!("{name}.{m}"))))));
+        realm.define_host_object(name, items)?;
+    }
+    for (name, members) in perspective::enums() {
+        let items = members.iter().map(|m| (m.to_string(), HostItem::Value(text(format!("{name}.{m}"))))).collect();
         realm.define_host_object(name, items)?;
     }
     let blend_modes = BLEND_MODES.iter().map(|(m, _)| (m.to_string(), HostItem::Value(text(format!("BlendModes.{m}"))))).collect();
     realm.define_host_object("BlendModes", blend_modes)?;
     variables::define_enums(realm)?;
     paths::install_enums(realm)?;
+    resources::install_enums(realm)?;
     realm.define_host_classes(classes(link), vec![("app".into(), host_ref("Application", &[]))])?;
     let l = link;
     // The application's members a script may name without `app.`, assigned as `app.<member>` is.
@@ -3286,6 +3527,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("selection", property(l, app_selection, app_set_selection), typed("*")),
         ("coordinateSystem", property(l, app_coords, app_set_coords), typed("CoordinateSystem")),
         ("getIsFileOpen", method(l, app_is_open), returns("boolean", &[("filePath", "string")])),
+        ("showColorPicker", method(l, app_show_color_picker), returns("Color", &[("color", "Color")])),
         ("redraw", method(l, app_redraw), returns("undefined", &[])),
         ("selectTool", method(l, app_select_tool), returns("boolean", &[("toolName", "string")])),
         ("undo", method(l, app_undo), returns("undefined", &[])),
@@ -3295,6 +3537,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     ]);
     application.push(("textFonts".into(), text::app_text_fonts(l), MemberInfo { collection: true, ..typed("TextFonts") }));
     application.push(later(l, "Application", "beep"));
+    application.extend(perspective::application_members(l));
     application.extend(preferences::app_members());
     application.extend(matrix::app_members(l));
     application.extend(clipboard::app_members(l));
@@ -3377,15 +3620,17 @@ fn classes(link: &Link) -> Vec<HostClass> {
         ("views", get(l, doc_views), MemberInfo { collection: true, ..typed("Views") }),
         ("toString", method(l, doc_to_string), returns("string", &[])),
     ]);
+    document.extend(resources::document_members(l));
     document.extend(defaults::document_members(l));
     document.extend(text::styles::doc_members(l));
-    document.extend(["swatches", "symbols"].into_iter().map(|m| later(l, "Document", m)));
     document.extend(layers::document_members(l));
+    document.extend(perspective::document_members(l));
     document.extend(variables::document_members(l));
     document.extend(save_open::document_members(l));
     document.extend(print::document_members(l));
     document.extend(images::document_members(l));
     document.push(("tags".into(), get(l, tags::doc_tags), MemberInfo { collection: true, ..typed("Tags") }));
+    document.extend(raster_capture::document_members(l));
     classes.push(class("Document", None, document, None));
     classes.push(class(
         "Views",
@@ -3535,13 +3780,16 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(ITEM_CLASSES.iter().filter(|c| !own(c)).map(|c| {
         let mut members = layers::members(c, l);
         members.extend(variables::item_members(l, c));
-        if *c == "PathItem" {
-            members.extend(paths::path_item_members(l));
+        match *c {
+            "PathItem" => members.extend(paths::path_item_members(l)),
+            "SymbolItem" => members.extend(resources::symbol_item_members(l)),
+            _ => {}
         }
         class(c, Some("PageItem"), members, None)
     }));
     classes.extend(paths::classes(l));
     classes.extend(colors::classes(l));
+    classes.extend(resources::classes(l));
     classes.extend(text::classes(l));
     classes.extend(variables::classes(l));
     classes.extend(layers::classes(l));
@@ -3550,6 +3798,7 @@ fn classes(link: &Link) -> Vec<HostClass> {
     classes.extend(tracing::classes(l));
     classes.extend(save_open::classes(l));
     classes.extend(print::classes(l));
+    classes.extend(raster_capture::classes(l));
     classes.extend(tags::classes(l));
     classes
 }

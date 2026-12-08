@@ -312,10 +312,10 @@ impl Document {
 mod tests {
     use super::*;
     use crate::{GraphDesign, OpacityMask, PatternDef, Symbol};
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
 
     fn rect(id: u64) -> Node {
-        Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art())
+        Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), crate::Appearance::default_art())
     }
 
     fn masked(id: u64, art: Node) -> Node {
