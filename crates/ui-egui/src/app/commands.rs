@@ -15,6 +15,41 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
     }
 }
 
+/// The `warnings` list of the reply `v` of a command whose list the status bar shows, joined by "; ": `cut.export`
+/// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
+/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. `None` for other
+/// commands and for an empty list.
+fn listed_warnings(id: &str, v: &Value) -> Option<String> {
+    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults") {
+        return None;
+    }
+    let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
+    (!listed.is_empty()).then_some(listed)
+}
+
+/// The warning the status bar shows for the reply `v` of command `id`: a batch's or panel event's first step warning,
+/// else the reply's `warning` followed by its [`listed_warnings`].
+fn command_status_warning(id: &str, v: &Value) -> Option<String> {
+    if matches!(id, "command.batch" | "plugin.panelEvent") {
+        return panels::command_warning(v).map(str::to_string);
+    }
+    let warning = v.get("warning").and_then(Value::as_str);
+    match (warning, listed_warnings(id, v)) {
+        (Some(warning), Some(listed)) => Some(format!("{warning}; {listed}")),
+        (Some(warning), None) => Some(warning.to_string()),
+        (None, listed) => listed,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn command_status_warning_keeps_preview_and_listed_warnings() {
+    let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
+    for id in ["cut.export", "file.newProfiles.applyDefaults"] {
+        assert_eq!(command_status_warning(id, &reply).as_deref(), Some("Preview warning; Profile warning; Font warning"));
+    }
+}
+
 fn substitute_style_description(font: &Value) -> Option<String> {
     if font["status"] != "substitute" {
         return None;
@@ -296,11 +331,7 @@ impl VectorcraftApp {
                         self.ui.view.pixel_preview = true;
                     }
                 }
-                // Choosing a data set, or stepping to one, clears the status bar. The reply's `warning`
-                // below then shows when no object is bound to a variable the data set has a value for.
-                if matches!(id, "dataset.select" | "dataset.next" | "dataset.prev") {
-                    self.status("");
-                }
+                self.clear_command_status(id);
                 // A font applied with Character's font menu or Find Font's Change becomes the newest recent font.
                 // Find Font's Change records the family the text now carries (any name of it is stored as its
                 // own name), and only when it changed some text.
@@ -327,17 +358,7 @@ impl VectorcraftApp {
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
                 // commands' warnings in the step results; show the first when the reply has none.
-                // `cut.export` lists its encoding's warnings, which a cut file written once the
-                // replace question is answered reports here.
-                let listed = (id == "cut.export")
-                    .then(|| v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
-                    .filter(|w| !w.is_empty());
-                let warning = if matches!(id, "command.batch" | "plugin.panelEvent") {
-                    panels::command_warning(v)
-                } else {
-                    v.get("warning").and_then(Value::as_str).or(listed.as_deref())
-                };
-                if let Some(w) = warning {
+                if let Some(w) = command_status_warning(id, v).as_deref() {
                     self.set_command_warning(id, w);
                 }
             }
@@ -379,8 +400,27 @@ impl VectorcraftApp {
         self.trace_runs.notes_status = Some((self.ui.status.clone(), self.ui.status_sets));
     }
 
+    /// Before command `id`'s warning shows: choosing a data set, or stepping to one, clears the status bar, and the
+    /// reply's `warning` then shows when no object is bound to a variable the data set has a value for. Use Profile
+    /// Defaults clears the warning an earlier run of it left, while the status bar still shows it.
+    fn clear_command_status(&mut self, id: &str) {
+        match id {
+            "dataset.select" | "dataset.next" | "dataset.prev" => self.status(""),
+            "file.newProfiles.applyDefaults" => {
+                let left = self.ui.profile_defaults_warning.take();
+                io::clear_notes_left(self, left);
+            }
+            _ => {}
+        }
+    }
+
     fn set_command_warning(&mut self, id: &str, warning: &str) {
-        self.ui.status = warning.to_string();
+        if id == "file.newProfiles.applyDefaults" {
+            self.status(warning);
+            self.ui.profile_defaults_warning = Some((self.ui.status.clone(), self.ui.status_sets));
+        } else {
+            self.ui.status = warning.to_string();
+        }
         if id != "text.replaceFont" {
             self.ui.replace_font_warning = None;
         }

@@ -2085,3 +2085,108 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
     app.run("view.guides", json!({})).unwrap();
     assert!(!app.ui.view.guides);
 }
+
+/// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a
+/// document. Clicking a profile gives the open document that profile's default fill and stroke: here the shipped
+/// Print profile puts back the white fill and 1 pt black stroke that the document's Default Graphic Style had before
+/// it was redefined.
+#[test]
+fn use_profile_defaults_lists_the_profiles_and_gives_the_document_their_fill_and_stroke() {
+    use crate::tests::panel_harness::Panel;
+
+    const MENU: &str = USE_PROFILE_DEFAULTS;
+    const ID: &str = "file.newProfiles.applyDefaults";
+    const STYLE: &str = "Default Graphic Style";
+    let draw = draw_use_profile_defaults;
+
+    let file = menu_nodes("File");
+    let rows: Vec<(String, String, Value)> = command_rows(submenu_nodes(&file, MENU).unwrap_or_default())
+        .into_iter()
+        .map(|(label, id, params)| (label.to_string(), id.to_string(), params.clone()))
+        .collect();
+    let expected: Vec<(String, String, Value)> =
+        vectorcraft_engine::cmd::newdoc::profile_names().map(|name| (name.to_string(), ID.to_string(), json!({ "name": name }))).collect();
+    assert!(!expected.is_empty());
+    assert_eq!(rows, expected);
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    assert!(!enabled(&app, ID), "grayed out without a document");
+    app.run("file.new", json!({"colorMode": "rgb"})).unwrap();
+    let style = |app: &VectorcraftApp| app.session.active().and_then(|st| st.doc.graphic_style(STYLE).map(|g| g.appearance.clone()));
+    let paint = |app: &VectorcraftApp| (app.session.paint.fill.clone(), app.session.paint.stroke.clone(), app.session.paint.stroke_width);
+    let (shipped_style, shipped_paint) = (style(&app), paint(&app));
+    assert!(shipped_style.is_some());
+    // The document's Default Graphic Style redefined as no fill and a 0.25 pt stroke.
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    app.run("stroke.set", json!({"weight": 0.25})).unwrap();
+    app.run("graphicStyle.redefine", json!({"name": STYLE})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    assert_ne!(style(&app), shipped_style);
+    assert_ne!(paint(&app), shipped_paint);
+    assert!(enabled(&app, ID));
+
+    let mut menu = Panel::new(app, draw);
+    menu.click(MENU);
+    assert!(menu.menu_item_enabled("Print"));
+    menu.click_menu_item("Print");
+    let app = menu.app();
+    assert_eq!(style(&app), shipped_style, "the shipped Print profile's Default Graphic Style");
+    assert_eq!(paint(&app), shipped_paint, "new art starts with the shipped fill and stroke");
+}
+
+/// File › Use Profile Defaults.
+const USE_PROFILE_DEFAULTS: &str = "Use Profile Defaults";
+
+/// The real File › Use Profile Defaults rows, drawn as a menu of their own so each row has one name.
+fn draw_use_profile_defaults(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    model::refresh(app, ui.ctx());
+    let file = app.menus.bar.menus.iter().find(|m| m.title == "File").unwrap();
+    let items = submenu_nodes(&file.children, USE_PROFILE_DEFAULTS).unwrap().to_vec();
+    let bar = craft::tracked::Tracked::new(craft::menu::MenuBar::new(vec![craft::menu::Menu::new(USE_PROFILE_DEFAULTS, items)]));
+    craft::menu::MenuBarUi::new(&bar).show(ui);
+}
+
+/// A color profile in the profile's file that can't be used is named in the status bar after File › Use Profile
+/// Defaults, as New Document names it, and a later profile without warnings clears it.
+#[test]
+fn use_profile_defaults_says_what_the_profile_could_not_bring() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let root = vectorcraft_testkit::TempDir::new("menu-use-profile-defaults");
+    let dir = root.join("profiles");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.attach_new_doc_profiles(dir.clone());
+    app.run("file.new", json!({"profile": null})).unwrap();
+    // A Print profile whose file carries damaged color profile data.
+    let saved = app.session.execute("file.saveCopy", &json!({"compress": false})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    let broken = format!("Profile RGB broken 8350 {}", std::process::id());
+    file["profiles"] = json!({ broken.clone(): {"mime": "application/vnd.iccprofile", "data": "AAAA"} });
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Print.vectorcraft"), serde_json::to_vec(&file).unwrap()).unwrap();
+    app.ui.status.clear();
+
+    let mut menu = Panel::new(app, draw_use_profile_defaults);
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    let status = menu.app().ui.status.clone();
+    assert!(status.contains(&broken), "the status bar names the color profile: {status:?}");
+    // A profile that brings everything clears the earlier warning.
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    let status = menu.app().ui.status.clone();
+    assert!(!status.contains(&broken), "the earlier warning is cleared: {status:?}");
+    assert!(status.is_empty());
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    menu.app().ui.status = "Find Font warning".to_string();
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    assert_eq!(menu.app().ui.status, "Find Font warning");
+}
