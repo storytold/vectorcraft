@@ -546,12 +546,16 @@ fn grow(sp: &mut SubPath, n: usize) {
 }
 
 /// Where `sp` sits when everything it draws is one point (a one-click path), or `None` when it
-/// draws more. An open path's first incoming and last outgoing handles draw nothing and are not
-/// counted; a path with no anchors is a point at the origin.
+/// draws more. A one-anchor path has no segments, open or closed, so none of its handles count; an
+/// open path's first incoming and last outgoing handles draw nothing and are not counted either. A
+/// path with no anchors is a point at the origin.
 fn point_of(sp: &SubPath) -> Option<Point> {
     let Some(f) = sp.anchors.first() else {
         return Some(Point::ZERO);
     };
+    if sp.segment_count() == 0 {
+        return Some(f.p);
+    }
     let last = sp.anchors.len() - 1;
     let drawn = |i: usize, a: &Anchor| a.p == f.p && (a.h_in == f.p || (!sp.closed && i == 0)) && (a.h_out == f.p || (!sp.closed && i == last));
     sp.anchors.iter().enumerate().all(|(i, a)| drawn(i, a)).then_some(f.p)
@@ -979,9 +983,14 @@ impl PathPair {
             grow(&mut sb, m);
             // A key that is a single point has no segments to keep open or closed, so it takes the
             // other key's: every step of a closed path blended to a point keeps its closing segment.
-            // Its anchors and handles all go to the point, so a handle that drew nothing while the
-            // point was open does not bend the closing segment.
+            // Its anchors and handles all go to the point, so a handle that drew nothing on the
+            // point does not bend the closing segment. When both keys are points, each
+            // goes to its own point, so no step grows a curve out of a handle that drew nothing.
             match points {
+                (Some(p), Some(q)) => {
+                    collapse_to(&mut sa, p);
+                    collapse_to(&mut sb, q);
+                }
                 (Some(p), None) => {
                     collapse_to(&mut sa, p);
                     sa.closed = sb.closed;
@@ -990,7 +999,7 @@ impl PathPair {
                     collapse_to(&mut sb, p);
                     sb.closed = sa.closed;
                 }
-                _ => {}
+                (None, None) => {}
             }
             if closed && !explicit {
                 let r = best_rotation(&sa, &sb);
@@ -3005,6 +3014,28 @@ mod tests {
         let step = lerp_path(&circle, &pair, 0.75);
         assert_eq!(step.subpaths.len(), 1);
         assert_eq!((step.subpaths[0].closed, step.subpaths[0].segment_count()), (true, n), "a point split with a rounding error");
+    }
+
+    /// A closed one-anchor path has no segments, so its handles draw nothing and it counts as a
+    /// point: blended to a closed path it draws only the point, and blended to another point no
+    /// step grows a curve out of its handles.
+    #[test]
+    fn closed_one_anchor_path_with_handles_blends_as_a_point() {
+        let at = Point::ZERO;
+        let stray = Anchor { p: at, h_in: Point::new(0.0, 100.0), h_out: Point::new(-50.0, 30.0), kind: Anchor::corner(at).kind };
+        let singleton = PathData::single(SubPath::new(vec![stray], true));
+        let is_point = |p: &PathData| p.bounds().is_none_or(|r| r.width() < 1e-9 && r.height() < 1e-9);
+        let circle = shapes::ellipse(Rect::new(200.0, 0.0, 240.0, 40.0));
+        let n = circle.subpaths[0].anchors.len();
+        let end = lerp_path(&circle, &singleton, 1.0);
+        assert_eq!(end.subpaths.len(), 1);
+        assert_eq!((end.subpaths[0].closed, end.subpaths[0].segment_count()), (true, n), "the closed singleton counts as a point");
+        assert!(is_point(&end), "the last step draws only the point: {:?}", end.bounds());
+        let other = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(100.0, 0.0)); 2], false));
+        for t in [0.25, 0.75] {
+            let step = lerp_path(&singleton, &other, t);
+            assert!(is_point(&step), "the step at {t} draws only a point: {:?}", step.bounds());
+        }
     }
 
     /// A blend between two gradients that repeat steps the count; one between a gradient that
