@@ -14,12 +14,17 @@
 //! With the Reflect tool, a click also sets the first point of an axis, and a second click
 //! reflects the selection across the line through both points (Alt on it reflects a copy); a
 //! drag from there draws the axis from that first point.
+//!
+//! A drag that starts on the reference point moves the point instead of transforming the
+//! selection (#11020): the pointer shows a move cursor over it, the dragged point snaps as a drawn
+//! point does (the selection's own anchors and center included), and the release sets the point
+//! there without changing the document.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag;
@@ -86,18 +91,41 @@ struct Drag {
     /// when the Alt state at the release changes what it transforms.
     pointer: Point,
     shift: bool,
+    /// The pointer's own movement since the press, before snapping: a snapped press can turn a
+    /// level drag diagonal, so Scale's Shift-drag uses this to pick an axis (#6324).
+    moved: Vec2,
     last: Affine,
     /// The document revision at the press: a press whose document or selection changes before it
     /// becomes a drag is dropped, so its reference point is never applied to other objects.
     revision: (u64, u64),
+    /// The press was on the reference point: a drag moves the point and transforms nothing.
+    pivot: bool,
 }
 
+/// How near (in screen pixels) a press must be to the reference point to drag the point itself.
+const GRAB_REFERENCE_POINT: f64 = 6.0;
+
 impl Drag {
+    /// A drag that transforms the selection has begun, so ending it early cancels an interaction.
+    fn transforming(&self) -> bool {
+        self.began && !self.pivot
+    }
+
     /// The angle Scale and Reflect act along, for a drag that copies (`copy`) or not, and that
     /// transforms only pattern tiles (`patterns_only`, the backquote key) or not.
     fn angle_for(&self, copy: bool, patterns_only: bool) -> f64 {
         if self.anchors && !copy && !patterns_only { 0.0 } else { self.angle }
     }
+}
+
+/// The pointer drag [`TransformTool::solve`] turns into a transform.
+struct SolveDrag {
+    start: Point,
+    p: Point,
+    /// The pointer's own movement since the press, before snapping (#6324).
+    moved: Vec2,
+    shift: bool,
+    bounds: Rect,
 }
 
 /// The first point of a Reflect axis set by a click, waiting for the second point, with the
@@ -126,6 +154,11 @@ pub struct TransformTool {
     hover: Vec<Overlay>,
     /// What the dragged pointer snaps to, gathered when the drag begins.
     snap: Option<PointSnap>,
+}
+
+/// The selected objects and ruler guides, which a reference point set by a click belongs to.
+fn selected_ids(cx: &ToolContext) -> Vec<NodeId> {
+    cx.selection.objects.iter().chain(&cx.selection.guides).copied().collect()
 }
 
 fn about(o: Point, a: Affine) -> Affine {
@@ -170,10 +203,11 @@ impl TransformTool {
     }
 
     /// The effective reference point: the custom one if it belongs to the current selection,
-    /// otherwise the centre of its bounding box (rotated with rotated objects).
+    /// otherwise the centre of its bounding box (rotated with rotated objects). With ruler guides
+    /// selected, it is the center of the objects' box and the guides' lines together.
     pub fn reference_point(&self, cx: &ToolContext) -> Option<Point> {
         if let Some((p, ids)) = &self.origin
-            && *ids == cx.selection.objects
+            && *ids == selected_ids(cx)
             && !ids.is_empty()
         {
             return Some(*p);
@@ -181,7 +215,29 @@ impl TransformTool {
         // Anchors selected with Direct Selection transform alone, about their own centre.
         vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
             .map(|b| b.center())
-            .or_else(|| selection_box(cx).map(|b| b.center()))
+            .or_else(|| if self.guide_lines(cx).is_empty() { selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) })
+    }
+
+    /// The selected ruler guides the tool transforms, as the boxes of the lines they stand for
+    /// ([`vectorcraft_doc::Document::guide_line`]): those that can be edited, with objects
+    /// selected, and with the Rotate tool also without.
+    fn guide_lines(&self, cx: &ToolContext) -> Vec<Rect> {
+        if cx.selection.is_empty() && self.kind != TransformKind::Rotate {
+            return vec![];
+        }
+        let d = cx.doc;
+        let guides = cx.selection.guides.iter().filter_map(|id| d.ruler_guide(*id)).filter(|g| d.guide_editable(g));
+        guides.filter_map(|g| d.guide_line(&g)).map(|(a, b)| Rect::from_points(a, b)).collect()
+    }
+
+    /// The bounding box of the selected objects and the lines of the guides the tool transforms.
+    fn bounds(&self, cx: &ToolContext) -> Option<Rect> {
+        self.guide_lines(cx).into_iter().fold(selection_bounds(cx), |acc, r| Some(acc.map_or(r, |acc| acc.union(r))))
+    }
+
+    /// Is there anything selected for the tool to transform?
+    fn has_target(&self, cx: &ToolContext) -> bool {
+        !cx.selection.is_empty() || !self.guide_lines(cx).is_empty()
     }
 
     /// Transform for dragging from `start` to `p` about `o`; returns the matrix and a readout.
@@ -194,7 +250,7 @@ impl TransformTool {
     /// and Shift's 45° steps start from the box's axes. A Reflect axis drawn by the drag is the
     /// line the pointer draws on the page.
     pub fn matrix_in(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, String) {
-        let (m, a, b) = self.solve(angle, o, start, p, shift, bounds);
+        let (m, a, b) = self.solve(angle, o, SolveDrag { start, p, moved: p - start, shift, bounds });
         (m, self.label(a, b))
     }
 
@@ -225,7 +281,8 @@ impl TransformTool {
     /// axis in degrees counter-clockwise (Reflect), the scale along the box's width and height
     /// (Scale), or the angle of the shear axis (0 horizontal, 90 vertical) and the shear angle as
     /// `object.shear` takes it (Shear).
-    fn solve(&self, angle: f64, o: Point, start: Point, p: Point, shift: bool, bounds: Rect) -> (Affine, f64, f64) {
+    fn solve(&self, angle: f64, o: Point, d: SolveDrag) -> (Affine, f64, f64) {
+        let SolveDrag { start, p, moved, shift, bounds } = d;
         let frame = OrientedBox { angle, rect: Rect::ZERO };
         let local = |v: Vec2| frame.to_doc().inverse() * v.to_point();
         match self.kind {
@@ -238,17 +295,28 @@ impl TransformTool {
                 if v.hypot() < 1e-9 {
                     v = (frame.to_doc() * Point::new(0.0, 1.0)).to_vec2();
                 } else if shift {
-                    v = (frame.to_doc() * vectorcraft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
+                    v = (frame.to_doc() * craft_geom::constrain_angle(local(v).to_vec2(), 45.0).to_point()).to_vec2();
                 }
                 let theta = v.y.atan2(v.x);
-                (reflect_matrix(o, theta), vectorcraft_geom::normalize_deg(-theta.to_degrees()), 0.0)
+                (reflect_matrix(o, theta), craft_geom::normalize_deg(-theta.to_degrees()), 0.0)
             }
             TransformKind::Scale => {
                 let d0 = local(start - o).to_vec2();
                 let d1 = local(p - o).to_vec2();
                 let ratio = |a: f64, b: f64| if a.abs() > 1e-6 { b / a } else { 1.0 };
                 let (mut sx, mut sy) = (ratio(d0.x, d1.x), ratio(d0.y, d1.y));
-                if shift {
+                // Shift: a drag within 22.5° of an axis scales along that axis alone, a diagonal
+                // one uniformly (#6324). The pointer's own movement decides, in the box's axes; a
+                // snapped press can otherwise turn a level drag diagonal. A drag that starts level
+                // with the reference point on that axis has nothing to scale it by, so it stays uniform.
+                let moved_local = local(moved).to_vec2();
+                let axis_angle = moved_local.y.abs().atan2(moved_local.x.abs()).to_degrees();
+                let along = moved_local.hypot() > 1e-9;
+                if shift && along && axis_angle <= 22.5 && d0.x.abs() > 1e-6 {
+                    sy = 1.0;
+                } else if shift && along && axis_angle >= 67.5 && d0.y.abs() > 1e-6 {
+                    sx = 1.0;
+                } else if shift {
                     let l2 = d0.hypot2();
                     let k = if l2 > 1e-12 { d1.dot(d0) / l2 } else { 1.0 };
                     sx = k;
@@ -312,6 +380,11 @@ impl TransformTool {
     fn dialog(&self, o: Point) -> Action {
         Action::Dialog(self.kind.id().into(), self.kind.dialog_fields(o))
     }
+
+    /// Is `p` on the reference point, close enough for a press there to drag the point?
+    fn on_reference_point(&self, cx: &ToolContext, p: Point) -> bool {
+        self.reference_point(cx).is_some_and(|r| p.distance(r) <= cx.tol(GRAB_REFERENCE_POINT))
+    }
 }
 
 impl Tool for TransformTool {
@@ -331,13 +404,14 @@ impl Tool for TransformTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Down => {
-                let Some(bounds) = selection_bounds(cx) else { return vec![] };
+                let Some(bounds) = self.bounds(cx) else { return vec![] };
                 self.hover.clear();
                 let (pick, _) = snap_pick(cx, p);
                 // Alt: decided on release. A click sets the point and opens the dialog; a drag
                 // transforms a copy about the reference point as it was. With a Reflect axis waiting
                 // for its second point, a drag draws the axis from its first point.
                 self.axis_to = None;
+                let pivot = self.on_reference_point(cx, p);
                 let origin = self.axis_first(cx).or_else(|| self.reference_point(cx)).unwrap_or(bounds.center());
                 let anchors = vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure()).is_some();
                 let angle = selection_box(cx).map_or(0.0, |b| b.angle);
@@ -352,8 +426,10 @@ impl Tool for TransformTool {
                     anchors,
                     pointer: p,
                     shift: false,
+                    moved: Vec2::ZERO,
                     last: Affine::IDENTITY,
                     revision: cx.revision,
+                    pivot,
                 });
                 vec![]
             }
@@ -371,17 +447,36 @@ impl Tool for TransformTool {
                         return out;
                     }
                     d.began = true;
-                    // The selection moves, so only the other objects are targets. The Scale tool's
-                    // drag scales; the others move the art about the reference point.
-                    let targets = || Targets::collect(cx.doc, &cx.selection.objects, None);
-                    self.snap =
-                        Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
-                    out.push(Action::Begin(self.kind.label().into()));
+                    if d.pivot {
+                        // The selection stays where it is, so its own anchors and center are
+                        // targets for the point too.
+                        self.snap = Some(PointSnap::new(cx, || Targets::collect(cx.doc, &[], None)));
+                    } else {
+                        // The selection moves, so only the other objects are targets. The Scale tool's
+                        // drag scales; the others move the art about the reference point.
+                        let targets = || Targets::collect(cx.doc, &cx.selection.objects, None);
+                        self.snap =
+                            Some(if self.kind == TransformKind::Scale { PointSnap::scaling(cx, targets) } else { PointSnap::moving(cx, targets) });
+                        out.push(Action::Begin(self.kind.label().into()));
+                    }
                 }
+                if d.pivot {
+                    // Dragging the reference point moves it and records nothing in the document.
+                    let (p, guides) = self.snap.as_ref().map_or((p, vec![]), |s| s.snap(cx, p));
+                    self.hover = guides;
+                    d.pointer = p;
+                    self.drag = Some(d);
+                    return out;
+                }
+                let moved = p - d.start;
                 let (p, guides) = self.snap.as_ref().map_or((p, vec![]), |s| s.snap(cx, p));
                 self.hover = guides;
-                let (m, a, b) = self.solve(d.angle_for(ev.mods.alt, ev.backquote), d.origin, d.pick, p, ev.mods.shift, d.bounds);
-                (d.last, d.pointer, d.shift) = (m, p, ev.mods.shift);
+                let (m, a, b) = self.solve(
+                    d.angle_for(ev.mods.alt, ev.backquote),
+                    d.origin,
+                    SolveDrag { start: d.pick, p, moved, shift: ev.mods.shift, bounds: d.bounds },
+                );
+                (d.last, d.pointer, d.shift, d.moved) = (m, p, ev.mods.shift, moved);
                 self.drag = Some(d);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
@@ -389,13 +484,32 @@ impl Tool for TransformTool {
                 out
             }
             PointerKind::Up => {
+                // A dragged reference point lands where the pointer is released, snapped as during
+                // the drag, so the release position is snapped before the drag's snap state ends.
+                let released = match self.drag {
+                    Some(d) if d.began && d.pivot => Some(self.snap.as_ref().map_or(p, |s| s.snap(cx, p).0)),
+                    _ => None,
+                };
                 let Some(d) = self.end_drag() else { return vec![] };
-                if d.began {
+                if let Some(released) = released {
+                    // The reference point dragged to a new place, for the selection as it is. A
+                    // Reflect axis waiting from the old point is dropped, as a new point drops it.
+                    if d.revision == cx.revision {
+                        self.origin = Some((released, selected_ids(cx)));
+                        self.drop_axis();
+                    }
+                    vec![]
+                } else if d.began {
                     // The Alt and backquote states at release decide whether the result is a copy
                     // or moves only pattern tiles, and with anchors selected, whether it acts
                     // along the box or the page.
                     let m = if d.anchors {
-                        self.matrix_in(d.angle_for(ev.mods.alt, ev.backquote), d.origin, d.pick, d.pointer, d.shift, d.bounds).0
+                        self.solve(
+                            d.angle_for(ev.mods.alt, ev.backquote),
+                            d.origin,
+                            SolveDrag { start: d.pick, p: d.pointer, moved: d.moved, shift: d.shift, bounds: d.bounds },
+                        )
+                        .0
                     } else {
                         d.last
                     };
@@ -417,12 +531,16 @@ impl Tool for TransformTool {
                     }
                     self.drop_axis();
                     let copy = ev.mods.alt;
-                    let (m, _, _) = self.solve(d.angle_for(copy, ev.backquote), first, first, d.pick, false, d.bounds);
+                    let (m, _, _) = self.solve(
+                        d.angle_for(copy, ev.backquote),
+                        first,
+                        SolveDrag { start: first, p: d.pick, moved: d.pick - first, shift: false, bounds: d.bounds },
+                    );
                     vec![Action::Begin(self.kind.label().into()), preview(m, copy, ev.backquote), Action::Commit]
                 } else {
                     // A click sets the reference point; with Alt, it opens the dialog too. With the
                     // Reflect tool, a plain click also sets the first point of an axis.
-                    self.origin = Some((d.pick, cx.selection.objects.clone()));
+                    self.origin = Some((d.pick, selected_ids(cx)));
                     self.drop_axis();
                     if d.alt {
                         vec![self.dialog(d.pick)]
@@ -450,7 +568,7 @@ impl Tool for TransformTool {
             PointerKind::TripleClick => vec![],
             PointerKind::Move => {
                 if self.drag.is_none() {
-                    let (pick, hover) = if cx.selection.is_empty() { (p, vec![]) } else { snap_pick(cx, p) };
+                    let (pick, hover) = if self.has_target(cx) { snap_pick(cx, p) } else { (p, vec![]) };
                     self.hover = hover;
                     self.axis_to = self.axis_first(cx).map(|_| pick);
                 }
@@ -462,10 +580,11 @@ impl Tool for TransformTool {
     fn key(&mut self, cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         match key {
             // Escape cancels a drag, and drops the Reflect axis the drag was drawing from too.
+            // Escape while dragging the reference point leaves the point where it was.
             ToolKey::Escape if self.busy() => {
-                self.end_drag();
+                let transforming = self.end_drag().is_some_and(|d| d.transforming());
                 self.drop_axis();
-                vec![Action::Cancel]
+                if transforming { vec![Action::Cancel] } else { vec![] }
             }
             // Escape drops a Reflect axis waiting for its second point, and a press not yet
             // released with it, so the release sets no point; the reference point stays.
@@ -492,12 +611,13 @@ impl Tool for TransformTool {
     /// dropped too, as with Escape.
     fn drop_press(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drop_axis();
-        if self.end_drag().is_some_and(|d| d.began) { vec![Action::Cancel] } else { vec![] }
+        if self.end_drag().is_some_and(|d| d.transforming()) { vec![Action::Cancel] } else { vec![] }
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
         let reference = match self.drag {
+            Some(d) if d.began && d.pivot => Some(d.pointer),
             Some(d) => Some(d.origin),
             None => self.reference_point(cx),
         };
@@ -524,9 +644,17 @@ impl Tool for TransformTool {
         o
     }
 
-    fn cursor(&self, cx: &ToolContext, _p: Point, _m: Mods) -> Cursor {
-        if cx.selection.is_empty() {
+    fn cursor(&self, cx: &ToolContext, p: Point, _m: Mods) -> Cursor {
+        if !self.has_target(cx) {
             return Cursor::NotAllowed;
+        }
+        // Over the reference point, and while dragging it: a drag there moves the point.
+        let moving_point = match self.drag {
+            Some(d) => d.pivot,
+            None => self.on_reference_point(cx, p),
+        };
+        if moving_point {
+            return Cursor::Move;
         }
         match self.kind {
             TransformKind::Rotate if self.busy() => Cursor::Rotate,
@@ -569,7 +697,7 @@ impl Tool for TransformTool {
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.drop_axis();
-        if self.end_drag().is_some_and(|d| d.began) { vec![Action::Cancel] } else { vec![] }
+        if self.end_drag().is_some_and(|d| d.transforming()) { vec![Action::Cancel] } else { vec![] }
     }
 }
 
@@ -657,6 +785,35 @@ mod tests {
         assert_eq!(up.last(), Some(&Action::Commit));
     }
 
+    /// With only a ruler guide selected, the Rotate tool drags about the middle of the guide's
+    /// line, and Alt-click opens its dialog; the Scale tool still needs objects.
+    #[test]
+    fn the_rotate_tool_turns_a_selected_ruler_guide_alone() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
+        let mut s = Selection::default();
+        s.guides.push(g);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        assert_eq!(t.reference_point(&cx), Some(Point::new(100.0, 250.0)));
+        assert_ne!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::NotAllowed);
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 200.0, 250.0)).is_empty());
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 350.0));
+        assert_eq!(a[0], Action::Begin("Rotate".into()));
+        let m = matrix(&a[1]);
+        assert!((m * Point::new(100.0, 250.0)).distance(Point::new(100.0, 250.0)) < 1e-9);
+        assert!((m * Point::new(200.0, 250.0)).distance(Point::new(100.0, 350.0)) < 1e-9);
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 100.0, 350.0)).last(), Some(&Action::Commit));
+        t.pointer(&cx, &ev(PointerKind::Down, 50.0, 60.0).with_mods(alt()));
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 50.0, 60.0).with_mods(alt()));
+        assert!(matches!(up.as_slice(), [Action::Dialog(id, _)] if id == "rotate"), "{up:?}");
+        let mut scale = TransformTool::new(TransformKind::Scale);
+        assert_eq!(scale.reference_point(&cx), None);
+        assert!(scale.pointer(&cx, &ev(PointerKind::Down, 200.0, 250.0)).is_empty());
+        assert!(scale.pointer(&cx, &ev(PointerKind::Drag, 100.0, 350.0)).is_empty());
+    }
+
     #[test]
     fn click_sets_reference_point_then_drag_uses_it() {
         let (d, id) = doc_with_rect();
@@ -676,12 +833,140 @@ mod tests {
         assert!((m * Point::new(200.0, 200.0)).distance(Point::new(300.0, 250.0)) < 1e-9);
     }
 
+    /// A drag that starts on the reference point moves the point (#11020): the pointer shows the
+    /// move cursor there, the drag changes nothing in the document, the point snaps onto the
+    /// selection's anchor, and the next drag elsewhere transforms about the moved point as one
+    /// undo step.
+    #[test]
+    fn dragging_the_reference_point_moves_it_and_the_next_drag_turns_about_it() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let none = Mods::default();
+        for kind in [TransformKind::Rotate, TransformKind::Reflect, TransformKind::Scale, TransformKind::Shear] {
+            let mut t = TransformTool::new(kind);
+            assert_eq!(t.cursor(&cx, Point::new(151.0, 149.0), none), Cursor::Move, "{kind:?}");
+            assert_ne!(t.cursor(&cx, Point::new(250.0, 150.0), none), Cursor::Move, "{kind:?}");
+            assert!(t.pointer(&cx, &ev(PointerKind::Down, 151.0, 149.0)).is_empty(), "{kind:?}");
+            // Near the bottom-right corner: the point snaps onto it, and nothing is transformed.
+            assert!(t.pointer(&cx, &ev(PointerKind::Drag, 198.0, 203.0)).is_empty(), "{kind:?}");
+            assert_eq!(t.cursor(&cx, Point::new(198.0, 203.0), none), Cursor::Move, "{kind:?}");
+            let target = target_overlays(Point::new(200.0, 200.0), cx.tol(8.0));
+            assert!(target.iter().all(|o| t.overlays(&cx).contains(o)), "{kind:?}: {:?}", t.overlays(&cx));
+            assert!(t.pointer(&cx, &ev(PointerKind::Up, 198.0, 203.0)).is_empty(), "{kind:?}");
+            assert_eq!(t.reference_point(&cx), Some(Point::new(200.0, 200.0)), "{kind:?}");
+        }
+        // A Rotate drag from the top-right corner now turns about the bottom-right one.
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 200.0, 200.0));
+        t.pointer(&cx, &ev(PointerKind::Up, 200.0, 200.0));
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, 200.0, 100.0)).is_empty());
+        let a = t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 200.0));
+        assert_eq!(a[0], Action::Begin("Rotate".into()));
+        let m = matrix(&a[1]);
+        assert!((m * Point::new(200.0, 200.0)).distance(Point::new(200.0, 200.0)) < 1e-9, "{m:?}");
+        assert!((m * Point::new(200.0, 100.0)).distance(Point::new(100.0, 200.0)) < 1e-9, "{m:?}");
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 100.0, 200.0));
+        assert!(matches!(up.as_slice(), [Action::Preview(..), Action::Commit]), "{up:?}");
+    }
+
+    /// With snapping off the dragged reference point lands where the pointer leaves it. Escape, or
+    /// a press the engine drops, ends the drag with the point where it was and nothing to cancel,
+    /// and a Reflect axis waiting from the old point is dropped when the point moves.
+    #[test]
+    fn a_dragged_reference_point_lands_unsnapped_and_escape_keeps_the_old_one() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let mut c = cx(&d, &s, &p);
+        (c.smart_guides, c.snap_to_point) = (false, false);
+        let none = Mods::default();
+        let center = Point::new(150.0, 150.0);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, 173.0, 121.0)).is_empty());
+        assert!(t.key(&c, ToolKey::Escape, none).is_empty());
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 173.0, 121.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(center));
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 173.0, 121.0));
+        assert!(t.drop_press(&c).is_empty());
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 173.0, 121.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(center));
+        // A release away from the last drag position sets the point where the pointer is released.
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 173.0, 121.0));
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 181.0, 127.0)).is_empty());
+        assert_eq!(t.reference_point(&c), Some(Point::new(181.0, 127.0)));
+
+        let mut t = TransformTool::new(TransformKind::Reflect);
+        assert!(click(&mut t, &c, 100.0, 100.0, none).is_empty());
+        assert!(t.ends_on_escape(&c));
+        t.pointer(&c, &ev(PointerKind::Down, 100.0, 100.0));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, 120.0, 180.0)).is_empty());
+        assert!(t.pointer(&c, &ev(PointerKind::Up, 120.0, 180.0)).is_empty());
+        assert!(!t.ends_on_escape(&c));
+        assert_eq!(t.reference_point(&c), Some(Point::new(120.0, 180.0)));
+    }
+
     #[test]
     fn scale_shift_is_uniform() {
         let t = TransformTool::new(TransformKind::Scale);
         let (m, _) = t.matrix_for(Point::new(150.0, 150.0), Point::new(200.0, 200.0), Point::new(250.0, 240.0), true, Rect::ZERO);
         let c = m.as_coeffs();
         assert!((c[0] - c[3]).abs() < 1e-9 && c[0] > 1.0);
+    }
+
+    /// A Shift-drag along one axis scales along that axis alone, and a diagonal one scales
+    /// uniformly (#6324): the drag's own direction decides, within 22.5° of an axis.
+    #[test]
+    fn scale_shift_follows_the_drag_direction() {
+        let t = TransformTool::new(TransformKind::Scale);
+        let o = Point::new(100.0, 100.0);
+        let scales = |p: Point| {
+            let c = t.matrix_for(o, Point::new(150.0, 140.0), p, true, Rect::ZERO).0.as_coeffs();
+            (c[0], c[3])
+        };
+        // Sideways, a little off the level: width only.
+        let (sx, sy) = scales(Point::new(200.0, 145.0));
+        assert!((sx - 2.0).abs() < 1e-9 && (sy - 1.0).abs() < 1e-9, "{sx} {sy}");
+        // Up or down: height only.
+        let (sx, sy) = scales(Point::new(148.0, 180.0));
+        assert!((sx - 1.0).abs() < 1e-9 && (sy - 2.0).abs() < 1e-9, "{sx} {sy}");
+        // Diagonal: both, by the same factor.
+        let (sx, sy) = scales(Point::new(200.0, 180.0));
+        assert!((sx - sy).abs() < 1e-9 && sx > 1.0, "{sx} {sy}");
+        // A drag that starts straight above (beside) the reference point has no width (height) to
+        // scale, so a sideways (up or down) Shift-drag from there scales uniformly, as before.
+        let from = |start: Point, p: Point| {
+            let c = t.matrix_for(o, start, p, true, Rect::ZERO).0.as_coeffs();
+            (c[0], c[3])
+        };
+        let (sx, sy) = from(Point::new(100.0, 150.0), Point::new(150.0, 160.0));
+        assert!((sx - sy).abs() < 1e-9 && (sx - 1.2).abs() < 1e-9, "{sx} {sy}");
+        let (sx, sy) = from(Point::new(150.0, 100.0), Point::new(160.0, 150.0));
+        assert!((sx - sy).abs() < 1e-9 && (sx - 1.2).abs() < 1e-9, "{sx} {sy}");
+    }
+
+    /// The axis of a Shift-drag comes from the pointer's own movement: a press near a corner
+    /// snaps to it, and a level drag from there still scales the width alone.
+    #[test]
+    fn scale_shift_axis_follows_the_pointer_not_the_snapped_press() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let shift = Mods { shift: true, ..Default::default() };
+        let mut t = TransformTool::new(TransformKind::Scale);
+        t.pointer(&cx, &ev(PointerKind::Down, 198.0, 203.0).with_mods(shift));
+        let drag = t.pointer(&cx, &ev(PointerKind::Drag, 205.0, 203.0).with_mods(shift));
+        let c = matrix(drag.last().expect("a preview")).as_coeffs();
+        assert!((c[0] - 1.1).abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9, "the width alone: {c:?}");
     }
 
     #[test]
@@ -772,12 +1057,8 @@ mod tests {
         let (mut d, id) = doc_with_rect();
         let l = d.layers[0].id;
         let other = d.alloc_id();
-        d.insert(
-            Some(l),
-            1,
-            Node::path(other, vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 260.0, 340.0, 300.0)), Appearance::default_art()),
-        )
-        .unwrap();
+        d.insert(Some(l), 1, Node::path(other, craft_geom::shapes::rectangle(Rect::new(300.0, 260.0, 340.0, 300.0)), Appearance::default_art()))
+            .unwrap();
         let mut s = Selection::default();
         s.add(id);
         let p = paint();
@@ -901,7 +1182,7 @@ mod tests {
             1,
             vectorcraft_doc::Node::path(
                 other,
-                vectorcraft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0)),
+                craft_geom::shapes::rectangle(Rect::new(300.0, 300.0, 340.0, 340.0)),
                 vectorcraft_doc::Appearance::default_art(),
             ),
         )

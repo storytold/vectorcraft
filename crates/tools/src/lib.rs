@@ -6,6 +6,7 @@
 //! and journal entry. One-shot `Exec` actions run immediately. This makes every gesture replayable
 //! by the control channel and MCP, and keeps tools testable without a UI.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 pub mod addons;
 pub mod bbox;
@@ -54,11 +55,11 @@ pub mod trace_split;
 pub mod typewidget;
 pub mod xform;
 
+use craft_geom::{BezPath, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId, Selection, Unit};
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
@@ -67,7 +68,7 @@ mod cursor;
 mod input;
 mod readout;
 
-pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, ordinary_isolation};
+pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
 pub use cursor::Cursor;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use readout::Readout;
@@ -88,6 +89,11 @@ pub enum Overlay {
     /// the dash pattern: the pieces of one line, each starting where the one before it ends, dash
     /// as the whole line does.
     SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32, dash: Option<f64> },
+    /// Thin solid outlines of many objects in one color (the objects Global Edit takes). Later calls
+    /// return the same `paths` with the same `revision` for as long as the outlines do not change, and
+    /// a new `revision` when they do. The host strokes them again only when `revision` or the view
+    /// changes.
+    Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An anchor square: filled = selected.
@@ -121,24 +127,6 @@ pub enum Overlay {
 pub enum SurroundingUnit {
     Bytes,
     Chars,
-}
-
-/// The committed logical text around an IME cursor, or the documented reason it is unavailable.
-///
-/// This type stays free of any UI dependency: offsets are UTF-8 bytes into `text`, `cursor` is the
-/// primary selection end and `anchor` the other (so `cursor > anchor` is a reversed selection).
-/// `text` is already bounded to the caller's request and has the pre-edit removed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ImeSurrounding {
-    Available { text: String, cursor: usize, anchor: usize },
-    Unavailable(&'static str),
-}
-
-impl Default for ImeSurrounding {
-    /// Report surrounding text as unavailable because no document is active.
-    fn default() -> Self {
-        Self::Unavailable("no document is active")
-    }
 }
 
 /// A tool state machine.
@@ -244,19 +232,6 @@ pub trait Tool: Send {
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
     }
-    /// Would [`Tool::text_input`] insert `text` exactly as given? False when it filters control
-    /// characters, normalizes newlines, applies Typographer's Quotes or otherwise rewrites the
-    /// insertion. An IME commit the application rewrites is an application edit: its receipt must
-    /// be `Other`, never `InputMethod`.
-    fn text_input_is_verbatim(&self, _cx: &ToolContext, _text: &str) -> bool {
-        true
-    }
-    /// Does the tool's open typing session still match the document? False when an external edit
-    /// replaced the text under it: the next IME commit starts a fresh session, which is an
-    /// application-side reset, not an accepted IME insertion.
-    fn ime_session_matches_document(&self, _cx: &ToolContext) -> bool {
-        true
-    }
     /// IME composition (marked text) for the tool that wants text: `text` replaces the previous
     /// marked text (or the selection); an empty `text` ends the composition. `active_chars` is the
     /// clause being converted, in characters of `text`. The committed result arrives through
@@ -278,13 +253,6 @@ pub trait Tool: Send {
     fn ime_target(&self, _cx: &ToolContext) -> Option<(u64, u64, u64)> {
         None
     }
-    /// The committed logical text around the IME cursor, with UTF-8 byte offsets (`cursor` is the
-    /// primary end, `anchor` the other): the source for an outgoing surrounding-text payload
-    /// (egui's E21b). Pre-edit text is excluded and the offsets are remapped into the remaining
-    /// text; at most `max_bytes` bytes are copied (a wider selection is explicitly unavailable).
-    fn ime_surrounding(&self, _cx: &ToolContext, _max_bytes: usize) -> ImeSurrounding {
-        ImeSurrounding::Unavailable("the active tool has no IME text context")
-    }
     /// Is uncommitted IME text being shown? Keys, shortcuts and Undo wait while it is.
     fn composing(&self) -> bool {
         false
@@ -303,6 +271,18 @@ pub trait Tool: Send {
     /// the canvas hovers it again where the pointer is when the view, the document or the
     /// selection changes (the Selection tool while Alt shows Distance Guides).
     fn wants_rehover(&self) -> bool {
+        false
+    }
+    /// The object a click at `p` with `mods` would act on, which Smart Guides › Object
+    /// Highlighting outlines while the pointer rests there (the Eyedropper's source). None when a
+    /// click there acts on no object, or the tool does not name one.
+    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<NodeId> {
+        None
+    }
+    /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
+    /// the selection tool the session lends for Cmd/Ctrl? Direct Selection keeps a press on a shown
+    /// direction handle, where Cmd/Ctrl mirrors the opposite handle.
+    fn keeps_cmd_press(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> bool {
         false
     }
     /// What the Info panel shows for the tool as it is now: the drag in progress (a move of the
@@ -349,6 +329,12 @@ pub trait Tool: Send {
     /// one whose drag preview is costly (moving a large selection, Free Distort, the Width tool)
     /// doesn't redo it for each sample.
     fn wants_samples(&self) -> bool {
+        false
+    }
+    /// Does a stroke the tool draws now vary with an airbrush pen's finger wheel (a brush or tip
+    /// with Stylus Wheel variation)? A host that has to open a tablet interface of its own to read
+    /// the wheel opens it only while this is so.
+    fn reads_wheel(&self, _cx: &ToolContext) -> bool {
         false
     }
     /// Is the tool waiting for work it runs on another thread (the planar map of a large selection
@@ -457,14 +443,29 @@ pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
 
     pub fn doc_with_rect() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);
         let l = d.layers[0].id;
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
+        (d, id)
+    }
+
+    /// #8531: 21 polygons of 1000 sides at (40, 30)–(80, 70), 21,000 anchors (more than the
+    /// snap targets gather), drawn first, and over them a rectangle (200, 100)–(400, 300): the
+    /// document and the rectangle.
+    pub fn doc_with_rect_over_many_anchors() -> (Document, NodeId) {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        for i in 0..21 {
+            let id = d.alloc_id();
+            d.insert(Some(l), i, Node::path(id, shapes::polygon(Point::new(60.0, 50.0), 20.0, 1000, 0.0), Appearance::default_art())).unwrap();
+        }
+        let id = d.alloc_id();
+        d.insert(Some(l), 21, Node::path(id, shapes::rectangle(Rect::new(200.0, 100.0, 400.0, 300.0)), Appearance::default_art())).unwrap();
         (d, id)
     }
 
@@ -478,7 +479,7 @@ pub(crate) mod testutil {
             radii: [0.0; 4],
             kinds: Default::default(),
             radii_relative: false,
-            xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+            xf: craft_geom::Affine::translate((100.0, 100.0)),
         };
         let mut d = Document::new(500.0, 500.0);
         let (l, id) = (d.layers[0].id, d.alloc_id());
@@ -514,14 +515,14 @@ pub(crate) mod testutil {
     /// inside the clipping path's own shape and outside the moved region: the document, the clip
     /// group and the art.
     pub fn doc_with_moved_clip_region() -> (Document, NodeId, NodeId) {
-        fn moved(clip: &Node) -> Option<Option<(vectorcraft_geom::BezPath, vectorcraft_geom::FillRule)>> {
+        fn moved(clip: &Node) -> Option<Option<(craft_geom::BezPath, craft_geom::FillRule)>> {
             let mut moves = false;
             clip.walk(&mut |n| moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move"));
             if !moves {
                 return None;
             }
             Some(vectorcraft_doc::hit::clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
-                bp.apply_affine(vectorcraft_geom::Affine::translate((100.0, 0.0)));
+                bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
                 (bp, rule)
             }))
         }
@@ -582,9 +583,9 @@ pub(crate) mod testutil {
         let l = d.layers[0].id;
         let id = d.alloc_id();
         let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Path type", Default::default());
-        let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-            vectorcraft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
-            vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
         ]));
         t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.2, end: None };
         d.insert(Some(l), 1, Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(t)))).unwrap();
@@ -671,12 +672,14 @@ pub(crate) mod testutil {
             shape_widgets: true,
             fill_active: true,
             gradient_stop: None,
+            tool_paints: false,
             appearance_item: None,
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
             raster_sample: 1,
             preview_bounds: false,
+            scale_strokes: false,
             glyph_bounds: false,
             preview_memo: None,
             unit: Unit::Points,
@@ -689,9 +692,12 @@ pub(crate) mod testutil {
             selection_tolerance: 3.0,
             anchor_size: 3,
             path_only: false,
+            unfilled_interiors: false,
             type_path_only: false,
             double_click_isolate: true,
+            double_click_adds_anchor: false,
             select_behind: true,
+            behind_armed: false,
             highlight_anchors: true,
             snap_tolerance: 2.0,
             handles_multiple: true,

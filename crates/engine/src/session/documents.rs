@@ -51,15 +51,20 @@ impl Session {
             active: None,
             prefs: Prefs::default(),
             caps_lock: false,
+            artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
             clipboard: Clipboard::default(),
+            copies: 0,
+            clipboard_copied: false,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,
             tool: vectorcraft_tools::create("selection"),
             lender: None,
-            back_to_bucket: false,
+            back_to_painter: None,
+            stop_pick: None,
+            freeform_point_pick: None,
             held_input: Default::default(),
             input_count: 0,
             edit_started_by: None,
@@ -69,11 +74,16 @@ impl Session {
             selection_at_lend: None,
             lent_selection: None,
             last_selection_tool: None,
+            last_part_selection_tool: None,
+            press_lent: None,
+            behind_armed: None,
+            hover_lent: None,
             last_view: ViewInfo::default(),
             preview_memo: Default::default(),
             depth: 0,
             replaying: false,
             shape_drawn: false,
+            prefs_resets: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
             tool_set_since_reset: false,
@@ -82,6 +92,7 @@ impl Session {
             untitled_counter: 0,
             menu: Default::default(),
             gradient_stop: None,
+            gradient_mid: None,
             active_appearance_item: None,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
@@ -103,13 +114,21 @@ impl Session {
             profile_dir: None,
             color_settings_file: None,
             plugin_dir: None,
+            plugin_loads: Default::default(),
+            plugin_loads_in_background: false,
+            packs_seen: 0,
             scripts_dir: None,
+            startup_scripts_dir: None,
+            script_listing_clock: Default::default(),
             metadata_templates_dir: None,
             new_doc_profile_dir: None,
             proof_setup_dir: None,
             proof_setup_saves: 0,
             script_data_dir: None,
             plugin_output: None,
+            panel_states: Default::default(),
+            plugin_checked: Vec::new(),
+            plugin_calling: None,
             plugin_install_approval: None,
             plugin_grants_from_requests: false,
             recent_urls: vec![],
@@ -118,31 +137,41 @@ impl Session {
             journal_note: Default::default(),
             note_depth: 1,
             journal_query: false,
+            defaults_only_ran: None,
             explicit_undo_group: None,
             batch_stash: None,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
+            swatch_renames: Vec::new(),
             composite_names: Vec::new(),
             composite_names_registered: HashSet::new(),
             reading: false,
             place_hand_off: None,
+            image_only: std::cell::Cell::new(None),
             queue_hand_off: None,
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
             trace_hand_off: None,
+            concept: Default::default(),
+            retype_hand_off: None,
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
             recovery: Default::default(),
             in_tool_actions: false,
+            plugin_events: Default::default(),
+            plugin_event_frames: false,
             settled_warnings: None,
+            held_interaction: None,
             previewing: false,
             decoded_images: Default::default(),
             envelope_defaults: None,
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            holds_previews: false,
+            sampled_preview: None,
             press_options: None,
             press_options_stored: false,
             press_type_selection: None,
@@ -168,8 +197,20 @@ impl Session {
             script_console: Default::default(),
             script_runs: 0,
             script_frames: false,
+            script_queue: Default::default(),
+            script_queue_scope: None,
+            script_queue_then: None,
+            startup_loading: None,
+            startup_failures: vec![],
             script_high_water: Default::default(),
+            script_style_trail: Default::default(),
             script_in_run: false,
+            script_palettes: Default::default(),
+            overprint_after_run: false,
+            script_unfenced: None,
+            script_printers: None,
+            script_prints: Vec::new(),
+            window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
     }
@@ -210,6 +251,8 @@ impl Session {
             return;
         }
         self.press_type_selection = None;
+        self.press_lent = None;
+        self.behind_armed = None;
         let view = self.last_view;
         // The edit the tool computes on another thread and the input held for it belong to the
         // document being left. The switch goes on whatever they did, as for the deactivation.
@@ -218,9 +261,14 @@ impl Session {
         let _ = self.give_back_tool(view);
         let _ = self.deactivate_tool(view);
         // A batch leaves its interaction open in the document it leaves, to keep or roll back with
-        // the rest of the batch; anything else in progress (a drag) is cancelled.
+        // the rest of the batch; one that keeps on a switch is kept; anything else in progress (a
+        // drag) is cancelled.
         if self.batch_stash.is_none() {
-            let _ = self.cancel_interaction();
+            let _ = if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.keep_on_switch) {
+                self.commit_interaction()
+            } else {
+                self.cancel_interaction()
+            };
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
@@ -234,11 +282,29 @@ impl Session {
         self.reset_tool_for_doc_switch();
     }
 
+    /// The tab indices of the open documents from the front: the current document first, then
+    /// the others from the one that was current most recently to the one current longest ago
+    /// (tab order among documents that have not been current).
+    pub fn front_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.docs.len()).collect();
+        order.sort_by_key(|&i| (Some(i) != self.active, std::cmp::Reverse(self.docs[i].activated)));
+        order
+    }
+
+    /// Marks the document in tab `index` as the one current most recently ([`Session::front_order`]).
+    fn stamp_activated(&mut self, index: usize) {
+        let next = self.docs.iter().map(|d| d.activated).max().unwrap_or(0) + 1;
+        if let Some(st) = self.docs.get_mut(index) {
+            st.activated = next;
+        }
+    }
+
     pub fn set_active(&mut self, index: usize) -> bool {
         if index < self.docs.len() {
             let switched = self.active != Some(index);
             if switched {
                 self.reset_tool_for_doc_switch();
+                self.stamp_activated(index);
             }
             self.active = Some(index);
             if switched {
@@ -312,7 +378,7 @@ impl Session {
     /// [`Session::refresh_text_bounds`] walks them), as a change that is not an edit: a saved
     /// document stays saved, and its undo history keeps its documents as they are. The document is
     /// left as it is when `stale` picks nothing.
-    fn refresh_document_text_bounds(&mut self, index: usize, mut stale: impl FnMut(&TextObject) -> bool) {
+    pub(crate) fn refresh_document_text_bounds(&mut self, index: usize, mut stale: impl FnMut(&TextObject) -> bool) {
         let Some(st) = self.docs.get_mut(index) else { return };
         if !text_trees(&st.doc).any(|n| has_text_where(n, &mut stale)) {
             return;
@@ -363,6 +429,7 @@ impl Session {
         self.docs.push(st);
         let i = self.docs.len() - 1;
         self.active = Some(i);
+        self.stamp_activated(i);
         self.sync_opened_composite_fonts(i);
         self.sync_front_profiles();
         if self.depth == 0
@@ -370,6 +437,7 @@ impl Session {
         {
             self.begin_named_undo_group(label);
         }
+        self.plugin_events_see_new_documents();
         i
     }
 
@@ -406,11 +474,14 @@ impl Session {
         st.history.limit = old.history.limit;
         // Same open document (caches keyed by uid stay valid); a new revision redraws it.
         st.uid = old.uid;
+        st.activated = old.activated;
         // Work started for the content being thrown away is dropped when it finishes.
         st.reverts = old.reverts + 1;
         st.opened_as_tab = old.opened_as_tab;
         st.revision = old.revision + 1;
         st.format = old.format;
+        // What scripts' commands did to the document stays until the person saves it.
+        st.by_script = old.by_script.clone();
         st.save_options = old.save_options.clone();
         // The remembered artboard pick follows the artboards it named when the file read back has
         // the artboards the document had at the save, in the same order and with the same ids (a
@@ -439,6 +510,28 @@ impl Session {
             self.sync_front_profiles();
         }
         true
+    }
+
+    /// Measure the type not measured yet in the open document with [`DocState::uid`] `uid` when it is
+    /// in the back, as [`Session::measure_back_document`] does, so bounds read from it are the ones
+    /// it has once it comes to the front. A document in front, or one with all its type measured,
+    /// is left as it is. A document unchanged since it was last measured or checked here is not
+    /// walked again ([`DocState::measured_in_own`]; with no composite font names kept, its coming
+    /// to the front measures again what it would have measured without the check).
+    pub(crate) fn measure_back_type(&mut self, uid: u64) {
+        let Some(index) = self.docs.iter().position(|d| d.uid == uid) else { return };
+        if self.active == Some(index) {
+            return;
+        }
+        let st = &mut self.docs[index];
+        if st.measured_in_own.as_ref().is_some_and(|(doc, _)| std::ptr::eq(doc.as_ptr(), Arc::as_ptr(&st.doc))) {
+            return;
+        }
+        if text_trees(&st.doc).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_none())) {
+            self.measure_back_document(index);
+        } else {
+            st.measured_in_own = Some((Arc::downgrade(&st.doc), HashSet::new()));
+        }
     }
 
     /// Measure the type not measured yet in open document `index`, which is in the back, in its own
@@ -479,6 +572,10 @@ impl Session {
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
         cmd::recovery::forget(self, uid);
+        // In a batch, the jobs are dropped when the batch ends without an error.
+        if self.batch_stash.is_none() {
+            self.forget_concept_jobs(uid);
+        }
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.push(old);
@@ -488,6 +585,9 @@ impl Session {
             return true;
         }
         self.active = if self.docs.is_empty() { None } else { Some(index.min(self.docs.len() - 1)) };
+        if let Some(i) = self.active {
+            self.stamp_activated(i);
+        }
         self.sync_front_composite_fonts();
         self.sync_front_profiles();
         true

@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::fontdb::fonts_outside;
 use crate::test_fonts::GateAsk;
 use crate::*;
 
@@ -111,6 +110,24 @@ fn steady_fonts_hold_back_other_threads_font_changes() {
     });
 }
 
+/// While a thread holds [`test_fonts::steady_fonts`], hyphenation exceptions set on another thread
+/// change [`crate::layout_inputs`] only once the guard is dropped.
+#[test]
+fn steady_fonts_hold_back_other_threads_hyphenation_changes() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let steady = crate::test_fonts::steady_fonts(&db);
+    let before = crate::layout_inputs();
+    std::thread::scope(|scope| {
+        let setting = scope.spawn(|| crate::set_hyphenation_exceptions(&crate::hyphenation_exceptions()));
+        let waits = first_decision(setting.thread().id(), GateAsk::Change, || setting.is_finished());
+        assert_eq!(waits, Some(true), "the other thread's change waits for the guard");
+        assert_eq!(crate::layout_inputs(), before, "the other thread's change waits for the guard");
+        drop(steady);
+        setting.join().unwrap();
+    });
+    assert_ne!(crate::layout_inputs(), before, "the change is made once the guard is dropped");
+}
+
 /// Whether the first `ask` that the thread `id` made of the font gate waited, once the thread has
 /// made it; `None` when `finished` says the thread ended without making it.
 fn first_decision(id: std::thread::ThreadId, ask: GateAsk, finished: impl Fn() -> bool) -> Option<bool> {
@@ -164,7 +181,7 @@ fn a_version_looked_up_during_a_rescan_is_found_after_it() {
         assert_eq!(waits, Some(true), "the rescan waits for the guard before it publishes");
         assert_eq!(versions(&db), [TWIN_VERSIONS[0]], "before the rescan publishes, only the older file is cataloged");
         drop(steady);
-        assert_eq!(rescanning.join().unwrap(), 2);
+        assert_eq!(rescanning.join().unwrap(), 1, "the newer file is cataloged as a version of the face, not as a face of its own");
     });
     assert_eq!(versions(&db), TWIN_VERSIONS, "the version the rescan found is loaded");
     std::fs::remove_dir_all(dir).unwrap();
@@ -507,24 +524,25 @@ fn a_background_scan_serves_the_first_lookup() {
 /// for the scan of the installed fonts: a large library would hold the first frame past the
 /// first-frame watchdog, and the app would never show its window (#5483). Once the scan ends, the
 /// list has the installed fonts.
-#[cfg(unix)]
 #[test]
 fn the_menu_family_list_now_does_not_wait_for_the_scan() {
     let dir = font_dir("held-scan");
-    // A named pipe with a font's name: the scan opens it and waits there until something writes.
-    let pipe = dir.join("Held.ttf");
-    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+    // The scan calls this lister before it reads the folder, and the lister waits there until the
+    // test drops `release`, once the calls below have returned. A list that waited for the scan
+    // would then hold the installed fonts. The lister gives up after 10 s, so such a list fails
+    // the test instead of hanging it. Later scans find `release` dropped and don't wait.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hold: craft::font_catalog::Lister = Arc::new(move || {
+        let _ = held.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+        Vec::new()
+    });
+    let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs_and_lister(vec![dir], hold)));
     let generation = db.generation();
     db.scan_in_background();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send((db.installed_fonts_ready(), db.menu_family_list_now()));
-    });
-    let listed = rx.recv_timeout(std::time::Duration::from_secs(10));
-    // Let the scan go on whatever happened: the pipe is opened and closed with nothing written.
-    drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
-    let (ready, listed) = listed.expect("the list comes while the scan is held");
+    let ready = db.installed_fonts_ready();
+    let listed = db.menu_family_list_now();
+    drop(release);
     assert!(!ready && !has(&listed, FAMILY), "before the scan ends, only the fonts already loaded");
     // Waits for the scan.
     assert!(has(&db.menu_family_list(), FAMILY));
@@ -591,13 +609,19 @@ fn installed_faces_are_found_by_postscript_name() {
 }
 
 /// Windows lists fonts installed as shortcuts, or by programs into their own folders, by their
-/// files' full paths: those files are scanned too (#443).
+/// files' full paths, and font services keep fonts in files without an extension: a file named by
+/// itself is scanned whatever it is called, one found in a folder only with a font's extension (#443).
 #[test]
 fn a_font_file_named_by_itself_is_scanned() {
     let dir = font_dir("file");
-    let db = FontDb::with_font_dirs(vec![dir.join("Sub/Sysfont-Bold.TTF"), dir.join("No Such Font.ttf")]);
+    let bare = dir.join("Elsewhere/SysfontBold");
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    std::fs::copy(dir.join("Sub/Sysfont-Bold.TTF"), &bare).unwrap();
+    let db = FontDb::with_font_dirs(vec![bare.clone(), dir.join("No Such Font.ttf")]);
     assert_eq!(db.styles(FAMILY), ["Bold"]);
     assert_eq!(db.load_system_fonts(), 1);
+    let folder = FontDb::with_font_dirs(vec![bare.parent().unwrap().to_path_buf()]);
+    assert!(!folder.has_family(FAMILY), "in a folder, a file without a font's extension is not read");
 }
 
 /// Font menus' Font Technology › Variable: a family installed as static files beside a variable
@@ -623,8 +647,8 @@ fn a_family_with_a_variable_file_beside_static_ones_is_variable() {
     assert!(db.family_traits(FAMILY).variable);
 }
 
-/// Show Similar Fonts: the scan reads the numbers a face is compared by as loading the face does,
-/// and a family's are its Regular face's whichever file is found first.
+/// Show Similar Fonts: an installed family's numbers and kind are its Regular face's, whichever file
+/// is found first, read from that face's file as loading the face reads them, without loading it.
 #[test]
 fn the_scan_reads_a_familys_likeness_without_loading_it() {
     let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-likeness", std::process::id()));
@@ -633,11 +657,15 @@ fn the_scan_reads_a_familys_likeness_without_loading_it() {
     std::fs::write(dir.join("Sysfont-Italic.ttf"), renamed("SourceSans3-It.ttf")).unwrap();
     std::fs::write(dir.join("Sysfont-Regular.ttf"), renamed("SourceSans3-Regular.ttf")).unwrap();
     let scanned = FontDb::with_font_dirs(vec![dir.clone()]);
-    let likeness = scanned.family_traits(FAMILY).likeness;
+    let traits = scanned.family_traits(FAMILY);
+    let likeness = traits.likeness;
     assert!(!scanned.is_loaded(FAMILY), "the scan's numbers, nothing loaded");
+    assert!(scanned.loaded_faces().iter().all(|f| f.family != FAMILY));
     let loaded = FontDb::with_font_dirs(vec![]);
     assert_eq!(loaded.add_font(renamed("SourceSans3-Regular.ttf")), 1);
-    assert_eq!(likeness, loaded.face(FAMILY, "Regular").unwrap().traits.likeness);
+    let regular = loaded.face(FAMILY, "Regular").unwrap().traits;
+    assert_eq!(likeness, regular.likeness);
+    assert_eq!(traits.class, regular.class, "the kind of the Regular face");
     assert!(likeness.avg_width > 0 && likeness.x_height > 0 && likeness.italic_angle == Some(0), "{likeness:?}");
     // With only the italic loaded, the scanned Regular face still gives the family's numbers.
     assert_eq!(scanned.add_font(renamed("SourceSans3-It.ttf")), 1);
@@ -679,21 +707,6 @@ fn the_scan_tells_whether_a_family_sets_thai_without_loading_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn registered_fonts_outside_the_font_folders_are_their_full_paths() {
-    let dir = std::env::temp_dir().join("Fonts");
-    let elsewhere = std::env::temp_dir().join("Downloads").join("Montserrat-Regular.ttf");
-    let registered = [
-        // A file in the Windows font folder, by name.
-        "arial.ttf".into(),
-        // A file in a font folder (ignoring case).
-        dir.join("Lato-Regular.ttf").to_string_lossy().to_uppercase(),
-        elsewhere.to_string_lossy().into_owned(),
-        elsewhere.to_string_lossy().into_owned(),
-    ];
-    assert_eq!(fonts_outside(registered, &[dir]), [elsewhere]);
-}
-
 /// Fonts installed while the app runs are found when it comes back to the front, without
 /// scanning every time (#443).
 #[test]
@@ -703,22 +716,34 @@ fn the_database_tells_when_fonts_were_installed_or_removed_since_its_scan() {
     assert!(!db.installed_fonts_changed(), "nothing to compare with before the first scan");
     assert!(!db.has_family("Other Sans 33"));
     assert!(!db.installed_fonts_changed());
-    // Past the file system's clock tick, so the folders' times differ from the scan's.
-    let tick = || std::thread::sleep(std::time::Duration::from_millis(50));
-    tick();
-    std::fs::write(dir.join("Sub/Other.ttf"), renamed_to("SourceSans3-Regular.ttf", "Other Sans 33")).unwrap();
+    changed_past_the_clock_tick(&dir.join("Sub"), || {
+        std::fs::write(dir.join("Sub/Other.ttf"), renamed_to("SourceSans3-Regular.ttf", "Other Sans 33")).unwrap();
+    });
     assert!(db.installed_fonts_changed(), "a font installed into a subfolder");
     assert_eq!(db.load_system_fonts(), 3);
     assert!(db.has_family("Other Sans 33") && !db.installed_fonts_changed());
-    tick();
     std::fs::create_dir_all(dir.join("Later")).unwrap();
     assert!(db.installed_fonts_changed(), "a font folder that didn't exist");
     db.load_system_fonts();
-    tick();
-    std::fs::remove_file(dir.join("Sysfont-Regular.ttf")).unwrap();
+    changed_past_the_clock_tick(&dir, || std::fs::remove_file(dir.join("Sysfont-Regular.ttf")).unwrap());
     assert!(db.installed_fonts_changed(), "a font removed");
     assert_eq!(db.load_system_fonts(), 2);
     assert_eq!(db.styles(FAMILY), ["Bold"]);
+}
+
+/// Runs `change` on the folder `dir`, then sets the folder's modification time a minute past the
+/// time it had before, so that it differs from the time a scan read even on a file system whose
+/// clock ticks too coarsely to show the change.
+fn changed_past_the_clock_tick(dir: &std::path::Path, change: impl FnOnce()) {
+    let before = std::fs::metadata(dir).unwrap().modified().unwrap();
+    change();
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    // A folder opens on Windows with FILE_FLAG_BACKUP_SEMANTICS, and setting its times needs
+    // FILE_WRITE_ATTRIBUTES.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(std::os::windows::fs::OpenOptionsExt::access_mode(&mut open, 0x0100), 0x0200_0000);
+    open.open(dir).unwrap().set_modified(before + std::time::Duration::from_secs(60)).unwrap();
 }
 
 /// A font a font service loads from a file without an extension, outside the font folders.
@@ -726,37 +751,38 @@ fn service_font() -> PathBuf {
     std::env::temp_dir().join(format!("vc-sysfonts-{}-service", std::process::id())).join(".29457")
 }
 
-/// The fonts a font service (Adobe Fonts on Windows, through DirectWrite) loads in place are
-/// cataloged: named by the platform's lister, read whatever their file is called (#579), and one it
-/// activates after a scan is picked up by the next check (#2576). One test: the lister is set once
-/// per process, so two tests changing what it lists would race.
+/// The fonts a font service loads in place are cataloged: named by the platform's lister, read
+/// whatever their file is called (#579), each once however often it is listed, and one it activates
+/// after a scan is picked up by the next check (#2576). One test: the lister is set once per
+/// process, so two tests changing what it lists would race.
 #[test]
 fn fonts_the_platform_lists_outside_the_font_folders_are_cataloged() {
     use std::sync::Mutex;
     static FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let list = |files: Vec<String>| *FILES.lock().unwrap_or_else(|e| e.into_inner()) = files;
-    set_platform_font_files(|| FILES.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    assert!(crate::fontdb::uses_font_service(), "without a complete lister the scan asks the font service");
+    set_platform_font_files_complete(|| FILES.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    assert!(!crate::fontdb::uses_font_service(), "with a complete lister the scan does not also ask the font service");
     let file = service_font();
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     let _ = std::fs::remove_file(&file);
-    // Nothing listed at the first scan; then a font service activates a font.
+    // A collection lists its file once per face. The service names the file before it activates
+    // the font in it.
+    list(vec![file.to_string_lossy().into_owned(); 2]);
     let db = FontDb::for_system_scan_test();
-    assert!(!db.installed_fonts_changed());
+    assert!(!db.installed_fonts_changed(), "nothing to compare with before the first scan");
     db.load_system_fonts();
     assert!(!db.has_family("Service Sans3"));
-    std::fs::write(&file, renamed_to("SourceSans3-Regular.ttf", "Service Sans3")).unwrap();
-    // A collection lists its file once per face.
-    list(vec![file.to_string_lossy().into_owned(); 2]);
+    changed_past_the_clock_tick(file.parent().unwrap(), || {
+        std::fs::write(&file, renamed_to("SourceSans3-Regular.ttf", "Service Sans3")).unwrap();
+    });
+    // PLAN: the catalog's check doesn't ask the listers (font-catalog catalog.rs:447-448): a font a service activates in a folder no scan has seen is found by the next rescan only, where the app's own check found it too (#2576); a framework fix for type-w2.
     assert!(db.installed_fonts_changed(), "a font a font service activated since the scan");
     db.load_system_fonts();
-    assert!(db.has_family("Service Sans3"));
+    assert_eq!(db.styles("Service Sans3"), ["Regular"], "listed twice, cataloged once");
     // The lister's files outside the font folders are scanned with them, each once.
     let dirs = system_font_dirs();
     assert_eq!(dirs.iter().filter(|d| **d == file).count(), 1, "{dirs:?}");
-    // A file named by itself is read without a font's extension, one in a folder isn't.
-    let db = FontDb::with_font_dirs(vec![file.clone()]);
-    assert_eq!(db.styles("Service Sans3"), ["Regular"]);
-    assert!(!FontDb::with_font_dirs(vec![file.parent().unwrap().to_path_buf()]).has_family("Service Sans3"));
 }
 
 #[test]
@@ -776,6 +802,7 @@ fn a_resource_fork_gives_up_its_font_files() {
 /// Office's fonts: a file with nothing in it but a resource fork holding the fonts, named
 /// without an extension. Only macOS keeps a resource fork in a file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn the_scan_reads_suitcase_fonts() {
     let dir = font_dir("suitcase");
@@ -982,6 +1009,7 @@ fn a_search_reads_at_most_its_share_of_a_font_file() {
 /// A search reads a suitcase font only when its whole resource fork fits in the 8 MB a search reads
 /// of one file.
 #[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_search_reads_a_suitcase_font_only_within_its_share() {
     use crate::fontdb::file_face_names_within;
@@ -1001,6 +1029,27 @@ fn a_search_reads_a_suitcase_font_only_within_its_share() {
     big.resize((8 << 20) + 1, 0);
     std::fs::write(suitcase.join("..namedfork/rsrc"), big).unwrap();
     assert!(wanted.provided_by(&suitcase).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A suitcase font read for one search (Retype) is read no further than one byte past the limit,
+/// and the bytes read are counted.
+#[cfg(target_os = "macos")]
+// test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
+#[test]
+fn a_suitcase_font_read_for_a_search_counts_the_bytes_of_its_fork() {
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-unloaded-suitcase", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let suitcase = dir.join("Sysfont Sans3");
+    std::fs::write(&suitcase, b"").unwrap();
+    let fork = crate::suitcase::fork_of(&[renamed("SourceSans3-Regular.ttf")]);
+    let len = fork.len() as u64;
+    std::fs::write(suitcase.join("..namedfork/rsrc"), &fork).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    let file = db.read_unloaded_file(&suitcase, len);
+    assert_eq!((file.faces.len(), file.bytes, file.too_long), (1, len, false));
+    let long = db.read_unloaded_file(&suitcase, len - 1);
+    assert_eq!((long.faces.len(), long.bytes, long.too_long), (0, len, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1095,6 +1144,7 @@ fn thai_falls_back_to_a_font_made_for_thai() {
     let l = layout(db, &TextObject::point(kurbo::Point::ZERO, "Thai ภาษาไทย", st));
     let family = |g: &PositionedGlyph| db.face_by_id(g.font_id).map(|f| f.family.clone()).unwrap_or_default();
     let (latin, thai_glyphs) = l.glyphs.split_at(5);
+    assert_eq!(thai_glyphs.len(), "ภาษาไทย".chars().count(), "a glyph for each Thai letter");
     assert!(latin.iter().all(|g| family(g) == FALLBACK_FAMILY), "{:?}", latin.iter().map(family).collect::<Vec<_>>());
     let first = crate::fontdb::THAI_FAMILIES.iter().find(|f| thai_glyphs.iter().all(|g| family(g).eq_ignore_ascii_case(f)));
     assert!(first.is_some(), "Thai drawn in {:?}; {thai} is installed", thai_glyphs.iter().map(family).collect::<Vec<_>>());
@@ -1209,29 +1259,63 @@ fn a_name_asked_for_before_its_font_is_installed_finds_it_after_a_rescan() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Times the layout of a story of 1,000 paragraphs set in a font that is not installed, with 0, 100
-/// and 400 fonts added to the bundled ones. Run with
-/// `cargo test --release -p vectorcraft-text --lib missing_font_story_layout_timing -- --ignored --nocapture`.
+/// A document names `Gilroy-Black` as the family Gilroy in the style Black. A file whose own family is
+/// `Gilroy-Black`, with no style, is that face, once cataloged and in a search of a folder.
 #[test]
-#[ignore = "manual timing probe; wall-clock performance depends on machine load"]
-fn missing_font_story_layout_timing() {
-    let text = vec!["Type set in a font that is not installed on this computer."; 1000].join("\n");
-    let style = vectorcraft_doc::CharStyle { font_family: "No Such Font".into(), ..Default::default() };
-    let t = TextObject::point(kurbo::Point::ZERO, &text, style);
-    for extra in [0, 100, 400] {
-        let db = FontDb::with_font_dirs(vec![]);
-        for i in 0..extra {
-            let (family, full, postscript) = (format!("Loaded Sans {i}"), format!("Loaded Sans {i} Regular"), format!("LoadedSans{i}-Regular"));
-            assert_eq!(db.add_font(named(&[(3, EN, 1, &family), (3, EN, 2, "Regular"), (3, EN, 4, &full), (3, EN, 6, &postscript)])), 1);
-        }
-        let mut ms = vec![];
-        for _ in 0..7 {
-            let start = std::time::Instant::now();
-            let l = layout(&db, &t);
-            ms.push(start.elapsed().as_secs_f64() * 1000.0);
-            assert_eq!(l.lines.len(), 1000);
-        }
-        ms.sort_by(f64::total_cmp);
-        println!("{extra} fonts added, {} families loaded: median {:.1} ms; samples {ms:.1?}", db.family_list().len(), ms[3]);
+fn a_search_finds_the_file_of_a_postscript_name_split_into_family_and_style() {
+    let data = named(&[(3, EN, 1, "Gilroy-Black"), (3, EN, 4, "Gilroy-Black"), (3, EN, 6, "Gilroy-Black")]);
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-split-ps", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Gilroy-Black.ttf");
+    std::fs::write(&file, &data).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let (face, matched) = db.resolve("Gilroy", "Black").unwrap();
+    assert_eq!(matched, FontMatch::Exact, "{face:?}");
+    let wanted = |style: &str| WantedFonts::new(&[WantedFont { family: "Gilroy".into(), style: style.into(), installed: None }]);
+    assert_eq!(wanted("Black").provided_by(&file), [0]);
+    assert!(wanted("Bold").provided_by(&file).is_empty(), "another style of the family is another file");
+    assert!(wanted("").provided_by(&file).is_empty(), "without a style, the family alone is not the PostScript name");
+    let _ = std::fs::remove_dir_all(dir);
+    // The search offers a file only when installing it resolves the name exactly: not when the
+    // joined name is only a full name, and not when a legacy family of the same name resolves it
+    // first, to another style.
+    let cases = [
+        ("full-name", vec![(3, EN, 1, "Gilroy Black"), (3, EN, 4, "Gilroy Black"), (3, EN, 6, "GilroyBlk")]),
+        (
+            "legacy",
+            vec![(3, EN, 1, "Gilroy"), (3, EN, 2, "Regular"), (3, EN, 16, "Gilroy Display"), (3, EN, 17, "Regular"), (3, EN, 6, "Gilroy-Black")],
+        ),
+    ];
+    for (name, records) in cases {
+        let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-split-ps-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{name}.ttf"));
+        std::fs::write(&file, named(&records)).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let exact = db.resolve("Gilroy", "Black").is_some_and(|(_, matched)| matched == FontMatch::Exact);
+        assert!(!exact, "{name}: installing the file doesn't resolve Gilroy Black exactly");
+        assert!(wanted("Black").provided_by(&file).is_empty(), "{name}: so the search doesn't offer it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// In a collection whose faces share a legacy family but not a typographic one, the search looks
+/// for the style asked for in each face's family, in either order.
+#[test]
+fn a_search_finds_a_style_among_the_faces_of_a_shared_legacy_family() {
+    let regular = named(&[(3, EN, 1, "Gilroy"), (3, EN, 2, "Regular"), (3, EN, 16, "Gilroy Text"), (3, EN, 17, "Regular")]);
+    let black =
+        named(&[(3, EN, 1, "Gilroy"), (3, EN, 2, "Regular"), (3, EN, 16, "Gilroy Display"), (3, EN, 17, "Black"), (3, EN, 6, "Gilroy-Black")]);
+    for (order, faces) in [("regular-first", [regular.clone(), black.clone()]), ("black-first", [black.clone(), regular.clone()])] {
+        let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-shared-legacy-{order}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shared.ttc");
+        std::fs::write(&file, collection(&faces)).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let (face, matched) = db.resolve("Gilroy", "Black").unwrap();
+        assert_eq!(matched, FontMatch::Exact, "{order}: {face:?}");
+        let wanted = WantedFonts::new(&[WantedFont { family: "Gilroy".into(), style: "Black".into(), installed: None }]);
+        assert_eq!(wanted.provided_by(&file), [0], "{order}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

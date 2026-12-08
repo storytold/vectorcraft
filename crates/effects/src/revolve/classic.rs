@@ -36,6 +36,7 @@ pub(crate) fn options(p: &Value) -> Revolve {
         smooth_shading: false,
         lights: None,
         light_color: [1.0; 3],
+        material: vectorcraft_three_d::Material::DEFAULT,
         map_surface: !map_art::surface_maps(p).is_empty(),
         ..super::revolve_options(p)
     }
@@ -51,10 +52,10 @@ pub(crate) fn validate(p: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{BezPath, PathData};
     use serde_json::json;
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
-    use vectorcraft_geom::{BezPath, PathData};
 
     use super::*;
 

@@ -4,33 +4,94 @@
 //!
 //! Coordinates are points with y up and z toward the viewer, about the point the solid turns about
 //! (the centre of the art's bounds; for Revolve, the axis at the profile's middle). Each face keeps
-//! its own corners and normal, so the mesh is shaded flat. Planar faces with holes (caps and the
-//! turned plane) are cut into triangles: each hole is joined to its outline by a bridge, then the
-//! outline is cut by ear clipping.
+//! its own corners. A corner takes its face's normal, with two exceptions. On a bevel, the corners
+//! two bands of one bevel share take the mean of the bands' normals, unless the bevel turns there
+//! by 60° or more or one of the bands lies flat toward the front or back. On Inflate's puffed
+//! front and back, each corner takes the surface's own normal. Planar faces with holes (caps and
+//! the turned plane) are cut into triangles: each hole is joined to its outline by a bridge, then
+//! the outline is cut by ear clipping.
+//!
+//! Every corner has texture coordinates from 0 to 1 each way, u to the right and v down, and every
+//! triangle names the part of the solid it belongs to ([`MeshPart`]):
+//!
+//! - Caps, Rotate's plane and Inflate's front and back take each corner's point in the art, before
+//!   any twist or taper, within the art's bounds. The back is not mirrored.
+//! - Extrude & Bevel's bevels and walls, and Inflate's walls, take u along each contour of the
+//!   outline from its first point (its distance over the contour's length, so its first point is
+//!   at both 0 and 1) and v across the side from the front cap's edge to the back cap's.
+//! - Revolve's side takes u around the sweep from its start and v along each contour of the
+//!   profile from its first point. Its end caps span the disk they close, and its cut sides take
+//!   each corner's profile point within the bounds of the profile.
+//!
+//! An axis with no extent (a contour of no length, art of no width) takes 0.5.
 
-use vectorcraft_geom::{FillRule, PathData, Point, Rect};
+use std::collections::HashMap;
 
-use crate::solid::{Face3, Keep, extrude_faces, inflate_faces, plane_faces};
+use craft_geom::{FillRule, PathData, Point, Rect};
+
+use crate::solid::{Attrs, Face3, Keep, extrude_faces, inflate_faces, plane_faces};
 use crate::{Extrude, Facet, Inflate, Revolve, V3, View};
 
 /// Most steps the triangulation of one solid may take: a face's ears and bridges each test the
 /// face's other corners.
 const MAX_WORK: usize = 400_000_000;
 
+/// The part of a solid a triangle of its mesh belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MeshPart {
+    /// Extrude & Bevel's front cap, Rotate's plane, and Inflate's front.
+    Front,
+    /// Extrude & Bevel's back cap, and Inflate's back, puffed or flat.
+    Back,
+    /// The walls of Extrude & Bevel and Inflate, and the side Revolve sweeps.
+    Side,
+    /// Extrude & Bevel's bevel between the front cap and the walls.
+    FrontBevel,
+    /// Extrude & Bevel's bevel between the walls and the back cap, with the bevel on both sides.
+    BackBevel,
+    /// A disk or sector closing an end of Revolve's profile.
+    Cap,
+    /// A flat side closing a Revolve sweep of less than 360°.
+    Cut,
+}
+
 /// A triangle mesh.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mesh {
     /// Corner positions in points: x right, y up, z toward the viewer.
     pub positions: Vec<[f64; 3]>,
-    /// One unit normal for each position: the normal of the face the corner belongs to.
+    /// One unit normal for each position: the normal of the face the corner belongs to, or a
+    /// smoothed one (see the module's description).
     pub normals: Vec<[f64; 3]>,
+    /// Texture coordinates for each position, each from 0 to 1: u to the right, v down.
+    pub uvs: Vec<[f64; 2]>,
     /// Corner indices, counterclockwise seen from the side the normals point to.
     pub triangles: Vec<[u32; 3]>,
+    /// The part of the solid each triangle belongs to.
+    pub parts: Vec<MeshPart>,
 }
 
 impl Mesh {
     pub fn is_empty(&self) -> bool {
         self.triangles.is_empty()
+    }
+
+    /// Whether the lists match and hold numbers: a normal and texture coordinates for each
+    /// position, a part for each triangle, every corner index naming a position, and every
+    /// position, normal and texture coordinate finite.
+    pub fn is_consistent(&self) -> bool {
+        let n = self.positions.len();
+        let finite = self.positions.iter().chain(&self.normals).flatten().chain(self.uvs.iter().flatten()).all(|v| v.is_finite());
+        self.normals.len() == n
+            && self.uvs.len() == n
+            && self.parts.len() == self.triangles.len()
+            && self.triangles.iter().flatten().all(|&i| usize::try_from(i).is_ok_and(|i| i < n))
+            && finite
+    }
+
+    /// An error when the mesh cannot be written as it is ([`Mesh::is_consistent`]).
+    pub fn check(&self) -> Result<(), String> {
+        if self.is_consistent() { Ok(()) } else { Err("The 3D object's mesh is incomplete or holds a value that is not a number".into()) }
     }
 
     /// The smallest and largest coordinate on each axis; `None` for an empty mesh.
@@ -41,16 +102,22 @@ impl Mesh {
         }))
     }
 
-    /// The meshes of `parts` as one, in order.
-    pub fn join(parts: impl IntoIterator<Item = Mesh>) -> Mesh {
+    /// The meshes of `parts` as one, in order. An error when a mesh cannot be written as it is
+    /// ([`Mesh::check`]) or the corners would pass what a `u32` index can name.
+    pub fn join(parts: impl IntoIterator<Item = Mesh>) -> Result<Mesh, String> {
         let mut out = Mesh::default();
         for m in parts {
-            let base = out.positions.len() as u32;
+            m.check()?;
+            let base = u32::try_from(out.positions.len()).map_err(|_| too_complex())?;
+            // Every index of `m` is below its count of positions, so the shifted indices fit too.
+            base.checked_add(u32::try_from(m.positions.len()).map_err(|_| too_complex())?).ok_or_else(too_complex)?;
             out.positions.extend(m.positions);
             out.normals.extend(m.normals);
+            out.uvs.extend(m.uvs);
             out.triangles.extend(m.triangles.into_iter().map(|t| t.map(|i| i + base)));
+            out.parts.extend(m.parts);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -61,7 +128,39 @@ pub fn extrude_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Extr
 
 /// Rotate's plane ([`crate::plane`]) as a mesh.
 pub fn plane_mesh(path: &PathData, rule: FillRule, bounds: Rect, view: View) -> Result<Mesh, String> {
-    plane_faces(path, rule, bounds, view, Keep::Faces).and_then(|(_, faces, _)| mesh(&faces?))
+    plane_meshed(path, rule, bounds, view).map(|(mesh, _)| mesh)
+}
+
+/// [`plane_mesh`] with the projection its faces are drawn with ([`MeshProjection`]).
+pub fn plane_meshed(path: &PathData, rule: FillRule, bounds: Rect, view: View) -> Result<(Mesh, Option<MeshProjection>), String> {
+    let (_, faces, projection) = plane_faces(path, rule, bounds, view, Keep::Faces)?;
+    Ok((mesh(&faces?)?, projection.map(MeshProjection::of)))
+}
+
+/// Where the points of a mesh land on the page, as the effect projects the faces it draws: the
+/// page point the mesh's origin draws at, and the eye's distance in front of it (`None` without
+/// perspective). A point `z` in front of the origin is scaled by `eye / (eye − z)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshProjection {
+    pub origin: Point,
+    pub eye: Option<f64>,
+}
+
+impl MeshProjection {
+    pub(crate) fn of(p: crate::shadow::Projection) -> Self {
+        Self { origin: p.origin, eye: p.eye }
+    }
+
+    /// The page point mesh point `p` (x right, y up, z toward the viewer) draws at.
+    pub fn project(&self, p: [f64; 3]) -> Point {
+        let f = crate::perspective_scale(self.eye, p[2]);
+        Point::new(self.origin.x + p[0] * f, self.origin.y - p[1] * f)
+    }
+}
+
+/// The projection Revolve's mesh ([`revolve_mesh`]) of a profile with bounds `bounds` is drawn with.
+pub fn revolve_mesh_projection(bounds: Rect, options: Revolve) -> MeshProjection {
+    MeshProjection::of(crate::revolve_projection(bounds, options.sanitized()))
 }
 
 /// Inflate's solids for several shapes of one object ([`crate::inflate_together`]) as meshes, one
@@ -83,12 +182,13 @@ pub struct MeshedSolid {
     pub facets: Vec<Facet>,
     /// The faces before projection, or the error the mesh alone gives when there are too many.
     faces: Result<Vec<Face3>, String>,
+    projection: Option<MeshProjection>,
 }
 
 /// A solid with no facets and an empty mesh.
 impl Default for MeshedSolid {
     fn default() -> Self {
-        Self { facets: vec![], faces: Ok(vec![]) }
+        Self { facets: vec![], faces: Ok(vec![]), projection: None }
     }
 }
 
@@ -97,12 +197,22 @@ impl MeshedSolid {
     pub fn mesh(&self) -> Result<Mesh, String> {
         mesh(self.faces.as_ref().map_err(String::clone)?)
     }
+
+    /// The projection the solid's facets are drawn with, which takes its mesh's points to the page;
+    /// `None` for a solid with no faces.
+    pub fn projection(&self) -> Option<MeshProjection> {
+        self.projection
+    }
 }
 
 /// Extrude & Bevel's solid ([`crate::extrude`]) and its mesh ([`extrude_mesh`]) from one build. An
 /// error where [`crate::extrude`] gives one.
 pub fn extrude_meshed(path: &PathData, rule: FillRule, bounds: Rect, options: Extrude, view: View) -> Result<MeshedSolid, String> {
-    extrude_faces(path, rule, bounds, options, view, Keep::Both).map(|(facets, faces, _)| MeshedSolid { facets, faces })
+    extrude_faces(path, rule, bounds, options, view, Keep::Both).map(|(facets, faces, projection)| MeshedSolid {
+        facets,
+        faces,
+        projection: projection.map(MeshProjection::of),
+    })
 }
 
 /// Inflate's solids for several shapes of one object ([`crate::inflate_each`]) and their meshes
@@ -114,7 +224,8 @@ pub fn inflate_meshed(
     options: Inflate,
     view: View,
 ) -> impl Iterator<Item = Result<MeshedSolid, String>> + use<> {
-    inflate_faces(shapes, bounds, options, view, Keep::Both).map(|r| r.map(|(facets, faces, _)| MeshedSolid { facets, faces }))
+    inflate_faces(shapes, bounds, options, view, Keep::Both)
+        .map(|r| r.map(|(facets, faces, projection)| MeshedSolid { facets, faces, projection: projection.map(MeshProjection::of) }))
 }
 
 /// Revolve's surface ([`crate::revolve`]) as a mesh. As the effect draws it, a sweep of less than
@@ -154,6 +265,11 @@ pub(crate) fn newell(contours: &[Vec<V3>]) -> V3 {
     n
 }
 
+/// The exact position of `v`, as a key ([`Face3::corner`] matches corners exactly).
+fn key(v: V3) -> [u64; 3] {
+    [v.0.to_bits(), v.1.to_bits(), v.2.to_bits()]
+}
+
 /// From the effects' view space (y down) to the mesh's (y up).
 fn up(v: V3) -> [f64; 3] {
     [v.0, -v.1, v.2]
@@ -176,7 +292,8 @@ fn mesh_on(faces: &[Face3], surface: Option<&[(usize, [Point; 4])]>) -> Result<S
     let mut on = vec![];
     let mut work = 0usize;
     let mut cells = surface.iter().peekable();
-    for (k, (contours, normal)) in faces.iter().enumerate() {
+    for (k, face) in faces.iter().enumerate() {
+        let (contours, normal) = (&face.contours, &face.normal);
         while cells.next_if(|(i, _)| *i < k).is_some() {}
         let cell = cells.next_if(|(i, _)| *i == k).map(|(_, uv)| uv);
         // The surface point of a corner of a triangle: the point of the face's corner it is.
@@ -202,6 +319,19 @@ fn mesh_on(faces: &[Face3], surface: Option<&[(usize, [Point; 4])]>) -> Result<S
             Some([v0, v1, v2, v3]) => vec![[v0, v1, v2], [v0, v2, v3]],
             None => triangulate(contours, geometric, &mut work)?,
         };
+        // A face with many listed corners looks each one up by its position.
+        let listed = match &face.attrs {
+            Attrs::Corners(list) if list.iter().map(Vec::len).sum::<usize>() > 16 => {
+                let mut map = HashMap::new();
+                for (c, l) in contours.iter().zip(list) {
+                    for (v, data) in c.iter().zip(l) {
+                        map.entry(key(*v)).or_insert(*data);
+                    }
+                }
+                Some(map)
+            }
+            _ => None,
+        };
         for [a, b, c] in triangles {
             let (pa, pb, pc) = (up(a), up(b), up(c));
             let cross = V3(pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]).cross(V3(pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]));
@@ -212,9 +342,20 @@ fn mesh_on(faces: &[Face3], surface: Option<&[(usize, [Point; 4])]>) -> Result<S
             let (pb, pc) = if turned { (pc, pb) } else { (pb, pc) };
             let (b, c) = if turned { (c, b) } else { (b, c) };
             let base = u32::try_from(out.positions.len()).map_err(|_| "The 3D object is too complex to export".to_string())?;
+            base.checked_add(2).ok_or_else(too_complex)?;
             out.positions.extend([pa, pb, pc]);
-            out.normals.extend([[nx, ny, nz]; 3]);
+            for v in [a, b, c] {
+                let (uv, own) = match &listed {
+                    Some(map) => map.get(&key(v)).copied().unwrap_or(([0.5, 0.5], None)),
+                    None => face.corner(v),
+                };
+                // A corner's own normal, when it has a usable one, else the face's.
+                let own = own.map(V3::unit).filter(|m| m.dot(*m) > 0.5 && [m.0, m.1, m.2].iter().all(|x| x.is_finite()));
+                out.normals.push(own.map_or([nx, ny, nz], up));
+                out.uvs.push(uv);
+            }
             out.triangles.push([base, base + 1, base + 2]);
+            out.parts.push(face.part);
             if track {
                 on.push(point(a).zip(point(b)).zip(point(c)).map(|((a, b), c)| [a, b, c]));
             }
@@ -430,41 +571,174 @@ fn bridge(ring: Vec<Corner>, hole: &[Corner], others: &[Vec<Corner>], work: &mut
 /// is set and it lies straight between them: it then stays a corner of the triangles beside it. If
 /// no ear is left (a ring that crosses itself), the rest is cut as a fan.
 fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight: bool) -> Result<(), String> {
+    let grid = if ring.len() > GRID_CORNERS { Grid::new(ring) } else { None };
+    cut(ring, out, work, keep_straight, grid.as_ref()).map(|_| ())
+}
+
+/// Rings with more corners than this are sorted into a [`Grid`] before they are cut.
+const GRID_CORNERS: usize = 64;
+
+/// The corners of a ring sorted into square cells, so that the test of an ear looks only at the
+/// corners in the cells its triangle covers, widened by `margin`.
+struct Grid {
+    x: f64,
+    y: f64,
+    size: f64,
+    cols: usize,
+    rows: usize,
+    /// Where each cell's corners start in `corners`, row by row, with the end of the last cell
+    /// after them.
+    start: Vec<usize>,
+    corners: Vec<usize>,
+    /// How far outside a triangle the cells looked at reach: far more than the rounding of the
+    /// tests of a corner against the triangle's edges, at the size and distance from the origin of
+    /// the ring.
+    margin: f64,
+}
+
+impl Grid {
+    /// The grid of `ring`, about one corner to a cell. `None` for a ring with a corner that is not
+    /// finite or with no extent.
+    fn new(ring: &[Corner]) -> Option<Grid> {
+        if !ring.iter().all(|c| c.x.is_finite() && c.y.is_finite()) {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for c in ring {
+            (x0, y0, x1, y1) = (x0.min(c.x), y0.min(c.y), x1.max(c.x), y1.max(c.y));
+        }
+        let extent = (x1 - x0).max(y1 - y0);
+        let size = extent / (ring.len() as f64).sqrt().ceil();
+        if !(size > 0.0 && size.is_finite()) {
+            return None;
+        }
+        let (cols, rows) = (((x1 - x0) / size) as usize + 1, ((y1 - y0) / size) as usize + 1);
+        let cells = cols.checked_mul(rows)?;
+        let reach = x0.abs().max(x1.abs()).max(y0.abs()).max(y1.abs());
+        let margin = (extent + reach) * 1e-6 + 1e-8;
+        let mut grid = Grid { x: x0, y: y0, size, cols, rows, start: vec![], corners: vec![], margin };
+        let mut start = vec![0usize; cells + 1];
+        for c in ring {
+            start[grid.cell(c) + 1] += 1;
+        }
+        for k in 1..start.len() {
+            start[k] += start[k - 1];
+        }
+        let mut fill = start.clone();
+        let mut corners = vec![0; ring.len()];
+        for (k, c) in ring.iter().enumerate() {
+            let at = &mut fill[grid.cell(c)];
+            corners[*at] = k;
+            *at += 1;
+        }
+        (grid.start, grid.corners) = (start, corners);
+        Some(grid)
+    }
+
+    fn col(&self, x: f64) -> usize {
+        (((x - self.x) / self.size).max(0.0) as usize).min(self.cols - 1)
+    }
+
+    fn row(&self, y: f64) -> usize {
+        (((y - self.y) / self.size).max(0.0) as usize).min(self.rows - 1)
+    }
+
+    fn cell(&self, c: &Corner) -> usize {
+        self.row(c.y) * self.cols + self.col(c.x)
+    }
+
+    /// Whether `blocks` holds for a corner in a cell that triangle `t` covers, widened by the
+    /// margin. Every corner within the margin of the triangle is in such a cell.
+    fn any_near(&self, t: [&Corner; 3], mut blocks: impl FnMut(usize) -> bool) -> bool {
+        let m = self.margin;
+        let low = t.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let high = t.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        for r in self.row(low - m)..=self.row(high + m) {
+            // The triangle's extent across the row's band, widened by the margin each way.
+            let top = self.y + r as f64 * self.size;
+            let (from, to) = ((top - m).clamp(low, high), (top + self.size + m).clamp(low, high));
+            let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (p, q) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (p, q) = if p.y <= q.y { (p, q) } else { (q, p) };
+                if q.y < from || p.y > to {
+                    continue;
+                }
+                let xs = if q.y > p.y {
+                    let at = |y: f64| p.x + (y - p.y) / (q.y - p.y) * (q.x - p.x);
+                    [at(from.max(p.y)), at(to.min(q.y))]
+                } else {
+                    [p.x, q.x]
+                };
+                for x in xs {
+                    (left, right) = (left.min(x), right.max(x));
+                }
+            }
+            if left > right {
+                continue;
+            }
+            for col in self.col(left - m)..=self.col(right + m) {
+                let cell = r * self.cols + col;
+                if self.corners[self.start[cell]..self.start[cell + 1]].iter().any(|&k| blocks(k)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// [`clip`], looking up the corners an ear's test needs in `grid` when there is one, for a triangle
+/// whose every angle has a sine of at least 1e-6: a corner that passes the test then lies within
+/// the grid's margin of the triangle. Other ears test every corner left. Returns the number of
+/// corners tested against ears.
+fn cut(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight: bool, grid: Option<&Grid>) -> Result<usize, String> {
     let n = ring.len();
     if n < 3 {
-        return Ok(());
+        return Ok(0);
     }
     let mut next: Vec<usize> = (1..=n).map(|i| i % n).collect();
     let mut prev: Vec<usize> = (0..n).map(|i| (i + n - 1) % n).collect();
-    let (mut left, mut i, mut tried) = (n, 0usize, 0usize);
+    let mut gone = vec![false; n];
+    let (mut left, mut i, mut tried, mut tested) = (n, 0usize, 0usize, 0usize);
     let cross = |a: &Corner, b: &Corner, c: &Corner| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
     let same = |a: &Corner, b: &Corner| (a.x - b.x).hypot(a.y - b.y) < 1e-12;
     while left > 3 {
         let (a, c) = (prev[i], next[i]);
         let (pa, pb, pc) = (&ring[a], &ring[i], &ring[c]);
         let turn = cross(pa, pb, pc);
-        let scale = (pb.x - pa.x).hypot(pb.y - pa.y) * (pc.x - pb.x).hypot(pc.y - pb.y);
+        let (ab, bc) = ((pb.x - pa.x).hypot(pb.y - pa.y), (pc.x - pb.x).hypot(pc.y - pb.y));
+        let scale = ab * bc;
         let mut ear = false;
         let flat = turn.abs() <= 1e-12 * scale.max(1e-300);
         let straight = keep_straight && flat && (pb.x - pa.x) * (pc.x - pb.x) + (pb.y - pa.y) * (pc.y - pb.y) > 0.0;
         let drop = flat && !straight;
         if !flat && turn > 0.0 {
             spend(work, left)?;
-            ear = true;
-            let mut k = next[c];
-            while k != a {
+            // A corner inside the ear, or a kept corner on the ear's new edge, which would be
+            // left off every triangle.
+            let mut blocks = |k: usize| {
+                if k == a || k == i || k == c || gone[k] {
+                    return false;
+                }
+                tested += 1;
                 let p = &ring[k];
-                if !same(p, pa) && !same(p, pb) && !same(p, pc) && cross(pa, pb, p) > 0.0 && cross(pb, pc, p) > 0.0 && cross(pc, pa, p) > 0.0 {
-                    ear = false;
-                    break;
+                (cross(pa, pb, p) > 0.0 && cross(pb, pc, p) > 0.0 && cross(pc, pa, p) > 0.0 && !same(p, pa) && !same(p, pb) && !same(p, pc))
+                    || (keep_straight && touches((p.x, p.y), (pc.x, pc.y), (pa.x, pa.y)))
+            };
+            let ca = (pa.x - pc.x).hypot(pa.y - pc.y);
+            let blocked = match grid {
+                Some(grid) if turn >= 1e-6 * (ab * bc).max(ab * ca).max(bc * ca) => grid.any_near([pa, pb, pc], &mut blocks),
+                _ => {
+                    let mut k = next[c];
+                    let mut found = false;
+                    while k != a && !found {
+                        found = blocks(k);
+                        k = next[k];
+                    }
+                    found
                 }
-                // A kept corner on the ear's new edge would be left off every triangle.
-                if keep_straight && touches((p.x, p.y), (pc.x, pc.y), (pa.x, pa.y)) {
-                    ear = false;
-                    break;
-                }
-                k = next[k];
-            }
+            };
+            ear = !blocked;
         }
         if !ear && !drop && tried > left {
             // No ear anywhere: cut what is left as a fan.
@@ -474,7 +748,7 @@ fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight
                 out.push([ring[start].v, ring[k].v, ring[next[k]].v]);
                 k = next[k];
             }
-            return Ok(());
+            return Ok(tested);
         }
         if ear || drop {
             if ear {
@@ -482,6 +756,7 @@ fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight
             }
             next[a] = c;
             prev[c] = a;
+            gone[i] = true;
             left -= 1;
             i = a;
             tried = 0;
@@ -492,8 +767,10 @@ fn clip(ring: &[Corner], out: &mut Vec<[V3; 3]>, work: &mut usize, keep_straight
     }
     let (a, c) = (prev[i], next[i]);
     out.push([ring[a].v, ring[i].v, ring[c].v]);
-    Ok(())
+    Ok(tested)
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_attributes;

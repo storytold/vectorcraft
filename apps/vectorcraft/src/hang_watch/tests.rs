@@ -137,6 +137,17 @@ fn a_stall_writes_the_report_file_and_its_end_removes_it() {
 }
 
 #[test]
+fn a_dropped_report_frees_its_lock_while_a_copy_of_its_handle_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = write_report(dir.path(), "left\n").unwrap();
+    // A child process that is starting holds such a copy.
+    let copy = held.file.try_clone().unwrap();
+    drop(held);
+    assert_eq!(take_previous(dir.path()).as_deref(), Some("left\n"), "a dropped report is no longer locked");
+    drop(copy);
+}
+
+#[test]
 fn closing_normally_removes_the_report_and_writes_no_more() {
     let dir = tempfile::tempdir().unwrap();
     let shared = shared(None);
@@ -267,4 +278,23 @@ fn troubleshooting_info_holds_both_sessions_reports() {
     assert!(text.contains("This session's last hang report:\nVectorCraft hang report, this session\n"));
     assert!(text.contains("(it was closed while it did not answer):\nVectorCraft hang report, last session\n"));
     assert!(text.contains("Recent commands, oldest first: none"));
+}
+
+#[test]
+fn troubleshooting_info_distinguishes_drivers_on_the_same_adapter() {
+    let mut shared = shared(None);
+    let beacon = Beacon::new();
+    for (driver, info, expected) in [
+        (" 32.0.16.1088 ", "", Some("32.0.16.1088")),
+        ("32.0.16.2124", "", Some("32.0.16.2124")),
+        ("Mesa\nRADV", "Mesa 25.2", Some("MesaRADV / Mesa 25.2")),
+        ("Mesa", "Mesa", Some("Mesa")),
+        ("0.0.0.0", "", None),
+        ("", "", None),
+    ] {
+        shared.facts = facts().with_graphics_driver(driver, info);
+        let text = troubleshooting(&shared, &beacon, UNIX_EPOCH);
+        assert!(text.contains("Graphics: Test GPU"), "the adapter description is still in the report");
+        assert_eq!(text.lines().find_map(|line| line.strip_prefix("Graphics driver: ")), expected);
+    }
 }

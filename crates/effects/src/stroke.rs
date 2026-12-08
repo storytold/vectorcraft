@@ -11,19 +11,18 @@
 //! - [`for_writer`] and [`outline_region`]: strokes for the SVG/PDF writers and Outline Stroke;
 //! - [`gradient_slices`] and [`gradient_meshes`]: gradients laid along or across a stroke.
 
-mod arrow;
 mod dash;
 mod gradient;
 mod outline;
 mod width;
 
-use std::borrow::Cow;
-
+pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
 use kurbo::{BezPath, ParamCurve, ParamCurveNearest, PathEl, PathSeg, Rect, Shape};
+use vectorcraft_doc::arrow;
 use vectorcraft_doc::{LineCap, LineJoin, StrokeAlign, StrokeLayer};
-pub(crate) use vectorcraft_geom::bez::{kink, segments, subpaths, tangent, unit};
 
-pub use arrow::Arrow;
+pub(crate) use arrow::push_seg;
+pub use arrow::{Arrow, StrokePieces, cap_extent, stroke_pieces};
 pub use dash::{Dashed, Dot, dash, dash_kept, dot_outline};
 pub use gradient::{Slice, WrittenSlices, gradient_meshes, gradient_slices, written_slices};
 pub use outline::{OUTLINE_TOL, Written, WrittenShape, for_writer, is_plain, outline_region};
@@ -31,24 +30,6 @@ pub use width::width_outline;
 
 /// Arc-length accuracy for dashing and trimming (document points).
 const ARCLEN_ACCURACY: f64 = 1e-6;
-
-/// The geometry one stroke paints, in the coordinate space of its path.
-#[derive(Clone, Debug)]
-pub struct StrokePieces<'a> {
-    /// The centre line to stroke: the path with its ends trimmed under the arrowheads (borrowed
-    /// when nothing is trimmed). Empty when the heads cover the whole path.
-    pub line: Cow<'a, BezPath>,
-    /// The arrowheads, start first. Closed ends get none.
-    pub heads: Vec<Arrow>,
-}
-
-/// The centre line and arrowheads of stroke `st` along `bp`.
-pub fn stroke_pieces<'a>(bp: &'a BezPath, st: &StrokeLayer) -> StrokePieces<'a> {
-    if st.start_arrow.is_none() && st.end_arrow.is_none() {
-        return StrokePieces { line: Cow::Borrowed(bp), heads: vec![] };
-    }
-    arrow::pieces(bp, st)
-}
 
 /// Does `bp` end with a `ClosePath`?
 pub fn is_closed(bp: &BezPath) -> bool {
@@ -61,14 +42,6 @@ pub fn aligned_width(st: &StrokeLayer, closed: bool) -> f64 {
     match st.align {
         StrokeAlign::Inside | StrokeAlign::Outside if closed => st.width * 2.0,
         _ => st.width,
-    }
-}
-
-/// How far a cap reaches past the end of a stroke of `width`.
-pub fn cap_extent(cap: LineCap, width: f64) -> f64 {
-    match cap {
-        LineCap::Butt => 0.0,
-        LineCap::Round | LineCap::Square => width / 2.0,
     }
 }
 
@@ -219,15 +192,6 @@ fn plain_outline(line: &BezPath, style: &kurbo::Stroke, tol: f64) -> BezPath {
 fn reaches_edge(contour: &[PathEl], path: &BezPath, reach: f64) -> bool {
     let far = |p: kurbo::Point| path.segments().all(|s| s.nearest(p, 1e-6).distance_sq >= reach * reach);
     kurbo::segments(contour.iter().copied()).any(|s| far(s.eval(0.0)) || far(s.eval(0.5)))
-}
-
-/// Append `seg` to `out` (which must already have a current point at its start).
-pub(crate) fn push_seg(out: &mut BezPath, seg: &PathSeg) {
-    match seg {
-        PathSeg::Line(l) => out.line_to(l.p1),
-        PathSeg::Quad(q) => out.quad_to(q.p1, q.p2),
-        PathSeg::Cubic(c) => out.curve_to(c.p1, c.p2, c.p3),
-    }
 }
 
 #[cfg(test)]

@@ -24,11 +24,11 @@ use std::{
     sync::Arc,
 };
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
-use vectorcraft_geom::Rect;
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, roots_of, selected_roots};
@@ -139,7 +139,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Appearance Item",
             [],
             None,
-            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it → {index}",
+            "{index: paint-order item index in the first selected object's stack | null} make that fill/stroke row the target of the paint.setFill/setStroke, stroke.set/setAdvanced, paint.editGradient/setGradientGeom, transparency.set and effect.* calls that omit `item` (a fill row brings the Fill proxy forward, a stroke row the Stroke proxy); null or any selection change clears it. A row set or cleared outside a drag's preview stays set or cleared when the preview is replaced or canceled → {index}",
             has_selection,
             set_active_item
         ),
@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// The Appearance panel's active row, remembered for the selection it was chosen in.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveItem {
     doc: u64,
     objects: Vec<NodeId>,
@@ -218,6 +218,16 @@ impl Session {
         (a.index < n.appearance.items.len()).then_some(a.index)
     }
 
+    /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
+    /// restored gradient mark was selected on. Nothing changes when the object has no such item.
+    pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
+        let Some(st) = self.active() else { return };
+        let objects = st.selection.subjects().to_vec();
+        if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
+        }
+    }
+
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
@@ -253,6 +263,8 @@ pub(crate) fn item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarge
 /// [`item_target`] read from param `key` (e.g. `fromItem`).
 pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<ItemTarget> {
     let aligned = aligned(p, cmd)?;
+    // Read `target` whatever names the objects, so that a bad one is refused with `ids` or `id` too.
+    let contents = targets_contents(p)?;
     match p.get(key) {
         Some(Value::Null) => Ok(ItemTarget::Top),
         Some(v) => v
@@ -260,7 +272,7 @@ pub(crate) fn item_target_at(s: &Session, p: &Value, key: &str, cmd: &str) -> Re
             .map(|i| ItemTarget::Item { index: index(i), explicit: true, aligned })
             .ok_or_else(|| bad(cmd, format!("`{key}` must be an appearance item index (paint order) or null"))),
         // The active item is a row of the first selected object's own stack.
-        None if p.get("ids").is_some() || p.get("id").is_some() || targets_contents(p)? => Ok(ItemTarget::Top),
+        None if p.get("ids").is_some() || p.get("id").is_some() || contents => Ok(ItemTarget::Top),
         // A row of a graph design's art in a series stands for nothing: the commands leave that art out.
         None if s.active().and_then(|st| st.selection.subjects().first().map(|id| super::graph::is_design_art(&st.doc, *id))) == Some(true) => {
             Ok(ItemTarget::Top)
@@ -322,35 +334,52 @@ impl ItemTarget {
     /// targets have. In a target without an equal item, and for any other target, the row stands
     /// for itself. Every entry is `Some`.
     pub(crate) fn per_target(self, s: &Session, ids: &[NodeId]) -> Vec<Option<ItemTarget>> {
-        let ItemTarget::Item { index, explicit, aligned: true } = self else { return vec![Some(self); ids.len()] };
-        let Some(st) = s.active().filter(|_| ids.len() >= 2) else { return vec![Some(self); ids.len()] };
-        let k = self.anchor(s, ids);
-        let Some(first) = ids.get(k).and_then(|id| st.doc.node(*id)) else { return vec![Some(self); ids.len()] };
-        ids.iter()
-            .enumerate()
-            .map(|(j, id)| match st.doc.node(*id) {
+        self.each_target(s, ids).collect()
+    }
+
+    /// [`ItemTarget::per_target`], one target at a time: a caller that stops at the first answer
+    /// matches only the targets it reads against the anchor's stack.
+    pub(crate) fn each_target<'a>(self, s: &'a Session, ids: &'a [NodeId]) -> impl Iterator<Item = Option<ItemTarget>> + 'a {
+        let anchor = match self {
+            ItemTarget::Item { aligned: true, .. } if ids.len() >= 2 => s.active().and_then(|st| {
+                let k = self.anchor(s, ids);
+                Some((&st.doc, k, ids.get(k).and_then(|id| st.doc.node(*id))?))
+            }),
+            _ => None,
+        };
+        ids.iter().enumerate().map(move |(j, id)| {
+            let (ItemTarget::Item { index, explicit, .. }, Some((d, k, first))) = (self, anchor) else { return Some(self) };
+            match d.node(*id) {
                 Some(n) if j != k => {
-                    let at = SharedStack::of(&[&*first.appearance, &*n.appearance]).item_in(index, 1);
+                    let at = shared_stack(&first.appearance, &n.appearance).item_in(index, 1);
                     Some(at.map_or(self, |index| ItemTarget::Item { index, explicit, aligned: true }))
                 }
                 _ => Some(self),
-            })
-            .collect()
+            }
+        })
     }
 
     /// [`ItemTarget::per_target`], with an explicit aligned item a row of the stack of `of` (see [`design_reference`]),
     /// which is not among `ids`, when there is one: each target edits the item equal to it there, and a target without
     /// an equal item is left out (`None`).
     pub(crate) fn per_target_of(self, s: &Session, of: Option<NodeId>, ids: &[NodeId]) -> Vec<Option<ItemTarget>> {
-        let ItemTarget::Item { index, explicit: true, aligned: true } = self else { return self.per_target(s, ids) };
-        let Some(d) = s.active().map(|st| &st.doc) else { return self.per_target(s, ids) };
-        let Some(r) = of.and_then(|of| d.node(of)) else { return self.per_target(s, ids) };
-        ids.iter()
-            .map(|id| {
-                let index = SharedStack::of(&[&*r.appearance, &*d.node(*id)?.appearance]).item_in(index, 1)?;
+        self.each_target_of(s, of, ids).collect()
+    }
+
+    /// [`ItemTarget::per_target_of`], one target at a time (see [`ItemTarget::each_target`]).
+    pub(crate) fn each_target_of<'a>(self, s: &'a Session, of: Option<NodeId>, ids: &'a [NodeId]) -> impl Iterator<Item = Option<ItemTarget>> + 'a {
+        let reference = match self {
+            ItemTarget::Item { index, explicit: true, aligned: true } => s.active().map(|st| &st.doc).and_then(|d| Some((d, d.node(of?)?, index))),
+            _ => None,
+        };
+        let own = reference.is_none().then(|| self.each_target(s, ids));
+        let shared = reference.map(|(d, r, index)| {
+            ids.iter().map(move |id| {
+                let index = shared_stack(&r.appearance, &d.node(*id)?.appearance).item_in(index, 1)?;
                 Some(ItemTarget::Item { index, explicit: true, aligned: true })
             })
-            .collect()
+        });
+        own.into_iter().flatten().chain(shared.into_iter().flatten())
     }
 
     /// Where among `ids` (the targets, in paint order) the object whose stack this item is a row of
@@ -390,6 +419,26 @@ impl ItemTarget {
             ItemTarget::Item { explicit: false, .. } => Ok(None),
         }
     }
+}
+
+/// The stack that `a` and `b` share ([`SharedStack::of`]), which [`ItemTarget::each_target`] and
+/// [`ItemTarget::each_target_of`] match each target's rows in.
+fn shared_stack(a: &Appearance, b: &Appearance) -> SharedStack {
+    #[cfg(test)]
+    STACKS_MATCHED.set(STACKS_MATCHED.get() + 1);
+    SharedStack::of(&[a, b])
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`stacks_matched`] of this thread.
+    static STACKS_MATCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many shared stacks [`shared_stack`] has built on this thread.
+#[cfg(test)]
+pub(crate) fn stacks_matched() -> u64 {
+    STACKS_MATCHED.get()
 }
 
 /// Does `p` say its item and effect indices are rows of the first target's stack (`aligned`),
@@ -865,7 +914,7 @@ fn edit_items_writing_then(
 /// The first of `ids` that [`edit_items`] aimed at `item` with `of` changes, and the item it changes there. Read it
 /// before the edit: once edited, a row that was equal to a row of the art of `of` no longer is.
 pub(crate) fn first_edited(s: &Session, item: ItemTarget, of: Option<NodeId>, ids: &[NodeId]) -> Option<(NodeId, ItemTarget)> {
-    ids.iter().zip(item.per_target_of(s, of, ids)).find_map(|(id, it)| Some((*id, it?)))
+    ids.iter().zip(item.each_target_of(s, of, ids)).find_map(|(id, it)| Some((*id, it?)))
 }
 
 /// Keep the object rows of the graph labels among `ids` for every label of their kind
@@ -917,6 +966,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let index = match p.get("index") {
         Some(Value::Null) => {
             s.active_appearance_item = None;
+            clear_preview_item(s);
             return Ok(json!({ "index": Value::Null }));
         }
         Some(_) => index_param(p, "index", C)?,
@@ -929,7 +979,19 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = st.uid;
     s.fill_active = fill;
     s.active_appearance_item = Some(ActiveItem { doc, objects, index });
+    clear_preview_item(s);
     Ok(json!({ "index": index }))
+}
+
+fn clear_preview_item(s: &mut Session) {
+    if !s.previewing {
+        if let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.active_appearance_item = None;
+        }
+        if let Some(held) = &mut s.held_interaction {
+            held.interaction.active_appearance_item = None;
+        }
+    }
 }
 
 fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
@@ -1196,6 +1258,24 @@ pub(crate) fn capture_series_paint_writes(
         rows.extend(painted_rows(d, shown.collect::<Vec<_>>()));
     }
     super::graph::capture_series_top_paints(d, &rows)
+}
+
+/// Store on the graph the opacity and blend mode of each row an edit wrote (`written`: an object with the index of the
+/// row) on the series marks among them, when that row is the topmost visible one of its kind, also when the mark
+/// already showed that opacity: it replaces the opacity another mark of the series left on the graph. When the edit
+/// reaches several marks of one series, the frontmost one sets what the graph stores. Returns whether the stored
+/// opacity or blend mode changed.
+pub(crate) fn capture_series_opacity_writes(d: &mut vectorcraft_doc::Document, written: &[(NodeId, usize)]) -> bool {
+    let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
+    // A later mark's capture replaces an earlier one's: take them in paint order.
+    let rows: Vec<(NodeId, bool)> = series_children_in_paint_order(d, &ids)
+        .into_iter()
+        .flat_map(|id| {
+            let shown = written.iter().filter(move |(w, _)| *w == id).filter_map(|(_, at)| Some((id, top_row_kind(&d.node(id)?.appearance, *at)?)));
+            shown.collect::<Vec<_>>()
+        })
+        .collect();
+    super::graph::capture_series_opacity(d, &rows)
 }
 
 /// The kind of the row at `at` (fill `true`, stroke `false`) when it is the topmost visible row of that kind in `ap`.
@@ -1669,6 +1749,8 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     let from = index_param(p, "from", C)?;
     let contents = p.get("contents").map(|_| index_param(p, "contents", C)).transpose()?;
     let mut landed = to;
+    let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
+    let mut active_landed = None;
     // When every object's stack comes out as it was, the document and its undo history stay as they
     // are.
     let before = s.doc()?.doc.clone();
@@ -1676,6 +1758,9 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let Some(n) = d.node_mut(*id) else { continue };
             landed = n.appearance.move_item(from, to).ok_or_else(|| bad(C, format!("no item at index {from}")))?;
+            if active == Some(*id) {
+                active_landed = Some(landed);
+            }
             if let Some(k) = contents.filter(|_| n.contents_label().is_some()) {
                 n.appearance.set_contents_at(k);
             }
@@ -1685,13 +1770,14 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
         let labels = super::graph::capture_label_changes(&before, d, &ids, true, None);
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
-    // The moved row stays the active one; the rows it passed shift by one.
+    // Track the row in its own object's stack, since other stacks may clamp to a different index.
+    let at = active_landed.unwrap_or(landed);
     s.remap_appearance_item(&ids, |a| {
         Some(if a == from {
-            landed
-        } else if from < a && a <= landed {
+            at
+        } else if from < a && a <= at {
             a - 1
-        } else if landed <= a && a < from {
+        } else if at <= a && a < from {
             a + 1
         } else {
             a

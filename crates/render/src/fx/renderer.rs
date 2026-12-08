@@ -1,5 +1,6 @@
-use super::bounds::{cull_bounds, effected_path_carrying, node_bezpath, rasterize_stage};
+use super::bounds::{cull_bounds, dotted, drawn_box, effected_path_carrying, node_bezpath, rasterize_stage};
 use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, ItemGeom, Kept, KeptImage, Made, Reads, Shadow, ShadowEntry};
+use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, content_changing, doc_raster_ppi, image_size, linear_key, pan_margin, pcolor,
@@ -24,7 +25,7 @@ thread_local! {
 
 /// [`SILHOUETTES`] of this thread.
 #[cfg(test)]
-pub(super) fn silhouettes() -> u64 {
+pub(crate) fn silhouettes() -> u64 {
     SILHOUETTES.get()
 }
 
@@ -76,13 +77,17 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
         let exact = |e: &ShadowEntry| {
-            e.linear == linear && e.node.is(n) && e.inputs == inputs && (interacting || !e.moved) && e.view.is_none_or(|v| v.serves(f.view, screen))
+            e.linear == linear
+                && e.node.is(n)
+                && e.inputs == inputs
+                && (interacting || !e.moved)
+                && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
         if interacting && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, n, key, fx, reach + Vec2::new(dx, dy), owner, &inputs, paint);
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
-        let (image, x, y, scale, moved, cropped) = match hit {
+        let (image, x, y, scale, moved, cropped, showed_still) = match hit {
             Some(e) => {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
@@ -91,7 +96,7 @@ impl Renderer {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)))
+                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false)
             }
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -134,6 +139,9 @@ impl Renderer {
                 // During a drag, a larger shadow on a multithreaded context is filtered within the
                 // drag's budget (`with_filters`), and no raster is kept.
                 if f.opts.dragging && f.mt && w * h > DRAG_PIXEL_BUDGET {
+                    // The fallback can differ from a still raster (a glow blurs soft alpha here).
+                    // A patch over a still frame cannot splice these pictures together.
+                    self.stats.view_sized += 1;
                     return None;
                 }
                 let (w, h) = (w as u16, h as u16);
@@ -144,14 +152,18 @@ impl Renderer {
                 // Art is culled against the raster's own area: members of a group outside the view cast their shadows in it.
                 let visible = view.inverse().transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
                 let ink = darkness.map_or(f.ink, |d| f.ink.darkened(d));
-                let crop = Frame { mt: false, view, visible, ink, ..*f };
+                let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
                 let before = self.stats.moved;
                 let decoded = crate::paint::decode_failures();
                 let outer_image_left_out = self.image_left_out.replace(false);
                 let pattern_images_left_out = crate::pattern::images_left_out();
+                let stills = crate::pattern::stills_in_draft();
                 #[cfg(test)]
                 note_silhouette();
                 self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
+                // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
+                // what later drafts draw: its shadow is not kept for later frames.
+                let showed_still = crate::pattern::stills_in_draft() != stills;
                 let failed = crate::paint::decode_failures() - decoded;
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
@@ -201,16 +213,17 @@ impl Renderer {
                 let node = Drawn::of(n, owner);
                 let rel = (x0 - p.x, y0 - p.y);
                 let view = cropped.map(|room| ViewCrop::of(f.view, room));
-                self.shadows.insert(
-                    key,
-                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp },
-                );
-                self.trim_fx_rasters(FX_RASTER_BUDGET);
-                (image, x0, y0, scale, moved, cropped)
+                let entry =
+                    ShadowEntry { node, linear, anchor, rel, image: image.clone(), scale, view, made, inputs, moved, failed, image_left_out, stamp };
+                if !showed_still {
+                    self.shadows.insert(key, entry);
+                    self.trim_fx_rasters(FX_RASTER_BUDGET);
+                }
+                (image, x0, y0, scale, moved, cropped, showed_still)
             }
         };
         self.stats.view_sized += usize::from(cropped.is_some() || scale != 1.0);
-        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped })
+        Some(Shadow { image, at: Affine::translate((x, y)) * Affine::scale(scale), mode, moved, cropped, showed_still })
     }
 
     /// Draw shadow raster `s` through `to`, from the view the raster was made for to the one `ctx`
@@ -218,6 +231,7 @@ impl Renderer {
     /// pass per shadow. A full-size raster drawn as made sits on whole pixels, so the cheapest
     /// sampler is exact.
     fn draw_shadow(&mut self, ctx: &mut RenderContext, s: &Shadow, to: Affine) {
+        crate::pattern::note_still_in_draft(s.showed_still);
         let (w, h) = (s.image.width() as f64, s.image.height() as f64);
         let at = to * s.at;
         ctx.set_transform(at);
@@ -258,7 +272,7 @@ impl Renderer {
         let reach = reach + Vec2::new(dx, dy);
         #[cfg(test)]
         note_silhouette();
-        self.with_filters(ctx, f, reach, blur, Some((mode, opacity)), |r, c, fr, comp| {
+        self.with_filters(ctx, f, FilterReach::Spreads(reach), blur, Some((mode, opacity)), |r, c, fr, comp| {
             c.set_transform(fr.view);
             c.push_layer(None, comp.map(|m| blend_mode(m.0)), comp.map(|m| m.1), None, Some(filter));
             let ink = darkness.map_or(fr.ink, |d| fr.ink.darkened(d));
@@ -318,7 +332,7 @@ impl Renderer {
             RasterFx::DropShadow { darkness: Some(d), .. } => f.ink.darkened(*d),
             _ => f.ink,
         };
-        let crop = Frame { mt: false, view, visible, ink, ..*f };
+        let crop = Frame { mt: false, exact_pans: true, view, visible, ink, ..*f };
         self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)));
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
@@ -449,7 +463,7 @@ impl Renderer {
         let rfx = effects::raster_effects(&paints.appearance.effects);
         // Document-space reach of the painted geometry (strokes, arrowheads…).
         let outset = n.appearance.outset();
-        let reach = g.bounding_box().inflate(outset, outset);
+        let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
         let bounds = rasterize_bounds(f.symbols, n, &rfx);
         // Under Rasterize the content reaches as far as its fills' and strokes' raster effects paint.
         let reach = bounds.map_or(reach, |b| reach.union(b));
@@ -470,7 +484,7 @@ impl Renderer {
         let opacity = self.opacity_of(a);
         if !f.opts.outline && (opacity < 1.0 || a.blend != vectorcraft_doc::color::BlendMode::Normal || a.isolate) {
             let blends = self.blends_through(a);
-            let bounds = if blends { self.bounds_of(f.symbols, a) } else { None };
+            let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend: a.blend, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_object_fx_art(c, fr, a, cache));
         } else {
@@ -481,6 +495,23 @@ impl Renderer {
 
     /// What [`Self::draw_object_fx`] draws inside the object's transparency group.
     fn draw_object_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
+        // A placed document whose effects make no art of their own (raster effects and color
+        // adjustments, which Outline mode does not draw) shows its box crossed as without effects
+        // ([`Self::draw_placed`]). Effects that change geometry (plug-in effects among them,
+        // [`effects::is_geometry`]), 3D and Pathfinder make art from the crossed box, which the
+        // frame gives as the placed document's art ([`Self::cross_placed`]), and that art is drawn;
+        // Crop Marks and Vector Halftone draw the placed document itself among their art.
+        if let NodeKind::PlacedDocument(p) = &a.kind
+            && self.crosses_placed(f)
+            && !effects::has_geometry(&a.appearance.effects)
+            && !effects::has_revolve(a)
+            && !effects::has_solid(a)
+            && !effects::has_pathfinder(a)
+            && !effects::has_crop_marks(a)
+            && !effects::addons::halftone::has_halftone(a)
+        {
+            return self.draw_crossed_placed(ctx, f, p);
+        }
         if !self.charge_fx_instance(f.symbols, a) {
             return;
         }
@@ -574,6 +605,28 @@ impl Renderer {
         room
     }
 
+    /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
+    /// ([`crate::RenderOptions::three_d_draft`]), else at the quality each effect holds. When that
+    /// changes, the art and the bounds kept for objects whose content reads 3D effects
+    /// ([`Reads::three_d`]) are let go and made again when they are next drawn. Their shadow, glow and
+    /// filtered rasters are made again too, since their inputs hold the option ([`Reads::three_d`]).
+    pub(crate) fn draft_three_d(&mut self, draft: bool) {
+        if std::mem::replace(&mut self.three_d_draft, draft) == draft {
+            return;
+        }
+        self.geom.retain(|_, e| !Reads::of(&e.node).three_d);
+        self.fx_arts.retain(|e| !Reads::of(&e.0).three_d);
+        let mut freed = 0;
+        self.measured.retain(|_, m| {
+            let held = Reads::of(&m.0).three_d;
+            if held {
+                freed += crate::lru::node_bytes(&m.1);
+            }
+            !held
+        });
+        self.measured_bytes = self.measured_bytes.saturating_sub(freed);
+    }
+
     /// The art [`Self::draw_object_fx`] draws for `a` (cached by `Arc` identity when `cache`):
     /// reshaped by its geometry effects, else type, images and paths as themselves and the others
     /// as their evaluated art (groups and layers: [`effects::evaluate_container`], keeping their
@@ -606,6 +659,7 @@ impl Renderer {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
             (m.1, m.2)
         });
+        let stills = crate::pattern::stills_in_draft();
         let art = match measured {
             Some((art, was)) => {
                 let now = match &found {
@@ -616,7 +670,9 @@ impl Renderer {
             }
             None => self.make_fx_art(symbols, a),
         };
-        if cache {
+        // Art made around a pattern tile kept at stored quality, or grey, in a draft (Vector
+        // Halftone's dots) is not what later drafts make: it is not kept.
+        if cache && crate::pattern::stills_in_draft() == stills {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found), bytes, self.stamp);
         }
@@ -644,14 +700,16 @@ impl Renderer {
         {
             return art.clone();
         }
+        let stills = crate::pattern::stills_in_draft();
         let art = self.make_fx_art(symbols, a);
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
         }
         let bytes = crate::lru::node_bytes(&art);
-        // Within a budget: past it, what is measured is made again to draw it.
-        if self.measured_bytes + bytes <= self.measured_budget {
+        // Within a budget: past it, what is measured is made again to draw it. Art made around a
+        // pattern tile kept at stored quality in a draft is made again too ([`Self::fx_art`]).
+        if self.measured_bytes + bytes <= self.measured_budget && crate::pattern::stills_in_draft() == stills {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now));
         }
@@ -692,9 +750,13 @@ impl Renderer {
         };
         let container = is_container(a);
         let art = match effects::crop_marks_art(a)
-            .or_else(|| crate::addons::halftone::art(doc, a))
+            .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
-                let art = effects::revolve_art_in(Some(doc), a).or_else(|| effects::solid_art_in(Some(doc), a));
+                let art = if self.three_d_draft {
+                    effects::revolve_art_draft_in(Some(doc), a).or_else(|| effects::solid_art_draft_in(Some(doc), a))
+                } else {
+                    effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a))
+                };
                 self.stats.three_d_built += usize::from(art.is_some());
                 three_d |= art.is_some();
                 art
@@ -799,6 +861,9 @@ impl Renderer {
         rfx: &[RasterFx],
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
+        if !rfx.is_empty() && f.reject_patch() {
+            return;
+        }
         // Only the last MAX_RASTERIZE Rasterize effects are drawn.
         let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
         let capped: Vec<RasterFx>;
@@ -978,7 +1043,7 @@ impl Renderer {
             let RasterFx::InnerGlow { mode, opacity, blur, color, center } = fx else { continue };
             let filter = shadow_filter(0.0, 0.0, *blur, pcolor(f.ink, color));
             if pixels {
-                self.with_filters(ctx, f, g.bounding_box(), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
+                self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |r, c, fr, comp| {
                     if let Some((m, o)) = comp {
                         c.set_transform(Affine::IDENTITY);
                         c.push_layer(None, Some(blend_mode(m)), Some(o), None, None);
@@ -1012,7 +1077,7 @@ impl Renderer {
                 });
                 continue;
             }
-            self.with_filters(ctx, f, g.bounding_box(), *blur, Some((*mode, *opacity)), |_, c, fr, comp| {
+            self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, Some((*mode, *opacity)), |_, c, fr, comp| {
                 // The blend layer goes outside the clip: a clip layer is isolated, so a blend
                 // inside it would mix with nothing instead of the content below.
                 if let Some((m, o)) = comp {
@@ -1072,7 +1137,7 @@ mod tests {
     /// so the drop shadow before it is drawn with its own offset and blur, as the art stays.
     #[test]
     fn a_path_paints_from_the_transforms_that_moved_it() {
-        use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
+        use craft_geom::{Anchor, PathData, Point, SubPath};
         let anchors = (0..=30_000)
             .map(|i| {
                 let x = 2.0 * f64::from(i);
@@ -1111,12 +1176,15 @@ mod tests {
         let opts = RenderOptions::default();
         let frame = Frame {
             mt: false,
+            exact_pans: true,
+            patch: None,
             doc: &doc,
             symbols: &symbols,
             view: Affine::IDENTITY,
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             px: 1.0,
             opts: &opts,
+            hidden_inputs: Frame::hidden_inputs(&opts),
             ink: Ink::Display,
             output: Affine::IDENTITY,
             plates: None,
