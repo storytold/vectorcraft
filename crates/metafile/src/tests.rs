@@ -290,6 +290,28 @@ fn emf_clips_gradients_and_images() {
     assert_eq!((count(&k, 35), count(&k, 36)), (3, 3));
 }
 
+/// Gradient images stop at a budget of pixels in all: the gradients past it are written as one
+/// color each, with a warning, and the ones before it keep their images.
+#[test]
+fn gradients_past_the_pixel_budget_are_written_as_one_color() {
+    let g = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let rects = (0..3).map(|i| {
+        let x = f64::from(i) * 30.0;
+        path(shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), g(), Paint::None, 0.0)
+    });
+    let d = doc_with(100.0, 100.0, rects.collect());
+    let images = |ops: &[crate::scene::Op]| ops.iter().filter(|o| matches!(o, crate::scene::Op::Image { .. })).count();
+    let fills = |ops: &[crate::scene::Op]| ops.iter().filter(|o| matches!(o, crate::scene::Op::Fill { .. })).count();
+    let warned = |w: &[String]| w.iter().any(|w| w.contains("64,000,000 pixels"));
+    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+    assert_eq!((images(&ops), fills(&ops)), (3, 0));
+    assert!(!warned(&warnings), "{warnings:?}");
+    // Each gradient's image is 20 × 20 pixels at 72 ppi: room for two.
+    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_gradient_pixels(2 * 400 + 399).run();
+    assert_eq!((images(&ops), fills(&ops)), (2, 1));
+    assert!(warned(&warnings), "{warnings:?}");
+}
+
 /// An image changed by Perspective Distort is written as the clipped pieces of its mesh where
 /// the format clips (EMF), and as one image at the placement nearest its corners, with a warning,
 /// where it does not (WMF).
