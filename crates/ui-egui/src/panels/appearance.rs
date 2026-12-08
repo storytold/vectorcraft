@@ -539,8 +539,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Menu::new(tl!("Add New Effect")).opened_by(opener, Trigger::Click).show(ui, |ui, _| fx_menu(app, ui));
         }
     }
-    show_swatch_popup(app, ui, &pass.swatches);
-    show_row_popup(app, ui, &pass.links, body);
+    // A floating window or a flyout measures its body in a pass that draws no rows. With no swatch or link to hang
+    // from there, the popovers would close, so they run only in the pass that draws the rows.
+    if !ui.is_sizing_pass() {
+        show_swatch_popup(app, ui, &pass.swatches);
+        show_row_popup(app, ui, &pass.links, body);
+    }
 }
 
 /// The object row's name: the selection's kind ("Path", "Layer"…), or "No Selection"; a linked
