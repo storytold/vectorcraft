@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, OpacityMask};
-use vectorcraft_geom::{Rect, shapes};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -982,7 +982,7 @@ fn a_function_based_shading_along_one_axis_becomes_a_linear_gradient() {
 /// as a conic gradient about the origin's place on the page, turning the way the page shows it.
 #[test]
 fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let _held = shadings();
     // The origin at the square's center, a unit 50 pt.
     let r = function_shading("-1 1 -1 1", "50 0 0 50 50 50", "{ exch atan 360 div dup dup }");
@@ -1011,7 +1011,7 @@ fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
 /// the seam (angle 0) runs through it.
 #[test]
 fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let _held = shadings();
     // The shading's x and y from a point of the 100 pt page (its y up, the document's down).
     let turn = |x: f64, y: f64| {
@@ -1051,7 +1051,7 @@ fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
 /// about the origin does not.
 #[test]
 fn a_function_based_shading_of_squares_about_the_origin_becomes_a_diamond_gradient() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let _held = shadings();
     let fill = |r: &ImportReport| {
         all(&r.document).into_iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {

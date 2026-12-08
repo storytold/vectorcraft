@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, RasterEffectsSettings, Scaling};
-use vectorcraft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 
@@ -278,7 +278,7 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let start = if absolute { 0.0 } else { d.bbox_angle(&owners) };
     // An angle within the tolerance of 0 is stored as 0, as `Node::turn_boxes` stores it.
-    let target = match vectorcraft_geom::normalize_deg(start + angle) {
+    let target = match craft_geom::normalize_deg(start + angle) {
         a if a.abs() <= BOX_EPS_DEG => 0.0,
         a => a,
     };
@@ -287,7 +287,7 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|id| {
             let n = d.node(*id)?;
-            let by = vectorcraft_geom::normalize_deg(target - n.bbox_angle);
+            let by = craft_geom::normalize_deg(target - n.bbox_angle);
             (by.abs() > BOX_EPS_DEG).then(|| {
                 let mut c = n.clone();
                 c.turn_boxes(by);
@@ -822,7 +822,7 @@ pub(crate) struct Rasterized {
     /// Image pixels → document.
     xf: Affine,
     /// The art's outline, with Create Clipping Mask.
-    clip: Option<(PathData, vectorcraft_geom::FillRule)>,
+    clip: Option<(PathData, craft_geom::FillRule)>,
     /// The note that an image in the art couldn't be decoded ([`render_png`]).
     warning: Option<&'static str>,
 }
@@ -897,7 +897,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
         .collect();
     // What the art draws, its geometry effects applied.
     let each: Vec<Rect> = nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect();
-    let b = each.iter().fold(None, |acc, r| vectorcraft_geom::union_opt(acc, Some(*r)));
+    let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
     let mut clip_bounds = None;
@@ -950,7 +950,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     if let Some(rect) = clip_bounds {
         let children = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()).map(std::mem::take).unwrap_or_default();
         let art = Node::group(tmp.alloc_id(), children);
-        let art = super::rasterfx::clip_group(&mut tmp, vectorcraft_geom::shapes::rectangle(rect), vectorcraft_geom::FillRule::NonZero, art);
+        let art = super::rasterfx::clip_group(&mut tmp, craft_geom::shapes::rectangle(rect), craft_geom::FillRule::NonZero, art);
         if let Some(children) = tmp.layers.first_mut().and_then(|layer| Arc::make_mut(layer).children_mut()) {
             children.push(Arc::new(art));
         }
@@ -1302,7 +1302,7 @@ pub(crate) fn mosaic_square_count(kept: u32, kept_len: f64, other_len: f64, kept
 }
 
 fn polygon_path(pts: &[Point]) -> PathData {
-    PathData::single(vectorcraft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
+    PathData::single(craft_geom::SubPath::new(pts.iter().map(|p| Anchor::corner(*p)).collect(), true))
 }
 
 /// The part of an image under `r` (in document space) copied out of its pixels, with its placement. `None` when
@@ -1653,7 +1653,7 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
                 // A distorted image's outline joins its corners.
                 NodeKind::Image(_) if n.is_distorted_image() => Some((*id, PathData::from_bezpath(&n.image_frame()?))),
                 NodeKind::Image(im) => {
-                    Some((*id, vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf)))
+                    Some((*id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf)))
                 }
                 _ => None,
             }

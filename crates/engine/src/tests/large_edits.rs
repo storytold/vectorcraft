@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use craft_geom::{FillRule, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{FillRule, Rect, shapes};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -221,7 +221,7 @@ fn duplicate_of_50000_objects_takes_few_tree_walks() {
     assert!(ids_in(&r) == copies);
     assert!(layer(&s, 0) == in_turn(&ids, &copies), "each copy directly above its object");
     assert!(selected(&s, &copies));
-    assert_eq!(bounds(&s, copies[0]), square_at(0) + vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(bounds(&s, copies[0]), square_at(0) + craft_geom::Vec2::new(5.0, 0.0));
     undo_gives_back(&mut s, &before);
 }
 
@@ -235,7 +235,7 @@ fn transform_with_copy_of_50000_objects_takes_few_tree_walks() {
     assert!(layer(&s, 0) == in_turn(&ids, &copies), "each copy directly above its object");
     assert!(selected(&s, &copies));
     let last = ids.len() - 1;
-    assert_eq!(bounds(&s, copies[last]), square_at(last) + vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(bounds(&s, copies[last]), square_at(last) + craft_geom::Vec2::new(5.0, 0.0));
     assert_eq!(bounds(&s, ids[last]), square_at(last));
     undo_gives_back(&mut s, &before);
 }
@@ -249,7 +249,7 @@ fn transform_each_with_copy_of_50000_objects_takes_few_tree_walks() {
     assert!(ids_in(&r) == copies);
     assert!(layer(&s, 0) == in_turn(&ids, &copies), "each copy directly above its object");
     assert!(selected(&s, &copies));
-    assert_eq!(bounds(&s, copies[1]), square_at(1) + vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(bounds(&s, copies[1]), square_at(1) + craft_geom::Vec2::new(5.0, 0.0));
     undo_gives_back(&mut s, &before);
 }
 
@@ -267,7 +267,7 @@ fn moving_10000_selected_objects_walks_the_tree_three_times() {
     let (walks, lookups) = (vectorcraft_doc::tree_walks() - walks, vectorcraft_doc::path_lookups() - lookups);
     assert_eq!(walks, 3, "walked the tree {walks} times");
     assert!(lookups <= n as u64, "{lookups} lookups by id for {n} objects");
-    assert_eq!(bounds(&s, ids[n - 1]), square_at(n - 1) + vectorcraft_geom::Vec2::new(3.0, 0.0));
+    assert_eq!(bounds(&s, ids[n - 1]), square_at(n - 1) + craft_geom::Vec2::new(3.0, 0.0));
     assert!(selected(&s, &ids));
 }
 
@@ -677,7 +677,7 @@ fn artboard_copies_and_cut_keep_order_and_ids() {
     let copies = json!([n, n + 1, n + 2, n + 3, n + 7, n + 8]);
     let copied = [json!([a, n, b, n + 1, c, n + 2, [group, d, e, f], [n + 3, n + 4, n + 5, n + 6]]), json!([g, n + 7, h, n + 8, off])];
     // The copy of h, the last object on the artboard, sits where h sits, moved by `dx`.
-    let moved_by = |s: &Session, dx: f64| bounds(s, NodeId(n + 8)) == bounds(s, NodeId(h)) + vectorcraft_geom::Vec2::new(dx, 0.0);
+    let moved_by = |s: &Session, dx: f64| bounds(s, NodeId(n + 8)) == bounds(s, NodeId(h)) + craft_geom::Vec2::new(dx, 0.0);
 
     // Duplicate Artboard places the copy 20 pt right of the last artboard.
     let right = before.artboards.iter().map(|ab| ab.rect.x1).fold(f64::MIN, f64::max);
@@ -863,7 +863,7 @@ fn deselecting_type_of_many_runs_reads_the_objects_left() {
     let mut s = session(3, |d, k| match k {
         0 => {
             let style = vectorcraft_doc::CharStyle::default();
-            let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 40.0), "x", style.clone());
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 40.0), "x", style.clone());
             t.runs = (0..10_000).map(|_| vectorcraft_doc::TextRun::new("x", style.clone())).collect();
             Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
         }

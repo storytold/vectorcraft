@@ -105,6 +105,7 @@ pub use appearance::{
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
 pub use corners::{LiveCorners, edit_corner_anchors, insert_corner_anchor, rebase_relative_radii, remove_corner_anchors};
+pub use craft_geom as geom;
 pub use depth::{MAX_DEPTH, MAX_SYMBOL_NODES};
 pub use graph::{
     ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, Fractions, GraphDesign, GraphKind, GraphSpec, LabelRows,
@@ -147,11 +148,10 @@ pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, Composit
 pub use trace::{TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
-pub use vectorcraft_geom as geom;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::{Swatch, SwatchGroup};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 mod artboard;
 mod canvas_range;

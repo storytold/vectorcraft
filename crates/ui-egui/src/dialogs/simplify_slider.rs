@@ -27,10 +27,10 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::focus::Initial;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::value_drag::Slider;
+use craft_geom::Rect;
 use egui::{Pos2, Rect as ScreenRect};
 use serde_json::{Value, json};
 use vectorcraft_engine::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, auto_simplify_level, simplify_level_tolerance};
-use vectorcraft_geom::Rect;
 
 use super::preview::LivePreview;
 use crate::VectorcraftApp;

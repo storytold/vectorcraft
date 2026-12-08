@@ -2,11 +2,11 @@
 //! Gradient panel's freeform section, the Color panel and the Gradient tool edit them through
 //! these). Points are given in document coordinates; type runs keep them in text space.
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Affine, Rect};
 
 use super::appearance::{edit_items, edits_stroke, index_param, item_target};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Freeform Point",
             [],
             None,
-            "{index: point index | null to clear} select a point of the freeform gradient behind the active proxy (the first selected object's; an index is an error while the proxy shows the colors the active tool paints with: the Live Paint Bucket's, the Shape Builder's fill): the point the Gradient tool, the Gradient and Color panels and Delete act on → {index}",
+            "{index: point index | null to clear} select a point of the freeform gradient behind the active proxy (the first selected object's; an index is an error while the proxy shows the colors the active tool paints with: the Live Paint Bucket's, the Shape Builder's fill): the point the Gradient tool, the Gradient and Color panels and Delete act on; Undo selects the point that was selected before the step it undoes, and Redo the point that was selected before that Undo → {index}",
             has_doc,
             select_point
         ),

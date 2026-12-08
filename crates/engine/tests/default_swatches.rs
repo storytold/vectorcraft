@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch, SwatchGroup};
 use vectorcraft_doc::{Appearance, Document, GraphicStyle, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, Symbol, TextStyleDef};
 use vectorcraft_engine::{Prefs, Session};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 
 struct ColorContext {
     working: cms::ColorSettings,

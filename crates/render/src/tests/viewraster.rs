@@ -3,10 +3,10 @@
 //! blur, or any blur zoomed in) draws its raster from the last frame. A cropped raster made again
 //! after a pan is kept while later pans stay within the margin it is made with.
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::{RenderOptions, Renderer};
 
@@ -225,7 +225,7 @@ fn a_frame_counts_the_art_it_draws_by_its_size() {
     let effect = |id: &str, params: serde_json::Value| backdrop(&[(id, params)]).0;
     let mesh = |side: f64| {
         let mut d = Document::new(595.0, 842.0);
-        let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| vectorcraft_geom::Point::new(u * side, v * side), &|u, v| {
+        let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| craft_geom::Point::new(u * side, v * side), &|u, v| {
             Color::rgb(u as f32, v as f32, 0.5)
         });
         let layer = d.layers[0].id;
@@ -466,7 +466,7 @@ fn backdrop_drag_perf() {
 fn a_mesh_past_any_buffer_draws_without_flattening_its_outline() {
     let side = 1e30;
     let mut d = Document::new(595.0, 842.0);
-    let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| vectorcraft_geom::Point::new(u * side, v * side + u * u * side), &|u, v| {
+    let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| craft_geom::Point::new(u * side, v * side + u * u * side), &|u, v| {
         Color::rgb(u as f32, v as f32, 0.5)
     });
     let layer = d.layers[0].id;

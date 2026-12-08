@@ -54,10 +54,10 @@ pub(crate) use doc::PRLS_READ;
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
-use vectorcraft_geom::{Affine, Homography, Point, Rect, shapes};
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
 enum Art {
     /// An image, with the clipping path its file names, in its pixel space (a PSD or PSB file's,
     /// [`fileio::psdread::clipping_path`]).
-    Image(RasterImage, Option<vectorcraft_geom::PathData>),
+    Image(RasterImage, Option<craft_geom::PathData>),
     /// A text file's, an RTF file's or a Word document's text, placed as area type filling the
     /// natural box.
     Text(text::Story),
@@ -406,7 +406,8 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings) = {
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
-        let o = fileio::LoadOptions { dxf: opts.dxf, ..Default::default() };
+        // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
+        let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), ..Default::default() };
         let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
         // An Affinity file whose native document couldn't be read is only its preview: it
         // must never silently stand in for the art.
@@ -445,7 +446,11 @@ fn load_into(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: O
         (on_artboard(&symbols, &layers, board), crop.then_some(board))
     };
     let natural = clip.or_else(|| shown_bounds(&symbols, &nodes));
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    // What the read left out (a referenced drawing not found) can be why nothing is left.
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
+        let none = format!("`{name}` has no art to place");
+        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+    })?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -473,7 +478,7 @@ fn psd_groups(mut doc: Document) -> Option<(Art, Rect)> {
     let nodes = psd_objects(&std::mem::take(&mut doc.layers));
     // Hidden layers count too: showing one later must not draw past the canvas.
     let symbols = doc.symbol_boxes();
-    let reached = nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, reach(&symbols, n)))?;
+    let reached = nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, reach(&symbols, n)))?;
     let past = reached.union(canvas) != canvas;
     Some((Art::Vector { src: Box::new(doc), nodes, clip: past.then_some(canvas) }, canvas))
 }
@@ -490,7 +495,7 @@ fn psd_slices(bytes: Option<&[u8]>, canvas: Rect, warnings: &mut Vec<String>) ->
 /// The bounds of `n` and every object inside it, hidden ones included.
 fn reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     match n.children() {
-        Some(kids) => kids.iter().fold(None, |acc, k| vectorcraft_geom::union_opt(acc, reach(symbols, k))),
+        Some(kids) => kids.iter().fold(None, |acc, k| craft_geom::union_opt(acc, reach(symbols, k))),
         None => n.geometric_bounds_with(symbols),
     }
 }
@@ -574,7 +579,7 @@ pub(crate) fn pdf_art(
 /// ([`vectorcraft_render::encode::drawn_bounds`]): hidden objects, guides and template layers
 /// left out, symbol instances measured by their art in `symbols`.
 pub(crate) fn shown_bounds(symbols: &SymbolBoxes, nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, vectorcraft_render::encode::drawn_bounds(symbols, n)))
 }
 
 /// The placeable art of `layers` that lies on `board`: each object whose drawn bounds

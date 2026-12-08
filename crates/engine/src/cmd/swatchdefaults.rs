@@ -6,12 +6,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::Brush;
 use vectorcraft_color::cms::{self, ColorSettings};
 use vectorcraft_color::{Color, Gradient, GradientPaint, Paint, Swatch, SwatchGroup};
 use vectorcraft_doc::{Appearance, CompositeFont, Document, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 use vectorcraft_text::FontDb;
 
 use super::clipboard::Clipboard;
@@ -446,9 +446,9 @@ pub(crate) fn apply(d: &mut Document, defaults: &SavedSwatchDefaults) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Affine;
     use std::io::Cursor;
     use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef};
-    use vectorcraft_geom::Affine;
 
     fn review_598487_image_palette() -> Document {
         let mut random = 0x6d2b_79f5u32;

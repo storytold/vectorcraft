@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, CompositeFont, Document, Node, NodeId, NodeKind, PatternDef, Symbol, SymbolOverride};
 use vectorcraft_engine::{Prefs, Session};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_text::FontDb;
 
 struct FixtureContext {
@@ -1014,7 +1014,7 @@ fn review_batch_font_rollback(session: &mut Session, path: &Path, font: &Composi
     assert!(FontDb::global().composite_font(alias).is_none(), "CONTROL: rollback leaves no unused imported alias");
 }
 
-fn review_batch_font_paths(session: &Session, outlined: &Value) -> Vec<vectorcraft_geom::PathData> {
+fn review_batch_font_paths(session: &Session, outlined: &Value) -> Vec<craft_geom::PathData> {
     let mut paths = vec![];
     let ids = outlined["ids"].as_array().unwrap();
     assert_eq!(ids.len(), 1, "CONTROL: only the placed source lettering was outlined");

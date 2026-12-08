@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, SubPath};
 use egui::{Color32, Pos2, Rect, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::concept_vector::{Capabilities, Provider, ProviderError, Request, Steps, Style, Variation, VectorPath, offline};
-use vectorcraft_geom::{PathData, Point, SubPath};
 
 use super::{
     CANCEL, GENERATE, ID, OPEN, PREVIEW_H, PREVIEW_POINTS, Work, art_rect, cancel, elements, finish, generate, insert, poll, preview, preview_width,
@@ -445,7 +445,7 @@ fn previews_paint_paths_in_their_order() {
 /// A path's elements, made as they are taken, are the elements of its converted path.
 #[test]
 fn preview_elements_match_the_converted_path() {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 0.0));
     bp.line_to((10.0, 0.0));
     bp.curve_to((15.0, 0.0), (20.0, 5.0), (20.0, 10.0));
@@ -462,7 +462,7 @@ fn preview_elements_match_the_converted_path() {
 /// not flattened, while a closing element still closes the ring.
 #[test]
 fn preview_elements_stop_once_no_point_is_left() {
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 0.0));
     for i in 0..100 {
         let x = f64::from(i) * 100.0;
@@ -471,14 +471,14 @@ fn preview_elements_stop_once_no_point_is_left() {
     let path = PathData::from_bezpath(&bp);
     let left = std::cell::Cell::new(10);
     let taken = std::cell::Cell::new(0);
-    vectorcraft_geom::flatten(within_budget(elements(&path).inspect(|_| taken.set(taken.get() + 1)), &left), 0.25, |el| {
-        if matches!(el, vectorcraft_geom::PathEl::LineTo(_)) && left.get() > 0 {
+    craft_geom::flatten(within_budget(elements(&path).inspect(|_| taken.set(taken.get() + 1)), &left), 0.25, |el| {
+        if matches!(el, craft_geom::PathEl::LineTo(_)) && left.get() > 0 {
             left.set(left.get() - 1);
         }
     });
     assert_eq!(left.get(), 0);
     assert!(taken.get() <= 3, "{} elements taken", taken.get());
-    let closing = [vectorcraft_geom::PathEl::LineTo((1.0, 1.0).into()), vectorcraft_geom::PathEl::ClosePath];
+    let closing = [craft_geom::PathEl::LineTo((1.0, 1.0).into()), craft_geom::PathEl::ClosePath];
     assert_eq!(within_budget(closing.into_iter(), &left).count(), 0, "nothing is taken once none is left");
     assert_eq!(within_budget(closing[1..].iter().copied(), &left).count(), 1, "but a ring still closes");
 }

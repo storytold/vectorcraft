@@ -476,7 +476,7 @@ fn placed_carried_fonts_survive_break_link_and_older_version_save() {
             assert_eq!(embedded["embedded"], json!([id.0]), "{embedded}");
             assert_eq!(glyphs(&s).1, 1);
         }
-        let version = if break_link { vectorcraft_format::VERSION } else { vectorcraft_format::VERSION - 1 };
+        let version = if break_link { vectorcraft_format::VERSION } else { vectorcraft_format::PLACED_SINCE - 1 };
         let saved = s.execute("document.serialize", &json!({"format": "vectorcraft", "version": version, "preview": false})).unwrap();
         let reopened = s.execute("document.open", &json!({"name": "placed-font.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
         assert!(reopened["warnings"].as_array().unwrap().is_empty(), "{reopened}");

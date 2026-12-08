@@ -20,9 +20,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::Value;
 use vectorcraft_doc::{CharStyle, Document, ImageObject, LAYER_COLORS, LayerColor, MAX_COORD, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_plugins::import::{ImportObject, Mode};
 use vectorcraft_plugins::{Manifest, Plugin, export, import, objects};
 

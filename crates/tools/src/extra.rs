@@ -13,8 +13,8 @@
 //! a drag from a focal point moves them all; the engine's `path.reshape` stretches the selected
 //! anchors between them and the anchors that stay.
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::distort::{BLUE, ellipse_path};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -660,7 +660,7 @@ impl Tool for ReshapeTool {
                 let Some(at) = self.press.as_ref().map(|p| p.at) else { return vec![] };
                 let mut d: Vec2 = ev.pos - at;
                 if ev.mods.shift {
-                    d = vectorcraft_geom::constrain_angle_from(d, 45.0, cx.constrain_angle);
+                    d = craft_geom::constrain_angle_from(d, 45.0, cx.constrain_angle);
                 }
                 let mut out = vec![];
                 if !self.began {
@@ -769,7 +769,7 @@ impl Tool for ShaperTool {
         !self.points.is_empty()
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        use vectorcraft_geom::recognize::{Recognized, recognize};
+        use craft_geom::recognize::{Recognized, recognize};
         match ev.kind {
             PointerKind::Down => {
                 self.points = vec![ev.pos];
@@ -798,7 +798,7 @@ impl Tool for ShaperTool {
                     }
                     return vec![Action::Exec("shaper.select".into(), params)];
                 }
-                let r = |x: vectorcraft_geom::Rect, rotation: f64| json!({ "x": x.x0, "y": x.y0, "width": x.width(), "height": x.height(), "rotation": rotation });
+                let r = |x: craft_geom::Rect, rotation: f64| json!({ "x": x.x0, "y": x.y0, "width": x.width(), "height": x.height(), "rotation": rotation });
                 match recognize(&pts) {
                     Some(Recognized::Line { a, b }) => vec![Action::Exec("shape.line".into(), json!({ "x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y }))],
                     Some(Recognized::Rectangle { rect, rotation }) => vec![Action::Exec("shape.rectangle".into(), r(rect, rotation))],
@@ -859,13 +859,13 @@ impl GraphTool {
         vectorcraft_doc::GraphKind::parse(self.id).unwrap_or_default().id()
     }
     /// The plot rectangle a drag from `s` to `p` draws (Shift = square, Alt = from the centre).
-    fn plot_rect(s: Point, p: Point, m: Mods) -> vectorcraft_geom::Rect {
+    fn plot_rect(s: Point, p: Point, m: Mods) -> craft_geom::Rect {
         let mut d = p - s;
         if m.shift {
             let k = d.x.abs().max(d.y.abs());
             d = Vec2::new(k * d.x.signum(), k * d.y.signum());
         }
-        if m.alt { vectorcraft_geom::Rect::from_points(s - d, s + d) } else { vectorcraft_geom::Rect::from_points(s, s + d) }
+        if m.alt { craft_geom::Rect::from_points(s - d, s + d) } else { craft_geom::Rect::from_points(s, s + d) }
     }
     fn params(&self, s: Point, p: Point, m: Mods) -> Value {
         let r = Self::plot_rect(s, p, m);
@@ -1116,7 +1116,7 @@ mod tests {
         let v = json!({ "cx": 100.0, "cy": 100.0, "x2": 300.0, "y2": 100.0, "rays": 3, "rings": 2, "seed": 5, "diameter": 30.0,
             "opacity": 50.0, "brightness": 30.0, "growth": 20.0, "fuzziness": 50.0, "longest": 300.0, "rayFuzziness": 100.0,
             "rotation": 0.0, "largest": 50.0 });
-        let xf = vectorcraft_geom::Affine::translate((10.0, 20.0));
+        let xf = craft_geom::Affine::translate((10.0, 20.0));
         let children: Vec<_> = parts(&v).into_iter().map(|part| std::sync::Arc::new(part_node(d.alloc_id(), part, xf, false))).collect();
         let edited = children[0].id;
         let mut g = Node::group(gid, children);

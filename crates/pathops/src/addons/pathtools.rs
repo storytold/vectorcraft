@@ -26,8 +26,8 @@ mod trim;
 
 use std::collections::BTreeSet;
 
+use craft_geom::{Anchor, AnchorKind, PathData, SubPath};
 use kurbo::{CubicBez, ParamCurve, ParamCurveArclen, ParamCurveNearest, Point, Vec2};
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, SubPath};
 
 pub use bridge::{
     ArcRadius, BridgeError, Bridged, Joined, MAX_BRIDGED_CIRCLES, MAX_BRIDGES, ManyError, bridge_many, bridges_any, circle_of, smooth_bridge,
