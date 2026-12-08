@@ -14023,11 +14023,11 @@ before they are made. Every value is checked: one of the wrong type or out of ra
 
 `machine` names a machine from `cut.machines`, which lists each machine's `id`, `name`, the `languages` it reads
 (the default first), `mediaWidth` and `mediaLength` where they are published (`mediaWidth` is the widest cut across
-the media: for a Graphtec machine this is its cutting width, which is narrower than the widest media it loads; a job
-for one may give the loaded media's width, up to the widest it loads (484 mm for a CE7000-40 that cuts 375 mm), and
-its cut is still refused past the cutting width), the program's step for each language
+the media: for a Graphtec or Roland GX machine this is its cutting width, which is narrower than the widest media it
+loads, listed as `mediaLoad`; a job for one may give the loaded media's width, up to `mediaLoad` (484 mm for a
+CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width), the program's step for each language
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
-the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where published,
+the machine's panel), its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
 `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
@@ -14044,7 +14044,13 @@ The CAMEO 5 Alpha and Alpha Plus take the same ranges
 with the media sizes and cutting speeds of Silhouette America's
 specifications ([Alpha](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha),
 [Alpha Plus](https://www.silhouetteamerica.com/silhouette-cameo-5-alpha-plus)). The Silhouette Curio 2 is listed by its
-USB ids only: it has no `languages`, and a job for it is refused. The reply also lists the `tools`, with the blade
+USB ids only: it has no `languages`, and a job for it is refused. The Roland GX-24, GX-300, GX-400, GX-500 and GX-640
+(`roland-gx-24` to `roland-gx-640`) cut 584, 737, 1,000, 1,195 and 1,575 mm across and up to 24,998 mm along the feed,
+and load media up to 700, 915, 1,178, 1,372 and 1,842 mm wide, as the
+[GX-24 Reference Guide](https://files.rolanddga.com/Files/GX-24_Guides/Reference_Guide/referenceguide_027.htm), the
+[GX-640/500/400/300 User's Manual](https://downloadcenter.rolanddg.com/contents/manuals/GX-640_USE_EN_R2.pdf) and the
+[CAMM-1 series brochure](https://jorlink.com/pdf/GX-24.pdf) give them; their speed, force and blade offset are set on
+the machine's panel, and they take no registration marks. The reply also lists the `tools`, with the blade
 `depth` range of each tool whose depth the machine sets, and the `languages` with what each language sets. With `machine`, the job uses the machine's first language and tool unless `language` and
 `tool` name others it has, its media size stands in for a `mediaWidth` or `mediaLength` left out, a `mediaWidth`
 past the widest media the machine loads is refused (for a Graphtec machine, the loaded width above, not its cutting
@@ -14064,15 +14070,16 @@ for another tool or outside the tool's range, it is refused, and left out, the m
 moves from the program's origin to the first path and from the end of each path to the start of the next, both in
 document points (the first copy lies over the art and the others beside it), and `mediaPaths` and `mediaTravel`, the
 same in media mm. The origin is the one `cut.export` writes in `language`: for `"hpgl"` and `"dmpl"` the bottom-left
-corner their `y` is measured up from, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
+corner their `y` is measured up from, for `"cammGx24"` and `"cammGxPro"` the media's left edge level with the lowest
+point the cut reaches, for `"gpgl"` and the Silhouette languages the media's top-left corner, and for a Silhouette
 language with registration marks the first mark, which the machine measures from once it has found the marks. With `"gpgl"` or a Silhouette language the travel also holds the closing move below the cut that
-`cut.export` writes, and with `"dmpl"` the closing move back to the origin; with `"hpgl"` the head lifts where the last path ends. It also returns `pathCount` (the paths
+`cut.export` writes, and with `"dmpl"` the closing move back to the origin; with `"hpgl"` or a CAMM-GL III language the head lifts where the last path ends. It also returns `pathCount` (the paths
 cut, each copy counted and the passes not), `cutLength` and `travelLength` in mm, `seconds` at `speed` mm per second
 (default 100, from 1 to 10,000) for both cutting and travel, `bounds` (`[x0, y0, x1, y1]` on the media, mm),
 `mediaWidth` and `mediaLength` when given or set by the machine, `language` and `warnings`.
 
 `cut.dryRun` takes the same keys and returns the program `cut.export` would write as `transcript`, one command per
-line (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
+line without its line ending (at most 10,000 lines; `lines` counts them all), with `language`, `bytes`, `pathCount`, `cutLength`, `seconds`
 and `warnings`. It writes and sends nothing. The `seconds` of `cut.dryRun` and `cut.export` count the language's
 travel the same way as `cut.preview`.
 
@@ -14091,7 +14098,12 @@ describes; the cutter's panel must be set to 0.1 mm steps; `toolSpeed` adds `!` 
 dialect of Silhouette cutters in three generations, `"silhouetteLegacy"`, `"silhouetteCameo3"` and
 `"silhouetteCameo4"` (a setup that sets the speed, force and blade offset given and a cutting region of the media's
 size, or of the cut's reach when the job has no media size, then the moves in 0.05 mm steps, as craft-plotter writes
-it). An HP-GL job with a coordinate outside -32,768 to 32,767
+it), or CAMM-GL III for the Roland GX cutters, `"cammGx24"` for the GX-24 and `"cammGxPro"` for the GX-300 to GX-640
+(`IN;` and `PA;`, then `PUx,y;` to each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each
+command on its own CR LF line, 40 units to the millimeter, `x` from the media's left edge and `y` up from the lowest
+point the cut reaches, so that the cut starts at the origin set on the machine and `position`'s `y` does not move it;
+the `"cammGxPro"` program starts with 64 semicolons; no speed, force or blade offset is written). The CAMM-GL III
+framing is VectorCraft's own, and it has not been tried on a machine. An HP-GL job with a coordinate outside -32,768 to 32,767
 units (about 819 mm from the origin) is written as it is, with a warning that older devices may not read it. A job
 with a coordinate that, rounded to the language's units, falls outside the media's width or length is refused. A
 `path` naming the file the document was opened from, when opening it left things out, is refused unless
@@ -14125,7 +14137,9 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with vendor id 0B4D connected when the dialog opened), `serial` (`serialPort` and
+`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or a vendor id a machine in `cut.machines`
+lists (Roland DG's 0B75, the CAMEO 5 Alpha line's 3844) connected when the dialog opened, each named by the
+product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
 `baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows and
 macOS only; on other systems, such as FreeBSD, the dialog does not offer it, `serial` is the default, and a `usb` send
@@ -14137,17 +14151,19 @@ has been answered up to the reply's end mark (ETX); a reply cut off by a read th
 that reaches 256 bytes without its ETX fails the send. Input that arrives unasked is dropped before each status
 query: over `usb` or `network`, more than 64 KiB of it still arriving fails the send, and over `serial` the port's
 input buffer is cleared. A `file` cannot answer: a job sent there gets no status check, and a job with registration
-marks is refused. Opening (finding the file's folder included) or writing a `file`, or a `serial` port's sending of
-what it holds queued, that takes more than 30 seconds fails the send, but the system may still finish that open or
+marks is refused. Opening (finding the file's folder included) or writing a `file` that takes more than 30 seconds,
+or a `serial` port's sending of what it holds queued that takes more than 30 seconds past the time those bytes take
+at the port's speed, fails the send, but the system may still finish that open or
 write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
 A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
 connection open to is refused until that connection closes.
-Send becomes Cancel Send while a job goes out. The send checks for a cancel before each 1,000-byte piece, each
+Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each 1,000-byte piece, each
 status query and each read of a reply, and stops at the first check after the cancel. A piece being written when the
 cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
 cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
 stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
-job goes out, Export Cut File (OK) is refused and the dialog stays open. Closing the dialog asks the send to stop.
+job goes out, Export Cut File (OK) is refused and the dialog stays open, and opening Cut again leaves the dialog and
+its send as they are. Closing the dialog asks the send to stop.
 The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
 send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,

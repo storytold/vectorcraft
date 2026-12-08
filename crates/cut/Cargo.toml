@@ -26,10 +26,15 @@ serialport = { version = "4", default-features = false, optional = true }
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))'.dependencies]
 nusb = { version = "0.2.9", optional = true }
 
+# The volume and file index of an open file, which tell two hard links to one file from two files;
+# Unlicense OR MIT.
+[target.'cfg(windows)'.dependencies]
+winapi-util = { version = "0.1.11", optional = true }
+
 [features]
 # Sends cut jobs to USB, serial, network and file ports (desktop only; USB on Linux, Android,
 # Windows and macOS).
-device = ["dep:serialport", "dep:nusb"]
+device = ["dep:serialport", "dep:nusb", "dep:winapi-util"]
 
 [dev-dependencies]
 # An effect's parameters, in the tests that give a path an effect.
