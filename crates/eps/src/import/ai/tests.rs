@@ -1742,6 +1742,13 @@ fn clipping_paths_too_many_to_nest_are_read_as_one() {
     let m = art(&got.doc)[0].extras().mask.clone().unwrap();
     let NodeKind::Group { children, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
     assert_eq!((levels(children).len(), levels(children)[0][0]), (1, (true, None, overlap)));
+    // A clipping group too deep for the document even with one clipping path is still refused: the document would
+    // drop that clipping path and show the art unclipped.
+    let pairs = format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(150);
+    let in_groups = |n: usize| format!("{}0 Ae\nq\n{pairs}{RED}{square}f\nQ\n{}", "0 Ae\nu\n".repeat(n), "U\n".repeat(n));
+    assert!(combined(&in_groups(vectorcraft_doc::MAX_DEPTH - 4)).0);
+    let refused = read(stream(&layer(&in_groups(vectorcraft_doc::MAX_DEPTH - 2))).as_bytes());
+    assert!(refused.as_ref().err().is_some_and(|e| e.contains("nested too deeply")), "{:?}", refused.map(|r| r.warnings));
     // A compound clipping path holds its subpaths one level down: as the innermost one, it adds a level, and the
     // clipping paths become one, where all of them, the compound path's union among them, overlap.
     let compound_last = format!("*u\n{a}h\nW\nn\n{b}h\nW\nn\n*U\n");

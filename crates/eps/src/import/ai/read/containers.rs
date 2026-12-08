@@ -284,13 +284,15 @@ impl<'a> Reader<'a> {
         // Each nested clipping group adds a level over the nodes placed in it, the clipping paths included. Past the
         // reader's limit, or past the document's when the nodes fit in it without those levels (the document would merge
         // the deepest groups and drop their clipping paths), the clipping paths become one, the area they all cover,
-        // which needs no levels of its own. When they can't (one isn't a plain path or compound path, or paints), the
-        // editing data isn't read.
+        // which needs no levels of its own. When they can't (one isn't a plain path or compound path, or paints), or
+        // the group is too deep for the document even then (it would drop the one clipping path), the editing data
+        // isn't read.
         let deepest =
             rest.iter().map(|(i, n)| level(*i, n) + depth(n)).chain(clip.iter().enumerate().map(|(k, (_, n))| k + depth(n))).max().unwrap_or(0);
         let flat = rest.iter().map(|(_, n)| depth(n)).chain(clip.iter().map(|(_, n)| depth(n))).max().unwrap_or(0);
         if at + deepest > MAX_DEPTH || (at + deepest > vectorcraft_doc::MAX_DEPTH && at + flat <= vectorcraft_doc::MAX_DEPTH) {
-            let one = self.clip_intersection(clip, rest).ok_or("its clipping masks are nested too deeply")?;
+            let fits = at + flat <= vectorcraft_doc::MAX_DEPTH;
+            let one = fits.then(|| self.clip_intersection(clip, rest)).flatten().ok_or("its clipping masks are nested too deeply")?;
             self.warn(CLIPS_COMBINED);
             return Ok(one);
         }
