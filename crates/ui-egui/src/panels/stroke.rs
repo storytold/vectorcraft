@@ -15,11 +15,11 @@ use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, EditResponse, Entry, FieldLabelRole, Inner, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
+    Bind, EditResponse, Entry, FieldLabelRole, Inner, LeastWidth, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
@@ -584,7 +584,8 @@ fn weight_row(
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
 /// opens the Stroke panel in a popover anchored to it, and whose drag scrubs the weight. The field keeps its name,
-/// Weight: the label beside the Stroke chip says which paint it is the weight of.
+/// Weight: the label beside the Stroke chip says which paint it is the weight of. The popover's body is a dock column
+/// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320).
 pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let target = edit_target(app, ui.ctx());
@@ -595,7 +596,9 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
         apply_weight(app, &out, WeightTarget::Shown);
         open ^= out.link;
     }
-    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| show(app, ui));
+    Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
+        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+    });
     ui.data_mut(|d| d.insert_temp(open_id, open));
 }
 

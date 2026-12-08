@@ -559,6 +559,32 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
 }
 
+/// A clipped PSD file replacing a placed document that was scaled and turned takes the placed
+/// box's center, scale and turn relative to its 100% size (#11329).
+#[test]
+fn a_clipped_psd_replacing_a_turned_placed_document_keeps_its_transform() {
+    let dir = crate::tests_links::Folder::new("psd-replace-placed");
+    let page = dir.file("page.vectorcraft");
+    crate::tests_links::write(&page, &vectorcraft_format::save_file(&Document::new(200.0, 100.0)));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("file.place", &json!({"path": page, "at": [200, 200]})).unwrap();
+    let old = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let Some(NodeKind::PlacedDocument(p)) = s.doc().unwrap().doc.node(old).map(|n| n.kind.clone()) else { panic!("not a placed document") };
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "replace": true})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (_, _, image) = clip_group(d, NodeId(r["ids"][0].as_u64().unwrap()));
+    let Some(NodeKind::Image(im)) = d.node(image).map(|n| &n.kind) else { panic!("not an image") };
+    let (got, want) = (im.xf.as_coeffs(), p.xf.as_coeffs());
+    let off = (0..4).map(|i| (got[i] - want[i]).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "{got:?} vs {want:?}");
+    let centre = im.xf * craft_geom::Point::new(50.0, 25.0) - p.xf * p.natural().center();
+    assert!(centre.hypot() < 1e-9, "{centre:?}");
+}
+
 /// A square saved as "Square" and the clipping path naming it.
 fn square_resources() -> Vec<u8> {
     let square = saved_path(false, &[(true, &[[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]])]);
