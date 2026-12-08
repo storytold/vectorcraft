@@ -3078,6 +3078,26 @@ fn review_7909_free_bounds_keep_nearer_rulers_and_compatible_paint() {
     }
 }
 
+#[test]
+fn painted_rectangle_contact_reports_the_axes_it_moves() {
+    let bounds = Rect::new(0.0, 0.0, 10.0, 10.0);
+    for (from, to, shift, occupied) in [
+        ((12.0, 2.0), (12.0, 8.0), Vec2::new(2.0, 0.0), [true, false]),
+        ((2.0, 12.0), (8.0, 12.0), Vec2::new(0.0, 2.0), [false, true]),
+        ((12.0, 12.0), (12.0, 18.0), Vec2::new(2.0, 2.0), [true, true]),
+        ((10.0, 2.0), (10.0, 8.0), Vec2::ZERO, [true, true]),
+    ] {
+        let mut edge = BezPath::new();
+        edge.move_to(from);
+        edge.line_to(to);
+        let mut contours = stroke::Contours::default();
+        contours.push(&craft_geom::PathData::from_bezpath(&edge), None);
+        let targets = Targets { stroke_contours: Arc::new(contours), ..Targets::default() };
+        let (delta, _, axes, paint_hit) = targets.snap_rects_axes_contact(&[bounds], 4.0);
+        assert_eq!((delta, axes, paint_hit), (shift, occupied, true));
+    }
+}
+
 /// Preview bounds can put a valid geometric landing outside the visual box's open sign region.
 #[test]
 fn review_7909_preview_scale_keeps_feasible_geometric_contacts_ahead_of_paint() {

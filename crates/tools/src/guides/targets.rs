@@ -1598,7 +1598,10 @@ impl Targets {
 
     pub(crate) fn snap_rects_axes_contact(&self, rects: &[Rect], tol: f64) -> (Vec2, Vec<Overlay>, [bool; 2], bool) {
         if let Some((d, q)) = self.stroke_contours.rect_delta(rects, tol, None) {
-            return (d, self.label(q, "stroke edge").into_iter().collect(), [true; 2], true);
+            // A shifted contact takes the axes it moved along. An exact contact keeps its full point.
+            let exact = d == Vec2::ZERO;
+            let axes = [exact || d.x != 0.0, exact || d.y != 0.0];
+            return (d, self.label(q, "stroke edge").into_iter().collect(), axes, true);
         }
         let (d, ov, axes) = self.snap_rects_axes_legacy(rects, tol);
         (d, ov, axes, false)
