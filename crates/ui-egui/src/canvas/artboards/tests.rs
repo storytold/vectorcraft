@@ -29,9 +29,11 @@ fn the_artboard_tool_names_its_active_artboard_once() {
     assert!(names.iter().enumerate().all(|(i, n)| n.as_deref().is_some_and(|n| n.starts_with(&format!("{:02} - ", i + 1)))));
     let mut single = app_with(1);
     use_tool(&mut single, "selection");
-    assert!(frames_of(&single, false).iter().all(|f| f.name.is_none()));
+    let unnamed = frames_of(&single, false);
+    assert!(unnamed.len() == 1 && unnamed[0].name.is_none(), "{:?}", unnamed.len());
     use_tool(&mut single, "artboard");
-    assert!(frames_of(&single, false).iter().all(|f| f.name.is_some()));
+    let named = frames_of(&single, false);
+    assert!(named.len() == 1 && named[0].name.is_some(), "{:?}", named.len());
     use_tool(&mut app, "artboard");
     assert_eq!(frames_of(&app, false).iter().filter(|f| f.name.is_some()).count(), 2);
 }
@@ -47,16 +49,20 @@ fn shift_clicking_a_name_toggles_selection_and_a_plain_click_activates() {
 }
 
 #[test]
-fn outline_has_a_white_canvas_line_edges_and_no_paper() {
+fn outline_has_white_artboards_on_a_white_canvas_with_line_edges() {
     let _view = crate::testing::DefaultProofView::new();
     let app = app_with(2);
     let st = app.session.active().unwrap();
     assert_eq!(pasteboard_color(&app, st, true), PasteboardColor::Custom(DataColor::new(Color32::WHITE)));
-    assert_eq!(border(true), PageBorder::Line);
-    assert!(frames_of(&app, true).iter().all(|f| f.fill.is_none()));
+    assert_eq!(border(&app, true), PageBorder::Line);
+    let outline = frames_of(&app, true);
+    assert_eq!(outline.len(), 2, "a frame for each artboard");
+    assert!(outline.iter().all(|f| f.fill == Some(PageFill::Color(DataColor::new(Color32::WHITE)))));
     assert_eq!(pasteboard_color(&app, st, false), PasteboardColor::Default);
-    assert_eq!(border(false), PageBorder::DropShadow);
-    assert!(frames_of(&app, false).iter().all(|f| f.fill.is_some()));
+    assert_eq!(border(&app, false), PageBorder::DropShadow);
+    let preview = frames_of(&app, false);
+    assert_eq!(preview.len(), 2, "a frame for each artboard");
+    assert!(preview.iter().all(|f| f.fill.is_some()));
 }
 
 /// Overprint Preview, and Separations Preview, which turns it on, draw a white canvas around the artboards and no
@@ -77,13 +83,15 @@ fn overprint_preview_draws_a_white_canvas_without_shadows() {
             let at = format!("{id} {on}, canvas color {canvas_color}");
             if on {
                 assert_eq!(pasteboard_color(&app, st, false), white, "{at}");
-                assert_eq!(border(false), PageBorder::None, "{at}");
+                assert_eq!(border(&app, false), PageBorder::None, "{at}");
             } else {
                 assert_eq!(pasteboard_color(&app, st, false), before, "{at}");
-                assert_eq!(border(false), PageBorder::DropShadow, "{at}");
+                assert_eq!(border(&app, false), PageBorder::DropShadow, "{at}");
             }
-            assert_eq!(border(true), PageBorder::Line, "{at}");
-            assert!(frames_of(&app, false).iter().all(|f| f.fill.is_some()), "{at}");
+            assert_eq!(border(&app, true), PageBorder::Line, "{at}");
+            let frames = frames_of(&app, false);
+            assert_eq!(frames.len(), 2, "{at}: a frame for each artboard");
+            assert!(frames.iter().all(|f| f.fill.is_some()), "{at}");
         }
     }
     app.run("view.overprintPreview", json!({"on": true})).unwrap();
@@ -182,7 +190,9 @@ fn paper_is_the_artboard_color_times_the_simulated_paper() {
     assert_eq!(artboard_paper(&ab, Color32::WHITE), Color32::from_rgb(51, 102, 153));
     // The frame carries the same fill.
     app.run("view.transparencyGrid", json!({})).unwrap();
-    assert!(frames_of(&app, false).iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
+    let frames = frames_of(&app, false);
+    assert_eq!(frames.len(), 1, "the artboard's frame");
+    assert!(frames.iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
 }
 
 #[test]
@@ -205,7 +215,9 @@ fn the_transparency_grid_follows_each_document_and_the_view_menu_label() {
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Show Transparency Grid");
     assert_eq!(app.run("view.transparencyGrid", json!({})).unwrap(), json!({"on": true}));
     assert!(shows_transparency_grid(app.session.active().unwrap()));
-    assert!(frames_of(&app, false).iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
+    let frames = frames_of(&app, false);
+    assert_eq!(frames.len(), 1, "the artboard's frame");
+    assert!(frames.iter().all(|f| matches!(f.fill, Some(PageFill::Checker(_)))));
     assert_eq!(menus::dynamic_label(&app, "view.transparencyGrid", ""), "Hide Transparency Grid");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert!(!shows_transparency_grid(app.session.active().unwrap()));

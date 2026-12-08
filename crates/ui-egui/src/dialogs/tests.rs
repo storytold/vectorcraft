@@ -477,6 +477,36 @@ fn split_into_grid_opens_at_the_selections_size_and_previews() {
     assert_eq!(objects(&app), 6);
 }
 
+/// Leaving a Split Into Grid field on text that is not a number cancels the typing, and the grid goes back to what it
+/// was before it.
+#[test]
+fn a_canceled_split_into_grid_number_restores_the_grid() {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 112, "height": 62})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    assert!(super::object_dialogs::open_from_menu(&mut panel.app(), "object.path.splitIntoGrid"));
+    panel.frame();
+    for name in ["Rows:", "Height:", "Rows: Gutter:", "Columns: Total:"] {
+        let before = fields(&panel.app());
+        panel.click_role(name, Control::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("4");
+        assert_ne!(fields(&panel.app()), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(fields(&panel.app()), before, "leaving {name} on text that is not a number restores the grid");
+    }
+}
+
 #[test]
 fn the_transform_effect_dialog_has_its_controls_previews_them_and_shows_them_again() {
     let mut app = app();
@@ -751,6 +781,97 @@ fn transform_each_absolute_measures_the_compound_a_member_stands_for() {
     assert_eq!((num(&app, "absH"), num(&app, "absV")), (100.0, 100.0), "the compound's size, not the member's");
 }
 
+/// Leaving a Transform Each number field on text that is not a number cancels the typing, and the field goes back to
+/// the value it had before it.
+#[test]
+fn a_canceled_transform_each_number_restores_the_value_before_it() {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open_each(&mut panel.app(), false);
+    panel.frame();
+    let state = |panel: &Panel| fields(&panel.app());
+    for name in ["Scale Horizontal:", "Move Vertical:", "Angle:"] {
+        let before = state(&panel);
+        panel.click_role(name, Control::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        assert_ne!(state(&panel), before, "typing into {name} proposes a value");
+        panel.type_text("x");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert!(is_open(&panel.app()), "leaving {name} keeps the dialog open");
+        assert_eq!(state(&panel), before, "leaving {name} on text that is not a number restores it");
+    }
+}
+
+/// Types `text` into the Scale field `name` of the open dialog and leaves it with Tab.
+fn type_scale(panel: &mut crate::tests::panel_harness::Panel, name: &str, text: &str) {
+    use craft::ui::contract::Role as Control;
+    use egui::{Key, Modifiers};
+
+    panel.click_role(name, Control::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text(text);
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+}
+
+/// The Transform effect's Scale fields keep a fraction of a percent: the field shows it, the dialog holds it and the
+/// applied effect scales by it (#11123).
+#[test]
+fn the_transform_effect_scale_keeps_a_fraction_of_a_percent() {
+    use craft::ui::contract::Role as Control;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("effect.dialog", json!({"effect": "distort.transform"})).unwrap();
+    panel.frame();
+    type_scale(&mut panel, "Scale Horizontal:", "99.8");
+    type_scale(&mut panel, "Scale Vertical:", "50.25");
+    assert_eq!(panel.value_role("Scale Horizontal:", Control::SPIN_BUTTON).as_deref(), Some("99.8%"));
+    assert_eq!(panel.value_role("Scale Vertical:", Control::SPIN_BUTTON).as_deref(), Some("50.25%"));
+    let held = fields(&panel.app());
+    assert_eq!((held["scaleH"].as_f64(), held["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+    panel.click("OK");
+    panel.frame();
+    let app = panel.app();
+    assert!(!is_open(&app), "OK closes the dialog");
+    let params = &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params;
+    assert_eq!((params["scaleH"].as_f64(), params["scaleV"].as_f64()), (Some(99.8), Some(50.25)));
+}
+
+/// Object > Transform > Transform Each's Scale fields keep a fraction of a percent, as the Transform effect's do.
+#[test]
+fn transform_each_scale_keeps_a_fraction_of_a_percent() {
+    use craft::ui::contract::Role as Control;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open_each(&mut panel.app(), false);
+    panel.frame();
+    type_scale(&mut panel, "Scale Horizontal:", "99.8");
+    assert_eq!(panel.value_role("Scale Horizontal:", Control::SPIN_BUTTON).as_deref(), Some("99.8%"));
+    assert_eq!(num(&panel.app(), "scaleH"), 99.8);
+}
+
 /// The corners in the open dialog, and those of the first object's first effect.
 fn free_distort_corners(app: &VectorcraftApp) -> (Value, Value) {
     let s = app.session.active().unwrap();
@@ -1002,4 +1123,232 @@ fn a_failed_tool_choice_restores_the_brush_key_color_initiator() {
     assert!(!is_open(&app));
     assert_eq!(app.session.tool_id(), "rectangle", "Cancel must preserve the successful replacement");
     assert_eq!(unchanged(&app), before);
+}
+
+/// The `key` of each dialog `ui.inspect` lists, bottom first.
+fn dialog_keys(app: &VectorcraftApp) -> Vec<String> {
+    let ctx = app.ui_ctx.clone().expect("a window app");
+    let ui = crate::control::inspect(app, &ctx);
+    ui["dialogs"].as_array().into_iter().flatten().filter_map(|d| d["key"].as_str().map(str::to_string)).collect()
+}
+
+/// The `key` of each dialog `ui.inspect` lists, bottom first, `None` for a dialog without one.
+fn dialog_entries(app: &VectorcraftApp) -> Vec<Option<String>> {
+    let ctx = app.ui_ctx.clone().expect("a window app");
+    let ui = crate::control::inspect(app, &ctx);
+    ui["dialogs"].as_array().into_iter().flatten().map(|d| d["key"].as_str().map(str::to_string)).collect()
+}
+
+/// A drawing every dialog `ui.menuDialog` lists can open on: two artboards and two selected rectangles, the first a
+/// crease, and for `command` a selected envelope when Reset or Envelope Options needs one.
+fn menu_dialog_app(command: &str) -> VectorcraftApp {
+    let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+    app.run("file.new", json!({"width": 200, "height": 200, "artboards": 2})).unwrap();
+    let crease = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("shape.rectangle", json!({"x": 100, "y": 10, "width": 60, "height": 20})).unwrap();
+    app.run(crate::addons::packaging::SET_ROLE, json!({"role": "crease", "ids": [crease]})).unwrap();
+    // A variable and a data set, for the dialogs that edit one.
+    app.session.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+    app.session.execute("dataset.new", &json!({"name": "Row"})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    if let Some(make) = envelope_for(command) {
+        app.session.execute(make, &json!({})).unwrap();
+    }
+    app
+}
+
+/// The command that makes the envelope `command`'s dialog needs selected, if it needs one.
+fn envelope_for(command: &str) -> Option<&'static str> {
+    match command {
+        "object.envelope.resetWithWarp" | "object.envelope.options" => Some("object.envelope.makeWithWarp"),
+        "object.envelope.resetWithMesh" => Some("object.envelope.makeWithMesh"),
+        _ => None,
+    }
+}
+
+/// The part of `doc` after `start`, up to the first of `ends`; empty when `doc` does not have `start`.
+fn clause<'a>(doc: &'a str, start: &str, ends: &[char]) -> &'a str {
+    let Some(at) = doc.find(start) else { return "" };
+    let rest = &doc[at + start.len()..];
+    &rest[..rest.find(ends).unwrap_or(rest.len())]
+}
+
+/// Whether `clause` names command `id` as a word of its own.
+fn names(clause: &str, id: &str) -> bool {
+    clause.split([' ', ',']).any(|word| word == id)
+}
+
+/// Each command `ui.menuDialog`'s params text lists opens the dialog that text names, by the `key` `ui.inspect`
+/// reports: the command id unless the text names another key for that command, none for the commands the text says
+/// have no key, and the slider's key for Smooth and Simplify, whose sliders show over the canvas. Every key the text
+/// names is one a listed command opens.
+#[test]
+fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
+    let list = doc.strip_prefix("{command: ").and_then(|rest| rest.split_once('}')).expect("a command list").0;
+    let keyless = clause(doc, "the dialogs of ", &[';']);
+    let except = clause(doc, "is the command id, except ", &[';']);
+    let mut opened = Vec::new();
+    for id in list.split('|') {
+        let expected = except
+            .split(',')
+            .filter_map(|entry| entry.split_once('`')?.1.split_once("` for "))
+            .find_map(|(key, commands)| names(commands, id).then_some(key))
+            .unwrap_or(id);
+        let mut app = menu_dialog_app(id);
+        app.run("ui.menuDialog", json!({"command": id})).unwrap_or_else(|e| panic!("{id}: {e}"));
+        settle(&mut app);
+        let entries = dialog_entries(&app);
+        assert_eq!(
+            entries.last().is_some_and(Option::is_none),
+            names(keyless, id),
+            "{id}: whether its dialog has a `key` differs from the params text"
+        );
+        let keys: Vec<String> = entries.into_iter().flatten().collect();
+        match keys.last() {
+            None => assert!(names(keyless, id), "{id} opens no dialog"),
+            Some(key) => assert_eq!(key, expected, "{id}: its dialog key differs from the params text"),
+        }
+        // Smooth and Simplify open the slider over the canvas, which ui.inspect lists under its own key.
+        let showing = match id {
+            "object.path.simplify" => crate::dialogs::simplify_slider::showing(&app),
+            "object.path.smooth" => crate::dialogs::smooth_slider::showing(&app),
+            _ => true,
+        };
+        assert!(showing, "{id}: its slider is not showing");
+        opened.extend(keys);
+    }
+    for named in except.split('`').skip(1).step_by(2) {
+        assert!(opened.iter().any(|key| key == named), "the params text names `{named}`, which no listed command opens");
+    }
+    // Simplify opens its dialog, under its command id, with the kept tolerance once OK in that dialog has kept the
+    // settings.
+    let mut app = menu_dialog_app("object.path.simplify");
+    app.run("ui.menuDialog", json!({"command": "object.path.simplify"})).unwrap();
+    settle(&mut app);
+    app.run("ui.simplifyMoreOptions", json!({})).unwrap();
+    settle(&mut app);
+    set_all(&mut app, [("tolerance", json!(7.5)), ("retain", json!(true))]);
+    assert!(confirm(&mut app), "OK in the Simplify dialog is taken");
+    settle(&mut app);
+    app.run("ui.menuDialog", json!({"command": "object.path.simplify"})).unwrap();
+    settle(&mut app);
+    assert_eq!(dialog_keys(&app), ["object.path.simplify"]);
+    assert_eq!(field(&app, "tolerance"), Some(7.5), "the reopened dialog shows the kept tolerance");
+    assert!(flag(&app, "retain"), "the reopened dialog keeps Retain on");
+}
+
+/// Every command whose dialog `ui.menuDialog` opens and `ui.inspect` lists, with a `key` or without one, is one its
+/// params text lists. Open Simplify and Smooth sliders count as dialogs too.
+#[test]
+fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
+    let list: Vec<&str> = doc.strip_prefix("{command: ").and_then(|rest| rest.split_once('}')).expect("a command list").0.split('|').collect();
+    let mut app = menu_dialog_app("");
+    let ids: Vec<String> =
+        app.session.commands().into_iter().map(|c| c.id.to_string()).chain(crate::menus::UI_COMMANDS.iter().map(|c| c.0.to_string())).collect();
+    let mut missing = Vec::new();
+    for id in ids {
+        // The Reset and Envelope Options dialogs open only with an envelope selected.
+        if envelope_for(&id).is_some() {
+            app = menu_dialog_app(&id);
+        }
+        if app.run("ui.menuDialog", json!({"command": id})).is_err() {
+            if envelope_for(&id).is_some() {
+                app = menu_dialog_app("");
+            }
+            continue;
+        }
+        settle(&mut app);
+        let opened =
+            !dialog_entries(&app).is_empty() || crate::dialogs::simplify_slider::showing(&app) || crate::dialogs::smooth_slider::showing(&app);
+        if opened && !list.contains(&id.as_str()) {
+            missing.push(id.clone());
+        }
+        app = menu_dialog_app("");
+    }
+    assert!(missing.is_empty(), "ui.menuDialog opens a dialog for {missing:?}, which its params text does not list");
+}
+
+/// The transform, selection and Type on a Path tools' `tool.options` open dialogs whose `key` its params text names.
+#[test]
+fn tool_options_opens_the_dialog_keys_its_params_text_names() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "tool.options").expect("registered").3;
+    let plain = doc.replace('`', "");
+    assert!(plain.contains("key in ui.inspect"), "the params text must say the dialog names are the `key` in ui.inspect");
+    let field = clause(&plain, "returned dialog field holds ", &['.']);
+    // The `dialog` value the params text gives for `tool`: "<values> for <tools>" pairs, where <values> names the tool
+    // itself (with <tools> a phrase rather than a `|` list of tool ids, and every value in the transform group) or one
+    // value for every tool in <tools>.
+    let documented_dialog = |tool: &str| -> Option<String> {
+        let mut mappings = field.split(", ").map(|part| part.trim_start_matches("and ")).filter_map(|part| {
+            let (values, tools) = part.split_once(" for ")?;
+            if tools.contains(' ') && values.split('|').any(|v| v == tool) {
+                Some(tool.to_string())
+            } else if tools.split('|').any(|t| t == tool) {
+                Some(values.to_string())
+            } else {
+                None
+            }
+        });
+        let mapping = mappings.next();
+        assert!(mappings.next().is_none(), "{tool}: the params text gives more than one `dialog` mapping");
+        mapping
+    };
+    let groups = ["rotate|scale|reflect|shear", "selection|directSelection|groupSelection", "typeOnPath|verticalTypeOnPath"];
+    let checked: Vec<&str> = groups.iter().flat_map(|g| g.split('|')).collect();
+    let mut named_tools = Vec::new();
+    for part in field.split(", ").map(|part| part.trim_start_matches("and ")) {
+        let (values, tools) = part.split_once(" for ").unwrap_or_else(|| panic!("`{part}` pairs no dialog value with tools"));
+        let named = if tools.contains(' ') {
+            assert!(values.split('|').all(|value| groups[0].split('|').any(|tool| tool == value)), "`{part}` names a non-transform tool");
+            values
+        } else {
+            tools
+        };
+        for tool in named.split('|') {
+            assert!(checked.contains(&tool), "the params text gives a `dialog` value for {tool}, which this test does not check");
+            assert!(!named_tools.contains(&tool), "{tool}: the params text gives more than one `dialog` mapping");
+            named_tools.push(tool);
+        }
+    }
+    for group in groups {
+        let documented = clause(doc, &format!("{group} → "), &[';']);
+        let keys: Vec<&str> = documented.split('`').skip(1).step_by(2).collect();
+        let tools: Vec<&str> = group.split('|').collect();
+        assert!(keys.len() == 1 || keys.len() == tools.len(), "{group}: the params text must pair tools with dialog keys");
+        for (index, tool) in tools.into_iter().enumerate() {
+            let expected = keys[if keys.len() == 1 { 0 } else { index }];
+            let mut app = window(VectorcraftApp::new(Session::new(), Default::default()));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            if tool.ends_with("OnPath") {
+                let text = app.session.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap();
+                app.session.execute("select.set", &json!({"ids": [text["id"]]})).unwrap();
+            }
+            let response = app.run("tool.options", json!({"tool": tool})).unwrap_or_else(|e| panic!("{tool}: {e}"));
+            let expected_dialog =
+                documented_dialog(tool).unwrap_or_else(|| panic!("{tool}: the params text does not say which `dialog` its response holds"));
+            assert_eq!(response["dialog"], expected_dialog.as_str(), "{tool}: its response names a `dialog` other than the params text's");
+            settle(&mut app);
+            let keys = dialog_keys(&app);
+            let key = keys.last().unwrap_or_else(|| panic!("{tool} opens no dialog"));
+            assert_eq!(key, expected, "{tool}: its dialog key differs from the params text");
+            assert!(doc.contains(&format!("`{key}`")), "{tool} opens `{key}`, which the tool.options params text does not name");
+        }
+    }
+}
+
+/// More Options on the Simplify slider opens the dialog whose `key` the ui.simplifyMoreOptions params text names.
+#[test]
+fn simplify_more_options_opens_the_dialog_key_its_params_text_names() {
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.simplifyMoreOptions").expect("registered").3;
+    let mut app = menu_dialog_app("object.path.simplify");
+    app.run("ui.menuDialog", json!({"command": "object.path.simplify"})).unwrap();
+    settle(&mut app);
+    app.run("ui.simplifyMoreOptions", json!({})).unwrap();
+    settle(&mut app);
+    let keys = dialog_keys(&app);
+    let key = keys.last().expect("More Options opens a dialog");
+    assert!(doc.contains(&format!("(dialog `{key}`")), "More Options opens `{key}`, which its params text does not name");
 }

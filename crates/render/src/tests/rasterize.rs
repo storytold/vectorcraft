@@ -1,10 +1,10 @@
 //! Effect › Rasterize on the canvas: the art drawn as square pixels of the effect's resolution
 //! over its bounds and the room around them, on white or on nothing, its paths left as they are.
 
+use craft_geom::{Anchor, PathData, Point, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Effect, Node};
-use vectorcraft_geom::{Anchor, PathData, Point, SubPath, shapes};
 
 use crate::*;
 

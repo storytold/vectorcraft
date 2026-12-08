@@ -31,8 +31,8 @@ mod video;
 
 use std::f64::consts::{PI, TAU};
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::Value;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::util::{flag, num, text};
 
@@ -717,7 +717,6 @@ impl PixelFx {
             PixelFx::Charcoal { thickness, detail, .. } => Some(sketch_ink::charcoal_reach(thickness, detail)),
             PixelFx::Photocopy { detail, .. } => Some(sketch_ink::copy_reach(detail)),
             PixelFx::Stamp { smoothness, .. } => Some(sketch_ink::stamp_reach(smoothness)),
-            PixelFx::GlowingEdges { width, smoothness, .. } => Some(width.max(smoothness * 3.0)),
             // The cells around the pixel's, and the cells around theirs.
             // (Without a usable grid there are no dots: see `pixelate::color_halftone`.)
             PixelFx::ColorHalftone { max_radius, .. } => {
@@ -740,8 +739,9 @@ impl PixelFx {
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and Torn Edges' peak-normalised edges come from the whole object.
-            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } => None,
+            // Cutout's palette and the peak-normalized edges of Torn Edges and Glowing Edges come
+            // from the whole object.
+            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } | PixelFx::GlowingEdges { .. } => None,
             // The softened tones around the pixel.
             PixelFx::NeonGlow { size, .. } => Some(3.0 * artistic::glow_spread(size)),
             PixelFx::PlasticWrap { smoothness, .. } => Some(artistic::plastic_reach(smoothness)),

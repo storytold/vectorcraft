@@ -1,10 +1,10 @@
 //! Save PDF settings as the writer uses them: the checks run before an export, and the writer adds
 //! its own notes on options. The model, its JSON and its rules are craft-pdf's.
 
+use craft_geom::{Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::*;
 

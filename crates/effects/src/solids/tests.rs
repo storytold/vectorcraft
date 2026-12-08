@@ -1,6 +1,6 @@
+use craft_geom::{Affine, BezPath, Point, Shape};
 use serde_json::json;
 use vectorcraft_doc::{Document, FillLayer, NodeId, StrokeLayer};
-use vectorcraft_geom::{Affine, BezPath, Point, Shape};
 
 use super::*;
 
@@ -461,7 +461,7 @@ fn a_masked_members_fill_and_stroke_faces_go_in_one_order() {
     };
     let cover = Node::path(
         NodeId(900),
-        vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
+        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
     );
     let mut masked = member.clone();
@@ -594,11 +594,11 @@ fn a_colored_inflate_with_a_graphic_lies_over_an_underlay_of_its_faces() {
     let mut d = Document::new(1000.0, 1000.0);
     let mark = Node::path(
         NodeId(0),
-        vectorcraft_geom::shapes::rectangle(Rect::new(500.0, 500.0, 510.0, 510.0)),
+        craft_geom::shapes::rectangle(Rect::new(500.0, 500.0, 510.0, 510.0)),
         Appearance::basic(Paint::solid(BLUE), Paint::None, 0.0),
     );
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
-    let square = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
     let mut n = Node::path(NodeId(7), square, Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
     let p = json!({"rotationX": -20, "rotationY": -30, "rotationZ": 0, "lights": [{"color": "#ff8080"}], "graphics": [{"symbol": "Mark", "scale": 300.0}]});
     n.appearance.effects.push(fx(INFLATE, p));
@@ -668,7 +668,7 @@ fn colored_solid_fills_and_strokes_share_face_depth_order() {
                 if id == INFLATE && *style == "plain" {
                     let cover = Node::path(
                         NodeId(900),
-                        vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
+                        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 400.0)),
                         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
                     );
                     let mut masked = n.clone();
@@ -794,6 +794,7 @@ fn a_stroke_face_through_a_fill_wall_is_cut_where_their_depths_meet() {
         illumination: [1.0; 3],
         normal,
         rgb_gradient: None,
+        highlight: None,
         outline: None,
         side: true,
         away: false,
@@ -1504,7 +1505,7 @@ fn a_stroke_past_the_limits_is_left_out() {
             Point::new(20_000.0 + r * c, 20_000.0 + r * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     for id in [EXTRUDE, INFLATE] {
         let mut n = Node::path(NodeId(1), path.clone(), Appearance::basic(Paint::solid(RED), Paint::solid(BLUE), 2.0));
         n.appearance.effects.push(fx(id, json!({})));
@@ -1638,21 +1639,40 @@ fn polygon_node(id: u64, corners: usize) -> Node {
             Point::new(20_000.0 + 10_000.0 * c, 20_000.0 + 10_000.0 * s)
         })
         .collect();
-    let path = PathData::single(vectorcraft_geom::SubPath::polyline(&points, true));
+    let path = PathData::single(craft_geom::SubPath::polyline(&points, true));
     Node::path(NodeId(id), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0))
+}
+
+/// Sets the faces the solids of one object keep together ([`OBJECT_FACE_LIMIT`]) to a lower limit
+/// on this thread, and sets [`MAX_OBJECT_FACES`] again when dropped, so that a test of the limit
+/// builds small solids.
+struct FaceLimit(usize);
+
+impl FaceLimit {
+    fn set(limit: usize) -> Self {
+        Self(OBJECT_FACE_LIMIT.with(|l| l.replace(limit)))
+    }
+}
+
+impl Drop for FaceLimit {
+    fn drop(&mut self) {
+        OBJECT_FACE_LIMIT.with(|l| l.set(self.0));
+    }
 }
 
 /// A group whose members' solids each fit, but not all of them together, draws its source art, and
 /// the commands that check the effect report the error, as do its mesh and its wireframe; one
-/// member fewer, within the limit, draws.
+/// member fewer, exactly at the limit, draws. The limit is lowered to three members' faces.
 #[test]
 fn a_groups_solids_together_past_the_limit_draw_the_source() {
-    let member = polygon_node(1, 16_384);
+    let member = polygon_node(1, 64);
     let mut alone = member.clone();
     alone.appearance.effects.push(fx(EXTRUDE, json!({})));
     let [Ok(Some(each))] = solid_faces(EXTRUDE, &alone, MAX_OBJECT_FACES)[..] else { panic!("one solid") };
+    let limit = 3 * each;
+    let _limit = FaceLimit::set(limit);
     // Members stacked in one place each build the same solid.
-    let fits = MAX_OBJECT_FACES / each;
+    let fits = limit / each;
     let group = |count: usize| {
         let members = (0..count)
             .map(|k| {
@@ -1703,16 +1723,19 @@ fn an_inflate_frame_places_no_handle_when_a_fill_is_past_the_limits() {
 }
 
 /// A fill and strokes whose solids each fit, but not all of them together, draw the source art,
-/// and the strokes after the one past the limit are not left out to make room.
+/// and the strokes after the one past the limit are not left out to make room. The limit is
+/// lowered to the fill's faces and three strokes'.
 #[test]
 fn a_fill_and_strokes_together_past_the_limit_draw_the_source() {
-    let mut n = polygon_node(1, 16_384);
+    let mut n = polygon_node(1, 64);
     n.appearance.effects.push(fx(EXTRUDE, json!({})));
     let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(BLUE), 20.0));
     n.appearance.items.push(stroke.clone());
     // Strokes alike each build the same solid.
     let [Ok(Some(fill)), Ok(Some(each))] = solid_faces(EXTRUDE, &n, MAX_OBJECT_FACES)[..] else { panic!("a fill's solid and a stroke's") };
-    let fits = (MAX_OBJECT_FACES - fill) / each;
+    let limit = fill + 3 * each;
+    let _limit = FaceLimit::set(limit);
+    let fits = (limit - fill) / each;
     assert!(fits >= 2, "{fill} + {fits} × {each}");
     n.appearance.items.extend(std::iter::repeat_n(stroke, fits - 1));
     assert!(validate_solid(&n, EXTRUDE, &json!({})).is_ok(), "{fill} + {fits} × {each}");
@@ -1896,7 +1919,7 @@ fn even_odd_shapes(items: Vec<AppearanceItem>) -> [Node; 2] {
 /// Check that `art` draws `item` as one flat child: an even-odd path with a hole in the middle,
 /// below the 3D art after it.
 fn assert_flat_item_keeps_the_hole(art: &Node, item: &AppearanceItem, what: &str) {
-    use vectorcraft_geom::hit::fill_contains;
+    use craft_geom::hit::fill_contains;
     let children = art.children().unwrap();
     let flat: Vec<usize> =
         (0..children.len()).filter(|&i| children[i].appearance.items == [item.clone()] && children[i].path_data().is_some()).collect();
