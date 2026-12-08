@@ -143,19 +143,34 @@ fn holds_instructions(bytes: &[u8], strict: bool) -> bool {
 /// that a semicolon ends; the rest of [`is_hpgl`]'s check applies, and at least one instruction the
 /// reader knows must be among those it checks.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    read(bytes, true, true)
+    read(bytes, Keep::Canvas, true)
 }
 
 /// Read an HP-GL file to place, as [`import`] reads one to open, except that every page has its
-/// own place in the rows, past the 1,000th too. When `fitted` (placing scales the art into a
-/// rectangle), no page is left out for passing the canvas's edge.
-pub fn import_to_place(bytes: &[u8], fitted: bool) -> Result<Imported, String> {
-    read(bytes, !fitted, false)
+/// own place in the rows, past the 1,000th too. With `placed`, the transform placing applies to the
+/// art once its center is moved to the origin (a move to where it is centered, maybe after a scale
+/// or rotation), a page is left out, with the pages after it, when its art and the art of the pages
+/// before it, placed that way, would pass the canvas's edge. Without it (placing scales the art
+/// into a rectangle), no page is left out for passing the canvas's edge.
+pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported, String> {
+    read(bytes, placed.map_or(Keep::All, Keep::Placed), false)
 }
 
-/// The plot in `bytes`, its pages kept within the canvas when `canvas` is set and its artboards
-/// limited to [`MAX_PAGES`] when `cap` is set (see [`build`]).
-fn read(bytes: &[u8], canvas: bool, cap: bool) -> Result<Imported, String> {
+/// Which pages of a plot [`build`] keeps for the canvas's edge.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// The pages whose places in the rows lie on the canvas.
+    Canvas,
+    /// The pages whose art, with the art of the pages before them, stays on the canvas when its
+    /// center is moved to the origin and the transform is applied.
+    Placed(Affine),
+    /// Every page.
+    All,
+}
+
+/// The plot in `bytes`, its pages kept for the canvas's edge by `keep` and its artboards limited
+/// to [`MAX_PAGES`] when `cap` is set (see [`build`]).
+fn read(bytes: &[u8], keep: Keep, cap: bool) -> Result<Imported, String> {
     if !holds_instructions(bytes, false) {
         return Err("not an HP-GL file".into());
     }
@@ -166,7 +181,7 @@ fn read(bytes: &[u8], canvas: bool, cap: bool) -> Result<Imported, String> {
     {
         plot.op(op, &mut lex);
     }
-    Ok(build(plot.finish(lex.raster), canvas, cap))
+    Ok(build(plot.finish(lex.raster), keep, cap))
 }
 
 fn rgb(c: [u8; 3]) -> Paint {
@@ -176,11 +191,14 @@ fn rgb(c: [u8; 3]) -> Paint {
 /// The plot's shapes as paths on one layer. Each page (up to a `PG` or `FR` page advance) gets an
 /// artboard round what its art paints, the artboards in rows from left to right, [`ARTBOARD_GAP`]
 /// apart, their tops aligned. A row ends where the next artboard would pass [`MAX_COORD`], and the
-/// next row starts [`ARTBOARD_GAP`] below it. With `canvas` set, the first page that would still
-/// pass [`MAX_COORD`] is left out, with the pages after it and a warning. With `cap` set, the
-/// pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when they don't fit
-/// there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after it are left out.
-fn build(mut plot: Plot, canvas: bool, cap: bool) -> Imported {
+/// next row starts [`ARTBOARD_GAP`] below it. The first page that `keep` doesn't keep is left out,
+/// with the pages after it and a warning: with [`Keep::Canvas`] the first page that would still
+/// pass [`MAX_COORD`], with [`Keep::Placed`] the first page whose art, with the art before it,
+/// placed by the transform from its center, would pass [`MAX_COORD`] on either side.
+/// With `cap` set, the pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when
+/// they don't fit there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after
+/// it are left out.
+fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
     // Plotter units, y up, to points, y down.
     let flip = Affine::scale_non_uniform(PT_PER_PLU, -PT_PER_PLU);
     let mut nodes: Vec<Node> = plot.shapes.iter().map(|s| node(s, flip)).collect();
@@ -197,30 +215,42 @@ fn build(mut plot: Plot, canvas: bool, cap: bool) -> Imported {
     let frame_of = |page: &[Node]| {
         page.iter().filter_map(Node::visual_bounds).filter(finite).reduce(|a, b| a.union(b)).unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0))
     };
-    // Where a page of `frame` goes after one ending at `x` in a row from `y` down to `row_bottom`:
-    // a page that would pass the canvas's right edge starts a new row below the last one, and one
-    // that would still pass the canvas's edge has no place (with `canvas` set).
-    let place = |frame: Rect, x: f64, y: f64, row_bottom: f64| {
+    // Where a page of `frame` goes after one ending at `x` in a row from `y` down to `row_bottom`,
+    // with `art` the bounds of the art laid out before it: a page that would pass the canvas's
+    // right edge starts a new row below the last one, and one that `keep` doesn't keep has no
+    // place.
+    let place = |frame: Rect, x: f64, y: f64, row_bottom: f64, art: Option<Rect>| {
         let (w, h) = (frame.width().max(1.0), frame.height().max(1.0));
         let (x, y) = if x > 0.0 && x + w > MAX_COORD { (0.0, row_bottom + ARTBOARD_GAP) } else { (x, y) };
-        (!canvas || (x + w <= MAX_COORD && y + h <= MAX_COORD)).then_some(Rect::new(x, y, x + w, y + h))
+        let fits = match keep {
+            Keep::Canvas => x + w <= MAX_COORD && y + h <= MAX_COORD,
+            Keep::Placed(m) => {
+                let own = Rect::new(x, y, x + frame.width(), y + frame.height());
+                let all = art.map_or(own, |a| a.union(own));
+                let r = m.transform_rect_bbox(all - all.center().to_vec2());
+                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+            }
+            Keep::All => true,
+        };
+        fits.then_some(Rect::new(x, y, x + w, y + h))
     };
     let mut doc = Document::new(1.0, 1.0);
     doc.layers.clear();
     doc.artboards.clear();
     let (mut start, mut x, mut y, mut row_bottom) = (0, 0.0, 0.0, 0.0);
+    let mut art: Option<Rect> = None;
     let mut kept = nodes.len();
     for (i, &whole) in ends.iter().enumerate() {
         let mut end = whole;
         let mut frame = frame_of(&nodes[start..end]);
-        let mut at = place(frame, x, y, row_bottom);
+        let mut at = place(frame, x, y, row_bottom, art);
         // The last artboard holds the pages merged onto it; when they don't fit, its own page alone.
         if at.is_none()
             && let Some(own) = own_end.filter(|_| i + 1 == ends.len())
         {
             end = own;
             frame = frame_of(&nodes[start..end]);
-            at = place(frame, x, y, row_bottom);
+            at = place(frame, x, y, row_bottom, art);
         }
         // A page with no place is left out, with the pages after it.
         let Some(rect) = at else {
@@ -238,6 +268,8 @@ fn build(mut plot: Plot, canvas: bool, cap: bool) -> Imported {
             }
         }
         start = end;
+        let own = Rect::new(rect.x0, rect.y0, rect.x0 + frame.width(), rect.y0 + frame.height());
+        art = Some(art.map_or(own, |a| a.union(own)));
         y = rect.y0;
         row_bottom = f64::max(row_bottom, rect.y1);
         doc.artboards.push(Artboard {

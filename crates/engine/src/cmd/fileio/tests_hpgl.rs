@@ -96,16 +96,68 @@ fn file_place_places_every_page_of_a_plot_larger_than_the_canvas() {
     let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(27));
     let (r, bounds) = place(&pages, json!({"rect": [0, 0, 1000, 1000]}));
     assert_eq!(bounds.len(), 27, "{r}");
-    // Placed at their size, the pages that fit on the canvas come in, with a warning.
+    // Placed at their size, the pages that fit on the canvas centered on the artboard come in, with
+    // a warning: eleven rows of five reach about 3.9 million pt above and below its center, and
+    // the 56th page, which starts a twelfth row, is left out.
+    let on_canvas = |b: &craft_geom::Rect| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD);
     let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(56));
     let (r, bounds) = place(&pages, json!({}));
-    assert_eq!(bounds.len(), 25, "{r}");
+    assert_eq!(bounds.len(), 55, "{r}");
+    assert!(bounds.iter().all(on_canvas), "a page lies past the canvas");
     assert!(r["warnings"].to_string().contains("don't fit on the canvas"), "{r}");
+    // Centered on a point 3 million pt down, two rows fit above the canvas's bottom edge.
+    let (r, bounds) = place(&pages, json!({"at": [0, 3000000]}));
+    assert_eq!(bounds.len(), 10, "{r}");
+    assert!(bounds.iter().all(on_canvas), "a page lies past the canvas");
     // Each of more than 1,000 pages drawn at the same place has a place of its own.
     let pages = format!("IN;SP1;{}", "PA0,0;PD100,0;PU;PG;".repeat(1002));
     let (r, bounds) = place(&pages, json!({"rect": [0, 0, 1000, 1000]}));
     assert_eq!(bounds.len(), 1002, "{r}");
     assert!(!bounds[999].overlaps(bounds[1000]) && !bounds[1000].overlaps(bounds[1001]), "{:?}", &bounds[999..]);
+}
+
+#[test]
+fn file_place_keeps_the_pages_of_a_plot_that_fit_where_replace_or_a_moved_artboard_puts_it() {
+    // 56 pages about 708,661 pt square, in rows of five: centered 3 million pt down, two rows fit.
+    let pages = format!("IN;SP1;{}", "PA0,0;PD10000000,10000000;PU;PG;".repeat(56));
+    let params = json!({"name": "pages.plt", "dataBase64": b64(pages.as_bytes())});
+    let on_canvas = |b: &craft_geom::Rect| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD);
+    let placed = |s: &Session, r: &Value| {
+        let group = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+        let NodeKind::Group { children, .. } = &group.kind else { panic!("a group, got {:?}", group.kind) };
+        children.iter().map(|c| c.visual_bounds().expect("bounds")).collect::<Vec<_>>()
+    };
+    // Replace centers the plot on the object it replaces, 3 million pt down.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let old = s.execute("shape.rectangle", &json!({"x": -5, "y": 2999995, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [old]})).unwrap();
+    let mut replace = params.clone();
+    replace["replace"] = json!(true);
+    let r = s.execute("file.place", &replace).unwrap();
+    let bounds = placed(&s, &r);
+    assert_eq!(bounds.len(), 10, "{r}");
+    assert!(bounds.iter().all(on_canvas), "a page lies past the canvas");
+    // The first artboard moves 3 million pt down while the file is read: the plot is centered on it
+    // where it is now.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let read = s.prepare_place(&params).unwrap().read().unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "x": -150, "y": 2999900})).unwrap();
+    let r = s.place_read(read).unwrap();
+    let bounds = placed(&s, &r);
+    assert_eq!(bounds.len(), 10, "{r}");
+    assert!(bounds.iter().all(on_canvas), "a page lies past the canvas");
+    // A page that ends a quarter point inside the canvas's edge is kept.
+    let line = json!({"name": "line.plt", "dataBase64": b64(b"IN;SP1;PA0,0;PD1000,0;PU;")});
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let r = s.execute("file.place", &line).unwrap();
+    let width = placed(&s, &r)[0].width();
+    let mut edge = line.clone();
+    edge["at"] = json!([vectorcraft_doc::MAX_COORD - width / 2.0 - 0.25, 0]);
+    let r = s.execute("file.place", &edge).unwrap();
+    assert_eq!(placed(&s, &r).len(), 1, "{r}");
 }
 
 #[test]

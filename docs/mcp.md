@@ -13866,8 +13866,10 @@ without a picture with "the CGM file holds no picture". CGM can't be written: `d
 `document.open` and `file.place` read HP-GL/2 plot files (`.plt`, `.hpgl`, `.hgl`, `.hpg`) into one layer. With
 `document.open`, each page (ended by a `PG` or `FR` page advance) gets its own artboard round its art, and the
 artboards stand in rows from left to right, 20 pt apart, their tops aligned; `file.place` places the art of every page
-as one group, each page in its own place in the same rows, past the 1,000th page too. Placed at its size, it leaves out
-the pages that don't fit on the canvas, with a warning; placed into a `rect`, it keeps them all. A file whose extension no other format reads opens as HP-GL when it starts with plotter
+as one group, each page in its own place in the same rows, past the 1,000th page too. Placed at its size, the pages that would
+pass the canvas's edge (±4,000,000 pt) where the group goes (centered on `at`, else on the first artboard's center as
+it is when the group is placed, or where `replace` puts it) are left out from the first such page on, with a warning; placed into a `rect`, which scales the group
+to fit, it keeps them all. A file whose extension no other format reads opens as HP-GL when it starts with plotter
 instructions. Older HP-GL files are read by the HP-GL/2 rules for the instructions the two share. The reader follows
 the [HP-GL/2 and HP RTL Reference Guide](https://support.hp.com/sg-en/document/c01121263).
 
