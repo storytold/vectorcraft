@@ -324,8 +324,8 @@ thread_local! {
     pub(crate) static APPEARANCE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Why Object › Expand… can't open now: dimmed with nothing selected, with
-/// [`crate::dialogs::expand::appearance_first`] for appearance attributes, which Expand Appearance expands first
+/// Why Object › Expand… can't open now: dimmed with nothing selected, with `object.expand`'s refusal of an object
+/// selected in a dynamic symbol instance's art, with [`crate::dialogs::expand::appearance_first`] for appearance attributes, which Expand Appearance expands first
 /// (#3089), and with `object.expand`'s own reason when none of Object, Fill and Stroke has anything to expand in the
 /// selection, as the dialog's options say (#11253). The selection is checked once, for the row's state and its tooltip
 /// together.
@@ -333,6 +333,9 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
     use vectorcraft_engine::cmd::expand;
     if !app.session.active().is_some_and(|d| !d.selection.is_empty()) {
         return Some(None);
+    }
+    if let Some(why) = expand::selection_refused(&app.session) {
+        return Some(Some(why));
     }
     #[cfg(test)]
     APPEARANCE_WALKS.set(APPEARANCE_WALKS.get() + 1);

@@ -9377,9 +9377,11 @@ the defaults before that; Cancel and an OK that fails leave the kept choices as 
 launches. Choosing Object → Expand… in the in-window menu bar with Alt (Option on macOS) held sends `immediate: true`, which expands the selection
 at once with those choices, or the defaults before any OK, in one undo step, as OK in the dialog would
 ([the help page](https://helpx.adobe.com/illustrator/desktop/manage-objects/arrange-objects/expand-objects.html)
-describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When none of the kept
-choices has something to expand in the selection, `immediate: true` opens the dialog on them instead and changes
-nothing. A selection with appearance attributes refuses both, as the dimmed menu item does. An `immediate` of null is
+describes this shortcut for a gradient; VectorCraft applies it to whatever the choices expand). When the selection has
+something for one of Object, Fill and Stroke but none of the kept choices turns that option on, `immediate: true` opens
+the dialog on them instead and changes nothing. Both refuse, as the dimmed menu item does, a selection with appearance
+attributes, a selection with nothing for any of Object, Fill and Stroke (`Expand: nothing to expand`), and an object
+selected in a dynamic symbol instance's art (`object.expand`'s refusal of it). An `immediate` of null is
 treated as omitted, and any other value that is not true or false is an error.
 
 ```json

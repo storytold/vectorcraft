@@ -86,6 +86,13 @@ pub fn has_appearance(s: &Session) -> bool {
 /// What `object.expand` fails with when it changes nothing.
 pub const NOTHING_TO_EXPAND: &str = "Expand: nothing to expand";
 
+/// Why `object.expand` refuses the selection whatever its art holds: an object of a dynamic symbol instance's art is
+/// selected on its own ([`super::brushsym::part_only`]). The whole instance selected is not refused. Object › Expand…
+/// is dimmed in the menus with this reason, ahead of [`has_expandable`], which reads nothing for such a selection.
+pub fn selection_refused(s: &Session) -> Option<String> {
+    super::edit::no_symbol_part(s).err()
+}
+
 /// Has the selection something that one of Expand's options (Object, Fill, Stroke) expands, as
 /// `object.expand.info` reports it? Object › Expand… is dimmed in the menus when it has nothing,
 /// and `object.expand` then fails with [`NOTHING_TO_EXPAND`].

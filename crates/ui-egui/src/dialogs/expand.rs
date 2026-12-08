@@ -51,8 +51,14 @@ struct ExpandInfo {
 
 impl ExpandInfo {
     /// The info for the selection; a selection with appearance attributes refuses with
-    /// [`appearance_first`], and one with nothing for any option with `object.expand`'s own reason.
+    /// [`appearance_first`], and one with nothing for any option, or an object selected in a dynamic symbol
+    /// instance's art, with `object.expand`'s own reason.
     fn read(app: &mut VectorcraftApp) -> Result<Self, String> {
+        // `object.expand.info` reads the whole instance for an object selected in its art, which `object.expand`
+        // refuses.
+        if let Some(why) = vectorcraft_engine::cmd::expand::selection_refused(&app.session) {
+            return Err(why);
+        }
         let info = app.session.execute("object.expand.info", &json!({})).map_err(|e| e.to_string())?;
         if info["appearance"] == json!(true) {
             return Err(appearance_first().into());
@@ -540,6 +546,31 @@ mod tests {
         app.run("select.set", json!({"ids": [path]})).unwrap();
         app.run("symbol.new", json!({"name": "Plain"})).unwrap();
         assert!(crate::menus::enabled(&app, "ui.expandDialog"), "a symbol instance of the plain path");
+    }
+
+    /// An object selected in a dynamic symbol instance's art dims Expand… with `object.expand`'s refusal of it, not
+    /// "nothing to expand", and the dialog does not open for it; the whole instance selected keeps Expand… available.
+    #[test]
+    fn expand_gives_the_symbol_part_refusal_for_an_object_selected_in_an_instance() {
+        use vectorcraft_engine::cmd::expand::NOTHING_TO_EXPAND;
+        let mut app = app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 60})).unwrap();
+        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+        let rect = selected(&app);
+        app.run("shape.rectangle", json!({"x": 20, "y": 100, "width": 100, "height": 60})).unwrap();
+        let other = selected(&app);
+        let inst = app.run("symbol.new", json!({"name": "Boxes", "ids": [rect, other], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the whole instance");
+        app.run("symbol.instance.selectPart", json!({"id": inst, "path": [0]})).unwrap();
+        let refusal = app.run("object.expand", json!({})).unwrap_err();
+        assert_ne!(refusal, NOTHING_TO_EXPAND);
+        assert_eq!(crate::menus::why_off(&app, "ui.expandDialog"), Some(Some(refusal.clone())));
+        assert_eq!(app.run("ui.expandDialog", json!({})).unwrap_err(), refusal);
+        assert_eq!(app.run("ui.expandDialog", json!({"immediate": true})).unwrap_err(), refusal);
+        assert!(!app.any_dialog_open());
+        app.run("select.set", json!({"ids": [inst]})).unwrap();
+        assert!(crate::menus::enabled(&app, "ui.expandDialog"), "the whole instance again");
     }
 
     /// The Expand dialog's enabled-state fields in docs/control-protocol.md.
