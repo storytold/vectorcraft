@@ -1872,6 +1872,31 @@ fn a_choice_the_new_printer_lacks_is_taken_back_and_one_it_does_not_offer_is_kep
 }
 
 #[test]
+fn a_saved_choice_the_printer_lacks_does_not_come_back_with_the_saved_settings() {
+    let (mut app, jobs) = driver_app();
+    app.run("print.setup", json!({"settings": {"printerOptions": {"MediaType": "Glossy"}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    // Proofer has no Glossy paper: the dialog takes it back, and Print sends no media type.
+    set(&mut app, "printer", json!("Proofer"));
+    pump(&mut app);
+    pump(&mut app);
+    confirm(&mut app);
+    assert!(!is_open(&app), "Print closes the dialog: {}", app.ui.status);
+    assert_eq!(jobs.borrow()[0].1, [], "Proofer gets no paper it doesn't have");
+    let saved = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+    assert_ne!(saved["printerOptions"]["MediaType"], "Glossy", "{saved}");
+    // Options set from outside are keyword → choice.
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    for value in [json!("invalid"), json!({"MediaType": 2})] {
+        assert!(try_set(&mut app, "printerOptions", value.clone()).is_err(), "{value}");
+    }
+    set(&mut app, "printerOptions", json!({"MediaType": "Matte"}));
+    assert_eq!(fields(&app)["printerOptions"], json!({"MediaType": "Matte"}));
+}
+
+#[test]
 fn automation_lists_sends_checks_and_keeps_printer_options() {
     let (mut app, jobs) = driver_app();
     let listed = app.run("print.printerOptions", json!({"printer": "Office"})).unwrap();
@@ -1914,6 +1939,10 @@ fn automation_lists_sends_checks_and_keeps_printer_options() {
         assert!(e.contains("must be an object"), "{e}");
     }
     assert_eq!(jobs.borrow().len(), 5, "nothing more was sent");
+    // Without a printer, the job goes to the default printer the options were checked for.
+    let r = app.run("file.print", json!({"printerOptions": {"MediaType": "Matte"}})).unwrap();
+    assert_eq!(r["printer"], "Proofer");
+    assert_eq!(jobs.borrow()[5].0.as_deref(), Some("Proofer"));
     // A keyword the spooler would read as more than one option is refused.
     assert!(app.run("print.setup", json!({"settings": {"printerOptions": {"InputSlot=Tray2 -o x": "y"}}})).is_err());
 }

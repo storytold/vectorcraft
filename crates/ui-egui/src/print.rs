@@ -685,7 +685,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
-    let printer = s("printer").filter(|n| !n.is_empty());
+    let mut printer = s("printer").filter(|n| !n.is_empty());
     let service = app.services.print.as_mut().ok_or("no print service")?;
     // The driver options go to the queue as the printer offers them.
     let chosen = v.as_object_mut().and_then(|o| o.remove("printerOptions")).and_then(|o| o.as_object().cloned()).unwrap_or_default();
@@ -694,7 +694,10 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     } else {
         let name = printer.clone().or_else(|| default_printer(service.as_mut()));
         let offered = name.as_deref().map(|n| service.printer_options(n)).unwrap_or_default();
-        checked_options(name.as_deref().unwrap_or("the default printer"), &offered, &chosen)?
+        let checked = checked_options(name.as_deref().unwrap_or("the default printer"), &offered, &chosen)?;
+        // The job goes to the printer the options were checked for, even if the default changes before it's sent.
+        printer = printer.or(name);
+        checked
     };
     if !options.is_empty() {
         v["printerOptions"] = Value::Object(options.iter().map(|(k, c)| (k.clone(), json!(c))).collect());

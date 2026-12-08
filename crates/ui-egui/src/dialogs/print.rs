@@ -991,7 +991,24 @@ fn drags(moves: EditEvents<egui::Pos2>) -> Vec<(f64, f64)> {
 fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &str) -> Result<(), String> {
     // The answer holds the fields as they were when OK was pressed, which can be before the pump set a printer's
     // paper's size.
-    let settings = settings_with_paper(&answer.fields, &open.papers.1);
+    let mut settings = settings_with_paper(&answer.fields, &open.papers.1);
+    // The settings go over the saved ones key by key, so a driver option the dialog took back would come back from
+    // them: it gets an empty choice instead, which leaves it to the printer.
+    let saved: Vec<String> = match open.mode {
+        PrintMode::PresetEditor if open.editing.is_empty() => vec![],
+        PrintMode::PresetEditor => {
+            app.session.print_preset_settings(&open.editing).map(|s| s.printer_options.into_keys().collect()).unwrap_or_default()
+        }
+        _ => app
+            .session
+            .active()
+            .and_then(|d| d.doc.print_setup.as_ref())
+            .and_then(|s| s.get(PRINTER_OPTIONS))
+            .and_then(Value::as_object)
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default(),
+    };
+    clear_dropped(&mut settings, saved);
     if open.mode == PrintMode::PresetEditor {
         return save_preset(app, open, name, settings);
     }
@@ -1018,6 +1035,16 @@ fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &st
         }
         // Done only keeps the settings.
         _ => Ok(()),
+    }
+}
+
+/// Gives each driver option in `saved` that `settings` leaves out an empty choice.
+fn clear_dropped(settings: &mut Value, saved: Vec<String>) {
+    let Some(out) = settings.as_object_mut() else { return };
+    for key in saved {
+        if let Some(chosen) = out.entry(PRINTER_OPTIONS).or_insert_with(|| json!({})).as_object_mut() {
+            chosen.entry(key).or_insert_with(|| json!(""));
+        }
     }
 }
 
@@ -1354,7 +1381,17 @@ fn sections(lists: &Lists) -> Vec<PrintSection> {
         ),
     ];
     let printer = vec![
-        Param::custom(PRINTER_OPTIONS, "", printer_options_rows).opens_with(FieldValue::Json(json!({}))).full_width(),
+        Param::custom(PRINTER_OPTIONS, "", printer_options_rows)
+            .opens_with(FieldValue::Json(json!({})))
+            .full_width()
+            // Set from outside: keyword → choice, as the settings keep them.
+            .on_set(|fields: &mut DialogFields, key: &str, value: Value| match value {
+                Value::Object(o) if o.values().all(Value::is_string) => {
+                    fields.set(key, FieldValue::Json(Value::Object(o)));
+                    Ok(())
+                }
+                _ => Err("Printer options take {keyword: choice}, such as {\"InputSlot\": \"Tray2\"}".to_string()),
+            }),
         note(
             "printerOptionsNote",
             tl!("The printer's driver applies these with the job. Presets keep them; a printer that doesn't offer an option prints without it."),
