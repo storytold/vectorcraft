@@ -192,6 +192,10 @@ fn lossless(
 /// out. Open and Place hold larger images than this ([`vectorcraft_doc::MAX_RASTER_ALLOC`]).
 pub(crate) const MAX_EMBED_PIXELS: u64 = 1 << 27;
 
+/// Longest side an image is scaled down to ([`fit_size`]): a JPEG holds no longer one, and the
+/// resampler keeps a sum for each pixel of a line.
+pub(crate) const MAX_SCALED_EDGE: u32 = u16::MAX as u32;
+
 /// [`MAX_EMBED_PIXELS`], lowered by tests that need an image past it.
 #[cfg(not(test))]
 pub(crate) fn max_embed_pixels() -> u64 {
@@ -215,14 +219,14 @@ pub(crate) fn oversize(bytes: &[u8]) -> Option<(u32, u32)> {
     (u64::from(w) * u64::from(h) > max_embed_pixels()).then_some((w, h))
 }
 
-/// The largest size of at most `max` pixels with the proportions of `w` × `h`, at least a pixel a
-/// side: `w` × `h` itself when it has no more.
+/// The largest size of at most `max` pixels with the proportions of `w` × `h`, no side longer than
+/// [`MAX_SCALED_EDGE`] and at least a pixel a side: `w` × `h` itself when it has no more pixels.
 fn fit_size((w, h): (u32, u32), max: u64) -> (u32, u32) {
     let pixels = u64::from(w) * u64::from(h);
     if pixels <= max {
         return (w, h);
     }
-    let k = (max as f64 / pixels as f64).sqrt();
+    let k = (max as f64 / pixels as f64).sqrt().min(f64::from(MAX_SCALED_EDGE) / f64::from(w.max(h)));
     let side = |n: u32| ((f64::from(n) * k).floor() as u32).clamp(1, n);
     let (mut nw, mut nh) = (side(w), side(h));
     // A side held at a pixel leaves the other too long: cut to what fits.
@@ -988,7 +992,8 @@ mod tests {
     use super::*;
 
     /// The size an image is scaled down to has as many pixels as fit in its proportions; a line
-    /// of pixels longer than the limit is cut to it, and a side never goes below a pixel.
+    /// of pixels longer than the limit is cut to it, no side is longer than [`MAX_SCALED_EDGE`],
+    /// and a side never goes below a pixel.
     #[test]
     fn fit_size_is_the_largest_size_in_proportion_within_the_limit() {
         for ((w, h), max) in [((600u32, 600u32), 359_999), ((9921, 22677), MAX_EMBED_PIXELS)] {
@@ -1001,6 +1006,8 @@ mod tests {
         assert_eq!(fit_size((30_000, 7), 1000), (1000, 1));
         assert_eq!(fit_size((7, 30_000), 1000), (1, 1000));
         assert_eq!(fit_size((600, 600), 360_000), (600, 600));
+        assert_eq!(fit_size((MAX_EMBED_PIXELS as u32 + 1, 1), MAX_EMBED_PIXELS), (MAX_SCALED_EDGE, 1));
+        assert_eq!(fit_size((1, MAX_EMBED_PIXELS as u32 + 1), MAX_EMBED_PIXELS), (1, MAX_SCALED_EDGE));
     }
 
     /// The inks of a CMYK image with alpha, resampled, keep the amounts of the opaque pixels: the

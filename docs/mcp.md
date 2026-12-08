@@ -1641,8 +1641,8 @@ Images follow the `compression` settings of their kind (`color`, `gray`, or `mon
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
 An image of more than 2^27 pixels (134 million) is not written as it is: it is scaled down to the most pixels that
-fit, in its proportions and each pixel the mean of those it covers, before those settings apply, and a warning gives
-both sizes. One that can't be scaled down (its pixels are beyond what Open and Place decode, or it is a CMYK image) is
+fit, in its proportions, no side longer than 65,535 pixels and each pixel the mean of those it covers, before those
+settings apply, and a warning gives both sizes. One that can't be scaled down (its pixels are beyond what Open and Place decode, or it is a CMYK image) is
 left out, and the warning gives its size.
 The pieces of an image bent by a Warp effect are resampled once, for the widest and the highest size any piece places
 the image at, and all paint that one image.
