@@ -1239,7 +1239,8 @@ fn menu_dialog_opens_the_dialog_keys_its_params_text_names() {
 }
 
 /// Every command whose dialog `ui.menuDialog` opens and `ui.inspect` lists, with a `key` or without one, is one its
-/// params text lists. Open Simplify and Smooth sliders count as dialogs too.
+/// params text lists. The forward test above already checks the listed commands. Open Simplify and
+/// Smooth sliders count as dialogs too.
 #[test]
 fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
     let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == "ui.menuDialog").expect("registered").3;
@@ -1248,7 +1249,7 @@ fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
     let ids: Vec<String> =
         app.session.commands().into_iter().map(|c| c.id.to_string()).chain(crate::menus::UI_COMMANDS.iter().map(|c| c.0.to_string())).collect();
     let mut missing = Vec::new();
-    for id in ids {
+    for id in ids.into_iter().filter(|id| !list.contains(&id.as_str())) {
         // The Reset and Envelope Options dialogs open only with an envelope selected.
         if envelope_for(&id).is_some() {
             app = menu_dialog_app(&id);
@@ -1262,8 +1263,8 @@ fn menu_dialog_params_text_lists_every_command_whose_dialog_it_opens() {
         settle(&mut app);
         let opened =
             !dialog_entries(&app).is_empty() || crate::dialogs::simplify_slider::showing(&app) || crate::dialogs::smooth_slider::showing(&app);
-        if opened && !list.contains(&id.as_str()) {
-            missing.push(id.clone());
+        if opened {
+            missing.push(id);
         }
         app = menu_dialog_app("");
     }
