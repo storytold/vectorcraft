@@ -951,11 +951,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   keeps a box for each. With 200 paths in view and 200,000 out of view in one group, a frame went from 44 ms to
   13 ms, in a clip group from 80 ms to 13 ms (8-core Linux, mean of two medians of 31). The 400% zoom row at 50k
   paths went from 47.0 ms to 44.8 ms (median of 8 runs): drawing the art in view takes most of it. Every member is
-  still looked at in knockout groups, the containers around an isolated group, symbol art and Image Trace views
-  other than Tracing Result.
+  still looked at in some cases, for example in the first frames after an edit, in groups with effects of their own
+  and in knockout groups.
 - **Missing:** an idle-machine run of `vectorcraft-cli perf` at 50k paths (2026-10-11 at 25k paths, every budget
   met, 400% zoom 12.3 ms against 16 ms, measured; runs of 0.10.0 on Linux with 4 logical CPUs, reported in #1172
-  on 2026-10-13, missed all three render budgets at 20k paths), dirty-region rendering, the GPU backend spike (M5).
+  on 2026-10-13, missed all three render budgets at 20k paths), zoomed-in frames that take no longer with more
+  objects out of view (200,000 still add about 5 ms), dirty-region rendering, the GPU backend spike (M5).
   Large-selection edits, cached live effects and Pathfinder Trim, Merge, Crop and Outline landed in #1173.
 - **Estimate:** 15–25 h (the budget run and fixes block beta).
 

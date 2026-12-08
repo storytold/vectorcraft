@@ -130,8 +130,9 @@ pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Docum
 #[cfg(test)]
 thread_local! {
     /// How many times this thread has looked at an object to draw a frame: to leave it out
-    /// ([`left_out`]), or to find whether blending in it reaches the art below
-    /// ([`crate::Renderer::blends_through`]).
+    /// ([`left_out`]), to find whether blending in it reaches the art below
+    /// ([`crate::Renderer::blends_through`]), or to measure the group or layer it is in
+    /// ([`crate::Renderer::measure_members`]).
     pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
