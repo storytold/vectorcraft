@@ -2965,6 +2965,25 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     assert!(seen.iter().all(|s| s[2..].iter().all(|f| *f == s[1])), "the four fields show or go together");
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
     assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without the fields");
+    left_first(&mut bar, "a rectangle", x, "Opacity:");
+}
+
+/// With one stroked path selected, the X, Y, W and H fields leave the Control bar after the path's width profile,
+/// Recolor Artwork and Opacity: every width that shows one of those shows the fields too.
+#[test]
+fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let id = app.run("path.create", json!({"d": "M10 10 L60 40"})).unwrap()["id"].clone();
+    app.run("select.set", json!({ "ids": [id] })).unwrap();
+    let mut bar = control_shown(app);
+    let names = [BAR_FIELDS[0], "Profile", "Recolor Artwork", "Opacity:"];
+    let seen = control_bar_widths(&mut bar, &names);
+    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
+    for s in &seen {
+        assert!(s[0] || !s[1..].iter().any(|shown| *shown), "{:?} show only with the fields: {s:?}", &names[1..]);
+    }
 }
 
 /// With type selected, the Character and Paragraph groups leave the Control bar before Opacity and the Style group: at
@@ -3540,6 +3559,8 @@ fn the_control_bar_shows_the_global_edit_options() {
     rect(&mut app, 100.0, 40.0);
     rect(&mut app, 200.0, 80.0);
     let mut bar = control_shown(app);
+    // A bar wide enough for every member: at 1600 points the inline fields take the room the dropdown leaves first.
+    bar.room(egui::vec2(2400.0, 300.0));
     // Whether the latest frame shows the options' Results line.
     let results = |bar: &Shown| bar.names().iter().chain(bar.texts().iter().map(|t| &t.text)).any(|t| t.starts_with("Result"));
     bar.app().run("select.set", json!({"ids": []})).unwrap();
