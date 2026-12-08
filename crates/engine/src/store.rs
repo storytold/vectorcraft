@@ -202,6 +202,13 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
     }
 }
 
+/// List the RGB and CMYK profiles installed in the operating system's color profile folders with the
+/// built-in and loaded ones (#11164, `color.installedProfiles`). Before anything names a profile, as
+/// [`Session::attach_profile_store`].
+pub fn use_os_color_profiles() {
+    vectorcraft_color::cms::installed::use_folders(vectorcraft_color::cms::installed::os_folders());
+}
+
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     let bytes = read_past_cap(path, max).map_err(|e| e.to_string())?;
@@ -816,6 +823,7 @@ impl Session {
     }
 
     /// Keep the ICC profiles this session loads in `dir`, and register the ones already there.
+    /// Profiles installed in the operating system are listed after [`use_os_color_profiles`].
     /// Call it before anything that names a profile (restoring the preferences, the first command).
     pub fn attach_profile_store(&mut self, dir: PathBuf) {
         let mut left = MAX_PROFILE_STORE;
@@ -850,16 +858,33 @@ impl Session {
 
     /// Keep Edit › Color Settings (the working spaces, intent and black point compensation) in the
     /// file `path`, and make the settings saved there the active ones (#6335). After
-    /// [`Session::attach_profile_store`]: they may name a profile it registers. Settings that can't be
-    /// read, or that name a profile that is gone, leave the defaults with a log record, and the file
-    /// as it is until the settings change.
+    /// [`Session::attach_profile_store`] and [`use_os_color_profiles`]: they may name a profile
+    /// either one makes available. Settings that can't be read, or that name a profile that is gone
+    /// (a loaded one, or an installed one whose file was removed), leave the defaults with a log
+    /// record and a message for the app to show ([`Session::take_toasts`]), and the file as it is
+    /// until the settings change.
     pub fn attach_color_settings(&mut self, path: PathBuf) {
+        use vectorcraft_color::cms;
         if path.exists() {
-            let restored = read_capped(&path, MAX_PRESET_FILE)
-                .and_then(|bytes| serde_json::from_slice::<vectorcraft_color::cms::ColorSettings>(&bytes).map_err(|e| e.to_string()))
-                .and_then(|settings| vectorcraft_color::cms::set_active(&settings).map_err(|e| e.to_string()));
-            if let Err(e) = restored {
-                log::warn!("not using the saved color settings {}: {e}", path.display());
+            let read =
+                read_capped(&path, MAX_PRESET_FILE).and_then(|bytes| serde_json::from_slice::<cms::ColorSettings>(&bytes).map_err(|e| e.to_string()));
+            let message = match read {
+                Err(e) => {
+                    log::warn!("not using the saved color settings {}: {e}", path.display());
+                    Some("The saved Color Settings could not be read. The default settings are used.".to_string())
+                }
+                Ok(settings) => cms::set_active(&settings).err().map(|e| {
+                    log::warn!("not using the saved color settings {}: {e}", path.display());
+                    match [&settings.rgb, &settings.cmyk].into_iter().find(|n| cms::profile(n).is_none()) {
+                        Some(gone) => {
+                            format!("The saved Color Settings use the profile “{gone}”, which is no longer available. The default settings are used.")
+                        }
+                        None => "The saved Color Settings could not be used. The default settings are used.".to_string(),
+                    }
+                }),
+            };
+            if let Some(message) = message {
+                self.toast(crate::cmd::toast::Toast::new(message, crate::cmd::toast::Level::Warning));
             }
         }
         self.color_settings_file = Some(path);

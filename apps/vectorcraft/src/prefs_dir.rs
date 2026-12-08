@@ -42,8 +42,10 @@ fn store_dir(name: &str) -> Option<PathBuf> {
 }
 
 /// Register the ICC profiles `color.loadProfile` kept in the `Color Profiles` folder (#2174), and
-/// keep the ones loaded from now on there. Before anything names a profile.
+/// keep the ones loaded from now on there, and list the profiles installed in the operating system
+/// (#11164, also with `VECTORCRAFT_NO_PREFS`). Before anything names a profile.
 pub fn attach_profile_store(session: &mut vectorcraft_engine::Session) {
+    vectorcraft_engine::store::use_os_color_profiles();
     if let Some(dir) = store_dir("Color Profiles") {
         session.attach_profile_store(dir);
     }

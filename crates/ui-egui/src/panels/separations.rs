@@ -700,6 +700,42 @@ mod tests {
         }
     }
 
+    /// #11164: a CMYK profile installed in the operating system is offered in the CMYK working
+    /// space list and the Assign Profile row of a CMYK document, and in no RGB list.
+    #[test]
+    fn an_installed_cmyk_profile_is_offered_only_in_the_cmyk_lists() {
+        // The installed profiles are process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::an_installed_cmyk_profile_is_offered_only_in_the_cmyk_lists") {
+            return;
+        }
+        let name = "Test Installed Coated CMYK v1 #11164";
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+        let mut bytes = cms::icc_bytes(cms::GENERIC_CMYK).unwrap().to_vec();
+        let (from, to) = (utf16(cms::GENERIC_CMYK), utf16(name));
+        assert_eq!(from.len(), to.len());
+        let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+        bytes[at..at + to.len()].copy_from_slice(&to);
+        let dir = std::env::temp_dir().join(format!("vc-separations-installed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("press.icc"), bytes).unwrap();
+        cms::installed::use_folders(vec![dir.clone()]);
+
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut offered = |mode: &str| {
+            app.run("file.documentColorMode", json!({"mode": mode, "convert": false})).unwrap();
+            let row = AssignRow::of(&app.session.active().unwrap().doc);
+            row.others.contains(&name.to_string())
+        };
+        let (in_cmyk_row, in_rgb_row) = (offered("cmyk"), offered("rgb"));
+        let in_list = |kind| profile_entries(kind, None).iter().any(|(n, shown)| n == name && shown == name);
+        let (in_cmyk_list, in_rgb_list) = (in_list(ProfileKind::Cmyk), in_list(ProfileKind::Rgb));
+        cms::installed::use_folders(Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(in_cmyk_row && in_cmyk_list, "offered for CMYK");
+        assert!(!in_rgb_row && !in_rgb_list, "not offered for RGB");
+    }
+
     /// #6419: Edit › Assign Profile… and Color Settings… show the panel scrolled to its Color
     /// Settings section, which a window shorter than the panel (a floated panel stops at 320
     /// points) otherwise shows only after scrolling past the plates and Proof Setup. Once: the

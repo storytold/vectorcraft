@@ -1499,9 +1499,25 @@ Convert to Grayscale before the switch would give); other colors convert as usua
 colors that changed in the art, symbols, graph designs and pattern tiles; it does not count the colors of graphic
 styles and brushes.
 `edit.colorSettings`, `file.documentColorMode`, `color.convert`, `color.gamutCheck`, `color.loadProfile`,
-`color.removeProfile`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`, `view.overprintPreview`,
-`view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as `"bpc": "no"`, `"on": 1`,
-`"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
+`color.removeProfile`, `color.installedProfiles`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`,
+`view.overprintPreview`, `view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as
+`"bpc": "no"`, `"on": 1`, `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps
+its default.
+The desktop app and vectorcraft-cli also list the RGB and CMYK ICC profiles installed in the operating system (#11164):
+`color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders}`. The folders
+read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders on
+macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
+with subfolders down to 3 levels, at most 1000 `.icc`/`.icm` files and at most 32 MB per file. A profile is named by
+its description, or by its file name when it has none. Input, display, output and color space profiles that convert
+to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a profile
+with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color Settings,
+Assign Profile, Document Setup, Proof Setup, Print and Save PDF offer them by kind with the other profiles
+(`edit.colorSettings` lists them with `system: true`), and a setting names one by its name. The file is read in place
+and not copied, `color.removeProfile` leaves it, and the folders are read again at most every 5 seconds
+(`rescan: true` reads them now). A profile a setting has used stays as it was first read, and listed, until the next
+start, also when its file changes or is removed. Saved Color Settings that name an installed profile whose file was removed leave
+the defaults, and the desktop app shows a message naming the profile. The web build and a confined
+`mcp --automation-*-root` server list none.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
 simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
@@ -2200,7 +2216,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
 - **Color Settings** (`edit.colorSettings`): the RGB and CMYK working spaces, intent, black point
   compensation and color management policies go into `Color Settings.json` when they change, and are the active
   settings again at the next start, after the profiles above are registered (#6335). Saved settings that name a
-  profile that is no longer there, or a damaged file, leave the defaults (logged), and the next change writes over
+  profile that is no longer there, or a damaged file, leave the defaults (logged, and the desktop app shows a
+  message), and the next change writes over
   the file; settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
   `preserveEmbedded`, `convert`) and `cmykPolicy` (the same and `preserveNumbers`) decide what `document.open`,
   `file.newFromTemplate` and `file.revert` do with an RGB or CMYK profile the file is tagged with that is not the

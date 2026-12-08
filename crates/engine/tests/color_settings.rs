@@ -836,9 +836,14 @@ fn fresh_dir(tag: &str) -> vectorcraft_testkit::TempDir {
 
 /// An ICC file of an RGB profile named `name` (a built-in one with its description replaced by a
 /// name of the same length).
-#[allow(clippy::unwrap_used, reason = "a test helper: a missing built-in profile fails the test")]
 fn icc_named(name: &str) -> Vec<u8> {
-    let builtin = cms::DISPLAY_P3;
+    icc_of_named(cms::DISPLAY_P3, name)
+}
+
+/// An ICC file of built-in profile `builtin` with its description replaced by `name`, of the same
+/// length.
+#[allow(clippy::unwrap_used, reason = "a test helper: a missing built-in profile fails the test")]
+fn icc_of_named(builtin: &str, name: &str) -> Vec<u8> {
     assert_eq!(builtin.len(), name.len());
     let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
     let mut bytes = cms::icc_bytes(builtin).unwrap().to_vec();
@@ -933,6 +938,9 @@ fn saved_color_settings_that_cannot_be_used_leave_the_defaults() {
         s.attach_color_settings(file.clone());
         assert_eq!(cms::active_settings(), cms::ColorSettings::default());
         assert_eq!(std::fs::read(&file).unwrap(), bytes, "left as it is");
+        let toasts = s.take_toasts();
+        assert_eq!(toasts.len(), 1, "one message says the saved settings were not used: {toasts:?}");
+        assert_eq!(toasts[0].level, vectorcraft_engine::cmd::toast::Level::Warning);
         s.execute("edit.colorSettings", &json!({"bpc": false})).unwrap();
         let saved: cms::ColorSettings = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert!(!saved.bpc && saved.cmyk == cms::GENERIC_CMYK, "written over by the next change: {saved:?}");
@@ -1928,4 +1936,97 @@ fn a_converting_paste_into_its_own_document_keeps_its_image_keys() {
         .collect();
     assert_eq!(keys, ["pic"]);
     assert_eq!(doc.images.len(), 1, "no copy of the old blob");
+}
+
+/// The installed CMYK and RGB profiles of the tests below (as long as Generic CMYK's and Display
+/// P3's names).
+const INSTALLED_CMYK: &str = "Test Installed Coated CMYK v1 #11164";
+const INSTALLED_RGB: &str = "Studio RGB";
+
+/// The folder of the installed profiles (`color` in `root`): no installed profiles are listed
+/// again when it is dropped, and then `root` is deleted.
+struct InstalledReset {
+    dir: std::path::PathBuf,
+    root: vectorcraft_testkit::TempDir,
+}
+
+impl Drop for InstalledReset {
+    fn drop(&mut self) {
+        cms::installed::use_folders(Vec::new());
+    }
+}
+
+/// A folder holding [`INSTALLED_CMYK`] (`press.icc`) and, a folder down, [`INSTALLED_RGB`]
+/// (`screen.icm`), listed as the operating system's.
+#[allow(clippy::unwrap_used, reason = "a test helper: a folder that can't be written fails the test")]
+fn installed_folder(tag: &str) -> InstalledReset {
+    let root = fresh_dir(tag);
+    let dir = root.join("color");
+    std::fs::create_dir_all(dir.join("vendor")).unwrap();
+    std::fs::write(dir.join("press.icc"), icc_of_named(cms::GENERIC_CMYK, INSTALLED_CMYK)).unwrap();
+    std::fs::write(dir.join("vendor").join("screen.icm"), icc_named(INSTALLED_RGB)).unwrap();
+    cms::installed::use_folders(vec![dir.clone()]);
+    InstalledReset { dir, root }
+}
+
+/// #11164: profiles installed in the operating system's folders are listed by
+/// `color.installedProfiles` and with the other profiles, a working space and an assigned profile
+/// name them, `color.removeProfile` leaves them, and bad params are refused.
+#[test]
+fn installed_profiles_are_listed_and_used_by_name() {
+    let _r = restored_settings();
+    let folder = installed_folder("installed-profiles");
+    let mut s = session();
+    let r = exec(&mut s, "color.installedProfiles", json!({}));
+    let listed: Vec<(&str, &str)> =
+        r["profiles"].as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["kind"].as_str().unwrap())).collect();
+    assert_eq!(listed, [(INSTALLED_RGB, "rgb"), (INSTALLED_CMYK, "cmyk")]);
+    assert_eq!(r["profiles"][1]["path"], folder.dir.join("press.icc").to_string_lossy().as_ref());
+    assert_eq!(r["folders"], json!([folder.dir.to_string_lossy()]));
+    let cmyk_only = exec(&mut s, "color.installedProfiles", json!({"kind": "cmyk", "rescan": true}));
+    assert_eq!(cmyk_only["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(cmyk_only["profiles"][0]["name"], INSTALLED_CMYK);
+    for bad in [json!({"kind": "gray"}), json!({"kind": 3}), json!({"rescan": "yes"})] {
+        assert!(s.execute("color.installedProfiles", &bad).is_err(), "{bad} was accepted");
+    }
+
+    let r = exec(&mut s, "edit.colorSettings", json!({"cmyk": INSTALLED_CMYK}));
+    assert_eq!(cms::working_settings().cmyk, INSTALLED_CMYK);
+    let entry = r["profiles"].as_array().unwrap().iter().find(|p| p["name"] == INSTALLED_CMYK).unwrap().clone();
+    assert_eq!((entry["kind"].as_str(), entry["builtin"].as_bool(), entry["system"].as_bool()), (Some("cmyk"), Some(false), Some(true)));
+    assert!(s.execute("edit.colorSettings", &json!({"rgb": INSTALLED_CMYK})).is_err(), "a CMYK profile is not an RGB working space");
+    exec(&mut s, "edit.assignProfile", json!({"rgb": INSTALLED_RGB}));
+    assert_eq!(doc_profiles(&s.doc().unwrap().doc).0.as_deref(), Some(INSTALLED_RGB));
+    let err = s.execute("color.removeProfile", &json!({"name": INSTALLED_RGB})).unwrap_err().to_string();
+    assert!(err.contains("installed in the operating system"), "{err}");
+    assert!(cms::profile(INSTALLED_RGB).is_some(), "still listed");
+}
+
+/// #11164: saved Color Settings that name an installed profile are the active ones at the next
+/// start; at a start after its file is removed they leave the defaults, and the app is given a
+/// message naming the profile.
+#[test]
+fn saved_settings_naming_a_removed_installed_profile_leave_the_defaults_with_a_message() {
+    let _r = restored_settings();
+    let folder = installed_folder("installed-settings");
+    let file = folder.root.join("Color Settings.json");
+    let chosen = cms::ColorSettings { cmyk: INSTALLED_CMYK.into(), ..cms::ColorSettings::default() };
+    std::fs::write(&file, serde_json::to_vec(&chosen).unwrap()).unwrap();
+
+    cms::set_active(&cms::ColorSettings::default()).unwrap();
+    let mut s = Session::new();
+    s.attach_color_settings(file.clone());
+    assert_eq!(cms::active_settings(), chosen);
+    assert!(s.take_toasts().is_empty());
+
+    // The next start lists the folder again, without the removed file.
+    std::fs::remove_file(folder.dir.join("press.icc")).unwrap();
+    cms::installed::use_folders(vec![folder.dir.clone()]);
+    cms::set_active(&cms::ColorSettings::default()).unwrap();
+    let mut s = Session::new();
+    s.attach_color_settings(file);
+    assert_eq!(cms::active_settings(), cms::ColorSettings::default());
+    let toasts = s.take_toasts();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].message.contains(INSTALLED_CMYK), "{}", toasts[0].message);
 }

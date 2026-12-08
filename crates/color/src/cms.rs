@@ -9,6 +9,8 @@
 //!   Fogra's published characterization data ([`measured`]); [`DEVICE_CMYK`] is the old
 //!   profile-free formula (kept for exact legacy numbers);
 //!   any CMYK `.icc` the user loads goes through `moxcms` (LUT-based profiles).
+//! * **Installed profiles:** the RGB and CMYK profiles in the operating system's color profile
+//!   folders are listed with the others once the app names the folders ([`installed`]).
 //! * The **active settings** are process-wide: the working settings (Edit → Color Settings), with
 //!   the profiles [`use_document_profiles`] last put in place of the working spaces;
 //!   [`crate::Color::to_rgb`] uses them. [`with_active`] puts other settings in their place on one
@@ -17,6 +19,7 @@
 
 pub mod generic;
 pub mod icc;
+pub mod installed;
 pub mod lab;
 pub mod measured;
 
@@ -160,6 +163,9 @@ pub struct ProfileInfo {
     pub name: String,
     pub kind: ProfileKind,
     pub builtin: bool,
+    /// Installed in the operating system ([`installed`]): read from its file there, not loaded.
+    #[serde(default)]
+    pub system: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -278,8 +284,15 @@ fn builtin_rgb_cache(name: &str) -> Option<Arc<IccProfile>> {
     Some(p)
 }
 
+/// A profile the user loaded, else one installed in the operating system, by name.
 fn user_profile(name: &str) -> Option<Arc<IccProfile>> {
-    USER.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned()
+    let loaded = USER.read().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.name == name).cloned();
+    loaded.or_else(|| installed::load(name).and_then(Result::ok))
+}
+
+/// The installed profiles changed: conversions through a profile looked up by name are made again.
+fn installed_changed() {
+    PROFILES_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
 fn cmyk_space(name: &str) -> Result<CmykSpace, CmsError> {
@@ -323,15 +336,22 @@ pub fn profile(name: &str) -> Option<ProfileInfo> {
     profiles().into_iter().find(|p| p.name == name)
 }
 
-/// Every profile available (built-in first, then user-loaded).
+/// Every profile available: built-in first, then user-loaded, then installed in the operating
+/// system ([`installed::list`]) except those with the name of a loaded one.
 pub fn profiles() -> Vec<ProfileInfo> {
     let mut v: Vec<ProfileInfo> = BUILTIN_RGB
         .iter()
-        .map(|n| ProfileInfo { name: (*n).into(), kind: ProfileKind::Rgb, builtin: true })
-        .chain(BUILTIN_CMYK.iter().map(|n| ProfileInfo { name: (*n).into(), kind: ProfileKind::Cmyk, builtin: true }))
+        .map(|n| ProfileInfo { name: (*n).into(), kind: ProfileKind::Rgb, builtin: true, system: false })
+        .chain(BUILTIN_CMYK.iter().map(|n| ProfileInfo { name: (*n).into(), kind: ProfileKind::Cmyk, builtin: true, system: false }))
         .collect();
     for p in USER.read().unwrap_or_else(|e| e.into_inner()).iter() {
-        v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false });
+        v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false });
+    }
+    let loaded = v.len();
+    for p in installed::list().iter() {
+        if !v[..loaded].iter().any(|x| x.name == p.name) {
+            v.push(ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: true });
+        }
     }
     v
 }
@@ -350,7 +370,7 @@ pub fn register_icc(bytes: &[u8], name: Option<String>) -> Result<ProfileInfo, C
     if !p.usable() {
         return Err(CmsError::Unsupported(format!("{}: no usable transform to/from sRGB", p.name)));
     }
-    let info = ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false };
+    let info = ProfileInfo { name: p.name.clone(), kind: p.kind, builtin: false, system: false };
     let mut u = USER.write().unwrap_or_else(|e| e.into_inner());
     u.retain(|x| x.name != info.name);
     u.push(Arc::new(p));
@@ -376,8 +396,8 @@ pub fn unregister_icc(name: &str) -> bool {
     removed
 }
 
-/// A number that changes whenever [`register_icc`] registers a profile or [`unregister_icc`]
-/// removes one: conversions through a profile looked up by name, such as those of a
+/// A number that changes whenever [`register_icc`] registers a profile, [`unregister_icc`]
+/// removes one or the installed profiles change ([`installed`]): conversions through a profile looked up by name, such as those of a
 /// [`ProofTarget::Cmyk`] proof, give the same colors as long as the number stays the same.
 pub fn profiles_generation() -> u64 {
     PROFILES_GENERATION.load(Ordering::Relaxed)
@@ -389,7 +409,7 @@ pub fn profiles_generation() -> u64 {
 /// model (both directions, perceptual and relative colorimetric, Lab PCS, with the model's paper
 /// as the media white point; the colorimetric Lab → CMYK table without black-point
 /// compensation, the perceptual and saturation ones with it); a profile the user
-/// loaded is the file it came from. Cached.
+/// loaded, or one installed in the operating system, is the file it came from. Cached.
 pub fn icc_bytes(name: &str) -> Result<Arc<[u8]>, CmsError> {
     static CACHE: Mutex<Vec<(String, Arc<[u8]>)>> = Mutex::new(Vec::new());
     let name = canonical_name(name);
@@ -828,9 +848,16 @@ impl Cms {
     /// A cached 3-D lookup table implementing [`Cms::proof_srgb`] for 8-bit pixels.
     pub fn proof_lut(&self, proof: &ProofSetup) -> Arc<ProofLut> {
         let working = self.working.as_ref().map(|w| &w.settings);
+        // The profiles generation: an installed profile whose file changed gives another table.
         let key = format!(
-            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}",
-            self.settings, proof.target, proof.intent, proof.simulate_paper, proof.preserve_numbers, proof.simulate_black
+            "{:?}|{working:?}|{:?}|{:?}|{}|{}|{}|{}",
+            self.settings,
+            proof.target,
+            proof.intent,
+            proof.simulate_paper,
+            proof.preserve_numbers,
+            proof.simulate_black,
+            profiles_generation()
         );
         let mut cache = PROOF_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, l)) = cache.iter().find(|(k, _)| *k == key) {

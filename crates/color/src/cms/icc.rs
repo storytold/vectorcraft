@@ -346,6 +346,20 @@ impl IccProfile {
     pub fn usable(&self) -> bool {
         self.to_xf(Intent::RelativeColorimetric).is_some() && self.inverse_xf(Intent::RelativeColorimetric).is_some()
     }
+
+    /// Whether it is an input, display, output or color space profile. Device link, abstract and
+    /// named color profiles are not.
+    pub fn device_or_color_space(&self) -> bool {
+        matches!(
+            self.profile.profile_class,
+            ProfileClass::InputDevice | ProfileClass::DisplayDevice | ProfileClass::OutputDevice | ProfileClass::ColorSpace
+        )
+    }
+
+    /// Whether the file carries a description, which names the profile when no name is given.
+    pub(super) fn described(&self) -> bool {
+        text(&self.profile.description).is_some()
+    }
 }
 
 /// The primaries and tone curves of built-in RGB space `name`.
