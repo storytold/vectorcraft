@@ -800,6 +800,25 @@ fn pattern_art_past_its_tile_keeps_each_tile_apart() {
     assert!(warnings.iter().any(|w| w.contains("one shape each")), "{warnings:?}");
 }
 
+/// Gradient tiles can't merge, so the tiles are written a second time: the gradient pixels of the
+/// discarded pass go back to the budget, and every tile keeps its image.
+#[test]
+fn pattern_tiles_written_again_charge_their_gradients_once() {
+    let grad = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let mut def = PatternDef::new("grads", vec![Arc::new(path(shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0)), grad, Paint::None, 0.0))]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let area = Rect::new(20.0, 20.0, 60.0, 60.0);
+    let mut d = doc_with(100.0, 100.0, vec![path(shapes::rectangle(area), pattern("grads"), Paint::None, 0.0)]);
+    d.patterns.push(def);
+    let tiles = d.pattern("grads").unwrap().instances_in(Affine::IDENTITY, area).len();
+    assert!(tiles >= 16, "{tiles} tiles");
+    let images = |ops: &[crate::scene::Op]| ops.iter().filter(|o| matches!(o, crate::scene::Op::Image { .. })).count();
+    // Each tile's gradient is 8 × 8 pixels at 72 ppi: room for every tile once.
+    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_gradient_pixels(tiles * 64).run();
+    assert_eq!(images(&ops), tiles, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels")), "{warnings:?}");
+}
+
 /// Hex tilings overlap their tiles' boxes, and a stroke may reach past a clip: both keep each
 /// tile apart.
 #[test]

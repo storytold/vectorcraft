@@ -405,7 +405,7 @@ impl<'a> Scene<'a> {
                 self.ops.push(Op::Clip { path: bp.clone(), rule });
                 self.nest += 1;
                 let mut chunks = Vec::new();
-                let (whole, left) = (self.whole_tiles, self.tiles_left);
+                let (whole, left, gradient_px) = (self.whole_tiles, self.tiles_left, self.gradient_px_left);
                 self.whole_tiles = per_tile.is_some();
                 for (i, t) in tiles.iter().enumerate() {
                     if per_tile.is_some_and(|k| k > 0 && i % k == 0) {
@@ -420,8 +420,9 @@ impl<'a> Scene<'a> {
                     if let Some(&first) = chunks.first() {
                         self.ops.truncate(first);
                     }
-                    // Patterns inside the tiles take from the budget once.
+                    // Patterns and gradients inside the tiles take from their budgets once.
                     self.tiles_left = left;
+                    self.gradient_px_left = gradient_px;
                     tiles.iter().for_each(|t| self.node(t, true));
                 }
                 self.nest -= 1;
