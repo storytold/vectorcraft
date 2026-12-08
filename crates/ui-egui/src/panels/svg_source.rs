@@ -1,13 +1,12 @@
 //! The dockable live SVG editor.
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Show as _};
+use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::display::Text;
 use craft::ui::text::TextField;
 use serde_json::json;
 
 use crate::VectorcraftApp;
-use crate::i18n::LangExt as _;
 
 pub const ID: &str = "svgSource";
 
