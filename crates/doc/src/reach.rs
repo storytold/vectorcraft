@@ -538,10 +538,12 @@ impl StrokeLayer {
             let (half, region) = self.body(closed);
             let full = half * self.profile_max() * dash_caps.unwrap_or(1.0);
             let on_side = |pt: Point| region.is_none_or(|inside| fill_contains(bp, rule, pt) == inside);
-            for &seg in &segs {
+            let mut reachable: Vec<usize> = Vec::new();
+            for (i, &seg) in segs.iter().enumerate() {
                 if full.is_finite() && !segment_meets_rect(a, b, Shape::bounding_box(&seg).inflate(full, full)) {
                     continue;
                 }
+                reachable.push(i);
                 if self.hits(bp, rule, proj(seg.start()), 0.0) || self.hits(bp, rule, proj(seg.end()), 0.0) {
                     return true;
                 }
@@ -562,30 +564,12 @@ impl StrokeLayer {
                     }
                 }
             }
-            if let Some(pr) = &self.profile
+            if !reachable.is_empty()
+                && let Some(pr) = &self.profile
                 && !pr.points.is_empty()
+                && self.profile_hits_segment(bp, rule, ProfileSpan { segs: &segs, closed, half, full, reachable: &reachable, pr }, a, b)
             {
-                let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
-                let total = lens.iter().sum::<f64>().max(1e-12);
-                let mut fracs: Vec<f64> = pr.points.iter().map(|&(t, _, _)| t.clamp(0.0, 1.0)).collect();
-                fracs.sort_by(f64::total_cmp);
-                fracs.dedup_by(|x, y| (*x - *y).abs() <= 1e-9);
-                let mids: Vec<f64> = fracs.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
-                for frac in fracs.into_iter().chain(mids) {
-                    let Some((at, tn)) = point_and_tangent_at_frac(&segs, &lens, total, frac) else { continue };
-                    if self.hits(bp, rule, proj(at), 0.0) {
-                        return true;
-                    }
-                    let (lf, rf) = pr.at(frac);
-                    let ln = Vec2::new(tn.y, -tn.x);
-                    let c0 = at - ln * (half * rf.max(0.0));
-                    let c1 = at + ln * (half * lf.max(0.0));
-                    if let Some(pt) = segment_intersects_segment(a, b, c0, c1)
-                        && self.hits(bp, rule, pt, 0.0)
-                    {
-                        return true;
-                    }
-                }
+                return true;
             }
             if full <= 0.0 {
                 continue;
@@ -653,6 +637,122 @@ impl StrokeLayer {
                 segment_meets_rect(to_local(a), to_local(b), r)
             }
         }
+    }
+
+    /// Tests whether `a..b` intersects the variable-width stroke along any segment in `span.reachable`.
+    /// Only inspects segments already known to be within `full` reach of `a..b`, checking knots on
+    /// each reachable segment and using monotone-bounded branch-and-bound along the clipped drag
+    /// span to catch interior bulges between profile knots.
+    fn profile_hits_segment(&self, bp: &BezPath, rule: FillRule, span: ProfileSpan<'_>, a: Point, b: Point) -> bool {
+        let ProfileSpan { segs, closed, half, full, reachable, pr } = span;
+        let lens: Vec<f64> = segs.iter().map(|s| s.arclen(ARCLEN_ACCURACY)).collect();
+        let total = lens.iter().sum::<f64>().max(1e-12);
+        let mut prefix: Vec<f64> = Vec::with_capacity(segs.len() + 1);
+        prefix.push(0.0);
+        for &len in &lens {
+            prefix.push(prefix.last().copied().unwrap_or(0.0) + len);
+        }
+        for &i in reachable {
+            let seg = segs[i];
+            let seg_bb = Shape::bounding_box(&seg).inflate(full, full);
+            let Some((ca, cb)) = clip_segment_to_rect(a, b, seg_bb) else { continue };
+            let sub_line = Line::new(ca, cb);
+            let sub_len = (cb - ca).hypot();
+            let f0 = (prefix[i] / total).clamp(0.0, 1.0);
+            let f1 = (prefix[i + 1] / total).clamp(0.0, 1.0);
+            let mut seg_max_f = profile_max_on_range(pr, f0, f1);
+            if closed && i + 1 == segs.len() {
+                let (l0, r0) = pr.at(0.0);
+                seg_max_f = seg_max_f.max(l0.max(r0));
+            }
+            // Check every profile knot lying on this reachable segment directly.
+            for &(t, _, _) in &pr.points {
+                let frac = t.clamp(0.0, 1.0);
+                if frac < f0 - 1e-9 || frac > f1 + 1e-9 {
+                    continue;
+                }
+                let local = (frac * total - prefix[i]).clamp(0.0, lens[i]);
+                let u = if lens[i] <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
+                let at = seg.eval(u);
+                if !seg_bb.contains(at) {
+                    continue;
+                }
+                let p_near = sub_line.eval(sub_line.nearest(at, 1e-9).t);
+                if self.hits(bp, rule, p_near, 0.0) {
+                    return true;
+                }
+                let tn = tangent(&seg, u);
+                let (lf, rf) = pr.at(frac);
+                let ln = Vec2::new(tn.y, -tn.x);
+                let c0 = at - ln * (half * rf.max(0.0));
+                let c1 = at + ln * (half * lf.max(0.0));
+                if let Some(pt) = segment_intersects_segment(ca, cb, c0, c1)
+                    && self.hits(bp, rule, pt, 0.0)
+                {
+                    return true;
+                }
+            }
+            if sub_len <= 1e-12 {
+                if self.hits(bp, rule, ca, 0.0) {
+                    return true;
+                }
+                continue;
+            }
+            // Bounded priority branch-and-bound on ca..cb to catch hits between profile knots.
+            let mut queue: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, 1.0)];
+            let mut evals = 0usize;
+            while let Some((_, l0, l1)) = queue.pop() {
+                evals += 1;
+                let lm = 0.5 * (l0 + l1);
+                let pm = ca.lerp(cb, lm);
+                let nr = seg.nearest(pm, 1e-9);
+                let d = nr.distance_sq.sqrt();
+                if d <= full && self.hits(bp, rule, pm, 0.0) {
+                    return true;
+                }
+                if evals >= 64 {
+                    break;
+                }
+                let half_len = 0.5 * (l1 - l0) * sub_len;
+                let max_w = half
+                    * match seg {
+                        PathSeg::Line(_) => {
+                            let t_a = seg.nearest(ca.lerp(cb, l0), 1e-9).t.clamp(0.0, 1.0);
+                            let t_b = seg.nearest(ca.lerp(cb, l1), 1e-9).t.clamp(0.0, 1.0);
+                            let (lo, hi) = (f0 + (f1 - f0) * t_a.min(t_b), f0 + (f1 - f0) * t_a.max(t_b));
+                            let mut m = profile_max_on_range(pr, lo, hi);
+                            if closed && i + 1 == segs.len() && hi >= 1.0 - 1e-9 {
+                                let (lz, rz) = pr.at(0.0);
+                                m = m.max(lz.max(rz));
+                            }
+                            m
+                        }
+                        _ => seg_max_f,
+                    };
+                if d - half_len > max_w || half_len <= 1e-4 {
+                    continue;
+                }
+                // Explore the child with smaller lower bound `d_child - w_child` first (pop takes last).
+                let score = |la: f64, lb: f64| {
+                    let p = ca.lerp(cb, 0.5 * (la + lb));
+                    let n = seg.nearest(p, 1e-9);
+                    let (lw, rw) = profile_at(pr, segs, &lens, total, closed, i, n.t);
+                    n.distance_sq.sqrt() - half * lw.max(rw).max(0.0)
+                };
+                let s_left = score(l0, lm);
+                let s_right = score(lm, l1);
+                if s_left < s_right {
+                    queue.push((s_right, lm, l1));
+                    queue.push((s_left, l0, lm));
+                } else {
+                    queue.push((s_left, l0, lm));
+                    queue.push((s_right, lm, l1));
+                }
+                // Keep best candidates at the end so `pop()` always expands the tightest gap first.
+                queue.sort_by(|x, y| y.0.total_cmp(&x.0));
+            }
+        }
+        false
     }
 
     /// Does this stroke draw a dot for a subpath that never leaves its first point? A round or a
@@ -894,18 +994,28 @@ fn segment_intersects_segment(a: Point, b: Point, c: Point, d: Point) -> Option<
         .or_else(|| [c, d].into_iter().find(|&pt| ab.nearest(pt, 1e-9).distance_sq <= 1e-12))
 }
 
-fn point_and_tangent_at_frac(segs: &[PathSeg], lens: &[f64], total: f64, frac: f64) -> Option<(Point, Vec2)> {
-    let target = frac.clamp(0.0, 1.0) * total;
-    let mut acc = 0.0;
-    for (seg, &len) in segs.iter().zip(lens.iter()) {
-        if target <= acc + len || len == 0.0 {
-            let local = (target - acc).clamp(0.0, len);
-            let u = if len <= 1e-12 { 0.0 } else { seg.inv_arclen(local, ARCLEN_ACCURACY).clamp(0.0, 1.0) };
-            return Some((seg.eval(u), tangent(seg, u)));
+struct ProfileSpan<'a> {
+    segs: &'a [PathSeg],
+    closed: bool,
+    half: f64,
+    full: f64,
+    reachable: &'a [usize],
+    pr: &'a WidthProfile,
+}
+
+/// Exact upper bound on `left.max(right)` of `pr` over `[lo, hi]`, using the fact that
+/// Fritsch-Carlson cubic Hermite interpolation is monotone between consecutive knots.
+fn profile_max_on_range(pr: &WidthProfile, lo: f64, hi: f64) -> f64 {
+    let (l0, r0) = pr.at(lo);
+    let (l1, r1) = pr.at(hi);
+    let mut max_f = l0.max(r0).max(l1.max(r1)).max(0.0);
+    for &(t, l, r) in &pr.points {
+        let t = t.clamp(0.0, 1.0);
+        if t > lo && t < hi {
+            max_f = max_f.max(l).max(r);
         }
-        acc += len;
     }
-    segs.last().map(|s| (s.end(), tangent(s, 1.0)))
+    max_f
 }
 
 fn clip_segment_to_rect(a: Point, b: Point, r: Rect) -> Option<(Point, Point)> {

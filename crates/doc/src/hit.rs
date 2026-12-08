@@ -2934,40 +2934,45 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
     let mut clipped: Vec<(Point, Point)> = Vec::new();
     for &(sa, sb) in probe_segs {
         if sa == sb {
-            let inside = prepared.iter().any(|(bp, rule, bb, _)| bb.inflate(1e-6, 1e-6).contains(sa) && fill_contains(bp, *rule, sa));
+            let inside = prepared.iter().any(|(bp, rule, bb, segs)| {
+                bb.inflate(1e-6, 1e-6).contains(sa) && (fill_contains(bp, *rule, sa) || point_on_effective_boundary(bp, *rule, segs, sa))
+            });
             if inside {
                 clipped.push((sa, sa));
             }
             continue;
         }
         let line = Line::new(sa, sb);
-        let d = sb - sa;
-        let len = d.hypot();
-        let n_eps = if len > 1e-12 { vectorcraft_geom::Vec2::new(-d.y, d.x) * (1e-5 / len) } else { vectorcraft_geom::Vec2::ZERO };
         let mut intervals: Vec<(f64, f64)> = Vec::new();
         for (bp, rule, bb, segs) in &prepared {
             if cut_segment(sa, sb, bb.inflate(1e-6, 1e-6)).is_none() {
                 continue;
             }
             let mut ts: Vec<f64> = vec![0.0, 1.0];
+            let mut touch_ts: Vec<f64> = Vec::new();
             for &seg in segs {
                 if cut_segment(sa, sb, seg.bounding_box().inflate(1e-6, 1e-6)).is_none() {
                     continue;
                 }
                 for x in seg.intersect_line(line) {
                     if (-1e-9..=1.0 + 1e-9).contains(&x.line_t) && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
-                        ts.push(x.line_t.clamp(0.0, 1.0));
+                        let t = x.line_t.clamp(0.0, 1.0);
+                        ts.push(t);
+                        touch_ts.push(t);
                     }
                 }
                 for end_pt in [seg.start(), seg.end()] {
                     let nr = line.nearest(end_pt, 1e-9);
                     if nr.distance_sq <= 1e-12 {
-                        ts.push(nr.t.clamp(0.0, 1.0));
+                        let t = nr.t.clamp(0.0, 1.0);
+                        ts.push(t);
+                        touch_ts.push(t);
                     }
                 }
             }
             ts.sort_by(f64::total_cmp);
             ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+            let before = intervals.len();
             for w in ts.windows(2) {
                 let (t0, t1) = (w[0], w[1]);
                 if t1 - t0 <= 1e-9 {
@@ -2975,11 +2980,17 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
                 }
                 let mid = line.eval(0.5 * (t0 + t1));
                 // Keep sub-segments inside the filled region or running along an effective fill
-                // boundary (not along canceled contours where both sides are unfilled).
-                let on_effective_boundary = segs.iter().any(|s| s.nearest(mid, 1e-9).distance_sq <= 1e-12)
-                    && (fill_contains(bp, *rule, mid + n_eps) || fill_contains(bp, *rule, mid - n_eps));
-                if fill_contains(bp, *rule, mid) || on_effective_boundary {
+                // boundary (not along canceled contours where no adjacent sector is filled).
+                if fill_contains(bp, *rule, mid) || point_on_effective_boundary(bp, *rule, segs, mid) {
                     intervals.push((t0, t1));
+                }
+            }
+            // Keep isolated corner/tangent contacts only when they touch an effective fill boundary.
+            for t in touch_ts {
+                if !intervals[before..].iter().any(|&(a, b)| t >= a - 1e-9 && t <= b + 1e-9)
+                    && point_on_effective_boundary(bp, *rule, segs, line.eval(t))
+                {
+                    intervals.push((t, t));
                 }
             }
         }
@@ -3004,6 +3015,87 @@ fn clip_probe_to_regions(probe_segs: &[(Point, Point)], probe_bounds: Rect, regi
     let &(first_a, first_b) = clipped.first()?;
     let bounds = clipped.iter().skip(1).fold(Rect::from_points(first_a, first_b), |r, &(a, b)| r.union_pt(a).union_pt(b));
     Some(Probe::Path { segs: Rc::from(clipped), bounds })
+}
+
+/// Returns `true` when `p` lies on a contour of `bp` and at least one immediately adjacent angular
+/// sector around `p` is filled under `rule` (without stepping across another contour).
+fn point_on_effective_boundary(bp: &BezPath, rule: FillRule, segs: &[PathSeg], p: Point) -> bool {
+    let mut angles: Vec<f64> = Vec::new();
+    for &s in segs {
+        if !s.bounding_box().inflate(1e-6, 1e-6).contains(p) {
+            continue;
+        }
+        let nr = s.nearest(p, 1e-9);
+        if nr.distance_sq > 1e-12 {
+            continue;
+        }
+        let u = nr.t.clamp(0.0, 1.0);
+        if u < 1.0 - 1e-6 {
+            let v = s.eval((u + 1e-5).min(1.0)) - s.eval(u);
+            if v.hypot2() > 1e-24 {
+                angles.push(v.y.atan2(v.x));
+            }
+        }
+        if u > 1e-6 {
+            let v = s.eval((u - 1e-5).max(0.0)) - s.eval(u);
+            if v.hypot2() > 1e-24 {
+                angles.push(v.y.atan2(v.x));
+            }
+        }
+    }
+    if angles.is_empty() {
+        return false;
+    }
+    angles.sort_by(f64::total_cmp);
+    angles.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    if angles.len() >= 2 && (angles[0] + std::f64::consts::TAU - *angles.last().unwrap_or(&0.0)).abs() <= 1e-4 {
+        angles.pop();
+    }
+    let bisectors: Vec<f64> = if angles.len() == 1 {
+        let a = angles[0];
+        vec![a + std::f64::consts::FRAC_PI_2, a - std::f64::consts::FRAC_PI_2, a + std::f64::consts::PI]
+    } else {
+        (0..angles.len())
+            .map(|k| {
+                let next = if k + 1 < angles.len() { angles[k + 1] } else { angles[0] + std::f64::consts::TAU };
+                angles[k] + 0.5 * (next - angles[k])
+            })
+            .collect()
+    };
+    const MAX_STEP: f64 = 1e-5;
+    for ang in bisectors {
+        let dir = vectorcraft_geom::Vec2::new(ang.cos(), ang.sin());
+        let ray_end = p + dir * MAX_STEP;
+        let ray = Line::new(p, ray_end);
+        let ray_bb = Rect::from_points(p, ray_end).inflate(1e-9, 1e-9);
+        let mut min_t: Option<f64> = None;
+        for &s in segs {
+            if !s.bounding_box().inflate(1e-9, 1e-9).intersect(ray_bb).area().is_finite()
+                || cut_segment(p, ray_end, s.bounding_box().inflate(1e-9, 1e-9)).is_none()
+            {
+                continue;
+            }
+            for x in s.intersect_line(ray) {
+                if x.line_t > 1e-9 && x.line_t <= 1.0 && (-1e-9..=1.0 + 1e-9).contains(&x.segment_t) {
+                    min_t = Some(min_t.map_or(x.line_t, |m| m.min(x.line_t)));
+                }
+            }
+            for end_pt in [s.start(), s.end()] {
+                if (end_pt - p).hypot2() <= 1e-18 {
+                    continue;
+                }
+                let nr = ray.nearest(end_pt, 1e-9);
+                if nr.t > 1e-9 && nr.distance_sq <= 1e-18 {
+                    min_t = Some(min_t.map_or(nr.t, |m| m.min(nr.t)));
+                }
+            }
+        }
+        let sample_t = min_t.map_or(1.0, |mt| 0.5 * mt);
+        if fill_contains(bp, rule, p + dir * (MAX_STEP * sample_t)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// What a marquee ([`marquee_with`]) takes, besides where it is: whether a compound path is
@@ -3252,14 +3344,16 @@ fn marquee_with(
             NodeKind::SymbolInstance { .. } => {
                 !ArtOnly::on() && box_touches(n, s, probe) || !outline && (instance_art_touches(n, s, probe, rules) || painted_touches(n, s, probe))
             }
-            // An image is touched by its frame (exact quad on path probes), and outside it where
-            // its own fills and strokes paint.
+            // An image is touched by its frame (exact quad on path probes; outline-only in Outline
+            // mode when Show Images in Outline Mode is off), and outside it where its own fills and
+            // strokes paint.
             NodeKind::Image(_) => {
                 let frame_hit = match probe {
                     Probe::Rect(_) => box_touches(n, s, probe),
                     Probe::Path { segs, bounds } => {
                         if let Some(frame) = n.image_frame() {
-                            path_touches_bezpath(&frame, Some(FillRule::NonZero), StrokeTest::None, segs, *bounds)
+                            let fill = (!(outline && !s.document().setup.outline_images)).then_some(FillRule::NonZero);
+                            path_touches_bezpath(&frame, fill, StrokeTest::None, segs, *bounds)
                         } else {
                             box_touches(n, s, probe)
                         }

@@ -4033,4 +4033,76 @@ fn touched_by_path_handles_evenodd_cancel_distorted_image_butt_entry_profile_and
     )
     .unwrap();
     assert!(touched_by_path_in_view(&d, &[Point::new(90.0, 1000.0), Point::new(110.0, 1000.0)], None, false, false).is_empty());
+
+    // 6. Corner contact on effective clip boundary selects clipped child; sub-1e-5 gap past
+    //    canceled EvenOdd contours does not leak into hidden child.
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let sq_mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let corner_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default_art());
+    let (sq_mask_id, corner_child_id) = (sq_mask.id, corner_child.id);
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(sq_mask), Arc::new(corner_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    let corner_hit = touched_by_path_in_view(&d, &[Point::new(-10.0, 10.0), Point::new(10.0, -10.0)], None, false, false);
+    assert_eq!(corner_hit, [sq_mask_id, corner_child_id], "corner contact at (0,0) selects mask and clipped child");
+
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let gap = 2.0_f64.powi(-18);
+    let r1 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let r2 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let r3 = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, -20.0, 100.0, -gap)), Appearance::default());
+    let gap_mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(r1), Arc::new(r2), Arc::new(r3)], rule: FillRule::EvenOdd });
+    let gap_child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, -gap * 0.5, 90.0, 50.0)), Appearance::default_art());
+    let gap_child_id = gap_child.id;
+    let mut clip = Node::group(d.alloc_id(), vec![Arc::new(gap_mask), Arc::new(gap_child)]);
+    clip.set_clips(true);
+    d.insert(Some(l), 0, clip).unwrap();
+    assert!(
+        !touched_by_path_in_view(&d, &[Point::new(20.0, 0.0), Point::new(80.0, 0.0)], None, false, false).contains(&gap_child_id),
+        "drag along canceled y=0 edge must not jump across sub-1e-5 gap to select hidden child"
+    );
+
+    // 7. Show Images in Outline Mode off: outline-only hit on image frame, interior drag misses.
+    let mut d = Document::new(400.0, 400.0);
+    d.setup.outline_images = false;
+    let l = d.layers[0].id;
+    let img_id = d.alloc_id();
+    let im = crate::ImageObject {
+        key: "OutlineImg".into(),
+        width: 100,
+        height: 100,
+        xf: vectorcraft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.insert(Some(l), 0, Node::new(img_id, NodeKind::Image(Box::new(im)))).unwrap();
+    assert!(touched_by_path_in_view(&d, &[Point::new(20.0, 20.0), Point::new(80.0, 80.0)], None, true, false).is_empty());
+    assert_eq!(touched_by_path_in_view(&d, &[Point::new(-10.0, 50.0), Point::new(20.0, 50.0)], None, true, false), [img_id]);
+    d.setup.outline_images = true;
+    assert_eq!(touched_by_path_in_view(&d, &[Point::new(20.0, 20.0), Point::new(80.0, 80.0)], None, true, false), [img_id]);
+
+    // 8. Width-profile hit strictly between knots/midpoints (0, 1, 0 at 0, 0.4, 1).
+    let mut d = Document::new(400.0, 400.0);
+    let l = d.layers[0].id;
+    let mut taper = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    taper.profile = Some(crate::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.4, 1.0, 1.0), (1.0, 0.0, 0.0)] });
+    let taper_id = d.alloc_id();
+    d.insert(
+        Some(l),
+        0,
+        Node::path(
+            taper_id,
+            shapes::line(Point::new(0.0, 0.0), Point::new(100.0, 0.0)),
+            Appearance { items: vec![AppearanceItem::Stroke(taper)], ..Appearance::default() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        touched_by_path_in_view(&d, &[Point::new(22.0, 6.87640625), Point::new(28.0, 8.49359375)], None, false, false),
+        [taper_id],
+        "drag grazing width-profile bulge between knots hits"
+    );
 }
