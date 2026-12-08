@@ -101,6 +101,40 @@ fn every_view_saves_as_itself() {
     }
 }
 
+#[test]
+fn library_menu_views_survive_redraw_and_reopening() {
+    let mut app = app();
+    let ctx = context();
+    let panel = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    for (view, label) in View::ALL.into_iter().rev() {
+        let command = menu_entries(&app, &panel)
+            .into_iter()
+            .find_map(|row| match row {
+                MenuEntry::Row { command, label: name, .. } if name == label => Some(command),
+                _ => None,
+            })
+            .expect("library view menu row");
+        app.run(&command.id, command.params).unwrap();
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+        assert_eq!(settings(&app.ui, "swatches", "pastels").unwrap().view, Some(view), "{label}");
+        if matches!(view, View::SmallThumb | View::MediumThumb) {
+            app.run("window.panel.close", json!({"panel": panel})).unwrap();
+            assert!(!is_open(&app.ui, &panel));
+            let reopened = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
+            assert_eq!(reopened, panel);
+            // A fresh context excludes browser state cached before the close.
+            let reopened_ctx = context();
+            draw_frame(&mut app, &reopened_ctx, &draw, vec![]);
+            assert_eq!(settings(&app.ui, "swatches", "pastels").unwrap().view, Some(view), "{label} after reopening");
+            let state_id = egui::Id::unique(("library-panel-state", &panel));
+            let browser = reopened_ctx.data(|d| d.get_temp::<PresetState<LibraryKey>>(state_id)).expect("the reopened Pastels browser drew");
+            assert_eq!(saved_view(browser.view, browser.zoom), view, "{label} in the reopened browser");
+        }
+    }
+}
+
 fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }

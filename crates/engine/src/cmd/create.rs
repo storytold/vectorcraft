@@ -1,9 +1,9 @@
 //! Creating art: shapes, paths, text.
 
+use craft_geom::curvature::{self, NoCircle};
+use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, CharStyle, LiveShape, MAX_COORD, Node, NodeKind, TextObject};
-use vectorcraft_geom::curvature::{self, NoCircle};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 
 use super::newart::NewArt;
 use super::{
@@ -214,7 +214,7 @@ fn bbox_turn(rotation: f64) -> f64 {
     if !rotation.is_finite() {
         return 0.0;
     }
-    let a = vectorcraft_geom::normalize_deg(-rotation);
+    let a = craft_geom::normalize_deg(-rotation);
     if a == 0.0 { 0.0 } else { a }
 }
 
@@ -222,8 +222,8 @@ fn bbox_turn(rotation: f64) -> f64 {
 /// Angle (a Shift-drawn or click-made one), so its bounding box turns with it; else 0: a polygon
 /// turned by the drag's direction keeps its box on the page's axes, as before.
 fn constrained_turn(s: &Session, rotation: f64) -> f64 {
-    match vectorcraft_geom::constrain_rotation(s.prefs.constrain_angle) {
-        Some(r) if rotation.is_finite() && vectorcraft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
+    match craft_geom::constrain_rotation(s.prefs.constrain_angle) {
+        Some(r) if rotation.is_finite() && craft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
         _ => 0.0,
     }
 }
@@ -375,7 +375,7 @@ fn path_kind(path: PathData, live: Option<LiveShape>) -> NodeKind {
 /// 0° or a whole turn, for other commands and when they already carry a `rotation`.
 pub fn constrain_click(s: &Session, cmd: &str, mut params: Value, pivot: Point) -> Value {
     let base = s.prefs.constrain_angle;
-    let (Some(rotation), Some(axes)) = (vectorcraft_geom::constrain_rotation(base), vectorcraft_geom::constrain_axes(base)) else { return params };
+    let (Some(rotation), Some(axes)) = (craft_geom::constrain_rotation(base), craft_geom::constrain_axes(base)) else { return params };
     let Some(o) = params.as_object_mut().filter(|o| !o.contains_key("rotation")) else { return params };
     match cmd {
         "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => {
@@ -418,7 +418,7 @@ fn rect_transform(r: Rect, p: &Value, cmd: &str) -> Result<Affine> {
         return Ok(Affine::translate(r.origin().to_vec2()));
     }
     // Exact at quarter turns (a Constrain Angle of 90°).
-    Ok(Affine::translate(r.center().to_vec2()) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0)))
+    Ok(Affine::translate(r.center().to_vec2()) * craft_geom::rotate_deg(rotation) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0)))
 }
 
 fn rectangle(s: &mut Session, p: &Value) -> Result<Value> {
@@ -643,7 +643,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["rotation"], "shape.polygon")?;
     let sides = count_or(p, "sides", 6, "shape.polygon")?.clamp(3, 1000) as u32;
     let rot = f64_or(p, "rotation", 0.0);
-    let xf = Affine::translate(c.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
     add_art_turned(s, "Polygon", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
 }
@@ -656,7 +656,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let n = count_or(p, "points", 5, "shape.star")?.clamp(2, 1000) as u32;
     let rot = f64_or(p, "rotation", 0.0);
     // A quarter or whole turn (a Constrain Angle of 90°, say) turns the upright star exactly.
-    let xf = Affine::translate(c.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(rot);
     // The star stays live: its point count and ratio can change later (`object.setLiveShape`).
     let live = LiveShape::Star { r1, r2, points: n, xf, radii: vec![], kinds: vec![], radii_relative: false };
     add_art_turned(s, "Star", path_kind(live.to_path(), Some(live)), constrained_turn(s, rot))
@@ -696,7 +696,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         path
     } else {
         let c = c.to_vec2();
-        path.transformed(Affine::translate(c) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate(-c))
+        path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
     add_art_turned(s, "Spiral", path_kind(path, None), constrained_turn(s, rotation))
 }
@@ -751,7 +751,7 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         path
     } else {
         let c = pivot.to_vec2();
-        path.transformed(Affine::translate(c) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate(-c))
+        path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
     let fill = if fill_arc { s.paint.fill.clone() } else { vectorcraft_color::Paint::None };
     let look = s.new_art_look(
@@ -915,7 +915,7 @@ fn turned_grid(p: &Value, r: Rect, mut paths: Vec<PathData>, cmd: &str) -> Resul
     }
     if rotation != 0.0 {
         let c = r.center().to_vec2();
-        let m = Affine::translate(c) * vectorcraft_geom::rotate_deg(rotation) * Affine::translate(-c);
+        let m = Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c);
         for path in &mut paths {
             path.transform(m);
         }
@@ -948,7 +948,7 @@ fn path_create(s: &mut Session, p: &Value) -> Result<Value> {
     // Checked with `d` too, where the path data alone decides whether the path is closed.
     let closed = switch_or(p, "closed", false, "path.create")?;
     let path = if let Some(d) = str_param(p, "d") {
-        let bp = vectorcraft_geom::BezPath::from_svg(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
+        let bp = craft_geom::BezPath::from_svg(d).map_err(|e| bad("path.create", format!("bad path data: {e}")))?;
         PathData::from_bezpath(&bp)
     } else {
         let anchors: Vec<Anchor> = p
@@ -1044,7 +1044,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("text.create", "rotation must be finite"));
     }
     if rotation != 0.0 {
-        t.xf *= vectorcraft_geom::rotate_deg(rotation);
+        t.xf *= craft_geom::rotate_deg(rotation);
     }
     t.vertical = switch_or(p, "vertical", false, "text.create")?;
     t.para = new_type_para();

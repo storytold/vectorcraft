@@ -153,7 +153,7 @@ pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usi
 /// flattened to within 1/1000 of their size, and images, color glyphs and inline graphics count by
 /// their boxes' corners. What an envelope maps type from ([`register_envelope_ink`]). `None` when
 /// nothing draws.
-pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(vectorcraft_geom::Homography, Affine)>) -> Option<Rect> {
+pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(craft_geom::Homography, Affine)>) -> Option<Rect> {
     let db = FontDb::global();
     let laid = layout(db, t);
     let bars = decorations(&laid, db, t).into_iter().map(|(_, bar)| bar);
@@ -201,6 +201,13 @@ pub fn register_envelope_ink() {
 /// database, and of art made from them, key on it.
 pub fn layout_inputs() -> u64 {
     FontDb::global().generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+}
+
+/// [`layout_inputs`] without the composite fonts that guards on this thread lend
+/// ([`FontDb::lend_composite_fonts`]): the same on every thread. Caches shared between threads
+/// whose entries are drawn with their own documents' composite fonts key on it.
+pub fn shared_layout_inputs() -> u64 {
+    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
 }
 
 /// Most layout passes Shrink Text to Fit runs past the first (bisection plus the final pass).

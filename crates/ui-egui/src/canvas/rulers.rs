@@ -5,10 +5,10 @@ use craft::behavior::{Axis, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabe
 use craft::ui::canvas::{CanvasRulers, GuideDrag, RulerText, Rulers, RulersOutput};
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use super::BodyKind;

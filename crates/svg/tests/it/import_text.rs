@@ -1,9 +1,9 @@
 //! SVG `<text>` import fidelity: placement in the tree, type on a path, per-character positions,
 //! paints and the style cascade.
 
+use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -456,8 +456,8 @@ fn text_on_an_open_path_starts_before_the_path() {
 }
 
 /// The unit vector along a glyph's baseline.
-fn baseline_dir(angle: f64) -> vectorcraft_geom::Vec2 {
-    vectorcraft_geom::Vec2::new(angle.cos(), angle.sin())
+fn baseline_dir(angle: f64) -> craft_geom::Vec2 {
+    craft_geom::Vec2::new(angle.cos(), angle.sin())
 }
 
 #[test]
@@ -1462,7 +1462,7 @@ fn gradients_on_scaled_text_stay_in_place() {
 /// The start of a type-on-a-path object's path and a point a little way along it, in document
 /// space.
 fn path_start(t: &TextObject) -> (Point, Point) {
-    use vectorcraft_geom::kurbo::{ParamCurve, PathEl};
+    use craft_geom::kurbo::{ParamCurve, PathEl};
     let TextKind::OnPath { path, .. } = &t.kind else { panic!("{:?}", t.kind) };
     let mut bp = path.to_bezpath();
     bp.apply_affine(t.xf);

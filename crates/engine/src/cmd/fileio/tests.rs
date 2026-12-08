@@ -535,6 +535,7 @@ fn export_extensions_name_every_writable_format() {
             "tga",
             "psd",
             "cmx",
+            "pct",
             "dwg"
         ]
     );
@@ -573,6 +574,7 @@ fn formats_query_lists_readers_writers_and_options() {
             "tga",
             "psd",
             "cmx",
+            "pict",
             "dwg"
         ]
     );
@@ -597,6 +599,9 @@ fn listed_formats(command: &str) -> Vec<String> {
 /// command writes (.ai among them).
 #[test]
 fn export_params_list_every_format_the_command_writes() {
+    // DWG export converts in a worker process, or in this one once allowed. Allowing it here gives
+    // the same result whether or not another test in this process allowed it first.
+    vectorcraft_cad::dwg::allow_in_process();
     let mut s = session(100.0, 80.0, 1);
     s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
     s.execute("select.all", &json!({})).unwrap();
@@ -608,7 +613,13 @@ fn export_params_list_every_format_the_command_writes() {
             .map(|f| f.id.to_string())
             .collect();
         written.sort();
-        assert_eq!(listed_formats(command), written, "{command}; refused: {refused:?}");
+        let mut listed = listed_formats(command);
+        // Builds without a DWG decoder (web, FreeBSD on aarch64) refuse DWG.
+        if !vectorcraft_cad::dwg::DECODES {
+            assert!(refused.iter().any(|r| r.starts_with("dwg: ")), "{command} wrote DWG: {written:?}");
+            listed.retain(|f| f != "dwg");
+        }
+        assert_eq!(listed, written, "{command}; refused: {refused:?}");
     }
 }
 

@@ -153,6 +153,7 @@ impl VectorcraftApp {
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
+                rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
                 selection_marks: None,
@@ -162,13 +163,13 @@ impl VectorcraftApp {
                 pixel_aligned: None,
                 symbol_instances: None,
                 plugin_keys: Default::default(),
+                font_keys: Default::default(),
                 placed_keys: Default::default(),
                 view_moved: None,
                 hover_cursor: None,
                 hover_object: None,
                 grab: None,
                 carry_target: None,
-                removed_press: false,
                 last_drag: None,
                 escaped_press: false,
                 pressed_at: None,
@@ -274,6 +275,7 @@ impl VectorcraftApp {
             three_d_dialog: None,
             three_d: Default::default(),
             export_dialogs: Default::default(),
+            cut_dialog: None,
             package_document: None,
             web_export: Default::default(),
             flattener_preview: Default::default(),
@@ -483,6 +485,13 @@ impl VectorcraftApp {
         prefs_dialog::draft_language(self).unwrap_or_else(|| i18n::Lang::from_pref(&self.session.prefs.interface_language))
     }
 
+    /// The direction the UI is laid out in: User Interface › Direction (the Preferences window's choice while it is
+    /// open), where `language` takes the direction of [`Self::ui_language`].
+    pub fn ui_direction(&self) -> craft::i18n::Direction {
+        let choice = prefs_dialog::draft_direction(self);
+        interface_direction(choice.as_deref().unwrap_or(&self.session.prefs.ui_direction), self.ui_language())
+    }
+
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
@@ -499,7 +508,8 @@ impl VectorcraftApp {
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
-        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() {
+        // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
+        if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
             self.system_paste = self.session.clipboard.is_empty() && self.session.active().is_some() && self.system_clipboard_pasteable();
         }
         // The output collects every pass of the last frame, so each fired command runs once here
@@ -515,6 +525,7 @@ impl VectorcraftApp {
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
+        crate::panels::three_d::end_removed(self, &out.removed_gestures);
         dialogs::three_d::sync_graphics_source(self);
         let lang = self.ui_language();
         if self.host.lang() != lang {
@@ -525,7 +536,8 @@ impl VectorcraftApp {
         }
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi());
+        // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
+        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -787,6 +799,7 @@ impl VectorcraftApp {
             self.perf.early_events_ms = 0.0;
         }
         self.adopt_context(&ctx);
+        updates_ui::frame_drawn(self, &ctx);
         self.note_confined_drop(&ctx);
         let confined = self.automation_scope(&ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
@@ -829,6 +842,7 @@ impl VectorcraftApp {
         let step_held = crate::panels::actions::playback_held(self);
         let t0 = monotonic_ms();
         panels::library_panel::tidy(self);
+        panels::plugin_panel::tidy(self);
         let given = self.ui.screen_mode();
         let mut control_bar_place = chrome::control_bar_place(&self.ui);
         // PLAN: assumed `chrome::window_title(&VectorcraftApp) -> String` (shell-01 A1 names the call, no row gives its signature; shell-w9).
@@ -930,6 +944,16 @@ impl VectorcraftApp {
 /// Use the same supported scale for the interface and the canvas. Invalid saved values fall back to 100%.
 fn applied_ui_scaling(saved: f64) -> f32 {
     if saved.is_finite() && saved > 0.0 { saved.clamp(0.75, 2.0) as f32 } else { 1.0 }
+}
+
+/// The interface direction for User Interface › Direction's `choice` with the interface in `lang`: `ltr` and `rtl`
+/// choose it, and `language` or any other value takes `lang`'s.
+pub(crate) fn interface_direction(choice: &str, lang: i18n::Lang) -> craft::i18n::Direction {
+    match choice {
+        "ltr" => craft::i18n::Direction::Ltr,
+        "rtl" => craft::i18n::Direction::Rtl,
+        _ => craft::i18n::direction(lang.code()),
+    }
 }
 
 /// The root values the preferences give every frame: the theme, the interface scale (UI Scaling

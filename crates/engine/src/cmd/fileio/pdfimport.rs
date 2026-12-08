@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
@@ -62,6 +62,9 @@ pub struct LoadOptions {
     /// Each page of a PDF opens as a placed document linked to that page of its file, on an
     /// artboard of its own, instead of as editable art (`linkPages`; see [`linked_pages`]).
     pub link_pages: bool,
+    /// The path of the file read, when it has one: a DXF or DWG drawing's external references are
+    /// found from its folder.
+    pub path: Option<String>,
 }
 
 impl Default for LoadOptions {
@@ -84,6 +87,7 @@ impl Default for LoadOptions {
             embedded_fonts: true,
             native: true,
             link_pages: false,
+            path: None,
         }
     }
 }
@@ -166,6 +170,7 @@ impl LoadOptions {
             // The command's opt-out also skips the embedded VectorCraft document.
             native: editing_data,
             link_pages,
+            path: None,
         })
     }
 
@@ -399,7 +404,7 @@ pub(super) fn pdf_info(_: &mut Session, p: &Value) -> Result<Value> {
         Err(e) => return Err(err(e)),
     };
     let info = opened.info();
-    let r4 = |r: vectorcraft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
+    let r4 = |r: craft_geom::Rect| json!([r.x0, r.y0, r.x1, r.y1]);
     let pages: Vec<Value> = info
         .pages
         .iter()

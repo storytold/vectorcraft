@@ -169,25 +169,32 @@ pub(crate) fn top_dialog(app: &VectorcraftApp) -> Option<DialogId> {
     app.dialogs()?.with(|h| h.open_dialogs().last().map(|d| d.id))
 }
 
+/// The top dialog Reset acts on: the top one that is still open to automation, past a dialog whose held OK the app
+/// accepted, which closes at the next pass.
+fn reset_target(app: &VectorcraftApp) -> Option<DialogId> {
+    app.dialogs()?.with(|h| craft::automation::dialogs::open_ids(h).last().copied())
+}
+
 /// Whether the top dialog has a Reset to run.
 pub(crate) fn can_reset_top(app: &VectorcraftApp) -> bool {
-    let (Some(host), Some(top)) = (app.dialogs(), top_dialog(app)) else { return false };
+    let (Some(host), Some(top)) = (app.dialogs(), reset_target(app)) else { return false };
     host.with(|h| h.can_reset_by_id(top))
 }
 
 /// `ui.dialogReset`: resets the top dialog.
 pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), top_dialog(app)) else {
+    let (Some(host), Some(ctx), Some(top)) = (app.dialogs(), app.ui_ctx.clone(), reset_target(app)) else {
         return Err("no dialog open".into());
     };
     if host.with(|h| h.reset_by_id(&ctx, top)) { Ok(Value::Null) } else { Err("the dialog has no Reset".into()) }
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke).
+/// image, Width Point Edit against the selected stroke), and loads the tool settings of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
+    super::cut::sync(app);
 }
 
 macro_rules! pumps {
@@ -231,6 +238,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::three_d::pump,
         super::svg_filter::pump,
         super::export_host::pump,
+        super::cut::pump,
         super::export_for_screens::pump,
         super::save_for_web::pump,
         super::save_pdf::pump,

@@ -1166,7 +1166,7 @@ fn saved_views_store_and_restore_the_view() {
     {
         let v = app.view_mut().unwrap();
         v.zoom = 3.0;
-        v.center = vectorcraft_geom::Point::new(120.0, 80.0);
+        v.center = craft_geom::Point::new(120.0, 80.0);
     }
     app.run("view.saved.new", json!({"name": "Detail"})).unwrap();
     assert!(enabled(&app, "view.goto1") && !enabled(&app, "view.goto2"));
@@ -1236,7 +1236,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     for i in 1..=25 {
         {
             let v = app.view_mut().unwrap();
-            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, vectorcraft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
+            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, craft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
         }
         invoke(&mut app, "view.saved.new", json!({}));
         answer_open(&mut app, json!({}), true);
@@ -1255,7 +1255,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     answer_open(&mut app, json!({}), false);
     {
         let v = app.view_mut().unwrap();
-        (v.zoom, v.center, v.rotation) = (1.0, vectorcraft_geom::Point::new(0.0, 0.0), 0.0);
+        (v.zoom, v.center, v.rotation) = (1.0, craft_geom::Point::new(0.0, 0.0), 0.0);
     }
     assert_eq!(app.run("view.goto25", json!({})).unwrap()["name"], "View 25");
     let v = app.view().unwrap();
@@ -1609,7 +1609,7 @@ fn zoom_to_selection_centres_the_selection() {
     assert_eq!(center(&app), start, "off: the view's centre stays");
     app.run("prefs.set", json!({"key": "zoomToSelection", "value": true})).unwrap();
     app.run("view.zoomOut", json!({})).unwrap();
-    assert_eq!(center(&app), vectorcraft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
+    assert_eq!(center(&app), craft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
 }
 
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.
@@ -1732,6 +1732,38 @@ fn plugin_lists_show_a_disabled_row_when_nothing_is_installed() {
     craft::menu::tidy(&mut empty);
     assert!(submenu(&empty, "Open With").is_some_and(|o| row(o, crate::dialogs::plugin::NO_IMPORTERS)), "{empty:?}");
     assert!(row(&empty, crate::dialogs::plugin::NO_FILTERS), "{empty:?}");
+}
+
+/// #11179: Object › Plug-ins has no Enclosing Lasso or Polygonal Lasso submenu, and no menu item
+/// selects either tool. Both tools stay in the Lasso tool's group, in the command palette and
+/// selectable with `tool.select`. Smart Pen keeps its submenu.
+#[test]
+fn plugins_menu_has_no_lasso_tool_submenus() {
+    fn selects(nodes: &[Node], tool: &str) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Item(it) => it.command.id == "tool.select" && it.command.params["tool"] == tool,
+            Node::Submenu { children, .. } => selects(children, tool),
+            _ => false,
+        })
+    }
+    let object = menu_nodes("Object");
+    let plugins = submenu_nodes(&object, "Plug-ins").expect("Object › Plug-ins is in the bar");
+    for label in ["Enclosing Lasso", "Polygonal Lasso"] {
+        assert!(submenu_nodes(plugins, label).is_none(), "{label} has no submenu");
+    }
+    assert!(submenu_nodes(plugins, "Smart Pen").is_some(), "Smart Pen keeps its submenu");
+
+    let all: Vec<Node> = menu_tree().into_iter().flat_map(|(_, children)| children).collect();
+    let palette = crate::palette::items();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for id in [vectorcraft_tools::addons::enclosing_lasso::ID, vectorcraft_tools::addons::polygonal_lasso::ID] {
+        assert!(!selects(&all, id), "no menu item selects {id}");
+        assert_eq!(vectorcraft_tools::catalog::group_of(id), vectorcraft_tools::catalog::group_of("lasso"), "{id} is in the Lasso group");
+        assert!(palette.iter().any(|(_, p)| *p == format!("tool:{id}")), "the palette lists {id}");
+        app.run("tool.select", json!({"tool": id})).unwrap();
+        assert_eq!(app.session.tool_id(), id);
+    }
 }
 
 /// #543: Object › Image Trace › Make and Make and Expand trace with the Default preset at once,
