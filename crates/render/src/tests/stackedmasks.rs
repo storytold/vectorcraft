@@ -197,21 +197,26 @@ fn an_image_of_a_stack_drawn_alone_is_all_of_it() {
 fn layers_clipped_by_the_same_path_share_their_pixels() {
     let red = Color::rgb(1.0, 0.0, 0.0);
     let blue = Color::rgb(0.0, 0.0, 1.0);
-    let mut d = stacked(64, &[(red, 0), (blue, 1)]);
-    let layer = d.layers[0].id;
-    let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
-    let images: Vec<Arc<Node>> = children[1..].to_vec();
-    for (i, image) in images.into_iter().enumerate() {
-        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.0, 2.0, 14.0, 14.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
-        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-            *clipping = true;
+    for mask_on_top in [false, true] {
+        let mut d = stacked(64, &[(red, 0), (blue, 1)]);
+        let layer = d.layers[0].id;
+        let NodeKind::Layer { children, .. } = &d.layers[0].kind else { panic!("a layer") };
+        let images: Vec<Arc<Node>> = children[1..].to_vec();
+        for (i, image) in images.into_iter().enumerate() {
+            let mut clip =
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.0, 2.0, 14.0, 14.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            let clip = Arc::new(clip);
+            let children = if mask_on_top { vec![image.clone(), clip] } else { vec![clip, image.clone()] };
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            d.remove(image.id).unwrap();
+            d.insert(Some(layer), i + 1, group).unwrap();
         }
-        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), image.clone()], clip: true });
-        d.remove(image.id).unwrap();
-        d.insert(Some(layer), i + 1, group).unwrap();
+        let got = mean(&d, 1.0, &RenderOptions::default());
+        assert!(close(got, [127.5, 0.0, 127.5], 4.0), "mask on top {mask_on_top}: inside the clip, half red and half blue: {got:?}");
     }
-    let got = mean(&d, 1.0, &RenderOptions::default());
-    assert!(close(got, [127.5, 0.0, 127.5], 4.0), "inside the clip, half red and half blue: {got:?}");
 }
 
 /// On the ink planes a CMYK export draws, each layer of a stack covers its pixels on every plane,

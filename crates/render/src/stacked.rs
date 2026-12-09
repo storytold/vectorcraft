@@ -266,7 +266,7 @@ fn collect(doc: &Document, opts: &RenderOptions, mode: LayerMode, n: &Arc<Node>,
         // clips the stack as a whole (a PDF clips each image of a separation to the page). A
         // clipping path that paints is drawn between them, so it ends the stack.
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            let Some((clip, rest)) = children.split_first() else { return };
+            let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
             let paint = clip.clip_paint();
             if paint.fill.is_some() || paint.stroke.is_some() {
                 return;
