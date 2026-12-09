@@ -14,7 +14,7 @@ It has three ways to run:
 |---|---|---|
 | **Open window** | `vectorcraft-cli mcp` while agents may use VectorCraft: *Let AI agents use this window* and *Allow Agent Control* on in *Edit › Preferences › AI Integrations* (see [Agents in the open window](#agents-in-the-open-window)); `--automation-read-root` or `--automation-write-root` make it headless instead | Everything. Each tool call goes to the open VectorCraft window, so you watch the app change live. |
 | **Headless** | `vectorcraft-cli mcp --headless` or with automation roots, or plain `mcp` while agents may not use the open window | An in-process engine session with a CPU renderer. Everything except the UI-only tools (`inspect_ui` or `ui_inspect`, `type_text`, `answer_dialog`, `open_panel`, `screenshot {window:true}` or `ui_screenshot`). |
-| **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` (the app must run with `vectorcraft --control 7979` and `VECTORCRAFT_CONTROL_TOKEN`) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
+| **Remote** (deprecated) | `vectorcraft-cli mcp --connect 127.0.0.1:7979` with an [explicit loopback connection](#explicit-loopback-connection-deprecated) | Everything, over the [control protocol](control-protocol.md). `--connect` prints a deprecation line and goes away in a later release. |
 
 Logs go to stderr; stdout carries only protocol messages.
 
@@ -204,6 +204,22 @@ as usual (Dock, Start menu, desktop launcher) with agents allowed as in [The ope
 The server finds the window whenever it opens, unless the session already went headless (a call made while
 VectorCraft was closed, with the headless closed-app choice); such a session needs a new MCP session to use
 the window.
+
+### Explicit loopback connection (deprecated)
+
+If your setup still uses `--connect`, start the desktop app with a fixed port and an absolute path to a
+private token file. VectorCraft creates the file if it is missing and rejects an existing file that
+other users can access.
+
+```sh
+vectorcraft --control 7979 --control-token-file "/absolute/path/to/control-7979.token"
+```
+
+Pass `--control-token-file` to the desktop app. Run `vectorcraft-cli mcp --connect 127.0.0.1:7979`
+with `VECTORCRAFT_CONTROL_TOKEN_FILE` set to the same absolute path in the MCP server's environment.
+Leave `VECTORCRAFT_CONTROL_TOKEN` unset in both processes when using a file. If the CLI reports
+`no control token`, check that the MCP client passed the environment variable and that the file
+contains a token, then restart the MCP server.
 
 ## Confining file access
 
@@ -12066,7 +12082,7 @@ Documents) shows one document under its tab again and returns `{tiled: false}`. 
 `window.arrange.floatInWindow` (Window › Arrange › Float in Window) moves the current document
 out of the tab strip into a floating window of its own, `window.arrange.floatAllInWindows` (Float All in Windows) does
 so for every tabbed document, and `window.arrange.cascade` (Cascade) floats every document and stacks the windows 30 pt
-apart from the upper left of the document area; each returns `{floating}`, the floating documents' indices. On the
+apart from the upper left of the document area (the upper right in a right-to-left interface); each returns `{floating}`, the floating documents' indices. On the
 desktop each window is an OS window; on the web, on Wayland and while the control channel is attached (`--control`),
 it is a window inside the app's window, so `ui.click`, `ui.drag` and `ui.screenshot` reach it. The current
 document's window holds the canvas, and a press in another document's window makes its document the current one.
@@ -13139,12 +13155,18 @@ to the objects selected when it was given (a second paste given before the first
 A Copy or Cut made meanwhile keeps the internal clipboard it made. On Windows, for a paste from the menus or keys
 outside text editing, VectorCraft uses its internal copy without opening the system clipboard when the clipboard's
 sequence number matches the copy it published. The paste worker reads pictures, text, and vector formats from other
-clipboard offers. If a click and a canvas paste shortcut arrive together, VectorCraft captures the clipboard offer
-when it receives the shortcut and waits for the click to settle focus. When Cut or Copy precedes a plain text paste
-in the same input batch, the editor publishes the copied text before VectorCraft captures the paste's offer. If an
-offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
+clipboard offers. VectorCraft captures each canvas paste shortcut's clipboard offer when it receives the shortcut.
+If a click arrives with the shortcut, it waits for the click to settle focus. When Cut or Copy precedes a plain text
+paste, including across queued input batches, the paste adopts the later offer only if the editor outputs copied
+text or a picture. A Copy with no output keeps the paste's original offer. Starting or queuing a worker paste sets
+the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
+or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.
 `edit.paste*` over MCP and scripts reads the bitmap at once.
+When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
+decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
+nothing and records no undo step. The status bar shows `Couldn't paste from the clipboard: what was copied could not be read`.
+When the picture's address is on the clipboard beside it, the address pastes as text instead.
 On the web Copy publishes SVG text, and Paste takes SVG text and the pictures and files a paste carries (a screenshot pastes as an embedded image). A `.ai`
 or `.ait` file that holds a PDF, copied in a file manager or carried by a paste, is loaded with `clipboard.importPdf
 {editingData: true}`, and its objects go into the active layer.
@@ -14230,7 +14252,11 @@ preferences, the tool settings and media size under the machine.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
-`first`, or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
+`first`, shown as Cutter for This Machine, sends to the one connected cutter with the USB ids that `cut.machines`
+gives the machine the job is written for. Send fails when no cutter is connected by USB. If cutters are connected,
+Send fails and asks for the cutter to be chosen when the machine list gives the machine no USB ids or when none or
+several of the connected cutters have the machine's ids;
+or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
 `cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
 product id is in the table) connected when the dialog opened, each named by the
 product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and

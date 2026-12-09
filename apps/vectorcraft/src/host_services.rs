@@ -26,6 +26,7 @@ pub(crate) type Parent = Option<std::sync::Arc<winit::window::Window>>;
 #[derive(Default)]
 pub(crate) struct WindowsClipboardKeys {
     deferred: egui::ViewportIdMap<DeferredClipboardKeys>,
+    editor_copies: egui::ViewportIdMap<u64>,
 }
 
 #[cfg(any(windows, test))]
@@ -57,6 +58,9 @@ impl PasteKey {
 type TextFocus = egui::ViewportIdMap<bool>;
 
 #[cfg(any(windows, test))]
+type EditorCopies = egui::ViewportIdMap<u64>;
+
+#[cfg(any(windows, test))]
 struct WindowsClipboardFocus;
 
 #[cfg(any(windows, test))]
@@ -67,6 +71,17 @@ impl egui::plugin::Plugin for WindowsClipboardFocus {
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
         record_clipboard_focus(ui.ctx());
+        let copied = ui.ctx().output(|output| {
+            output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_)))
+        });
+        if copied {
+            let viewport = ui.ctx().viewport_id();
+            ui.ctx().data_mut(|data| {
+                let copies = data.get_temp_mut_or_default::<EditorCopies>(egui::Id::unique("vectorcraft.clipboard.editor_copies"));
+                let generation = copies.entry(viewport).or_default();
+                *generation = generation.wrapping_add(1);
+            });
+        }
     }
 }
 
@@ -110,10 +125,7 @@ impl egui::plugin::Plugin for WindowsClipboardKeys {
             || Some(Arc::new(clipboard::capture_offer())),
             |offer| {
                 let _mark = BEACON.activity(Activity::ClipboardRead);
-                clipboard::shortcut_text(offer).inspect_err(|error| {
-                    ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.clipboard.key_error"), error.to_string()));
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                })
+                clipboard::shortcut_text(offer)
             },
         );
         if let Some(offer) = offer {
@@ -142,7 +154,8 @@ impl WindowsClipboardKeys {
             let bindings = vectorcraft_ui_egui::keymap::paste_bindings(keymap.as_deref(), craft::keymap::Platform::Windows);
             (bindings, craft::ui::runtime::env::Env::of_root(ctx))
         });
-        let mut follows_copy = false;
+        let mut follows_copy =
+            self.deferred.get(&viewport).is_some_and(|earlier| earlier.events.iter().any(|event| windows_clipboard_write(event).is_some()));
         let mut pastes: Vec<_> = raw
             .events
             .iter()
@@ -158,13 +171,20 @@ impl WindowsClipboardKeys {
             .collect();
         let mut captured = None;
         let mut current_offer = || captured.get_or_insert_with(&mut capture_offer).clone();
-        if pastes.iter().any(Option::is_some) && (self.deferred.contains_key(&viewport) || clipboard_focus_boundary(&raw.events, &pastes).is_some()) {
+        if pastes.iter().any(Option::is_some) {
             let offer = current_offer();
             for paste in pastes.iter_mut().flatten() {
                 paste.offer = offer.clone();
             }
         }
         self.deferred.retain(|id, _| raw.viewports.contains_key(id));
+        self.editor_copies.retain(|id, _| raw.viewports.contains_key(id));
+        let generation = ctx.data_mut(|data| {
+            let copies = data.get_temp_mut_or_default::<EditorCopies>(egui::Id::unique("vectorcraft.clipboard.editor_copies"));
+            copies.retain(|id, _| raw.viewports.contains_key(id));
+            copies.get(&viewport).copied().unwrap_or_default()
+        });
+        self.adopt_editor_copy(viewport, generation, &mut current_offer);
         if let Some(mut earlier) = self.deferred.remove(&viewport) {
             earlier.events.append(&mut raw.events);
             earlier.pastes.append(&mut pastes);
@@ -210,20 +230,47 @@ impl WindowsClipboardKeys {
             self.deferred.insert(viewport, DeferredClipboardKeys { resume, events: later, pastes: later_pastes });
             ctx.request_repaint_of(viewport);
         }
-        let typing = raw.events.iter().any(windows_text_paste_key) && typing(raw);
+        let typing = typing(raw);
+        if typing && raw.events.iter().any(|event| windows_clipboard_write(event).is_some()) {
+            self.editor_copies.insert(viewport, generation);
+        }
         let canvas_offer =
             raw.events.iter().zip(&pastes).find_map(|(event, paste)| {
                 paste.as_ref().filter(|_| !(typing && windows_text_paste_key(event))).and_then(|paste| paste.offer.clone())
             });
         let text_offer = if typing {
             let paste = raw.events.iter().zip(&pastes).find_map(|(event, paste)| paste.as_ref().filter(|_| windows_text_paste_key(event)));
-            // Eframe publishes the editor's Cut or Copy before this replay starts.
-            paste.and_then(|paste| if paste.follows_copy { current_offer() } else { paste.offer.clone() })
+            paste.and_then(|paste| paste.offer.clone())
         } else {
             None
         };
-        route_clipboard_keys(&mut raw.events, typing, || text(text_offer.as_deref()));
+        route_clipboard_keys(&mut raw.events, typing, || {
+            text(text_offer.as_deref()).inspect_err(|error| {
+                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.clipboard.key_error"), error.to_string()));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            })
+        });
         canvas_offer
+    }
+
+    fn adopt_editor_copy(
+        &mut self,
+        viewport: egui::ViewportId,
+        generation: u64,
+        capture_offer: &mut impl FnMut() -> Option<Arc<clipboard::ClipboardStamp>>,
+    ) {
+        let Some(before) = self.editor_copies.remove(&viewport) else { return };
+        let Some(earlier) = self.deferred.get_mut(&viewport) else { return };
+        for (event, paste) in earlier.events.iter().zip(&mut earlier.pastes) {
+            if windows_clipboard_write(event).is_some() {
+                break;
+            }
+            let Some(paste) = paste else { continue };
+            if paste.follows_copy && generation != before {
+                paste.offer = capture_offer();
+            }
+            paste.follows_copy = false;
+        }
     }
 }
 

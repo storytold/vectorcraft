@@ -104,9 +104,12 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
     let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
     let press = |key| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: ctrl };
     let stamp = |sequence| Arc::new(clipboard::ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1]) });
-    for (key, write) in [(Key::C, Event::Copy), (Key::X, Event::Cut)] {
+    for (key, write, separate_batches) in
+        [(Key::C, Event::Copy, false), (Key::X, Event::Cut, false), (Key::C, Event::Copy, true), (Key::X, Event::Cut, true)]
+    {
         let ctx = egui::Context::default();
         let editor = egui::Id::unique("copy and paste editor");
+        host_services::install_clipboard_focus(&ctx);
         let mut editor_text = String::from("selected text");
         let end = editor_text.len();
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -119,7 +122,10 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
         let typing = |_: &egui::RawInput| ctx.memory(|memory| memory.has_focus(editor));
 
         let mut route = host_services::WindowsClipboardKeys::default();
-        let mut raw = egui::RawInput { events: vec![press(key), press(Key::V)], ..Default::default() };
+        let mut raw = egui::RawInput { events: vec![press(key)], ..Default::default() };
+        if !separate_batches {
+            raw.events.push(press(Key::V));
+        }
         let _ = route.route(&ctx, &mut raw, typing, || Some(stamp(10)), |_| panic!("the write must run in the first frame"));
         assert_eq!(raw.events, [write]);
         let output = ctx.run_ui(raw, |ui| {
@@ -134,7 +140,7 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
         assert_eq!(published_text, "selected text");
 
         let published = stamp(11);
-        let mut raw = egui::RawInput::default();
+        let mut raw = egui::RawInput { events: if separate_batches { vec![press(Key::V)] } else { vec![] }, ..Default::default() };
         let _ = route.route(
             &ctx,
             &mut raw,
@@ -259,6 +265,155 @@ fn windows_paste_uses_the_text_focus_of_the_receiving_viewport() {
 }
 
 #[test]
+fn windows_standalone_canvas_paste_captures_its_offer() {
+    let ctx = egui::Context::default();
+    let original = Arc::new(clipboard::ClipboardStamp { sequence: 10, owner: Some(1), formats: Some(vec![1]) });
+    let mut raw = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+        }],
+        ..Default::default()
+    };
+    let offer = host_services::WindowsClipboardKeys::default()
+        .route(&ctx, &mut raw, |_| false, || Some(original.clone()), |_| panic!("canvas must not read text"))
+        .expect("a standalone paste must capture its offer");
+    assert!(clipboard::same_offer(&offer, &original, None));
+    let replacement = clipboard::ClipboardStamp { sequence: 11, owner: Some(1), formats: Some(vec![1]) };
+    assert!(!clipboard::same_offer(&offer, &replacement, None));
+}
+
+#[test]
+fn windows_editor_busy_paste_reports_the_error_without_inserting() {
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput {
+        events: vec![egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+        }],
+        ..Default::default()
+    };
+    let mut reported = None;
+    host_services::WindowsClipboardKeys::default().route(
+        &ctx,
+        &mut raw,
+        |_| true,
+        || None,
+        |offer| {
+            assert!(offer.is_none());
+            let result = Err(craft::platform::clipboard::ClipboardError::Busy);
+            reported = result.as_ref().err().map(ToString::to_string);
+            result
+        },
+    );
+    assert_eq!(reported.as_deref(), Some(craft::platform::clipboard::ClipboardError::Busy.to_string().as_str()));
+    assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), reported);
+    assert!(raw.events.is_empty());
+}
+
+#[test]
+fn windows_editor_copy_dependencies_survive_input_batches() {
+    check_windows_editor_copy_dependencies(true);
+}
+
+#[test]
+fn windows_editor_noop_copy_rejects_a_later_external_offer() {
+    check_windows_editor_copy_dependencies(false);
+}
+
+fn check_windows_editor_copy_dependencies(publishes: bool) {
+    use egui::{Event, Key, Modifiers};
+
+    let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+    let press = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: ctrl };
+    let stamp = |sequence| Arc::new(clipboard::ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1]) });
+    for separate_batches in [false, true] {
+        for delayed_copy in [false, true] {
+            if separate_batches && !delayed_copy && !publishes {
+                continue;
+            }
+            let ctx = egui::Context::default();
+            host_services::install_clipboard_focus(&ctx);
+            let mut route = host_services::WindowsClipboardKeys::default();
+            let mut raw = egui::RawInput::default();
+            if delayed_copy {
+                raw.events.push(Event::PointerButton {
+                    pos: egui::pos2(10.0, 10.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            raw.events.push(press(Key::C));
+            if !separate_batches {
+                raw.events.push(press(Key::V));
+            }
+            let mut early_reads = 0;
+            route.route(
+                &ctx,
+                &mut raw,
+                |_| true,
+                || Some(stamp(10)),
+                |_| {
+                    early_reads += 1;
+                    Ok(None)
+                },
+            );
+            assert_eq!(early_reads, 0, "navigation precedes paste");
+            if delayed_copy {
+                ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+                raw = egui::RawInput { events: if separate_batches { vec![press(Key::V)] } else { vec![] }, ..Default::default() };
+                route.route(
+                    &ctx,
+                    &mut raw,
+                    |_| true,
+                    || Some(stamp(10)),
+                    |_| {
+                        early_reads += 1;
+                        Ok(None)
+                    },
+                );
+                assert_eq!(early_reads, 0, "copy needs its own pass");
+            }
+            assert_eq!(raw.events, [Event::Copy]);
+            ctx.run_ui(raw, |ui| {
+                if publishes {
+                    ui.ctx().copy_text("selected text".into());
+                }
+            })
+            .drop_without_applying_deltas();
+            let mut raw =
+                egui::RawInput { events: if separate_batches && !delayed_copy { vec![press(Key::V)] } else { vec![] }, ..Default::default() };
+            route.route(
+                &ctx,
+                &mut raw,
+                |_| true,
+                || Some(stamp(11)),
+                |offer| {
+                    assert_eq!(offer.map(|offer| offer.sequence), Some(if publishes { 11 } else { 10 }));
+                    if publishes {
+                        Ok(Some("selected text".into()))
+                    } else {
+                        Err(craft::platform::clipboard::ClipboardError::Other("clipboard changed".into()))
+                    }
+                },
+            );
+            if publishes {
+                assert!(matches!(raw.events.as_slice(), [Event::Paste(text)] if text == "selected text"));
+            } else {
+                assert!(raw.events.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn windows_deferred_canvas_paste_keeps_the_offer_from_the_shortcut() {
     use std::sync::Arc;
 
@@ -333,6 +488,13 @@ fn windows_deferred_canvas_paste_bindings_keep_the_original_offer() {
         assert_eq!(raw.events, std::slice::from_ref(&paste));
         assert!(clipboard::same_offer(&replayed, &original, None));
         assert!(!clipboard::same_offer(&replayed, &replacement, None));
+
+        let mut standalone = egui::RawInput { events: vec![paste.clone()], ..Default::default() };
+        let captured = host_services::WindowsClipboardKeys::default()
+            .route(ctx, &mut standalone, |_| false, || Some(original.clone()), no_text)
+            .expect("a standalone canvas binding must capture its offer");
+        assert!(clipboard::same_offer(&captured, &original, None));
+        assert!(!clipboard::same_offer(&captured, &replacement, None));
 
         let mut editor_events = vec![paste];
         host_services::windows_clipboard_keys(&mut editor_events, true, || panic!("the canvas binding is not a text paste chord"));

@@ -158,6 +158,29 @@ pub(super) fn app() -> (VectorcraftApp, Arc<Mutex<Board>>) {
     (app, board)
 }
 
+#[test]
+fn a_failed_clear_preserves_the_last_written_sequence() {
+    for refuses in [false, true] {
+        let (mut app, board) = app();
+        app.services.clipboard_written_sequence = Some(|| Some(10));
+        copy_rect(&mut app);
+        background::wait_all(&mut app);
+        refuse_writes(&board, refuses);
+        run(&mut app, "guide.add", json!({"vertical": true, "pos": 120.0}));
+        run(&mut app, "select.none", json!({}));
+        run(&mut app, "guide.select", json!({"indexes": [0]}));
+        run(&mut app, "edit.copy", json!({}));
+        let observed = Arc::new(Mutex::new(None));
+        let result = observed.clone();
+        app.services.clipboard_read_later = Some(Box::new(move |_, ours| {
+            *result.lock().unwrap() = Some(ours);
+            None
+        }));
+        assert!(app.adopt_system_clipboard_or_defer(true).unwrap().is_none());
+        assert_eq!(*observed.lock().unwrap(), Some(if refuses { Some(10) } else { None }));
+    }
+}
+
 /// Another app copies `flavours`.
 pub(super) fn copy_elsewhere(board: &Arc<Mutex<Board>>, flavours: Vec<(&'static str, Vec<u8>)>) {
     let flavours = flavours.into_iter().map(|(mime, data)| Flavour { mime, data }).collect();
