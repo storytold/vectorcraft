@@ -14,7 +14,7 @@ use vectorcraft_pdf::{
 };
 
 use super::super::flatten::{FlattenOptions, flatten_document, see_through_images};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
 
@@ -169,7 +169,7 @@ fn preset(cmd: &str, name: &str, saved: &[PdfPreset]) -> Result<PdfSettings> {
 /// The settings of the preset `p` names (default: [`default_preset_name`]), before `p`'s options.
 pub fn preset_settings(cmd: &str, p: &Value, saved: &[PdfPreset]) -> Result<PdfSettings> {
     let default = default_preset_name(APP);
-    preset(cmd, str_param(p, "preset").unwrap_or(&default), saved)
+    preset(cmd, text_param(p, "preset", cmd)?.unwrap_or(&default), saved)
 }
 
 /// Merge `over` into `base`: objects key by key (recursively), `null` keeps the base (the
@@ -240,7 +240,7 @@ pub fn settings(cmd: &str, p: &Value) -> Result<PdfSettings> {
 /// [`super::eps::with_flattener`]) written out as options, for the encoders, which know only the
 /// built-in presets. Params naming none come back as they are.
 pub fn expand_preset<'a>(s: &Session, cmd: &str, p: &'a Value) -> Result<Cow<'a, Value>> {
-    let expanded = match str_param(p, "preset") {
+    let expanded = match text_param(p, "preset", cmd)? {
         Some(name) if vectorcraft_pdf::builtin_preset(name, APP).is_none() => {
             let set = settings_with(cmd, p, &s.prefs.pdf_presets)?;
             let mut q = p.clone();

@@ -1054,7 +1054,7 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
             if let Some(Value::Object(o)) = given.get("options") {
                 inner = Some((o, options.clone()));
             }
-            keys.extend(["options", "modified"]);
+            keys.extend(["options", "modified", "useRememberedOptions", "rememberCompression"]);
             keys.extend(options);
             NO_SAVE_FORMAT
         }
