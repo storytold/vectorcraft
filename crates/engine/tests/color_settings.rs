@@ -2162,26 +2162,7 @@ fn native_carried_profiles_isolate_os_collisions_and_round_trip() {
         })
     };
     let original_picture = picture(&other);
-    // Inspect actual PDF output through the importer and renderer, independent of the front
-    // document's CMS. This covers the shared export/print source-profile lookup as well.
-    let output_picture = |doc: &vectorcraft_doc::Document, print: bool| {
-        cms::with_active(std::sync::Arc::new(cms::Cms::default()), || {
-            let bytes = if print {
-                let mut options = vectorcraft_pdf::PrintOptions::default();
-                options.settings.color.profile = cms::SRGB.into();
-                options.settings.color.preserve_numbers = false;
-                vectorcraft_pdf::print(doc, &options).unwrap().bytes
-            } else {
-                let settings = serde_json::from_value(json!({"output": {"conversion": "destination", "destination": cms::SRGB}})).unwrap();
-                vectorcraft_pdf::export(doc, &vectorcraft_pdf::PdfOptions { settings, ..Default::default() }).unwrap()
-            };
-            let imported = vectorcraft_pdf::import(&bytes).unwrap();
-            let board = imported.artboards[0].rect;
-            let view = Affine::scale_non_uniform(100.0 / board.width(), 100.0 / board.height()) * Affine::translate((-board.x0, -board.y0));
-            Renderer::new().render(&imported, 100, 100, view, &RenderOptions::default()).pixels
-        })
-    };
-    let original_output = [output_picture(&other, false), output_picture(&other, true)];
+    let original_output = [srgb_pdf_pixels(&other, false).unwrap(), srgb_pdf_pixels(&other, true).unwrap()];
     let path = folder.root.join("carried.vectorcraft");
     let write = |bytes: Vec<u8>| {
         let options = vectorcraft_format::SaveOptions { profiles: [(INSTALLED_RGB.into(), bytes)].into(), ..Default::default() };
@@ -2207,25 +2188,10 @@ fn native_carried_profiles_isolate_os_collisions_and_round_trip() {
     reference_doc.color_profiles.rgb = Some(reference.into());
     assert_eq!(picture(&embedded_doc), picture(&reference_doc));
     assert_ne!(picture(&embedded_doc), original_picture);
-    for print in [false, true] {
-        let expected = output_picture(&reference_doc, print);
-        assert!(expected != original_output[usize::from(print)], "the fixture distinguishes the output spaces with print {print}");
-        assert!(output_picture(&embedded_doc, print) == expected, "the embedded output matches its reference with print {print}");
-        assert!(output_picture(&other, print) == original_output[usize::from(print)], "the other document is unchanged with print {print}");
-    }
+    assert_carried_profile_pdf_output(&embedded_doc, &reference_doc, &other, &original_output).unwrap();
 
     // Both native and editable AI saves carry the isolated name and bytes back into the loader.
-    for ext in ["vectorcraft", "ai"] {
-        let saved = folder.root.join(format!("isolated.{ext}"));
-        exec(&mut s, "file.saveAs", json!({"path": saved}));
-        exec(&mut s, "file.close", json!({}));
-        assert!(cms::unregister_icc(&alias), "reopen must read the carried bytes without a cached alias");
-        exec(&mut s, "document.open", json!({"path": saved}));
-        assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(alias.as_str()));
-        assert_eq!(cms::icc_bytes(&alias).unwrap().as_ref(), carried.as_ref());
-        assert!(!cms::profiles().iter().any(|p| p.name == alias));
-        assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc).rgb_to_srgb(sample), embedded_color);
-    }
+    assert_carried_profile_round_trip(&mut s, &folder.root, &alias, &carried, sample, embedded_color).unwrap();
 
     // A second document with different carried bytes gets its own identity.
     write(cms::icc_bytes(cms::SRGB).unwrap().to_vec());
@@ -2256,6 +2222,65 @@ fn native_carried_profiles_isolate_os_collisions_and_round_trip() {
     assert_eq!(cms::icc_bytes(INSTALLED_RGB).unwrap().as_ref(), explicit.as_ref());
     cms::unregister_icc(&alias);
     cms::unregister_icc(&second);
+}
+
+fn assert_carried_profile_pdf_output(
+    embedded: &vectorcraft_doc::Document,
+    reference: &vectorcraft_doc::Document,
+    other: &vectorcraft_doc::Document,
+    original_output: &[Vec<u8>; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for print in [false, true] {
+        let original = &original_output[usize::from(print)];
+        let expected = srgb_pdf_pixels(reference, print)?;
+        assert!(&expected != original, "the fixture distinguishes the output spaces with print {print}");
+        assert!(srgb_pdf_pixels(embedded, print)? == expected, "the embedded output matches its reference with print {print}");
+        assert!(&srgb_pdf_pixels(other, print)? == original, "the other document is unchanged with print {print}");
+    }
+    Ok(())
+}
+
+fn assert_carried_profile_round_trip(
+    s: &mut Session,
+    folder: &std::path::Path,
+    alias: &str,
+    carried: &[u8],
+    sample: [f32; 3],
+    color: [f32; 3],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for ext in ["vectorcraft", "ai"] {
+        let saved = folder.join(format!("isolated.{ext}"));
+        exec(s, "file.saveAs", json!({"path": saved}));
+        exec(s, "file.close", json!({}));
+        assert!(cms::unregister_icc(alias), "reopen must read the carried bytes without a cached alias");
+        exec(s, "document.open", json!({"path": saved}));
+        let reopened = &s.doc()?.doc;
+        assert_eq!(reopened.color_profiles.rgb.as_deref(), Some(alias));
+        assert_eq!(cms::icc_bytes(alias)?.as_ref(), carried);
+        assert!(!cms::profiles().iter().any(|p| p.name == alias));
+        assert_eq!(vectorcraft_engine::cmd::colormgmt::doc_cms(reopened).rgb_to_srgb(sample), color);
+    }
+    Ok(())
+}
+
+/// Inspect the actual PDF output through the importer and renderer independently of the front
+/// document's CMS.
+fn srgb_pdf_pixels(doc: &vectorcraft_doc::Document, print: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    cms::with_active(std::sync::Arc::new(cms::Cms::default()), || {
+        let bytes = if print {
+            let mut options = vectorcraft_pdf::PrintOptions::default();
+            options.settings.color.profile = cms::SRGB.into();
+            options.settings.color.preserve_numbers = false;
+            vectorcraft_pdf::print(doc, &options)?.bytes
+        } else {
+            let settings = serde_json::from_value(json!({"output": {"conversion": "destination", "destination": cms::SRGB}}))?;
+            vectorcraft_pdf::export(doc, &vectorcraft_pdf::PdfOptions { settings, ..Default::default() })?
+        };
+        let imported = vectorcraft_pdf::import(&bytes)?;
+        let board = imported.artboards[0].rect;
+        let view = Affine::scale_non_uniform(100.0 / board.width(), 100.0 / board.height()) * Affine::translate((-board.x0, -board.y0));
+        Ok(Renderer::new().render(&imported, 100, 100, view, &RenderOptions::default()).pixels)
+    })
 }
 
 #[test]
