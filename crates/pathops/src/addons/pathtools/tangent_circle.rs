@@ -14,8 +14,8 @@
 //! The Tangent Circle tool's circles on two picked segments are [`circles_through`] and
 //! [`circles_of_radius`].
 
+use craft_geom::PathData;
 use kurbo::{CubicBez, ParamCurve, Point, Vec2};
-use vectorcraft_geom::PathData;
 
 mod on_segments;
 #[cfg(test)]

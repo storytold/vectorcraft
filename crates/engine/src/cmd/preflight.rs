@@ -39,7 +39,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         super::print::preflight_context(s, &indices)?
     } else {
         let doc = &s.doc()?.doc;
-        let pages = indices.iter().filter_map(|i| doc.artboards.get(*i).map(|a| (a.rect, vectorcraft_geom::Affine::IDENTITY))).collect();
+        let pages = indices.iter().filter_map(|i| doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
         super::print::PreflightContext { layers: vectorcraft_pdf::PrintLayers::Visible, pages, warnings: vec![] }
     };
     let areas = context.pages.iter().map(|(r, _)| *r).collect::<Vec<_>>();
@@ -89,11 +89,13 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         };
         let bounds = doc.node(source).and_then(|n| vectorcraft_render::painted_bounds(&doc, n));
+        // A distorted image is measured at its middle, as Link Info measures it.
+        let xf = doc.node(source).and_then(vectorcraft_doc::image_quad::nearest_affine).unwrap_or(im.xf);
         let ppi = context
             .pages
             .iter()
             .filter(|(area, _)| bounds.is_some_and(|b| area.intersect(b).area() > 0.0))
-            .map(|(_, to_page)| super::place::effective_ppi(*to_page * im.xf))
+            .map(|(_, to_page)| super::place::effective_ppi(*to_page * xf))
             .reduce(|[a, b], [c, d]| [a.min(c), b.min(d)]);
         let Some(ppi) = ppi else {
             resolution_unchecked += 1;

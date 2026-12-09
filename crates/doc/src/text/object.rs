@@ -1,5 +1,6 @@
 use super::area::{AreaOptions, PathAlign, PathEffect};
 use super::char_style::CharStyle;
+use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
@@ -126,6 +127,7 @@ impl TextObject {
             system_layout: false,
             fractional_widths: true,
             list_count: 0,
+            file_fonts: None,
             list_level_counts: Vec::new(),
             cached_bounds: None,
             cached_baselines: Vec::new(),
@@ -144,6 +146,17 @@ impl TextObject {
     pub fn plain_text(&self) -> String {
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
+    /// The fonts the file this type came from carried ([`FileFonts`]) while its text is still the
+    /// file's (at most [`MAX_FILE_FONTS`]); none once it was edited, and for other type.
+    pub fn file_fonts_in_use(&self) -> &[FileFont] {
+        match self.file_fonts.as_deref() {
+            Some(f) if f.text == text_hash(self.runs.iter().map(|r| r.text.as_str())) => {
+                f.fonts.get(..f.fonts.len().min(MAX_FILE_FONTS)).unwrap_or_default()
+            }
+            _ => &[],
+        }
+    }
+
     /// Does layout stack some of this type's characters as warichu ([`CharStyle::warichu`])? Not
     /// on a path, which sets them as they are. Exports that write live text write such type as
     /// outlines, as they do ruby: their text can't place the stacked lines.
@@ -445,7 +458,7 @@ impl TextObject {
     }
     /// Move the out (`out`) or in direction handle of anchor `ai` of subpath `si` of type on a
     /// path's path to `pos` in document space, as a path's anchor takes it
-    /// ([`vectorcraft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a
+    /// ([`craft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a
     /// corner): a Direct Selection drag of a handle (#3565). The handle is set in document space,
     /// so a smooth anchor keeps its other handle's length as drawn; the brackets keep their
     /// fractions of the path. False, changing nothing, for other type, when the anchor doesn't
@@ -471,6 +484,16 @@ impl TextObject {
                     if out { drawn.h_in = opposite } else { drawn.h_out = opposite }
                 }
                 *a = drawn.transform(to_text);
+                true
+            })
+    }
+    /// Replace type on a path's path with `path`, given in document space; the brackets keep their
+    /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
+    /// that would not be finite.
+    pub fn set_type_path(&mut self, path: &PathData) -> bool {
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|frame, to_text| {
+                *frame = path.transformed(to_text);
                 true
             })
     }

@@ -1,8 +1,8 @@
 //! #1034: Character sizes and horizontal scales account for the object's affine transform.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind, TextObject};
-use vectorcraft_geom::Point;
 
 use crate::*;
 
@@ -374,7 +374,7 @@ fn scale_text_attributes_keeps_tracked_type_where_it_was() {
 /// or a path type's path, each line's text, whether the text overflows, and where each glyph
 /// starts on the page.
 struct Placed {
-    outline: Option<vectorcraft_geom::Rect>,
+    outline: Option<craft_geom::Rect>,
     lines: Vec<(usize, usize)>,
     overflow: bool,
     pens: Vec<Point>,

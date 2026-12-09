@@ -1,11 +1,11 @@
 //! Add Bounding Rectangle and Add Bounding Circle: a live rectangle on the selection's geometric
 //! bounding box, or the smallest live circle around its outlines. The circle is the geometry crate's
-//! ([`enclosing_circle`](vectorcraft_geom::shapes::enclosing_circle)).
+//! ([`enclosing_circle`](craft_geom::shapes::enclosing_circle)).
 
+use craft_geom::kurbo::ParamCurveExtrema;
+use craft_geom::{Affine, CubicBez, FillRule, ParamCurve, PathSeg, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
-use vectorcraft_geom::kurbo::ParamCurveExtrema;
-use vectorcraft_geom::{Affine, CubicBez, FillRule, ParamCurve, PathSeg, Point, Rect, shapes};
 
 use super::super::super::edit::{no_symbol_part, selected_roots_to_transform};
 use super::super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or};
@@ -49,7 +49,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
 
 /// Enabled with a selection that is not an object of a symbol instance's art, which
 /// [`selected_roots_to_transform`] refuses.
-fn whole_objects(s: &Session) -> std::result::Result<(), String> {
+pub(super) fn whole_objects(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     no_symbol_part(s)
 }

@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -196,6 +196,49 @@ fn shape_modes_follow_the_pathfinder_panel() {
     assert_eq!(div.len(), 3);
 }
 
+/// An Intersect effect draws nothing when a group member's art has no area left at the effect's
+/// precision, and so do Minus Back when that group is in front and Subtract when it is at the
+/// back. Add, and Subtract with the group in front, leave such a member out.
+#[test]
+fn intersect_with_a_group_that_collapses_at_its_precision_draws_nothing() {
+    let thin_pair = |width: f64| {
+        let bar = |id: u64, x: f64| {
+            let fill = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 10.0, x + width, 30.0)), fill))
+        };
+        Node::group(NodeId(5), vec![bar(3, 10.0), bar(4, 50.0)])
+    };
+    let with_precision = |front: Node, effect: &str| {
+        let mut g = square_and(Some(front), effect);
+        g.appearance.effects[0].params = serde_json::json!({"precision": 1.0});
+        g
+    };
+    let int = results(&with_precision(thin_pair(0.5), "pathfinder.intersect"));
+    assert!(int.is_empty(), "{int:#?}");
+    // Bars wider than the precision keep their area.
+    let int = results(&with_precision(thin_pair(2.0), "pathfinder.intersect"));
+    let total: f64 = int.iter().map(|n| area(n)).sum();
+    assert!((total - 80.0).abs() < 1.0, "{total}: {int:#?}");
+    // Add keeps the square alone.
+    let add = results(&with_precision(thin_pair(0.5), "pathfinder.add"));
+    assert_eq!(add.len(), 1);
+    assert!((area(&add[0]) - 10_000.0).abs() < 1.0, "{add:#?}");
+    // Minus Back cuts the square from the empty group in front, and Subtract cuts nothing from
+    // the square.
+    let minus_back = results(&with_precision(thin_pair(0.5), "pathfinder.minusBack"));
+    assert!(minus_back.is_empty(), "{minus_back:#?}");
+    let subtract = results(&with_precision(thin_pair(0.5), "pathfinder.subtract"));
+    assert_eq!(subtract.len(), 1);
+    assert!((area(&subtract[0]) - 10_000.0).abs() < 1.0, "{subtract:#?}");
+    // With the group at the back, Subtract cuts the square from it and leaves nothing.
+    let mut back = with_precision(thin_pair(0.5), "pathfinder.subtract");
+    if let NodeKind::Group { children, .. } = &mut back.kind {
+        children.reverse();
+    }
+    let subtract = results(&back);
+    assert!(subtract.is_empty(), "{subtract:#?}");
+}
+
 /// Divide and Outline draw no piece of a member without fill or stroke, the same as when such
 /// pieces are left out.
 #[test]
@@ -260,6 +303,25 @@ fn outline_strokes_a_compound_shapes_area_in_its_fill() {
                 }
             }
         }
+    }
+}
+
+/// Outline of a compound shape with no fill gives the edges no paint of their own when Remove
+/// Unpainted Artwork is off. The shape's own appearance strokes the result, so the shape's stroke
+/// is not copied onto the edges.
+#[test]
+fn outline_of_an_unfilled_compound_shape_adds_no_stroke() {
+    let mut g = compound_shape(ShapeMode::Add);
+    let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    if let Some(AppearanceItem::Stroke(s)) = a.items.last_mut() {
+        s.opacity = 0.5;
+    }
+    g.appearance = a.into();
+    g.appearance.effects.push(Effect { id: "pathfinder.outline".into(), params: serde_json::json!({"removeUnpainted": false}), visible: true });
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert!(!out.is_empty(), "{out:#?}");
+    for n in &out {
+        assert!(!n.appearance.items.iter().any(paints), "{n:#?}");
     }
 }
 
@@ -374,7 +436,7 @@ fn a_random_transform_on_a_group_moves_its_members_together() {
 /// in a group with a square and Offset Path 0, which leaves every path as it is.
 fn type_in_group(style: impl FnOnce(&mut Node)) -> Node {
     let ts = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", ts);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", ts);
     let mut t = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
     style(&mut t);
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), Arc::new(t)]);
@@ -425,7 +487,7 @@ fn a_transform_on_a_group_moves_the_gradients_of_its_type_and_those_placed_on_it
     let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
     // The type's characters fit the gradient to its layout; the square has it placed across itself.
     let style = vectorcraft_doc::CharStyle { size: 40.0, fill: Paint::Gradient(Box::new(ramp.clone())), ..Default::default() };
-    let text = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(5.0, 60.0), "IIII", style);
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style);
     let t = Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(text))));
     let geom = GradientGeom { start: (0.0, 5.0).into(), end: (10.0, 5.0).into(), aspect: 1.0, focal: None };
     let placed = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..ramp }));
@@ -509,7 +571,7 @@ fn shape_art_moves_the_gradient_of_a_symbol_instances_art_with_its_transform() {
     let mut art = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK)]);
     art.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(placed)));
     let hook = move |_: &Node| Some(art.clone());
-    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     instance.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30}), visible: true });
     let out = shape_art(None, &instance, Some(&hook)).unwrap();
     let Paint::Gradient(g) = out.appearance.fill_paint() else { panic!("a gradient: {:?}", out.appearance) };
@@ -543,7 +605,7 @@ fn shape_art_moves_the_gradients_of_a_symbol_instances_art_and_a_compound_shape_
         let mut art = Node::group(NodeId(20), vec![sq(21, 0.0, Color::BLACK)]);
         art.appearance.items.push(AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(placed.clone())));
         let hook = move |_: &Node| Some(art.clone());
-        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
         instance.appearance.effects.push(warp());
         check(&shape_art(None, &instance, Some(&hook)).unwrap(), Rect::new(0.0, 0.0, 10.0, 10.0), &format!("warp.{style} on a symbol instance"));
         let mut shape = compound_shape(ShapeMode::Add);
@@ -866,8 +928,7 @@ fn shape_art_of_a_group_applies_its_members_effects_first() {
 #[test]
 fn a_symbol_instances_effects_run_after_its_symbols_members_own() {
     let art = Node::group(NodeId(20), vec![Arc::new(with_effect(square_at_100(), offset_10()))]);
-    let instance =
-        with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY }), scaled(50.0));
+    let instance = with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }), scaled(50.0));
     let drawn = crate::reshape(None, &instance, Some(&art)).unwrap();
     let w = drawn_bounds(&drawn).unwrap().width();
     assert!((w - 60.0).abs() < 1e-6, "drawn: {w}");
@@ -1080,13 +1141,13 @@ fn a_groups_transform_moves_the_gradients_placed_on_an_images_own_fills() {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link: None,
             placement: Default::default(),
             pixels: None,
         }))
     };
-    let instance = || NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let instance = || NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY };
     let starts = |kind: NodeKind, params: serde_json::Value| {
         let mut object = Node::new(NodeId(1), kind);
         object.appearance = Appearance::basic(placed.clone(), Paint::None, 0.0).into();
@@ -1126,7 +1187,7 @@ fn a_groups_transform_turns_the_gradients_fitted_to_its_members_and_its_own_fill
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::translate((30.0, 0.0)),
+            xf: craft_geom::Affine::translate((30.0, 0.0)),
             link: None,
             placement: Default::default(),
             pixels: None,
@@ -1135,7 +1196,7 @@ fn a_groups_transform_turns_the_gradients_fitted_to_its_members_and_its_own_fill
     image.appearance = Appearance::basic(fitted.clone(), Paint::None, 0.0).into();
     // A symbol instance whose symbol is not in a document is measured as the 20 pt square about
     // its origin: here 22.5..27.5 across and 2.5..7.5 down.
-    let at = vectorcraft_geom::Affine::translate((25.0, 5.0)) * vectorcraft_geom::Affine::scale(0.25);
+    let at = craft_geom::Affine::translate((25.0, 5.0)) * craft_geom::Affine::scale(0.25);
     let mut instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: at });
     instance.appearance = Appearance::basic(fitted.clone(), Paint::None, 0.0).into();
     // Ends of each gradient by object id; none for a gradient still fitted.
@@ -1432,7 +1493,7 @@ fn a_groups_transform_moves_an_image_members_linked_mask() {
                 key: "k".into(),
                 width: 10,
                 height: 10,
-                xf: vectorcraft_geom::Affine::IDENTITY,
+                xf: craft_geom::Affine::IDENTITY,
                 link: None,
                 placement: Default::default(),
                 pixels: None,
@@ -1562,7 +1623,7 @@ fn a_compound_paths_and_a_layers_members_masks_take_the_effects() {
 /// A group's Transform effect moves a symbol instance member's linked mask with the instance.
 #[test]
 fn a_groups_transform_moves_a_symbol_instance_members_linked_mask() {
-    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     let mut g = Node::group(NodeId(10), vec![Arc::new(masked_by(instance, white_square(4), true)), sq(2, 20.0, Color::BLACK)]);
     g.appearance.effects.push(reshaping_effects()[0].clone());
     let art = evaluate_container(None, &g).unwrap();
@@ -1583,7 +1644,7 @@ fn a_transform_with_scale_strokes_scales_the_masks_of_images_and_paths_alike() {
         key: "k".into(),
         width: 10,
         height: 10,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -1646,7 +1707,7 @@ fn image_node(id: u64) -> Node {
         key: "k".into(),
         width: 10,
         height: 10,
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
         link: None,
         placement: Default::default(),
         pixels: None,
@@ -1706,7 +1767,7 @@ fn art_with_a_masked_image_keeps_its_shape_under_a_warp() {
 #[test]
 fn perspective_projects_the_masks_in_a_symbols_art() {
     let art = Node::group(NodeId(20), vec![Arc::new(masked_by(white_square(21), white_square(22), true))]);
-    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: vectorcraft_geom::Affine::IDENTITY });
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
     let mut at = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
     at.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
     instance.extras_mut().perspective = Some(Box::new(at));
@@ -1716,6 +1777,44 @@ fn perspective_projects_the_masks_in_a_symbols_art() {
     let [(path, mask)] = masked.as_slice() else { panic!("one masked path: {masked:?}") };
     assert!(path != &white_square(21).path_data().cloned(), "the path is projected");
     assert_eq!(mask, path, "and so is its mask");
+}
+
+/// The images in the art of a symbol instance drawn through a projection have their corners where
+/// the projection takes them, beside a path, in a group and in the art of a linked mask, and an
+/// image's own linked mask is projected with it.
+#[test]
+fn a_projection_puts_the_corners_of_the_images_in_a_symbols_art_where_it_takes_them() {
+    let masked = masked_by(white_square(22), image_node(23), true);
+    let art = Node::group(NodeId(20), vec![Arc::new(image_node(21)), Arc::new(Node::group(NodeId(24), vec![Arc::new(masked)]))]);
+    // An image with a linked mask of its own, whose path has a linked mask too.
+    let inner = masked_by(white_square(32), white_square(33), true);
+    let own = Node::group(NodeId(30), vec![Arc::new(masked_by(image_node(31), inner, true))]);
+    let at = vectorcraft_doc::PerspectiveAttachment { projection: Some([1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0]), ..Default::default() };
+    let h = at.homography().unwrap();
+    let mut instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "t".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.extras_mut().perspective = Some(Box::new(at.clone()));
+    let out = crate::reshape::reshape(None, &instance, Some(&own)).unwrap();
+    let mut masks = vec![];
+    out.walk(&mut |c| masks.extend(c.image_corners().and(c.extras().mask.as_deref()).map(|m| m.art.clone())));
+    let [mask] = masks.as_slice() else { panic!("one masked image: {out:?}") };
+    assert!(mask.path_data() != white_square(32).path_data(), "the image's mask is projected");
+    let inner = mask.extras().mask.as_deref().map(|m| m.art.path_data().cloned());
+    assert_eq!(inner, Some(mask.path_data().cloned()), "and so is the mask on that mask's path");
+    let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.extras_mut().perspective = Some(Box::new(at));
+    let out = crate::reshape::reshape(None, &instance, Some(&art)).unwrap();
+    let want = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| h.apply(craft_geom::Point::new(x, y)).unwrap());
+    let mut images = vec![];
+    out.walk(&mut |c| {
+        images.extend(c.image_corners());
+        images.extend(c.extras().mask.as_deref().and_then(|m| m.art.image_corners()));
+    });
+    assert_eq!(images.len(), 2, "{out:?}");
+    for q in images {
+        for (got, want) in q.iter().zip(want) {
+            assert!(got.distance(want) < 1e-9, "{q:?} against {want:?}");
+        }
+    }
 }
 
 /// A group with `effect` holding `n` vertical then `n` horizontal bars, 2 wide on a 4-unit
